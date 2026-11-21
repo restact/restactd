@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 use crate::policy::Policy;
 
+pub use crate::compile_child::CompileLimit;
+
 /// The attenuable capability set for an invocation (Milestone E-3). `host`
 /// (logging) is always present; `compose` is the gated capability. The
 /// effective set flows DOWN a composition tree as the intersection of each
@@ -260,6 +262,10 @@ pub enum DeployError {
     QueueFull(String),
     /// The compile outlived the request's deadline → 504 `timeout`.
     CompileTimeout(String),
+    /// A trusted runner's boot compile ended at a compile limit. Carries the limit so the boot line can name it;
+    /// the inner error is what the same failure was before. Only a runner registration produces it, so no
+    /// deploy answer changes.
+    RunnerCompileLimit(CompileLimit, Box<DeployError>),
 }
 
 /// The lead the management plane puts before an `invalid-component` detail.
@@ -343,6 +349,7 @@ impl std::fmt::Display for DeployError {
             DeployError::Busy(m) => write!(f, "busy: {m}"),
             DeployError::QueueFull(m) => write!(f, "too many compiles waiting: {m}"),
             DeployError::CompileTimeout(m) => write!(f, "compile timed out: {m}"),
+            DeployError::RunnerCompileLimit(_, inner) => inner.fmt(f),
         }
     }
 }

@@ -1864,7 +1864,7 @@ async fn upload_module_inner(
             crate::http_util::validation_timeout_problem(&p.verb)
         }
         Err(GateOrDeploy::Deploy(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, &p.verb),
-        Err(GateOrDeploy::Deploy(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, &p.verb),
+        Err(GateOrDeploy::Deploy(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_) | DeployError::RunnerCompileLimit(..)))) => scheduler_refusal(e, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(&p.verb, &m),
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
@@ -2679,7 +2679,7 @@ fn property_op_locked(
                     crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
+                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_) | DeployError::RunnerCompileLimit(..)))) => scheduler_refusal(e, route),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
@@ -2803,7 +2803,7 @@ fn property_op_locked(
                     crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
+                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_) | DeployError::RunnerCompileLimit(..)))) => scheduler_refusal(e, route),
                 // The stored code no longer compiles under the current limits: the same refusal as re-uploading it.
                 Some(Err(DeployError::InvalidComponent(e))) => problem(
                     StatusCode::BAD_REQUEST,
@@ -3035,7 +3035,7 @@ fn property_op_locked(
                     crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
+                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_) | DeployError::RunnerCompileLimit(..)))) => scheduler_refusal(e, route),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)

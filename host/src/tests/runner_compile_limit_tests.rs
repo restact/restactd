@@ -76,10 +76,16 @@ fn silent_child(dir: &Path) -> PathBuf {
 }
 
 /// What a boot of `tier` from `file` printed on the boot target, and whether the tier ended up registered.
-async fn boot(backend: Backend, child: fn(&Path) -> PathBuf, cpu_seconds: u32, tier: Tier, file: &Path) -> (Vec<String>, bool) {
+///
+/// `wall_backstop` replaces the derived wall stop (twice the CPU limit plus a second) so a cell that targets the CPU
+/// limit is not raced by it on a loaded box; `None` keeps the derived one.
+async fn boot(backend: Backend, child: fn(&Path) -> PathBuf, cpu_seconds: u32, wall_backstop: Option<Duration>, tier: Tier, file: &Path) -> (Vec<String>, bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut inner = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), None).expect("executor");
-    let cfg = ChildConfig::new(child(dir.path())).memory_mb(1024).cpu_seconds(cpu_seconds).deadline(Duration::from_secs(120));
+    let mut cfg = ChildConfig::new(child(dir.path())).memory_mb(1024).cpu_seconds(cpu_seconds).deadline(Duration::from_secs(120));
+    if let Some(w) = wall_backstop {
+        cfg = cfg.wall_backstop(w);
+    }
     inner.set_compile_mode(CompileMode::Child(cfg));
     inner.set_compile_scheduler(Scheduler::new(1, cpu_seconds));
     let exec: Arc<dyn Executor> = match backend {
@@ -132,7 +138,7 @@ fn register_line(lines: &[String]) -> &str {
 async fn cpu_limit_cell(backend: Backend, tier: Tier) {
     let Some(runner) = tier.runner() else { return };
     // A debug build compiles a runner for far longer than one CPU second, the floor of the limit.
-    let (lines, on) = boot(backend, real_child, 1, tier, &runner).await;
+    let (lines, on) = boot(backend, real_child, 1, Some(Duration::from_secs(100)), tier, &runner).await;
     assert!(!on, "{backend:?} {tier:?}: the tier stays off when its runner cannot be compiled: {lines:?}");
     let line = register_line(&lines);
     assert!(tier.names().iter().any(|n| line.contains(n)), "{backend:?} {tier:?}: the line names the tier: {line}");
@@ -169,7 +175,7 @@ async fn wall_stop_cell(backend: Backend) {
     let file = dir.path().join("runner.wasm");
     std::fs::write(&file, crate::tests::link_at_deploy_tests::verb_component("")).unwrap();
     // The child never answers; with a 1 s CPU limit its wall stop is 2 x 1 + 1 = 3 s.
-    let (lines, on) = boot(backend, silent_child, 1, Tier::Js, &file).await;
+    let (lines, on) = boot(backend, silent_child, 1, None, Tier::Js, &file).await;
     assert!(!on, "{backend:?}: the tier stays off: {lines:?}");
     let line = register_line(&lines);
     assert!(Tier::Js.names().iter().any(|n| line.contains(n)), "{backend:?}: the line names the tier: {line}");
@@ -194,7 +200,7 @@ async fn corrupt_cell(backend: Backend) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("runner.wasm");
     std::fs::write(&file, b"this is not a wasm component").unwrap();
-    let (lines, on) = boot(backend, real_child, 1, Tier::Js, &file).await;
+    let (lines, on) = boot(backend, real_child, 1, None, Tier::Js, &file).await;
     assert!(!on, "{backend:?}: the tier stays off: {lines:?}");
     let line = register_line(&lines);
     assert!(line.contains("could not register"), "{backend:?}: a non-limit failure keeps its own line: {line}");

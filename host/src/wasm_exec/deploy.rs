@@ -1221,7 +1221,7 @@ impl WasmtimeExecutor {
             }
             None => {
                 // A non-component upload fails in compile_code as InvalidComponent.
-                let (component, imports, charge) = self.compile_code(wasm)?;
+                let (component, imports, charge) = self.compile_runner_code(wasm)?;
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
                 // Refuse a runner that does not link before anything is stored; then warm the
                 // lazy pre-cache so the first script invocation doesn't compile.

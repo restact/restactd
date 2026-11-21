@@ -411,6 +411,13 @@ A tier can also be off because a runner was refused. If the log says a runner's 
 warning: JS runner at <path> sha256 is <actual> but this release build pins <expected>; refusing to register (JavaScript tier disabled); to run a different runner set both RESTACT_JS_RUNNER_WASM and RESTACT_JS_RUNNER_SHA
 ```
 
+A tier can also be off because the runner took longer to compile than the compile limit allows. The runners compile at boot under `RESTACT_COMPILE_CPU_SECONDS`, and a small or CPU-throttled host can run past it. The host then logs one of these two warnings, and the tier stays off until you raise the variable and restart:
+
+```text
+warning: the Python runner at <path> hit the compile CPU limit of 30 s (RESTACT_COMPILE_CPU_SECONDS); Python tier off, raise the limit to enable it
+warning: the Python runner at <path> was stopped at the compile wall-clock limit of 61 s, which RESTACT_COMPILE_CPU_SECONDS sets; Python tier off, raise the variable to enable it
+```
+
 A refused or unreadable runner withdraws the tier: discovery drops the language and a new deploy returns `415`, while verbs already deployed keep running with the runner they were deployed with. That holds on the filesystem store and on PostgreSQL alike. The boot line is `javascript: off (<reason>)` when the tier is gone and `javascript: stored runner kept (<reason>)` only when no pin is set, the default file is absent or cannot be registered, and a stored runner still serves it. If the layout line reads `checkout` for a binary you installed, the executable could not be resolved at start (for example it was replaced while running); the warning above the line gives the reason, and restarting the process fixes it.
 
 ### `422 invalid-source` on a JavaScript or Python upload

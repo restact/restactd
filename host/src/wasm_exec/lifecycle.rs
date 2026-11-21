@@ -964,6 +964,23 @@ impl WasmtimeExecutor {
         &self,
         bytes: &[u8],
     ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
+        self.compile_code_as(bytes, false)
+    }
+
+    /// [`compile_code`](Self::compile_code) for a trusted runner: a compile that ended at a compile limit comes back
+    /// as [`DeployError::RunnerCompileLimit`], so the boot line can name the limit. A deploy never takes this path.
+    pub(crate) fn compile_runner_code(
+        &self,
+        bytes: &[u8],
+    ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
+        self.compile_code_as(bytes, true)
+    }
+
+    fn compile_code_as(
+        &self,
+        bytes: &[u8],
+        name_limit: bool,
+    ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
         // A worker, with or without its artifact channel, never compiles (ADR-0180 D5).
         if self.ctx.artifact.is_some() || self.ctx.artifact_only {
             return Err(DeployError::Internal("a worker does not compile".into()));
@@ -988,7 +1005,12 @@ impl WasmtimeExecutor {
                 crate::compile_cache::load_component_under(&self.ctx.census, &mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
                     .map_err(|f| {
                         crate::compile_cache::log_charge_refusal("deploy", self.ctx.census.ceiling, || crate::store::sha256_hex(bytes), &f);
-                        deploy_error_of(f)
+                        let limit = f.limit.filter(|_| name_limit);
+                        let e = deploy_error_of(f);
+                        match limit {
+                            Some(l) => DeployError::RunnerCompileLimit(l, Box::new(e)),
+                            None => e,
+                        }
                     })?
             }
         };
