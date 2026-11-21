@@ -1384,3 +1384,14 @@ hot_cases! {
 hot_cases! {
     regexp_exec_indices_254_named_groups_in_a_loop => "var s = 'a'.repeat(254), re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'); for (;;) { re.exec(s); }";
 }
+
+// An argument list built from an array or array-like (`apply`, `Reflect.apply`, `Reflect.construct`): a holey array is read one
+// index at a time through the generic property read, about 390 fuel an index, and the whole call earns one unit. A dense fast
+// array is copied at about 68 fuel an element with the same single unit.
+hot_cases! {
+    function_apply_holey_array_in_a_loop => "var holes = new Array(60000); function f() {} for (;;) { f.apply(null, holes); }";
+    reflect_apply_holey_array_in_a_loop => "var holes = new Array(60000); function f() {} for (;;) { Reflect.apply(f, null, holes); }";
+    reflect_construct_holey_array_in_a_loop => "var holes = new Array(60000); function f() {} for (;;) { Reflect.construct(f, holes); }";
+    function_apply_arraylike_in_a_loop => "var like = { length: 60000 }; function f() {} for (;;) { f.apply(null, like); }";
+    function_apply_dense_array_in_a_loop => "var d = new Array(60000).fill(0); function f() {} for (;;) { f.apply(null, d); }";
+}
