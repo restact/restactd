@@ -48766,6 +48766,20 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
     return js_buffer_append_big(ctx, b, p, from, to);
 }
 
+static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSValueConst v);
+
+/* Append v to b as string_buffer_concat_value does, with the charge of a copy: fewer than 8 characters are under a
+   unit in either width and are appended as they were. */
+static inline int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSValueConst v)
+{
+    if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING)) {
+        JSString *p = JS_VALUE_GET_STRING(v);
+        if (likely(p->len < (1 << JS_POLL_WIDE_CHARS_SHIFT)))
+            return string_buffer_concat(b, p, 0, p->len) ? -1 : 0;
+    }
+    return string_buffer_concat_value_poll_long(ctx, b, v);
+}
+
 /* The first position of c in p[from, to) like string_indexof_char_to, a window at a time when it is long: -1 if none,
    -2 if interrupted. */
 static no_inline int js_find_char_big(JSContext *ctx, JSString *p, int c, int from, int to)
@@ -49052,7 +49066,11 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
             goto exception;
 
         string_buffer_concat(b, sp, endOfLastMatch, pos);
-        string_buffer_concat_value_free(b, repl_str);
+        if (string_buffer_concat_value_poll(ctx, b, repl_str)) {
+            JS_FreeValue(ctx, repl_str);
+            goto exception;
+        }
+        JS_FreeValue(ctx, repl_str);
         endOfLastMatch = pos + searchp->len;
         is_first = false;
         if (!is_replaceAll)
@@ -49316,6 +49334,24 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
         return 0;
     js_interrupt_debit_small(ctx, units);
     return js_poll_debited(ctx) ? -1 : 0;
+}
+
+/* The rest of string_buffer_concat_value_poll: a replacement is as long as the heap allows, and each result of a
+   replace copies one. A string takes string_buffer_concat_poll's charge; a rope is a single copy, charged first so an
+   interrupt ends the call before it. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
+static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSValueConst v)
+{
+    if (unlikely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE)) {
+        JSStringRope *r = JS_VALUE_GET_STRING_ROPE(v);
+        if (js_poll_interrupts_n(ctx, r->len >> ((b->is_wide_char || r->is_wide_char) ? JS_POLL_WIDE_CHARS_SHIFT : JS_POLL_BULK_CHARS_SHIFT)))
+            return -1;
+        return string_buffer_concat_value(b, v);
+    }
+    if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING)) {
+        JSString *p = JS_VALUE_GET_STRING(v);
+        return string_buffer_concat_poll(ctx, b, p, p->len);
+    }
+    return string_buffer_concat_value(b, v);
 }
 
 /* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per copy of the characters
@@ -52120,7 +52156,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             goto exception;
         if (position >= nextSourcePosition) {
             string_buffer_concat(b, sp, nextSourcePosition, position);
-            string_buffer_concat_value(b, rep_str);
+            if (string_buffer_concat_value_poll(ctx, b, rep_str))
+                goto exception;
             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
         }
     }
