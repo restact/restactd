@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Sat, 21 Nov 2026 01:30:01 -0600
-Subject: [PATCH] Mix every bit of a numeric Map or Set key before the bucket
- is taken
+Subject: [PATCH] Bring every bit of a numeric Map or Set key to the bucket
+ bits
 
 0022 folds the high half of a number's hash into the low half, which spreads
 the small integers but not every key with few significant bits: map_hash_key
@@ -20,17 +20,21 @@ the two words and the high half of the product alone leave keys that pack
 two small integers into one number (x * 2**32 + y, a row and a column) on a
 few chains: 4,096 of them filled 299 of 4,096 buckets, 64 x 64 keys re-added
 in a loop ran 12.5M fuel between two reads of the handler, 128 x 64 25.1M,
-and an absent key looked up in the 4,096 31.3M. This replaces the fold of
+and an absent key looked up in the 4,096 27.5M. This replaces the fold of
 0022 rather than following it. The seed and the type tag are still XORed in
 afterwards, the tag's term now a compile-time constant on this path, and the
 seed stays out of the mix so the chain lengths, and so the fuel, are the same
 on every run. An int and the equal double still hash alike. A hash value is
 not observable to a script and a Map or Set iterates in insertion order, so
-no result changes: the same cases cost 8.7M, 8.7M and 9.3M, the IPv4 and
-2**30 + j ones 5.7M and 7.5M.
+no result changes: the same cases cost 8.7M each, the IPv4 and 2**30 + j
+ones 5.7M and 7.5M.
 
-Keys crafted by inverting the mix can still share a chain; that is the
-hash-flooding residual the series records, not this patch's.
+Two things can still share chains: keys crafted by inverting the mix, and an
+arithmetic progression whose stride resonates with the multiplier (one multiply
+reaches every bucket bit but does not avalanche; in simulation the mean walk
+reaches about 24 at 1,000 to 2,047 keys, on 0.044% of the stride and size cells
+swept, and none of the ordinary key families above is affected). Both are the
+hash-flooding residual the series records (#1674), not this patch's.
 
 Upstream: none yet
 License: MIT

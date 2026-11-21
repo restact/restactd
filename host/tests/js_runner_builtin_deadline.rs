@@ -901,7 +901,7 @@ hot_cases! {
     // low bits of the low word, which a fold-then-multiply mix leaves on a few chains.
     set_add_packed_pair_keys_in_a_loop => "var s = new Set(); for (var x = 0; x < 64; x++) for (var y = 0; y < 64; y++) s.add(x * 2 ** 32 + y); for (;;) { for (var x = 0; x < 64; x++) for (var y = 0; y < 64; y++) s.add(x * 2 ** 32 + y); }";
     set_add_packed_pair_keys_8192_in_a_loop => "var s = new Set(); for (var x = 0; x < 128; x++) for (var y = 0; y < 64; y++) s.add(x * 2 ** 32 + y); for (;;) { for (var x = 0; x < 128; x++) for (var y = 0; y < 64; y++) s.add(x * 2 ** 32 + y); }";
-    set_has_absent_packed_pair_key_in_a_loop => "var s = new Set(); for (var x = 0; x < 64; x++) for (var y = 0; y < 64; y++) s.add(x * 2 ** 32 + y); for (;;) { s.has(64 * 2 ** 32); }";
+    set_has_absent_packed_pair_key_in_a_loop => "var s = new Set(); for (var x = 0; x < 64; x++) for (var y = 0; y < 64; y++) s.add(x * 2 ** 32 + y); var k = 64 * 2 ** 32; for (;;) { s.has(k); }";
     // An absent key walks its whole bucket.
     map_has_absent_int_in_a_loop => "var m = new Map(); for (var i = 0; i < 2047; i++) m.set(i, i); for (;;) { m.has(-1); }";
     map_set_round_doubles_in_a_loop => "var m = new Map(); for (var j = 1; j <= 6000; j++) m.set(j * 2 ** 40, j); for (;;) { for (var j = 1; j <= 6000; j++) m.set(j * 2 ** 40, j); }";
