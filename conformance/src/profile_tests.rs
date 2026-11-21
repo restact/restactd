@@ -1030,7 +1030,6 @@ fn http_gated_op_violations(section: &str) -> Vec<String> {
 
 /// Two same-length copies of the ASCII source `src`: `code` with comments blanked to spaces, and `scan` that also has
 /// the contents of string and char literals replaced by `_`, so a brace in a comment or literal is not counted.
-/// A `//` or `/*` inside a literal is not a comment.
 fn blank_source(src: &str) -> (String, String) {
     let b = src.as_bytes();
     let (mut code, mut scan) = (b.to_vec(), b.to_vec());
