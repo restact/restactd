@@ -796,7 +796,7 @@ impl WasmtimeExecutor {
                     if self.ctx.registry.warn_first(warn_key.clone()) {
                         tracing::warn!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "warning: blob read failed for '{}': {}", route_esc, e.text
+                            "warning: blob read failed for '{}': {e}", route_esc
                         );
                     }
                     if fence {
@@ -1126,6 +1126,12 @@ type BlobVerdict = std::result::Result<Option<bool>, BlobFault>;
 struct BlobFault {
     text: String,
     permanent: bool,
+}
+
+impl std::fmt::Display for BlobFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 impl BlobFault {
