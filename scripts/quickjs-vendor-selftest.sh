@@ -175,6 +175,18 @@ if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -q 'quickjs\.c'; then ok "--chec
 else bad "--check still fails on an edited vendored file when TMPDIR is inside a git work tree" "rc=$RC stderr=[$ERR]"; fi
 if [ -z "$(ls -A "$TMP/envrepo/tmp")" ]; then ok "--check leaves nothing behind in a TMPDIR inside a git work tree"; else bad "--check leaves nothing behind in a TMPDIR inside a git work tree" "$(ls -A "$TMP/envrepo/tmp")"; fi
 
+# ---- a colon in TMPDIR ---------------------------------------------------------------------------------------
+# git reads the ceiling list as colon-separated, so such a work directory must be refused, never run with every patch skipped.
+mkdir -p "$TMP/co:lon"
+for mode in --check --write; do
+  fresh; gitstyle "$TMP/m"; before="$(dirty "$TMP/m")"
+  OUT="$(cd "$TMP/m/repo" && TMPDIR="$TMP/co:lon" QUICKJS_VENDOR_DIR=quickjs QUICKJS_VENDOR_MANIFEST=manifest \
+    QUICKJS_VENDOR_CRATE="$TMP/m/pristine.crate" "$S" "$mode" 2>"$TMP/err")"
+  RC=$?; ERR="$(cat "$TMP/err")"
+  if [ "$RC" -eq 2 ] && printf '%s' "$ERR" | grep -q 'TMPDIR' && [ "$before" = "$(dirty "$TMP/m")" ] && [ -z "$(ls -A "$TMP/co:lon")" ]; then ok "a colon in TMPDIR is refused by $mode (exit 2, nothing written or left behind)"
+  else bad "a colon in TMPDIR is refused by $mode" "rc=$RC stderr=[$ERR] tree untouched=$([ "$before" = "$(dirty "$TMP/m")" ] && echo yes || echo no)"; fi
+done
+
 # ---- the tree is not pristine + series -------------------------------------------------------------------
 fresh; echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"; commit "$TMP/m"
 refused "an edited vendored file (committed) fails" 1 'quickjs\.c'
