@@ -64,9 +64,10 @@ done
 CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
 # Named exceptions, each the measured figure rounded up:
 # - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
-# - map_has_short_keys/2047 and /2049 (+3.32%): 0024's check, about 7 fuel a call as at /16, plus a step of 1,831 that arrives with
-#   0018 and that 0018's code does not explain (it touches no Map, hash or string comparison: data layout).
-# - map_has_string/16 (+2.89%): 0024's check, about 7 fuel a call, plus 0018's layout step of 2,248 (the row is +0.35% without it).
+# - map_has_short_keys/2047 and /2049 (+3.32%): 0024's check, 3 fuel a call as at /16, and 64 from 0005 to 0008 and 0020, plus a
+#   step of 1,831 that arrives with 0018 and that 0018's code does not explain (it touches no Map, hash or string comparison:
+#   data layout).
+# - map_has_string/16 (+2.89%): 0024's check, 3 fuel a call, plus 0018's layout step of 2,248 (the row is +0.35% without it).
 # - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
 # - string_trim_both_run/16 (+3.05%): work in the base series, 0018's 94 fuel a call (the per-character count in the trim
 #   scan and one combined charge for 32 spaces); 0023 to 0025 add nothing.
