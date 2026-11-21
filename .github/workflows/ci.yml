@@ -228,6 +228,8 @@ jobs:
         run: make check-static-gates
       - name: the Makefile deny recipe and the supply-chain job run the same cargo-deny legs
         run: make check-deny-legs
+      - name: the committed third-party notices are complete and consistent (offline)
+        run: make check-notices
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
       - name: the image-pin resolve check and its --list mode (offline self-test)
@@ -1013,6 +1015,10 @@ jobs:
       # hook (.githooks/pre-commit): it catches a commit made without the hook or past it with
       # --no-verify. Same pinned version as mise.toml, sha256-verified against the release's
       # checksums file; rules in .gitleaks.toml, reviewed fixture findings in .gitleaksignore.
+      # A dependency change that adds a crate or changes a licence expression or licence file must regenerate release/notices
+      # (`make notices`); a version-only bump leaves the committed files byte-identical.
+      - name: third-party notices — licence fingerprint of every shipped graph
+        run: make notices-fingerprint-check
       - name: gitleaks — full history
         env:
           GITLEAKS_VERSION: 8.30.1

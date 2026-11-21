@@ -92,16 +92,16 @@ install_pinned cargo-component "$CARGO_COMPONENT_VERSION"
 # ---------------------------------------------------------------------------
 # Gate tools, all pinned in mise.toml: gitleaks (the pre-commit scan and `make secrets-scan`),
 # cargo-deny (`make deny`), cargo-nextest (`make host-tests`), the shellcheck linter (`make plugins-check`), node (`make js-test`,
-# scripts/oidc-test.sh), and actionlint + zizmor (`make workflow-lint`). Python's PyYAML and jsonschema serve `make openapi-validate` and
+# scripts/oidc-test.sh), actionlint + zizmor (`make workflow-lint`) and cargo-about (`make notices`). Python's PyYAML and jsonschema serve `make openapi-validate` and
 # `make plugins-check`.
 # ---------------------------------------------------------------------------
-say "Gate tools (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor)"
+say "Gate tools (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, cargo-about)"
 if command -v mise >/dev/null 2>&1; then
   mise trust --quiet mise.toml
-  mise install gitleaks cargo-deny "aqua:nextest-rs/nextest/cargo-nextest" shellcheck node actionlint zizmor
+  mise install gitleaks cargo-deny "aqua:nextest-rs/nextest/cargo-nextest" shellcheck node actionlint zizmor "github:EmbarkStudios/cargo-about"
 else
   echo "    mise not found: install it from https://mise.jdx.dev and re-run, or install the versions"
-  echo "    pinned in mise.toml (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor) by hand."
+  echo "    pinned in mise.toml (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, cargo-about) by hand."
 fi
 
 # A gate tool counts as present when it is on PATH, because `make deny`, `make js-test` and
@@ -109,7 +109,7 @@ fi
 # hook and `make secrets-scan` resolve it through `mise which`; `make workflow-lint` does the same for
 # actionlint and zizmor.
 missing=""
-for t in gitleaks cargo-deny cargo-nextest shellcheck node actionlint zizmor; do
+for t in gitleaks cargo-deny cargo-nextest shellcheck node actionlint zizmor cargo-about; do
   if command -v "$t" >/dev/null 2>&1; then
     echo "    $t: present"
   elif { [ "$t" = gitleaks ] || [ "$t" = actionlint ] || [ "$t" = zizmor ]; } && command -v mise >/dev/null 2>&1 && mise which "$t" >/dev/null 2>&1; then
