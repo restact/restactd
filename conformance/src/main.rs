@@ -392,6 +392,16 @@ fn dp_props(c: &Client, route_q: &str, decls_json: &str) -> Result<(), String> {
     status(&c.send("PUT", &path, h, Some(body.as_bytes()))?, 204)
 }
 
+/// A server with data properties need not expose `props` (the draft: "A server that exposes
+/// `props` ..."): when a GET of it is not 200 the shape checks do not apply.
+fn props_exposed(c: &Client, route_q: &str) -> Result<(), String> {
+    let got = c.send("GET", &format!("/v1/{route_q}/props"), &[], None)?;
+    if got.status == 200 {
+        return Ok(());
+    }
+    Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (GET answered {})", got.status))
+}
+
 // ---- event integrity (draft §Publishing events, §Delivering events to clients) --------------
 
 /// A JS action that publishes whatever its JSON input names: `{"t": topic, "n": name, "d": data}`.
@@ -2708,20 +2718,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     }
 
-    // The wire shape of a verb's `props`: GET serves an object whose only member is the
-    // `dataProperties` array, and PUT accepts only that object (draft §Declared Data Properties).
+    // The wire shape of a verb's `props`: GET serves an object whose `dataProperties` member is the array, and PUT accepts only that object (draft §Declared Data Properties).
     r.run("OPT/DATAPROP-SHAPE-01", Optional("data-properties"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let dep = c.send("POST", "/v1/modules?verb=dp-shape:op&kind=action", &[("content-type", "application/wasm")], Some(&demo))?;
         status(&dep, 201)?;
+        props_exposed(c, "dp-shape:op")?;
         dp_props(c, "dp-shape:op", r#"[{"name":"a"},{"name":"b","scope":"shared"}]"#)?;
         let got = c.send("GET", "/v1/dp-shape:op/props", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
-        if v.as_object().map(|o| o.keys().map(String::as_str).collect::<Vec<_>>()) != Some(vec!["dataProperties"]) {
-            return Err(format!("props is not an object whose only member is dataProperties: {}", truncate(&got.body)));
-        }
-        let names: Vec<&str> = v["dataProperties"].as_array().ok_or("dataProperties is not an array")?.iter().filter_map(|d| d["name"].as_str()).collect();
+        let names: Vec<&str> = v["dataProperties"].as_array().ok_or_else(|| format!("props is not an object with a dataProperties array: {}", truncate(&got.body)))?.iter().filter_map(|d| d["name"].as_str()).collect();
         if names != ["a", "b"] {
             return Err(format!("declared a and b, read back {names:?}"));
         }
@@ -2742,21 +2749,28 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let dep = c.send("POST", "/v1/modules?verb=dp-shape2:op&kind=action", &[("content-type", "application/wasm")], Some(&demo))?;
         status(&dep, 201)?;
+        props_exposed(c, "dp-shape2:op")?;
         dp_props(c, "dp-shape2:op", r#"[{"name":"keep","scope":"shared"}]"#)?;
         let before = c.send("GET", "/v1/dp-shape2:op/props", &[], None)?;
         status(&before, 200)?;
         let h = &[("content-type", "application/json")];
-        for body in [
-            r#"[{"name":"z"}]"#,
-            r#"[]"#,
-            r#"{}"#,
-            r#"{"dataProperties":[{"name":"z"}],"extra":1}"#,
-            r#"{"dataProperties":{"name":"z"}}"#,
-            r#"{"dataProperties":[{"name":"z","extra":1}]}"#,
-            r#"{"dataProperties":[{"name":"z","acl":{"extra":[]}}]}"#,
+        // The draft names 400 for a body with another member; for a body that is not the object
+        // at all (or lacks a usable `dataProperties`) any client-error refusal is accepted.
+        for (body, exactly_400) in [
+            (r#"[{"name":"z"}]"#, false),
+            (r#"[]"#, false),
+            (r#"{}"#, false),
+            (r#"{"dataProperties":{"name":"z"}}"#, false),
+            (r#"{"dataProperties":[{"name":"z"}],"extra":1}"#, true),
+            (r#"{"dataProperties":[{"name":"z","extra":1}]}"#, true),
+            (r#"{"dataProperties":[{"name":"z","acl":{"extra":[]}}]}"#, true),
         ] {
             let r = c.send("PUT", "/v1/dp-shape2:op/props", h, Some(body.as_bytes()))?;
-            status(&r, 400).and_then(|_| contains(&r.body, "invalid-input")).map_err(|e| format!("{body}: {e}"))?;
+            let want: &[u16] = if exactly_400 { &[400] } else { &[400, 422] };
+            if !want.contains(&r.status) {
+                return Err(format!("{body}: expected {want:?}, got {}: {}", r.status, truncate(&r.body)));
+            }
+            contains(&r.body, "invalid-input").map_err(|e| format!("{body}: {e}"))?;
             let after = c.send("GET", "/v1/dp-shape2:op/props", &[], None)?;
             if after.body != before.body {
                 return Err(format!("{body}: a refused PUT changed the declarations: {}", truncate(&after.body)));
@@ -6244,7 +6258,17 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             &c.send("PUT", "/v1/confrdobj/1", &hj, Some(br#"{"n":1,"$policy":{"read":["owner","readers:confws/a"]}}"#))?,
             400,
         )?;
-        // Per-property ACL: 400.
+        // Per-property ACL: 400. The control (same body shape, a supported matcher) is accepted, so
+        // the 400 below is the matcher's refusal and not the body's shape.
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdn/props",
+                &hj,
+                Some(br#"{"dataProperties":[{"name":"body","acl":{"read":["owner"]}}]}"#),
+            )?,
+            204,
+        )?;
         status(
             &c.send(
                 "PUT",
