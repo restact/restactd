@@ -151,17 +151,20 @@ const reruns = [];
 if (rerunId) {
   const R3 = readRun(rerunId);
   for (const d of disagree) {
-    const [item, idx, ...rest] = d.path.split('/');
-    const ent = A[item].data[idx], key = ent.name ?? ent.verb;
-    const e3 = R3[item]?.data.find((x) => (x.name ?? x.verb) === key);
+    const [item, ...segs] = d.path.split('/');
+    // An item's data is a list of points, or an object that holds one (translation_cost.points).
+    const nested = !Array.isArray(A[item].data) ? [segs.shift()] : [];
+    const [idx, ...rest] = segs;
+    const ent = walk(A[item].data, [...nested, idx]), key = ent.name ?? ent.verb;
+    const e3 = walk(R3[item]?.data, nested)?.find((x) => (x.name ?? x.verb) === key);
     const v3 = e3 ? walk(e3, rest) : undefined;
     if (typeof v3 !== 'number') { reruns.push({ path: d.path, point: key, run1: d.a, run2: d.b, run3: null, note: 'not re-run' }); continue; }
     const vals = [d.a, d.b, v3];
     const pairs = [[0, 1], [0, 2], [1, 2]].map(([i, j]) => ({ lo: Math.min(vals[i], vals[j]), hi: Math.max(vals[i], vals[j]) })).sort((x, y) => (x.hi - x.lo) / x.lo - (y.hi - y.lo) / y.lo);
     const best = pairs[0];
     reruns.push({ path: d.path, point: key, run1: d.a, run2: d.b, run3: v3, closest_pair: [best.lo, best.hi], final: best.lo, agrees: agrees(best.lo, best.hi), run3_load1_start: R3[item].load1_start });
-    setAt(A, [item, 'data', idx, ...rest], best.lo);
-    setAt(B, [item, 'data', idx, ...rest], best.lo);
+    setAt(A, [item, 'data', ...nested, idx, ...rest], best.lo);
+    setAt(B, [item, 'data', ...nested, idx, ...rest], best.lo);
   }
 }
 

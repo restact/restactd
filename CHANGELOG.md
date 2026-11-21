@@ -101,6 +101,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - Under process isolation the serving process and every worker are non-dumpable on Linux, and a worker dies with the server. `RESTACT_PARENT_DUMPABLE=1` opts out for debugging.
 - At startup the server marks every inherited descriptor from 3 up close-on-exec, so a worker, the compile child and the boot probe child hold only standard input, output and error. Before, a descriptor the server was started with survived into them. The server refuses to start if it cannot mark them.
 - A stored blob is read only up to a ceiling for its use: 10 MiB for a verb component or runner, 256 KiB for a script source, and `RESTACT_MAX_BLOB_BYTES` for a stored value. The size is checked before the read on the filesystem store, inside the query on PostgreSQL, and on the open file with no link followed, so a planted blob cannot make the server allocate its whole length. An oversize blob, a link or a file that is not a regular file is treated as damaged: a stored value answers `500` on the data plane, and `GET :verb/code` for such a component answers `404`. Only an oversize blob is logged, with its stored size. A value stored above a lowered `RESTACT_MAX_BLOB_BYTES` reads as damaged until the cap is raised. Before, a read allocated the whole file or row before checking it.
+- Wasmtime is at 50.0.3, which refuses a drive-prefixed path component in a WASI filesystem call on Windows. The released Linux and macOS builds were not exposed.
 
 ### Compatibility
 
