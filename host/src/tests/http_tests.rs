@@ -20565,9 +20565,18 @@ async fn readers_matcher_refused_in_property_acl() {
     assert_eq!(put_json_as(&st, "/v1/rd:acl/props", &alice, ok).await, StatusCode::NO_CONTENT);
     let (_, before) = get_as(&st, "/v1/rd:acl/props", &alice).await;
     for action in ["read", "write"] {
-        let body = format!(r#"[{{"name":"body","acl":{{"{action}":["owner","readers:ws/a"]}}}}]"#);
-        let s = put_json_as(&st, "/v1/rd:acl/props", &alice, body.as_bytes()).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "readers: in a property ACL `{action}` must be 400");
+        let body = format!(r#"{{"dataProperties":[{{"name":"body","acl":{{"{action}":["owner","readers:ws/a"]}}}}]}}"#);
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/rd:acl/props")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.into_bytes()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        let b = String::from_utf8_lossy(&b).into_owned();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "readers: in a property ACL `{action}` must be 400: {b}");
+        assert!(b.contains("readers:"), "the refusal must name readers:, not the body shape: {b}");
     }
     let (_, after) = get_as(&st, "/v1/rd:acl/props", &alice).await;
     assert_eq!(after, before, "refused declarations change nothing");

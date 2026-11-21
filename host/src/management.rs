@@ -2841,7 +2841,7 @@ fn property_op_locked(
             }
         }
         // Declared data properties (ADR-0020). GET returns the declarations; PUT
-        // replaces them with a JSON array (or { "dataProperties": [...] }).
+        // replaces them with a { "dataProperties": [...] } object (a bare array is refused).
         ("props", &Method::GET) => {
             if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;

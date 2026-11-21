@@ -251,7 +251,6 @@ async fn props_declaration_named_at_is_refused_like_dollar() {
             r#"{"dataProperties":[{"name":"$x"}]}"#,
             r#"{"dataProperties":[{"name":"@x"}]}"#,
             r#"{"dataProperties":[{"name":"ok"},{"name":"@y","final":true}]}"#,
-            r#"{"dataProperties":[{"name":"@x"}]}"#,
             r#"{"dataProperties":[{"name":"@x","scope":"shared"}]}"#,
         ] {
             let r = fx.call("PUT", &uri, Some(&fx.alice), Some("application/json"), body).await;
