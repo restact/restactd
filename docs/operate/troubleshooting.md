@@ -358,14 +358,14 @@ A `503 unavailable` with `Retry-After` means the compile needed more CPU time th
 ```
 
 ```json
-{"detail":"the verb's stored code is missing; an operator must restore it, or its owner must redeploy it","restact_code":"unavailable",…}
+{"detail":"the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it","restact_code":"unavailable",…}
 ```
 
 At startup, on a reload and on every worker's restore, the host reads each deployed verb's code from the store. When that read fails or the code is gone, the host writes `warning: blob read failed for '<route>': <error>` or `warning: blob <sha256> missing for '<route>'` to stderr, once per route, and keeps the verb's place instead of dropping it. The verb's property declarations, policy and route resolution still apply, so a property it declares `read: owner` stays hidden and a more specific route is not replaced by a less specific one. Only the code is unavailable: invoking the verb answers `503`, and changing its properties is refused with the same `503`.
 
-The first form carries `Retry-After: 1`. The read failed, usually a store under load or a failover, and a retry succeeds once the store answers. On PostgreSQL the reconcile tick (`RESTACT_PG_RESYNC_INTERVAL_SECS`) re-reads the code and lifts the refusal; on the filesystem store a reload or restart does.
+The first form carries `Retry-After: 1`. The read failed, usually a store under load or a failover, and a retry succeeds once the store answers. On PostgreSQL the reconcile tick (`RESTACT_PG_RESYNC_INTERVAL_SECS`) re-reads the code and lifts the refusal. The filesystem store has no tick: only a restart lifts it, or the owner redeploying the verb.
 
-The second form has no `Retry-After`. The store answered and has no such code, usually because a backup or copy of the data directory was incomplete, or a file was removed. The verb's owner heals it by redeploying the verb or by deleting it. An operator restores the missing blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); the next reload or a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
+The second form has no `Retry-After`. The store answered and has no such code, or the bytes it holds fail their content check, so a retry cannot clear it. The usual causes are an incomplete backup or copy of the data directory, a removed file, or a damaged one. The verb's owner heals it by redeploying the verb or by deleting it, on every store. An operator restores the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
 
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 

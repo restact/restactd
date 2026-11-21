@@ -3,15 +3,15 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # A deployment record whose code blob is gone or unreadable keeps applying its declared data properties and
-# answers 503 `unavailable` (with `Retry-After: 1` when the blob read errors, none when it is missing); it is
-# never dropped from the registry. Starts its own host (HS256 auth, filesystem store) and runs every cell
+# answers 503 `unavailable` with no `Retry-After` (its code is missing or damaged, which a retry cannot clear); it
+# is never dropped from the registry. Starts its own host (HS256 auth, filesystem store) and runs every cell
 # in-process and under process isolation (each worker restores the registry from the store on every request):
 #   (1) control: with every blob readable, another principal's get-at / bound get / obj.query / shape-at do not
 #       return an owner-only property, a listing filter on it matches nothing for them, and their write is refused;
 #   (2) blob file removed: the same readers still hide it (worker restore under isolation; a restarted server
 #       in-process), the anonymous data-plane GET hides it, the declaring verb answers 503 with no Retry-After,
 #       and a verb whose blob reads fine still runs;
-#   (3) blob bytes overwritten: the same, and the 503 carries `Retry-After: 1`;
+#   (3) blob bytes overwritten: the same, and the 503 carries no `Retry-After` either;
 #   (4) blob restored and the host restarted: the verb runs again and the declarations still apply.
 set -u
 
@@ -134,7 +134,7 @@ for ISO in ${FENCED_RECORD_ISOLATIONS:-off process}; do
   printf 'not the component' > "$BLOB"
   [ "$ISO" = off ] && start_host off
   readers "$ISO overwritten"
-  fenced "$ISO overwritten" "1"
+  fenced "$ISO overwritten" "-"
 
   say "isolation=$ISO: blob restored"
   cp "$RUN_DIR/blob.orig" "$BLOB"
