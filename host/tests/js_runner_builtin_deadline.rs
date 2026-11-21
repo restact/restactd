@@ -1363,3 +1363,18 @@ hot_cases! {
     regexp_replace_function_result_non_global_in_a_loop => "var big = 'x'.repeat(1 << 16); for (;;) { 'a'.replace(/a/, function () { return big; }); }";
     string_replace_function_result_in_a_loop => "var big = 'x'.repeat(1 << 16); for (;;) { 'a'.replace('a', function () { return big; }); }";
 }
+
+// Three native loops poll once per 32 and debit nothing after the loop, so a call under one chunk is never charged. Each cell
+// has a control one element (or result) past the chunk, which polls inside the call and stays under the ceiling: the call is
+// the same but for the tail, so the interpreter's own units in the loop do not explain the gap.
+hot_cases! {
+    spread_of_a_31_element_array_in_a_loop => "var a = new Array(31).fill(1); for (;;) { [...a]; }";
+    spread_of_a_32_element_array_in_a_loop => "var a = new Array(32).fill(1); for (;;) { [...a]; }";
+    control_spread_of_a_33_element_array_in_a_loop => "var a = new Array(33).fill(1); for (;;) { [...a]; }";
+    array_from_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (var j = 0; j < 31; j++) a[j] = j; for (;;) { Array.from(a); }";
+    control_array_from_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (var j = 0; j < 33; j++) a[j] = j; for (;;) { Array.from(a); }";
+    // 255-character replacements: shorter, the output loop's uncharged units are a smaller share of the call; 256 and longer, the
+    // copy earns the units. 31 results leave the whole output loop (31 x 8 units) without a poll or a debit.
+    regexp_replace_global_31_results_in_a_loop => "var s = 'a'.repeat(31), t = 'b'.repeat(255); for (;;) { s.replace(/a/g, t); }";
+    control_regexp_replace_global_33_results_in_a_loop => "var s = 'a'.repeat(33), t = 'b'.repeat(255); for (;;) { s.replace(/a/g, t); }";
+}
