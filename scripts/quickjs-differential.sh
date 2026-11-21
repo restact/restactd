@@ -26,29 +26,23 @@ echo "== patched runner"
 patched="$ROOT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
 cp "$patched" "$W/patched.wasm"
 
-# The pristine build is the same crate sources with the [patch] and exclude removed, so cargo takes rquickjs-sys
-# from the registry; the committed lock fixes every other version.
-echo "== pristine runner (rquickjs-sys from the registry)"
-mkdir -p "$W/p/examples"
-cp -R wit "$W/p/wit"
-mkdir "$W/p/examples/js-runner"
-cp -R examples/js-runner/src examples/js-runner/Cargo.lock "$W/p/examples/js-runner/"
-# rquickjs-core asks for a caret `rquickjs-sys`, so the exact pin from SOURCE goes in as a direct dependency, and the
-# resolved lock entry is checked against SOURCE's crate hash below.
-src() { sed -n "s/^$1=//p" examples/js-runner/quickjs/SOURCE | head -n1; }
-VERSION="$(src VERSION)"; SHA="$(src SHA256)"
-[ -n "$VERSION" ] && [ -n "$SHA" ] || { echo "quickjs-differential: SOURCE needs VERSION and SHA256" >&2; exit 1; }
-awk -v pin="rquickjs-sys = \"=$VERSION\"" '/^# The vendored rquickjs-sys/{skip=1} !skip{print} /^\[dependencies\]/{print pin}' \
-  examples/js-runner/Cargo.toml >"$W/p/examples/js-runner/Cargo.toml"
-printf '\n[workspace]\n' >>"$W/p/examples/js-runner/Cargo.toml"
-( cd "$W/p/examples/js-runner" && CARGO_TARGET_DIR="$W/p/target" cargo component build --release --target wasm32-wasip2 ) \
-  >"$W/pristine.log" 2>&1 || { tail -n 30 "$W/pristine.log" >&2; echo "quickjs-differential: the pristine build failed" >&2; exit 1; }
-blk="$(awk '/^name = "rquickjs-sys"$/{s=1;next} s&&/^(\[\[|$)/{exit} s{print}' "$W/p/examples/js-runner/Cargo.lock")"
-if ! printf '%s\n' "$blk" | grep -qx "version = \"$VERSION\"" || ! printf '%s\n' "$blk" | grep -qx "checksum = \"$SHA\""; then
-  echo "quickjs-differential: the pristine build did not resolve rquickjs-sys $VERSION with checksum $SHA (SOURCE); it is not the pinned crate" >&2
-  printf '%s\n' "$blk" >&2; exit 1
-fi
-pristine="$W/p/target/wasm32-wasip2/release/js_runner.wasm"
+# The baseline is built the way the runner is: the same layout (scripts/build-js-runner.sh, the manifest and lock, the
+# vendored crate path) with the series emptied, so the vendored tree is the pinned crate as published, and the same
+# path maps, run from the same relative directories. Fuel on a layout-sensitive row moves by over 1% with the length of
+# a build path that reaches the data segment, so a baseline built any other way would depend on where it is built.
+echo "== pristine runner (the vendored layout with an empty series)"
+P="$W/p"
+mkdir -p "$P/scripts" "$P/examples/js-runner/quickjs/patches"
+cp -R wit "$P/wit"
+cp scripts/build-js-runner.sh "$P/scripts/"
+[ -f release/versions.env ] && { mkdir -p "$P/release"; cp release/versions.env "$P/release/"; }
+cp -R examples/js-runner/src examples/js-runner/Cargo.toml examples/js-runner/Cargo.lock examples/js-runner/build.rs "$P/examples/js-runner/"
+{ cat examples/js-runner/quickjs/SOURCE; echo ALLOW_EMPTY_SERIES=1; } >"$P/examples/js-runner/quickjs/SOURCE"
+QUICKJS_VENDOR_DIR="$P/examples/js-runner/quickjs" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
+  >"$W/pristine-vendor.log" 2>&1 || { tail -n 30 "$W/pristine-vendor.log" >&2; echo "quickjs-differential: the pristine crate could not be vendored" >&2; exit 1; }
+( cd "$P" && env -u CARGO_TARGET_DIR ./scripts/build-js-runner.sh ) >"$W/pristine.log" 2>&1 \
+  || { tail -n 30 "$W/pristine.log" >&2; echo "quickjs-differential: the pristine build failed" >&2; exit 1; }
+pristine="$P/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
 [ -f "$pristine" ] || { echo "quickjs-differential: no pristine runner at $pristine" >&2; exit 1; }
 if cmp -s "$pristine" "$W/patched.wasm"; then
   echo "quickjs-differential: the pristine and the patched runner are byte-identical; the patches are not in the build" >&2; exit 1
