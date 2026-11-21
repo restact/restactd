@@ -199,7 +199,18 @@ run_against() {
   local label="$1"; shift
   say "Backend: $label"
   start_host "$label" "$@"
-  conf
+  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ] && [ -n "$FIX_COUNTER" ]; then
+    # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
+    # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
+    local out; out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-full.XXXXXX")"
+    conf >"$out" 2>&1
+    sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+    cat "$out"
+    grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    rm -f "$out"
+  else
+    conf
+  fi
   # The core profile (restact#811): the same host, only the checks whose defining document is the
   # core. Every result line is labelled `core §...`, none names an extension check, and the run
   # passes. Skipped on the coupled-binding legs, which pin RESTACT_CONFORMANCE_ONLY.
