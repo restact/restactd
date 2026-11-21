@@ -131,8 +131,8 @@ if [ "$RC" -ne 0 ]; then
   printf '\n%d passed, %d failed (the base generate failed, nothing below can run)\n' "$pass" "$fail"; exit 1
 fi
 LOG="$O/calls.log"
-want_calls() { # DESC REGEX
-  if grep -qE -- "$2" "$LOG"; then ok "$1"; else bad "$1" "no logged call matches /$2/"; fi
+want_calls() { # DESC REGEX : against the current run's log ($O changes with every clone)
+  if grep -qE -- "$2" "$O/calls.log"; then ok "$1"; else bad "$1" "no logged call matches /$2/"; fi
 }
 want_calls "the stub cargo-about ran, frozen, JSON, with deny's threshold" '^about generate .*--frozen'
 want_calls "cargo-about is asked for JSON" '^about generate .*--format json'

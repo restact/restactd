@@ -175,6 +175,22 @@ deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner 
 	cargo deny --manifest-path $(WR_MANIFEST) --target wasm32-wasip2 --config deny.toml check
 	cargo deny --manifest-path $(WR_HARNESS_MANIFEST) --config deny.toml check
 
+# Third-party licence notices: one generated file per shipped artifact under release/notices (scripts/release/notices.sh).
+NOTICE_TARGETS := x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
+TARGET ?= $(shell rustc -vV | sed -n 's/^host: //p')
+
+.PHONY: notices check-notices notices-fingerprint-check notices-graph-check notices-verify
+notices: ## Regenerate release/notices from the locked dependency graphs (needs cargo-about 0.9.3 and a registry); run it after a Cargo.lock, deny.toml or release-feature change
+	./scripts/release/notices.sh --generate
+check-notices: ## Guard (offline, no cargo): release/notices holds the expected files, matches notices.lock, and agrees with the release scripts, Cargo.lock and the toolchain pins
+	./scripts/release/notices.sh --check
+notices-fingerprint-check: ## The pull request gate: each graph's licence expressions and licence files still match release/notices/fingerprint.txt (cargo fetch + metadata, no cargo-about); TARGET=<triple> for one target
+	@set -e; for t in $(if $(filter command line environment,$(origin TARGET)),$(TARGET),$(NOTICE_TARGETS)); do ./scripts/release/notices.sh --fingerprint-check --target "$$t"; done
+notices-graph-check: ## Every crate the TARGET graphs build (default: this host's triple) is in the committed notices index (cargo tree only)
+	./scripts/release/notices.sh --graph-check --target $(TARGET)
+notices-verify: ## Regenerate the notices into a temp directory and byte-compare with release/notices (needs cargo-about 0.9.3)
+	./scripts/release/notices.sh --verify
+
 .PHONY: secrets-scan
 secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
 	@gl="$$(mise which gitleaks 2>/dev/null || command -v gitleaks)" || { echo "secrets-scan: gitleaks not found -- run 'mise install' (pinned in mise.toml)"; exit 1; }; \
@@ -357,7 +373,7 @@ workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck o
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
-STATIC_GATES += check-deny-legs
+STATIC_GATES += check-deny-legs check-notices
 .PHONY: check-deny-legs
 check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
 	bash scripts/ci/test-deny-legs.sh
@@ -463,7 +479,7 @@ clippy-guests: clippy-wasm-runner
 ci: test-wasm-runner
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

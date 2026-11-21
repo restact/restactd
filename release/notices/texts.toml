@@ -1,0 +1,162 @@
+# Licence texts the generator cannot get from cargo-about, and the toolchain section. Every crate entry names the exact
+# version it covers; check-notices fails when Cargo.lock moves off it, so a bump renews the entry. Upstream files were
+# fetched once from GitHub raw at the recorded commit.
+
+# rquickjs-core ships no licence file; rquickjs, from the same repository and commit (d7ef5eeae702), ships LICENSE and
+# its text equals upstream's LICENSE. The sha256 is of the text cargo-about reports for rquickjs.
+[[text]]
+crate = "rquickjs-core"
+version = "0.14.0"
+alias = "rquickjs@0.14.0"
+sha256 = "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70"
+
+# ittapi is "GPL-2.0-only OR BSD-3-Clause" and ships no text; Intel's BSD-3-Clause file from ittapi-sys (the same
+# upstream) covers it. We take the BSD-3-Clause side (the one deny.toml allows), and the output says so.
+[[text]]
+crate = "ittapi"
+version = "0.4.0"
+alias = "ittapi-sys@0.4.0"
+sha256 = "cf48cdd9ed87c2031b68fb1b9f4cfb55d00dcf815b21a30bf8304aa1e5e6f76a"
+elected = "BSD-3-Clause"
+
+[[text]]
+crate = "monty"
+version = "1.4.0"
+file = "texts/monty-LICENSE.txt"
+sha256 = "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd"
+repo = "https://github.com/pydantic/monty"
+commit = "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
+path = "LICENSE"
+
+[[text]]
+crate = "monty-alloc"
+version = "1.4.0"
+file = "texts/monty-LICENSE.txt"
+sha256 = "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd"
+repo = "https://github.com/pydantic/monty"
+commit = "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
+path = "LICENSE"
+
+[[text]]
+crate = "monty-macros"
+version = "1.4.0"
+file = "texts/monty-LICENSE.txt"
+sha256 = "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd"
+repo = "https://github.com/pydantic/monty"
+commit = "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
+path = "LICENSE"
+
+[[text]]
+crate = "monty-types"
+version = "1.4.0"
+file = "texts/monty-LICENSE.txt"
+sha256 = "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd"
+repo = "https://github.com/pydantic/monty"
+commit = "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
+path = "LICENSE"
+
+[[text]]
+crate = "ruff_python_ast"
+version = "0.0.14"
+file = "texts/ruff-LICENSE.txt"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+repo = "https://github.com/astral-sh/ruff"
+commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
+path = "LICENSE"
+
+[[text]]
+crate = "ruff_python_codegen"
+version = "0.0.14"
+file = "texts/ruff-LICENSE.txt"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+repo = "https://github.com/astral-sh/ruff"
+commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
+path = "LICENSE"
+
+[[text]]
+crate = "ruff_python_literal"
+version = "0.0.14"
+file = "texts/ruff-LICENSE.txt"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+repo = "https://github.com/astral-sh/ruff"
+commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
+path = "LICENSE"
+
+[[text]]
+crate = "ruff_python_parser"
+version = "0.0.14"
+file = "texts/ruff-LICENSE.txt"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+repo = "https://github.com/astral-sh/ruff"
+commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
+path = "LICENSE"
+
+[[text]]
+crate = "ruff_python_stdlib"
+version = "0.0.14"
+file = "texts/ruff-LICENSE.txt"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+repo = "https://github.com/astral-sh/ruff"
+commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
+path = "LICENSE"
+
+[[text]]
+crate = "ruff_python_trivia"
+version = "0.0.14"
+file = "texts/ruff-LICENSE.txt"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+repo = "https://github.com/astral-sh/ruff"
+commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
+path = "LICENSE"
+
+[[text]]
+crate = "ruff_source_file"
+version = "0.0.14"
+file = "texts/ruff-LICENSE.txt"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+repo = "https://github.com/astral-sh/ruff"
+commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
+path = "LICENSE"
+
+[[text]]
+crate = "ruff_text_size"
+version = "0.0.14"
+file = "texts/ruff-LICENSE.txt"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+repo = "https://github.com/astral-sh/ruff"
+commit = "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
+path = "LICENSE"
+
+# Code that is in no Cargo.lock. The Rust standard library is in every binary, version-tied to rust-toolchain.toml. The
+# runners also carry wasi-libc and compiler-rt from the WASI SDK pinned in release/versions.env; the SDK tarball ships no
+# licence files, so the texts come from the source commits of its submodules (wasi-sdk-24: wasi-libc b9ef79d7dbd4,
+# llvm-project 26a1d6601d72). check-notices fails when either version moves until the texts are renewed.
+[toolchain]
+rust = "1.99.1"
+wasi-sdk = "24.0"
+
+[[toolchain.component]]
+name = "Rust standard library (std, core, alloc)"
+license = "MIT OR Apache-2.0"
+tie = "rust"
+file = "texts/rust-std.txt"
+sha256 = "f0b4419aad1fe19c69686178214fe44da42206a52d18153e68b4ae3df860126c"
+source = "https://github.com/rust-lang/rust/tree/1.99.1: COPYRIGHT, LICENSE-MIT, LICENSE-APACHE"
+
+[[toolchain.component]]
+name = "wasi-libc (WASI SDK)"
+license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+tie = "wasi-sdk"
+runners = true
+file = "texts/wasi-libc.txt"
+sha256 = "c5ddad0671841fd65f41434e619ddc11c1f22785f539c41c52cef9ccb24a6f96"
+source = "https://github.com/WebAssembly/wasi-libc/tree/b9ef79d7dbd47c6c5bafdae760823467c2f60b70: LICENSE, LICENSE-APACHE-LLVM, LICENSE-APACHE, LICENSE-MIT, libc-bottom-half/cloudlibc/LICENSE, libc-top-half/musl/COPYRIGHT"
+
+[[toolchain.component]]
+name = "compiler-rt (WASI SDK)"
+license = "Apache-2.0 WITH LLVM-exception"
+tie = "wasi-sdk"
+runners = true
+file = "texts/compiler-rt.txt"
+sha256 = "ee614ec3f6ef6444edc8a10de625e64d18d3fb025800c6a72919430be04f816a"
+source = "https://github.com/llvm/llvm-project/tree/26a1d6601d727a96f4301d0d8647b5a42760ae0c: compiler-rt/LICENSE.TXT"
