@@ -62,7 +62,7 @@ restactd                                 # serves http://127.0.0.1:8080
 
 Data stays in memory until you set `RESTACT_DATA_DIR`, for example `RESTACT_DATA_DIR=$PWD/data restactd`.
 
-Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md` and `LICENSE`. The host archives hold:
+Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md`, `LICENSE` and `THIRD-PARTY-LICENSES.txt`. The last lists the third-party crates that archive contains with their licences and licence texts. The host archives hold:
 
 ```text
 restactd-v0.1.0-x86_64-unknown-linux-gnu/
@@ -72,7 +72,7 @@ restactd-v0.1.0-x86_64-unknown-linux-gnu/
   share/restactd/runners/SHA256SUMS
 ```
 
-The runners tarball unpacks to the same `share/restactd/runners/` layout, with one more directory for hosts that embed the wasm-runner (restactd itself does not load it):
+The runners tarball unpacks to the same `share/restactd/runners/` layout, beside `LICENSE` and its own `THIRD-PARTY-LICENSES.txt`, with one more directory for hosts that embed the wasm-runner (restactd itself does not load it):
 
 ```text
 share/restactd/runners/js_runner.wasm
@@ -125,6 +125,8 @@ For production, pin the image by digest rather than by tag. The digests are list
 docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
 docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/stackumi/restactd@sha256:<digest>
 ```
+
+Each image carries its third-party notices at `/usr/local/share/doc/restactd/THIRD-PARTY-LICENSES.txt`.
 
 The attestation check also works on an image: `gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
 
