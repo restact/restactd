@@ -4656,13 +4656,14 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             if r1.body.contains("RAN_OK") {
                 return Err(format!("the verb completed: {}", truncate(&r1.body)));
             }
-            status(&deploy(setter)?, 201)?;
+            // The next three deploys replace the verb on `route`, so a server may answer 200.
+            deploy_replaced(&deploy(setter)?).map_err(|e| format!("deploying the {lang} setter: {e}"))?;
             vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a response setter: {e}"))?;
             // A catch does not save the invocation.
-            status(&deploy(caught)?, 201)?;
+            deploy_replaced(&deploy(caught)?).map_err(|e| format!("deploying the {lang} catcher: {e}"))?;
             vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a caught request.method(): {e}"))?;
             // Control: the same verb without a call answers.
-            status(&deploy(control)?, 201)?;
+            deploy_replaced(&deploy(control)?).map_err(|e| format!("deploying the {lang} control: {e}"))?;
             status(&run()?, 200).map_err(|e| format!("{lang} control: {e}"))?;
             // A trap ends only the trapping verb's invocation: a verb that composes the trapping one gets `trap`
             // back as an error it may catch, and answers. Needs `composition`.
@@ -4679,7 +4680,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
                 format!("def invoke(i):\n    try:\n        compose('{kid}', '')\n    except Exception as e:\n        m = str(e)\n        parts = m.split(chr(1))\n        return 'CAUGHT:' + (parts[2] if m.startswith(chr(1) + 'restact-host-error' + chr(1)) and len(parts) > 2 else 'none')\n    return 'RAN_OK'\n")
             };
             let r = c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&calls={kid}&wall_ms=30000"), &hs, Some(caller_src.as_bytes()))?;
-            status(&r, 201).map_err(|e| format!("deploying the {lang} caller: {e}"))?;
+            // The caller replaces the control on `route`.
+            deploy_replaced(&r).map_err(|e| format!("deploying the {lang} caller: {e}"))?;
             let r = run()?;
             status(&r, 200).map_err(|e| format!("{lang} a caller that catches its callee's trap: {e}"))?;
             if !r.body.contains("CAUGHT:trap") || r.body.contains("RAN_OK") {
@@ -7236,8 +7238,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     // A write under the hook's pattern does not run the paused hook.
                     stored(&c.send("PUT", "/v1/confrw2/c1", &a_json, Some(br#"{"k":"v"}"#))?)?;
                     status(&c.send("GET", "/v1/confrw2hits/h", &a_only, None)?, 404)?;
-                    // Alice redeploying the hook's code resumes it.
-                    status(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript&wall_ms=30000", &ha, Some(hook))?, 201)?;
+                    // Alice redeploying the hook's code resumes it; the hook is already on the route.
+                    deploy_replaced(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript&wall_ms=30000", &ha, Some(hook))?)?;
                     let hk = c.send("GET", "/v1/confrw2/%7Bid%7D:onCreate/meta", &a_only, None)?;
                     status(&hk, 200)?;
                     if hk.body.contains("paused") {
@@ -8723,20 +8725,18 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     })?;
                     let (g, dt, _v) =
                         grant_and_exchange(c, &reap, &gh, "bob", bh, r#","read_only":false"#)?;
-                    status(&deploy(c, &dt, "dgrr:act", "", ver("two").as_bytes())?, 201)?;
+                    // Versions two and three replace the verb deployed above.
+                    deploy_replaced(&deploy(c, &dt, "dgrr:act", "", ver("two").as_bytes())?)?;
                     if meta_bound_via(c, ah, "dgrr:act")?.is_some() {
                         return Err("version 2 is an ordinary verb: no stamp".into());
                     }
-                    status(
-                        &deploy(
-                            c,
-                            ah,
-                            "dgrr:act",
-                            "&runs_as=owner&exec=public",
-                            ver("three").as_bytes(),
-                        )?,
-                        201,
-                    )?;
+                    deploy_replaced(&deploy(
+                        c,
+                        ah,
+                        "dgrr:act",
+                        "&runs_as=owner&exec=public",
+                        ver("three").as_bytes(),
+                    )?)?;
                     let hist = c.anonymous().send(
                         "GET",
                         "/v1/dgrr:act/history",
@@ -9103,8 +9103,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 )?)?;
                 is_delegation_bound(&any(c).send("POST", "/v1/dgro:act", &hs, Some(b"x"))?)?;
                 if has_hist {
-                    // A second version so there is something to roll back to.
-                    status(&deploy_kind(c, ah, "dgro:act", "action", "&exec=public", PLAIN_SRC_RO2)?, 201)?;
+                    // A second version so there is something to roll back to; it replaces the first.
+                    deploy_replaced(&deploy_kind(c, ah, "dgro:act", "action", "&exec=public", PLAIN_SRC_RO2)?)?;
                     let hist = any(c).send("GET", "/v1/dgro:act/history", &[("authorization", ah)], None)?;
                     status(&hist, 200)?;
                     let sha = json_of(&hist)["history"][0]["sha256"].as_str().ok_or("no rollback target")?.to_string();
@@ -9248,7 +9248,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 // The history entry of a delegated deploy: deployedVia = bob, no grant id.
                 status(&deploy_kind(c, &dt, "dgtr:act", "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
                 // A second delegated deploy, so the first version lands in the history.
-                status(&deploy_kind(c, &dt, "dgtr:act", "action", "&exec=public", PLAIN_SRC_RO2)?, 201)?;
+                deploy_replaced(&deploy_kind(c, &dt, "dgtr:act", "action", "&exec=public", PLAIN_SRC_RO2)?)?;
                 let hist = any(c).send("GET", "/v1/dgtr:act/history", &[("authorization", ah)], None)?;
                 status(&hist, 200)?;
                 if json_of(&hist)["history"][0]["deployedVia"] != "bob" || hist.body.contains(&g) {
