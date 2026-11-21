@@ -3399,7 +3399,7 @@ static no_inline int hash_string_rope_work(JSContext *ctx, JSValueConst val, uin
     }
 }
 
-/* hash_string_rope, counting the leaves it visits. */
+/* The hash of a rope, counting the leaves it visits. */
 static uint32_t hash_string_rope_leaves(JSValueConst val, uint32_t h, int64_t *pleaves)
 {
     if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
@@ -55101,18 +55101,6 @@ static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key)
     return safe_const(map_normalize_key(ctx, unsafe_unconst(key)));
 }
 
-/* XXX: better hash ? */
-static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
-{
-    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
-        return hash_string(JS_VALUE_GET_STRING(val), h);
-    } else {
-        JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
-        h = hash_string_rope(r->left, h);
-        return hash_string_rope(r->right, h);
-    }
-}
-
 /* A double with a short mantissa has a zero low word, so the words are folded and multiplied, and the high half of
    the product is the hash: it carries every bit down to the bucket bits. The seed stays out of the mix: chain
    lengths, and so fuel, must not vary from run to run. */
@@ -55122,25 +55110,27 @@ static inline uint32_t map_mix_float64(uint64_t x)
     return (uint32_t)((x * 0x9E3779B97F4A7C15ULL) >> 32);
 }
 
-/* A key map_key_costly names is hashed by map_hash_key_charged, never here. */
-static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
+/* The hash of a key that earns no charge. A key that does (a string of more than JS_POLL_HASH_FREE characters, a rope or
+   a BigInt) sets *costly and is hashed by map_hash_key_charged: one dispatch on the tag serves both. */
+static inline uint32_t map_hash_key(JSContext *ctx, JSValueConst key, bool *costly)
 {
     uint32_t tag = JS_VALUE_GET_NORM_TAG(key);
     uint32_t h;
     double d;
     JSFloat64Union u;
-    JSBigInt *r;
 
     switch(tag) {
     case JS_TAG_BOOL:
         h = JS_VALUE_GET_INT(key);
         break;
     case JS_TAG_STRING:
+        if (unlikely(JS_VALUE_GET_STRING(key)->len > JS_POLL_HASH_FREE))
+            goto costly_key;
         h = hash_string(JS_VALUE_GET_STRING(key), 0);
         break;
     case JS_TAG_STRING_ROPE:
-        h = hash_string_rope(key, 0);
-        break;
+    case JS_TAG_BIG_INT:
+        goto costly_key;
     case JS_TAG_OBJECT:
     case JS_TAG_SYMBOL:
         h = (uintptr_t)JS_VALUE_GET_PTR(key) * 3163;
@@ -55151,10 +55141,6 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
     case JS_TAG_SHORT_BIG_INT:
         d = JS_VALUE_GET_SHORT_BIG_INT(key);
         goto hash_float64;
-    case JS_TAG_BIG_INT:
-        r = JS_VALUE_GET_PTR(key);
-        h = hash_string8((void *)r->tab, r->len * sizeof(*r->tab), 0);
-        break;
     case JS_TAG_FLOAT64:
         d = JS_VALUE_GET_FLOAT64(key);
         /* normalize the NaN */
@@ -55168,6 +55154,9 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
         break;
     }
     return h ^ ctx->hash_seed ^ hash32(tag);
+costly_key:
+    *costly = true;
+    return 0;
 }
 
 #define JS_MAP_FIND_STOPPED ((JSMapRecord *)(uintptr_t)1)
@@ -55204,30 +55193,18 @@ static no_inline int map_hash_key_charged(JSContext *ctx, JSValueConst key, uint
     return 0;
 }
 
-/* Whether hashing `key` earns a charge: a string of more than JS_POLL_HASH_FREE characters, a rope (always longer) or a
-   BigInt. */
-static inline bool map_key_costly(JSValueConst key)
-{
-    uint32_t tag = JS_VALUE_GET_NORM_TAG(key);
-
-    if (tag == JS_TAG_STRING)
-        return JS_VALUE_GET_STRING(key)->len > JS_POLL_HASH_FREE;
-    return tag == JS_TAG_STRING_ROPE || tag == JS_TAG_BIG_INT;
-}
-
 /* map_hash_key, with the charge of a costly key; nonzero means the handler stopped it. */
 static inline int map_hash_key_poll(JSContext *ctx, JSValueConst key, uint32_t *ph)
 {
     uint32_t h;
-    int stopped;
+    bool costly = false;
 
-    if (unlikely(map_key_costly(key))) {
-        stopped = map_hash_key_charged(ctx, key, &h);
-        if (!stopped)
-            *ph = h;
-        return stopped;
+    h = map_hash_key(ctx, key, &costly);
+    if (unlikely(costly)) {
+        if (map_hash_key_charged(ctx, key, &h))
+            return -1;
     }
-    *ph = map_hash_key(ctx, key);
+    *ph = h;
     return 0;
 }
 
@@ -55241,9 +55218,21 @@ static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
     struct list_head *el;
     JSMapRecord *mr;
     uint32_t h;
-    if (unlikely(map_key_costly(key)))
-        return map_find_record_charged(ctx, s, key);
-    h = map_hash_key(ctx, key) & (s->hash_size - 1);
+    bool costly = false;
+
+    /* a short string, the common key of `has`, skips the dispatch: the same hash as map_hash_key */
+    if (JS_VALUE_GET_NORM_TAG(key) == JS_TAG_STRING) {
+        JSString *p = JS_VALUE_GET_STRING(key);
+
+        if (unlikely(p->len > JS_POLL_HASH_FREE))
+            return map_find_record_charged(ctx, s, key);
+        h = hash_string(p, 0) ^ ctx->hash_seed ^ hash32(JS_TAG_STRING);
+    } else {
+        h = map_hash_key(ctx, key, &costly);
+        if (unlikely(costly))
+            return map_find_record_charged(ctx, s, key);
+    }
+    h &= s->hash_size - 1;
     list_for_each(el, &s->hash_table[h]) {
         mr = list_entry(el, JSMapRecord, hash_link);
         if (js_same_value_zero(ctx, mr->key, key))
@@ -55274,7 +55263,7 @@ static no_inline JSMapRecord *map_find_record_charged(JSContext *ctx, JSMapState
     uint32_t h;
 
     if (JS_VALUE_GET_NORM_TAG(key) == JS_TAG_STRING && JS_VALUE_GET_STRING(key)->len < JS_POLL_HASH_CHUNK) {
-        h = map_hash_key(ctx, key);
+        h = hash_string(JS_VALUE_GET_STRING(key), 0) ^ ctx->hash_seed ^ hash32(JS_TAG_STRING);
         js_interrupt_debit_small(ctx, ((int64_t)JS_VALUE_GET_STRING(key)->len * JS_POLL_FUEL_HASH +
                                        JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT);
     } else if (map_hash_key_charged(ctx, key, &h)) {
