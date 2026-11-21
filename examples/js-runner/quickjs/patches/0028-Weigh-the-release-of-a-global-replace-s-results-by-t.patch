@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sat, 21 Nov 2026 10:00:00 -0600
+Subject: [PATCH] Weigh the release of a global replace's results by their
+ captures
+
+A global replace holds every match until the output is built and then
+frees them from the end, and that loop was charged 4 units a result
+whatever the result held. A result with 254 captures frees 254 strings
+beside its array (100 to 300 fuel each, 150 measured), about 38,000 fuel
+for a charge of 3,200, so 1,000 such matches ran 38.5M fuel between two
+reads of the handler: 40.1M with a function replacer.
+
+Each result is now weighed at 4 units plus 1 for every capture beyond the
+match, counted from the count of its fast array, which reads no script. A
+result that is not a fast array, or whose array something else also holds
+(a custom exec may return one array many times, and only the last release
+frees its captures), keeps the flat 4. An undefined capture frees nothing
+but is charged the same unit as a string. The weight is gathered and the
+handler polled when it reaches a chunk's worth (32 results at 4 units),
+and the remainder is debited after the loop as before. One unit a capture
+is more than the 150 fuel it costs, as coarse as whole units go, and a
+tick of it is 1.5M fuel against the 500k floor.
+
+The sum is kept in an int64 and never exceeds a chunk plus one result's
+4 + (2^32 - 2) units, and the charge clamps to one tick, so it cannot go
+negative or overflow the counter however many captures a custom exec says.
+A garbage-collection pass while the results are live is a separate stretch
+that this does not charge (#1473). No result changes.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 32 +++++++++++++++++++++++---------
+ 1 file changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index b952554..8304672 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8959,7 +8959,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
+ #define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
+ #define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
+-#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built */
++#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built, its array and its match */
++#define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match of a result only the output holds: a string freed (100 to 300 fuel, measured 150); an undefined one costs less and is charged the same */
+ #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
+ #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
+ #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
+@@ -51954,7 +51955,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+     ValueBuffer v_b, *results = &v_b;
+     int nextSourcePosition, n, j, functionalReplace, is_global, fullUnicode;
+     uint32_t nCaptures;
+-    int64_t position;
++    int64_t position, release;
+ 
+     if (!JS_IsObject(rx))
+         return JS_ThrowTypeErrorNotAnObject(ctx);
+@@ -52123,14 +52124,27 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
+         }
+     }
+-    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released at a weight per result, not per capture */
+-    for(j = 0; results->len > 0; j++) {
+-        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
+-            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))
+-            goto exception;
+-        JS_FreeValue(ctx, results->arr[--results->len]); /* from the end, as value_buffer_free does */
++    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at 4 units plus 1 for
++       every capture its array holds beyond the match, counted from the array's count with no script run. Only a result nothing
++       else references frees its captures here (a custom exec may return one array many times), and an undefined capture is
++       charged the same unit as a string */
++    for(release = 0; results->len > 0; ) {
++        JSValue last;
++        if (release >= JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS) {
++            if (js_poll_interrupts_n(ctx, release))
++                goto exception;
++            release = 0;
++        }
++        last = results->arr[--results->len]; /* from the end, as value_buffer_free does */
++        release += JS_POLL_RELEASE_UNITS;
++        if (JS_VALUE_GET_TAG(last) == JS_TAG_OBJECT) {
++            JSObject *po = JS_VALUE_GET_OBJ(last);
++            if (po->class_id == JS_CLASS_ARRAY && po->fast_array && JS_REF_COUNT(po) == 1 && po->u.array.count > 1)
++                release += (int64_t)(po->u.array.count - 1) * JS_POLL_RELEASE_CAPTURE_UNITS;
++        }
++        JS_FreeValue(ctx, last);
+     }
+-    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_RELEASE_UNITS);
++    js_interrupt_debit(ctx, release);
+     string_buffer_concat(b, sp, nextSourcePosition, sp->len);
+     res = string_buffer_end(b);
+     goto done1;
+-- 
+2.56.0
+

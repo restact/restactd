@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sat, 21 Nov 2026 10:10:00 -0600
+Subject: [PATCH] Charge the copy of a replacement into a replace's output
+
+The output of replace is built by appending each replacement to a string
+buffer, and that append was uncharged: a replacement is as long as the
+heap allows, and a function replacer's result is not bounded by the
+pattern, so each match copied up to a heap's worth between two reads of the
+handler (34M to 1,096M fuel across the narrow, wide and wide-into-narrow
+shapes), through the regexp path and the string-pattern path alike.
+
+string_buffer_concat_value_poll appends a string with
+string_buffer_concat_poll's charge (chunks of 16,384 characters, one unit
+for 64 narrow or 8 wide characters), so the copy is polled as it goes. A
+replacement of fewer than 8 characters, under a unit in either width, is
+appended as before, so the common case adds one test. A replacement is
+always a flat string here: JS_ToStringFree linearizes a rope result, and
+GetSubstitution builds a flat one. The string pattern's replacement is
+freed here whether the append succeeded or not.
+
+The call leaves its loop only when the handler stopped the script, told
+apart from another error as js_json_rawJSON does. A copy that fails for
+length or memory has latched its error in the buffer, and the call goes on
+to string_buffer_end as unpatched, replacer calls included.
+
+The charge of a chunk is at most 16,384 / 8 = 2,048 units, so a 1 MiB
+wide replacement is 131,072 units over 64 chunks and a 2^30-character one
+cannot overflow the counter. No result changes.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 33 +++++++++++++++++++++++++++++++--
+ 1 file changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 8304672..dd829a6 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -48766,6 +48766,19 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
+     return js_buffer_append_big(ctx, b, p, from, to);
+ }
+ 
++static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSString *p);
++
++/* Append the string p to b as string_buffer_concat_value does, with the charge of a copy: fewer than 8 characters are
++   under a unit in either width and are appended as they were. Returns 0, or -1 if the handler stopped the script. */
++static inline __attribute__((always_inline)) int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSString *p)
++{
++    if (likely(p->len < (1 << JS_POLL_WIDE_CHARS_SHIFT))) {
++        string_buffer_concat(b, p, 0, p->len);
++        return 0;
++    }
++    return string_buffer_concat_value_poll_long(ctx, b, p);
++}
++
+ /* The first position of c in p[from, to) like string_indexof_char_to, a window at a time when it is long: -1 if none,
+    -2 if interrupted. */
+ static no_inline int js_find_char_big(JSContext *ctx, JSString *p, int c, int from, int to)
+@@ -49052,7 +49065,11 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
+             goto exception;
+ 
+         string_buffer_concat(b, sp, endOfLastMatch, pos);
+-        string_buffer_concat_value_free(b, repl_str);
++        if (string_buffer_concat_value_poll(ctx, b, JS_VALUE_GET_STRING(repl_str))) {
++            JS_FreeValue(ctx, repl_str);
++            goto exception;
++        }
++        JS_FreeValue(ctx, repl_str);
+         endOfLastMatch = pos + searchp->len;
+         is_first = false;
+         if (!is_replaceAll)
+@@ -49318,6 +49335,17 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
+     return js_poll_debited(ctx) ? -1 : 0;
+ }
+ 
++/* The rest of string_buffer_concat_value_poll: a replacement is as long as the heap allows, and each result of a
++   replace copies one, charged as string_buffer_concat_poll charges it. A copy that fails for length or memory has
++   latched its error in b, which ends the call at string_buffer_end as unpatched, so only an interrupt is returned
++   here, told apart as js_json_rawJSON does. Returns 0, or -1 if the handler stopped the script. */
++static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSString *p)
++{
++    if (string_buffer_concat_poll(ctx, b, p, p->len) && JS_IsUncatchableError(ctx->rt->current_exception))
++        return -1;
++    return 0;
++}
++
+ /* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per copy of the characters
+    string_buffer_copy_units counts, charged after each chunk, which holds as many copies as fit
+    JS_INTERRUPT_POLL_INTERVAL units. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
+@@ -52120,7 +52148,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+             goto exception;
+         if (position >= nextSourcePosition) {
+             string_buffer_concat(b, sp, nextSourcePosition, position);
+-            string_buffer_concat_value(b, rep_str);
++            if (string_buffer_concat_value_poll(ctx, b, JS_VALUE_GET_STRING(rep_str)))
++                goto exception;
+             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
+         }
+     }
+-- 
+2.56.0
+

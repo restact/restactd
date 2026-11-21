@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Tue, 17 Nov 2026 20:41:45 -0600
+Subject: [PATCH] Poll for interrupts in Array concat and flat over an
+ array-like
+
+concat of an array-like that claims 2**53-1 elements (Symbol.isConcatSpreadable
+with a length), and flat of one, loop natively over that length and never reached
+the interrupt handler: the first read of the clock came when the call ran out of
+fuel (1.4G fuel in one gap). An element costs 420 to 450 fuel on wasm32-wasip2,
+present or not.
+
+Backport of the concat and flat hunks of quickjs-ng/quickjs#1756 (head
+95c68fb9b28eaa73c173cdba5530dce32dee29c8), which patch 0004 left out, as they
+apply to 0fdea21f: the poll in js_array_concat's spreadable-object loop and in
+JS_FlattenIntoArray's element loop, taken at the head of an iteration where
+the loops' invariants hold, an exception taking the function's existing exit.
+Deviation: like the generic loops 0006 weighted, each polls once per
+JS_POLL_GENERIC_CHUNK iterations and charges the chunk in JS_POLL_PROP_OP_UNITS
+an element, and the iterations of the last chunk are debited at the loop's end,
+so a loop of calls over short array-likes is charged too.
+
+Upstream: backport of https://github.com/quickjs-ng/quickjs/pull/1756 @ 95c68fb9b28eaa73c173cdba5530dce32dee29c8
+License: MIT
+---
+ quickjs.c | 96 +++++++++++++++++++++++++++++++------------------------
+ 1 file changed, 54 insertions(+), 42 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index a650cad..70bf606 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -44012,16 +44012,22 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
+                 JS_ThrowTypeError(ctx, "Array loo long");
+                 goto exception;
+             }
+-            for (k = 0; k < len; k++, n++) {
+-                res = JS_TryGetPropertyInt64(ctx, e, k, &val);
+-                if (res < 0)
++            for (k = 0; k < len; ) {
++                int64_t stop = min_int64(len, k + JS_POLL_GENERIC_CHUNK);
++                if (k != 0 && js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_PROP_OP_UNITS))
+                     goto exception;
+-                if (res) {
+-                    if (JS_DefinePropertyValueInt64(ctx, arr, n, val,
+-                                                    JS_PROP_C_W_E | JS_PROP_THROW) < 0)
++                for (; k < stop; k++, n++) {
++                    res = JS_TryGetPropertyInt64(ctx, e, k, &val);
++                    if (res < 0)
+                         goto exception;
++                    if (res) {
++                        if (JS_DefinePropertyValueInt64(ctx, arr, n, val,
++                                                        JS_PROP_C_W_E | JS_PROP_THROW) < 0)
++                            goto exception;
++                    }
+                 }
+             }
++            js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_PROP_OP_UNITS);
+         } else {
+             if (n >= MAX_SAFE_INTEGER) {
+                 JS_ThrowTypeError(ctx, "Array loo long");
+@@ -45262,48 +45268,54 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
+         return -1;
+     }
+ 
+-    for (sourceIndex = 0; sourceIndex < sourceLen; sourceIndex++) {
+-        present = JS_TryGetPropertyInt64(ctx, source, sourceIndex, &element);
+-        if (present < 0)
++    for (sourceIndex = 0; sourceIndex < sourceLen; ) {
++        int64_t stop = min_int64(sourceLen, sourceIndex + JS_POLL_GENERIC_CHUNK);
++        if (sourceIndex != 0 && js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_PROP_OP_UNITS))
+             return -1;
+-        if (!present)
+-            continue;
+-        if (!JS_IsUndefined(mapperFunction)) {
+-            JSValue index = js_int64(sourceIndex);
+-            JSValueConst args[3] = { element, index, source };
+-            JSValue ret = JS_Call(ctx, mapperFunction, thisArg, 3, args);
+-            JS_FreeValue(ctx, element);
+-            JS_FreeValue(ctx, index);
+-            if (JS_IsException(ret))
++        for (; sourceIndex < stop; sourceIndex++) {
++            present = JS_TryGetPropertyInt64(ctx, source, sourceIndex, &element);
++            if (present < 0)
+                 return -1;
+-            element = ret;
+-        }
+-        if (depth > 0) {
+-            is_array = js_is_array(ctx, element);
+-            if (is_array < 0)
+-                goto fail;
+-            if (is_array) {
+-                if (js_get_length64(ctx, &elementLen, element) < 0)
+-                    goto fail;
+-                targetIndex = JS_FlattenIntoArray(ctx, target, element,
+-                                                  elementLen, targetIndex,
+-                                                  depth - 1,
+-                                                  JS_UNDEFINED, JS_UNDEFINED);
+-                if (targetIndex < 0)
+-                    goto fail;
+-                JS_FreeValue(ctx, element);
++            if (!present)
+                 continue;
++            if (!JS_IsUndefined(mapperFunction)) {
++                JSValue index = js_int64(sourceIndex);
++                JSValueConst args[3] = { element, index, source };
++                JSValue ret = JS_Call(ctx, mapperFunction, thisArg, 3, args);
++                JS_FreeValue(ctx, element);
++                JS_FreeValue(ctx, index);
++                if (JS_IsException(ret))
++                    return -1;
++                element = ret;
+             }
++            if (depth > 0) {
++                is_array = js_is_array(ctx, element);
++                if (is_array < 0)
++                    goto fail;
++                if (is_array) {
++                    if (js_get_length64(ctx, &elementLen, element) < 0)
++                        goto fail;
++                    targetIndex = JS_FlattenIntoArray(ctx, target, element,
++                                                      elementLen, targetIndex,
++                                                      depth - 1,
++                                                      JS_UNDEFINED, JS_UNDEFINED);
++                    if (targetIndex < 0)
++                        goto fail;
++                    JS_FreeValue(ctx, element);
++                    continue;
++                }
++            }
++            if (targetIndex >= MAX_SAFE_INTEGER) {
++                JS_ThrowTypeError(ctx, "Array too long");
++                goto fail;
++            }
++            if (JS_DefinePropertyValueInt64(ctx, target, targetIndex, element,
++                                            JS_PROP_C_W_E | JS_PROP_THROW) < 0)
++                return -1;
++            targetIndex++;
+         }
+-        if (targetIndex >= MAX_SAFE_INTEGER) {
+-            JS_ThrowTypeError(ctx, "Array too long");
+-            goto fail;
+-        }
+-        if (JS_DefinePropertyValueInt64(ctx, target, targetIndex, element,
+-                                        JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+-            return -1;
+-        targetIndex++;
+     }
++    js_interrupt_debit_small(ctx, JS_POLL_TAIL(sourceLen) * JS_POLL_PROP_OP_UNITS);
+     return targetIndex;
+ 
+ fail:
+-- 
+2.56.0
+
