@@ -55,6 +55,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- `restact-conformance` reads an early final response (such as a `413`) when its write of the request body fails, and accepts `200` or `201` for a deploy that replaces a verb.
 - Registration reads no longer park the host's request threads. A schedule or subscription create's execute and topic checks, the schedule and subscription list and item reads, a subscription delivery's read gate and a firing's grant and quota reads run on the blocking pool, so a slow store (a database round trip, an fsync behind a registration write) cannot stall unrelated requests. Under `RESTACT_MAX_BLOCKING_READS`, a create's checks and the list and item reads answer `503` with `Retry-After: 1` when no permit frees, and a delivery waits for its permit as an open stream's per-event gate does.
 - A schedule or subscription create or delete is capped per principal (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, 4 in flight): one caller's churn can no longer queue other callers or the firing path behind more than four of its writes, and a request over the cap is refused at once with `429` `quota` and `Retry-After: 1`.
 - A verb's `shape` and `shape-at` list an object's children by parent instead of listing the whole store, in all three stores, and end the invocation with `504` `timeout` once its wall-clock limit has passed, as any overrun does.
