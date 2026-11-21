@@ -246,7 +246,8 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
 - A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves, rounded timestamps,
   consecutive IPv4 addresses and two small integers packed into one number spread over the buckets (0022, 0026); hash
   values change, results do not, and the seed stays out of the mix so fuel is the same on every run. Keys crafted
-  against the mix still share a chain (#1674).
+  against the mix still share a chain, as does an arithmetic progression whose stride resonates with its one
+  multiply (a mean walk of up to about 24 at 1,000 to 2,047 keys in simulation); both are #1674.
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
