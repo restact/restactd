@@ -180,7 +180,7 @@ curl localhost:8080/v1/links:search
 
 ## 6. Let users add links as themselves
 
-A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `caller.subject()` is the authenticated identity, and `obj.setAt` writes to another object *as the caller*:
+A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `obj.setSubject(name)` stores the caller's real subject in a property, and `obj.setAt` writes to another object *as the caller*. (`caller.subject()` is an opaque per-owner identifier by default, not the login name; see [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller).)
 
 ```sh
 cat > add.js <<'EOF'
@@ -192,7 +192,7 @@ function invoke(input) {
   obj.setAt(path, "title", l.title ?? l.id);
   obj.setAt(path, "url", l.url);
   obj.setAt(path, "tag", l.tag ?? "misc");
-  obj.setAt(path, "addedBy", caller.subject() ?? "anonymous");
+  obj.setSubjectAt(path, "addedBy");
   return { added: path };
 }
 EOF
@@ -200,9 +200,10 @@ curl -X POST -H "Authorization: Bearer $ALICE" --data-binary @add.js \
   'localhost:8080/v1/modules?verb=links:add&kind=action&lang=text/javascript&exec=public'
 ```
 
-This verb does not set `runs_as=owner`, so it runs as whoever calls it. Bob adds two links:
+This verb does not set `runs_as=owner`, so it runs as whoever calls it. Storing the caller's real name is something the caller has to agree to, so a token whose holder allows it carries the `identity:disclose` scope. Without it the call is refused. Mint Bob a new token with `--scope identity:disclose` added to the command from step 2, and he adds two links. From a checkout, run the mint through cargo as step 2 shows (`cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --scope identity:disclose --ttl 1h`); with an installed `restactd`:
 
 ```sh
+BOB=$(restactd token mint --sub bob --scope identity:disclose --ttl 1h)
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"axum","title":"Axum","url":"https://docs.rs/axum","tag":"rust"}' \
   localhost:8080/v1/links:add

@@ -197,6 +197,11 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
+  A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
+  ones among them. To see every child, page with `obj.query`.
+  A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
+- `query` reads a page of objects under a path prefix. A call still running past the invocation's wall-clock limit ends it with
+  `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
   `get`. The host advertises them as the `object-binary` feature, and the SDK exposes
@@ -243,7 +248,8 @@ use bindings::rest_act::plugin::identity;
 let who   = identity::subject().unwrap_or_else(|| "anonymous".into());  // Option<String>
 let signed_in = !identity::is_anonymous();
 let roles = identity::roles();                                          // Vec<String>
-let dept  = identity::claim("dept");                                    // Option<String>
+let dept  = identity::claim("dept");                                    // Option<String>; none unless the operator lists "dept"
+let form  = identity::subject_kind();                                   // SubjectForm::Pairwise (default) or Real
 ```
 
 Unlike `object` and `compose`, `identity` is ambient: it has no deploy-time grant, attenuation or
@@ -251,6 +257,8 @@ ACL. It conveys no authority the verb does not already hold, because the verb ru
 and the sandbox has no network to leak it through. Use it to audit, personalize or key per-user
 data, for example `object::set("lastEditor", &object::PropertyValue::Text(who.clone()))`. Anonymous callers have no subject and empty
 roles, scopes and claims.
+
+`subject()` and `invoker()` return a **pairwise** identifier by default: opaque, stable for one user towards one verb owner, different between owners. Each frame computes its own from the frame's verb owner and runs-as principal (a `runs_as=owner` frame sees the owner's), and `claim()` returns `none` except for names the operator lists. `actor()` needs no key: on a host that does not disclose real identities it returns the fixed string `delegated` (it names no actor), and the real actor id on one that does. `subject-kind()` says which form the host gives (`identity-subject-kind`, always advertised; `identity-real` is advertised only when the operator discloses real identities). To store the caller's real subject, for a `prop:` matcher to name, call `object::set-subject` / `set-subject-at` (`object-set-subject`; `object` capability). It returns nothing, an anonymous caller is refused, on a pairwise host a frame is refused unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain (a `runs_as=owner` verb, a hook, the owner calling their own verb, and the owner's own verbs they compose; a third party's verb composing yours is not), and a `get` of the property then reads the real subject. Native verbs read the same values; server code reaches the real identity only through the `real_*` accessors of `NativeCtx` and the raw `header()`.
 
 ## Composition
 
@@ -315,7 +323,9 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise (always, without comparing, when the caller may write but not read the property); an HTTP verb's call throws `unsupported-consistency`, since its writes commit only when it returns |
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object |
-| `caller.subject()` | `identity.subject` | the caller's id, or `undefined` when anonymous |
+| `caller.subject()` | `identity.subject` | the caller's id (an opaque pairwise id by default), or `undefined` when anonymous |
+| `caller.subjectKind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `object.set-subject`/`set-subject-at` | store the caller's real subject as the property's text value (a `set` of it); refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host. Needs `object-set-subject` and a runner built with it |
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
@@ -323,7 +333,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
-| `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the delegation actor's id when a delegation bounds this frame, else `undefined` |
+| `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
 Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
@@ -489,12 +499,14 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`) |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
-| `caller.subject()` | `identity.subject` | the caller's id, or `None` when anonymous |
+| `caller.subject()` | `identity.subject` | the caller's id (an opaque pairwise id by default), or `None` when anonymous |
+| `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
+| `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | store the caller's real subject as the property's text value (a `set` of it); refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
-| `caller.actor()` | `identity.actor` | the delegation actor's id when a delegation bounds this frame (not necessarily a subject), else `None` |
+| `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `None` unless the verb was deployed with `?invoker=1` |
 
 The `obj` and `caller` methods, `compose`, `publish` and `llm.complete` check their arguments
@@ -585,7 +597,8 @@ The request body is the verb's input, as for any verb. Two more reads exist:
 - `request.method()` is the method of the request that started this frame: `GET` for a function, `POST` for an
   action, or the data-plane method (`PUT`, `PATCH`, `DELETE`) when the verb is an accessor. A frame that no
   request started, such as a composed call or a hook, sees `GET` or `POST` by its kind. In a JavaScript or
-  Python verb deployed without `http=true`, calling it ends the call `500` `trap`.
+  Python verb deployed without `http=true`, calling it ends the call `500` `trap`. A verb that composes such a
+  verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
 - `request.header(name)` is the value of a header field the verb declared in `request_headers`, or none when the
   request does not carry it. A name that was not declared is an error (`invalid-input`) that names
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which
@@ -601,7 +614,7 @@ is checked again when the verb returns.
 | Setter | Rules |
 |---|---|
 | `set-status` | A function may answer `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415`, `422` and, with a `redirects` grant, `302`. An action may also answer `201` and `202`, and `303` (not `302`) with a grant. Everything else is refused: a `1xx`, `3xx` other than the one above, `401`, `407`, `408`, `429`, `5xx` and the rest, because the host speaks for its own errors, quota and credentials. |
-| `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. It refuses a file name with a slash, backslash, quote or percent sign, a control, format, private-use or unassigned character, a line or paragraph separator, a space other than U+0020, or more than 255 bytes. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
+| `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. An empty file name is no name and is never refused, and a non-empty `filename*` wins over `filename`. The host checks every file name the value carries, including one it does not send, and refuses a file name with a slash, backslash, quote or percent sign, a control, format, private-use or unassigned character, a line or paragraph separator, a space other than U+0020, or more than 255 bytes. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
 | `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type. |
 
 Whole-response rules:

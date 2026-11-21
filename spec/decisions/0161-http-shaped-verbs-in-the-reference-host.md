@@ -17,7 +17,7 @@ Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D
 until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
 ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
 pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry
-kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling and the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling and the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. D6 was amended again on 2026-11-17 to state the reach of that trap and the refusal on code replacement and rollback (stackumi/restact#147); no behaviour changed. D11 was amended on 2026-11-17 to state what the code does with an empty file name (stackumi/restact#149); no behaviour changed. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
 HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -184,6 +184,10 @@ Several of the draft's rules meet the engine as it stands:
     buffered writes. The message names the call and the declaration it needs, for example
     "request.method is available only to a verb deployed with http=true". While the
     `verb-http-handler` token is off, every script verb is in that state.
+  - **The reach of the trap (stackumi/restact#147).** The trap ends the trapping verb's invocation only. A
+    caller that composed it receives `trap` from `compose` and may catch it, and keeps its own writes. A
+    replacement of a verb's code, or a rollback, that would leave a component importing `request` or
+    `response` under a record without `http=true` is refused `400`, as the deploy is.
 - **D7 — An HTTP verb composes functions only, in this version.**
   - **At deployment.** `http=true` together with a declared call to a deployed action, or with a
     `*:` pattern, is refused `400 invalid-call-graph`.
@@ -262,6 +266,8 @@ Several of the draft's rules meet the engine as it stands:
     fields, their value characters and the 8192-byte total; `Content-Disposition`, parsed and
     rebuilt; the two `Cache-Control` directives; `Content-Language` tags; the `Location` grammar;
     the declared content types.
+  - **An empty file name is no name (stackumi/restact#149).** An empty `filename` or `filename*` is no name and is never
+    refused; a non-empty `filename*` wins over `filename`, and a name the server does not send is still checked.
   - **Checks on the whole response:** `204` has no body; `Location` comes only with `201`, `302` or
     `303`; `302` and `303` need a `Location`; `202` never has one.
   - **The `Location` sent.** The server checks the bytes it will send, never the verb's text. It
@@ -911,11 +917,13 @@ Several of the draft's rules meet the engine as it stands:
   identity. A follow-up issue joins the accept to the commit's transaction, fenced on the holder
   token, so a lost claim aborts the commit.
 - **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user
-  on the same store, so a sandbox escape can read the parent's environment and 0600 files, commit
-  any writes, and still be answered 500. Verifying in the parent gives both backends one behaviour
+  on the same store, so a sandbox escape can read the server user's 0600 files (and, on PostgreSQL, the
+  database URL), commit any writes, and still be answered 500. The parent and every worker are
+  non-dumpable under process isolation, so an escape reads neither the parent's environment nor its
+  memory (ADR-0178). Verifying in the parent gives both backends one behaviour
   and keeps the key out of the worker, but contains no escape (ADR-0119's threat bound). A follow-up
   narrows what a worker holds: no `RESTACT_SECRETS_TOKEN_FILE` (the mount pattern comes in
-  `WireRequest`), `PR_SET_DUMPABLE` 0 in the parent, a review of the compile-cache key it hands the
+  `WireRequest`), a review of the compile-cache key it hands the
   worker, and uid, landlock or seccomp separation weighed.
 - **Reactions.** An owner's own hook, schedule or subscription on what a receiver writes or
   publishes lets senders spend the owner's quota at the sender's rate, up to the webhook account's

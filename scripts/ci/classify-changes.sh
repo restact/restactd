@@ -42,7 +42,9 @@
 #                       *-test.sh fixture tests (`make release-static`, in the always-running `static` job).
 #                       An rg sweep of host/, conformance/, cli/, sdk/, examples/, site/, plugins/ and the
 #                       other scripts/ finds no reader (2026-10-29); the Makefile and ci.yml name them, and
-#                       both stay heavy. A release-only fix therefore runs light. A sibling (`scripts/releasex/`,
+#                       both stay heavy. A release-only fix therefore runs light. The root Dockerfile's runners
+#                       stage also reads release/versions.env and scripts/release/runners-inner.sh (restact#795), but
+#                       no heavy job builds that image (docker.yml is dispatch-only). A sibling (`scripts/releasex/`,
 #                       `scripts/installer.sh`, `scripts/ci/release.sh`), the other workflows and
 #                       .github/actions/release-build/ stay heavy.
 # Deliberately HEAVY, because a heavy job reads them:

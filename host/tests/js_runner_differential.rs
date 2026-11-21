@@ -1,5 +1,5 @@
 //! The JS runner's builtins must answer byte-for-byte what they answered before any change to how they
-//! poll the interrupt (ADR-0173). Each `tests/data/quickjs-differential/*.js` case runs on the real
+//! poll the interrupt (ADR-0182). Each `tests/data/quickjs-differential/*.js` case runs on the real
 //! `js_runner.wasm` and its output is compared with the `.golden` beside it, recorded from the runner
 //! before the QuickJS patch series. `UPDATE=1` rewrites the goldens, and only from an unpatched runner.
 //! Skipped when the runner is not built; a panic under `RESTACT_REQUIRE_JS=1` (the pattern of

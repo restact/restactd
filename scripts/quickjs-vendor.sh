@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Keeps examples/js-runner/quickjs/rquickjs-sys/ equal to "the pristine rquickjs-sys crate named by SOURCE, minus
-# EXCLUDE, plus patches/*.patch" (ADR-0173), so the series is the whole diff against upstream a reviewer reads.
+# EXCLUDE, plus patches/*.patch" (ADR-0182), so the series is the whole diff against upstream a reviewer reads.
 #
 #   --check     (default) exit 0 good; 1 the tree or the manifest is wrong (stderr names the offender); 2 the
 #               pristine crate is unavailable, does not match SHA256, or SOURCE is malformed (fail closed). Writes nothing.

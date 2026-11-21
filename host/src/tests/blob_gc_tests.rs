@@ -5,6 +5,7 @@
 //! clean, and every scenario deletes what it wrote. The ids (U1.., R1..) name the cells of the design's
 //! test plan.
 
+use crate::tests::BlobUnbounded;
 use crate::store::{sha256_hex, Attrs, BlobPin, FsStore, MemStore, Reclaimed, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -62,7 +63,7 @@ pub(crate) mod sc {
     }
 
     pub(crate) fn present(s: &dyn Store, b: &Blob) -> bool {
-        s.get_blob(&b.sha).unwrap().is_some()
+        s.blob_unbounded(&b.sha).unwrap().is_some()
     }
 
     #[track_caller]
@@ -94,7 +95,7 @@ pub(crate) mod sc {
             let attrs = s.get_attrs(path).unwrap();
             if let Some(h) = attrs.get("$blob").and_then(|v| v.as_str()) {
                 assert!(
-                    s.get_blob(h).unwrap().is_some(),
+                    s.blob_unbounded(h).unwrap().is_some(),
                     "{what}: I1 broken: {path} names {h} but its bytes are gone"
                 );
             }
@@ -531,7 +532,7 @@ pub(crate) mod sc {
                                 continue;
                             }
                             match s.put_attrs(path, &row(b)) {
-                                Ok(()) => match s.get_blob(&b.sha) {
+                                Ok(()) => match s.blob_unbounded(&b.sha) {
                                     Ok(Some(_)) => {}
                                     other => fail(format!(
                                         "{path}: committed {} but its bytes are gone ({other:?})",
@@ -995,4 +996,323 @@ fn r3_stress_fs_two_handles_on_one_directory_never_remove_a_live_blob() {
     let root = tmp.path().to_path_buf();
     let end = sc::r2_stress(vec![parent.clone(), worker], 8, 2_000, "r3f", Some(&|| fs_blob_shas(&root)));
     sc::stress_cleanup(&*parent, &end);
+}
+
+// ---- a release ended mid-way, as the isolation parent's SIGKILL ends it --------------------
+
+/// What the Fs store holds for `sha` under `root`: every file whose name carries it (the bytes, the meta
+/// and the scope's pin-index entry).
+fn files_naming(root: &Path, sha: &str) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, sha: &str, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, sha, out);
+            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(sha)) {
+                out.push(p.strip_prefix(root).unwrap_or(&p).display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, sha, &mut out);
+    out.sort();
+    out
+}
+
+/// A worker's pinned, unreferenced blob whose tree release is ended at `point`, then the parent's
+/// scope-wide release. The parent's handle is opened first, as the server's is before any worker exists.
+fn fs_killed_release_leaves(point: crate::store::ReleaseKillPoint, tag: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = FsStore::open(dir.path()).unwrap();
+    let worker = FsStore::open_for_worker(dir.path(), None, None).unwrap();
+    let b = sc::blob(tag, "b");
+    worker.put_data_blob(&b.sha, &b.bytes, &sc::pin(tag, "tree")).unwrap();
+    assert_eq!(files_naming(dir.path(), &b.sha).len(), 3, "setup: bytes, meta and pin-index entry");
+
+    worker.blob_gc_hooks().kill_next_release_at(point);
+    let ended = worker.release_blob_pins(&sc::scope(tag), Some("tree"));
+    assert!(ended.is_err(), "the kill point {point:?} did not fire: the release ran to its end");
+
+    parent.release_blob_pins(&sc::scope(tag), None).unwrap();
+    files_naming(dir.path(), &b.sha)
+}
+
+/// A kill after the meta change and before the pin-index entry is removed leaves an entry the parent's
+/// release visits, because it reads the index directory.
+#[test]
+fn fs_a_release_killed_after_its_meta_step_leaves_nothing_after_the_parents_release() {
+    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::AfterMetaStep, "k1fs");
+    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
+}
+
+/// A kill between the bytes' removal and the meta's removal leaves a pinned meta with no bytes.
+#[test]
+fn fs_a_release_killed_between_the_bytes_and_the_meta_leaves_nothing_after_the_parents_release() {
+    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::AfterBytesRemoved, "k2fs");
+    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
+}
+
+/// A kill before the release changes anything leaves the pin and its index entry, which the parent's
+/// release finds and reclaims.
+#[test]
+fn fs_a_release_killed_before_it_changes_anything_is_cleaned_up_by_the_parents_release() {
+    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::BeforeUnpin, "k3fs");
+    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
+}
+
+/// The temp file `write_atomic` stages a write to `target` under, for writer `pid`.
+fn temp_of(dir: &Path, target: &str, pid: u32, seq: u64) -> std::path::PathBuf {
+    dir.join(crate::store::temp_file_name(target, pid, seq))
+}
+
+/// A blob temp file as `write_atomic` names it.
+fn plant_blob_tmp(blobs: &Path, sha: &str, pid: u32, seq: u32) -> std::path::PathBuf {
+    let p = temp_of(blobs, &format!("{sha}.wasm"), pid, seq.into());
+    std::fs::write(&p, b"half-written blob").unwrap();
+    p
+}
+
+/// A writer killed inside `write_atomic` leaves its temp file charged to no owner. No writer runs at boot
+/// (the data-dir lock is held), so the boot pass deletes every temp file and keeps a referenced blob.
+#[test]
+fn fs_the_boot_pass_deletes_leftover_blob_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::open(dir.path()).unwrap();
+    let blobs = dir.path().join("blobs");
+    let kept = sc::blob("tmp1fs", "kept");
+    let orphan = sc::blob("tmp1fs", "orphan");
+    s.put_blob(&kept.sha, &kept.bytes).unwrap();
+    std::fs::write(blobs.join(format!("{}.wasm", orphan.sha)), &orphan.bytes).unwrap();
+    let live_tmp = plant_blob_tmp(&blobs, &kept.sha, 4242, 0);
+    let orphan_tmp = plant_blob_tmp(&blobs, &orphan.sha, 4243, 7);
+    drop(s);
+
+    let s2 = FsStore::open(dir.path()).unwrap();
+    s2.reclaim_unreferenced_blobs().unwrap();
+    assert!(!live_tmp.exists(), "a temp file beside a referenced blob survived the boot pass");
+    assert!(!orphan_tmp.exists(), "a temp file beside an unreferenced blob survived the boot pass");
+    assert!(s2.blob_unbounded(&kept.sha).unwrap().is_some(), "the referenced blob must stay");
+    assert!(s2.blob_unbounded(&orphan.sha).unwrap().is_none(), "the unreferenced blob is reclaimed");
+}
+
+/// A writer killed inside `write_atomic` of a state file leaves a temp file under `state/`. The boot rebuild
+/// already walks that directory, so it deletes every temp file there and keeps the rows.
+#[test]
+fn fs_the_boot_rebuild_deletes_leftover_state_temp_files() {
+    use sc::*;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let tag = "tmp3fs";
+    let b = blob(tag, "row");
+    let path = p(tag, "p");
+    let s = FsStore::open(dir.path()).unwrap();
+    commit(&s, &path, &b, &pin(tag, "t1"));
+    release(&s, tag, Some("t1"));
+    let row = format!("{}.json", sha256_hex(path.as_bytes()));
+    assert!(state.join(&row).is_file(), "setup: the row's state file");
+    let leftover = temp_of(&state, &row, 4242, 0);
+    std::fs::write(&leftover, b"{\"half").unwrap();
+    drop(s);
+
+    let s2 = FsStore::open(dir.path()).unwrap();
+    s2.rebuild_derived_state().unwrap();
+    assert!(!leftover.exists(), "a state temp file survived the boot rebuild");
+    assert!(state.join(&row).is_file(), "the row's state file must stay");
+    assert_kept(&s2, &b, "the row still names the blob");
+}
+
+/// The parent's reap removes a dead worker's temp files by the pid in their name, and nothing else:
+/// another writer's temp file (it may still be live) and real blobs stay.
+#[test]
+fn fs_discard_writer_temp_removes_only_that_pids_blob_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::open(dir.path()).unwrap();
+    let blobs = dir.path().join("blobs");
+    let real = sc::blob("tmp2fs", "real");
+    s.put_blob(&real.sha, &real.bytes).unwrap();
+    let (p1, p2) = (plant_blob_tmp(&blobs, &real.sha, 7001, 0), plant_blob_tmp(&blobs, &"a".repeat(64), 7001, 1));
+    let other = plant_blob_tmp(&blobs, &real.sha, 7002, 0);
+    // A pid that merely starts with the same digits is another writer.
+    let longer = plant_blob_tmp(&blobs, &real.sha, 70011, 0);
+
+    s.discard_writer_temp(7001).unwrap();
+    assert!(!p1.exists() && !p2.exists(), "the dead worker's temp files must be removed");
+    assert!(other.exists(), "another pid's temp file must stay");
+    assert!(longer.exists(), "pid 70011 is not pid 7001");
+    assert!(s.blob_unbounded(&real.sha).unwrap().is_some(), "a real blob must stay");
+    s.discard_writer_temp(7001).unwrap(); // nothing left: still Ok
+}
+
+/// A writer killed inside `write_atomic` of a store-root file (`objects.json`, `object-counts.json`) leaves a
+/// temp file the size of the whole index. The boot rebuild deletes the ones `write_atomic` names and nothing
+/// else in the root: the real files, another `.tmp` file and a directory stay.
+#[test]
+fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
+    use sc::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tag = "tmp4fs";
+    let b = blob(tag, "row");
+    let path = p(tag, "p");
+    let s = FsStore::open(root).unwrap();
+    commit(&s, &path, &b, &pin(tag, "t1"));
+    release(&s, tag, Some("t1"));
+    assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
+    let index_tmp = temp_of(root, "objects.json", 4242, 0);
+    let counts_tmp = temp_of(root, "object-counts.json", 4243, 7);
+    std::fs::write(&index_tmp, b"[\"half").unwrap();
+    std::fs::write(&counts_tmp, b"{\"half").unwrap();
+    // Not `write_atomic` temp files: a `.tmp` name without the pid and sequence fields, and a directory.
+    let other_tmp = root.join("other.json.tmp");
+    std::fs::write(&other_tmp, b"x").unwrap();
+    let dir_tmp = temp_of(root, "keep.json", 4244, 0);
+    std::fs::create_dir(&dir_tmp).unwrap();
+    drop(s);
+
+    let s2 = FsStore::open(root).unwrap();
+    s2.rebuild_derived_state().unwrap();
+    assert!(!index_tmp.exists() && !counts_tmp.exists(), "a root temp file survived the boot rebuild");
+    assert!(root.join("objects.json").is_file(), "the real index must stay");
+    assert!(root.join("object-counts.json").is_file(), "the real tally must stay");
+    assert!(other_tmp.exists(), "a .tmp file write_atomic did not name is not this sweep's");
+    assert!(dir_tmp.is_dir(), "a directory is not a temp file");
+    assert_kept(&s2, &b, "the row still names the blob");
+}
+
+/// The reap removes a dead worker's store-root temp files by the pid in the name, and no other root file.
+#[test]
+fn fs_discard_writer_temp_removes_only_that_pids_root_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let s = FsStore::open(root).unwrap();
+    s.put_attrs("tmp5fs/x", &Attrs::new()).unwrap();
+    assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
+    let mine = [temp_of(root, "objects.json", 7001, 0), temp_of(root, "object-counts.json", 7001, 3)];
+    for f in &mine {
+        std::fs::write(f, b"half").unwrap();
+    }
+    let other = temp_of(root, "objects.json", 7002, 0);
+    let longer = temp_of(root, "objects.json", 70011, 0);
+    std::fs::write(&other, b"half").unwrap();
+    std::fs::write(&longer, b"half").unwrap();
+
+    s.discard_writer_temp(7001).unwrap();
+    assert!(mine.iter().all(|f| !f.exists()), "the dead worker's root temp files must be removed");
+    assert!(other.exists(), "another pid's temp file must stay");
+    assert!(longer.exists(), "pid 70011 is not pid 7001");
+    assert!(root.join("objects.json").is_file(), "the real index must stay");
+    assert!(s.get_attrs("tmp5fs/x").is_ok(), "the object must stay");
+}
+
+/// A temp file that cannot be removed (here a directory with a temp file's name) is a warning: it must not
+/// refuse boot or skip the unreferenced-blob pass.
+#[test]
+fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
+    use sc::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tag = "tmp6fs";
+    let (kept, orphan) = (blob(tag, "kept"), blob(tag, "orphan"));
+    let s = FsStore::open(root).unwrap();
+    s.put_blob(&kept.sha, &kept.bytes).unwrap();
+    std::fs::write(root.join("blobs").join(format!("{}.wasm", orphan.sha)), &orphan.bytes).unwrap();
+    let stuck = [
+        temp_of(&root.join("state"), "stuck.json", 4242, 0),
+        temp_of(&root.join("blobs"), "stuck.wasm", 4242, 0),
+        temp_of(root, "stuck.json", 4242, 0),
+    ];
+    for d in &stuck {
+        std::fs::create_dir(d).unwrap();
+        std::fs::write(d.join("pin"), b"x").unwrap(); // not empty
+    }
+    drop(s);
+
+    let s2 = FsStore::open(root).unwrap();
+    s2.rebuild_derived_state().expect("an unremovable temp file must not refuse boot");
+    s2.reclaim_unreferenced_blobs().expect("nor fail the blob pass");
+    assert!(s2.blob_unbounded(&orphan.sha).unwrap().is_none(), "the blob pass must still reclaim");
+}
+
+/// The runtime recounts run while the host's own writers have temp files in `state/`: they must not delete
+/// one. Only the boot rebuild sweeps.
+#[test]
+fn fs_the_runtime_recounts_leave_a_live_state_temp_file() {
+    use sc::*;
+    let dir = tempfile::tempdir().unwrap();
+    let tag = "tmp7fs";
+    let b = blob(tag, "row");
+    let path = p(tag, "p");
+    let s = FsStore::open(dir.path()).unwrap();
+    commit(&s, &path, &b, &pin(tag, "t1"));
+    release(&s, tag, Some("t1"));
+    let live = temp_of(&dir.path().join("state"), "row.json", 4242, 0);
+    std::fs::write(&live, b"{\"in-flight").unwrap();
+
+    s.recount_blob_refs().unwrap();
+    assert!(live.exists(), "the blob recount deleted a running writer's temp file");
+    s.recount_owner_objects().unwrap();
+    assert!(live.exists(), "the owner recount deleted a running writer's temp file");
+}
+
+/// The cleanups recognise a leftover by the name `write_atomic` gives it: that name parses back to its target
+/// and writer pid, and a name of another shape does not.
+#[test]
+fn a_temp_file_name_parses_back_to_its_target_and_writer() {
+    use crate::store::{parse_temp_file_name, temp_file_name};
+    assert_eq!(parse_temp_file_name(&temp_file_name("objects.json", 7001, 12)), Some(("objects.json", 7001)));
+    assert_eq!(parse_temp_file_name(&temp_file_name("a.b.wasm", 1, 0)), Some(("a.b.wasm", 1)));
+    for other in ["webhook-replay.log.tmp", "objects.json", "objects.json.x.1.tmp", ".1.2.tmp", "a.1.2.tmpx", "a.99999999999.1.tmp"] {
+        assert_eq!(parse_temp_file_name(other), None, "{other} is not a write_atomic temp name");
+    }
+}
+
+/// The releases that must keep a blob, and the one that must free it, on every store.
+pub(crate) fn release_guards(open: sc::Open, tag: &str) {
+    let s = open(None);
+    let other_scope = format!("{tag}-other");
+
+    // A release of the only pin reclaims.
+    let b1 = sc::blob(tag, "g1");
+    s.put_data_blob(&b1.sha, &b1.bytes, &sc::pin(tag, "t1")).unwrap();
+    sc::release(&*s, tag, Some("t1"));
+    sc::assert_gone(&*s, &b1, "a release of the only pin");
+
+    // A pin another tree of the scope holds keeps the blob until its own release.
+    let b2 = sc::blob(tag, "g2");
+    s.put_data_blob(&b2.sha, &b2.bytes, &sc::pin(tag, "t1")).unwrap();
+    s.put_data_blob(&b2.sha, &b2.bytes, &sc::pin(tag, "t2")).unwrap();
+    sc::release(&*s, tag, Some("t1"));
+    sc::assert_kept(&*s, &b2, "tree t2 still pins it");
+    sc::release(&*s, tag, Some("t2"));
+    sc::assert_gone(&*s, &b2, "the last tree's release");
+
+    // A pin another scope holds keeps the blob past this scope's whole release.
+    let b3 = sc::blob(tag, "g3");
+    s.put_data_blob(&b3.sha, &b3.bytes, &sc::pin(tag, "t1")).unwrap();
+    s.put_data_blob(&b3.sha, &b3.bytes, &BlobPin { scope: other_scope.clone(), tree: "t1".into() }).unwrap();
+    sc::release(&*s, tag, None);
+    sc::assert_kept(&*s, &b3, "another scope still pins it");
+    s.release_blob_pins(&other_scope, None).unwrap();
+    sc::assert_gone(&*s, &b3, "the other scope's release");
+
+    // A referenced blob survives its pins' release and goes with its last row.
+    let b4 = sc::blob(tag, "g4");
+    let path = sc::p(tag, "g4");
+    sc::commit(&*s, &path, &b4, &sc::pin(tag, "t1"));
+    sc::release(&*s, tag, None);
+    sc::assert_kept(&*s, &b4, "a row references it");
+    s.delete_attrs(&path).unwrap();
+    sc::assert_gone(&*s, &b4, "its last row is deleted");
+}
+
+#[test]
+fn mem_release_keeps_what_is_held_and_frees_what_is_not() {
+    release_guards(&|cap| Arc::new(MemStore::with_object_cap(cap)), "gmem");
+}
+
+#[test]
+fn fs_release_keeps_what_is_held_and_frees_what_is_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    release_guards(&|cap| Arc::new(FsStore::open_with_object_cap(tmp.path(), cap).unwrap()), "gfs");
 }

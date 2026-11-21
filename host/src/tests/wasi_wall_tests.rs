@@ -267,7 +267,9 @@ fn assert_wat_ends_at_wall(what: &'static str, wasm: Vec<u8>) {
         let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap());
         let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
+        pe.with_test_compile_child();
         pe.set_exe(bin);
         pe.set_worker_timeout_ms(10_000);
         let process: Arc<dyn Executor> = Arc::new(pe);

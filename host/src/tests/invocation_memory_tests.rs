@@ -99,6 +99,8 @@ fn executors() -> Vec<(&'static str, Arc<dyn Executor>, Option<tempfile::TempDir
     let store: Arc<dyn Store> = fs;
     let inner = WasmtimeExecutor::new(store).expect("executor");
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    pe.set_confinement(None);
+    pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     let process: Arc<dyn Executor> = Arc::new(pe);
     vec![("in-process", inproc, None), ("process-isolation", process, Some(dir))]

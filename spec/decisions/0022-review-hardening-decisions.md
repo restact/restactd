@@ -7,6 +7,8 @@ summary: >-
 ---
 # ADR-0022 — Structural hardening invariants
 
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** item 8's content-hash cache is byte-bounded: an entry can be evicted and is then reloaded, from the disk cache or, when it must compile, in a deploy-class turn.
+
 ## Context
 
 Several security, robustness and performance properties of the host are enforced by structure
@@ -90,6 +92,6 @@ together rather than as one ADR each.
   never the system of record.
 - Lints enforce `unsafe_code = forbid` in the host crate and clippy `unwrap_used`/`expect_used`/`panic`
   = deny on production code (tests excepted via `clippy.toml`), so the panic-/unsafe-free property is
-  checked, not just maintained. One reviewed `unsafe` call exists, `Component::deserialize` in the
-  small `restact-cwasm` crate (`host/cwasm`), reached only after an HMAC check
-  ([ADR-0119](0119-verified-compile-cache.md) D7); `scripts/check-unsafe.sh` fails on any other.
+  checked, not just maintained. Two reviewed `unsafe` sites exist, both in the small `restact-cwasm` crate (`host/cwasm`):
+  `Component::deserialize`, reached only after an HMAC check, and the startup step that marks inherited descriptors
+  close-on-exec ([ADR-0119](0119-verified-compile-cache.md) D7 and its 2026-11-18 amendment); `scripts/check-unsafe.sh` fails on any other.

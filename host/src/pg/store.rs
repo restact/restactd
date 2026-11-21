@@ -49,6 +49,16 @@ fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
     }
 }
 
+/// A database whose last migration predates `identity_mode` says to run a node once, not "relation does not exist".
+fn mode_table_err(e: sqlx::Error) -> io::Error {
+    match &e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("42P01") => io::Error::other(
+            "the database has no identity_mode table, so it has not been migrated by this build: start a restactd node on it once, then run this again",
+        ),
+        _ => to_io(e),
+    }
+}
+
 /// R2-m2 (2026-09-24): `get_attrs`/the `query`
 /// row mapper (object attrs) and `registrations()` (registration records)
 /// were routed through [`map_deployment_row_err`] too, so a corrupt object-
@@ -80,6 +90,29 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
 /// `n = $4` row means the bound was reached.
 #[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, ($3::text IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) = 'anonymous' OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
+
+/// The parent of a key: the key minus its last `/segment` (NULL for a key with no `/`). The index of
+/// migration 0021 is built on this expression, and the planner uses an expression index only when the
+/// query holds the same expression, so the migration and the page query below must not drift from it.
+macro_rules! children_parent_expr {
+    () => {
+        "CASE WHEN strpos(object_path, '/') > 0 THEN left(object_path, length(object_path) - strpos(reverse(object_path), '/')) END"
+    };
+}
+
+/// One page of the direct children of a parent: `$1` = the parent, `$2` = the lower bound (exclusive,
+/// never below `parent/`, which also drops a stored `parent/` key), `$3` = the page size. The partial
+/// predicate is repeated so the planner can prove migration 0021's index applies; it also holds the
+/// 1,024-byte path cap every store applies (the assert below only pins the cap's value, so a change to
+/// the cap must edit this literal and the migration's predicate with it, the latter by a new migration
+/// once 0021 has shipped). The index supplies the order, so there is no Sort.
+pub(super) const CHILDREN_PAGE_SQL: &str = concat!(
+    "SELECT object_path FROM object_attrs WHERE (",
+    children_parent_expr!(),
+    ") = $1 AND octet_length(object_path) <= 1024 AND object_path ~>~ $2 ORDER BY object_path USING ~<~ LIMIT $3"
+);
+// The SQL's literal 1024 and the migration's partial predicate are this cap; Mem and Fs apply the constant.
+const _: () = assert!(crate::wasm_exec::MAX_OBJECT_PATH_BYTES == 1024);
 
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +271,23 @@ pub struct PgStore {
     object_cap: Option<u64>,
     /// The per-owner stored-bytes cap, fixed at construction (`None`: no cap).
     storage_cap: Option<u64>,
+    /// The kill point of the next `release_blob_pins` (test-only).
+    #[cfg(test)]
+    release_kill: Arc<ReleaseKillSlot>,
+}
+
+#[cfg(test)]
+type ReleaseKillSlot = std::sync::Mutex<Option<(ReleaseKillPoint, Box<dyn FnOnce(i32) + Send>)>>;
+
+/// Where a test ends a `release_blob_pins` as a SIGKILL would (cfg(test)). The armed closure gets the
+/// backend pid of the connection the release holds there and kills it server-side; the release then
+/// returns without running any further statement or cleanup.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReleaseKillPoint {
+    BeforePinDelete,
+    AfterPinDelete,
+    AfterReclaim,
 }
 
 /// The charge rule of `crate::store::row_charge` as a SQL expression over a column named `attrs`
@@ -258,6 +308,34 @@ fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
 }
 
 impl PgStore {
+    /// A `host_keys` row by name, `None` when absent.
+    fn load_host_key(&self, name: &'static str) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let got: Option<Vec<u8>> = sqlx::query_scalar("SELECT key FROM host_keys WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
+            got.map(|v| host_key_32(&zeroize::Zeroizing::new(v))).transpose()
+        })
+    }
+
+    /// Insert a `host_keys` row, or overwrite it when `replace`.
+    fn put_host_key(&self, name: &'static str, key: &[u8; 32], replace: bool) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let key = zeroize::Zeroizing::new(key.to_vec());
+        let sql = if replace {
+            "INSERT INTO host_keys (name, key) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET key = EXCLUDED.key"
+        } else {
+            "INSERT INTO host_keys (name, key) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING"
+        };
+        self.backend.block(async move {
+            sqlx::query(sql).bind(name).bind(&key[..]).execute(&pool).await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
     /// Build over an already-connected backend, so the store + coordinator share one
     /// runtime + pool (the `pg::connect` path), with a per-owner object cap fixed for the
     /// store's life (`None`: no cap).
@@ -267,7 +345,20 @@ impl PgStore {
 
     /// [`Self::from_backend_with_object_cap`] with the per-owner stored-bytes cap too.
     pub(crate) fn from_backend_with_caps(backend: Arc<PgBackend>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Self {
-        Self { backend, object_cap, storage_cap }
+        Self {
+            backend,
+            object_cap,
+            storage_cap,
+            #[cfg(test)]
+            release_kill: Arc::default(),
+        }
+    }
+
+    /// End the next `release_blob_pins` at `point` (test-only): `kill` is given the pid of the release's
+    /// connection and the release then fails without another statement.
+    #[cfg(test)]
+    pub(crate) fn kill_next_release_at(&self, point: ReleaseKillPoint, kill: Box<dyn FnOnce(i32) + Send>) {
+        *self.release_kill.lock().unwrap_or_else(|e| e.into_inner()) = Some((point, kill));
     }
 
     /// One write set in one transaction, the counts moving with the rows. The old owners are read
@@ -472,14 +563,80 @@ fn map_blob_write_err(e: sqlx::Error) -> io::Error {
 /// per-object locks use the one-bigint form, a different key space.
 const PATH_LOCK_CLASS: i32 = 0x0722;
 
+/// The bounded blob read: `$1` the sha, `$2` the max. `octet_length` reads the value's header without detoasting
+/// it, and `CASE` leaves an over-max row's bytes on the server, so the row's size is known and its bytes never leave.
+pub(crate) const BLOB_BOUNDED_SQL: &str = "SELECT octet_length(bytes)::bigint, \
+     CASE WHEN octet_length(bytes) <= $2::bigint THEN bytes END FROM blobs WHERE sha256 = $1";
+
 /// The SQLSTATE the blob triggers raise for a row or deployment that names bytes that are not stored.
 const BLOB_GONE_SQLSTATE: &str = "RB722";
 
-/// Delete each of `shas` that nothing holds: no reference, no code mark and no pin. The rows are locked
-/// in sha order, and the check is a separate, later statement so it sees a pin that committed while the
-/// lock was awaited. Returns what was freed.
-pub(crate) async fn reclaim_unheld_blobs(
-    conn: &mut sqlx::PgConnection,
+/// The pins a release or the prune deletes.
+pub(crate) enum PinSelector<'a> {
+    /// A scope's pins, or one tree's within it.
+    Release { scope: &'a str, tree: Option<&'a str> },
+    /// Every pin stamped before `cutoff`.
+    Expired { cutoff: i64 },
+}
+
+/// The blobs the selected pins hold, in sha order. A plain read, so a caller can skip its transaction
+/// when there is nothing to do. One static statement per selector keeps the `blob_pins` indexes usable.
+pub(crate) async fn pinned_shas<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
+    sel: &PinSelector<'_>,
+) -> Result<Vec<String>, sqlx::Error> {
+    let q = match *sel {
+        PinSelector::Release { scope, tree } => sqlx::query_scalar(
+            "SELECT DISTINCT sha256 FROM blob_pins WHERE scope = $1 AND ($2::text IS NULL OR tree = $2) ORDER BY sha256",
+        )
+        .bind(scope)
+        .bind(tree),
+        PinSelector::Expired { cutoff } => sqlx::query_scalar(
+            "SELECT DISTINCT sha256 FROM blob_pins WHERE pinned_at < $1 ORDER BY sha256",
+        )
+        .bind(cutoff),
+    };
+    q.fetch_all(exec).await
+}
+
+/// Delete the selected pins on `shas` (from [`pinned_shas`]) inside the caller's transaction and return
+/// the blobs they held. The blobs' `blob_refs` rows are locked first, in sha order, because a pin writer
+/// takes that row before its pin row and a pin deleted first would deadlock with it. Reading `shas`
+/// before the transaction is safe: a pin added after the read for a sha seen here is deleted or kept by
+/// the same rule as one added after an in-transaction read, and one for an unseen sha stays for the next
+/// release or the prune.
+pub(crate) async fn delete_pins_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    sel: &PinSelector<'_>,
+    shas: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query("SELECT sha256 FROM blob_refs WHERE sha256 = ANY($1) ORDER BY sha256 FOR UPDATE")
+        .bind(shas)
+        .fetch_all(&mut **tx)
+        .await?;
+    let q = match *sel {
+        PinSelector::Release { scope, tree } => sqlx::query_scalar(
+            "DELETE FROM blob_pins WHERE scope = $1 AND ($2::text IS NULL OR tree = $2) AND sha256 = ANY($3) \
+             RETURNING sha256",
+        )
+        .bind(scope)
+        .bind(tree)
+        .bind(shas),
+        PinSelector::Expired { cutoff } => sqlx::query_scalar(
+            "DELETE FROM blob_pins WHERE pinned_at < $1 AND sha256 = ANY($2) RETURNING sha256",
+        )
+        .bind(cutoff)
+        .bind(shas),
+    };
+    q.fetch_all(&mut **tx).await
+}
+
+/// Delete each of `shas` that nothing holds: no reference, no code mark and no pin. It runs in the
+/// caller's transaction, so a release or prune that deleted the pins commits (or loses) the reclaim
+/// with them. The rows are locked in sha order, and the check is a separate, later statement so it sees
+/// a pin that committed while the lock was awaited. Returns what was freed.
+pub(crate) async fn reclaim_unheld_blobs_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     mut shas: Vec<String>,
 ) -> Result<crate::store::Reclaimed, sqlx::Error> {
     shas.sort();
@@ -487,10 +644,9 @@ pub(crate) async fn reclaim_unheld_blobs(
     if shas.is_empty() {
         return Ok(crate::store::Reclaimed::default());
     }
-    let mut tx = sqlx::Connection::begin(conn).await?;
     sqlx::query("SELECT sha256 FROM blob_refs WHERE sha256 = ANY($1) ORDER BY sha256 FOR UPDATE")
         .bind(&shas)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
     let (blobs, bytes): (i64, i64) = sqlx::query_as(
         "WITH unheld AS ( \
@@ -501,10 +657,26 @@ pub(crate) async fn reclaim_unheld_blobs(
          SELECT count(*), COALESCE(sum(n), 0)::bigint FROM gone",
     )
     .bind(&shas)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(crate::store::Reclaimed { blobs: blobs.max(0) as u64, bytes: bytes.max(0) as u64 })
+}
+
+/// Run the armed kill closure if it is armed for `point`, then fail the release (test-only).
+#[cfg(test)]
+async fn release_kill_point(
+    slot: &ReleaseKillSlot,
+    point: ReleaseKillPoint,
+    conn: &mut sqlx::PgConnection,
+) -> io::Result<()> {
+    let armed = {
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(p, _)| *p == point) { g.take() } else { None }
+    };
+    let Some((_, kill)) = armed else { return Ok(()) };
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(conn).await.map_err(to_io)?;
+    kill(pid);
+    Err(io::Error::other("test kill point reached"))
 }
 
 /// The tally was about to go below zero and was clamped: it had already drifted from the rows.
@@ -585,22 +757,37 @@ impl Store for PgStore {
         })
     }
 
+    fn discard_writer_temp(&self, _pid: u32) -> io::Result<()> {
+        Ok(())
+    }
+
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
         let pool = self.backend.pool();
         let (scope, tree) = (scope.to_string(), tree.map(String::from));
+        #[cfg(test)]
+        let kill = self.release_kill.clone();
         self.backend.block(async move {
-            // The pins go first, with no blob lock: dropping one can only make a blob reclaimable. The
-            // reclaim re-checks under the lock.
-            let shas: Vec<String> = sqlx::query_scalar(
-                "DELETE FROM blob_pins WHERE scope = $1 AND ($2::text IS NULL OR tree = $2) RETURNING sha256",
-            )
-            .bind(&scope)
-            .bind(&tree)
-            .fetch_all(&pool)
-            .await
-            .map_err(to_io)?;
-            let mut conn = pool.acquire().await.map_err(to_io)?;
-            let freed = reclaim_unheld_blobs(&mut conn, shas).await.map_err(to_io)?;
+            #[cfg(test)]
+            {
+                let mut c = pool.acquire().await.map_err(to_io)?;
+                release_kill_point(&kill, ReleaseKillPoint::BeforePinDelete, &mut c).await?;
+            }
+            // The pins and the reclaim commit together: a release that dies between them leaves the pins
+            // for the parent's release or the prune, never an unpinned blob nothing will visit.
+            // Most workers pinned nothing, so an empty release opens no transaction.
+            let sel = PinSelector::Release { scope: &scope, tree: tree.as_deref() };
+            let seen = pinned_shas(&pool, &sel).await.map_err(to_io)?;
+            if seen.is_empty() {
+                return Ok(crate::store::Reclaimed::default());
+            }
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let shas = delete_pins_in(&mut tx, &sel, &seen).await.map_err(to_io)?;
+            #[cfg(test)]
+            release_kill_point(&kill, ReleaseKillPoint::AfterPinDelete, &mut tx).await?;
+            let freed = reclaim_unheld_blobs_in(&mut tx, shas).await.map_err(to_io)?;
+            #[cfg(test)]
+            release_kill_point(&kill, ReleaseKillPoint::AfterReclaim, &mut tx).await?;
+            tx.commit().await.map_err(to_io)?;
             crate::telemetry::facade::record_blob_reclaimed("pg", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
             Ok(freed)
         })
@@ -659,31 +846,35 @@ impl Store for PgStore {
         Ok(crate::store::Reclaimed::default())
     }
 
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<crate::store::BlobRead> {
+        use crate::store::BlobRead;
         if has_nul(sha256) {
-            return Ok(None);
+            return Ok(BlobRead::Missing);
         }
         let pool = self.backend.pool();
         let key = sha256.to_string();
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
         self.backend.block(async move {
-            let row: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT bytes FROM blobs WHERE sha256 = $1")
-                    .bind(&key)
-                    .fetch_optional(&pool)
-                    .await
-                    .map_err(to_io)?;
-            // MIN-1: re-verify the content address on read — the blob is the
-            // untrusted-code TCB; a mismatch is corruption/tampering. Identical to
-            // FsStore's check.
-            if let Some(ref b) = row {
-                let actual = sha256_hex(b);
-                if actual != key {
-                    return Err(crate::store::blob_integrity_error(format!(
-                        "blob {key} failed content-address verification (db hash {actual})"
-                    )));
+            // One statement, so the size and the bytes are one snapshot; an oversize row is never sent.
+            let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(BLOB_BOUNDED_SQL)
+            .bind(&key)
+            .bind(max)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            match row {
+                None => Ok(BlobRead::Missing),
+                Some((len, None)) => Ok(BlobRead::TooLarge { len: u64::try_from(len).unwrap_or(u64::MAX) }),
+                Some((_, Some(b))) => {
+                    let actual = sha256_hex(&b);
+                    if actual != key {
+                        return Err(crate::store::blob_integrity_error(format!(
+                            "blob {key} failed content-address verification (db hash {actual})"
+                        )));
+                    }
+                    Ok(BlobRead::Found(b))
                 }
             }
-            Ok(row)
         })
     }
 
@@ -1026,6 +1217,7 @@ impl Store for PgStore {
         bound: usize,
     ) -> io::Result<Probe> {
         crate::store::check_probe_prefix(prefix)?;
+        crate::store::check_probe_deadline()?;
         if bound == 0 {
             return Ok(Probe::BoundReached);
         }
@@ -1049,6 +1241,37 @@ impl Store for PgStore {
                 Some((_, true, path, owner)) => Probe::Foreign { path, owner },
                 Some(_) => Probe::BoundReached,
             })
+        })
+    }
+
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        if parent.is_empty() || limit == 0 || has_nul(parent) || after.is_some_and(has_nul) {
+            return Ok((Vec::new(), None));
+        }
+        let pool = self.backend.pool();
+        let parent = parent.to_string();
+        let floor = format!("{parent}/");
+        // Byte order is the contract, and Rust's `str` order is bytewise like the `~>~` bound.
+        let lower = match after {
+            Some(a) if a > floor.as_str() => a.to_string(),
+            _ => floor,
+        };
+        let n = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.backend.block(async move {
+            let rows: Vec<String> = sqlx::query_scalar(CHILDREN_PAGE_SQL)
+                .bind(&parent)
+                .bind(&lower)
+                .bind(n)
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)?;
+            let resume = if rows.len() >= limit { rows.last().cloned() } else { None };
+            Ok((rows, resume))
         })
     }
 
@@ -1684,7 +1907,7 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         self.backend.block(async move {
             // `host_keys` is deliberately absent: a reset wipes data, not the host's page-token
-            // key, which every node shares (ADR-0071 A4).
+            // key, which every node shares (ADR-0071 A4). `identity_mode` stays with the identity key.
             // TRUNCATE every table. NOT `RESTART IDENTITY`: the event_log bigserial
             // (the SSE cursor seq) must SURVIVE a reset (ADR-0047 "seq survives"), so
             // sequences keep advancing across a wipe.
@@ -1754,6 +1977,63 @@ impl Store for PgStore {
                 None => Ok(None),
                 Some(v) => host_key_32(&zeroize::Zeroizing::new(v)).map(Some),
             }
+        })
+    }
+
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.load_host_key("identity")
+    }
+
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.put_host_key("identity", key, replace)?;
+        self.load_host_key("identity")?.ok_or_else(|| io::Error::other("identity key: the row vanished"))
+    }
+
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        Ok(self.load_host_key("identity-id")?.map(|k| *k))
+    }
+
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        self.put_host_key("identity-id", id, true)
+    }
+
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let got: Option<String> = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1")
+                .fetch_optional(&pool)
+                .await
+                .map_err(mode_table_err)?;
+            got.map(|m| {
+                crate::identity::IdentityMode::parse(&m).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
+            })
+            .transpose()
+        })
+    }
+
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            sqlx::query("INSERT INTO identity_mode (id, mode) VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET mode = EXCLUDED.mode")
+                .bind(mode.as_str())
+                .execute(&pool)
+                .await
+                .map_err(mode_table_err)?;
+            Ok(())
+        })
+    }
+
+    fn claim_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<crate::identity::IdentityMode> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // The read is its own statement: after a conflicting insert it sees the winner's committed row.
+            sqlx::query("INSERT INTO identity_mode (id, mode) VALUES (1, $1) ON CONFLICT (id) DO NOTHING")
+                .bind(mode.as_str())
+                .execute(&pool)
+                .await
+                .map_err(mode_table_err)?;
+            let recorded: String = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1").fetch_one(&pool).await.map_err(mode_table_err)?;
+            crate::identity::IdentityMode::parse(&recorded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
         })
     }
 
@@ -2163,6 +2443,7 @@ mod tests {
             predicate: Some(("p".to_string(), "v".to_string())),
             limit: 51,
             cursor: Some(Cursor::new("m", "ws/5")),
+            deadline: None,
         };
         for (label, q) in [("path order", &path_order), ("property order desc", &prop_desc)] {
             let built = build_query(q);
@@ -2405,6 +2686,111 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The production children page (`CHILDREN_PAGE_SQL`) reads the parent index: under a forced
+    /// generic plan it is an index scan on `object_attrs_parent_path`, with no Sort, and over
+    /// 5,000 grandchildren it visits only the children. A page query whose parent expression
+    /// differs from the migration's loses the index, so this is the pin on the two agreeing.
+    /// The index is partial: a roughly 2,030-byte `@shared/` key with a roughly 2,027-byte parent (the tag adds to the round numbers) must still insert.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_lp_children_page_uses_the_parent_index() {
+        use sqlx::Row;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
+        else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!(
+                "SKIP pg_lp_children_page_uses_the_parent_index: RESTACT_DATABASE_URL unset"
+            );
+            return;
+        };
+        let _lockers = with_lockers();
+        let _pg = lp_connect(&url);
+        let tag = format!(
+            "lc{}x{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let parent = format!("{tag}/x");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        let run = async {
+            sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
+            let seed = format!(
+                "INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '@shared/{tag}/' || (SELECT string_agg(chr(48 + (random() * 74)::int), '') \
+                     FROM generate_series(1, 1990)) || '/c', '{{}}'::jsonb; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{parent}/c' || n, '{{}}'::jsonb FROM generate_series(1, 3) n; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{parent}/c1/g' || n, '{{}}'::jsonb FROM generate_series(1, 5000) n; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{tag}/other/' || n, '{{}}'::jsonb FROM generate_series(1, 2000) n"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut conn).await?;
+            sqlx::raw_sql("ANALYZE object_attrs").execute(&mut conn).await?;
+            sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+                .execute(&mut conn)
+                .await?;
+            sqlx::raw_sql("SET LOCAL enable_seqscan = off").execute(&mut conn).await?;
+            let name = format!("lc_{}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "PREPARE {name}(text, text, int8) AS {}",
+                super::CHILDREN_PAGE_SQL
+            )))
+            .execute(&mut conn)
+            .await?;
+            let explain = format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {name}('{parent}', '{parent}/', 100)"
+            );
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut conn).await?;
+            let plan: serde_json::Value = rows[0].try_get(0)?;
+            Ok::<_, sqlx::Error>(plan)
+        };
+        let result = run.await;
+        // Always roll back: the shared CI database must not keep these rows.
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
+        let plan = result.expect("seed + explain");
+
+        let root = plan
+            .get(0)
+            .and_then(|p| p.get("Plan"))
+            .unwrap_or_else(|| panic!("unexpected EXPLAIN shape: {plan}"));
+        let mut nodes = Vec::new();
+        plan_nodes(root, &mut nodes);
+        let scans: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
+            .collect();
+        assert_eq!(scans.len(), 1, "one object_attrs node: {plan}");
+        let scan = scans[0];
+        let kind = scan["Node Type"].as_str().unwrap_or("");
+        assert!(
+            kind == "Index Scan" || kind == "Index Only Scan",
+            "children page read as {kind}, not an index scan: {plan}"
+        );
+        assert_eq!(
+            scan["Index Name"].as_str().unwrap_or(""),
+            "object_attrs_parent_path",
+            "the page must use the parent index: {plan}"
+        );
+        assert!(
+            nodes.iter().all(|n| {
+                let t = n["Node Type"].as_str().unwrap_or("");
+                t != "Sort" && t != "Incremental Sort" && t != "Seq Scan"
+            }),
+            "the index supplies the order: no Sort, no Seq Scan: {plan}"
+        );
+        // 3 children, plus at most one boundary tuple; the 5,000 grandchildren are never read.
+        let read = scan["Actual Rows"].as_f64().unwrap_or(f64::MAX)
+            + scan["Rows Removed by Filter"].as_f64().unwrap_or(0.0)
+            + scan["Rows Removed by Index Recheck"].as_f64().unwrap_or(0.0);
+        assert!(read <= 4.0, "the page read {read} rows for 3 children: {plan}");
     }
 
     /// restact#378 / ADR-0028 L7: DESCENDING property order, paged by keyset across several

@@ -73,6 +73,7 @@ Registration is validated up front:
 | `intervalSeconds` below the floor (10 seconds by default) | `400`, `intervalSeconds=1 is below the server floor 10` |
 | a `target` that is not a deployed verb | `400`, `target 'nope:x' does not resolve to a deployed verb` |
 | a `target` that is a function | `400`; only actions can be scheduled |
+| any create while the host is busy with reads | `503` with `Retry-After: 1`; nothing was registered, so retry it |
 
 ## 3. Register a subscription
 
@@ -97,7 +98,7 @@ curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://loc
 curl http://localhost:8080/v1/heartbeat
 ```
 
-The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases.
+The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it.
 
 ## What the action receives
 
@@ -150,6 +151,7 @@ Delete any anonymous registrations, such as the ones made earlier in this guide,
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Smallest accepted `intervalSeconds`. |
 | `RESTACT_MAX_SCHEDULES` | `32` | Live schedules per tenant. A registration past it answers `429` `quota`. |
 | `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. A registration past it answers `429` `quota`. |
+| `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` | `4` | Creates and deletes of schedules and subscriptions one authenticated caller may have running at once. Past it, `429` `quota` with `Retry-After: 1`; retry. `0` or `off` disables. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Minimum gap between two firings of one subscription. This bounds a loop where a subscribed action writes the object it subscribes to. |
 | `RESTACT_DISABLE_SCHEDULES` | off | `1` turns the schedule timer off. Registration answers `501` and discovery omits the `schedules` feature. |
 | `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` turns eventing off. Subscription registration answers `501`, existing subscriptions stop firing, and discovery omits `verb-subscriptions`. It also stops the events the host publishes on each data-plane write and the server-sent event stream. Lifecycle hooks still fire. A delete still records its `onDelete` boundary when history persists (`RESTACT_DURABLE_EVENTS` or PostgreSQL), and is refused `503` if it cannot, so the object's earlier events never replay after you turn eventing back on. |

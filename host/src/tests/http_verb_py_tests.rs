@@ -37,7 +37,11 @@ pub(crate) fn py_runner() -> Option<String> {
 }
 
 pub(crate) fn open(store: Arc<dyn Store>, py: &str) -> Arc<AppState> {
-    let st = build(store, Cfg { mcp: true, ..Default::default() });
+    open_at(store, py, false)
+}
+
+fn open_at(store: Arc<dyn Store>, py: &str, atomic: bool) -> Arc<AppState> {
+    let st = build(store, Cfg { mcp: true, atomic, ..Default::default() });
     crate::bootstrap::bootstrap_py_runner(&st, py);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.http_verbs = Some(HttpVerbsConfig::for_test(&["x-a", "x-b"], &[], false));
@@ -608,11 +612,13 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
         let root = uniq("t15f").replace('-', "");
         let log = format!("{root}log");
         let q = format!("{HTTP_ACTION}&request_headers=x-a&object=allow&exec=public");
+        // A hook fired by a write inside a verb runs within what is left of that root verb's wall, so the root gets the long limit too.
+        let wq = format!("{q}&wall_ms=30000");
         let hook = format!("def invoke(i):\n    try:\n        v = str(request.header('x-a'))\n    except Exception:\n        v = 'ERR'\n    obj.set_at('{log}', 'seen', v)\n    return 'ok'\n");
-        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &q, &hook).await;
+        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &wq, &hook).await;
         let src = format!("def handle(i):\n    obj.set_at('{root}/w1', 'k', 'v')\n    return {{'body': 'self=' + str(request.header('x-a'))}}\n");
         let route = format!("{root}x:run");
-        deploy(&st, &route, &q, &src).await;
+        deploy(&st, &route, &wq, &src).await;
         let o = post_headers(&st, &route, &[("x-a", "alpha")]).await;
         assert_eq!(o.text, "self=alpha", "[{be}] control: {}", o.text);
         let req = Request::builder()
@@ -623,9 +629,79 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
             .body(Body::empty())
             .expect("request");
         let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
-        assert_eq!(resp.status(), StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired)");
+        let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        assert_eq!(status, StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired; a hook that did not fire logs `[hook ...] not fired: <reason>` on the host's stderr): {}", String::from_utf8_lossy(&bytes));
         let t = String::from_utf8_lossy(&bytes).into_owned();
         assert!(t.contains("None") && !t.contains("alpha") && !t.contains("ERR"), "[{be}] the hook read none: {t}");
+    }
+}
+
+// ---- a trap ends only the trapping verb's invocation -----------------------------------------------------
+
+/// The callee's own `request.method()` traps it; the calling verb catches the `trap` and answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calling_verb_catches_a_callees_trap_in_python() {
+    for backend in backends() {
+        let be = backend.name;
+        let Some(py) = py_runner() else { return };
+        let st = open(backend.store.clone(), &py);
+        let u = uniq("t17p").replace('-', "");
+        let (kid, caller, bare) = (format!("{u}k:run"), format!("{u}c:run"), format!("{u}b:run"));
+        deploy(&st, &kid, "kind=function", "def invoke(i):\n    return request.method()\n").await;
+        let src = format!("def invoke(i):\n    try:\n        compose('{kid}', '')\n        c = 'returned'\n    except Exception as e:\n        c = str(e)\n    return 'CAUGHT:' + c\n");
+        deploy(&st, &caller, &format!("kind=action&calls={kid}"), &src).await;
+        let o = post_headers(&st, &caller, &[]).await;
+        assert_eq!(o.status, StatusCode::OK, "[{be}] a caller that catches the callee's trap answers: {}", o.text);
+        assert!(o.text.contains("CAUGHT:") && o.text.contains("trap") && !o.text.contains("returned"), "[{be}] the caught code is trap: {}", o.text);
+        // An uncaught callee trap is the caller's trap, so the catch above is what saved the invocation.
+        let src = format!("def invoke(i):\n    return 'RAN_OK ' + compose('{kid}', '')\n");
+        deploy(&st, &bare, &format!("kind=action&calls={kid}"), &src).await;
+        let o = post_headers(&st, &bare, &[]).await;
+        assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "[{be}] {}", o.text);
+        assert!(o.text.contains("trap") && !o.text.contains("RAN_OK"), "[{be}] {}", o.text);
+    }
+}
+
+/// The trap discards the callee's frame, never the caller's, at both consistency levels. The control callee makes
+/// the same write without the call, so the missing `k` is the trap's discard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_callee_trap_keeps_the_callers_writes_in_python() {
+    for backend in backends() {
+        for atomic in [false, true] {
+            let Some(py) = py_runner() else { return };
+            let st = open_at(backend.store.clone(), &py, atomic);
+            for (label, kid_src, want_k) in [
+                ("trapping callee", "def invoke(i):\n    obj.set('k', 'v')\n    return request.method()\n", false),
+                ("control callee", "def invoke(i):\n    obj.set('k', 'v')\n    return 'ok'\n", true),
+            ] {
+                let be = format!("{}/{}/{label}", backend.name, if atomic { "atomic" } else { "default" });
+                let ns = uniq("t17q").replace('-', "");
+                deploy(&st, &format!("{ns}/%7Bid%7D:kid"), "kind=action&object=allow", kid_src).await;
+                // The edge is the concrete object: `{id}` in a declared edge names a literal object.
+                let src = format!("def invoke(i):\n    obj.set('mark', '1')\n    try:\n        compose('{ns}/o1:kid', '')\n    except Exception as e:\n        return 'caught:' + str(e)\n    return 'returned'\n");
+                deploy(&st, &format!("{ns}/%7Bid%7D:run"), &format!("kind=action&object=allow&calls={ns}/o1:kid"), &src).await;
+                let o = post_headers(&st, &format!("{ns}/o1:run"), &[]).await;
+                assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+                if want_k {
+                    assert!(o.text.contains("returned"), "[{be}] control: the callee ran to completion: {}", o.text);
+                } else {
+                    assert!(o.text.contains("caught:") && o.text.contains("trap"), "[{be}] the callee trapped and the caller caught trap: {}", o.text);
+                }
+                let req = Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/{ns}/o1"))
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+                    .body(Body::empty())
+                    .expect("request");
+                let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+                assert_eq!(resp.status(), StatusCode::OK, "[{be}] the object exists");
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                let t = String::from_utf8_lossy(&bytes).into_owned();
+                assert!(t.contains("mark"), "[{be}] the caller's write survived: {t}");
+                assert_eq!(t.contains("\"k\""), want_k, "[{be}] the callee's write: {t}");
+            }
+        }
     }
 }

@@ -18,12 +18,17 @@ The compiler build declares a 1024 MiB maximum, so a VALIDATE point whose unboun
 
 Every leg measures the pair in `WASM_RUNNER_PAIR_DIR` when it is set (a path relative to the repository root, or absolute), else the local build in `examples/wasm-runner/target/wasm-runner`. Each native item records the sha256s of the pair it loaded (`pair`); `node/transpile.mjs` records the pair it transpiled in `node/gen/PAIR.json`, which the Node and workerd drivers report as `meta.sha256`. `assemble.mjs` refuses runs that measured different pairs, naming the runs and sha256 prefixes. For the published figures, point every leg at the release pair, so that the measured pair is the published pair.
 
+`results.json` also records `pair_inputs`: a fingerprint of the committed files and Dockerfile stages that decide the release pair's bytes, so a change to any of them shows up without a build. They are `examples/wasm-runner/` (except `calibration/`, `harness/`, `tests/`, `README.md` and `clippy.toml`), the `*.wit` files under `wit/`, `host/src/wasm_exec/component_count.rs`, `scripts/release/wasm-runner-inner.sh`, and the `rust-toolchain` and `wasm-runner` stages of `release/build.Dockerfile` (comments, blank lines and trailing spaces do not count). `make check-calibration-inputs` compares the recorded value with `HEAD` and fails when they differ, or while `pair_inputs` has never been recorded. There are two ways out: a full re-run (below), or, when `make release-runners` still builds the sha256s in `pair_sha256`, the anchors fold (`assemble.mjs --fold-anchors` of the release anchors, see "The wasm-runner calibration" in `docs/project/releasing.md`). The fold's anchors must come from a fresh `make release-runners` of this head; the release workflow's calibrated-pair check is the backstop if they do not. A full assemble and the release fold record the new fingerprint through `assemble.mjs`, which reads it from committed files only and refuses to write while an input has uncommitted changes; a fold of the local anchors leaves it as it was. Never edit `pair_inputs` by hand.
+
 ## A full re-run
 
-From the repository root, with a quiet machine (1-minute load below 4) and each step on its own:
+Commit every input to the pair first: `assemble.mjs` records the fingerprint of `HEAD` and refuses a dirty input. From the repository root, with a quiet machine (1-minute load below 4) and each step on its own:
 
 ```sh
 make release-runners
+make build-wasm-runner
+scripts/build-js-runner.sh
+scripts/build-py-runner.sh
 export WASM_RUNNER_PAIR_DIR=dist/runners/wasm-runner
 cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_export_inputs
 cd examples/wasm-runner/calibration/node
@@ -35,10 +40,12 @@ for run in run1 run2 run3; do
   (cd examples/wasm-runner/calibration/node && mise exec node@22 -- node --expose-gc calibrate.mjs --run $run)
 done
 (cd examples/wasm-runner/calibration/workerd && mise exec node@22 -- npm ci && for run in w1 w2; do mise exec node@22 -- node calibrate.mjs --run $run; done)
+CALIBRATION_ANCHOR_LABEL=release cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture
+(unset WASM_RUNNER_PAIR_DIR; CALIBRATION_ANCHOR_LABEL=local cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture)
 node examples/wasm-runner/calibration/assemble.mjs --runs run1,run2 --rerun run3 --workerd w1,w2
 ```
 
-`run3` is the third run of the points the first two disagree on: run only those points: assemble once without `--rerun`, read the disagreeing points from `agreement.*.worst_timing_cases`, then set `CALIBRATION_POINTS=name|name` for the native tests and `--filter` for the Node driver. A workerd run that starts above a load of 4 does not count.
+`run3` is the third run of the points the first two disagree on: run only those points: assemble once without `--rerun`, read the disagreeing points from `agreement.*.worst_timing_cases`, then set `CALIBRATION_POINTS=name|name` for the native tests and `--filter` for the Node driver. A workerd run that starts above a load of 4 does not count. The input export reads the local JavaScript and Python runner builds as real-world components. `assemble.mjs` takes `pair_sha256` from the release anchors and `local_build_sha256` from the local ones, so skipping either leaves the old pair's sha256s in `results.json`.
 
 ## Memory cap
 

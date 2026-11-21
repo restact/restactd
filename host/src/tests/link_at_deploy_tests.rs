@@ -12,6 +12,7 @@
 //! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd link_at_deploy -- --test-threads=2`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::tests::BlobUnbounded;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -182,9 +183,11 @@ fn executors(store: Arc<dyn Store>) -> Vec<(&'static str, Arc<dyn Executor>, Opt
     let dir = tempfile::tempdir().expect("tempdir");
     let inner = WasmtimeExecutor::new(store).expect("executor");
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    pe.set_confinement(None);
     // The worker opens the data directory as its own store, which needs the server's key.
     FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     // An unknown route is answered by a worker, which must be the real host binary, not the libtest harness.
+    pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     let process: Arc<dyn Executor> = Arc::new(pe);
     vec![("in-process", inproc, None), ("process-isolation", process, Some(dir))]
@@ -225,7 +228,7 @@ fn deploy_refuses_a_component_that_does_not_link_and_stores_and_indexes_nothing(
             assert!(exec.resolve_kind(route).is_none(), "{ctx}: the verb must not be indexed");
             assert!(exec.descriptors().iter().all(|d| !d.route.contains("link:probe")), "{ctx}: absent from discovery");
             let sha = crate::store::sha256_hex(&bytes);
-            assert!(store.get_blob(&sha).unwrap().is_none(), "{ctx}: the component bytes must not be stored");
+            assert!(store.blob_unbounded(&sha).unwrap().is_none(), "{ctx}: the component bytes must not be stored");
         }
     }
 }
@@ -241,7 +244,7 @@ fn deploy_refuses_a_component_without_the_world_export_and_stores_and_indexes_no
             assert!(store.deployments().unwrap().is_empty(), "{ctx}: no deployment record may be stored");
             assert!(exec.resolve_kind(route).is_none(), "{ctx}: the verb must not be indexed");
             let sha = crate::store::sha256_hex(&bytes);
-            assert!(store.get_blob(&sha).unwrap().is_none(), "{ctx}: the component bytes must not be stored");
+            assert!(store.blob_unbounded(&sha).unwrap().is_none(), "{ctx}: the component bytes must not be stored");
         }
     }
 }
@@ -282,7 +285,7 @@ fn runner_registration_refuses_a_component_that_does_not_link() {
                 "{ctx}: the language must not be advertised"
             );
             let sha = crate::store::sha256_hex(&bytes);
-            assert!(store.get_blob(&sha).unwrap().is_none(), "{ctx}: the runner bytes must not be stored");
+            assert!(store.blob_unbounded(&sha).unwrap().is_none(), "{ctx}: the runner bytes must not be stored");
         }
     }
 }
@@ -403,7 +406,7 @@ async fn http_deploy_refuses_a_component_that_does_not_link_with_disallowed_impo
 
             assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
             let sha = crate::store::sha256_hex(&bytes);
-            assert!(store.get_blob(&sha).unwrap().is_none(), "{ctx}: the bytes are not stored");
+            assert!(store.blob_unbounded(&sha).unwrap().is_none(), "{ctx}: the bytes are not stored");
 
             let (s, _, text) = req(&st, "GET", &format!("/v1/{route}"), Some(&alice), None).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: the refused verb must not resolve: {text}");
@@ -427,7 +430,7 @@ async fn http_deploy_refuses_a_component_without_the_world_export_with_invalid_c
             assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
             assert_names(&text, names, &ctx);
             assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
-            assert!(store.get_blob(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: the bytes are not stored");
+            assert!(store.blob_unbounded(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: the bytes are not stored");
             let (s, _, text) = req(&st, "GET", &format!("/v1/{route}"), Some(&alice), None).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: the refused verb must not resolve: {text}");
         }
@@ -456,7 +459,7 @@ async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_
             let recs = recorded(&store, &route);
             assert_eq!(recs.len(), 1, "{ctx}");
             assert_eq!(recs[0].sha256, good_sha, "{ctx}: the previously deployed code is untouched");
-            assert!(store.get_blob(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: refused bytes not stored");
+            assert!(store.blob_unbounded(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: refused bytes not stored");
         }
     }
 }

@@ -2,7 +2,8 @@
 #   runners  - the two trusted runner components (QuickJS JS tier, monty Python tier) built from
 #              pinned inputs: the Rust image by digest (the FROM line below), cargo-component and a
 #              WASI SDK checked against a sha256 (release/versions.env). Dependencies are `--locked`; the
-#              sources sit at the fixed path /src, so two builds give identical bytes.
+#              sources sit at the fixed path /src, so two builds give identical bytes. The steps are
+#              scripts/release/runners-inner.sh, shared with the development Dockerfile.
 #   wasm-runner - the WebAssembly runner pair (compiler and runtime builds), cargo on the same toolchain, each build with its declared memory maximum.
 # The `linux-x86_64` and `linux-aarch64` stages are the toolchains for the Linux release binaries: manylinux_2_28 (glibc 2.28,
 # so the binaries run on anything from RHEL 8 / Debian 10 up) with the Rust toolchain of the pinned rust image copied in (rustup's
@@ -16,28 +17,18 @@ ARG CARGO_COMPONENT_VERSION=0.21.1
 ARG WASI_SDK_VERSION=24.0
 ARG WASI_SDK_SHA256_X86_64=c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5
 
-RUN rustup target add wasm32-wasip2
-RUN cargo install cargo-component --locked --version "${CARGO_COMPONENT_VERSION}"
-
-# The WASI SDK, verified before it is unpacked. WASI_SDK makes rquickjs-sys use it and never download.
-RUN curl -fsSL -o /tmp/wasi-sdk.tar.gz \
-        "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz" \
-    && echo "${WASI_SDK_SHA256_X86_64}  /tmp/wasi-sdk.tar.gz" | sha256sum -c - \
-    && mkdir /opt/wasi-sdk && tar -xzf /tmp/wasi-sdk.tar.gz -C /opt/wasi-sdk --strip-components 1 \
-    && rm /tmp/wasi-sdk.tar.gz
+# The toolchain and the build are scripts/release/runners-inner.sh, which the development Dockerfile's `runners`
+# stage runs too, so the dev image carries these same bytes (restact#795): the wasm32-wasip2 target, cargo-component
+# and the WASI SDK, verified before it is unpacked; WASI_SDK makes rquickjs-sys use it and never download.
+COPY scripts/release/runners-inner.sh /usr/local/bin/runners-inner.sh
+RUN bash /usr/local/bin/runners-inner.sh toolchain
 ENV WASI_SDK=/opt/wasi-sdk
 
 WORKDIR /src
 COPY wit ./wit
 COPY examples/js-runner ./examples/js-runner
 COPY examples/py-runner ./examples/py-runner
-# Build root (C and Rust) and CARGO_HOME mapped as scripts/build-js-runner.sh does, so these bytes match a local build.
-RUN cd examples/js-runner && CFLAGS_wasm32_wasip2="-ffile-prefix-map=/src=." RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/src=." cargo component build --locked --release --target wasm32-wasip2
-RUN cd examples/py-runner && cargo component build --locked --release --target wasm32-wasip2
-RUN mkdir /out \
-    && cp examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \
-          examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm /out/ \
-    && cd /out && sha256sum js_runner.wasm py_runner.wasm > SHA256SUMS
+RUN bash /usr/local/bin/runners-inner.sh build /out
 
 # Conformance fixtures (the conformance tarball's share/restact-conformance/fixtures): on top of the runners stage's toolchain.
 FROM runners AS fixtures

@@ -18,6 +18,8 @@ pub(crate) async fn serve(
     mut builder: HostBuilder,
     lock_out: &mut Option<Arc<datadir_lock::DataDirLock>>,
 ) -> Result<(), BootError> {
+    // First, before any worker or compile child exists (ADR-0178).
+    boot::apply_parent_dumpable()?;
     // Governed-creation boot interlock (ADR-0085 D2): RESTACT_GOVERNED_CREATION=1
     // without RESTACT_POLICY_INHERITANCE=1 is refused at startup — fail-safe,
     // never half-on. Without inheritance, `nearest_marked_anchor` never resolves
@@ -281,10 +283,26 @@ pub(crate) async fn serve(
             return Err(BootError::refused(format!("compile cache: {e}")));
         }
     };
+    // ADR-0168: the loaded-component bound, resolved once; an unusable value refuses boot.
+    let loaded_bound = match wasm_exec::component_charge::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     // ADR-0071 A4: the page-token key is created (insert-if-absent) HERE, once, at server boot,
     // before the executor is built; a bad key file is a fatal refusal, like a bad cache key.
     let page_token_key = match page_token::server_key(store.as_ref()) {
         Ok(k) => k,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    // ADR-0173 D3: before the executor is built and before any bootstrap write.
+    let identity = match boot_identity(store.as_ref()) {
+        Ok(c) => c,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             return Err(BootError::refused(e));
@@ -321,8 +339,10 @@ pub(crate) async fn serve(
         object_binding.is_coupled(),
         wasm_exec::policy_inheritance_from_env(),
     );
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, identity, wasi_limits, loaded_bound)?;
     let compile_hold = wexec.hold_compile_cache();
+    wexec.set_loaded_auth(auth_configured);
+    let pinned_bytes = wexec.pinned_bytes_reader();
     let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
@@ -456,18 +476,35 @@ pub(crate) async fn serve(
         return Err(BootError::refused("RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"));
     }
     let process_isolation = isolate;
+    // A junk value refuses boot in either executor mode; the mode only acts under process isolation.
+    let confinement_mode = match std::env::var(confine::VARIABLE) {
+        Ok(v) => confine::ConfinementMode::parse(Some(&v), process_isolation),
+        Err(std::env::VarError::NotPresent) => confine::ConfinementMode::parse(None, process_isolation),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{} is not valid UTF-8", confine::VARIABLE)),
+    }
+    .map_err(|e| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    })?;
     let exec: Arc<dyn Executor> = if process_isolation {
         println!(
             "isolation: per-request worker process{}",
             if pg_active { ", postgresql-backed" } else { "" }
         );
         telemetry::facade::set_isolation_posture("process");
+        // Boot decides here; each worker applies the plan to itself before it runs anything (`worker.rs`).
+        let plan = boot::plan_worker_confinement(
+            confinement_mode,
+            data_dir.as_deref(),
+            if pg_active { pg_url.as_deref() } else { None },
+            wexec.compile_cache_root(),
+        )?;
+        let worker_confinement = boot::confirm_worker_confinement(confinement_mode, plan)?;
         // `None` is how the parent says "I run the PostgreSQL backend" (restact#255): the
         // worker then inherits `RESTACT_DATABASE_URL`; with a directory it is stripped.
-        Arc::new(process_exec::ProcessExecutor::new(
-            wexec,
-            if pg_active { None } else { data_dir.clone() },
-        )?)
+        let mut pe = process_exec::ProcessExecutor::for_boot(wexec, if pg_active { None } else { data_dir.clone() })?;
+        pe.set_confinement(worker_confinement);
+        Arc::new(pe)
     } else {
         telemetry::facade::set_isolation_posture("in-process");
         Arc::new(wexec)
@@ -766,6 +803,8 @@ pub(crate) async fn serve(
     let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // Junk in the registration-write cap refuses boot.
+    let registration_write_cap = registrations::write_cap_from_env().map_err(boot_fatal)?;
     // ADR-0175: junk in either blocking-read variable refuses boot, even when the share would be inactive.
     let (read_limit, read_share) = read_limiter::from_env().map_err(boot_fatal)?;
     // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
@@ -842,7 +881,7 @@ pub(crate) async fn serve(
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
-        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64)),
+        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64).with_write_cap(registration_write_cap)),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,
@@ -887,6 +926,11 @@ pub(crate) async fn serve(
     if let Some(hold) = compile_hold {
         hold.boot_pass();
     }
+    tracing::info!(
+        target: telemetry::facade::TARGET_BOOT,
+        "loaded components: up to {loaded_bound} bytes per process; runners pinned: {} bytes",
+        pinned_bytes()
+    );
     // Boot's compiles are done: from here a child compiles on one thread.
     compile_parallel.store(false, std::sync::atomic::Ordering::Relaxed);
 
@@ -1196,6 +1240,23 @@ pub(crate) async fn serve(
     }
 }
 
+/// The one `ChildConfig` this host compiles through: the resolved limits and the mode the variables name.
+pub(crate) fn host_child_config(
+    exe: std::path::PathBuf,
+    memory_mb: u64,
+    cpu_seconds: u32,
+    get: impl Fn(&str) -> Option<String>,
+) -> crate::compile_child::ChildConfig {
+    crate::compile_child::ChildConfig::new(exe).memory_mb(memory_mb).cpu_seconds(cpu_seconds).domain(compile_child_domain(get))
+}
+
+/// The domain of the compile child this host spawns itself (ADR-0177): the isolation and confinement variables
+/// through `child_domain`. A junk value reads as unset here; boot refuses it a few lines later.
+pub(crate) fn compile_child_domain(get: impl Fn(&str) -> Option<String>) -> crate::compile_child::ChildDomain {
+    let isolation = get("RESTACT_ISOLATION").is_some_and(|v| v == "process");
+    crate::compile_child::child_domain(isolation, get(confine::VARIABLE).as_deref())
+}
+
 /// ADR-0164 D2/D5: read the compile limits, probe the compile child, log the ceiling, and compile uploads in a
 /// child under a scheduler from here on. Returns the switch that lets boot's own compiles use the child's threads.
 fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::path::PathBuf>) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
@@ -1239,10 +1300,12 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
             if platform == boot::Platform::MacOs { "not enforced on this platform".to_string() } else { "enforced".to_string() }
         }
     };
+    let cfg = host_child_config(exe, limits.memory_mb, limits.cpu_seconds, |k| std::env::var(k).ok());
+    let domain = crate::compile_child::describe_domain(cfg.domain_mode(), confine::kernel_abi());
     let (baseline_mb, oom_applied) = report.map_or((0, false), |r| (r.baseline_kib.div_ceil(1024), r.oom_score_adj == 1000));
     tracing::info!(
         target: TARGET,
-        "compile ceiling: memory={} MiB ({memory}) cpu={} s concurrency={} baseline={baseline_mb} MiB oom_score_adj={}",
+        "compile ceiling: memory={} MiB ({memory}) cpu={} s concurrency={} baseline={baseline_mb} MiB oom_score_adj={} child domain={domain}",
         limits.memory_mb,
         limits.cpu_seconds,
         limits.concurrency,
@@ -1263,7 +1326,6 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
             limits.cpu_seconds
         );
     }
-    let cfg = ChildConfig::new(exe).memory_mb(limits.memory_mb).cpu_seconds(limits.cpu_seconds);
     wexec.set_compile_mode(CompileMode::Child(cfg));
     wexec.set_compile_scheduler(compile_cache::sched::Scheduler::new(limits.concurrency as usize, limits.cpu_seconds));
     let parallel = wexec.compile_parallel_flag();
@@ -1300,6 +1362,28 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 pub(crate) use super::listen::apply_send_buffer;
+
+/// The identity key and settings a server boots with (ADR-0173 D3). Quiet unless the host discloses real
+/// identities, or has just created the key.
+fn boot_identity(store: &dyn Store) -> Result<identity::IdentityConfig, String> {
+    // Settings first, so a bad one refuses before anything is written.
+    let (disclose, claims) = identity::settings_from_env()?;
+    let mut fresh = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut fresh[..]).map_err(|e| format!("identity key: no randomness: {e}"))?;
+    let boot = identity::resolve_boot_key(store, disclose, &fresh)?;
+    if boot.created {
+        tracing::info!(target: telemetry::facade::TARGET_BOOT, "identity key: created");
+    }
+    if disclose {
+        let keyless = match (&boot.key, store.identity_key_id()) {
+            (Some(_), _) => "",
+            (None, Ok(Some(_))) => " (the identity key is lost)",
+            (None, _) => " (this store has no identity key)",
+        };
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_IDENTITY_DISCLOSE_REAL is on; verbs see real caller identities{keyless}");
+    }
+    Ok(identity::IdentityConfig { key: boot.key, disclose_real: disclose, claims })
+}
 
 /// The `blocking reads:` boot line (ADR-0175), and the warnings for an unbounded or crowded blocking pool.
 fn log_read_limit(authenticated: bool, limit: Option<usize>, share: Option<usize>, wasm_permits: usize) {

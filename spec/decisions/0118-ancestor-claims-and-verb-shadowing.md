@@ -276,7 +276,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     principal with K or more own descendants under an absent X needs the operator to create X
     (Consequences). Another principal cannot make P's probe more expensive, because only P's own
     rows are walked before the first foreign one. P can make its own probe slower, up to K, and the
-    timing of that walk is residual H4b. The depth concern raised on #292 (`/a/r/e/a/l/l/y/...`)
+    timing of that walk is residual H4b. The walk also ends by the writing caller's deadline (a verb
+    frame's wall, the tree's, a worker's or the request's): a read that runs past it refuses the write as
+    `timeout` (504), not as a store error or a claim, and a verb's guest cannot catch it. The depth concern raised on #292 (`/a/r/e/a/l/l/y/...`)
     applies to option (b) below, not to this probe.
   - **No ancestor locking.** A race in which P's probe of `X` passes while Q creates `X/d` lets
     Q's object land under P's new `X`. The result is the same as if P had created X a moment

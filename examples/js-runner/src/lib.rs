@@ -41,8 +41,13 @@
 //! guests an empty environment, so the built-in cap always applies there.
 #[allow(warnings)]
 mod bindings;
+mod heap;
+#[cfg(test)]
+mod heap_alloc_tests;
 #[cfg(test)]
 mod heap_cap_tests;
+#[cfg(test)]
+mod heap_code_tests;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
@@ -127,7 +132,7 @@ fn parse_frame(payload: &[u8]) -> Result<Frame<'_>, &'static str> {
 
 /// The heap a call runs under: the frame's cap can only lower the built-in heap, and a cap above it
 /// gives the built-in heap rather than an error (ADR-0171 D2). The floor clamp is belt and braces
-/// with `parse_frame`'s check: QuickJS reads a limit of 0 as unlimited.
+/// with `parse_frame`'s check.
 fn effective_heap(cap: Option<u32>) -> usize {
     cap.map_or(SCRIPT_HEAP_BYTES, |c| (c as usize).clamp(MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES))
 }
@@ -145,8 +150,8 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// The smallest per-call heap cap a frame may carry: the measured minimum that runs a trivial
-/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). It also keeps a zero
-/// cap out: QuickJS reads a heap limit of 0 as unlimited.
+/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). The floor keeps the
+/// cap at a size where a trivial script still runs.
 const MIN_SCRIPT_HEAP_BYTES: usize = 1024 * 1024;
 
 /// A tick is one call of the interrupt handler, about every 10,000 QuickJS poll points. The cap on
@@ -178,14 +183,18 @@ const BACKSTOP_EXIT: i32 = 97;
 /// caller report `cpu-budget` whatever error the abort surfaced as. A few QuickJS builtins (the
 /// Promise constructor, thenable lookup, `using` disposal) swallow it and let the script resume;
 /// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
-/// `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0173) charges its native
+/// `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0182) charges its native
 /// builtins by the work they do, so they reach the handler about every 10M fuel; what it does not
 /// charge (a realloc's copy of a heap-sized block, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
-fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
-    let rt = Runtime::new().map_err(|e| err("internal", e.to_string()))?;
-    rt.set_memory_limit(heap); // < the host's 32 MiB memory limiter — this one bites.
+fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
+    // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
+    // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
+    let heap_alloc = heap::CountingAlloc::deferred();
+    let (refused, cap) = (heap_alloc.record(), heap_alloc.cap());
+    let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
+    cap.set(heap);
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
     // in the wasm build QuickJS's own overflow check does NOT reliably fire before
     // the wasm guard page (its per-frame C-stack accounting under-counts), so deep
@@ -216,7 +225,7 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>),
         }
         flag.get()
     })));
-    Ok((rt, tripped))
+    Ok((rt, tripped, refused))
 }
 
 /// Stop the instance: a wasm trap in the component, a distinct process exit natively (the unit
@@ -639,6 +648,20 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
+    // obj.setSubject / obj.setSubjectAt → object-set-subject: write the caller's real subject
+    // to a property, returning nothing (ADR-0173 D7).
+    obj.set(
+        "setSubject",
+        Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            object::set_subject(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "setSubjectAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            object::set_subject_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
     // obj.setAt / obj.shape / obj.shapeAt → the ADR-0033 increment: cross-object
     // write (gated as the caller) + object-graph introspection.
     obj.set(
@@ -787,6 +810,14 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // actor() (ADR-0109 D11): AMBIENT, a plain passthrough of the host's frame
     // record; a string, or null when no delegation bounds the frame.
     caller.set("actor", Function::new(ctx.clone(), identity::actor)?)?;
+    // subjectKind() (ADR-0173 D6): "real" or "pairwise".
+    caller.set(
+        "subjectKind",
+        Function::new(ctx.clone(), || match identity::subject_kind() {
+            identity::SubjectForm::Real => "real",
+            identity::SubjectForm::Pairwise => "pairwise",
+        })?,
+    )?;
     g.set("caller", caller)?;
 
     // request / response → the ambient HTTP view of the frame (ADR-0161 D6). Present in every mode;
@@ -1036,7 +1067,7 @@ fn run_with_limits(script: &[u8], input: &[u8], max_ticks: u32, heap: usize) -> 
 /// through the response setters; otherwise (and in mode 0x01, which never looks for `handle`) it
 /// calls `invoke(input)` (ADR-0161 D16).
 fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool) -> Result<Vec<u8>, InvocationError> {
-    let (rt, tripped) = new_runtime(max_ticks, heap)?;
+    let (rt, tripped, refused) = new_runtime(max_ticks, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
@@ -1081,7 +1112,18 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     if tripped.get() {
         return Err(cpu_budget());
     }
-    result
+    // A refused allocation makes the engine throw an error it words itself; once the heap refused
+    // anything, a `script-error` is exhaustion and carries a fixed text, never the script's.
+    match (refused.get(), result) {
+        (Some(cause), Err(e)) if e.code == "script-error" => Err(err(
+            "memory-limit",
+            match cause {
+                heap::Cause::Cap => "script heap limit exceeded",
+                heap::Cause::Backing => "memory limit exceeded",
+            },
+        )),
+        (_, result) => result,
+    }
 }
 
 #[cfg(test)]
@@ -1096,7 +1138,7 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
 /// the host maps to 422.
 fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
-    let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
+    let (rt, _, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
@@ -1333,8 +1375,8 @@ mod tests {
         assert_eq!(e.code, "internal");
         let mem = b"function invoke(i){ var k = []; for (var n = 0; n < 8; n++) k.push('x'.repeat(1048576) + n); return String(k.length); }";
         let e = <Component as Guest>::invoke(capped(FRAME_RUN, 4 * 1024 * 1024, mem, b"")).expect_err("over the cap");
-        assert_eq!(e.code, "script-error");
-        assert!(e.message.contains("out of memory"), "{}", e.message);
+        assert_eq!(e.code, "memory-limit");
+        assert_eq!(e.message, "script heap limit exceeded");
         assert_eq!(<Component as Guest>::invoke(frame(FRAME_RUN, mem, b"")).expect("uncapped"), b"8");
     }
 
@@ -2225,7 +2267,7 @@ mod tick_env_tests {
 }
 
 /// A builtin that works for a long time inside one call must charge the interrupt counter and stop
-/// when the handler trips (ADR-0173). Each case runs in a child process with a wall timeout, so a
+/// when the handler trips (ADR-0182). Each case runs in a child process with a wall timeout, so a
 /// builtin that ignores the interrupt fails by timeout instead of hanging the suite. The scripts do
 /// their setup with builtins only (no script loop), so the tick cap is spent inside the builtin
 /// under test and never by the interpreter.
@@ -2299,6 +2341,14 @@ mod builtin_abort_tests {
     macro_rules! big {
         ($bits:literal) => {
             concat!("(function () { var s = 'a'; while (s.length < (1 << ", $bits, ")) s = s + s; return s; })()")
+        };
+    }
+
+    /// A dense array of 2**bits `undefined`s. Nothing charges `push.apply`, while `concat`, `fill` and `Array.from` over a
+    /// long array are charged, so only this builds one under the cap.
+    macro_rules! dense {
+        ($bits:literal) => {
+            concat!("(function () { var c = new Array(60000), a = []; while (a.length < (1 << ", $bits, ")) a.push.apply(a, c); a.length = 1 << ", $bits, "; return a; })()")
         };
     }
 
@@ -2380,17 +2430,17 @@ mod builtin_abort_tests {
         arraylike_reverse => "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })";
         arraylike_splice => "Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 1)";
         arraylike_sort => "Array.prototype.sort.call({ length: 1 << 18 })";
-        fast_copywithin => "Array.from({ length: 1 << 19 }).copyWithin(0, 1)";
-        fast_reverse => "Array.from({ length: 1 << 19 }).reverse()";
-        fast_splice => "Array.from({ length: 1 << 18 }).splice(0, 1)";
-        fast_indexof => "Array.from({ length: 1 << 19 }).indexOf(2)";
-        fast_lastindexof => "Array.from({ length: 1 << 19 }).lastIndexOf(2)";
-        fast_includes => "Array.from({ length: 1 << 19 }).includes(2)";
+        fast_copywithin => concat!(dense!("19"), ".copyWithin(0, 1)");
+        fast_reverse => concat!(dense!("19"), ".reverse()");
+        fast_splice => concat!(dense!("18"), ".splice(0, 1)");
+        fast_indexof => concat!(dense!("19"), ".indexOf(2)");
+        fast_lastindexof => concat!(dense!("19"), ".lastIndexOf(2)");
+        fast_includes => concat!(dense!("19"), ".includes(2)");
         // The comparison's own bound: 6000 elements gather and write back in 12k units, under the 30k a 3-tick cap
         // allows, and their ~75k comparisons trip it. (Removing the comparison poll turns these red.)
         sort_short_strings => "Array(6000).fill('ab').sort()";
         sort_numbers => "Array(6000).fill(7).sort()";
-        fast_slice => "Array.from({ length: 1 << 19 }).slice()";
+        fast_slice => concat!(dense!("19"), ".slice()");
         arraylike_slice => "Array.prototype.slice.call({ length: 2 ** 32 - 1 })";
         arraylike_splice_all => "Array.prototype.splice.call({ length: 2 ** 32 - 1 }, 0)";
         // About 160 KiB of text: its conversion is charged 20k units, so only the values and bytes consumed by the
@@ -2527,7 +2577,7 @@ mod builtin_abort_tests {
     /// A repeat that is cut off frees the buffer it was filling: the memory in use after the abort is what it was before.
     #[test]
     fn an_aborted_repeat_frees_its_buffer() {
-        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| c.eval::<(), _>("1").unwrap());
         rt.run_gc();
@@ -2545,7 +2595,7 @@ mod builtin_abort_tests {
     /// operands (built by `setup`, which stays) apart. (A BigInt is not a collected object, so only a count of the bytes
     /// in use sees a leak.)
     fn an_aborted_script_leaves_nothing_behind(setup: &str, script: &str, what: &str) {
-        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| c.eval::<(), _>(setup).unwrap());
         rt.run_gc();
@@ -2608,17 +2658,14 @@ mod builtin_abort_tests {
     }
 
     /// The victim builders must themselves finish under the cap, or a cell would end in its builder and pass without
-    /// reaching the builtin it is about. `concat` and `fill` over a long array are charged, so the long arrays are built
-    /// by `Array.from({ length })`, whose elements are `undefined`: reverse, copyWithin, slice and splice cost the same
+    /// reaching the builtin it is about. `concat`, `fill` and `Array.from` over a long array are charged, so the long arrays are built
+    /// by `push.apply`, whose elements are `undefined`: reverse, copyWithin, slice and splice cost the same
     /// fuel per element over them as over numbers, indexOf, lastIndexOf and includes 15 to 35 percent less. The join and
     /// sort cells need values, so they use a shorter filled array that their builtin still runs past the cap on.
     #[test]
     fn the_victim_builders_finish_under_the_cap() {
-        for bits in [13, 16, 18, 19] {
-            expect_ok(
-                "victim builder",
-                &format!("function invoke(i){{ var a = Array.from({{ length: 1 << {bits} }}); return 'done'; }}"),
-            );
+        for build in [dense!("13"), dense!("16"), dense!("18"), dense!("19")] {
+            expect_ok("victim builder", &format!("function invoke(i){{ var a = {build}; return 'done'; }}"));
         }
         expect_ok("filled victim", "function invoke(i){ var a = Array(1 << 13).fill(1); return 'done'; }");
         // The sort victims are filled.
@@ -2672,11 +2719,11 @@ mod builtin_abort_tests {
     }
 
     reentrancy_cases! {
-        copywithin => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.copyWithin(0, 1)";
-        reverse => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.reverse()";
+        copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)";
+        reverse => dense!("19"), "v.length = 0", "v.reverse()";
         sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()";
-        indexof => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.indexOf(2)";
-        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array.from({ length: 1 << 19 }))";
+        indexof => dense!("19"), "v.length = 0", "v.indexOf(2)";
+        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")");
     }
 }
 
@@ -2702,7 +2749,7 @@ mod interpreted_unwind_tests {
 
     /// How many hook callbacks ran during a call. `trips` says whether the 3-tick cap must cut it off.
     fn callbacks_in(script: &str, trips: bool) -> i32 {
-        let (rt, tripped) = new_runtime(3, SCRIPT_HEAP_BYTES).unwrap();
+        let (rt, tripped, _) = new_runtime(3, SCRIPT_HEAP_BYTES).unwrap();
         let ctx = Context::full(&rt).unwrap();
         ctx.with(|ctx| {
             install_globals(&ctx).unwrap();
@@ -2757,7 +2804,7 @@ mod interpreted_unwind_tests {
     }
 }
 
-/// Results that must not change when a builtin gains interrupt polling (ADR-0173): sizes that sit on
+/// Results that must not change when a builtin gains interrupt polling (ADR-0182): sizes that sit on
 /// either side of a chunk boundary, the fast array path against the same contents as an array-like
 /// (the spec makes them equal), BigInt identities, and string search against a naive search.
 #[cfg(test)]
@@ -2947,7 +2994,7 @@ mod value_crossing_tests {
 
     /// The message of the exception `js_to_pv` left pending, or a failure if it returned a value.
     fn pending_message(script: &str) -> String {
-        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
             let v: rquickjs::Value = c.eval(script).unwrap();
@@ -2973,7 +3020,7 @@ mod value_crossing_tests {
     #[test]
     fn a_tripped_interrupt_inside_stringify_is_not_turned_into_invalid_input() {
         // The array is built by doubling, which a 3-tick cap does not trip in; stringifying it does.
-        let m = pending_message("Array.from({ length: 1 << 19 })");
+        let m = pending_message("(function () { var c = new Array(60000), a = []; while (a.length < (1 << 19)) a.push.apply(a, c); a.length = 1 << 19; return a; })()");
         assert_eq!(m, "interrupted", "the interrupt was replaced (a catchable invalid-input, or another error)");
     }
 
@@ -2987,11 +3034,11 @@ mod value_crossing_tests {
     /// Control: the victim of the interrupt cell is built under the cap, so the cell reaches stringify.
     #[test]
     fn the_stringify_victim_is_built_under_the_cap() {
-        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
             let n: usize = c
-                .eval("Array.from({ length: 1 << 19 }).length")
+                .eval("(function () { var c = new Array(60000), a = []; while (a.length < (1 << 19)) a.push.apply(a, c); a.length = 1 << 19; return a; })().length")
                 .unwrap();
             assert_eq!(n, 1 << 19);
         });

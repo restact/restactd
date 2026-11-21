@@ -115,6 +115,8 @@ pub(super) fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
         kind: VerbKind::Action,
         principal: principal(who),
         invoker: principal(who),
+        owner: who.to_string(),
+        owner_chain: true,
         actor: None,
         invoker_granted: false,
         effective: CapSet { compose: false, data: true, event: false, llm: false },
@@ -698,7 +700,9 @@ fn worker_reports_store_fault_as_503() {
     let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+    pe.set_confinement(None);
     FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
     inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
@@ -1025,7 +1029,9 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
     let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+    pe.set_confinement(None);
     FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
     inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");

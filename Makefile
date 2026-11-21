@@ -66,7 +66,7 @@ test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both
 	cargo test --locked --manifest-path $(WR_MANIFEST)
 	cargo test --locked --manifest-path $(WR_MANIFEST) --no-default-features
 	cargo test --locked --manifest-path $(WR_HARNESS_MANIFEST)
-	node --test examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs examples/wasm-runner/calibration/node/envelope.test.mjs
+	node --test examples/wasm-runner/calibration/inputs.test.mjs examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs examples/wasm-runner/calibration/node/envelope.test.mjs
 
 .PHONY: clippy-wasm-runner
 clippy-wasm-runner: ## Clippy (warnings are errors) on the wasm-runner, native and wasm32-wasip2, both feature sets
@@ -92,8 +92,8 @@ run-release: ## Run the host (release) on :8080, with the built-in site and the 
 	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
-kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
-	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"
+kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
+	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"; test_host_kill_locked "$$p"
 
 ##@ Test / lint / CI gates
 .PHONY: test
@@ -165,7 +165,7 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 	node --test site/play.test.mjs
 
 .PHONY: deny
-deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
+deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner harness + the restact-sdk (advisories/licenses/bans/sources)
 	cargo deny --locked check
 	cargo deny --all-features check  # ADR-0100 D12 / C.7a pin 9: re-run with `otel` (and every other feature) on
 	cargo deny --manifest-path $(JS_MANIFEST) --config deny.toml check
@@ -173,6 +173,7 @@ deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (adv
 	cargo deny --manifest-path $(PY_MANIFEST) --target x86_64-unknown-linux-gnu --config deny.toml check
 	cargo deny --manifest-path $(SDK_MANIFEST) --config deny.toml check
 	cargo deny --manifest-path $(WR_MANIFEST) --target wasm32-wasip2 --config deny.toml check
+	cargo deny --manifest-path $(WR_HARNESS_MANIFEST) --config deny.toml check
 
 .PHONY: secrets-scan
 secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
@@ -188,7 +189,7 @@ check-version: ## Guard: the lockstep version is consistent across manifests, lo
 	./scripts/release/bump-version.sh --check
 
 .PHONY: check-unsafe
-check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
+check-unsafe: ## Guard: two allow(unsafe_code) sites, counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe.sh
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe-selftest.sh
 
@@ -250,13 +251,27 @@ check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /t
 check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
 	./scripts/ci/test-suite-run-dirs.sh
 
-run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, TERM and timeout keep it
+run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, a signal (a second one during cleanup too) and timeout keep it
 	./scripts/ci/test-run-dir.sh
+
+.PHONY: check-confinement-default check-confinement-default-selftest
+check-confinement-default: ## Fail when a script boots a host under RESTACT_ISOLATION=process without the shared RESTACT_WORKER_CONFINEMENT rule (macOS has no Landlock)
+	./scripts/ci/check-confinement-default.sh
+
+check-confinement-default-selftest: ## Selftest of the confinement rule (Darwin and Linux, explicit wins) and of its guard against a failing fixture
+	./scripts/ci/test-confinement-default.sh
 
 .PHONY: check-release-gate
 check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions (self-test first)
 	./scripts/check-release-gate-selftest.sh
 	./scripts/check-release-gate.sh
+
+.PHONY: check-calibration-inputs check-calibration-inputs-selftest
+check-calibration-inputs: ## Guard: results.json's recorded fingerprint of the wasm-runner pair's inputs matches the committed tree
+	node examples/wasm-runner/calibration/inputs.mjs --check
+
+check-calibration-inputs-selftest: ## Self-test of the pair-inputs fingerprint (scratch git repos)
+	node --test examples/wasm-runner/calibration/inputs.test.mjs
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
@@ -332,7 +347,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -342,11 +357,17 @@ workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck o
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
+STATIC_GATES += check-deny-legs
+.PHONY: check-deny-legs
+check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
+	bash scripts/ci/test-deny-legs.sh
+	python3 -I scripts/ci/check-deny-legs.py
+
 check-static-gates: ## Self-test of the drift guard, then the guard: every STATIC_GATES entry has a step in ci.yml's static job, bar the two run as raw commands
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test package-check-verify crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -355,6 +376,12 @@ sync-image-pins: ## Rewrite every copy of a pinned image to the tag and digest D
 
 check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest and matches a pin Dependabot watches
 	bash scripts/ci/test-image-pins.sh
+
+check-image-pins-resolve-test: ## Offline self-test of the image-pin resolve check and `check-image-pins.sh --list` (recorded registry answers, no network)
+	bash scripts/ci/test-image-pins-resolve.sh
+
+check-image-pins-resolve: ## Ask each registry whether every digest-pinned image is still served (network; the nightly workflow runs it, it is not a static gate)
+	bash scripts/ci/check-image-pins-resolve.sh
 
 check-no-apt-test: ## Self-test of the no-apt guard, then the guard on this tree: no workflow step installs from the distro mirrors at run time
 	bash scripts/ci/test-no-apt.sh
@@ -373,6 +400,9 @@ check-host-wit-selftest: ## Self-test of check-host-wit.sh (edited, missing and 
 
 package-check: ## Package the four publishable crates on a scratch copy (publish = false stripped) and check file lists + .crate sizes (offline)
 	bash scripts/release/package-check.sh
+
+package-check-verify: ## package-check, but cargo also builds each .crate and resolves against crates.io (network; the weekly workflow runs it)
+	bash scripts/release/package-check.sh --verify
 
 package-check-test: ## Fixture tests of scripts/release/package-check.sh (file lists and .crate sizes)
 	bash scripts/release/package-check-test.sh
@@ -412,10 +442,10 @@ update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against 
 	bash scripts/ci/test-update-pins-issue.sh
 
 .PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential
-quickjs-upstream-test: ## SLOW, opt-in: quickjs-ng's own tests on upstream + the patch series, under ASan/UBSan (UPDATE_TEST262=1 adds test262; ADR-0173)
+quickjs-upstream-test: ## SLOW, opt-in: quickjs-ng's own tests on upstream + the patch series, under ASan/UBSan (UPDATE_TEST262=1 adds test262; ADR-0182)
 	bash scripts/quickjs-upstream-test.sh
 
-quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree (UPDATE=1 rewrites the goldens from the pristine build; ADR-0173)
+quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
 	bash scripts/quickjs-differential.sh
 
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network)
@@ -424,7 +454,7 @@ quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
 
-check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ (self-test, then the real tree; ADR-0173)
+check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ (self-test, then the real tree; ADR-0182)
 	bash scripts/quickjs-vendor-selftest.sh
 	bash scripts/quickjs-vendor.sh --check
 
@@ -509,6 +539,10 @@ compile-ceiling-test: ## Deploy compiles in a child under a memory ceiling and C
 .PHONY: isolation-test
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
+
+.PHONY: worker-env-test
+worker-env-test: ## The isolation worker's environment is rebuilt from an allowlist
+	./scripts/worker-env-test.sh
 
 .PHONY: object-binding-test
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
@@ -616,6 +650,10 @@ response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIG
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
+
+.PHONY: pairwise-identity-test
+pairwise-identity-test: ## Pairwise caller identity: key lifecycle, refusals, identity-key create, restore, set-subject, both backends (ADR-0173)
+	./scripts/pairwise-identity-test.sh
 
 .PHONY: checkpoint-test
 checkpoint-test: ## Durable checkpoints (POST /admin/checkpoint): gating, @host events, restore drill, both backends (ADR-0048)

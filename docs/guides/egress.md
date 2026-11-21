@@ -245,6 +245,18 @@ These answers are the host working as intended:
 | A connector whose destination is not in `RESTACT_EGRESS_ALLOW` | `egress-not-allowed`: `the destination example.org:9999 is not in RESTACT_EGRESS_ALLOW` |
 | A connector the secret does not list in its `connectors` member | `secret-not-bound`: a secret travels only where both its owners point |
 
+## Who a budget bills
+
+An `llm` call spends from a budget the connector's owner holds, and the budget keeps a tally for each caller. Those entries (`totals.bySubject`, each open reservation's `principal` and each ledger row's `principal`) are named by the caller id a verb owned by the budget's owner reads from `identity.subject()`: the pairwise id by default, or the real subject when the host runs with `RESTACT_IDENTITY_DISCLOSE_REAL`. An anonymous caller shows as `anonymous`. The id is the same in every budget that owner holds, on every node and across restarts.
+
+To cap one caller, wait for its first spend, copy its key from `totals.bySubject`, and put that key in `subCeilings`. A verb of yours can also read the id from `identity.subject()`. There is no way to cap a caller by name before it has spent. A `subCeilings` key that is a real subject binds nobody on a host that does not disclose real identities.
+
+Replacing the identity key (`restactd identity-key create --replace`), changing `RESTACT_IDENTITY_DISCLOSE_REAL`, or reassigning the budget to another owner (an admin reown) changes every pairwise id, so each `subCeilings` entry keyed by one stops binding until you set it again from the new `bySubject` keys. The root ceiling keeps binding throughout.
+
+A verb owned by someone else that spends through your connector, and can read the budget's `state`, can see which entry its call changed and so match your id for its caller with its own. Keep `read` on the budget's `state` to yourself if that matters.
+
+The real caller is in the host's log. The `llm-audit:` line carries `principal=` (the verb's runs-as principal) and `invoker=` (the caller the call is billed to), then the connector's provider, model, budget and ledger sequence number.
+
 ## Limits and quotas
 
 Hard ceilings apply to every call. A connector can only lower them.

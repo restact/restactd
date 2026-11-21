@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Selftest of scripts/quickjs-vendor.sh (ADR-0173): every way the vendored QuickJS tree can stop being
+# Selftest of scripts/quickjs-vendor.sh (ADR-0182): every way the vendored QuickJS tree can stop being
 # "the pristine crate, minus EXCLUDE, plus the patch series" must make `--check` fail, and a good copy
 # must pass. Fixtures are a tiny synthetic crate and a one-line patch, built under ${TMPDIR:-/tmp}.
 #

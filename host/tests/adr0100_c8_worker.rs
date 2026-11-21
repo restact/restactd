@@ -100,6 +100,8 @@ fn c8_pin9_worker_traceparent_is_graft_aware_and_no_exporter_var_reaches_the_chi
     let stub = OtlpStub::start();
     let mut env = base_env(&stub);
     env.push(("RESTACT_ISOLATION".into(), "process".into()));
+    // Dumpable workers, so the pin can read each worker's environ.
+    env.push(("RESTACT_PARENT_DUMPABLE".into(), "1".into()));
     env.push(("RESTACT_LOG_FORMAT".into(), "json".into()));
     // A worker compiles the js-runner at start; under load that alone can
     // approach the 30 s default kill.

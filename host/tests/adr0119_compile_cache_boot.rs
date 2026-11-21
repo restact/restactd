@@ -51,6 +51,14 @@ fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandl
     (log, h)
 }
 
+/// One `request` frame: u32 big-endian length (type byte plus payload), type byte 0, the JSON.
+fn request_frame(json: &str) -> Vec<u8> {
+    let mut frame = (json.len() as u32 + 1).to_be_bytes().to_vec();
+    frame.push(0);
+    frame.extend_from_slice(json.as_bytes());
+    frame
+}
+
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().expect("log")).into_owned()
 }
@@ -320,9 +328,9 @@ fn the_boot_sweep_removes_a_stale_foreign_fingerprint_directory() {
 
 #[test]
 fn a_worker_process_never_sweeps() {
-    // A RESTACT_WORKER child shares the cache and must not run the boot sweep (D6: "the server
-    // process, not a worker"). It is handed a REAL request carrying the cache root and a key, so it
-    // gets past parsing and builds its executor on that root: a wrongly placed sweep would run.
+    // A RESTACT_WORKER child must not run the boot sweep (D6: "the server process, not a worker"), and
+    // holds no cache root or key at all (ADR-0180). The root is in its environment anyway, and a REAL
+    // request gets it past parsing and builds its executor: a worker that read the variable would sweep.
     use std::io::Write;
     let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
@@ -349,8 +357,7 @@ fn a_worker_process_never_sweeps() {
     let req = serde_json::json!({
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},
-        "compile_cache_root": root.to_str().unwrap(),
-        "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
+        "parent_pid": std::process::id(), "confinement": "skip",
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_WORKER", "1")
@@ -359,13 +366,13 @@ fn a_worker_process_never_sweeps() {
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", data.path())
-        .env_remove("RESTACT_COMPILE_CACHE_DIR")
+        .env("RESTACT_COMPILE_CACHE_DIR", &root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn worker");
-    child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+    child.stdin.take().unwrap().write_all(&request_frame(&req.to_string())).unwrap();
     let (stdout, r1) = drain(child.stdout.take().unwrap());
     let (stderr, r2) = drain(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -377,8 +384,11 @@ fn a_worker_process_never_sweeps() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = (r1.join(), r2.join());
-    let resp: serde_json::Value = serde_json::from_str(text(&stdout).trim())
-        .unwrap_or_else(|e| panic!("the worker answered with a response, proving it ran past parsing ({e}); stderr:\n{}", text(&stderr)));
+    // stdout is one `reply` frame (type byte 3): a 4-byte length, the type, then the response.
+    let raw = stdout.lock().expect("log").clone();
+    assert!(raw.len() > 5 && raw[4] == 3, "the worker answered with a reply frame, proving it ran past parsing; stdout {:?}; stderr:\n{}", text(&stdout), text(&stderr));
+    let resp: serde_json::Value = serde_json::from_slice(&raw[5..])
+        .unwrap_or_else(|e| panic!("the reply frame holds a response ({e}); stderr:\n{}", text(&stderr)));
     assert!(resp.get("ok").is_some(), "a WireResponse: {resp}");
     assert!(entry.exists(), "a worker leaves the cache alone");
 }
@@ -402,8 +412,7 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
     let req = serde_json::json!({
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},
-        "compile_cache_root": root.to_str().unwrap(),
-        "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
+        "parent_pid": std::process::id(), "confinement": "skip",
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_WORKER", "1")
@@ -418,7 +427,7 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn worker");
-    child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+    child.stdin.take().unwrap().write_all(&request_frame(&req.to_string())).unwrap();
     let (stdout, r1) = drain(child.stdout.take().unwrap());
     let (stderr, r2) = drain(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);

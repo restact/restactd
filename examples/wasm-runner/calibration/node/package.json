@@ -14,5 +14,10 @@
   "scripts": {
     "transpile": "node transpile.mjs",
     "calibrate": "node --expose-gc calibrate.mjs"
+  },
+  "overrides": {
+    "@bytecodealliance/jco-std": {
+      "minimatch": "11.0.8"
+    }
   }
 }

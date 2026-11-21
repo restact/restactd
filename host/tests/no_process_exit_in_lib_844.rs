@@ -16,6 +16,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("compile_child.rs", "std::process::exit(EXIT_PANIC)", "the child's panic hook: any other panic"),
     ("compile_child.rs", "std::process::exit(code)", "child_main: the code run_child chose"),
     ("compile_child.rs", "std::process::exit(EXIT_WATCHDOG)", "the child's wall watchdog thread"),
+    // The confinement boot probe is a re-exec entry as well: it reports to its parent through one stdout line and
+    // an exit code, so there is no caller to return to.
+    ("confine.rs", "std::process::exit(0)", "the boot probe child: the plan applied and was reported"),
+    ("confine.rs", "std::process::exit(1)", "the boot probe child: the plan could not be applied"),
+    // A worker is a re-exec entry too. A returned error would reach the guest, which could catch it and write.
+    ("worker.rs", "std::process::exit(1)", "the artifact ask: a broken exchange ends the worker before the guest sees it (ADR-0180 D4)"),
 ];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

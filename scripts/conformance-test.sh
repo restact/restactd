@@ -11,9 +11,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
 leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
-[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, webhook, httpoff or all)"; exit 2; }
+[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, webhook, httpoff, identreal or all)"; exit 2; }
 for l in $(echo "$LEGS" | tr ',' ' '); do
-  case "$l" in all|inproc|iso|objbind|webhook|httpoff) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, webhook, httpoff or all)"; exit 2 ;; esac
+  case "$l" in all|inproc|iso|objbind|webhook|httpoff|identreal) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, webhook, httpoff, identreal or all)"; exit 2 ;; esac
 done
 # MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
@@ -60,7 +60,9 @@ mint_with() {
 }
 ALICE=""; BOB=""; GINA=""; CLIENT=""; OPERATOR=""; DELEG_REG=""; DELEG_DOOR=""; DELEG_AUD=""
 if command -v openssl >/dev/null 2>&1; then
-  ALICE="$(mint alice)"; BOB="$(mint bob)"
+  # Both carry identity:disclose: a server that requires the caller's consent before a verb stores their real subject
+  # (OBJ/SET-SUBJECT) gets it; one that does not require it ignores the scope. No check reads or matches scopes.
+  ALICE="$(mint_with alice '"scope":"identity:disclose"')"; BOB="$(mint_with bob '"scope":"identity:disclose"')"
   GINA="$(mint_with gina '"groups":["builders"]')"
   # An ordinary bearer whose subject begins `client:` (ADR-0109 D8's reservation: AUTHZ/DELEG-CLIENT-SUBJECT).
   CLIENT="$(mint client:conformance)"
@@ -126,7 +128,7 @@ conf() {
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" RESTACT_TOKEN_DELEGATED_AUD="$DELEG_AUD" \
     RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
@@ -336,6 +338,33 @@ httpoff_leg() {
 if leg httpoff; then
   httpoff_leg "in-process executor" ""
   httpoff_leg "process-isolation worker" 1
+fi
+
+# A host that discloses the real identity (ADR-0173 D1): the default legs are pairwise, so IDENT/REAL skips there.
+# This leg runs the identity checks against a disclosing host and REQUIRES `identity-real` and IDENT/REAL to PASS (a SKIP
+# would mean the host stopped advertising it); the pairwise-only checks must SKIP, not fail. Needs the tokens (openssl).
+identreal_leg() {
+  local label="$1" iso="$2" out data
+  say "Disclosing host ($label)"
+  data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-identreal.XXXXXX")"
+  start_host "identreal $label" \
+    env RESTACT_OBJECT_BINDING=implicit RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
+    RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-identrealout.XXXXXX")"
+  HV_REQ= RESTACT_CONFORMANCE_ONLY='IDENT/,AUTHZ/DELEG-ACTOR,OBJ/SET-SUBJECT,DISC/IDENTITY' RESTACT_CONFORMANCE_NO_SETUP=1 \
+    CONF_REQUIRE=identity-real,identity-subject-kind conf >"$out" 2>&1 || echo "FAIL ($label identreal): the identity checks failed"
+  sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+  grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
+  grep -qE '^ +PASS IDENT/REAL ' "$out" || { echo "FAIL ($label identreal): IDENT/REAL must PASS (a SKIP means identity-real is not advertised)"; RC=1; }
+  grep -qE '^ +PASS IDENT/PAIRWISE|^ +FAIL IDENT/PAIRWISE' "$out" && { echo "FAIL ($label identreal): IDENT/PAIRWISE must SKIP on a disclosing host"; RC=1; }
+  grep -E '^(fatal|error)' "$out" || true
+  rm -f "$out"
+  stop_host
+  rm -rf "$data"
+}
+if [ -n "$ALICE" ] && leg identreal; then
+  identreal_leg "in-process executor" ""
+  identreal_leg "process-isolation worker" 1
 fi
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"

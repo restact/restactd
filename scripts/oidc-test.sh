@@ -143,6 +143,9 @@ code() {
   [ "$c" = "$want" ] && ok "$desc (HTTP $c)" || bad "$desc — wanted $want, got $c"
 }
 # body <desc> <want-substr> <curl-args...>
+# A verb reads a principal as a pairwise identifier, not the token's subject (ADR-0173 D4): relations, not literals.
+call() { curl -gs "$@"; }
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
 body() {
   local desc="$1" want="$2"; shift 2
   local out; out="$(curl -gs "$@")"
@@ -168,11 +171,16 @@ BOBH=(-H "Authorization: Bearer $VALID_BOB")
 
 say "Valid OIDC token establishes the principal (subject/roles/scopes)"
 code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public&$WALL"
-body "alice sees her subject"   "alice@corp.example" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+A1="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"; A2="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+B1="$(call "${BOBH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+is_pw "alice sees a pairwise subject" "$A1"
+is_pw "bob sees a pairwise subject" "$B1"
+[ "$A1" = "$A2" ] && ok "alice's two calls read the same identifier" || bad "alice's identifier changed: '$A1' vs '$A2'"
+[ "$A1" != "$B1" ] && ok "alice and bob read different identifiers" || bad "alice and bob read the same identifier '$A1'"
 body "alice is not anonymous"   "false"  "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
 body "alice sees her roles"     "editor" "${AH[@]}" -X POST --data-binary 'roles'  "$B/v1/who:me"
 body "alice sees her scopes"    "write"  "${AH[@]}" -X POST --data-binary 'scopes' "$B/v1/who:me"
-body "alice sees a scalar claim" "eng"   "${AH[@]}" -X POST --data-binary 'claim dept' "$B/v1/who:me"
+body "alice's claims are withheld by default" "<none>" "${AH[@]}" -X POST --data-binary 'claim dept' "$B/v1/who:me"
 body "anonymous sees 'anonymous'" "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 
 say "MOO ownership: the verified subject owns its uploads"
@@ -190,7 +198,10 @@ code "garbage bearer -> 401"     401 -H "Authorization: Bearer not.a.jwt"   -X P
 
 say "Reserved external subjects (restact#325): OIDC, prefix agent:"
 stop_host
-start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" || { echo "host did not restart; see $LOG"; exit 2; }
+# The checks below read which subject was accepted, so verbs see real identities here (ADR-0173 D1); the store
+# records the mode, so the switch is the operator's act.
+RESTACT_DATA_DIR="$DATA" ./target/debug/restactd identity-key mode real >>"$LOG" 2>&1 || { echo "identity-key mode real failed; see $LOG"; exit 2; }
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" || { echo "host did not restart; see $LOG"; exit 2; }
 for t in AGENT COLON SPACE ZWSP; do
   tok="${!t}"
   code "$t who:me -> 401"  401 -H "Authorization: Bearer $tok" -X POST --data-binary 'whoami' "$B/v1/who:me"
@@ -206,7 +217,7 @@ done
 
 say "RESTACT_EXTERNAL_SUBJECT_ALLOW=colon admits only the colon rule"
 stop_host
-start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon || { echo "host did not restart; see $LOG"; exit 2; }
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon || { echo "host did not restart; see $LOG"; exit 2; }
 body "COLON who:me returns the workload subject" "repo:o/r:ref:refs/heads/main" -H "Authorization: Bearer $COLON" -X POST --data-binary 'whoami' "$B/v1/who:me"
 for t in AGENT SPACE ZWSP; do
   tok="${!t}"
@@ -215,7 +226,7 @@ done
 
 say "HS256 beside OIDC: the reserved namespace is served on the same header"
 stop_host
-start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_JWT_SECRET="$HS_SECRET" || { echo "host did not restart; see $LOG"; exit 2; }
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_JWT_SECRET="$HS_SECRET" || { echo "host did not restart; see $LOG"; exit 2; }
 body "HS256 agent:ws:slug is served" "agent:ws:slug" -H "Authorization: Bearer $HS_AGENT" -X POST --data-binary 'whoami' "$B/v1/who:me"
 code "OIDC AGENT is still refused" 401 -H "Authorization: Bearer $AGENT" -X POST --data-binary 'whoami' "$B/v1/who:me"
 

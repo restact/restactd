@@ -7,7 +7,7 @@ summary: >-
   runs no script. A static check proves the copy is the pinned crate plus the series. No wit/, standard,
   discovery or restactd behaviour change.
 ---
-# ADR-0173 — A patched QuickJS whose native builtins honour the interrupt
+# ADR-0182 — A patched QuickJS whose native builtins honour the interrupt
 
 **Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. The approval covers every decision listed under "Approval" below, with one condition on D8. **Amends:** ADR-0024 sub-decision 4
 (the sentence that builtins looping natively never reach the handler, so a fuel-less host keeps its own
@@ -182,6 +182,11 @@ each at its measured figure (`scripts/quickjs-differential.sh` holds the limits)
 `map_has_short_keys/16` and `/100000` +2.66% (the length check every hashed key pays), and `map_has_rope/16` +5.35%
 (a rope key is charged leaf by leaf).
 
+Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
+empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
+empty arena counts as live, so the collection trigger and the out-of-memory boundary move by at most the retained arenas
+(up to 31 x 4 KiB).
+
 ## Alternatives considered
 
 - **The series only, with the tree generated into `target/` at build time.** Smallest footprint and integrity by
@@ -224,7 +229,7 @@ each at its measured figure (`scripts/quickjs-differential.sh` holds the limits)
   runner's release note is revised. A restactd host keeps running already-deployed JS verbs on their deploy-time
   runner until they are redeployed, which needs no action, since restactd does not need the fix.
 - Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only
-  code costs the same fuel, except a `for-of` over a builtin iterator (its step is inlined without the poll, since its loop
+  code costs the same fuel to within 0.001%, except a `for-of` over a builtin iterator (its step is inlined without the poll, since its loop
   polls: at most 0%, budget 1%); a
   patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,

@@ -24,8 +24,8 @@
 //!   `Json` (#1447); an unknown profile or format value, a missing value or an unknown flag is an
 //!   `Err` that names the offending text.
 //!
-//! The headings below were generated once from the split drafts at stackumi/restact-specs commit
-//! 255a0e9 (`~/code/restact-specs-wt/spec-split`): every `#`..`####` heading of each
+//! The headings below were generated once from the split drafts at stackumi/restact commit
+//! 255a0e9: every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
 //! later is added here with the check that maps to it.
@@ -282,6 +282,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/LIM-01",
     "CORE/LIM-02",
     "CORE/LIM-04",
+    "CORE/LIM-05",
     "CORE/METH-01",
     "CORE/METH-02",
     "CORE/METH-03",
@@ -301,6 +302,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/RES-05",
     "CORE/RESERVED-DELEG-AUD-01",
     "CORE/RESERVED-READSET-01",
+    "DISC/IDENTITY-CONSISTENCY",
     "DISC/REFERENCE-DEPLOYMENT",
     "DISC/VERB-SUB-READ-GATE",
     "DISCOVERY/BADTOKEN-401",
@@ -313,6 +315,20 @@ const LEGACY_IDS: &[&str] = &[
     "IDENT/GROUPS",
     "IDENT/INVOKER",
     "IDENT/INVOKER-PY",
+    "IDENT/CLAIM-SUB",
+    "IDENT/CLAIM-SUB-PY",
+    "IDENT/INVOKER-PAIRWISE",
+    "IDENT/INVOKER-PAIRWISE-PY",
+    "IDENT/PAIRWISE",
+    "IDENT/PAIRWISE-PY",
+    "IDENT/REAL",
+    "IDENT/REAL-PY",
+    "IDENT/REQUIRES-REAL",
+    "IDENT/REQUIRES-REAL-PY",
+    "IDENT/SUBJECT-KIND",
+    "IDENT/SUBJECT-KIND-PY",
+    "OBJ/SET-SUBJECT",
+    "OBJ/SET-SUBJECT-PY",
     "OPENAPI/FILTERED",
     "OPT/ACCESSOR-CREATE",
     "OPT/ACCESSOR-FALLBACK",
@@ -770,7 +786,7 @@ fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
 
 /// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
-/// stackumi/restact-specs commit 255a0e9. `code-management` and `verb-reference-deployment` await a
+/// stackumi/restact commit 255a0e9. `code-management` and `verb-reference-deployment` await a
 /// maintainer's ruling; `data-plane` and `composition` are unruled. Update with that table.
 const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
 
@@ -835,7 +851,7 @@ fn the_reserved_name_checks_are_core() {
 /// and recommends a compute limit in a deterministic unit.)
 #[test]
 fn the_limit_checks_are_core_limits() {
-    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04"] {
+    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04", "CORE/LIM-05"] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Core, "Resource Limits"), "{id}");
     }

@@ -10,6 +10,9 @@ use super::*;
 use crate::executors::Executor;
 
 impl Executor for WasmtimeExecutor {
+    fn identity_disclosed(&self) -> bool {
+        self.ctx.identity.disclose_real
+    }
     fn deploy(
         &self,
         route: &str,
@@ -49,7 +52,7 @@ impl Executor for WasmtimeExecutor {
         route: &str,
         bytes: &[u8],
         opts: &DeployOptions,
-        component: wasmtime::component::Component,
+        component: crate::compile_cache::Loaded,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         WasmtimeExecutor::prepare_wasm_with(self, route, bytes, opts, Some(component))
     }

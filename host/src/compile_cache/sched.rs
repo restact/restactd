@@ -2,13 +2,14 @@
 //! queues on its own, keys take turns, and a request that ran no compile is refused for free. Also the
 //! deploy negative cache and the request-deadline extension the timeout layer sets.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
+use super::lazy::Shared;
 use super::slots::{SlotFiles, SlotGuard};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
@@ -68,23 +69,95 @@ struct Waiter {
     grant: oneshot::Sender<()>,
 }
 
+/// What a key's FIFO holds: a deploy waiter, or a shared reload by sha (ADR-0168 D6).
+enum Entry {
+    Deploy(Waiter),
+    Item(String),
+}
+
+enum Msg {
+    /// Run the compile: the slot is held.
+    Run,
+    /// Another waiter's run ended with an outcome true of the bytes.
+    Done(Shared),
+}
+
+struct ItemWaiter {
+    id: u64,
+    key: String,
+    /// The request's deadline; `None` outlasts every deadline.
+    until: Option<Instant>,
+    /// Past the wait rule: it waits on a running compile and is never picked to run one with too little time left.
+    late: bool,
+    tx: Option<oneshot::Sender<Msg>>,
+}
+
+/// One compile of one sha, shared by every key that waits on it and queued in each of their FIFOs.
+#[derive(Default)]
+struct Item {
+    waiters: Vec<ItemWaiter>,
+    /// The waiter running the compile, and the key whose turn it is.
+    runner: Option<(u64, String)>,
+}
+
 #[derive(Default)]
 struct State {
     running: usize,
     waiting: usize,
     next_id: u64,
-    queues: HashMap<String, VecDeque<Waiter>>,
+    queues: HashMap<String, VecDeque<Entry>>,
+    items: HashMap<String, Item>,
     /// The keys whose queues are not empty, in turn order.
     ring: VecDeque<String>,
     /// The priority class: served before every deploy queue, in arrival order. Not counted in `waiting`.
     priority: VecDeque<Waiter>,
 }
 
+impl State {
+    /// Queue `e` at the back of `key`'s FIFO; a key with no FIFO joins the ring.
+    fn push(&mut self, key: &str, e: Entry) {
+        let q = self.queues.entry(key.to_string()).or_default();
+        if q.is_empty() {
+            self.ring.push_back(key.to_string());
+        }
+        q.push_back(e);
+    }
+
+    /// Take `sha`'s item out of `key`'s FIFO.
+    fn unqueue(&mut self, key: &str, sha: &str) {
+        let Some(q) = self.queues.get_mut(key) else { return };
+        q.retain(|e| !matches!(e, Entry::Item(s) if s == sha));
+        if q.is_empty() {
+            self.queues.remove(key);
+            self.ring.retain(|k| k != key);
+        }
+    }
+
+    /// Drop `sha`'s item when nothing can run it: no run in flight and every waiter past its wait rule. The late
+    /// waiters' senders drop with it, so they answer busy at once.
+    fn settle(&mut self, sha: &str) {
+        let Some(item) = self.items.get(sha) else { return };
+        if item.runner.is_some() || item.waiters.iter().any(|w| !w.late) {
+            return;
+        }
+        self.items.remove(sha);
+        let keys: Vec<String> = self.queues.iter().filter(|(_, q)| q.iter().any(|e| matches!(e, Entry::Item(s) if s == sha))).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            self.unqueue(&k, sha);
+        }
+    }
+
+    /// A shared reload nobody is running, which some turn can serve.
+    fn servable_items(&self) -> bool {
+        self.items.values().any(|i| i.runner.is_none())
+    }
+}
+
 pub struct Scheduler {
     slots: usize,
     cpu_seconds: u32,
     state: Mutex<State>,
-    /// Under isolation the instance's slot files: a lease also holds one, so the parent and its workers share a pool.
+    /// Under isolation the instance's slot files: a lease also holds one.
     files: Option<SlotFiles>,
 }
 
@@ -94,17 +167,33 @@ pub struct Lease {
     sched: Arc<Scheduler>,
     /// Dropped after the in-process count is released.
     _file: Option<SlotGuard>,
+    /// The slot of a shared reload's run: its release grants nobody, because the run's end decides what is next
+    /// (a failure puts the item back in the queues first).
+    deferred: bool,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.sched.release();
+        self.sched.release(self.deferred);
     }
 }
 
 impl Scheduler {
     pub fn new(slots: usize, cpu_seconds: u32) -> Arc<Self> {
         Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: None })
+    }
+
+    /// The ring keys whose FIFOs hold a waiter.
+    #[cfg(test)]
+    pub(crate) fn queued_keys(&self) -> Vec<String> {
+        let st = self.state.lock_safe();
+        st.ring.iter().filter(|k| st.queues.get(*k).is_some_and(|q| !q.is_empty())).cloned().collect()
+    }
+
+    /// Askers waiting in the priority class (a first load's turn), which `queued_keys` does not list.
+    #[cfg(test)]
+    pub(crate) fn priority_waiters(&self) -> usize {
+        self.state.lock_safe().priority.len()
     }
 
     /// A scheduler whose every lease also holds one of `files`' slots (isolation).
@@ -114,7 +203,7 @@ impl Scheduler {
 
     /// Finish a grant: take a slot file within what is left of `wait`, or give the grant back.
     async fn with_file(self: &Arc<Self>, started: Instant, wait: Duration) -> Option<Lease> {
-        let lease = Lease { sched: self.clone(), _file: None };
+        let lease = Lease { sched: self.clone(), _file: None, deferred: false };
         let Some(files) = &self.files else { return Some(lease) };
         let guard = files.acquire_async(wait.saturating_sub(started.elapsed())).await?;
         let mut lease = lease;
@@ -129,6 +218,12 @@ impl Scheduler {
     #[cfg(test)]
     pub fn running(&self) -> usize {
         self.state.lock_safe().running
+    }
+
+    /// Callers parked in the priority class (lazy compiles and reloads), so a test knows one is waiting for a slot.
+    #[cfg(test)]
+    pub fn priority_waiting(&self) -> usize {
+        self.state.lock_safe().priority.len()
     }
 
     #[cfg(test)]
@@ -146,28 +241,84 @@ impl Scheduler {
                 }
                 continue;
             }
-            let Some(key) = st.ring.pop_front() else { return };
-            let Some(q) = st.queues.get_mut(&key) else { continue };
-            let Some(w) = q.pop_front() else {
-                st.queues.remove(&key);
-                continue;
-            };
-            if q.is_empty() {
-                st.queues.remove(&key);
-            } else {
-                st.ring.push_back(key);
-            }
-            st.waiting -= 1;
-            if w.grant.send(()).is_ok() {
-                st.running += 1;
+            if !Self::serve_turn(st) {
+                return;
             }
         }
     }
 
-    fn release(&self) {
+    /// The next key in ring order with something to serve takes its turn; false when no key has. A shared reload
+    /// another turn is running is passed over and keeps its place.
+    fn serve_turn(st: &mut State) -> bool {
+        for _ in 0..st.ring.len() {
+            let Some(key) = st.ring.pop_front() else { return false };
+            let Some(q) = st.queues.get_mut(&key) else { continue };
+            let items = &st.items;
+            let Some(pos) = q.iter().position(|e| match e {
+                Entry::Deploy(_) => true,
+                Entry::Item(sha) => items.get(sha).is_some_and(|i| i.runner.is_none()),
+            }) else {
+                st.ring.push_back(key);
+                continue;
+            };
+            let Some(e) = q.remove(pos) else { continue };
+            if q.is_empty() {
+                st.queues.remove(&key);
+            } else {
+                st.ring.push_back(key.clone());
+            }
+            match e {
+                Entry::Deploy(w) => {
+                    st.waiting -= 1;
+                    if w.grant.send(()).is_ok() {
+                        st.running += 1;
+                    }
+                    return true;
+                }
+                Entry::Item(sha) => {
+                    if Self::pick(st, &sha, &key) {
+                        return true;
+                    }
+                    st.settle(&sha);
+                }
+            }
+        }
+        false
+    }
+
+    /// Give `key`'s turn to `sha`'s item: its waiter with the most time left runs the compile (a deadline bounds
+    /// the compile, so the longest gives it the most room). False when no waiter of `key` is left to run it.
+    fn pick(st: &mut State, sha: &str, key: &str) -> bool {
+        let Some(item) = st.items.get_mut(sha) else { return false };
+        loop {
+            let best = item.waiters.iter().enumerate().filter(|(_, w)| w.key == key && !w.late).max_by_key(|(_, w)| (w.until.is_none(), w.until)).map(|(i, _)| i);
+            let Some(i) = best else { return false };
+            let Some(tx) = item.waiters[i].tx.take() else {
+                item.waiters.remove(i);
+                continue;
+            };
+            if tx.send(Msg::Run).is_ok() {
+                item.runner = Some((item.waiters[i].id, key.to_string()));
+                st.running += 1;
+                return true;
+            }
+            item.waiters.remove(i);
+        }
+    }
+
+    fn release(&self, deferred: bool) {
+        #[cfg(test)]
+        {
+            let queued = self.state.lock_safe().servable_items();
+            if queued {
+                run_pick_hook(self);
+            }
+        }
         let mut st = self.state.lock_safe();
         st.running = st.running.saturating_sub(1);
-        Self::dispatch(&mut st, self.slots);
+        if !deferred {
+            Self::dispatch(&mut st, self.slots);
+        }
     }
 
     /// Wait for a slot as `key`. `deadline` is the time left to the request's deadline (`None`: no deadline,
@@ -184,11 +335,11 @@ impl Scheduler {
         };
         let queued = {
             let mut st = self.state.lock_safe();
-            if st.running < self.slots && st.waiting == 0 && st.priority.is_empty() {
+            if st.running < self.slots && st.waiting == 0 && st.priority.is_empty() && !st.servable_items() {
                 st.running += 1;
                 None
             } else {
-                let depth = st.queues.get(key).map_or(0, VecDeque::len);
+                let depth = st.queues.get(key).map_or(0, |q| q.iter().filter(|e| matches!(e, Entry::Deploy(_))).count());
                 if depth >= QUEUE_DEPTH {
                     let detail = if key == "anonymous" {
                         "too many compiles are waiting from anonymous callers, who share one queue on this host"
@@ -203,10 +354,7 @@ impl Scheduler {
                 let (tx, rx) = oneshot::channel();
                 let id = st.next_id;
                 st.next_id += 1;
-                if depth == 0 {
-                    st.ring.push_back(key.to_string());
-                }
-                st.queues.entry(key.to_string()).or_default().push_back(Waiter { id, grant: tx });
+                st.push(key, Entry::Deploy(Waiter { id, grant: tx }));
                 st.waiting += 1;
                 Some((rx, id))
             }
@@ -284,6 +432,200 @@ impl Scheduler {
     }
 }
 
+/// How a wait on a shared reload ended.
+pub(crate) enum Joined {
+    /// This waiter's key's turn came and it runs the compile; the slot is held.
+    Run(Lease, Run),
+    /// Another waiter's run ended with an outcome true of the bytes.
+    Shared(Shared),
+    /// No turn within the wait rule's limit; nothing was taken.
+    Busy,
+}
+
+/// The duty of the waiter running a shared reload: finish it, or the item goes back to the queues unshared.
+pub(crate) struct Run {
+    sched: Arc<Scheduler>,
+    sha: String,
+    key: String,
+    id: u64,
+    done: bool,
+}
+
+impl Run {
+    /// End the run. `Some`: every other waiter gets the outcome and the item leaves every FIFO. `None` (a crash, a
+    /// deadline end, no slot file): nothing is shared, the waiters keep waiting, and the item goes to the back of
+    /// this key's FIFO only, keeping its place in the others.
+    pub(crate) fn finish(mut self, shared: Option<Shared>) {
+        self.end(shared);
+    }
+
+    fn end(&mut self, shared: Option<Shared>) {
+        if std::mem::replace(&mut self.done, true) {
+            return;
+        }
+        let mut st = self.sched.state.lock_safe();
+        if let Some(mut item) = st.items.remove(&self.sha) {
+            if let Some(out) = shared {
+                let mut keys = HashSet::new();
+                for w in item.waiters {
+                    if w.id != self.id {
+                        if let Some(tx) = w.tx {
+                            let _ = tx.send(Msg::Done(out.clone()));
+                        }
+                    }
+                    keys.insert(w.key);
+                }
+                for k in keys {
+                    st.unqueue(&k, &self.sha);
+                }
+            } else {
+                item.waiters.retain(|w| w.id != self.id);
+                item.runner = None;
+                let own = item.waiters.iter().any(|w| w.key == self.key && !w.late);
+                st.items.insert(self.sha.clone(), item);
+                // A same-key waiter that joined during the run already queued the item.
+                let queued = st.queues.get(&self.key).is_some_and(|q| q.iter().any(|e| matches!(e, Entry::Item(s) if *s == self.sha)));
+                if own && !queued {
+                    st.push(&self.key, Entry::Item(self.sha.clone()));
+                }
+                st.settle(&self.sha);
+            }
+        }
+        // The run's slot was released without a grant.
+        Scheduler::dispatch(&mut st, self.sched.slots);
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.end(None);
+    }
+}
+
+/// Removes a waiter of a shared reload whose future ended before it was answered.
+struct ItemGuard {
+    sched: Arc<Scheduler>,
+    sha: String,
+    key: String,
+    id: u64,
+    /// Owned here so it outlives the check in `leave`: a message sent in the gap before the lock is seen.
+    rx: oneshot::Receiver<Msg>,
+    armed: bool,
+}
+
+impl ItemGuard {
+    /// Leave the item, unless this waiter was already answered: pick, leave and removal are one critical section,
+    /// so a waiter picked to run cannot leave. Returns the answer when there is one.
+    fn leave(&mut self) -> Option<Msg> {
+        let mut st = self.sched.state.lock_safe();
+        if let Ok(m) = self.rx.try_recv() {
+            return Some(m);
+        }
+        let item = st.items.get_mut(&self.sha)?;
+        item.waiters.retain(|w| w.id != self.id);
+        let own = item.waiters.iter().any(|w| w.key == self.key);
+        if item.waiters.is_empty() {
+            st.items.remove(&self.sha);
+        }
+        if !own {
+            st.unqueue(&self.key, &self.sha);
+        }
+        st.settle(&self.sha);
+        None
+    }
+
+    /// The item is running: this waiter stops being a candidate to run it. An answer already sent comes back.
+    fn defer_to_running(&mut self) -> Option<Option<Msg>> {
+        let mut st = self.sched.state.lock_safe();
+        if let Ok(m) = self.rx.try_recv() {
+            return Some(Some(m));
+        }
+        let item = st.items.get_mut(&self.sha)?;
+        item.runner.as_ref()?;
+        item.waiters.iter_mut().filter(|w| w.id == self.id).for_each(|w| w.late = true);
+        Some(None)
+    }
+
+    fn run(&self) -> Run {
+        Run { sched: self.sched.clone(), sha: self.sha.clone(), key: self.key.clone(), id: self.id, done: false }
+    }
+}
+
+impl Drop for ItemGuard {
+    fn drop(&mut self) {
+        if self.armed && matches!(self.leave(), Some(Msg::Run)) {
+            // Picked and then dropped: give the slot back and the item to the others.
+            drop(Lease { sched: self.sched.clone(), _file: None, deferred: true });
+            drop(self.run());
+        }
+    }
+}
+
+impl Scheduler {
+    /// Wait as `key` for `sha`'s shared reload (ADR-0168 D6), at most the lazy wait rule's limit. The first waiter
+    /// creates the item and queues it in its own FIFO; a waiter of another key queues the same item in its own.
+    /// When `key`'s turn comes, its waiter with the most time left runs the compile and the entry is charged to
+    /// `key`; every other waiter gets an outcome true of the bytes. Past the queue bounds, like the priority class.
+    pub(crate) async fn join_reload(self: &Arc<Self>, sha: &str, key: &str, deadline: Option<Instant>) -> Joined {
+        #[cfg(debug_assertions)]
+        assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
+        let started = Instant::now();
+        let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
+        let wait = deadline.map_or(cpu, |d| d.saturating_duration_since(started).saturating_sub(cpu).min(self.backstop()));
+        let (tx, rx) = oneshot::channel();
+        let id = {
+            let mut st = self.state.lock_safe();
+            let id = st.next_id;
+            st.next_id += 1;
+            let own = st.queues.get(key).is_some_and(|q| q.iter().any(|e| matches!(e, Entry::Item(s) if s == sha)));
+            let item = st.items.entry(sha.to_string()).or_default();
+            item.waiters.push(ItemWaiter { id, key: key.to_string(), until: deadline, late: false, tx: Some(tx) });
+            if !own {
+                st.push(key, Entry::Item(sha.to_string()));
+            }
+            Self::dispatch(&mut st, self.slots);
+            id
+        };
+        let mut guard = ItemGuard { sched: self.clone(), sha: sha.to_string(), key: key.to_string(), id, rx, armed: true };
+        let mut msg = match tokio::time::timeout(wait, &mut guard.rx).await {
+            Ok(Ok(m)) => Some(m),
+            _ => None,
+        };
+        // The wait rule bounds the wait for a turn. A compile already running ends within its own limits, so a
+        // waiter on it keeps waiting up to its deadline.
+        if msg.is_none() {
+            match guard.defer_to_running() {
+                Some(Some(m)) => msg = Some(m),
+                Some(None) => {
+                    let more = deadline.map_or(cpu, |d| d.saturating_duration_since(Instant::now()));
+                    if let Ok(Ok(m)) = tokio::time::timeout(more, &mut guard.rx).await {
+                        msg = Some(m);
+                    }
+                }
+                None => {}
+            }
+        }
+        let msg = msg.or_else(|| guard.leave());
+        guard.armed = false;
+        match msg {
+            None => Joined::Busy,
+            Some(Msg::Done(out)) => Joined::Shared(out),
+            Some(Msg::Run) => {
+                let run = guard.run();
+                // A picked waiter runs the compile to its end: its slot file waits to its deadline, not the wait rule.
+                let more = deadline.map_or(cpu, |d| d.saturating_duration_since(Instant::now()).min(self.backstop()));
+                match self.with_file(Instant::now(), more).await {
+                    Some(mut lease) => {
+                        lease.deferred = true;
+                        Joined::Run(lease, run)
+                    }
+                    None => Joined::Busy,
+                }
+            }
+        }
+    }
+}
+
 #[cfg(debug_assertions)]
 thread_local! {
     static RESEED_LEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -340,7 +682,7 @@ impl Drop for WaitGuard {
                 return;
             }
         } else if let Some(q) = st.queues.get_mut(&self.key) {
-            if let Some(pos) = q.iter().position(|w| w.id == self.id) {
+            if let Some(pos) = q.iter().position(|e| matches!(e, Entry::Deploy(w) if w.id == self.id)) {
                 q.remove(pos);
                 found = true;
             }
@@ -549,6 +891,34 @@ impl LazyNegativeCache {
     }
 }
 
+/// Test seam for the shared reload item's pick (ADR-0168 D6 rule 1): a hook set for one scheduler that the
+/// pick runs, once, immediately before it takes the scheduler's critical section, so a test can hold the pick
+/// while a waiter's wait-rule time passes. Keyed by the scheduler's address so parallel tests do not see each
+/// other's.
+#[cfg(test)]
+static PICK_HOOKS: Mutex<Vec<(usize, PickHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+type PickHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+pub(crate) fn set_pick_hook(sched: &Arc<Scheduler>, f: impl FnOnce() + Send + 'static) {
+    PICK_HOOKS.lock_safe().push((Arc::as_ptr(sched) as usize, Box::new(f)));
+}
+
+/// Runs the hook set for `sched`, if any. A slot's release calls this before it picks a shared reload.
+#[cfg(test)]
+pub(crate) fn run_pick_hook(sched: &Scheduler) {
+    let key = sched as *const Scheduler as usize;
+    let hook = {
+        let mut hooks = PICK_HOOKS.lock_safe();
+        hooks.iter().position(|(k, _)| *k == key).map(|i| hooks.remove(i).1)
+    };
+    if let Some(h) = hook {
+        h();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +937,89 @@ mod tests {
             assert!(sched.acquire_lazy(None).await.is_none(), "the one slot stays held");
             let took = t.elapsed();
             assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2000), "gave up at the CPU limit (1 s), not the 3 s backstop: {took:?}");
+        });
+    }
+
+    /// A waiter past its wait rule is never picked, so a shared reload whose only waiters are past it, with no
+    /// run in flight, is dead: it must leave at once, not hold the scheduler "servable" until their deadlines.
+    #[test]
+    fn a_reload_only_late_waiters_remain_on_is_dropped_when_its_run_ends_unshared() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 1);
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let s2 = sched.clone();
+            // Its 0.5 s wait (1.5 s deadline less the 1 s CPU limit) lapses while A runs: B goes late.
+            let b = tokio::spawn(async move { s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_millis(1500))).await });
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            drop(lease);
+            drop(run);
+            let granted = tokio::time::timeout(Duration::from_millis(300), sched.acquire("kc", Some(Duration::from_secs(2)))).await;
+            assert!(matches!(granted, Ok(Ok(_))), "an idle host grants a deploy at once, not after B's deadline");
+            drop(granted);
+            let again = tokio::time::timeout(Duration::from_millis(300), sched.join_reload("s", "kb", Some(Instant::now() + Duration::from_secs(10)))).await;
+            assert!(matches!(again, Ok(Joined::Run(..))), "a fresh waiter of B's key runs the compile");
+            let b = tokio::time::timeout(Duration::from_millis(300), b).await;
+            assert!(matches!(b, Ok(Ok(Joined::Busy))), "the late waiter answers busy at once");
+        });
+    }
+
+    /// A run that ends unshared with no waiter left must not leave its item in the key's FIFO.
+    #[test]
+    fn a_run_ending_unshared_with_no_waiters_leaves_no_stale_fifo_entry() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 1);
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let s2 = sched.clone();
+            let a2 = tokio::spawn(async move { s2.join_reload("s", "ka", None).await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            a2.abort();
+            let _ = a2.await;
+            drop(lease);
+            drop(run);
+            let st = sched.state.lock_safe();
+            let stale = st.queues.values().flatten().any(|e| matches!(e, Entry::Item(s) if s == "s"));
+            assert!(!stale, "no Item(s) may stay queued once nothing waits on it");
+        });
+    }
+
+    /// A run that ends unshared while a waiter of its own key joined during the run must not queue the item a
+    /// second time in that key's FIFO: the waiter's push already stands for it.
+    #[test]
+    fn a_run_ending_unshared_beside_a_same_key_waiter_queues_the_item_once() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 1);
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let s2 = sched.clone();
+            let a2 = tokio::spawn(async move { s2.join_reload("s", "ka", None).await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(lease);
+            drop(run);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The waiter was picked for the freed slot, which consumed one entry; none may be left over.
+            let left = sched.state.lock_safe().queues.get("ka").map_or(0, |q| q.iter().filter(|e| matches!(e, Entry::Item(s) if s == "s")).count());
+            assert_eq!(left, 0, "no duplicate entry stays queued");
+            drop(a2.await);
+        });
+    }
+
+    /// A picked waiter takes its slot file within its own deadline, not what is left of the wait rule's window.
+    #[test]
+    fn a_picked_waiter_waits_for_its_slot_file_until_its_deadline() {
+        use crate::compile_cache::slots::SlotFiles;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let d = tempfile::tempdir().unwrap();
+            let sched = Scheduler::with_slot_files(2, 1, SlotFiles::new(d.path().to_path_buf(), 1));
+            let held = SlotFiles::new(d.path().to_path_buf(), 1).acquire(Duration::from_millis(100)).unwrap();
+            // A 2 s deadline less the 1 s CPU limit is a 1 s wait rule; the file frees at 1.5 s, inside the deadline.
+            let (joined, ()) = tokio::join!(sched.join_reload("s", "ka", Some(Instant::now() + Duration::from_secs(2))), async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                drop(held)
+            });
+            assert!(matches!(joined, Joined::Run(..)), "a picked waiter runs the compile to its end, not busy");
         });
     }
 
