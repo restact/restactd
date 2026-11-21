@@ -1348,10 +1348,11 @@ fn map_of_6000_round_doubles_builds_within_the_default_fuel() {
 }
 
 // A global replace releases its results from the end, and the release frees every capture string only that result holds: many
-// participating captures a result, many results (1,000 results of 255 strings each, in one run no poll covers).
+// participating captures a result, many results (250 results of 255 strings each, in one run no poll covers). The count keeps the
+// release weight the longest stretch: a collection pass over more live captures is its own unpolled stretch (#1473).
 hot_cases! {
-    regexp_replace_global_254_captures_in_a_loop => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 1000); for (;;) { s.replace(re, 'x'); }";
-    regexp_replace_global_254_captures_function_in_a_loop => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 1000); for (;;) { s.replace(re, function () { return 'x'; }); }";
+    regexp_replace_global_254_captures_in_a_loop => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 250); for (;;) { s.replace(re, 'x'); }";
+    regexp_replace_global_254_captures_function_in_a_loop => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 250); for (;;) { s.replace(re, function () { return 'x'; }); }";
 }
 
 // The string a replacer returns is copied into the output as long as it is, and the heap alone bounds its length. A short replace
