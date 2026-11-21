@@ -1378,3 +1378,9 @@ hot_cases! {
     regexp_replace_global_31_results_in_a_loop => "var s = 'a'.repeat(31), t = 'b'.repeat(255); for (;;) { s.replace(/a/g, t); }";
     control_regexp_replace_global_33_results_in_a_loop => "var s = 'a'.repeat(33), t = 'b'.repeat(255); for (;;) { s.replace(/a/g, t); }";
 }
+
+// exec with the d flag adds each named group to `groups` and to `indices.groups`, and each add is matched against the earlier
+// properties: the work grows with the group count, not by a flat amount. 128 groups read 8.2M fuel, 254 read 12.1M.
+hot_cases! {
+    regexp_exec_indices_254_named_groups_in_a_loop => "var s = 'a'.repeat(254), re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'); for (;;) { re.exec(s); }";
+}
