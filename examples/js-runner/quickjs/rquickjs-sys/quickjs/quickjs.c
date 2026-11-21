@@ -43201,14 +43201,16 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
     if ((p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS) &&
         p->fast_array &&
         len == p->u.array.count) {
-        for(i = 0; i < len; i++) {
-            /* up to 65,535 elements, which the call below and the free repeat */
-            if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
-                js_poll_interrupts_n(ctx, JS_POLL_ARGLIST_COPY_UNITS)) {
+        for(i = 0; i < len; ) {
+            /* up to 65,535 elements, which the call below and the free repeat; the
+               copy is cheap enough that a test on each element would cost 5% */
+            uint32_t end = len - i > JS_POLL_GENERIC_CHUNK ? i + JS_POLL_GENERIC_CHUNK : len;
+            for(; i < end; i++)
+                tab[i] = js_dup(p->u.array.u.values[i]);
+            if (i < len && js_poll_interrupts_n(ctx, JS_POLL_ARGLIST_COPY_UNITS)) {
                 free_arg_list(ctx, tab, i);
                 return NULL;
             }
-            tab[i] = js_dup(p->u.array.u.values[i]);
         }
         js_interrupt_debit_small(ctx, (JS_POLL_TAIL(len) * JS_POLL_ARGLIST_COPY_UNITS + JS_POLL_GENERIC_CHUNK - 1) / JS_POLL_GENERIC_CHUNK); /* since the last poll */
     } else {

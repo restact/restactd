@@ -16,6 +16,9 @@ an element, the copy and the later free) and a chunk of generic reads 20
 (500 fuel an element, a read and its free). The five cells fall to 8.3M
 (dense) and 8.2M (holey) and 6.3M (array-like) between reads.
 
+The fast copy runs a chunk in an inner loop and polls between chunks,
+so no test is made per element: one per element cost 5% of the copy.
+
 A stopped list frees the elements built so far and the table and returns
 NULL, which every caller (apply, Reflect.apply and construct, the spread
 call of the interpreter) already treats as an exception; the callee never
@@ -28,11 +31,11 @@ charge is at most 20 units and the tail's at most 20 (the ceiling of up to
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 16 ++++++++++++++++
- 1 file changed, 16 insertions(+)
+ quickjs.c | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 37ed6c4..7019724 100644
+index 37ed6c4..7c4a10c 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8984,6 +8984,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -44,17 +47,22 @@ index 37ed6c4..7019724 100644
  #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
  #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
  #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
-@@ -43200,10 +43202,23 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
+@@ -43199,11 +43201,26 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
+     if ((p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS) &&
          p->fast_array &&
          len == p->u.array.count) {
-         for(i = 0; i < len; i++) {
-+            /* up to 65,535 elements, which the call below and the free repeat */
-+            if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
-+                js_poll_interrupts_n(ctx, JS_POLL_ARGLIST_COPY_UNITS)) {
+-        for(i = 0; i < len; i++) {
+-            tab[i] = js_dup(p->u.array.u.values[i]);
++        for(i = 0; i < len; ) {
++            /* up to 65,535 elements, which the call below and the free repeat; the
++               copy is cheap enough that a test on each element would cost 5% */
++            uint32_t end = len - i > JS_POLL_GENERIC_CHUNK ? i + JS_POLL_GENERIC_CHUNK : len;
++            for(; i < end; i++)
++                tab[i] = js_dup(p->u.array.u.values[i]);
++            if (i < len && js_poll_interrupts_n(ctx, JS_POLL_ARGLIST_COPY_UNITS)) {
 +                free_arg_list(ctx, tab, i);
 +                return NULL;
 +            }
-             tab[i] = js_dup(p->u.array.u.values[i]);
          }
 +        js_interrupt_debit_small(ctx, (JS_POLL_TAIL(len) * JS_POLL_ARGLIST_COPY_UNITS + JS_POLL_GENERIC_CHUNK - 1) / JS_POLL_GENERIC_CHUNK); /* since the last poll */
      } else {
@@ -68,7 +76,7 @@ index 37ed6c4..7019724 100644
              ret = JS_GetPropertyUint32(ctx, array_arg, i);
              if (JS_IsException(ret)) {
                  free_arg_list(ctx, tab, i);
-@@ -43211,6 +43226,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
+@@ -43211,6 +43228,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
              }
              tab[i] = ret;
          }

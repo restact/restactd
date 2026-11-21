@@ -241,6 +241,11 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         // Proxy ownKeys (quadratic checks, so a smaller size)
         c("proxy_own_keys", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), p = new Proxy({{}}, {{ ownKeys: () => k }});", m = n.min(2000)), "Reflect.ownKeys(p)"),
         c("proxy_own_keys_non_extensible", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), t = {{}}; k.forEach(n => t[n] = 1); Object.preventExtensions(t); var p = new Proxy(t, {{ ownKeys: () => k }});", m = n.min(1000)), "Reflect.ownKeys(p)"),
+        // the argument list apply, Reflect and a spread call build, from a fast array, a holey one and an array-like (patch 0032)
+        c("apply_dense", &format!("var f = function () {{ return arguments.length; }}, a = Array({m}).fill(1);", m = n.min(60000)), "f.apply(null, a)"),
+        c("apply_holey", &format!("var f = function () {{ return arguments.length; }}, a = new Array({m});", m = n.min(60000)), "Reflect.apply(f, null, a)"),
+        c("apply_arraylike", &format!("var f = function () {{ return arguments.length; }}, a = {{ length: {m} }};", m = n.min(60000)), "f.apply(null, a)"),
+        c("spread_call_dense", &format!("var f = function () {{ return arguments.length; }}, a = Array({m}).fill(1);", m = n.min(60000)), "f(...a)"),
     ]
 }
 
