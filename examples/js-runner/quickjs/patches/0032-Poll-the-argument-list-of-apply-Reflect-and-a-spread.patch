@@ -11,11 +11,12 @@ between two reads of the handler, with the rest of the run's units never
 reaching the counter.
 
 Both branches now poll every 32 elements and debit the 1 to 31 after the
-last poll, without a poll, in proportion to a chunk's charge and rounded
-down as the other tails are, so a list of one element costs nothing. A
-chunk of a fast copy weighs 3 units (75 fuel an element against the 67 the
-copy and the later free cost) and a chunk of generic reads 20 (500 against
-390 and 284, a read and its free). The five cells fall to 8.3M (dense) and 8.2M (holey) and
+last poll, without a poll, in proportion to a chunk's charge. The
+division rounds down, so a tail worth under one unit is charged nothing
+(a list of one element costs nothing). A chunk of a fast copy weighs 3
+units (75 fuel an element against the 67 the copy and the later free
+cost) and a chunk of generic reads 20 (500 against 390 and 284, a read
+and its free). The five cells fall to 8.3M (dense) and 8.2M (holey) and
 6.3M (array-like) between reads.
 
 The fast copy runs a chunk in an inner loop and polls between chunks,
@@ -37,7 +38,7 @@ License: MIT
  1 file changed, 20 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 2e495fe..359ac98 100644
+index 2cacc1c..2edfaa1 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8984,6 +8984,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)

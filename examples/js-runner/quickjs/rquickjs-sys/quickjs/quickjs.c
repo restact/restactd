@@ -49357,10 +49357,8 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
     return js_poll_debited(ctx) ? -1 : 0;
 }
 
-/* The rest of string_buffer_concat_value_poll: a replacement is as long as the heap allows, and each result of a
-   replace copies one, charged as string_buffer_concat_poll charges it. A copy that fails for length or memory has
-   latched its error in b, which ends the call at string_buffer_end as unpatched, so only an interrupt is returned
-   here, told apart as js_json_rawJSON does. Returns 0, or -1 if the handler stopped the script. */
+/* The rest of string_buffer_concat_value_poll: the replacement copy, charged as string_buffer_concat_poll charges it. A failed
+   copy latches its error in b, as unpatched; only an interrupt returns -1, told apart as js_json_rawJSON does. */
 static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSString *p)
 {
     if (string_buffer_concat_poll(ctx, b, p, p->len) && JS_IsUncatchableError(ctx->rt->current_exception))
@@ -52186,10 +52184,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
         }
     }
     js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_REPLACE_UNITS); /* since the last poll */
-    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at 4 units plus 1 for
-       every capture its array holds beyond the match, counted from the array's count with no script run. Only a result nothing
-       else references frees its captures here (a custom exec may return one array many times), and an undefined capture is
-       charged the same unit as a string */
+    /* the results live until the output is built, as unpatched; each is released at 4 units plus 1 per capture beyond the match,
+       read from the array's count, for a result only the output holds (a custom exec may return one array many times) */
     for(release = 0; results->len > 0; ) {
         JSValue last;
         if (release >= JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS) {

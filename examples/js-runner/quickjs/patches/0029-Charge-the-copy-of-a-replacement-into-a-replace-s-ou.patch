@@ -31,11 +31,11 @@ cannot overflow the counter. No result changes.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 33 +++++++++++++++++++++++++++++++--
- 1 file changed, 31 insertions(+), 2 deletions(-)
+ quickjs.c | 31 +++++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8304672..dd829a6 100644
+index 7e04aa4..49298aa 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -48766,6 +48766,19 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
@@ -71,14 +71,12 @@ index 8304672..dd829a6 100644
          endOfLastMatch = pos + searchp->len;
          is_first = false;
          if (!is_replaceAll)
-@@ -49318,6 +49335,17 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
+@@ -49318,6 +49335,15 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
      return js_poll_debited(ctx) ? -1 : 0;
  }
  
-+/* The rest of string_buffer_concat_value_poll: a replacement is as long as the heap allows, and each result of a
-+   replace copies one, charged as string_buffer_concat_poll charges it. A copy that fails for length or memory has
-+   latched its error in b, which ends the call at string_buffer_end as unpatched, so only an interrupt is returned
-+   here, told apart as js_json_rawJSON does. Returns 0, or -1 if the handler stopped the script. */
++/* The rest of string_buffer_concat_value_poll: the replacement copy, charged as string_buffer_concat_poll charges it. A failed
++   copy latches its error in b, as unpatched; only an interrupt returns -1, told apart as js_json_rawJSON does. */
 +static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSString *p)
 +{
 +    if (string_buffer_concat_poll(ctx, b, p, p->len) && JS_IsUncatchableError(ctx->rt->current_exception))
@@ -89,7 +87,7 @@ index 8304672..dd829a6 100644
  /* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per copy of the characters
     string_buffer_copy_units counts, charged after each chunk, which holds as many copies as fit
     JS_INTERRUPT_POLL_INTERVAL units. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
-@@ -52120,7 +52148,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52120,7 +52146,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              goto exception;
          if (position >= nextSourcePosition) {
              string_buffer_concat(b, sp, nextSourcePosition, position);
