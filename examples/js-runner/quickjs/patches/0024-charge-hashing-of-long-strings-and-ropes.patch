@@ -26,12 +26,14 @@ and the interpreter's own next poll reaches the handler; only a longer key
 polls, which keeps a short key's cost within the budget.
 
 Callers:
-- Map and Set: a string of more than 28 characters (what hashes to 450
-  fuel, under which the helper charges nothing), a rope or a BigInt key goes
-  through map_hash_key_charged; every other key takes map_hash_key, after a
-  length check. A record keeps its hash, so a resize and the record-to-record
-  copies that union, intersection, difference and symmetricDifference make
-  rehash nothing (new Set(iterable) still hashes each added key). A lookup
+- Map and Set: map_hash_key's own tag switch reports a costly key (a string
+  of more than 28 characters, what hashes to 450 fuel, under which the
+  helper charges nothing; a rope; a BigInt), and that key goes through
+  map_hash_key_charged; a lookup takes a short string straight to
+  hash_string. A record keeps its hash, so a resize and the record-to-record
+  copies that union and symmetricDifference make rehash nothing
+  (intersection and difference hash each key they keep again, charged, and
+  new Set(iterable) still hashes each added key). A lookup
   by a costly key answers JS_MAP_FIND_STOPPED when the handler stopped the
   hash, and the set methods that probe two sets with one key hash it once. A
   failed hash returns the exception through each caller's existing exit, and
