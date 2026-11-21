@@ -404,7 +404,7 @@ impl WasmtimeExecutor {
             Self::check_route_layout(&recs)?;
         }
         let mut blobs = BlobMemo::new();
-        let loaded = recs.iter().filter(|rec| self.index_one(rec, &mut blobs)).count();
+        let loaded = recs.iter().filter(|rec| self.index_one(rec, &mut blobs, true)).count();
         if loaded > 0 {
             // A `tracing` event on stderr (conditional on `RESTACT_LOG`), never
             // stdout: a `--worker` process writes only its response to stdout.
@@ -506,7 +506,7 @@ impl WasmtimeExecutor {
         match self.store.deployment(&crate::registry::canonical_route(route))? {
             Some(rec) => {
                 let mut blobs = BlobMemo::new();
-                if !self.index_one(&rec, &mut blobs) {
+                if !self.index_one(&rec, &mut blobs, false) {
                     return Err(Self::unloadable(&rec, &blobs));
                 }
             }
@@ -584,7 +584,7 @@ impl WasmtimeExecutor {
     /// Test seam: index `rec` the way a reconcile that took `floor` would (a stale snapshot).
     #[cfg(test)]
     pub(crate) fn reconcile_insert_at_floor(&self, rec: &DeploymentRecord, floor: u64) -> bool {
-        self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut BlobMemo::new()))
+        self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut BlobMemo::new(), false))
     }
 
     /// Read, index and verify ONE route under an already-held reconcile guard and its `floor`.
@@ -595,7 +595,7 @@ impl WasmtimeExecutor {
         match rec {
             Some(rec) => {
                 let mut blobs = BlobMemo::new();
-                let indexed = self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut blobs));
+                let indexed = self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut blobs, false));
                 // A present record this node could not turn into a registry entry (blob read
                 // error, blob absent, unloadable or retired component) must not read as "no such
                 // route" or keep a stale entry: the caller would create-over it or let another
@@ -668,7 +668,7 @@ impl WasmtimeExecutor {
         }
         let mut blobs = BlobMemo::new();
         for rec in &recs {
-            self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs));
+            self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs, true));
         }
     }
 
@@ -687,8 +687,10 @@ impl WasmtimeExecutor {
     /// (for a source-language verb) ensure its interpreter runtime is registered. The
     /// per-record core shared by startup ([`load_from_store`](Self::load_from_store)) AND
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
-    /// verb was indexed (for the startup count).
-    fn index_one(&self, rec: &DeploymentRecord, blobs: &mut BlobMemo) -> bool {
+    /// verb was indexed (for the startup count). With `fence`, a record whose code cannot be read is kept as a
+    /// fenced entry ([`fence`](Self::fence)); the single-route refreshes pass `false` and report the error
+    /// instead, leaving the route for the next reconcile.
+    fn index_one(&self, rec: &DeploymentRecord, blobs: &mut BlobMemo, fence: bool) -> bool {
         // A script verb runs on its record's runner, so that runner's entry is pinned even when the
         // runner is withdrawn or another build is registered now (ADR-0172 D5).
         if rec.source_sha256.is_some() {
@@ -743,6 +745,9 @@ impl WasmtimeExecutor {
                             "warning: blob {} missing for '{}'", rec.sha256, route_esc
                         );
                     }
+                    if fence {
+                        self.fence(rec, CodeFault::Missing);
+                    }
                     false
                 }
                 Err(e) => {
@@ -751,6 +756,9 @@ impl WasmtimeExecutor {
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
                             "warning: blob read failed for '{}': {e}", route_esc
                         );
+                    }
+                    if fence {
+                        self.fence(rec, CodeFault::ReadError);
                     }
                     false
                 }
@@ -776,6 +784,16 @@ impl WasmtimeExecutor {
                 });
         }
         indexed
+    }
+
+    /// A record whose code cannot be read keeps its place in the registry, so its property declarations,
+    /// policy, rank and paused flag still apply and it still shadows what it shadowed; invoking it answers
+    /// 503 (ADR-0016). A runnable entry already held at the key is left alone.
+    fn fence(&self, rec: &DeploymentRecord, fault: CodeFault) {
+        let (object_path, verb) = split_route(&rec.route);
+        if !self.ctx.registry.holds_runnable(object_path, verb) {
+            self.insert_record(rec, Some(fault));
+        }
     }
 
     /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). Imports come from
@@ -805,6 +823,12 @@ impl WasmtimeExecutor {
                 "uses the retired core-module execution path; re-deploy as wasm or text/javascript".into(),
             ));
         }
+        self.insert_record(rec, None);
+        Ok(())
+    }
+
+    /// Insert `rec` as a registry entry: runnable, or fenced when `code_fault` is set.
+    fn insert_record(&self, rec: &DeploymentRecord, code_fault: Option<CodeFault>) {
         // The persisted manifest is authoritative: an empty list means the verb imports
         // nothing, so indexing never compiles.
         let imports = rec.imports.clone();
@@ -875,11 +899,11 @@ impl WasmtimeExecutor {
                 invoker_grant: rec.invoker_grant,
                 elevated: rec.delegation.stamp.clone(),
                 paused: rec.paused,
+                code_fault,
                 native: None,
             },
         );
         self.ctx.drop_unreferenced(gone);
-        Ok(())
     }
 
     /// Compile component bytes without the charge ceiling, for tests and probes that measure what the ceiling

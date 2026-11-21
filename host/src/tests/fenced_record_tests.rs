@@ -353,7 +353,7 @@ async fn fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner() {
         let q = format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow");
         let nope = call(&st, "POST", &q, Some(&w.bob), Some("application/wasm"), w.probe.clone()).await;
         assert!(nope.status == StatusCode::FORBIDDEN || nope.status == StatusCode::UNAUTHORIZED, "{label} a non-owner redeployed over a fenced verb: {} {}", nope.status, nope.text);
-        let del_path = format!("/v1/{}", enc_route(&route));
+        let del_path = format!("/v1/{}/code", enc_route(&route));
         let no_del = call(&st, "DELETE", &del_path, Some(&w.bob), None, Vec::new()).await;
         assert!(!no_del.status.is_success(), "{label} a non-owner deleted a fenced verb: {} {}", no_del.status, no_del.text);
         let up = call(&st, "POST", &q, Some(&w.alice), Some("application/wasm"), w.probe.clone()).await;

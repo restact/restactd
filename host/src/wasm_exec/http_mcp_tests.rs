@@ -84,6 +84,7 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         },
     );

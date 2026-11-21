@@ -34,7 +34,7 @@ use crate::coordinator::Coordinator;
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::quota::Quotas;
-use crate::registry::{DeployedVerb, Registry, VerbInfo};
+use crate::registry::{CodeFault, DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -5567,6 +5567,13 @@ fn invoke_core_resolved(
         } else {
             InvokeError::Forbidden(format!("may not execute '{route}'"))
         });
+    }
+
+    // A fenced record (ADR-0016): its code could not be read at restore, so nothing runs. After the
+    // execute check, so a caller who may not run the verb learns nothing of the store, and on the one path
+    // every invocation takes: a root, a composed call, a lifecycle hook and a schedule or subscription firing.
+    if let Some(fault) = dv.code_fault {
+        return Err(code_fault_error(fault));
     }
 
     // Required features (draft, Deployment profile): after the execute check, so a caller who may
