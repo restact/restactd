@@ -4,7 +4,7 @@
 # and the real package.sh in a scratch tree; no Docker, no cargo.
 #   - usage and argument errors exit 2; a target that is not this host's is refused (no cross builds);
 #   - a VERSION that is neither the crate version nor *-dev is refused;
-#   - missing runners or fixtures are refused, naming the directory, before any build;
+#   - missing runners or fixtures are refused, naming the directory, before any build; so is a missing release/notices file;
 #   - the happy path builds with the right arguments, writes the four per-target tarballs, then smokes the slim
 #     tarball with the conformance tarball and the full tarball, in that order, after every package;
 #   - SKIP_SMOKE=1 skips the smoke; a failing smoke fails the script.
@@ -78,6 +78,13 @@ RUNNERS_DIR="$TMP/nope" bt "$S1" "$HOST" "$V"
 if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "$TMP/nope" && [ ! -s "$TMP/log" ]; then ok "missing runners are refused, naming the directory, before any build"; else bad "missing runners are refused" "rc=$RC err=[$ERR]"; fi
 FIXTURES_DIR="$TMP/nofix" bt "$S1" "$HOST" "$V"
 if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "$TMP/nofix" && [ ! -s "$TMP/log" ]; then ok "missing fixtures are refused, naming the directory, before any build"; else bad "missing fixtures are refused" "rc=$RC err=[$ERR]"; fi
+
+# A missing notices file for any of the four products is refused, naming it, before any build.
+for np in restactd restactd-full restact restact-conformance; do
+  S5="$TMP/s5-$np"; setup "$S5"; rm "$S5/release/notices/$np-$HOST.txt"
+  bt "$S5" "$HOST" "$V"
+  if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "release/notices/$np-$HOST.txt" && [ ! -s "$TMP/log" ]; then ok "a missing $np notices file is refused, naming it, before any build"; else bad "a missing $np notices file is refused before any build" "rc=$RC err=[$ERR] log=[$(head -2 "$TMP/log")]"; fi
+done
 
 # The happy path.
 S2="$TMP/s2"; setup "$S2"

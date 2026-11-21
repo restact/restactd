@@ -103,13 +103,14 @@ done
 Nn="$TMP/nonotice"; NO_NOTICE=1 setup "$Nn"
 run "$Nn"
 if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'stage-images:' && printf '%s' "$ERR" | grep -q 'THIRD-PARTY-LICENSES'; then ok "a tarball without THIRD-PARTY-LICENSES.txt is refused, naming it"; else bad "a tarball without THIRD-PARTY-LICENSES.txt is refused, naming it" "rc=$RC out=[$OUT] err=[$ERR]"; fi
-grep -q '^buildx build' "$TMP/log" && bad "no image is built from a tarball without the notices" "$(grep '^buildx build' "$TMP/log" | head -2)" || ok "no image is built from a tarball without the notices"
+[ ! -s "$TMP/log" ] && ok "a tarball without the notices is refused before any docker call" || bad "a tarball without the notices is refused before any docker call" "$(head -3 "$TMP/log")"
 # One tarball short only: the slim arm64 one.
 Nw="$TMP/nonotice-one"; setup "$Nw"
 n1="restactd-v$V-aarch64-unknown-linux-gnu"; rm -rf "$TMP/mk/$n1"; mkdir -p "$TMP/mk/$n1/bin"; echo bin > "$TMP/mk/$n1/bin/restactd"
 tar -czf "$Nw/dist/tarballs/$n1.tar.gz" -C "$TMP/mk" "$n1"
 run "$Nw"
 [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q 'THIRD-PARTY-LICENSES' && ok "one tarball without the notices is enough to refuse" || bad "one tarball without the notices is enough to refuse" "rc=$RC err=[$ERR]"
+[ ! -s "$TMP/log" ] && ok "one tarball without the notices: no docker call either" || bad "one tarball without the notices: no docker call either" "$(head -3 "$TMP/log")"
 
 # A missing arm64 tarball without --amd64-only: refused, naming the file, before any docker call.
 M="$TMP/miss"; setup "$M"; rm "$M/dist/tarballs/restactd-full-v$V-aarch64-unknown-linux-gnu.tar.gz"

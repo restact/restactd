@@ -5,9 +5,9 @@
 #   docker buildx build -f release/image.Dockerfile --build-arg FLAVOUR=slim|full \
 #       --build-arg RESTACT_RELEASE_VERSION=X.Y.Z --build-arg RESTACT_BUILD_COMMIT=<sha> .
 #
-# The context is dist/<flavour>/linux-<arch>/bin/restactd (unpacked from the tarballs by
-# scripts/release/stage-images.sh), dist/runners/ (js_runner.wasm, py_runner.wasm, SHA256SUMS) and
-# release/data/. scripts/release/stage-images.sh builds it twice and compares the digests; it is the
+# The context is dist/<flavour>/linux-<arch>/bin/restactd and THIRD-PARTY-LICENSES.txt (both unpacked from the
+# tarballs by scripts/release/stage-images.sh), dist/runners/ (js_runner.wasm, py_runner.wasm, SHA256SUMS) and
+# release/data/ and LICENSE. scripts/release/stage-images.sh builds it twice and compares the digests; it is the
 # only caller. The binary finds the runners through the installed layout: /usr/local/bin/restactd looks
 # for the sibling /usr/local/share/restactd. No /app, site, docs, spec or examples ship.
 #

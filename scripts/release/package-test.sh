@@ -2,7 +2,7 @@
 # T6 tests for scripts/release/package.sh (red until it exists). Fake inputs only: stub binaries and
 # runner/fixture files in a scratch dir, never a cargo build. Contract the implementer must meet:
 #   scripts/release/package.sh --product P --version vX.Y.Z [--target T] --out DIR [--bin FILE]
-#       [--runners DIR] [--fixtures DIR] [--docs DIR] [--mtime EPOCH]
+#       [--runners DIR] [--fixtures DIR] --docs DIR --notices DIR [--mtime EPOCH]
 #   P: restactd | restactd-full | restact | restact-conformance | restactd-runners
 #   asset: DIR/<P>-<version>-<T>.tar.gz  (restactd-runners: DIR/restactd-runners-<version>.tar.gz, no target)
 #   top dir = asset name minus .tar.gz; bin/<binary> (0755); data 0644; entries sorted; owner 0/0 (numeric);
@@ -12,7 +12,8 @@
 #   --runners DIR also holds wasm-runner/{wasm-runner.json,wasm_compiler.wasm,wasm_runner.wasm,SHA256SUMS}; the runners tarball
 #       carries those four under share/restactd/runners/wasm-runner/ and the server flavours do not. Its SHA256SUMS must be exactly
 #       three bare-name lines in that order that match the files, else the run fails closed with nothing left in --out.
-#   --docs DIR holds README.md CHANGELOG.md [LICENSE*] -> top dir (README+CHANGELOG required, LICENSE* copied if present)
+#   --docs DIR holds README.md CHANGELOG.md LICENSE [LICENSE*] -> top dir (all three required for the binary products; the runners
+#       tarball takes only LICENSE; any further LICENSE* is copied)
 #   --notices DIR holds the generated third-party notices (release/notices): restactd-<T>.txt, restactd-full-<T>.txt,
 #       restact-<T>.txt, restact-conformance-<T>.txt, restactd-runners.txt. The product's file is packed byte-equal as
 #       THIRD-PARTY-LICENSES.txt (0644) at the top level beside LICENSE; the flag is required, and a missing or empty
@@ -127,7 +128,7 @@ PY
   printf '%s\n' "$L" | awk -v n="$name/THIRD-PARTY-LICENSES.txt" '$1==n && $2=="0o644"{f=1} END{exit !f}' && ok "$p: THIRD-PARTY-LICENSES.txt is mode 0644" || bad "$p: THIRD-PARTY-LICENSES.txt is not mode 0644"
 done
 
-# The runners tarball carries LICENSE too (decided).
+# The runners tarball carries LICENSE too.
 o="$tmp/o-restactd-runners"
 if [ -f "$o/restactd-runners-$V.tar.gz" ] && tar -tzf "$o/restactd-runners-$V.tar.gz" | grep -qx "restactd-runners-$V/LICENSE"; then
   ok "runners tarball carries LICENSE"
@@ -244,7 +245,7 @@ nn() { # label product notices-dir-or-"" extra-args...
   local a=(--product "$p" --version "$V" --out "$o" --mtime "$MT" --docs "$in/docs" "$@")
   [ -z "$nd" ] || a+=(--notices "$nd")
   if bash "$PKG" "${a[@]}" >"$tmp/nn.log" 2>&1; then bad "$l must exit non-zero"
-  else grep -qiE 'notices|THIRD-PARTY' "$tmp/nn.log" && ok "$l: refused, naming the notices" || bad "$l: refused without naming the notices: $(tail -2 "$tmp/nn.log")"; fi
+  else grep -qiE "${NN_RE:-notices|THIRD-PARTY}" "$tmp/nn.log" && ok "$l: refused, naming the cause" || bad "$l: refused without naming the cause: $(tail -2 "$tmp/nn.log")"; fi
   [ -z "$(ls -A "$o")" ] && ok "$l: nothing left in --out" || bad "$l: left output behind"
 }
 nn "restactd without --notices" restactd "" --target "$T" --bin "$in/restactd" --runners "$in/runners"
@@ -264,6 +265,15 @@ done
 : >"$tmp/nsave"; mv "$in/notices/restact-$T.txt" "$tmp/nreal"; cp "$tmp/nsave" "$in/notices/restact-$T.txt"
 nn "restact with an empty notices file" restact "$in/notices" --target "$T" --bin "$in/restact"
 mv "$tmp/nreal" "$in/notices/restact-$T.txt"
+# LICENSE is required for every product: a docs directory with README.md and CHANGELOG.md but no LICENSE is refused.
+rm -rf "$tmp/docs-nolic"; mkdir -p "$tmp/docs-nolic"; cp "$in/docs/README.md" "$in/docs/CHANGELOG.md" "$tmp/docs-nolic/"
+export NN_RE='LICENSE'
+nn "restactd without a LICENSE" restactd "$in/notices" --target "$T" --bin "$in/restactd" --runners "$in/runners" --docs "$tmp/docs-nolic"
+nn "restactd-full without a LICENSE" restactd-full "$in/notices" --target "$T" --bin "$in/restactd-full" --runners "$in/runners" --docs "$tmp/docs-nolic"
+nn "restact without a LICENSE" restact "$in/notices" --target "$T" --bin "$in/restact" --docs "$tmp/docs-nolic"
+nn "restact-conformance without a LICENSE" restact-conformance "$in/notices" --target "$T" --bin "$in/restact-conformance" --fixtures "$in/fix" --docs "$tmp/docs-nolic"
+nn "restactd-runners without a LICENSE" restactd-runners "$in/notices" --runners "$in/runners" --docs "$tmp/docs-nolic"
+unset NN_RE
 # another product's file in the directory never stands in
 rm -rf "$tmp/nonly"; mkdir -p "$tmp/nonly"; cp "$in/notices/restactd-$T.txt" "$tmp/nonly/"
 nn "restact given only restactd's notices" restact "$tmp/nonly" --target "$T" --bin "$in/restact"

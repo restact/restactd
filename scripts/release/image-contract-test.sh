@@ -67,6 +67,11 @@ has 'org\.opencontainers\.image\.licenses="Apache-2\.0"' "$TMP/final" && ok "lab
 has '^COPY LICENSE /usr/local/share/doc/restactd/LICENSE$' "$TMP/final" && ok "the image carries the licence text" || bad "the image carries the licence text"
 has '^COPY dist/\$\{?FLAVOUR\}?/linux-\$\{?TARGETARCH\}?/THIRD-PARTY-LICENSES\.txt /usr/local/share/doc/restactd/(THIRD-PARTY-LICENSES\.txt)?$' "$TMP/final" \
   && ok "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" || bad "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" "want COPY dist/\${FLAVOUR}/linux-\${TARGETARCH}/THIRD-PARTY-LICENSES.txt /usr/local/share/doc/restactd/"
+# The root (dev) Dockerfile carries the licence and the full-flavour notices for its own architecture.
+grep -qF 'release/notices/restactd-full-$(uname -m)-unknown-linux-gnu.txt' Dockerfile && grep -qE '^COPY --from=prep /prep/doc/ /usr/local/share/doc/restactd/$' Dockerfile \
+  && ok "the root Dockerfile copies LICENSE and the full notices (by uname -m) to /usr/local/share/doc/restactd/" || bad "the root Dockerfile copies LICENSE and the full notices (by uname -m) to /usr/local/share/doc/restactd/"
+grep -qE 'cp LICENSE /prep/doc/LICENSE' Dockerfile && grep -qE '/prep/doc/THIRD-PARTY-LICENSES\.txt' Dockerfile && ok "the root Dockerfile names LICENSE and THIRD-PARTY-LICENSES.txt in the doc directory" || bad "the root Dockerfile names LICENSE and THIRD-PARTY-LICENSES.txt in the doc directory"
+for arch in x86_64 aarch64; do [ -s "release/notices/restactd-full-$arch-unknown-linux-gnu.txt" ] && ok "the root Dockerfile's source file exists for $arch" || bad "the root Dockerfile's source file exists for $arch" "release/notices/restactd-full-$arch-unknown-linux-gnu.txt"; done
 if [ -f "$DF" ] && ! grep -qE '(^|[ /"])(app|site|docs|spec|examples)(/|[ "]|$)' <(grep -E '^(COPY|ADD)' "$TMP/df"); then ok "no /app, site, docs, spec or examples"; else bad "no /app, site, docs, spec or examples"; fi
 if [ -f "$DF" ] && ! has '^RUN ' "$TMP/final"; then ok "no RUN in the final stage (distroless has no shell)"; else bad "no RUN in the final stage (distroless has no shell)"; fi
 

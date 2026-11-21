@@ -55,6 +55,8 @@ RUNNERS_DIR="${RUNNERS_DIR:-$ROOT/dist/runners}"
 FIXTURES_DIR="${FIXTURES_DIR:-$ROOT/dist/fixtures}"
 for f in js_runner.wasm py_runner.wasm SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || die "$RUNNERS_DIR/$f is missing"; done
 for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
+# The committed notices (make notices) are packed into every archive: fail before the build, not after it.
+for p in restactd restactd-full restact restact-conformance; do [ -s "release/notices/$p-$T.txt" ] || die "release/notices/$p-$T.txt is missing (run make notices; a target without notices cannot be packaged)"; done
 OUT="${OUT:-$ROOT/dist}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 commit="$(git rev-parse HEAD 2>/dev/null | cut -c1-7 || true)"
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then commit="${commit}-dirty"; fi
