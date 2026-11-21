@@ -339,7 +339,7 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 30  # the weekly wipe makes one PR run fully cold
+    timeout-minutes: 45  # a run on an old rust-cache takes about 30; the weekly wipe makes one PR run fully cold
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
