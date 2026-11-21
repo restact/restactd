@@ -1,5 +1,6 @@
 //! A trusted runner that fails to compile at boot because of the compile limit says so on the boot line: the
-//! tier, the limit that was hit with its value, and `RESTACT_COMPILE_CPU_SECONDS`. The tier stays off. Any other
+//! tier, the limit that was hit with its value, and `RESTACT_COMPILE_CPU_SECONDS`. The tier stays off, or a stored
+//! runner that a default boot leaves in place stays in use, and the line says which. Any other
 //! register failure keeps a line that does not blame the limit.
 //!
 //! The parent does the boot compile under both executor backends (a worker never compiles), so each cell runs

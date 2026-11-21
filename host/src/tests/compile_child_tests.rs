@@ -330,6 +330,22 @@ fn compile_child_driver_kills_and_reaps_a_child_at_its_deadline() {
     assert!(proc_gone(pid), "the child is reaped, not left a zombie");
 }
 
+/// The child's own watchdog sits five seconds after the host's backstop, whether the backstop is derived from the CPU
+/// limit or overridden.
+#[test]
+fn compile_child_request_watchdog_is_the_backstop_plus_five_seconds() {
+    // The request header: magic (6), mode (1), memory (8), CPU seconds (4), then `wall_ms` (4).
+    let wall_ms = |cfg: &ChildConfig| {
+        let req = crate::compile_child::compile_request(cfg, &[0u8; 32], b"");
+        u32::from_le_bytes(req[19..23].try_into().unwrap())
+    };
+    let derived = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7);
+    assert_eq!(derived.backstop(), Duration::from_secs(15), "twice the CPU limit plus a second");
+    assert_eq!(u64::from(wall_ms(&derived)), (derived.backstop() + Duration::from_secs(5)).as_millis());
+    let overridden = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7).wall_backstop(Duration::from_millis(1500));
+    assert_eq!(u64::from(wall_ms(&overridden)), 6500, "the override moves the watchdog with it");
+}
+
 /// `wall_stop` names the backstop only when the timer ended the child: a deadline, a cancel or a spawn failure
 /// leaves it unset, so a boot line never calls them a wall-clock stop.
 #[test]

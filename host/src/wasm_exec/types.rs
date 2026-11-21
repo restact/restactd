@@ -285,7 +285,6 @@ impl std::fmt::Display for RunnerRegisterError {
     }
 }
 
-impl std::error::Error for RunnerRegisterError {}
 
 /// The lead the management plane puts before an `invalid-component` detail.
 pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
