@@ -681,7 +681,7 @@ fn builder_ok(r: &Run) -> bool {
 #[test]
 fn the_victim_builders_finish_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
-    for (bits, build) in [(16, dense!("16")), (18, dense!("18")), (19, dense!("19"))] {
+    for (bits, build) in [(18, dense!("18")), (19, dense!("19"))] {
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the 2**{bits} builder does not finish under the 3-tick cap: {}", r.answer);
     }

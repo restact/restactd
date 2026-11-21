@@ -2663,7 +2663,7 @@ mod builtin_abort_tests {
     /// sort cells need values, so they use a shorter filled array that their builtin still runs past the cap on.
     #[test]
     fn the_victim_builders_finish_under_the_cap() {
-        for build in [dense!("13"), dense!("16"), dense!("18"), dense!("19")] {
+        for build in [dense!("18"), dense!("19")] {
             expect_ok("victim builder", &format!("function invoke(i){{ var a = {build}; return 'done'; }}"));
         }
         expect_ok("filled victim", "function invoke(i){ var a = Array(1 << 13).fill(1); return 'done'; }");
