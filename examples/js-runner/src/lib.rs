@@ -2598,33 +2598,36 @@ mod builtin_abort_tests {
         // release (257 units a match) takes the call over it.
         regexp_replace_release_many_captures => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19); s.replace(re, 'x')";
         regexp_replace_release_many_captures_function => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19); s.replace(re, function () { return 'x'; })";
-        // The replacement is as long as the heap allows: narrow, wide, wide into a narrow output, and a rope.
+        // The replacement is as long as the heap allows: narrow, wide, wide into a narrow output, and a rope result, which the
+        // conversion to a string linearizes before the copy that is charged.
         regexp_replace_function_result_narrow => concat!("var big = ", big!(22), "; 'a'.replace(/a/, function () { return big; })");
         regexp_replace_function_result_wide => "var big = '\\u0100'; while (big.length < (1 << 21)) big = big + big; 'a'.replace(/a/, function () { return big; })";
         regexp_replace_function_result_into_wide => "var big = 'a'; while (big.length < (1 << 21)) big = big + big; '\\u0100a'.replace(/a/, function () { return big + '\\u0100'; })";
-        regexp_replace_function_result_rope => "var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r; 'a'.replace(/a/g, function () { return r; })";
+        regexp_replace_function_result_linearized_rope => "var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r; 'a'.replace(/a/g, function () { return r; })";
         regexp_replace_function_result_many => "var r = 'a'; while (r.length < (1 << 16)) r = r + r; var s = 'a'.repeat(200); s.replace(/a/g, function () { return r; })";
         regexp_replace_string_replacement => concat!("var big = ", big!(22), "; 'a'.replace(/a/, big)");
         string_replace_function_result_narrow => concat!("var big = ", big!(22), "; 'a'.replace('a', function () { return big; })");
         string_replace_function_result_wide => "var big = '\\u0100'; while (big.length < (1 << 21)) big = big + big; 'a'.replace('a', function () { return big; })";
-        string_replace_function_result_rope => "var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r; 'a'.replace('a', function () { return r; })";
+        string_replace_function_result_linearized_rope => "var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r; 'a'.replace('a', function () { return r; })";
         string_replaceall_function_result_many => "var r = 'a'; while (r.length < (1 << 16)) r = r + r; 'a'.repeat(200).replaceAll('a', function () { return r; })";
         // 31 and 32 elements: one short of a chunk and a whole chunk, so the debit is the whole of the loop's charge or none of it.
         spread_of_a_31_element_array => "var a = Array(31).fill(0); for (var j = 0; j < 1500; j++) { [...a]; }";
         spread_of_a_32_element_array => "var a = Array(32).fill(0); for (var j = 0; j < 1500; j++) { [...a]; }";
         array_from_31_element_arraylike => "var o = { length: 31 }; for (var j = 0; j < 1500; j++) { Array.from(o); }";
         array_from_33_element_arraylike => "var o = { length: 33 }; for (var j = 0; j < 1500; j++) { Array.from(o); }";
-        regexp_replace_global_31_results => "var re = /a/g, s = 'a'.repeat(31); for (var j = 0; j < 400; j++) { s.replace(re, 'x'); }";
-        // A regexp of 254 named groups: each exec is about 12,100 units (4,100 without the weight), so the third of them is past the cap, in or after its poll.
+        // 56 calls are about 37,000 units with the output loop's debit and about 24,000 without it, around the cap of 30,000.
+        regexp_replace_global_31_results => "var re = /a/g, s = 'a'.repeat(31); for (var j = 0; j < 56; j++) { s.replace(re, 'x'); }";
+        // A regexp of 254 named groups: each exec is about 12,100 units (4,100 at the flat 16 units a group, without the weight), so the third of them is past the cap, in or after its poll.
         regexp_exec_indices_254_named_groups => "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254); for (var j = 0; j < 5; j++) { re.exec(s); }";
         regexp_exec_254_named_groups => "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join('')), s = 'a'.repeat(254); for (var j = 0; j < 12; j++) { re.exec(s); }";
         regexp_replace_global_named_groups => "var re = new RegExp(Array.from({ length: 128 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'dg'), s = 'a'.repeat(128 * 8); s.replace(re, 'x')";
     }
 
     // The argument list of apply, Reflect.apply and Reflect.construct. A list of 65,535 holes or array-like indices is read
-    // one at a time, 41,000 units with the weight and 4 without it (one call, over the cap of 30,000), and a fast list
-    // of 65,024 is copied at 6,100 units, so eight calls take it over. The 31 and 33 element cases are the debit of the
-    // elements after the last poll, which the loops around them would not otherwise reach.
+    // one at a time, 41,000 units (65,535 * 20 / 32) in one call, over the cap of 30,000; without the weight the call is
+    // charged only what the interpreter debits for it, nowhere near the cap. A fast list of 65,024 is copied at 6,100
+    // units, so eight calls take it over. The 31 and 33 element cases are the debit of the elements after the last poll,
+    // which the loops around them would not otherwise reach.
     abort_cases! {
         function_apply_holey_list => "function f() {} f.apply(null, new Array(65535))";
         reflect_apply_holey_list => "function f() {} Reflect.apply(f, null, new Array(65535))";
@@ -2732,13 +2735,24 @@ mod builtin_abort_tests {
         an_aborted_script_leaves_nothing_behind(
             "var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r; var f = function () { return r; }; r.charCodeAt(0);",
             "'a'.replace('a', f)",
-            "rope replacement copy",
+            "linearized rope replacement copy",
         );
         // exec's result, its groups and its indices.
         an_aborted_script_leaves_nothing_behind(
             "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254);",
             "for (var j = 0; j < 8; j++) { re.exec(s); }",
             "named exec",
+        );
+        // Without the d flag, and inside a global replace, whose results the abort frees with the output.
+        an_aborted_script_leaves_nothing_behind(
+            "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join('')), s = 'a'.repeat(254);",
+            "for (var j = 0; j < 24; j++) { re.exec(s); }",
+            "named exec without indices",
+        );
+        an_aborted_script_leaves_nothing_behind(
+            "var re = new RegExp(Array.from({ length: 128 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'dg'), s = 'a'.repeat(128 * 8);",
+            "s.replace(re, 'x')",
+            "named groups in a global replace",
         );
     }
 

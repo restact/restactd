@@ -1050,6 +1050,9 @@ hot_cases! {
     regexp_replace_global_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/g, '$1c'); }";
     regexp_replace_global_named_group_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(?<n>a)/g, '$<n>c'); }";
     regexp_replace_global_forty_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = new RegExp('(a)' + '(x)?'.repeat(39), 'g'); for (;;) { s.replace(re, function () { return 'c'; }); }";
+    // Twenty alternatives, so 19 of the 20 captures of a result are undefined: the release weighs each of them like a string it
+    // frees, and the floor holds that overcharge to a tick that still costs what a tick must.
+    regexp_replace_global_alternation_of_twenty_groups_function_in_a_loop => "var s = 'abcdefghijklmnopqrst'.repeat(150), re = new RegExp('abcdefghijklmnopqrst'.split('').map(function (c) { return '(' + c + ')'; }).join('|'), 'g'); for (;;) { s.replace(re, function () { return 'x'; }); }";
     regexp_replace_global_ten_named_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = /(?<a>a)(?<b>x)?(?<c>x)?(?<d>x)?(?<e>x)?(?<f>x)?(?<g>x)?(?<h>x)?(?<i>x)?(?<j>x)?/g; for (;;) { s.replace(re, function () { return 'c'; }); }";
     regexp_split_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.split(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/); }";
     // With the d flag each capture also builds its [start, end] array (and a named one its indices.groups property).
@@ -1407,21 +1410,24 @@ hot_cases! {
     control_spread_of_a_33_element_array_in_a_loop => "var a = new Array(33).fill(1); for (;;) { [...a]; }";
     array_from_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (var j = 0; j < 31; j++) a[j] = j; for (;;) { Array.from(a); }";
     control_array_from_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (var j = 0; j < 33; j++) a[j] = j; for (;;) { Array.from(a); }";
-    // 255-character replacements: shorter, the output loop's uncharged units are a smaller share of the call; 256 and longer, the
-    // copy earns the units. 31 results leave the whole output loop (31 x 8 units) without a poll or a debit.
+    // 255-character replacements: shorter, the output loop's own units are a smaller share of the call; 256 and longer, the
+    // copy earns the units. 31 results are one short of the loop's poll, so the debit after the loop (31 x 8 units) is the
+    // whole charge of the output loop.
     regexp_replace_global_31_results_in_a_loop => "var s = 'a'.repeat(31), t = 'b'.repeat(255); for (;;) { s.replace(/a/g, t); }";
     control_regexp_replace_global_33_results_in_a_loop => "var s = 'a'.repeat(33), t = 'b'.repeat(255); for (;;) { s.replace(/a/g, t); }";
 }
 
 // exec with the d flag adds each named group to `groups` and to `indices.groups`, and each add is matched against the earlier
-// properties: the work grows with the group count, not by a flat amount. 128 groups read 8.2M fuel, 254 read 12.1M.
+// properties: the work grows with the group count, not by a flat amount, so the weight of a group grows with the groups before
+// it. 254 groups stay at 8.5M fuel between reads; a flat charge a group leaves 12.1M, over the ceiling.
 hot_cases! {
     regexp_exec_indices_254_named_groups_in_a_loop => "var s = 'a'.repeat(254), re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'); for (;;) { re.exec(s); }";
 }
 
 // An argument list built from an array or array-like (`apply`, `Reflect.apply`, `Reflect.construct`): a holey array is read one
-// index at a time through the generic property read, about 390 fuel an index, and the whole call earns one unit. A dense fast
-// array is copied at about 68 fuel an element with the same single unit.
+// index at a time through the generic property read (390 fuel an index, 284 for an array-like), a dense fast array is copied
+// at 67 fuel an element. The list is polled every 32 elements at 20 and 3 units a chunk, so a list of 60,000 stays under
+// the ceiling and every tick still costs the floor or more.
 hot_cases! {
     function_apply_holey_array_in_a_loop => "var holes = new Array(60000); function f() {} for (;;) { f.apply(null, holes); }";
     reflect_apply_holey_array_in_a_loop => "var holes = new Array(60000); function f() {} for (;;) { Reflect.apply(f, null, holes); }";
