@@ -1200,7 +1200,7 @@ impl WasmtimeExecutor {
         &self,
         media_type: &str,
         wasm: &[u8],
-    ) -> std::result::Result<String, DeployError> {
+    ) -> std::result::Result<String, RunnerRegisterError> {
         let sha256 = sha256_hex(wasm);
         // Pinned before any compile, so the bound never evicts what this call writes (ADR-0172 D5).
         self.ctx.pin_runner(&sha256);

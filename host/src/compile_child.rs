@@ -321,7 +321,8 @@ pub(crate) struct DriveOptions {
     /// Panic right after the spawn, to prove the guard reaps before the lease is released.
     #[cfg(test)]
     pub panic_after_spawn: bool,
-    /// A wall backstop other than the derived one, so a CPU-limit test is not raced by the wall stop on a loaded box.
+    /// A wall backstop other than the derived one, so a CPU-limit test is not raced by the wall stop on a loaded box;
+    /// `ChildConfig::backstop` sets it, and the child's own watchdog follows the same value.
     #[cfg(test)]
     pub wall_backstop: Option<Duration>,
     /// Parking points and an injected spawn error for the deploy tests.
@@ -716,12 +717,21 @@ impl ChildConfig {
         (self.memory_mb, self.cpu_seconds, self.artifact_cap)
     }
 
+    /// How long the child may run before the host kills it; the child's own watchdog sits five seconds after it.
+    pub(crate) fn backstop(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.wall_backstop {
+            return d;
+        }
+        wall_backstop(self.cpu_seconds)
+    }
+
     pub(crate) fn drive_options(&self) -> DriveOptions {
         #[allow(unused_mut)]
         let mut opts = DriveOptions::new(self.deadline, self.cpu_seconds, self.artifact_cap);
         #[cfg(test)]
         {
-            opts.wall_backstop = self.wall_backstop;
+            opts.wall_backstop = Some(self.backstop());
         }
         opts
     }
@@ -804,7 +814,7 @@ pub(crate) fn compile_request(cfg: &ChildConfig, key: &[u8; 32], module: &[u8]) 
         mode: Mode::Compile,
         mem_bytes: cfg.memory_mb << 20,
         cpu_seconds: cfg.cpu_seconds,
-        wall_ms: u32::try_from((u64::from(cfg.cpu_seconds) * 2 + 1) * 1000 + 5000).unwrap_or(u32::MAX),
+        wall_ms: u32::try_from((cfg.backstop() + Duration::from_secs(5)).as_millis()).unwrap_or(u32::MAX),
         count_limit: cfg.count_limit.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
         parallel: cfg.parallel,
         artifact_cap: cfg.artifact_cap,

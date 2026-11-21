@@ -330,6 +330,35 @@ fn compile_child_driver_kills_and_reaps_a_child_at_its_deadline() {
     assert!(proc_gone(pid), "the child is reaped, not left a zombie");
 }
 
+/// `wall_stop` names the backstop only when the timer ended the child: a deadline, a cancel or a spawn failure
+/// leaves it unset, so a boot line never calls them a wall-clock stop.
+#[test]
+fn compile_child_driver_reports_a_wall_stop_only_when_the_backstop_timer_ended_the_child() {
+    let mut o = DriveOptions::new(Duration::from_secs(60), 1, 64 * MIB);
+    o.wall_backstop = Some(Duration::from_millis(300));
+    let d = drive(sleeper(), b"", o);
+    assert_eq!(d.kill, Some(KillReason::WallBackstop));
+    assert_eq!(d.wall_stop, Some(Duration::from_millis(300)), "the backstop that fired");
+
+    let d = drive(sleeper(), b"", opts(200));
+    assert_eq!(d.kill, Some(KillReason::Deadline));
+    assert_eq!(d.wall_stop, None, "a deadline kill is not a wall stop");
+
+    let mut o = opts(10_000);
+    o.cancel = Arc::new(AtomicBool::new(true));
+    let d = drive(sleeper(), b"", o);
+    assert_eq!(d.kill, Some(KillReason::Cancelled));
+    assert_eq!(d.wall_stop, None, "a cancel is not a wall stop");
+
+    let seams = Arc::new(crate::compile_cache::TestSeams::default());
+    seams.set_spawn_errno(11);
+    let mut o = opts(10_000);
+    o.seams = Some(seams);
+    let d = drive(sleeper(), b"", o);
+    assert_eq!(d.class(), Class::Busy, "an EAGAIN spawn is busy");
+    assert_eq!(d.wall_stop, None, "a spawn failure is not a wall stop");
+}
+
 #[test]
 fn compile_child_driver_wall_backstop_is_twice_the_cpu_limit_plus_a_second() {
     // Deadline far away: the backstop is spawn + 2 x 1 s + 1 s = 3 s.

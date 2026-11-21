@@ -262,11 +262,30 @@ pub enum DeployError {
     QueueFull(String),
     /// The compile outlived the request's deadline → 504 `timeout`.
     CompileTimeout(String),
-    /// A trusted runner's boot compile ended at a compile limit. Carries the limit so the boot line can name it;
-    /// the inner error is what the same failure was before. Only a runner registration produces it, so no
-    /// deploy answer changes.
-    RunnerCompileLimit(CompileLimit, Box<DeployError>),
 }
+
+/// Why a trusted runner could not be registered: the deploy error, plus the compile limit that ended its compile
+/// when one did, so the boot line can name it. Only a runner registration returns it; a deploy answers with the
+/// plain [`DeployError`].
+#[derive(Debug)]
+pub struct RunnerRegisterError {
+    pub limit: Option<CompileLimit>,
+    pub error: DeployError,
+}
+
+impl From<DeployError> for RunnerRegisterError {
+    fn from(error: DeployError) -> Self {
+        RunnerRegisterError { limit: None, error }
+    }
+}
+
+impl std::fmt::Display for RunnerRegisterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for RunnerRegisterError {}
 
 /// The lead the management plane puts before an `invalid-component` detail.
 pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
@@ -349,7 +368,6 @@ impl std::fmt::Display for DeployError {
             DeployError::Busy(m) => write!(f, "busy: {m}"),
             DeployError::QueueFull(m) => write!(f, "too many compiles waiting: {m}"),
             DeployError::CompileTimeout(m) => write!(f, "compile timed out: {m}"),
-            DeployError::RunnerCompileLimit(_, inner) => inner.fmt(f),
         }
     }
 }
