@@ -1343,3 +1343,10 @@ fn set_of_4095_multiples_of_1024_builds_within_the_default_fuel() {
 fn map_of_6000_round_doubles_builds_within_the_default_fuel() {
     map_build_fits_the_default_fuel("6000 round doubles", "var m = new Map(); for (var j = 1; j <= 6000; j++) m.set(j * 2 ** 40, j);");
 }
+
+// A global replace releases its results from the end, and the release frees every capture string only that result holds: many
+// participating captures a result, many results (1,000 results of 255 strings each, in one run no poll covers).
+hot_cases! {
+    regexp_replace_global_254_captures_in_a_loop => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 1000); for (;;) { s.replace(re, 'x'); }";
+    regexp_replace_global_254_captures_function_in_a_loop => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 1000); for (;;) { s.replace(re, function () { return 'x'; }); }";
+}
