@@ -8962,7 +8962,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_NAMED_SCAN_SHIFT   3 /* and one unit per 8 groups before it (the compare against each earlier name) */
 #define JS_POLL_NAMED_CHUNK      512 /* named-group units gathered before a poll */
 #define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built, its array and its match */
-#define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match: its string freed (100 to 300 fuel, measured 150) */
+#define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match of a result only the output holds: a string freed (100 to 300 fuel, measured 150); an undefined one costs less and is charged the same */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
 #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
 #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
@@ -8984,8 +8984,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
 #define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
 #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
-#define JS_POLL_ARGLIST_COPY_UNITS 3 /* a chunk of an argument list copied from a fast array, with its later free (about 70 fuel an element) */
-#define JS_POLL_ARGLIST_READ_UNITS 20 /* a chunk of an argument list read from an array-like or a holey array: a generic Get an element (about 390 fuel) and its free */
+#define JS_POLL_ARGLIST_COPY_UNITS 3 /* a chunk of an argument list copied from a fast array, with its later free (67 fuel an element measured; 3 units a chunk is 75) */
+#define JS_POLL_ARGLIST_READ_UNITS 20 /* a chunk of an argument list read from an array-like or a holey array: a generic Get an element and its free (390 fuel a hole and 284 an array-like index measured; 20 units a chunk is 500) */
 #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
 #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
 #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
@@ -43212,7 +43212,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                 return NULL;
             }
         }
-        js_interrupt_debit_small(ctx, (JS_POLL_TAIL(len) * JS_POLL_ARGLIST_COPY_UNITS + JS_POLL_GENERIC_CHUNK - 1) / JS_POLL_GENERIC_CHUNK); /* since the last poll */
+        js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_ARGLIST_COPY_UNITS / JS_POLL_GENERIC_CHUNK); /* since the last poll, a chunk's charge in proportion */
     } else {
         for(i = 0; i < len; i++) {
             /* a hole is a lookup along the prototype chain, and a getter is script */
@@ -43228,7 +43228,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
             }
             tab[i] = ret;
         }
-        js_interrupt_debit_small(ctx, (JS_POLL_TAIL(len) * JS_POLL_ARGLIST_READ_UNITS + JS_POLL_GENERIC_CHUNK - 1) / JS_POLL_GENERIC_CHUNK); /* since the last poll */
+        js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_ARGLIST_READ_UNITS / JS_POLL_GENERIC_CHUNK); /* since the last poll, a chunk's charge in proportion */
     }
     *plen = len;
     return tab;
@@ -48788,18 +48788,17 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
     return js_buffer_append_big(ctx, b, p, from, to);
 }
 
-static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSValueConst v);
+static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSString *p);
 
-/* Append v to b as string_buffer_concat_value does, with the charge of a copy: fewer than 8 characters are under a
-   unit in either width and are appended as they were. */
-static inline __attribute__((always_inline)) int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSValueConst v)
+/* Append the string p to b as string_buffer_concat_value does, with the charge of a copy: fewer than 8 characters are
+   under a unit in either width and are appended as they were. Returns 0, or -1 if the handler stopped the script. */
+static inline __attribute__((always_inline)) int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSString *p)
 {
-    if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING)) {
-        JSString *p = JS_VALUE_GET_STRING(v);
-        if (likely(p->len < (1 << JS_POLL_WIDE_CHARS_SHIFT)))
-            return string_buffer_concat(b, p, 0, p->len) ? -1 : 0;
+    if (likely(p->len < (1 << JS_POLL_WIDE_CHARS_SHIFT))) {
+        string_buffer_concat(b, p, 0, p->len);
+        return 0;
     }
-    return string_buffer_concat_value_poll_long(ctx, b, v);
+    return string_buffer_concat_value_poll_long(ctx, b, p);
 }
 
 /* The first position of c in p[from, to) like string_indexof_char_to, a window at a time when it is long: -1 if none,
@@ -49088,7 +49087,7 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
             goto exception;
 
         string_buffer_concat(b, sp, endOfLastMatch, pos);
-        if (string_buffer_concat_value_poll(ctx, b, repl_str)) {
+        if (string_buffer_concat_value_poll(ctx, b, JS_VALUE_GET_STRING(repl_str))) {
             JS_FreeValue(ctx, repl_str);
             goto exception;
         }
@@ -49359,21 +49358,14 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
 }
 
 /* The rest of string_buffer_concat_value_poll: a replacement is as long as the heap allows, and each result of a
-   replace copies one. A string takes string_buffer_concat_poll's charge; a rope is a single copy, charged first so an
-   interrupt ends the call before it. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
-static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSValueConst v)
+   replace copies one, charged as string_buffer_concat_poll charges it. A copy that fails for length or memory has
+   latched its error in b, which ends the call at string_buffer_end as unpatched, so only an interrupt is returned
+   here, told apart as js_json_rawJSON does. Returns 0, or -1 if the handler stopped the script. */
+static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b, JSString *p)
 {
-    if (unlikely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE)) {
-        JSStringRope *r = JS_VALUE_GET_STRING_ROPE(v);
-        if (js_poll_interrupts_n(ctx, r->len >> ((b->is_wide_char || r->is_wide_char) ? JS_POLL_WIDE_CHARS_SHIFT : JS_POLL_BULK_CHARS_SHIFT)))
-            return -1;
-        return string_buffer_concat_value(b, v);
-    }
-    if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING)) {
-        JSString *p = JS_VALUE_GET_STRING(v);
-        return string_buffer_concat_poll(ctx, b, p, p->len);
-    }
-    return string_buffer_concat_value(b, v);
+    if (string_buffer_concat_poll(ctx, b, p, p->len) && JS_IsUncatchableError(ctx->rt->current_exception))
+        return -1;
+    return 0;
 }
 
 /* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per copy of the characters
@@ -51439,10 +51431,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                 if (*group_name_ptr) {
                     /* XXX: slow, should create a shape when the regexp is
                        compiled */
-                    group_name = JS_NewAtom(ctx, group_name_ptr);
-                    if (group_name == JS_ATOM_NULL)
-                        goto fail;
-                    /* defining the property compares its name against the earlier ones, and does so twice with `d` */
+                    /* the group's weight is gathered and polled before its atom exists: defining the property compares its
+                       name against the earlier ones, and does so twice with `d` */
                     named_units += JS_POLL_NAMED_UNITS + (i >> JS_POLL_NAMED_SCAN_SHIFT) +
                                    ((re_flags & LRE_FLAG_INDICES) ? JS_POLL_NAMED_INDICES_UNITS + (i >> JS_POLL_NAMED_SCAN_SHIFT) : 0);
                     if (named_units >= JS_POLL_NAMED_CHUNK) {
@@ -51450,6 +51440,9 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                             goto fail;
                         named_units = 0;
                     }
+                    group_name = JS_NewAtom(ctx, group_name_ptr);
+                    if (group_name == JS_ATOM_NULL)
+                        goto fail;
                 }
                 group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
             }
@@ -52187,14 +52180,16 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             goto exception;
         if (position >= nextSourcePosition) {
             string_buffer_concat(b, sp, nextSourcePosition, position);
-            if (string_buffer_concat_value_poll(ctx, b, rep_str))
+            if (string_buffer_concat_value_poll(ctx, b, JS_VALUE_GET_STRING(rep_str)))
                 goto exception;
             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
         }
     }
     js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_REPLACE_UNITS); /* since the last poll */
-    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at what it frees:
-       its array, and a string for every capture that only it holds, counted from its length with no script run */
+    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at 4 units plus 1 for
+       every capture its array holds beyond the match, counted from the array's count with no script run. Only a result nothing
+       else references frees its captures here (a custom exec may return one array many times), and an undefined capture is
+       charged the same unit as a string */
     for(release = 0; results->len > 0; ) {
         JSValue last;
         if (release >= JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS) {
@@ -52206,7 +52201,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
         release += JS_POLL_RELEASE_UNITS;
         if (JS_VALUE_GET_TAG(last) == JS_TAG_OBJECT) {
             JSObject *po = JS_VALUE_GET_OBJ(last);
-            if (po->class_id == JS_CLASS_ARRAY && po->fast_array && po->u.array.count > 1)
+            if (po->class_id == JS_CLASS_ARRAY && po->fast_array && JS_REF_COUNT(po) == 1 && po->u.array.count > 1)
                 release += (int64_t)(po->u.array.count - 1) * JS_POLL_RELEASE_CAPTURE_UNITS;
         }
         JS_FreeValue(ctx, last);

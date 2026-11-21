@@ -4,17 +4,19 @@ Date: Sat, 21 Nov 2026 03:57:47 -0600
 Subject: [PATCH] Poll the argument list of apply, Reflect and a spread call
 
 build_arg_list copied up to 65,535 elements with no poll: a fast array at
-about 68 fuel an element, a holey array or an array-like at about 390 (a
+67 fuel an element, a holey array at 390 and an array-like at 284 (a
 generic Get per index). A loop of apply calls over a 60,000 element list
 ran a stretch of 0.7G fuel (a dense array) or 1.4G (holey, array-like)
 between two reads of the handler, with the rest of the run's units never
 reaching the counter.
 
-Both branches now poll every 32 elements and debit the 1 to 32 after the
-last poll, without a poll. A chunk of a fast copy weighs 3 units (75 fuel
-an element, the copy and the later free) and a chunk of generic reads 20
-(500 fuel an element, a read and its free). The five cells fall to 8.3M
-(dense) and 8.2M (holey) and 6.3M (array-like) between reads.
+Both branches now poll every 32 elements and debit the 1 to 31 after the
+last poll, without a poll, in proportion to a chunk's charge and rounded
+down as the other tails are, so a list of one element costs nothing. A
+chunk of a fast copy weighs 3 units (75 fuel an element against the 67 the
+copy and the later free cost) and a chunk of generic reads 20 (500 against
+390 and 284, a read and its free). The five cells fall to 8.3M (dense) and 8.2M (holey) and
+6.3M (array-like) between reads.
 
 The fast copy runs a chunk in an inner loop and polls between chunks,
 so no test is made per element: one per element cost 5% of the copy.
@@ -25,8 +27,8 @@ call of the interpreter) already treats as an exception; the callee never
 runs.
 
 The length is at most 65,535 and a chunk is 32 elements, so a chunk's
-charge is at most 20 units and the tail's at most 20 (the ceiling of up to
-32 * 20 / 32): nothing overflows or goes negative. No result changes.
+charge is at most 20 units and the tail's at most 19 (31 * 20 / 32):
+nothing overflows or goes negative. No result changes.
 
 Upstream: none yet
 License: MIT
@@ -35,15 +37,15 @@ License: MIT
  1 file changed, 20 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 6de6ce2..b721e61 100644
+index 2e495fe..359ac98 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8984,6 +8984,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
  #define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
  #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
-+#define JS_POLL_ARGLIST_COPY_UNITS 3 /* a chunk of an argument list copied from a fast array, with its later free (about 70 fuel an element) */
-+#define JS_POLL_ARGLIST_READ_UNITS 20 /* a chunk of an argument list read from an array-like or a holey array: a generic Get an element (about 390 fuel) and its free */
++#define JS_POLL_ARGLIST_COPY_UNITS 3 /* a chunk of an argument list copied from a fast array, with its later free (67 fuel an element measured; 3 units a chunk is 75) */
++#define JS_POLL_ARGLIST_READ_UNITS 20 /* a chunk of an argument list read from an array-like or a holey array: a generic Get an element and its free (390 fuel a hole and 284 an array-like index measured; 20 units a chunk is 500) */
  #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
  #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
  #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
@@ -64,7 +66,7 @@ index 6de6ce2..b721e61 100644
 +                return NULL;
 +            }
          }
-+        js_interrupt_debit_small(ctx, (JS_POLL_TAIL(len) * JS_POLL_ARGLIST_COPY_UNITS + JS_POLL_GENERIC_CHUNK - 1) / JS_POLL_GENERIC_CHUNK); /* since the last poll */
++        js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_ARGLIST_COPY_UNITS / JS_POLL_GENERIC_CHUNK); /* since the last poll, a chunk's charge in proportion */
      } else {
          for(i = 0; i < len; i++) {
 +            /* a hole is a lookup along the prototype chain, and a getter is script */
@@ -80,7 +82,7 @@ index 6de6ce2..b721e61 100644
              }
              tab[i] = ret;
          }
-+        js_interrupt_debit_small(ctx, (JS_POLL_TAIL(len) * JS_POLL_ARGLIST_READ_UNITS + JS_POLL_GENERIC_CHUNK - 1) / JS_POLL_GENERIC_CHUNK); /* since the last poll */
++        js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_ARGLIST_READ_UNITS / JS_POLL_GENERIC_CHUNK); /* since the last poll, a chunk's charge in proportion */
      }
      *plen = len;
      return tab;
