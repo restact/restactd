@@ -612,7 +612,9 @@ fn compile_child_a_compile_past_the_cpu_limit_is_classed_cpu() {
     let cfg = cache_in(tmp.path());
     let engine = parent_engine();
     let cache = CompileCache::for_engine(cfg.clone(), &engine);
-    let mode = child_mode(|c| c.cpu_seconds(1).deadline(Duration::from_secs(60)));
+    // The derived 3 s wall stop can fire before a starved child has burned 1 CPU-second, so the
+    // wall stop is set past the CPU limit and the class depends on the CPU limit alone.
+    let mode = child_mode(|c| c.cpu_seconds(1).deadline(Duration::from_secs(60)).wall_backstop(Duration::from_secs(60)));
 
     let wasm = live_values(10_000, 40_000);
     let start = Instant::now();
