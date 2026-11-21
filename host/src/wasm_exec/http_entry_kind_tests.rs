@@ -37,7 +37,7 @@ impl Executor for RecordExec {
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
     fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
     fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
-    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, DeployError> { self.inner.register_script_runtime(mt, wasm) }
+    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> { self.inner.register_script_runtime(mt, wasm) }
     fn prepare_deploy(&self, route: &str, bytes: &[u8], want_wasm: bool, opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> { self.inner.prepare_deploy(route, bytes, want_wasm, opts) }
     fn commit_deploy(&self, route: &str, bytes: &[u8], prepared: crate::wasm_exec::PreparedDeploy, opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.commit_deploy(route, bytes, prepared, opts) }
     fn object_create_held(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_create_held(p, who) }

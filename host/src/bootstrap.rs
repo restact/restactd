@@ -11,7 +11,7 @@ use crate::auth::Principal;
 use crate::install_layout::{self, Pin, RunnerChoice, Tier};
 use crate::policy::Policy;
 use crate::store;
-use crate::wasm_exec::{DeployOptions, Limits, VerbKind};
+use crate::wasm_exec::{CompileLimit, DeployOptions, Limits, VerbKind};
 use crate::AppState;
 
 /// Source-language media types for the interpreted scripting tiers (ADR-0010).
@@ -501,14 +501,31 @@ pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice
             true
         }
         Err(e) => {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: could not register {kind} runtime from {path}: {e}"
-            );
             // Pinned or named explicitly and not registered from the file: the tier is withdrawn,
             // so a runner reloaded from the store does not stand in for it.
             if pin.is_set() || explicit {
                 state.exec.withdraw_script_runtime(media);
+            }
+            // A default boot with no pin leaves a stored runner serving, so the line says what is true.
+            let tier_state = if state.exec.script_languages().iter().any(|l| l == media) {
+                format!("the stored {tier_name} runner stays in use")
+            } else {
+                format!("{tier_name} tier off")
+            };
+            match (e.limit, &e.error) {
+                // The operator can lift either limit, so the line names the limit and the variable that sets it.
+                (Some(CompileLimit::Cpu { seconds }), _) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: the {kind} runner at {path} hit the compile CPU limit of {seconds} s (RESTACT_COMPILE_CPU_SECONDS); {tier_state}, raise the limit and restart to register it"
+                ),
+                (Some(CompileLimit::WallClock { seconds }), _) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: the {kind} runner at {path} was stopped at the compile wall-clock limit of {seconds} s, which RESTACT_COMPILE_CPU_SECONDS sets; {tier_state}, raise the variable and restart to register it"
+                ),
+                (None, e) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: could not register {kind} runtime from {path}: {e}"
+                ),
             }
             off(format!("could not register {path}"))
         }

@@ -1731,7 +1731,7 @@ impl Executor for ProcessExecutor {
     fn object_discard_created(&self, object_path: &str) {
         self.inner.object_discard_created(object_path)
     }
-    fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, DeployError> {
+    fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> {
         self.inner.register_script_runtime(media_type, wasm)
     }
     fn descriptors(&self) -> Vec<VerbInfo> {

@@ -88,7 +88,7 @@ impl Executor for WasmtimeExecutor {
         &self,
         media_type: &str,
         wasm: &[u8],
-    ) -> std::result::Result<String, DeployError> {
+    ) -> std::result::Result<String, RunnerRegisterError> {
         WasmtimeExecutor::register_script_runtime(self, media_type, wasm)
     }
     fn invoke(
