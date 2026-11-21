@@ -1,4 +1,4 @@
-# The build context of release/image.Dockerfile: only the staged binaries, the runners, the data seed and the licence.
+# The build context of release/image.Dockerfile: only the staged binaries and third-party notices, the runners, the data seed and the licence.
 *
 !/dist/slim
 !/dist/full

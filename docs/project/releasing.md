@@ -31,9 +31,29 @@ The script checks everything before it edits anything, so a refused bump leaves 
 scripts/release/bump-version.sh --check
 make check-version          # the same --check, as the CI gate
 scripts/release/preflight.sh --tag vX.Y.Z   # what the release workflow runs first
+make check-notices          # the notices files agree with the scripts and pins; `make notices-verify` also regenerates them
 ```
 
 `--check` edits nothing. The bump script's own tests run in `make release-static`. It fails when a member has its own version, an `=` requirement or a lock entry differs from the workspace version, an SDK lock differs from `sdk/rust/Cargo.toml`, or a changelog has no `## [Unreleased]` heading. CI runs `make check-version` in the `static` job on every pull request.
+
+## Third-party notices
+
+Every archive, the runners tarball and each image ships `LICENSE` and a `THIRD-PARTY-LICENSES.txt` listing the third-party crates in that artifact with their licence texts. There are thirteen generated files under `release/notices/`: `restactd`, `restactd-full`, `restact` and `restact-conformance` for each of the three targets, and `restactd-runners.txt`. They carry no crate versions, so a version-only dependency bump regenerates them byte-identical. `fingerprint.txt` records, per dependency graph and crate name, the declared licence expression and the hashes of the crate's licence files, and `notices.lock` records the hashes of the generator's own inputs and of every output. Never edit these files by hand.
+
+Run `make notices` and commit the result when a gate below names it. That happens after a change to `Cargo.lock`, `deny.toml`, the release feature lists, the Rust toolchain pin or the WASI SDK version that adds or drops a crate, changes a licence expression, or changes a licence text. The weekly Dependabot cargo group usually passes untouched, but a bump of a crate that carries its licence text inside its source files (`ring` in particular) can change a fingerprint and needs the regeneration. The command needs cargo-about 0.9.3 (pinned in `mise.toml`, installed by `scripts/bootstrap.sh`) and a registry, and takes several minutes.
+
+| Gate | Checks | Runs in |
+|---|---|---|
+| `make check-notices` | Offline, no cargo. The expected files exist and no others, the generator's own inputs match `notices.lock`, the product table agrees with the release scripts, and the pinned-text ties below hold. | The `static` job, `preflight.sh` and `release-local.sh` |
+| `make notices-fingerprint-check` | Runs `cargo fetch` and `cargo metadata` per graph and compares each crate's licence expression and licence-file hashes with `fingerprint.txt`. It fails when a crate is added or removed, an expression changes, or a licence text changes. A version bump that changes none of these passes. | The `supply-chain` job on every pull request |
+| `make notices-graph-check` | Every crate `cargo tree` shows for a target is in the committed index. It takes seconds. | Each release build leg after the build, the hosted macOS leg included |
+| `make notices-verify` | Regenerates everything into a temporary directory and compares it byte for byte with `release/notices/`. | The release `runners` job, and `release-local` on Linux |
+
+A failure message names the crate or file and ends in the fix. "run make notices" means regenerate and commit. A message about a crate with no licence file cargo-about could match, or about an unreviewed `NOTICE` file, means the crate needs an entry in `release/notices/about.base.toml` or `texts.toml` after someone has read its licence. `texts.toml` also says to renew an entry when the crate it covers moved to another version. `make notices` itself refuses to write anything while one of these is open, and a graph-check failure means a crate is built that the committed files do not list, so regenerate on Linux and commit.
+
+Some texts are tied to a version rather than to a fingerprint. `texts.toml` holds an upstream licence file for `monty`, `ruff` and `rquickjs-core` at the version it was fetched for, and `check-notices` fails when `Cargo.lock` moves off that version. Fetch the new upstream file at the published commit, record its repository, commit, path and sha256, and run `make notices`. The same applies to the Rust toolchain and the WASI SDK: the toolchain section carries the standard library text for the version in `rust-toolchain.toml` and the `wasi-libc` and `compiler-rt` texts for `WASI_SDK_VERSION` in `release/versions.env`, so changing either version fails the check until that section is renewed.
+
+The fingerprint cannot see a bump that adds a licence-bearing file the fingerprint does not already list. `make notices-verify` finds that at tag time, before anything is published, so a release that would ship a stale notices file fails closed. If it fails there, run `make notices` on a branch, merge it and tag again.
 
 ## Local dry runs
 
@@ -51,7 +71,7 @@ The smoke boots one host under process isolation, which refuses to start without
 Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. A manual run also takes a `channel` input, `dry-run` by default or `nightly`, and a weekly schedule builds nightlies in the private repository; see [Nightly prereleases](../../plugins/README.md#nightly-prereleases). The jobs:
 
 1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty, that the commit is on `main` and, once another `v*` tag exists, that the bridge pins in `plugins/restact-client/mcp/restact-pins.env` are filled and consistent (the first `v*` tag must carry empty pins).
-2. The runner components and the binaries are built: Linux x86_64 and aarch64, macOS, and a tarball of the runners. In parallel the `docs` job builds this documentation with the full `make docs-site-check` gate, under `DOCS_SITE=https://restact.org` and `DOCS_BASE=/docs`, and packs it with `scripts/release/docs-tarball.sh`. The private dry run skips that job.
+2. The runner components and the binaries are built (each build leg runs `make notices-graph-check`, and the `runners` job runs `make notices-verify`): Linux x86_64 and aarch64, macOS, and a tarball of the runners. In parallel the `docs` job builds this documentation with the full `make docs-site-check` gate, under `DOCS_SITE=https://restact.org` and `DOCS_BASE=/docs`, and packs it with `scripts/release/docs-tarball.sh`. The private dry run skips that job.
 3. The slim and `-full` images are built from the tarball binaries, each twice with a pinned BuildKit. The two builds must produce the same digests. The image is smoked, then kept for `publish`.
 4. `verify` checks the asset set, writes `checksums.txt` and renders the release notes as a check; `publish` writes them.
 5. `publish` runs only for a tag in the public repository and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/stackumi/restactd`.
@@ -95,4 +115,4 @@ Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate 
 
 ## If `Cargo.lock` moved too far
 
-The bump edits `Cargo.lock` as text and edits only the members' `version` lines; it runs no cargo. If `git diff Cargo.lock` shows anything else, a cargo command run after the bump (a build, `cargo update`) moved a dependency. Revert that part and send it as a separate pull request.
+The bump edits `Cargo.lock` as text and edits only the members' `version` lines; it runs no cargo. If `git diff Cargo.lock` shows anything else, a cargo command run after the bump (a build, `cargo update`) moved a dependency. Revert that part and send it as a separate pull request, and run `make notices` there if the [notices gates](#third-party-notices) ask for it.
