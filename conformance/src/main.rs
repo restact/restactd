@@ -41,6 +41,21 @@ enum Outcome {
     Warn(String),
 }
 
+/// What a passing check closure returns: nothing, or a note naming the outcome the server gave.
+trait Passed {
+    fn note(self) -> Option<String>;
+}
+impl Passed for () {
+    fn note(self) -> Option<String> {
+        None
+    }
+}
+impl Passed for Option<String> {
+    fn note(self) -> Option<String> {
+        self
+    }
+}
+
 struct Record {
     id: String,
     /// `<document> §<section>`, from the check-to-document table.
@@ -48,11 +63,13 @@ struct Record {
     outcome: Outcome,
     /// Wall time of the check closure, in milliseconds (0 for a check that did not run).
     ms: u128,
+    /// Which of several allowed outcomes a passing server gave; shown on the PASS line.
+    note: Option<String>,
 }
 
 impl Record {
     fn new(id: &str, outcome: Outcome) -> Record {
-        Record { id: id.to_string(), label: check_label(id), outcome, ms: 0 }
+        Record { id: id.to_string(), label: check_label(id), outcome, ms: 0, note: None }
     }
 }
 
@@ -107,14 +124,17 @@ impl Runner {
         self.records.push(rec);
     }
 
-    fn run(&mut self, id: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<(), String>) {
+    /// A check that allows several outcomes returns `Ok(Some(note))`: it passes and names the one the server gave.
+    fn run<T: Passed>(&mut self, id: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<T, String>) {
         if !self.selected(id) {
             return;
         }
         let started = std::time::Instant::now();
+        let mut note = None;
+        let mut pass = |r: Result<T, String>| -> Result<(), String> { r.map(|n| note = n.note()) };
         let outcome = match level {
             Level::Optional(tok) if skips_for_token(self.profile, tok, &self.features) => {
-                // T6: `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
+                // `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
                 // harness REQUIRES is not advertised" from a SKIP into a FAIL, so a
                 // case written ahead of its implementation cannot pass by skipping.
                 if require_features().iter().any(|t| t == tok) {
@@ -123,17 +143,18 @@ impl Runner {
                     Outcome::Skip(format!("feature '{tok}' not advertised"))
                 }
             }
-            Level::Should => match f(&self.c) {
+            Level::Should => match pass(f(&self.c)) {
                 Ok(()) => Outcome::Pass,
                 Err(e) => Self::unavailable(&e).map_or(Outcome::Warn(e), Outcome::Skip),
             },
-            _ => match f(&self.c) {
+            _ => match pass(f(&self.c)) {
                 Ok(()) => Outcome::Pass,
                 Err(e) => Self::failed(e),
             },
         };
         let mut rec = Record::new(id, outcome);
         rec.ms = started.elapsed().as_millis();
+        rec.note = note;
         self.records.push(rec);
     }
 
@@ -1144,6 +1165,7 @@ fn main() {
             label: "core §Conformance and Feature Discovery".to_string(),
             outcome: Outcome::Fail(format!("the core requires the feature token '{tok}' and discovery does not advertise it")),
             ms: 0,
+            note: None,
         });
     }
     checks(&mut r, &disc);
@@ -4332,6 +4354,18 @@ fn httpv_refused(r: &Resp, what: &str) -> Result<(), String> {
     vnd_problem(r, 500, "invalid-verb-response").map_err(|e| format!("{what}: {e}"))
 }
 
+/// A single-value field sent on two field lines: refused with `400` `invalid-input`, or passed on combined as
+/// `one, two` (a Fetch-fronted server cannot see the lines). Returns which outcome the server gave.
+fn repeated_field_outcome(status: u16, code: &str, body: &str) -> Result<&'static str, String> {
+    match status {
+        400 if code == "invalid-input" => Ok("refused 400 invalid-input"),
+        400 => Err(format!("status 400 with restact_code {code:?}, wanted invalid-input")),
+        200..=299 if body == "one, two" => Ok("passed combined as `one, two`"),
+        200..=299 => Err(format!("status {status} read {:?}, wanted the combined `one, two`", truncate(body))),
+        _ => Err(format!("status {status}, wanted 400 invalid-input or a 2xx reading `one, two`; body={}", truncate(body))),
+    }
+}
+
 fn httpv_status(r: &Resp, want: u16, what: &str) -> Result<(), String> {
     status(r, want).map_err(|e| format!("{what}: {e}"))
 }
@@ -4358,8 +4392,9 @@ fn httpv_ceiling(disc: &str) -> Vec<String> {
 
 /// A ceiling name that is a known single-value field, so a repeated field line is an error (Request access).
 /// A field whose definition admits a list is combined by the server instead, so none is chosen by elimination.
+/// No field a webhook scheme names: verification refuses those on two lines whatever the platform combined.
 fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
-    const SINGLE: [&str; 5] = ["content-type", "x-hub-signature-256", "stripe-signature", "x-slack-signature", "webhook-signature"];
+    const SINGLE: [&str; 1] = ["content-type"];
     SINGLE.iter().find(|n| ceiling.iter().any(|c| c == *n)).map(|n| n.to_string())
 }
 
@@ -5293,13 +5328,14 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             if m.body != "POST" {
                 return Err(format!("an action's method() is {:?}", m.body));
             }
-            // A single-value field on two lines is refused, never read as one of them. Only a field the ceiling
-            // makes single-value can show it; any other name has said all the rest above.
+            // A single-value field on two lines is refused, or, where the platform combined the lines before the
+            // server saw them, read joined by ", " (Request access, Values). Only a field the ceiling makes
+            // single-value can show it; any other name has said all the rest above.
             if single.as_deref() != Some(n.as_str()) {
-                return Ok(());
+                return Ok(None);
             }
-            let twice = httpv_fn(c, "httpv-rq:fn", &read, &[(n.as_str(), "one"), (n.as_str(), "two")])?;
-            vnd_problem(&twice, 400, "invalid-input").map_err(|e| format!("{n} on two field lines: {e}"))
+            let first = httpv_fn(c, "httpv-rq:fn", &serde_json::json!([{"op": "header", "name": n}]), &[(n.as_str(), "one"), (n.as_str(), "two")])?;
+            repeated_field_outcome(first.status, &problem_code(&first), &first.body).map(|o| Some(format!("{n} on two field lines: {o}")))
         });
     }
 
@@ -9827,7 +9863,7 @@ fn report_and_exit(records: &[Record], format: Format) {
         let (name, sgr, detail, shown) = match &rec.outcome {
             Outcome::Pass => {
                 pass += 1;
-                ("PASS", "32", None, String::new())
+                ("PASS", "32", rec.note.as_ref(), rec.note.as_ref().map_or(String::new(), |n| format!(" ({n})")))
             }
             Outcome::Fail(m) => {
                 fail += 1;
@@ -10199,7 +10235,18 @@ mod profile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, Resp};
+    use super::{detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, repeated_field_outcome, Resp};
+
+    #[test]
+    fn a_field_on_two_lines_is_refused_or_read_combined_and_nothing_else_passes() {
+        let ok = |s, c, b| repeated_field_outcome(s, c, b).map_or_else(|e| format!("ERR {e}"), String::from);
+        assert!(ok(400, "invalid-input", "").starts_with("refused"));
+        assert!(ok(200, "", "one, two").starts_with("passed combined"));
+        assert!(ok(204, "", "one, two").starts_with("passed combined"));
+        for (s, c, b) in [(200, "", "one"), (200, "", "two"), (200, "", "one,two"), (200, "", ""), (403, "forbidden", ""), (500, "", "one, two"), (400, "forbidden", ""), (400, "", "")] {
+            assert!(ok(s, c, b).starts_with("ERR"), "{s} {c:?} {b:?}");
+        }
+    }
 
     #[test]
     fn a_leak_scan_passes_over_whole_tokens_only() {
