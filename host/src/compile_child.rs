@@ -102,6 +102,15 @@ impl Class {
     }
 }
 
+/// The compile limit that ended a compile, with its value in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileLimit {
+    /// The child's CPU limit (`RESTACT_COMPILE_CPU_SECONDS`).
+    Cpu { seconds: u32 },
+    /// The host's wall-clock stop on the child, derived from the CPU limit.
+    WallClock { seconds: u32 },
+}
+
 /// Why the child refused to produce an artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -297,7 +306,7 @@ fn read_frame(mut r: impl Read, artifact_cap: u64) -> FrameState {
 pub(crate) struct DriveOptions {
     /// The request's deadline, from now.
     pub deadline: Duration,
-    /// The child's CPU limit; the wall backstop is twice this plus a second.
+    /// The child's CPU limit; the wall backstop is twice this plus a second ([`wall_backstop`]).
     pub cpu_seconds: u32,
     /// The largest artifact a frame may carry.
     pub artifact_cap: u64,
@@ -312,6 +321,10 @@ pub(crate) struct DriveOptions {
     /// Panic right after the spawn, to prove the guard reaps before the lease is released.
     #[cfg(test)]
     pub panic_after_spawn: bool,
+    /// A wall backstop other than the derived one, so a CPU-limit test is not raced by the wall stop on a loaded box;
+    /// `ChildConfig::backstop` sets it, and the child's own watchdog follows the same value.
+    #[cfg(test)]
+    pub wall_backstop: Option<Duration>,
     /// Parking points and an injected spawn error for the deploy tests.
     #[cfg(test)]
     pub seams: Option<Arc<crate::compile_cache::TestSeams>>,
@@ -330,9 +343,25 @@ impl DriveOptions {
             #[cfg(test)]
             panic_after_spawn: false,
             #[cfg(test)]
+            wall_backstop: None,
+            #[cfg(test)]
             seams: None,
         }
     }
+
+    /// How long the child may run before the host kills it: twice the CPU limit plus a second.
+    fn backstop(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.wall_backstop {
+            return d;
+        }
+        wall_backstop(self.cpu_seconds)
+    }
+}
+
+/// The wall-clock stop for a child whose CPU limit is `cpu_seconds`.
+pub(crate) fn wall_backstop(cpu_seconds: u32) -> Duration {
+    Duration::from_secs(u64::from(cpu_seconds) * 2 + 1)
 }
 
 /// The outcome of one run of the child.
@@ -342,6 +371,8 @@ pub(crate) struct Driven {
     pub kill: Option<KillReason>,
     pub frame: FrameState,
     pub pid: Option<u32>,
+    /// The wall backstop that ended the child, when the timer (not a host fault) ended it.
+    pub wall_stop: Option<Duration>,
     /// The spawn failed: `Busy` for EAGAIN or ENOMEM, `Crash` otherwise.
     spawn_failed: Option<Class>,
 }
@@ -385,9 +416,10 @@ pub(crate) fn drive(cmd: Command, input: &[u8], opts: DriveOptions) -> Driven {
 /// Run the child to its end, then `then` with its outcome. The lease is dropped after `then`, and the
 /// child is killed and reaped before either, on every path.
 pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, then: impl FnOnce(Driven) -> R) -> R {
+    let backstop = opts.backstop();
     // Declared before the guard, so on an unwind the child is gone before the slot frees.
     let _lease = opts.lease;
-    let mut driven = Driven { status: None, kill: None, frame: FrameState::None, pid: None, spawn_failed: None };
+    let mut driven = Driven { status: None, kill: None, frame: FrameState::None, pid: None, wall_stop: None, spawn_failed: None };
     #[cfg(test)]
     if let Some(s) = &opts.seams {
         s.pass(crate::compile_cache::GateStage::AfterGrant);
@@ -451,13 +483,13 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
             .is_err();
     }
 
-    let backstop = Duration::from_secs(u64::from(opts.cpu_seconds) * 2 + 1);
     let (kill_after, kill_reason) =
         if opts.deadline <= backstop { (opts.deadline, KillReason::Deadline) } else { (backstop, KillReason::WallBackstop) };
     let mut guard = guard;
     let mut frame: Option<FrameState> = None;
     let mut kill = None;
     let mut status = None;
+    let mut timer_stop = false;
     loop {
         if no_thread {
             kill = Some(KillReason::WallBackstop);
@@ -489,6 +521,7 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
         }
         if spawned.elapsed() >= kill_after {
             kill = Some(kill_reason);
+            timer_stop = kill_reason == KillReason::WallBackstop;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -512,6 +545,7 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     };
     driven.status = status;
     driven.kill = kill;
+    driven.wall_stop = (timer_stop && kill == Some(KillReason::WallBackstop)).then_some(backstop);
     driven.frame = frame;
     #[cfg(test)]
     if let (Some(s), FrameState::Ok(_)) = (&opts.seams, &driven.frame) {
@@ -587,6 +621,8 @@ pub(crate) struct ChildConfig {
     deadline: Duration,
     #[cfg(debug_assertions)]
     test_seam: Option<String>,
+    #[cfg(test)]
+    wall_backstop: Option<Duration>,
     domain: ChildDomain,
 }
 
@@ -602,6 +638,8 @@ impl ChildConfig {
             deadline: Duration::from_secs(3600),
             #[cfg(debug_assertions)]
             test_seam: None,
+            #[cfg(test)]
+            wall_backstop: None,
             domain: ChildDomain::BestEffort,
         }
     }
@@ -660,6 +698,13 @@ impl ChildConfig {
         self
     }
 
+    /// A wall backstop other than twice the CPU limit plus a second (tests only).
+    #[cfg(test)]
+    pub(crate) fn wall_backstop(mut self, v: Duration) -> Self {
+        self.wall_backstop = Some(v);
+        self
+    }
+
     pub(crate) fn count_limit_or_zero(&self) -> u64 {
         self.count_limit.map_or(0, |n| n as u64)
     }
@@ -672,8 +717,23 @@ impl ChildConfig {
         (self.memory_mb, self.cpu_seconds, self.artifact_cap)
     }
 
+    /// How long the child may run before the host kills it; the child's own watchdog sits five seconds after it.
+    pub(crate) fn backstop(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.wall_backstop {
+            return d;
+        }
+        wall_backstop(self.cpu_seconds)
+    }
+
     pub(crate) fn drive_options(&self) -> DriveOptions {
-        DriveOptions::new(self.deadline, self.cpu_seconds, self.artifact_cap)
+        #[allow(unused_mut)]
+        let mut opts = DriveOptions::new(self.deadline, self.cpu_seconds, self.artifact_cap);
+        #[cfg(test)]
+        {
+            opts.wall_backstop = Some(self.backstop());
+        }
+        opts
     }
 
     /// An empty environment plus the marker, so nothing of the host's reaches a process that parses
@@ -754,7 +814,7 @@ pub(crate) fn compile_request(cfg: &ChildConfig, key: &[u8; 32], module: &[u8]) 
         mode: Mode::Compile,
         mem_bytes: cfg.memory_mb << 20,
         cpu_seconds: cfg.cpu_seconds,
-        wall_ms: u32::try_from((u64::from(cfg.cpu_seconds) * 2 + 1) * 1000 + 5000).unwrap_or(u32::MAX),
+        wall_ms: u32::try_from((cfg.backstop() + Duration::from_secs(5)).as_millis()).unwrap_or(u32::MAX),
         count_limit: cfg.count_limit.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
         parallel: cfg.parallel,
         artifact_cap: cfg.artifact_cap,
@@ -788,11 +848,13 @@ pub(crate) struct CompileFailure {
     pub status: Option<String>,
     /// The measured charge of a [`Refusal::Charge`], when the refusal text carried it.
     pub charge: Option<u64>,
+    /// The compile limit that ended the child, when one did.
+    pub limit: Option<CompileLimit>,
 }
 
 impl CompileFailure {
     pub(crate) fn in_process(e: &dyn std::fmt::Display) -> Self {
-        CompileFailure { class: Class::Refused, reason: Some(Refusal::Engine), detail: format!("{e:#}"), status: None, charge: None }
+        CompileFailure { class: Class::Refused, reason: Some(Refusal::Engine), detail: format!("{e:#}"), status: None, charge: None, limit: None }
     }
 }
 
@@ -859,12 +921,18 @@ pub(crate) fn compile_in_child(
             (None, Some(c)) => format!("exit:{c}"),
             _ => "unknown".to_string(),
         });
+        let limit = match (class, d.wall_stop) {
+            (Class::Cpu, _) => Some(CompileLimit::Cpu { seconds: cpu_s }),
+            (Class::Busy, Some(stop)) => Some(CompileLimit::WallClock { seconds: stop.as_secs() as u32 }),
+            _ => None,
+        };
         let outcome = match (class, d.frame) {
             (Class::Ok, FrameState::Ok(buf)) => Ok(buf),
             (Class::Ok, _) => Err(failure(Class::Crash, None, String::new(), mem_mb, cpu_s, cap, status)),
             (c, FrameState::Refused(reason, msg)) => Err(failure(c, Some(reason), msg, mem_mb, cpu_s, cap, status)),
             (c, _) => Err(failure(c, None, String::new(), mem_mb, cpu_s, cap, status)),
         };
+        let outcome = outcome.map_err(|f| CompileFailure { limit, ..f });
         handoff(outcome)
     })
 }
@@ -888,7 +956,7 @@ pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb
         (Class::Deadline | Class::Busy | Class::OomKilled, _) => "the host is busy compiling; retry later".to_string(),
         _ => "the host could not compile the component".to_string(),
     };
-    CompileFailure { class, reason, detail, status, charge }
+    CompileFailure { class, reason, detail, status, charge, limit: None }
 }
 
 // --------------------------------------------------------------------- probe
