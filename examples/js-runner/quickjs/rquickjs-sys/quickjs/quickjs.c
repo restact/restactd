@@ -55038,13 +55038,17 @@ static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key)
     return safe_const(map_normalize_key(ctx, unsafe_unconst(key)));
 }
 
-/* A double with a short mantissa has a zero low word, so the words are folded and multiplied, and the high half of
-   the product is the hash: it carries every bit down to the bucket bits. The seed stays out of the mix: chain
-   lengths, and so fuel, must not vary from run to run. */
+/* The bucket is the low bits of the hash, and the keys that crowd a few buckets differ in few bits: a double with a short
+   mantissa has a zero low word, and two small integers packed into one number differ in the high word and the low bits of
+   the low word. The fold brings the high bits down, the multiply carries every bit up, and the product's high half meets
+   its top bits, so each input bit reaches every bucket bit. The seed stays out of the mix: chain lengths, and so fuel,
+   must not vary from run to run. */
 static inline uint32_t map_mix_float64(uint64_t x)
 {
-    x ^= x >> 32;
-    return (uint32_t)((x * 0x9E3779B97F4A7C15ULL) >> 32);
+    uint64_t p;
+    x ^= x >> 25;
+    p = x * 0x9E3779B97F4A7C15ULL;
+    return (uint32_t)(p >> 32) ^ (uint32_t)(p >> 51);
 }
 
 /* The hash of a key that earns no charge. A key that does (a string of more than JS_POLL_HASH_FREE characters, a rope or
