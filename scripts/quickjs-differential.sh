@@ -12,7 +12,7 @@
 # Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
 # the cases; it defaults to none) and for a global regexp replace with an empty replacement (below).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
-# Eleven rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
+# Six rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
 # Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels;
 # the baseline below holds the layout equal.
 set -euo pipefail
@@ -64,15 +64,13 @@ done
 CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
 # Named exceptions, each the measured figure rounded up:
 # - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
-# - map_has_short_keys/16 and /100000 (+2.66%): 0024's check, 28 fuel a call (a `has` hashes one key, whatever the map size).
-# - map_has_short_keys/2047 and /2049 (+5.35%): 0024's 28 a call as at /16, plus a step of 1,831 that arrives with 0018 and
-#   that 0018's code does not explain (it touches no Map, hash or string comparison: data layout).
-# - map_has_string/16 (+4.29%): 0024's 1,400, plus 0018's layout step of 2,248 (the row is +1.76% without it).
-# - map_has_rope/16 (+5.35%): a rope key is hashed leaf by leaf with each leaf charged, so a deep rope polls within one call.
-# - set_union_setlike/2047, /2049 (+2.33%) and /100000 (+2.40%): work, an item: 0022's mix 5.0 and 0024's check 16.0.
+# - map_has_short_keys/2047 and /2049 (+3.32%): 0024's check, about 7 fuel a call as at /16, plus a step of 1,831 that arrives with
+#   0018 and that 0018's code does not explain (it touches no Map, hash or string comparison: data layout).
+# - map_has_string/16 (+2.89%): 0024's check, about 7 fuel a call, plus 0018's layout step of 2,248 (the row is +0.35% without it).
+# - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
 # - string_trim_both_run/16 (+3.05%): work in the base series, 0018's 94 fuel a call (the per-character count in the trim
 #   scan and one combined charge for 32 spaces); 0023 to 0025 add nothing.
-EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/16=2.7 map_has_short_keys/100000=2.7 map_has_short_keys/2047=5.4 map_has_short_keys/2049=5.4 map_has_string/16=4.4 map_has_rope/16=5.4 set_union_setlike/2047=2.4 set_union_setlike/2049=2.4 set_union_setlike/100000=2.5 string_trim_both_run/16=3.1"
+EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=3.4 map_has_short_keys/2049=3.4 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   NR == FNR { base[$1] = $2; next }
