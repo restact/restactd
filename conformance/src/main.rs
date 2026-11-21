@@ -402,7 +402,7 @@ fn dp_props(c: &Client, route_q: &str, decls_json: &str) -> Result<(), String> {
 }
 
 /// A server with data properties need not expose `props` (the draft: "A server that exposes
-/// `props` ..."): when a GET of it is not 200 the shape checks do not apply.
+/// `props` ..."): when a GET of it is not 200 the checks that declare through it do not apply.
 fn props_exposed(c: &Client, route_q: &str) -> Result<(), String> {
     let got = c.send("GET", &format!("/v1/{route_q}/props"), &[], None)?;
     if got.status == 200 {
@@ -2169,7 +2169,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let ct = [("content-type", "application/wasm")];
         stored(&c.send("PUT", "/v1/confhook", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
         let deploy = |verb: &str, kind: &str, wasm: &[u8]| c.send("POST", &format!("/v1/modules?verb=confhook:{verb}&kind={kind}"), &ct, Some(wasm));
-        // The second kind of each name replaces the first, and the core-profile pass meets the routes the full pass left,
+        // The second kind of each name replaces the first, and a rerun against the same server meets the routes an earlier run left,
         // so every accepted deploy here may be a replacement (core draft, deployment profile).
         for hook in ["onFoo", "onCreate"] {
             let r = deploy(hook, "function", &wc)?;
@@ -5853,7 +5853,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let w = c.send("PUT", "/v1/conf:keep/policy", &hj, Some(br#"{"execute":["public"]}"#))?;
         policy_written(&w)?;
-        status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
+        deploy_replaced(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?)?;
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/v1/conf:keep", &b, Some(b"echo ok"))?, 200)
     });
@@ -7112,7 +7112,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         r.run("COMPOSE/EDGE-KIND", Level::Optional("composition"), |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
             let go = [("authorization", ah.as_str())];
-            // Every deploy may replace a verb: the check redeploys `ek:t` and `ek:a`, and the core-profile pass meets the routes the full pass left.
+            // Every deploy may replace a verb: the check redeploys `ek:t` and `ek:a`, and a rerun against the same server meets the routes an earlier run left.
             let deploy = |q: &str, src: &str| deploy_replaced(&c.send("POST", &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"), &ha, Some(src.as_bytes()))?);
             let t_fn = r#"function invoke(i){ return "t-fn-ran"; }"#;
             let t_act = r#"function invoke(i){ return "t-act-ran"; }"#;
