@@ -357,5 +357,29 @@ lv_n="$(grep -c "$X" "$R/release/notices/restactd-x86_64-unknown-linux-gnu.txt")
 [ "$lv_n" -eq "$base_n" ] && ok "a crate's own copy of the LLVM exception is not appended a second time" \
   || bad "a crate's own copy of the LLVM exception is not appended a second time" "the exception text appears $lv_n times, the baseline has $base_n"
 
+# A crate's other licence item that quotes the exception heading must not suppress the exception on its Apache item, and a
+# plain Apache crate sharing that Apache text keeps its own group without the exception.
+fresh lq; AP='Apache licence body shared'
+python3 "$MUT" "$FXD" "$REG" add llvmquote 0.1.0 "Apache-2.0 WITH LLVM-exception OR MIT" --text "$AP" --also-text "MIT body
+---- $M ----
+quoted in the MIT item"
+python3 "$MUT" "$FXD" "$REG" add plainapache 0.1.0 Apache-2.0 --text "$AP"
+nt --generate
+wantok "generate succeeds for an LLVM-exception crate whose other licence item quotes the exception heading"
+python3 - "$R/release/notices/restactd-x86_64-unknown-linux-gnu.txt" <<'PY' && ok "the exception follows the Apache item of the WITH-LLVM crate and not the plain Apache crate sharing that text" || bad "LLVM exception scoped to the Apache item"
+import sys
+parts = open(sys.argv[1]).read().split("-" * 80 + "\n")
+def group(name):
+    for i, p in enumerate(parts):
+        if p.startswith("Used by:") and ("  " + name + "\n") in p:
+            return parts[i + 1]
+    raise SystemExit("no group names " + name)
+X = "LLVM-EXCEPTION-FIXTURE-TEXT"
+used = [p for p in parts if p.startswith("Used by:") and "  llvmquote\n" in p]
+assert any(X in parts[i + 1] and "Apache licence body shared" in parts[i + 1] for i, p in enumerate(parts) if p in used), "the Apache group of llvmquote lacks the exception"
+assert X not in group("plainapache"), "the plain Apache crate's group carries the exception"
+assert "plainapache" not in "".join(p for p in used if X in p)
+PY
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
