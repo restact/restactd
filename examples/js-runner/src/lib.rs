@@ -2878,7 +2878,7 @@ mod builtin_abort_tests {
     macro_rules! reentrancy_cases {
         ($($name:ident => $victim:expr, $shrink:expr, $call:expr, $ticks:expr;)*) => {$(
             mod $name {
-                use super::{expect_abort_at, CAP, DENSE_CAP};
+                use super::expect_abort_at;
                 fn script(hook: &str) -> String {
                     format!(
                         "var v = {}; var shrink = function(){{ {}; }}; {hook} function invoke(i){{ {}; return 'done'; }}",
@@ -2902,11 +2902,11 @@ mod builtin_abort_tests {
     }
 
     reentrancy_cases! {
-        copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)", DENSE_CAP;
-        reverse => dense!("19"), "v.length = 0", "v.reverse()", DENSE_CAP;
-        sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()", CAP;
-        indexof => dense!("19"), "v.length = 0", "v.indexOf(2)", DENSE_CAP;
-        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")"), DENSE_CAP;
+        copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)", super::DENSE_CAP;
+        reverse => dense!("19"), "v.length = 0", "v.reverse()", super::DENSE_CAP;
+        sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()", super::CAP;
+        indexof => dense!("19"), "v.length = 0", "v.indexOf(2)", super::DENSE_CAP;
+        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")"), super::DENSE_CAP;
     }
 }
 
