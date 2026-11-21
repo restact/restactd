@@ -3561,6 +3561,9 @@ mod parse_props_tests {
             &br#"{"dataProperties":null}"#[..],
             &br#"{"dataProperties":"x"}"#[..],
             &br#"null"#[..],
+            &br#"{"dataProperties":[{"scope":"shared"}]}"#[..],
+            &br#"{"dataProperties":[{}]}"#[..],
+            &br#"{"dataProperties":[{"name":"ok"},"x"]}"#[..],
         ] {
             assert!(parse_props_body(body).is_err(), "{}", String::from_utf8_lossy(body));
         }

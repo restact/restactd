@@ -20555,6 +20555,27 @@ async fn readers_matcher_refused_in_object_policy() {
     assert_eq!(s, StatusCode::NOT_FOUND, "a refused write creates no object");
 }
 
+/// A caller who may not write the verb gets the authorization refusal for a malformed `props` body,
+/// the one a well-formed body gets: the body shape is never inspected (or revealed) before the gate.
+#[tokio::test]
+async fn props_authorization_refusal_precedes_the_body_shape() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    deploy_demo_as(&st, "verb=pa:gate&kind=function", &alice, &demo).await;
+    let ok = br#"{"dataProperties":[{"name":"keep"}]}"#;
+    assert_eq!(put_json_as(&st, "/v1/pa:gate/props", &alice, ok).await, StatusCode::NO_CONTENT);
+    let (_, before) = get_as(&st, "/v1/pa:gate/props", &alice).await;
+    let well_formed = put_json_as(&st, "/v1/pa:gate/props", &bob, ok).await;
+    assert_eq!(well_formed, StatusCode::FORBIDDEN, "control: a well-formed body from a non-writer");
+    for body in [&br#"[{"name":"x"}]"#[..], b"[]", b"{}", br#"{"dataProperties":{}}"#, b"not json"] {
+        let s = put_json_as(&st, "/v1/pa:gate/props", &bob, body).await;
+        assert_eq!(s, well_formed, "a non-writer's malformed body {:?} gets the authorization refusal", String::from_utf8_lossy(body));
+    }
+    let (_, after) = get_as(&st, "/v1/pa:gate/props", &alice).await;
+    assert_eq!(before, after, "nothing changed");
+}
+
 /// D7 — refused in a per-property ACL (400), for every ACL action; the
 /// declaration stores nothing.
 #[tokio::test]
