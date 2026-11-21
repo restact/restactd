@@ -2,9 +2,10 @@
 """Test helper for notices-test.sh: edits a private copy of the recorded fixtures.
 
   mut.py FXD REG bump NAME OLD NEW      version-only bump in every graph (licence files copied along)
-  mut.py FXD REG add NAME VER EXPR [--fallback] [--notice] [--text T] [--srcpath REL] [--about-only]
+  mut.py FXD REG add NAME VER EXPR [--fallback] [--notice] [--text T] [--srcpath REL] [--about-only] [--reportas REGREL]
                                          a crate in the host graph; --srcpath: its only licence text is the file REL inside the
-                                         crate (not a root licence file), --about-only: cargo-about reports it, cargo does not
+                                         crate (not a root licence file), --about-only: cargo-about reports it, cargo does not,
+                                         --reportas: cargo-about reports REGREL (a file in the registry) as the text source
   mut.py FXD REG remove NAME            drop a crate from the host graph
   mut.py FXD REG setlic NAME EXPR       change a crate's declared expression in every graph
   mut.py FXD REG retext NAME TEXT       change the licence text cargo-about reports for a crate
@@ -63,6 +64,7 @@ elif op == "add":
     text = args[args.index("--text") + 1] if "--text" in args else "ADDED-TEXT-FIXTURE\n"
     srcpath = args[args.index("--srcpath") + 1] if "--srcpath" in args else None
     about_only = "--about-only" in args
+    reportas = args[args.index("--reportas") + 1] if "--reportas" in args else None
     pkgid = "%s#%s@%s" % (REGB, name, ver)
     mp = "@REG@/%s-%s/Cargo.toml" % (name, ver)
     pk = dict(name=name, version=ver, id=pkgid, source=REGB, license=expr, manifest_path=mp)
@@ -90,7 +92,7 @@ elif op == "add":
         a = jload(p)
         lid = "Apache-2.0" if "Apache" in expr else expr
         a["licenses"].append(dict(name=lid, id=lid, first_of_kind=True, text=("CANONICAL-" + lid + "-FIXTURE\n") if fallback else text,
-                                  source_path=None if fallback else "@REG@/%s-%s/%s" % (name, ver, lic_rel), used_by=[dict(crate=pk, path=None)]))
+                                  source_path=None if fallback else "@REG@/" + (reportas or "%s-%s/%s" % (name, ver, lic_rel)), used_by=[dict(crate=pk, path=None)]))
         a["crates"].append(dict(package=pk, license=lid))
         jdump(a, p)
         p = os.path.join(fxd, "tree", key + ".txt")

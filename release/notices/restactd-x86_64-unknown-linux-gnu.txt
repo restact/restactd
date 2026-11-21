@@ -473,7 +473,6 @@ Used by:
   lexical-parse-integer
   lexical-util
   libc
-  linux-raw-sys
   lock_api
   log
   manyhow-macros
@@ -518,8 +517,6 @@ Used by:
   rustc-demangle
   rustc-hash
   rustc_version
-  rustix
-  rustix-linux-procfs
   rustls
   rustversion
   ryu
@@ -571,19 +568,6 @@ Used by:
   utf8_iter
   uuid
   version_check
-  wasi
-  wasip2
-  wasm-compose
-  wasm-encoder
-  wasm-metadata
-  wasmparser
-  wasmprinter
-  wast
-  wat
-  wit-bindgen
-  wit-bindgen-rt
-  wit-component
-  wit-parser
   witx
   zeroize
   zeroize_derive
@@ -2417,8 +2401,18 @@ Used by:
   cranelift-bitset
   cranelift-isle
   cranelift-srcgen
+  linux-raw-sys
   pulley-interpreter
   pulley-macros
+  rustix
+  rustix-linux-procfs
+  wasi
+  wasip2
+  wasm-compose
+  wasm-encoder
+  wasm-metadata
+  wasmparser
+  wasmprinter
   wasmtime-internal-component-macro
   wasmtime-internal-component-util
   wasmtime-internal-core
@@ -2428,6 +2422,11 @@ Used by:
   wasmtime-internal-wit-bindgen
   wasmtime-wasi-io
   wast
+  wat
+  wit-bindgen
+  wit-bindgen-rt
+  wit-component
+  wit-parser
 --------------------------------------------------------------------------------
 Apache License
 Version 2.0, January 2004

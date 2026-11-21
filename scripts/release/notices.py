@@ -622,13 +622,15 @@ def render(art, gdatas, texts, base, ctx, tcache, llvm_text):
     blocks = {}
     for p in plist:
         items = list(tcache[p["id"]])
-        if "LLVM-exception" in (p.get("license") or "") and not any(LLVM_MARK in t for _, t in items):
+        if "LLVM-exception" in (p.get("license") or ""):
             done = False
             for i, (lid, t) in enumerate(items):
                 if lid == "Apache-2.0":
-                    items[i] = (lid, t.rstrip("\n") + "\n\n" + llvm_text.strip("\n") + "\n")
                     done = True
-            if not done:
+                    # Only the Apache item's own text counts: an unrelated item that quotes the exception must not suppress it.
+                    if LLVM_MARK not in t:
+                        items[i] = (lid, t.rstrip("\n") + "\n\n" + llvm_text.strip("\n") + "\n")
+            if not done and not any(LLVM_MARK in t for _, t in items):
                 items.append((None, llvm_text))
         items += carried_notices(p, base)
         for _, t in items:

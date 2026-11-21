@@ -178,7 +178,10 @@ deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner 
 # Third-party licence notices: one generated file per shipped artifact under release/notices (scripts/release/notices.sh).
 NOTICE_TARGETS := x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
 # Only a TARGET given on the make command line counts: an exported TARGET (cross-compile setups set one) must not narrow the checks.
-TARGET := $(if $(filter command line,$(origin TARGET)),$(TARGET),$(shell rustc -vV | sed -n 's/^host: //p'))
+# Lazy: rustc runs only when a recipe expands TARGET, never for an unrelated target.
+ifneq ($(origin TARGET),command line)
+TARGET = $(shell rustc -vV | sed -n 's/^host: //p')
+endif
 
 .PHONY: notices check-notices notices-fingerprint-check notices-graph-check notices-verify
 notices: ## Regenerate release/notices from the locked dependency graphs (needs cargo-about 0.9.3 and a registry); run it after a Cargo.lock, deny.toml or release-feature change

@@ -332,6 +332,11 @@ cloneof sp s3; python3 "$MUT" "$FXD" "$REG" bump srccrate 0.1.0 0.1.1; rm "$REG/
 wantfail "a bump that drops a recorded in-crate file fails, naming the crate and the path" "srccrate.*(lost|gone).*$SP|$SP.*srccrate"
 cloneof sp s4; python3 "$MUT" "$FXD" "$REG" bump srccrate 0.1.0 0.1.1; mkdir -p "$REG/srccrate-0.1.1/src/other"; printf 'unrelated source\n' > "$REG/srccrate-0.1.1/src/other/x.rs"; nt --fingerprint-check --target $T
 wantok "an unrelated new source file does not trip the fingerprint (only --verify sees a newly added licence-bearing file)"
+fresh rp; python3 "$MUT" "$FXD" "$REG" add sharedcrate 0.1.0 MIT --srcpath "$SP" --reportas tokio-1.40.0/LICENSE --text 'HEADER-FIXTURE permission is hereby granted'
+nt --generate
+wantok "generate succeeds when cargo-about reports a licence file from another crate and the crate holds the same text in a nested file"
+grep -E "^host@$T	sharedcrate	" "$R/release/notices/fingerprint.txt" | grep -qE "	$SP=[0-9a-f]{64}$" \
+  && ok "the crate's own nested file with the same text is the recorded source" || bad "the crate's own nested file with the same text is the recorded source"
 fresh so; python3 "$MUT" "$FXD" "$REG" add outcrate 0.1.0 MIT --srcpath ../outside/LICENSE --text 'OUTSIDE-FIXTURE'
 nt --generate
 wantfail "generate refuses a crate whose licence text cannot be traced to one of its own files" 'outcrate.*cannot tell'
