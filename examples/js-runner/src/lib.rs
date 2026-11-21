@@ -2279,6 +2279,9 @@ mod builtin_abort_tests {
 
     /// A tick cap this low trips within a few thousand units of builtin work.
     const CAP: u32 = 3;
+    /// A dense array of 2**19 elements costs about 6 ticks to build (its list copy is charged), so the cells over one run
+    /// under a cap a little above that, and their builtin must take the call past it.
+    const DENSE_CAP: u32 = 8;
     const WALL: Duration = Duration::from_secs(10);
 
     /// Child half: runs `ABORT_SCRIPT` and prints the outcome on a marked line. Returning from
@@ -2287,7 +2290,8 @@ mod builtin_abort_tests {
     #[ignore]
     fn abort_child() {
         let Ok(script) = std::env::var("ABORT_SCRIPT") else { return };
-        let line = match run_with_tick_cap(script.as_bytes(), b"", CAP) {
+        let ticks = std::env::var("ABORT_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(CAP);
+        let line = match run_with_tick_cap(script.as_bytes(), b"", ticks) {
             Ok(b) => format!("ok\t{}", String::from_utf8_lossy(&b)),
             Err(e) => format!("err\t{}\t{}", e.code, e.message),
         };
@@ -2296,10 +2300,11 @@ mod builtin_abort_tests {
     }
 
     /// The child's outcome line, or a failure naming the hang or crash.
-    pub(super) fn outcome(name: &str, script: &str) -> String {
+    pub(super) fn outcome(name: &str, script: &str, ticks: u32) -> String {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "builtin_abort_tests::abort_child", "--ignored", "--nocapture"])
             .env("ABORT_SCRIPT", script)
+            .env("ABORT_TICKS", ticks.to_string())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -2312,7 +2317,7 @@ mod builtin_abort_tests {
             if start.elapsed() > WALL {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("{name}: the builtin kept running for {WALL:?} under a {CAP}-tick cap: it never polled the interrupt");
+                panic!("{name}: the builtin kept running for {WALL:?} under a {ticks}-tick cap: it never polled the interrupt");
             }
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -2326,12 +2331,20 @@ mod builtin_abort_tests {
 
     /// A script that must run to completion under the cap (a control for the victim builders).
     pub(super) fn expect_ok(name: &str, script: &str) {
-        let got = outcome(name, script);
-        assert!(got.starts_with("ok\t"), "{name}: must finish under the {CAP}-tick cap, got {got:?}");
+        expect_ok_at(name, script, CAP);
+    }
+
+    pub(super) fn expect_ok_at(name: &str, script: &str, ticks: u32) {
+        let got = outcome(name, script, ticks);
+        assert!(got.starts_with("ok\t"), "{name}: must finish under the {ticks}-tick cap, got {got:?}");
     }
 
     pub(super) fn expect_abort(name: &str, script: &str) {
-        let got = outcome(name, script);
+        expect_abort_at(name, script, CAP);
+    }
+
+    pub(super) fn expect_abort_at(name: &str, script: &str, ticks: u32) {
+        let got = outcome(name, script, ticks);
         // The line is `err<TAB>code<TAB>message`: the code is what must be cpu-budget.
         assert!(got.starts_with("err\tcpu-budget\t"), "{name}: the builtin must be cut off with cpu-budget, got {got:?}");
     }
@@ -2344,11 +2357,12 @@ mod builtin_abort_tests {
         };
     }
 
-    /// A dense array of 2**bits `undefined`s. Nothing charges `push.apply`, while `concat`, `fill` and `Array.from` over a
-    /// long array are charged, so only this builds one under the cap.
+    /// A dense array of 2**bits `undefined`s: 512 of them, built by doubling, pushed again and again through `apply`, whose
+    /// argument list is charged at about 3 units for 32 elements. That is 6 ticks for 2**19, over the 3 of `CAP`, so these
+    /// victims run under `DENSE_CAP`; `concat`, `fill` and `Array.from` over a long array charge far more.
     macro_rules! dense {
         ($bits:literal) => {
-            concat!("(function () { var c = new Array(60000), a = []; while (a.length < (1 << ", $bits, ")) a.push.apply(a, c); a.length = 1 << ", $bits, "; return a; })()")
+            concat!("(function () { var c = [undefined], a = []; while (c.length < 512) c = c.concat(c); while (a.length < (1 << ", $bits, ")) a.push.apply(a, c); return a; })()")
         };
     }
 
@@ -2366,6 +2380,35 @@ mod builtin_abort_tests {
                     expect_abort(
                         concat!(stringify!($name), " caught"),
                         &format!("function invoke(i){{ try {{ {}; }} catch (e) {{ return 'caught'; }} return 'done'; }}", $body),
+                    );
+                }
+            }
+        )*};
+    }
+
+    /// A dense list of 65,024 `undefined`s, the most one `apply` takes that is a multiple of 512; one more chunk of the
+    /// builder would pass the 65,535 elements a call may carry. It is built under `CAP`: the copy is 6,100 units.
+    macro_rules! dense_list {
+        () => {
+            "(function () { var c = [undefined], a = []; while (c.length < 512) c = c.concat(c); for (var k = 0; k < 127; k++) a.push.apply(a, c); return a; })()"
+        };
+    }
+
+    /// `abort_cases!` for the victims built by `dense!`, under `DENSE_CAP`.
+    macro_rules! dense_abort_cases {
+        ($($name:ident => $body:expr;)*) => {$(
+            mod $name {
+                use super::{expect_abort_at, DENSE_CAP};
+                #[test]
+                fn bare() {
+                    expect_abort_at(concat!(stringify!($name), " bare"), &format!("function invoke(i){{ {}; return 'done'; }}", $body), DENSE_CAP);
+                }
+                #[test]
+                fn caught() {
+                    expect_abort_at(
+                        concat!(stringify!($name), " caught"),
+                        &format!("function invoke(i){{ try {{ {}; }} catch (e) {{ return 'caught'; }} return 'done'; }}", $body),
+                        DENSE_CAP,
                     );
                 }
             }
@@ -2430,17 +2473,10 @@ mod builtin_abort_tests {
         arraylike_reverse => "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })";
         arraylike_splice => "Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 1)";
         arraylike_sort => "Array.prototype.sort.call({ length: 1 << 18 })";
-        fast_copywithin => concat!(dense!("19"), ".copyWithin(0, 1)");
-        fast_reverse => concat!(dense!("19"), ".reverse()");
-        fast_splice => concat!(dense!("18"), ".splice(0, 1)");
-        fast_indexof => concat!(dense!("19"), ".indexOf(2)");
-        fast_lastindexof => concat!(dense!("19"), ".lastIndexOf(2)");
-        fast_includes => concat!(dense!("19"), ".includes(2)");
         // The comparison's own bound: 6000 elements gather and write back in 12k units, under the 30k a 3-tick cap
         // allows, and their ~75k comparisons trip it. (Removing the comparison poll turns these red.)
         sort_short_strings => "Array(6000).fill('ab').sort()";
         sort_numbers => "Array(6000).fill(7).sort()";
-        fast_slice => concat!(dense!("19"), ".slice()");
         arraylike_slice => "Array.prototype.slice.call({ length: 2 ** 32 - 1 })";
         arraylike_splice_all => "Array.prototype.splice.call({ length: 2 ** 32 - 1 }, 0)";
         // About 160 KiB of text: its conversion is charged 20k units, so only the values and bytes consumed by the
@@ -2543,6 +2579,17 @@ mod builtin_abort_tests {
         set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
     }
 
+    // The long fast arrays: the builder is charged, so these run under `DENSE_CAP` and their builtin takes the call past it.
+    dense_abort_cases! {
+        fast_copywithin => concat!(dense!("19"), ".copyWithin(0, 1)");
+        fast_reverse => concat!(dense!("19"), ".reverse()");
+        fast_splice => concat!(dense!("18"), ".splice(0, 1)");
+        fast_indexof => concat!(dense!("19"), ".indexOf(2)");
+        fast_lastindexof => concat!(dense!("19"), ".lastIndexOf(2)");
+        fast_includes => concat!(dense!("19"), ".includes(2)");
+        fast_slice => concat!(dense!("19"), ".slice()");
+    }
+
     // A replace's results are released, its replacements are copied into the output, and the stretches after a loop's last
     // poll are debited. The cap of 3 ticks is 30k units, so a victim sized to finish its own setup and the earlier loops
     // under it is cut off only by the charge that case is about.
@@ -2574,6 +2621,22 @@ mod builtin_abort_tests {
         regexp_replace_global_named_groups => "var re = new RegExp(Array.from({ length: 128 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'dg'), s = 'a'.repeat(128 * 8); s.replace(re, 'x')";
     }
 
+    // The argument list of apply, Reflect.apply and Reflect.construct. A list of 65,535 holes or array-like indices is read
+    // one at a time, 41,000 units with the weight and 4 without it (one call, over the cap of 30,000), and a fast list
+    // of 65,024 is copied at 6,100 units, so eight calls take it over. The 31 and 33 element cases are the debit of the
+    // elements after the last poll, which the loops around them would not otherwise reach.
+    abort_cases! {
+        function_apply_holey_list => "function f() {} f.apply(null, new Array(65535))";
+        reflect_apply_holey_list => "function f() {} Reflect.apply(f, null, new Array(65535))";
+        reflect_construct_holey_list => "function f() {} Reflect.construct(f, new Array(65535))";
+        function_apply_arraylike_list => "function f() {} f.apply(null, { length: 65535 })";
+        function_apply_dense_list_in_a_loop => concat!("function f() {} var d = ", dense_list!(), "; for (var j = 0; j < 8; j++) { f.apply(null, d); }");
+        reflect_apply_dense_list_in_a_loop => concat!("function f() {} var d = ", dense_list!(), "; for (var j = 0; j < 8; j++) { Reflect.apply(f, null, d); }");
+        function_apply_31_element_array_in_a_loop => "function f() {} var a = Array(31).fill(0); for (var j = 0; j < 5000; j++) { f.apply(null, a); }";
+        function_apply_31_holes_in_a_loop => "function f() {} var h = new Array(31); for (var j = 0; j < 3000; j++) { f.apply(null, h); }";
+        function_apply_33_element_arraylike_in_a_loop => "function f() {} var o = { length: 33 }; for (var j = 0; j < 3000; j++) { f.apply(null, o); }";
+    }
+
     /// The victims of the sweep's cells finish under the cap on their own: the doubling loops, and the builtins that build
     /// the keys and the typed arrays, trip no cap of 3 ticks.
     #[test]
@@ -2600,6 +2663,8 @@ mod builtin_abort_tests {
             ("array-like iterator", "var it = Array.prototype.keys.call({ length: 2 ** 53 - 1 }), o = { size: 0, has() {}, keys: () => it };"),
             ("case-ignorable strings", "var t = \"'\"; while (t.length < (1 << 21)) t = t + t; var m = '\\u0301'; while (m.length < (1 << 20)) m = m + m;"),
             ("function result strings", "var big = 'a'; while (big.length < (1 << 22)) big = big + big; var w = '\\u0100'; while (w.length < (1 << 21)) w = w + w; var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r;"),
+            ("holey and array-like lists", "function f() {} var h = new Array(65535), l = { length: 65535 }, g = new Array(31), o = { length: 33 }, a = Array(31).fill(0);"),
+            ("a dense list", concat!("function f() {} var d = ", dense_list!(), ";")),
             ("254-capture subjects", "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19);"),
             ("254 named groups", "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254);"),
             ("latin1 and wide space strings", "var s = '\\u00e9'; while (s.length < (1 << 21)) s = s + s; var w = '\\u3000'; while (w.length < (1 << 21)) w = w + w; var x = '\\u2125'; while (x.length < (1 << 19)) x = x + x;"),
@@ -2677,6 +2742,54 @@ mod builtin_abort_tests {
         );
     }
 
+    /// A list cut off while it is built frees the elements it holds and its table. `setup` holds 64 strings of about 500 bytes,
+    /// which the list also holds; once the operands are dropped after the abort, what is left in use is a leak. The operands and
+    /// the drop run under the same 3 ticks, so they are built cheaply and the drop is a plain assignment.
+    fn an_aborted_list_leaves_nothing_behind(setup: &str, script: &str, drop: &str, what: &str) {
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| c.eval::<(), _>("1").unwrap());
+        rt.run_gc();
+        let before = rt.memory_usage().malloc_size;
+        ctx.with(|c| c.eval::<(), _>(setup).unwrap());
+        ctx.with(|c| {
+            assert!(c.eval::<(), _>(script).is_err(), "{what} was not cut off");
+            let _ = c.catch();
+        });
+        ctx.with(|c| {
+            let _ = c.eval::<(), _>(drop);
+            let _ = c.catch();
+        });
+        rt.run_gc();
+        let after = rt.memory_usage().malloc_size;
+        assert!(after < before + (1 << 14), "the aborted {what} left {} bytes behind", after.saturating_sub(before));
+    }
+
+    /// The fast copy and the generic reads of an argument list, stopped by the cap: the 65,024 element table and the
+    /// references it took to the 64 strings are given back (the callee is checked in the host cells).
+    #[test]
+    fn an_aborted_argument_list_frees_what_it_holds() {
+        const STRINGS: &str = "function f() {} var s = []; for (var i = 0; i < 64; i++) s.push((i + 'y').repeat(250));";
+        an_aborted_list_leaves_nothing_behind(
+            &format!("{STRINGS} var c = []; for (var k = 0; k < 8; k++) c.push.apply(c, s); var d = []; for (var k = 0; k < 127; k++) d.push.apply(d, c);"),
+            "for (var j = 0; j < 8; j++) { f.apply(null, d); }",
+            "d = c = s = null;",
+            "copy of a fast list",
+        );
+        for (call, what) in [
+            ("f.apply(null, h)", "apply of a holey list"),
+            ("Reflect.apply(f, null, h)", "Reflect.apply of a holey list"),
+            ("Reflect.construct(f, h)", "Reflect.construct of a holey list"),
+        ] {
+            an_aborted_list_leaves_nothing_behind(
+                &format!("{STRINGS} var h = new Array(65535); Object.setPrototypeOf(h, s);"),
+                call,
+                "h = s = null;",
+                what,
+            );
+        }
+    }
+
     /// The running result of `**` is freed when one of its multiplications is cut off.
     #[test]
     fn an_aborted_pow_frees_its_result() {
@@ -2725,15 +2838,16 @@ mod builtin_abort_tests {
         expect_ok("forward back-references", "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }");
     }
 
-    /// The victim builders must themselves finish under the cap, or a cell would end in its builder and pass without
-    /// reaching the builtin it is about. `concat`, `fill` and `Array.from` over a long array are charged, so the long arrays are built
-    /// by `push.apply`, whose elements are `undefined`: reverse, copyWithin, slice and splice cost the same
-    /// fuel per element over them as over numbers, indexOf, lastIndexOf and includes 15 to 35 percent less. The join and
-    /// sort cells need values, so they use a shorter filled array that their builtin still runs past the cap on.
+    /// The victim builders must themselves finish under the cap their cell runs under, or a cell would end in its builder
+    /// and pass without reaching the builtin it is about. `concat`, `fill` and `Array.from` over a long array charge far
+    /// more, so the long arrays are built by `apply` in chunks of 512, whose elements are `undefined`: reverse, copyWithin,
+    /// slice and splice cost the same fuel per element over them as over numbers, indexOf, lastIndexOf and
+    /// includes 15 to 35 percent less. The join and sort cells need values, so they use a shorter filled array that
+    /// their builtin still runs past the cap on.
     #[test]
     fn the_victim_builders_finish_under_the_cap() {
         for build in [dense!("18"), dense!("19")] {
-            expect_ok("victim builder", &format!("function invoke(i){{ var a = {build}; return 'done'; }}"));
+            expect_ok_at("victim builder", &format!("function invoke(i){{ var a = {build}; return 'done'; }}"), DENSE_CAP);
         }
         expect_ok("filled victim", "function invoke(i){ var a = Array(1 << 13).fill(1); return 'done'; }");
         // The sort victims are filled.
@@ -2762,9 +2876,9 @@ mod builtin_abort_tests {
     /// is walking. The answer is `cpu-budget` and the process survives (the scripts' callbacks are
     /// counted at the wasm level, in `host/tests/js_runner_builtin_deadline.rs`).
     macro_rules! reentrancy_cases {
-        ($($name:ident => $victim:expr, $shrink:expr, $call:expr;)*) => {$(
+        ($($name:ident => $victim:expr, $shrink:expr, $call:expr, $ticks:expr;)*) => {$(
             mod $name {
-                use super::expect_abort;
+                use super::{expect_abort_at, CAP, DENSE_CAP};
                 fn script(hook: &str) -> String {
                     format!(
                         "var v = {}; var shrink = function(){{ {}; }}; {hook} function invoke(i){{ {}; return 'done'; }}",
@@ -2773,13 +2887,14 @@ mod builtin_abort_tests {
                 }
                 #[test]
                 fn prepare_stack_trace() {
-                    expect_abort(concat!(stringify!($name), " prepareStackTrace"), &script("Error.prepareStackTrace = function(){ shrink(); return ''; };"));
+                    expect_abort_at(concat!(stringify!($name), " prepareStackTrace"), &script("Error.prepareStackTrace = function(){ shrink(); return ''; };"), $ticks);
                 }
                 #[test]
                 fn stack_trace_limit_valueof() {
-                    expect_abort(
+                    expect_abort_at(
                         concat!(stringify!($name), " stackTraceLimit"),
                         &script("Error.stackTraceLimit = { valueOf(){ shrink(); return 5; } };"),
+                        $ticks,
                     );
                 }
             }
@@ -2787,11 +2902,11 @@ mod builtin_abort_tests {
     }
 
     reentrancy_cases! {
-        copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)";
-        reverse => dense!("19"), "v.length = 0", "v.reverse()";
-        sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()";
-        indexof => dense!("19"), "v.length = 0", "v.indexOf(2)";
-        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")");
+        copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)", DENSE_CAP;
+        reverse => dense!("19"), "v.length = 0", "v.reverse()", DENSE_CAP;
+        sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()", CAP;
+        indexof => dense!("19"), "v.length = 0", "v.indexOf(2)", DENSE_CAP;
+        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")"), DENSE_CAP;
     }
 }
 
@@ -3060,9 +3175,16 @@ mod builtin_boundary_tests {
 mod value_crossing_tests {
     use super::js_to_pv;
 
+    /// 2**19 `undefined`s, built by pushing 512 of them through `apply`.
+    const DENSE19: &str = "(function () { var c = [undefined], a = []; while (c.length < 512) c = c.concat(c); while (a.length < (1 << 19)) a.push.apply(a, c); return a; })()";
+
     /// The message of the exception `js_to_pv` left pending, or a failure if it returned a value.
     fn pending_message(script: &str) -> String {
-        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        pending_message_at(script, 3)
+    }
+
+    fn pending_message_at(script: &str, ticks: u32) -> String {
+        let (rt, _, _) = crate::new_runtime(ticks, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
             let v: rquickjs::Value = c.eval(script).unwrap();
@@ -3087,8 +3209,8 @@ mod value_crossing_tests {
 
     #[test]
     fn a_tripped_interrupt_inside_stringify_is_not_turned_into_invalid_input() {
-        // The array is built by doubling, which a 3-tick cap does not trip in; stringifying it does.
-        let m = pending_message("(function () { var c = new Array(60000), a = []; while (a.length < (1 << 19)) a.push.apply(a, c); a.length = 1 << 19; return a; })()");
+        // The array is built under the cap (about 6 ticks of the 8), which stringifying it then exceeds.
+        let m = pending_message_at(DENSE19, 8);
         assert_eq!(m, "interrupted", "the interrupt was replaced (a catchable invalid-input, or another error)");
     }
 
@@ -3102,11 +3224,11 @@ mod value_crossing_tests {
     /// Control: the victim of the interrupt cell is built under the cap, so the cell reaches stringify.
     #[test]
     fn the_stringify_victim_is_built_under_the_cap() {
-        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(8, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
             let n: usize = c
-                .eval("(function () { var c = new Array(60000), a = []; while (a.length < (1 << 19)) a.push.apply(a, c); a.length = 1 << 19; return a; })().length")
+                .eval(format!("{DENSE19}.length"))
                 .unwrap();
             assert_eq!(n, 1 << 19);
         });

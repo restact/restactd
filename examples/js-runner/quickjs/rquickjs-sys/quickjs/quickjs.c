@@ -8984,6 +8984,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
 #define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
 #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
+#define JS_POLL_ARGLIST_COPY_UNITS 3 /* a chunk of an argument list copied from a fast array, with its later free (about 70 fuel an element) */
+#define JS_POLL_ARGLIST_READ_UNITS 20 /* a chunk of an argument list read from an array-like or a holey array: a generic Get an element (about 390 fuel) and its free */
 #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
 #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
 #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
@@ -43200,10 +43202,23 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
         p->fast_array &&
         len == p->u.array.count) {
         for(i = 0; i < len; i++) {
+            /* up to 65,535 elements, which the call below and the free repeat */
+            if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
+                js_poll_interrupts_n(ctx, JS_POLL_ARGLIST_COPY_UNITS)) {
+                free_arg_list(ctx, tab, i);
+                return NULL;
+            }
             tab[i] = js_dup(p->u.array.u.values[i]);
         }
+        js_interrupt_debit_small(ctx, (JS_POLL_TAIL(len) * JS_POLL_ARGLIST_COPY_UNITS + JS_POLL_GENERIC_CHUNK - 1) / JS_POLL_GENERIC_CHUNK); /* since the last poll */
     } else {
         for(i = 0; i < len; i++) {
+            /* a hole is a lookup along the prototype chain, and a getter is script */
+            if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
+                js_poll_interrupts_n(ctx, JS_POLL_ARGLIST_READ_UNITS)) {
+                free_arg_list(ctx, tab, i);
+                return NULL;
+            }
             ret = JS_GetPropertyUint32(ctx, array_arg, i);
             if (JS_IsException(ret)) {
                 free_arg_list(ctx, tab, i);
@@ -43211,6 +43226,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
             }
             tab[i] = ret;
         }
+        js_interrupt_debit_small(ctx, (JS_POLL_TAIL(len) * JS_POLL_ARGLIST_READ_UNITS + JS_POLL_GENERIC_CHUNK - 1) / JS_POLL_GENERIC_CHUNK); /* since the last poll */
     }
     *plen = len;
     return tab;

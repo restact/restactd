@@ -631,48 +631,60 @@ const HOOKS: [(&str, &str); 2] = [
     ("stackTraceLimit", "Error.stackTraceLimit = { valueOf(){ log('cb'); shrink(); return 5; } };"),
 ];
 
-fn reentrancy(name: &str, victim: &str, shrink: &str, call: &str) {
+fn reentrancy(name: &str, victim: &str, shrink: &str, call: &str, ticks: u32) {
     let Some(sh) = shared() else { return };
     for (hook_name, hook) in HOOKS {
         let script = format!(
             "var v = {victim}; function shrink(){{ {shrink}; }} {hook} function invoke(i){{ {call}; return 'done'; }}"
         );
-        let r = run_with_ticks(sh, &script, None, Some(3));
+        let r = run_with_ticks(sh, &script, None, Some(ticks));
         assert!(
             r.answer.contains("cpu-budget"),
-            "{name} ({hook_name}): a 3-tick cap must end the builtin with cpu-budget, got: {}",
+            "{name} ({hook_name}): a {ticks}-tick cap must end the builtin with cpu-budget, got: {}",
             r.answer
         );
         assert_eq!(r.callbacks, 0, "{name} ({hook_name}): the interrupt error ran script");
     }
 }
 
-/// A dense array of 2**bits `undefined`s. Nothing charges `push.apply`, while `concat`, `fill` and `Array.from` over a
-/// long array are charged, so only this builds one under the cap.
+/// A dense array of 2**bits `undefined`s: 512 of them, built by doubling, pushed again and again through `apply`, whose
+/// argument list is charged at about 3 units for 32 elements. That is 6 ticks for 2**19, over `CAP`'s 3, so these
+/// victims run under `DENSE_TICKS`; `concat`, `fill` and `Array.from` over a long array charge far more.
 macro_rules! dense {
     ($bits:literal) => {
-        concat!("(function () { var c = new Array(60000), a = []; while (a.length < (1 << ", $bits, ")) a.push.apply(a, c); a.length = 1 << ", $bits, "; return a; })()")
+        concat!("(function () { var c = [undefined], a = []; while (c.length < 512) c = c.concat(c); while (a.length < (1 << ", $bits, ")) a.push.apply(a, c); return a; })()")
     };
 }
+
+/// The interrupt-tick cap of the cells over a long fast array: the builder takes about 6, and the builtin must take the call past 8.
+const DENSE_TICKS: u32 = 8;
 
 macro_rules! reentrancy_cases {
     ($($name:ident => $victim:expr, $shrink:expr, $call:expr;)*) => {$(
         #[test]
-        fn $name() { reentrancy(stringify!($name), $victim, $shrink, $call); }
+        fn $name() { reentrancy(stringify!($name), $victim, $shrink, $call, 3); }
     )*};
 }
 
-reentrancy_cases! {
-    reentrancy_copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)";
-    reentrancy_reverse => dense!("19"), "v.length = 0", "v.reverse()";
-    reentrancy_sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()";
-    reentrancy_indexof => dense!("19"), "v.length = 0", "v.indexOf(2)";
-    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")");
+/// `reentrancy_cases!` with the tick cap of each row.
+macro_rules! reentrancy_cases_at {
+    ($($name:ident => $victim:expr, $shrink:expr, $call:expr, $ticks:expr;)*) => {$(
+        #[test]
+        fn $name() { reentrancy(stringify!($name), $victim, $shrink, $call, $ticks); }
+    )*};
 }
 
-/// The victim builders of the abort and reentrancy cells must themselves finish under the same 3-tick cap, or a cell
-/// would end in its builder and pass without reaching the builtin it is about. `push.apply` is the one
-/// builder of a long array that nothing charges (`concat`, `fill` and `Array.from` are), and its elements are `undefined`: reverse,
+reentrancy_cases_at! {
+    reentrancy_copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)", DENSE_TICKS;
+    reentrancy_reverse => dense!("19"), "v.length = 0", "v.reverse()", DENSE_TICKS;
+    reentrancy_sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()", 3;
+    reentrancy_indexof => dense!("19"), "v.length = 0", "v.indexOf(2)", DENSE_TICKS;
+    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")"), DENSE_TICKS;
+}
+
+/// The victim builders of the abort and reentrancy cells must themselves finish under the cap their cell runs under, or a
+/// cell would end in its builder and pass without reaching the builtin it is about. The long arrays are built by
+/// `apply` (the cheapest charge of the ways to build one), and their elements are `undefined`: reverse,
 /// copyWithin, slice and splice cost the same fuel per element over them as over numbers, indexOf, lastIndexOf and
 /// includes 15 to 35 percent less. The join and sort cells need values, so they use a shorter filled array that
 /// their builtin still runs past the cap on.
@@ -685,8 +697,8 @@ fn builder_ok(r: &Run) -> bool {
 fn the_victim_builders_finish_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
     for (bits, build) in [(18, dense!("18")), (19, dense!("19"))] {
-        let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
-        assert!(builder_ok(&r), "the 2**{bits} builder does not finish under the 3-tick cap: {}", r.answer);
+        let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(DENSE_TICKS));
+        assert!(builder_ok(&r), "the 2**{bits} builder does not finish under the {DENSE_TICKS}-tick cap: {}", r.answer);
     }
     // The victims of the join and sort cells hold values, which cost fuel to fill in: the longest that finishes.
     let r = run_with_ticks(sh, "var v = Array(1 << 13).fill(1); function invoke(i){ return 'done'; }", None, Some(3));
@@ -697,6 +709,19 @@ fn the_victim_builders_finish_under_the_tick_cap() {
     for (name, build) in [("2**22 string", big!(22)), ("2**21 string", big!(21)), ("2**20 string", big!(20))] {
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the {name} builder does not finish under the 3-tick cap: {}", r.answer);
+    }
+}
+
+/// A list the cap stops while it is built never reaches its callee: 65,535 holes cost 4 ticks of reads, so a 3-tick cap
+/// ends the call inside the list, and the callee (which logs `cb` when it runs) is not called.
+#[test]
+fn a_stopped_argument_list_never_calls_the_callee() {
+    let Some(sh) = shared() else { return };
+    for call in ["f.apply(null, h)", "Reflect.apply(f, null, h)", "Reflect.construct(f, h)"] {
+        let script = format!("function f() {{ log('cb'); }} var h = new Array(65535); function invoke(i){{ {call}; return 'done'; }}");
+        let r = run_with_ticks(sh, &script, None, Some(3));
+        assert!(r.answer.contains("cpu-budget"), "{call}: a 3-tick cap must end the list with cpu-budget, got: {}", r.answer);
+        assert_eq!(r.callbacks, 0, "{call}: the callee ran on a list that was stopped");
     }
 }
 
