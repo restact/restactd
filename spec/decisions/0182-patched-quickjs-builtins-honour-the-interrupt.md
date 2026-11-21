@@ -99,8 +99,8 @@ Facts the decision rests on:
 - **D4 — Charging rules.** Charge work actually done, never an upper bound (a search that mismatches at the first
   character is charged one character). Tight inner loops stay free of per-element checks: they process chunks of
   at most 2048 elements (upstream's `JS_INTERRUPT_POLL_INTERVAL`) and charge per chunk. One charge is at most a
-  tick, computed in 64 bits and clamped. A debit is always followed, within bounded work, by a poll in an
-  enclosing loop that can return an error. A leaf in another translation unit polls through a hook modelled on
+  tick, computed in 64 bits and clamped. A debit is always followed, within bounded work, by a poll that can
+  return an error: in an enclosing loop, or the interpreter's next poll point after the builtin returns. A leaf in another translation unit polls through a hook modelled on
   libregexp's `lre_check_timeout` (libunicode's `sort_cc`).
 - **D5 — How a builtin unwinds.** A poll sits only at a loop head where the function's invariants hold as at the
   loop's natural exit. A tripped poll jumps to the function's existing exception exit, or to one the patch adds,
@@ -131,7 +131,8 @@ Facts the decision rests on:
     instead of a private budget reset per `lre_exec` (`replace` with an empty string, the match/split/replace
     collect loops, back-references); `GetSubstitution` (`$<` and `$n`); the `JSON.stringify` replacer loops; the
     Proxy `ownKeys` checks; typed-array and ArrayBuffer bulk operations (charged by bytes: this build's libc copies cost
-    about a fuel a byte); and the remaining linear string builtins.
+    about a fuel a byte); the remaining linear string builtins; the argument list of `apply`,
+    `Reflect.apply`/`construct` and a spread call; and `exec`'s named groups.
   - Follow-up issues, each its own decision: compile-time interrupts (the tokenizer, the compiler's variable
     lookups, regexp compile, and the parser lookahead that swallows errors), shared-rope DAGs whose virtual length
     reaches 2^30, hash flooding of the atom table and Map/Set, and long prototype chains.
@@ -189,6 +190,9 @@ figure, with the list and limits held in `scripts/quickjs-differential.sh`: `map
 +3.32% and `map_has_string/16` +2.89% (0024's check, 3 fuel a call, and a step that arrives with 0018 and that its code
 does not explain, a data-layout step), `string_trim_both_run/16` +3.05% (0018's per-character count in the trim
 scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 14 fuel on each resize call).
+Approved by Chris Byrd, 2026-11-21: three amendments that bring this text in line with the series. D4 names the
+interpreter's next poll point beside the enclosing loop, D7's list gains the argument lists and `exec`'s named groups,
+and the unaudited GC entry carries its measured figure.
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
@@ -269,8 +273,9 @@ README.
   source (`eval`, `new Function`, `new RegExp`), a compare or hash over a shared rope (up to about a second per
   operation), colliding hash keys (seconds per `JSON.parse`), and property access through a long prototype chain.
 - **Unaudited areas.** `Date.parse`, the bytecode emitter and optimizer, modules, WeakRef and
-  FinalizationRegistry, GC internals and libunicode case conversion were not swept. The inventory and the bump
-  audit bound the list; they do not prove it complete.
+  FinalizationRegistry, GC internals and libunicode case conversion were not swept. One collection pass measured
+  about 7M fuel over 1,000 live results of 254 captures, 11.0M between clock reads (#1473). The inventory and the
+  bump audit bound the list; they do not prove it complete.
 - **Linear leaves.** A single linear pass in leaf code that only charges after it returns (libunicode's
   decomposition, or the copy of a moved ArrayBuffer realloc, for example) can run one
   heap-bounded pass, under about half a second, without a clock read.
