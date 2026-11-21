@@ -354,7 +354,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_store = restactd.host.pg -> restactd.host.store "uses"
         r_pg_sync = restactd.host.pg -> restactd.host.sync "uses" "" "Minor"
         r_pg_telemetry = restactd.host.pg -> restactd.host.telemetry "uses"
-        r_pg_wasm_exec = restactd.host.pg -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_pg_wasm_exec = restactd.host.pg -> restactd.host.wasm_exec "uses"
         r_pg_webhook_replay = restactd.host.pg -> restactd.host.webhook_replay "uses"
         r_policy_auth = restactd.host.policy -> restactd.host.auth "uses" "" "Minor"
         r_principal_inflight_app_state = restactd.host.principal_inflight -> restactd.host.app_state "uses" "" "Minor"
@@ -676,7 +676,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_pg_auth
             exclude r_pg_http_verb
             exclude r_pg_quota
-            exclude r_pg_wasm_exec
             exclude r_policy_auth
             exclude r_process_exec_auth
             exclude r_process_exec_compile_cache
@@ -711,7 +710,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_cli_wasm_exec
             exclude r_grants_auth
             exclude r_pg_auth
-            exclude r_pg_wasm_exec
             exclude r_registrations_auth
             exclude r_registrations_policy
             autoLayout lr
@@ -741,7 +739,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_coordinator_wasm_exec
             exclude r_executors_store
             exclude r_identity_boot
-            exclude r_pg_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
@@ -846,7 +843,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.wasi_limits
             include restactd.host.wasm_exec
             exclude r_pg_sync
-            exclude r_pg_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_sync

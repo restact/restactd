@@ -117,6 +117,14 @@ A mode record that is neither `pairwise` nor `real` (a damaged `store/identity.m
 
 A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY_CLAIMS` that names `sub`, `act`, `grant` or the OIDC subject claim or holds an empty entry, also refuses boot and names the variable.
 
+### Refuses to start: could not read the deployments
+
+```text
+Error: refusing to boot: could not read the deployments from the store: <error>
+```
+
+The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. Under `RESTACT_ISOLATION=process`, a worker that cannot list them cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
+
 ### Refuses to start over an authentication setting
 
 A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:
@@ -342,6 +350,22 @@ The stored component imports an interface this host no longer provides, or provi
 A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component. A component refused for its loaded-component charge, such as one deployed under a higher ceiling than this host holds now, writes `compile refused: class=refused reason=charge origin=load sha256=<12 hex> charge=<bytes> ceiling=<bytes>` instead, once, and the `500` carries the memory-bound detail rather than the compile-limits one.
 
 A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
+
+### `503` naming the verb's stored code
+
+```json
+{"detail":"the verb's stored code could not be read; retry","restact_code":"unavailable",…}
+```
+
+```json
+{"detail":"the verb's stored code is missing; an operator must restore it, or its owner must redeploy it","restact_code":"unavailable",…}
+```
+
+At startup, on a reload and on every worker's restore, the host reads each deployed verb's code from the store. When that read fails or the code is gone, the host writes `warning: blob read failed for '<route>': <error>` or `warning: blob <sha256> missing for '<route>'` to stderr, once per route, and keeps the verb's place instead of dropping it. The verb's property declarations, policy and route resolution still apply, so a property it declares `read: owner` stays hidden and a more specific route is not replaced by a less specific one. Only the code is unavailable: invoking the verb answers `503`, and changing its properties is refused with the same `503`.
+
+The first form carries `Retry-After: 1`. The read failed, usually a store under load or a failover, and a retry succeeds once the store answers. On PostgreSQL the reconcile tick (`RESTACT_PG_RESYNC_INTERVAL_SECS`) re-reads the code and lifts the refusal; on the filesystem store a reload or restart does.
+
+The second form has no `Retry-After`. The store answered and has no such code, usually because a backup or copy of the data directory was incomplete, or a file was removed. The verb's owner heals it by redeploying the verb or by deleting it. An operator restores the missing blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); the next reload or a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
 
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 
