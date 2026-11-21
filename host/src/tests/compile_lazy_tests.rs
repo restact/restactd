@@ -6,7 +6,7 @@
 //! request it was sent (`in.<n>`) and its pid (`PIDS`), then acts as the test files say:
 //! - `gate.<n>` present: park until `go.<n>` appears;
 //! - `mode` or `mode.<n>` (the latter wins): `real` (default; the real child), `busy` (exit 3), `xcpu` (SIGXCPU),
-//!   `abrt` (SIGABRT, the memory class) or `refused` (a refusal frame).
+//!   `abrt` (SIGABRT, the memory class), `refused` (a refusal frame) or `crash` (garbage on stdout, a failed hand-off).
 //!
 //! A cell that never sees its child spawned means the parent compiled the bytes itself, which is the gap.
 //!
@@ -42,7 +42,7 @@ const CPU_SECONDS: u32 = 2;
 /// Its core limit is 1 byte, not 0: a piped `core_pattern` ignores 0 and still records each XCPU/ABRT
 /// self-signal as a crash, while 1 makes the kernel skip the dump, as the real child's own limit does (ADR-0164).
 /// `ulimit -c 0` is the fallback without `prlimit`.
-fn stub_exe(dir: &Path) -> PathBuf {
+pub(crate) fn stub_exe(dir: &Path) -> PathBuf {
     let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
     let exe = dir.join("stub.sh");
     let d = dir.display();
@@ -64,6 +64,7 @@ case $m in
   busy) exit 3;;
   xcpu) kill -s XCPU $$; sleep 5;;
   abrt) kill -s ABRT $$; sleep 5;;
+  crash) echo junk; exit 0;;
   refused) printf 'RACR1\n\002\004\003\000bad'; exit 0;;
   *) exec {r} < $d/in.$n;;
 esac
@@ -152,12 +153,16 @@ struct Host {
 }
 
 fn restart(seed: Seed, cache: bool) -> Host {
+    restart_with(seed, cache, CPU_SECONDS, 128)
+}
+
+fn restart_with(seed: Seed, cache: bool, cpu_s: u32, mem_mb: u64) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let cfg = cache.then(|| cache_cfg(seed.home.path()));
     let mut exec = WasmtimeExecutor::new_with_compile_cache(seed.store.clone(), cfg).expect("executor");
-    let child = ChildConfig::new(stub_exe(dir.path())).memory_mb(128).cpu_seconds(CPU_SECONDS).deadline(Duration::from_secs(120));
+    let child = ChildConfig::new(stub_exe(dir.path())).memory_mb(mem_mb).cpu_seconds(cpu_s).deadline(Duration::from_secs(120));
     exec.set_compile_mode(CompileMode::Child(child));
-    let sched = Scheduler::new(1, CPU_SECONDS);
+    let sched = Scheduler::new(1, cpu_s);
     exec.set_compile_scheduler(sched.clone());
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -647,7 +652,8 @@ async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadlin
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
     let seed_exec = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).expect("seed executor");
     seed_exec.deploy(&hook, &wat_unique(42), o).expect("seed the hook");
-    let h = restart(Seed { store, home: tempfile::tempdir().unwrap() }, false);
+    // A padded component compiles slowly in a debug child, so the CPU and memory limits are not the refusal under test.
+    let h = restart_with(Seed { store, home: tempfile::tempdir().unwrap() }, false, 60, 1024);
     h.flag("gate.1", "");
     let uri = format!("/v1/{object}/o1");
     let t = Instant::now();
@@ -847,4 +853,27 @@ async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_
     h.child_spawned(1, "the accessor's first use").await;
     let pid = pids(h.dir.path())[0];
     until("the accessor's child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
+}
+
+// ------------------------------------------------------------------ the charge ceiling covers a first use
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_use_over_the_charge_ceiling_is_refused_with_the_charge_detail_and_remembered() {
+    use crate::tests::compile_charge_ceiling_tests::{d8_detail, padded_verb, PAD_UNDER};
+    let a = route("a");
+    let wasm = padded_verb(PAD_UNDER + 1);
+    // Stored under a higher ceiling than the restarted host holds.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let mut seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).expect("seed executor");
+    seeder.set_charge_ceiling(4 * crate::wasm_exec::component_charge::CEILING);
+    seeder.deploy(&a, &wasm, opts(60_000, None)).expect("accepted under the higher ceiling");
+    // A padded component compiles slowly in a debug child, so the CPU and memory limits are not the refusal under test.
+    let h = restart_with(Seed { store, home: tempfile::tempdir().unwrap() }, false, 60, 1024);
+    let first = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert!(!ok(&first), "{} {}", first.status, first.text);
+    assert!(first.text.contains(&d8_detail()), "the charge detail, not the stored-component one: {}", first.text);
+    assert_eq!(h.spawned(), 1, "the compile ran in the child");
+    let again = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert_eq!((again.status, again.text.contains(&d8_detail())), (first.status, true));
+    assert_eq!(h.spawned(), 1, "the refusal is remembered: no second compile");
 }

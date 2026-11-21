@@ -41,7 +41,7 @@ License: MIT
  1 file changed, 308 insertions(+), 36 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c81b60f..b862d0a 100644
+index df5ccde..0d8ffed 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -2209,6 +2209,69 @@ static inline int string_get(JSString *p, int idx) {
@@ -141,7 +141,7 @@ index c81b60f..b862d0a 100644
  /* The iterations a chunked loop ran since its last poll, which comes at the head of
     iteration CHUNK, 2*CHUNK, ...: 1..CHUNK for a loop that ran `total` iterations. */
  #define JS_POLL_TAIL(total) ((total) > 0 ? (((total) - 1) & (JS_POLL_GENERIC_CHUNK - 1)) + 1 : 0)
-@@ -47480,20 +47556,55 @@ slow_path:
+@@ -47502,20 +47578,55 @@ slow_path:
      return r;
  }
  
@@ -205,7 +205,7 @@ index c81b60f..b862d0a 100644
      if (p->is_wide_char) {
          for (i = from; i < len; i++) {
              if (str16(p)[i] == c)
-@@ -47510,22 +47621,185 @@ static int string_indexof_char(JSString *p, int c, int from)
+@@ -47532,22 +47643,185 @@ static int string_indexof_char(JSString *p, int c, int from)
      return -1;
  }
  
@@ -400,7 +400,7 @@ index c81b60f..b862d0a 100644
  static int64_t string_advance_index(JSString *p, int64_t index, bool unicode)
  {
      if (!unicode || index >= p->len || !p->is_wide_char) {
-@@ -47617,7 +47891,7 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -47639,7 +47913,7 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv, int lastIndexOf)
  {
      JSValue str, v;
@@ -409,7 +409,7 @@ index c81b60f..b862d0a 100644
      JSString *p;
      JSString *p1;
  
-@@ -47659,14 +47933,9 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -47681,14 +47955,9 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
      }
      ret = -1;
      if (len >= v_len && inc * (stop - start) >= 0) {
@@ -427,7 +427,7 @@ index c81b60f..b862d0a 100644
      }
      JS_FreeValue(ctx, str);
      JS_FreeValue(ctx, v);
-@@ -47725,14 +47994,10 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
+@@ -47747,14 +48016,10 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
          start = stop = pos;
      }
      if (start >= 0 && start <= stop) {
@@ -446,7 +446,7 @@ index c81b60f..b862d0a 100644
      }
   done:
      JS_FreeValue(ctx, str);
-@@ -47988,6 +48253,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
+@@ -48010,6 +48275,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
      is_first = true;
      for(;;) {
          if (unlikely(searchp->len == 0)) {
@@ -456,7 +456,7 @@ index c81b60f..b862d0a 100644
              if (is_first)
                  pos = 0;
              else if (endOfLastMatch >= sp->len)
-@@ -47995,7 +48263,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
+@@ -48017,7 +48285,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
              else
                  pos = endOfLastMatch + 1;
          } else {
@@ -467,7 +467,7 @@ index c81b60f..b862d0a 100644
          }
          if (pos < 0) {
              if (is_first) {
-@@ -48106,7 +48376,9 @@ static JSValue js_string_split(JSContext *ctx, JSValueConst this_val,
+@@ -48128,7 +48398,9 @@ static JSValue js_string_split(JSContext *ctx, JSValueConst this_val,
      }
      q = p;
      for (q = p; (q += !r) <= s - r - !r; q = p = e + r) {
@@ -478,6 +478,3 @@ index c81b60f..b862d0a 100644
          if (e < 0)
              break;
          T = js_sub_string(ctx, sp, p, e);
--- 
-2.56.0
-

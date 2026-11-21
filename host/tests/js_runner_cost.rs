@@ -1,4 +1,4 @@
-//! Fuel cost of the polled builtins on ordinary inputs (ADR-0173 cost budget, design section 4). Opt-in:
+//! Fuel cost of the polled builtins on ordinary inputs (ADR-0182 cost budget, design section 4). Opt-in:
 //! `scripts/quickjs-differential.sh` runs this against the pristine and the patched runner, with
 //! `QUICKJS_COST_OUT` naming a file for the table of `name<TAB>fuel` lines it compares. Without that variable
 //! the test does nothing, so a plain `cargo test` is unchanged.
@@ -199,12 +199,12 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("regexp_back_reference", &s, "/(a*)\\1b/.test(s.slice(0, 64))"),
         c("regexp_back_reference_medium", "var s = 'a'.repeat(40 * 21);", "/^(a{40})\\1{20}$/.test(s)"),
         c("regexp_back_reference_long", &format!("var s = 'a'.repeat({m}) + 'a'.repeat({m});", m = n.min(3000)), "/^(a+)\\1$/.test(s)"),
-        // concat and flat over an array-like (patch 0019), and over real arrays
+        // concat and flat over an array-like (patch 0023), and over real arrays
         c("concat_array", &arr, "[].concat(a)"),
         c("arraylike_concat", &format!("var o = {{ length: {n}, [Symbol.isConcatSpreadable]: true }};"), "[].concat(o)"),
         c("flat_array", &arr, "a.flat()"),
         c("arraylike_flat", &format!("var o = {{ length: {n} }};"), "Array.prototype.flat.call(o)"),
-        // hashing a string key (patch 0020): Map and Set of a flat key and of a rope key, a property lookup, Symbol.for
+        // hashing a string key (patch 0024): Map and Set of a flat key and of a rope key, a property lookup, Symbol.for
         c("map_has_string", &format!("var s = 'a'.repeat({n}), m = new Map([[s, 1]]);"), "m.has(s)"),
         (
             format!("set_add_string/{n}"),
@@ -221,7 +221,7 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("map_has_short_keys", &format!("var m = new Map(); for (var i = 0; i < {m}; i++) m.set('k' + i, i);", m = n.min(3000)), "m.has('k7')"),
         c("set_union_copy", &format!("var st = new Set(Array({m}).fill(0).map((v, i) => i + 'k'));", m = n.min(3000)), "st.union(new Set())"),
         c("symbol_for", &format!("var s = 'a'.repeat({n});"), "Symbol.for(s)"),
-        // a regexp whose \\k<name> references come before their group (patch 0021)
+        // a regexp whose \\k<name> references come before their group (patch 0025)
         c("regexp_forward_reference", &format!("var p = '\\k<a>'.repeat({m}) + '(?<a>x)';", m = n.min(1000)), "new RegExp(p)"),
         // GetSubstitution
         c("substitution_tokens", &format!("var r = 'item $1, '.repeat({n} / 9);"), "'x'.replace(/(x)/, r)"),

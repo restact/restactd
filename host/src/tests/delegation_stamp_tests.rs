@@ -162,6 +162,8 @@ impl W {
             Some(dir.path().to_str().expect("utf8").to_string()),
         )
         .expect("process executor");
+        pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         let st =
             crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
@@ -1223,6 +1225,8 @@ async fn deleg_stamp_site_registration_firing_under_process_isolation() {
 /// "denied"). Control: the hop works before any stamp exists.
 async fn function_and_hop(w: &W) {
     let (alice, at, bob, bt) = pair();
+    // The function runs as its owner, so it reads `pw(alice, alice)` rather than her name.
+    let alice_seen = crate::tests::test_support::pw(w.store.as_ref(), &alice, &alice);
     let (f, hop) = (uniq("fn"), uniq("hop"));
     w.must_deploy(
         &at,
@@ -1251,12 +1255,12 @@ async fn function_and_hop(w: &W) {
     // The function was deployed by alice's own bearer: no stamp. Control.
     assert_eq!(
         get(Some(bt.clone())).await.text,
-        alice,
+        alice_seen,
         "control: unstamped, bob's GET"
     );
     assert_eq!(
         w.hit(&at, &format!("{hop}:run")).await.text,
-        alice,
+        alice_seen,
         "control: the hop"
     );
 
@@ -1280,18 +1284,18 @@ async fn function_and_hop(w: &W) {
         let r = get(Some(bt.clone())).await;
         assert_eq!(
             (r.status, r.text.as_str()),
-            (StatusCode::OK, alice.as_str()),
+            (StatusCode::OK, alice_seen.as_str()),
             "{label}: bob's GET"
         );
         let r = get(None).await;
         assert_eq!(
             (r.status, r.text.as_str()),
-            (StatusCode::OK, alice.as_str()),
+            (StatusCode::OK, alice_seen.as_str()),
             "{label}: anonymous GET of a public function"
         );
         assert_eq!(
             w.hit(&at, &format!("{hop}:run")).await.text,
-            alice,
+            alice_seen,
             "{label}: the hop"
         );
     }
@@ -3711,6 +3715,14 @@ mod prov;
 // ADR-0109 D11 `identity.actor()` tests (child module).
 #[path = "delegation_actor_tests.rs"]
 mod act;
+
+// ADR-0173 pairwise caller identity (child module).
+#[path = "identity_pairwise_tests.rs"]
+mod idpw;
+
+// ADR-0173 D10: no guest-visible engine detail names the caller (child module).
+#[path = "refusal_detail_tests.rs"]
+mod rdt;
 
 // restact#266: a guest-returned `delegation-bound` needs a host-recorded refusal.
 #[path = "delegation_bound_gate_tests.rs"]

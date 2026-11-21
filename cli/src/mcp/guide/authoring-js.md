@@ -40,11 +40,13 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `obj.removeAt(path, name)` | remove a property of another object at `path`; commits IMMEDIATELY like `obj.setAt`; throws `not-found` when no object is stored there |
 | `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |
 | `obj.shapeAt(path)` | same shape summary for another object at `path` |
-| `caller.subject()` | the caller's id, or `null` if anonymous |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | store the caller's REAL subject in a property of `this` / another object (a `set` of it, same checks); feature `object-set-subject`; refused for an anonymous caller and, on a pairwise host, unless the verb's owner started the work (directly or through a `runs_as=owner` verb, with each verb below it owned by the same principal; a verb of yours called from someone else's verb is not exempt) or the caller's own (not delegated) token carries the `identity:disclose` scope. An older runner lacks these |
+| `caller.subject()` | the caller's id, or `null` if anonymous; an opaque pairwise id (stable per user per verb owner) unless the host discloses |
+| `caller.subjectKind()` | `"pairwise"` or `"real"` (feature `identity-subject-kind`) |
 | `caller.isAnonymous()` | `true` when unauthenticated |
 | `caller.roles()` / `caller.scopes()` / `caller.groups()` | string arrays (may be empty) |
-| `caller.claim(name)` | a single scalar claim value, or `null` |
-| `caller.actor()` | feature `identity-actor`: the delegation actor's id when a delegated token bounds this frame, else `null` |
+| `caller.claim(name)` | a single scalar claim value, or `null`; `null` unless the operator lists the name or discloses |
+| `caller.actor()` | feature `identity-actor`: the string `"delegated"` when a delegated token bounds this frame (the actor's id on a host that discloses real identities), else `null` |
 
 ### Gotchas
 

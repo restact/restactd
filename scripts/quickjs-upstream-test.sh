@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Opt-in (not in `make ci`): runs quickjs-ng's own test suite on upstream's commit plus our patch series, under
-# AddressSanitizer (and UBSan when it builds), the evidence ADR-0173 asks for before a patch is accepted.
+# AddressSanitizer (and UBSan when it builds), the evidence ADR-0182 asks for before a patch is accepted.
 #
 #   scripts/quickjs-upstream-test.sh
 #

@@ -3,57 +3,70 @@ From: restactd maintainers <noreply@stackumi.invalid>
 Date: Sun, 15 Nov 2026 01:15:30 -0600
 Subject: [PATCH] Weight the backported polls by the work they stand for
 
-The backported polls count one unit per call or per 2048 elements whatever the
-element costs, so a loop over an array-like with a huge length could spend
-millions of fuel between clock reads, while a loop of calls over short arrays
-earned one unit each. Charge what the loop did, in the named constants of the
-unit table, and never work still to come (a chunk is charged when it is done,
-or, where its size is known and nothing can fail before it runs, as it starts):
+The backported polls count one unit per call or per 2048 elements
+whatever the element costs, so a loop over an array-like with a huge
+length could spend millions of fuel between clock reads, while a loop of
+calls over short arrays earned one unit each. Charge what the loop did,
+in the named constants of the unit table, and never work still to come
+(a chunk is charged when it is done, or, where its size is known and
+nothing can fail before it runs, as it starts):
 
-- generic element loops charge the property operations of an iteration (has,
-  get, set or delete) in JS_POLL_PROP_OP_UNITS, once per JS_POLL_GENERIC_CHUNK
-  iterations where the loop body is cheap enough for a per-iteration test to
-  show in fuel (fill, sort's gather and write-back, typed-array set); the
-  partial chunk at the end is debited;
+- generic element loops charge the property operations of an iteration
+  (has, get, set or delete) in JS_POLL_PROP_OP_UNITS, once per
+  JS_POLL_GENERIC_CHUNK iterations where the loop body is cheap enough
+  for a per-iteration test to show in fuel (fill, sort's gather and
+  write-back, typed-array set); the partial chunk at the end is debited;
 - fast-array loops run an unchanged inner loop over a chunk of at most
-  JS_INTERRUPT_POLL_INTERVAL elements and then charge the values the chunk
-  visited, in JS_POLL_VALUES_PER_UNIT; a search that finds its answer debits
-  the partial chunk instead;
-- join charges elements and characters as work accumulates, polls when a chunk's
-  worth (32 elements or the same in characters) is done, and once more before the
-  result is built;
-- the default sort comparison counts comparisons down in the sort state, one
-  countdown for both the exception flag and the poll, and polls once per chunk of
-  comparisons through a noinline slow path;
-- JSON.parse tests once per value whether the text consumed plus a weight per
-  value reaches a limit, so that many values and a few long tokens both poll,
-  and charges, at each poll and at the end, the values done and the bytes
-  consumed; a long text (a rope too) is also charged around its UTF-8
-  conversion, which is linear and polls nothing, so that the conversion lies
-  between two clock reads;
-- the default sort comparison keeps 0005's poll, one per comparison, and debits making
-  the string of a number, which a double pays in thousands of fuel on its first
-  comparison, more the further its binary exponent is from 0. The comparison is split in two for it: one for a comparator function
-  (whose call polls in the interpreter) and one for the default, which then carries
-  neither the has_method test nor a stack frame. The split is a restructuring that is
-  not a poll, and it pays for the check: the sort costs no more than pristine;
-- sort's undefined fill, trailing delete and write-back, and slice's and splice's
-  loops, charge the iterations done; the fast searches debit their last chunk
-  and call the handler only if that used the tick up, so a short array pays a test, not a poll,
-  and a native caller of them (JSON.stringify's replacer list) still reaches the handler.
+  JS_INTERRUPT_POLL_INTERVAL elements and then charge the values the
+  chunk visited, in JS_POLL_VALUES_PER_UNIT; a search that finds its
+  answer debits the partial chunk instead;
+- join charges elements and characters as work accumulates, polls when a
+  chunk's worth (32 elements or the same in characters) is done, and
+  once more before the result is built;
+- the default sort comparison counts comparisons down in the sort state,
+  one countdown for both the exception flag and the poll, and polls once
+  per chunk of comparisons through a noinline slow path;
+- JSON.parse tests once per value whether the text consumed plus a
+  weight per value reaches a limit, so that many values and a few long
+  tokens both poll, and charges, at each poll and at the end, the values
+  done and the bytes consumed; a long text (a rope too) is also charged
+  around its UTF-8 conversion, which is linear and polls nothing, so
+  that the conversion lies between two clock reads;
+- the default sort comparison keeps 0005's poll, one per comparison, and
+  debits making the string of a number, which a double pays in thousands
+  of fuel on its first comparison, more the further its binary exponent
+  is from 0. The comparison is split in two for it: one for a comparator
+  function (whose call polls in the interpreter) and one for the
+  default, which then carries neither the has_method test nor a stack
+  frame. The split is a restructuring that is not a poll, and it pays
+  for the check: the sort costs no more than pristine;
+- sort's undefined fill, trailing delete and write-back, and slice's and
+  splice's loops, charge the iterations done; the fast searches debit
+  their last chunk and call the handler only if that used the tick up,
+  so a short array pays a test, not a poll, and a native caller of them
+  (JSON.stringify's replacer list) still reaches the handler.
 
-JS_CopySubArray polls once per chunk it is about to move, after the chunk is
-sized and before any value moves, so the array is whole at every exit. The
-helpers' __maybe_unused is dropped now that they have callers.
+JS_CopySubArray polls once per chunk it is about to move, after the
+chunk is sized and before any value moves, so the array is whole at
+every exit. The helpers' __maybe_unused is dropped now that they have
+callers.
+
+A sort of ints converted each on its first comparison: about 760 fuel
+that no comparison paid for, so a sort of 200,000 ints put 8.8M to 9.1M
+fuel between polls. A default sort of 256 elements or more now converts
+its ints first, a unit for each, polling every 32 elements. The pass
+also charges a unit for each chunk it visits, so a long array of strings
+or doubles, which converts nothing, does not run its visits (about 26
+fuel each) between two polls.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 371 +++++++++++++++++++++++++++++++++++++++++-------------
- 1 file changed, 284 insertions(+), 87 deletions(-)
+ quickjs.c | 395 ++++++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 307 insertions(+), 88 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c98431b..c81b60f 100644
+index c98431b..df5ccde 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8705,8 +8705,19 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -260,13 +273,13 @@ index c98431b..c81b60f 100644
 +                            goto exception;
 +                        goto done;
 +                    }
-                 }
++                }
 +                if (end == count) {
 +                    js_interrupt_debit_small(ctx, (end - from) >> JS_POLL_VALUES_SHIFT);
 +                    if (js_poll_debited(ctx))
 +                        goto exception;
 +                    break;
-+                }
+                 }
 +                if (js_poll_interrupts_n(ctx, (end - from) / JS_POLL_VALUES_PER_UNIT))
 +                    goto exception;
              }
@@ -472,7 +485,7 @@ index c98431b..c81b60f 100644
      }
      if (cmp != 0)
          return cmp;
-@@ -44824,6 +44910,59 @@ exception:
+@@ -44824,13 +44910,69 @@ exception:
      return 0;
  }
  
@@ -529,10 +542,21 @@ index c98431b..c81b60f 100644
 +    return 0;
 +}
 +
++/* A default sort of at least this many elements makes the strings of its ints before it compares. */
++#define JS_POLL_SORT_PRECONVERT 256
++
  static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
  {
-@@ -44845,7 +44984,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+     struct array_sort_context asc = { ctx, 0, 0, argv[0] };
+     JSValue obj = JS_UNDEFINED;
+     ValueSlot *array = NULL;
+-    size_t array_size = 0, pos = 0, n = 0;
++    size_t array_size = 0, pos = 0, n = 0, k;
+     int64_t i, len, undefined_count = 0;
+     int present;
+ 
+@@ -44845,7 +44987,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
  
      /* XXX: should special case fast arrays */
      for (i = 0; i < len; i++) {
@@ -542,12 +566,31 @@ index c98431b..c81b60f 100644
              goto exception;
          if (pos >= array_size) {
              size_t new_size;
-@@ -44870,12 +45010,17 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -44870,12 +45013,36 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
          array[pos].pos = i;
          pos++;
      }
 -    rqsort(array, pos, sizeof(*array), js_array_cmp_generic, &asc);
 +    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + JS_POLL_TAIL(i) * JS_POLL_CHEAP_CHUNK_UNITS / JS_POLL_GENERIC_CHUNK);
++    /* An int's string, made on its first comparison, is about 760 fuel that no comparison pays for: a chunk at a time here,
++       one unit charged for each, and one for each chunk visited (an element that is not an int is about 26 fuel), so that
++       neither the strings nor the visits of a long array run between two polls. */
++    if (!asc.has_method && pos >= JS_POLL_SORT_PRECONVERT) {
++        int converted = 0;
++        for (k = 0; k < pos; k++) {
++            if (unlikely((k & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && k != 0) {
++                if (js_poll_interrupts_n(ctx, converted + 1))
++                    goto exception;
++                converted = 0;
++            }
++            if (JS_VALUE_GET_TAG(array[k].val) == JS_TAG_INT) {
++                if (!js_array_cmp_tostring(&asc, &array[k]))
++                    goto exception;
++                converted++;
++            }
++        }
++        js_interrupt_debit_small(ctx, converted + 1);
++    }
 +    rqsort(array, pos, sizeof(*array),
 +           asc.has_method ? js_array_cmp_method : js_array_cmp_default, &asc);
      if (asc.exception)
@@ -561,7 +604,7 @@ index c98431b..c81b60f 100644
          if (array[n].str)
              JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, array[n].str));
          if (array[n].pos == n) {
-@@ -44888,13 +45033,18 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -44888,13 +45055,18 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
          }
          n++;
      }
@@ -581,7 +624,7 @@ index c98431b..c81b60f 100644
              goto fail;
          if (JS_DeletePropertyInt64(ctx, obj, i, JS_PROP_THROW) < 0)
              goto fail;
-@@ -51100,6 +51250,29 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
+@@ -51100,6 +51272,29 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
  }
  
  /* 'pr' can be NULL */
@@ -611,7 +654,7 @@ index c98431b..c81b60f 100644
  static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
  {
      JSContext *ctx = s->ctx;
-@@ -51109,6 +51282,11 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
+@@ -51109,6 +51304,11 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
      if (js_check_stack_overflow(ctx->rt, 0)) {
          return JS_ThrowStackOverflow(ctx);
      }
@@ -623,7 +666,7 @@ index c98431b..c81b60f 100644
  
      if (pr) {
          pr->value = JS_UNDEFINED;
-@@ -51295,6 +51473,7 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
+@@ -51295,6 +51495,7 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
      JSValue val = JS_UNDEFINED;
  
      js_parse_init(ctx, s, buf, buf_len, filename, 1);
@@ -631,7 +674,7 @@ index c98431b..c81b60f 100644
      if (json_next_token(s))
          goto fail;
      val = json_parse_value(s, pr);
-@@ -51306,6 +51485,8 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
+@@ -51306,6 +51507,8 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
              goto fail;
          }
      }
@@ -640,7 +683,7 @@ index c98431b..c81b60f 100644
      return val;
   fail:
      JS_FreeValue(ctx, val);
-@@ -51431,10 +51612,24 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
+@@ -51431,10 +51634,24 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
      JSValue obj;
      const char *str;
      size_t len;
@@ -666,7 +709,7 @@ index c98431b..c81b60f 100644
      if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
          JSONParseRecord pr_s, *pr = &pr_s, *pr1;
          JSValue root;
-@@ -51686,7 +51881,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -51686,7 +51903,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                  goto exception;
              string_buffer_putc8(jsc->b, '[');
              for(i = 0; i < len; i++) {
@@ -675,7 +718,7 @@ index c98431b..c81b60f 100644
                      goto exception;
                  if (i > 0)
                      string_buffer_putc8(jsc->b, ',');
-@@ -60164,7 +60359,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
+@@ -60164,7 +60381,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
          }
      }
      for(i = 0; i < src_len; i++) {
@@ -685,7 +728,7 @@ index c98431b..c81b60f 100644
              goto fail;
          val = JS_GetPropertyUint32(ctx, src_obj, i);
          if (JS_IsException(val))
-@@ -60178,6 +60374,7 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
+@@ -60178,6 +60396,7 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
              goto fail;
          }
      }
@@ -693,6 +736,3 @@ index c98431b..c81b60f 100644
  done:
      JS_FreeValue(ctx, src_obj);
      return JS_UNDEFINED;
--- 
-2.56.0
-

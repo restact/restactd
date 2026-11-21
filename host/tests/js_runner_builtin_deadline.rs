@@ -202,7 +202,7 @@ fn hot(name: &str, body: &str) {
     hot_with_floor(name, body, MIN_FUEL_PER_TICK);
 }
 
-/// `hot`, with the floor a tick must cost: ADR-0173 D3 asks 500k fuel (50 fuel per unit) of loops that call a
+/// `hot`, with the floor a tick must cost: ADR-0182 D3 asks 500k fuel (50 fuel per unit) of loops that call a
 /// builtin on a tiny input, so a verb that does so cannot reach the tick cap before its fuel.
 fn hot_with_floor(name: &str, body: &str, floor: u64) {
     hot_checked(name, body, floor, true);
@@ -372,7 +372,7 @@ macro_rules! floor_only_cases {
     )*};
 }
 
-/// ADR-0173 D3's floor per tick (50 fuel per unit).
+/// ADR-0182 D3's floor per tick (50 fuel per unit).
 const D3_FLOOR: u64 = 500_000;
 
 // Loops that call a patched builtin on a tiny input: a charge taken for work not yet done would show here as a tick
@@ -406,6 +406,9 @@ floor_cases! {
     bigint_multiply_two_limbs_in_a_loop => "var a = 1n << 40n; for (;;) { a * a; }";
     bigint_to_string_binary_tiny_in_a_loop => "var a = 1n << 70n; for (;;) { a.toString(2); }";
     bigint_parse_hex_tiny_in_a_loop => "for (;;) { BigInt('0xffffffffffffffffff'); }";
+    // A hex text of one chunk or a few: the parse is charged by its digits, not left to the up-front charge for the text.
+    bigint_parse_hex_one_chunk_in_a_loop => "var t = '0x' + 'f'.repeat(2047); for (;;) { BigInt(t); }";
+    bigint_parse_hex_512_in_a_loop => "var t = '0x' + 'f'.repeat(512); for (;;) { BigInt(t); }";
     bigint_parse_digits_in_a_loop => "for (;;) { BigInt('123456789012345678901234567890'); }";
     bigint_to_string_two_limbs_in_a_loop => "var a = 1n << 70n; for (;;) { a.toString(); }";
     // Tiny texts: a charge for work not done would show here as a tick that costs too little fuel.
@@ -437,6 +440,8 @@ hot_cases! {
     // Its cheapest comparisons (a reversed run, 47 fuel each) tick at 497k fuel, a hair under the 500k D3 asks of tiny calls.
     sort_of_100k_numbers => "var a = []; for (var i = 0; i < 100000; i++) { a.push((i * 7919) % 100003); } for (;;) { a.sort(); a.reverse(); }";
     sort_write_back_in_a_loop => "var a = []; for (var i = 0; i < 200000; i++) a.push((i * 7919) % 200003); for (;;) { a.sort(); a.reverse(); }";
+    // The pass that makes the ints' strings visits every element: one that is not an int is charged for the visit too.
+    sort_of_200k_strings_with_no_ints => "var a = new Array(200000).fill('x'); for (;;) { a.sort(); }";
     fast_slice_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i); for (;;) { a.slice(); }";
     sort_undefined_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(undefined); for (;;) { a.sort(); }";
     sort_trailing_delete_in_a_loop => "for (;;) { Array.prototype.sort.call({ length: 1000000, 0: 'a' }); }";
@@ -799,7 +804,7 @@ fn the_tick_cap_environment_reaches_the_runner() {
     assert!(r.answer.contains("cpu-budget"), "a 3-tick cap must end an empty loop with cpu-budget, got: {}", r.answer);
 }
 
-// Builtins the sweep found beyond the named ones (ADR-0173 D3): a native loop with no poll of its own, one call or a loop of
+// Builtins the sweep found beyond the named ones (ADR-0182 D3): a native loop with no poll of its own, one call or a loop of
 // calls. A one-call body runs until the fuel safety net through `for (;;)` so a call that returns cannot end the run early.
 hot_cases! {
     // A virtual iterator (an array iterator over an array-like of 2**53-1 items) walked by a native consumer.
@@ -941,14 +946,66 @@ hot_cases! {
     iterator_sum_precise_holey_fast_array => "for (;;) { var a = []; a.length = 2 ** 32 - 1; Math.sumPrecise(a.keys()); }";
     set_is_disjoint_from_holey_fast_array_keys => "var a = []; a.length = 2 ** 32 - 1; var o = { size: 1, has() { return false; }, keys() { return a.keys(); } }; for (;;) { new Set(['x', 'y']).isDisjointFrom(o); }";
     iterator_includes_typed_array => "var u = new Uint8Array(1 << 22); for (;;) { u.values().includes(1); }";
+    // An iterator over a wide string frees the one-character string each step made; with the arenas of that size class at
+    // some fill levels every step rebuilt an arena. The strings kept grow by one a call, so the fill level sweeps.
+    set_of_wide_string_over_a_growing_heap => "var keep = new Array(512), n = 0, s = '\\u0100'.repeat(1 << 12); for (;;) { keep[n] = String.fromCharCode(256 + n); n++; new Set(s); }";
     iterator_includes_string => "var s = 'a'.repeat(1 << 22); for (;;) { s[Symbol.iterator]().includes('b'); }";
     iterator_includes_fast_array => "var a = new Array(1 << 16).fill(0); for (;;) { a.values().includes(1); }";
     iterator_sum_precise_typed_array => "var u = new Uint8Array(1 << 22); for (;;) { Math.sumPrecise(u.values()); }";
 }
 
+// Native consumers of a built-in iterator weigh what each step makes and stores, not only the step: a collected value, an
+// entries pair, a native adder (102 items a call, so that the fixed cost of a call is in the gap).
+hot_cases! {
+    iterator_from_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { Array.from(s); }";
+    iterator_spread_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { [...s]; }";
+    iterator_to_array_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { s[Symbol.iterator]().toArray(); }";
+    aggregate_error_of_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { new AggregateError(s); }";
+    typed_array_of_wide_string_iterable_in_a_loop => "var o = { [Symbol.iterator]: function () { return '\\u0100'.repeat(102)[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
+    iterator_from_map_entries_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { Array.from(m.entries()); }";
+    iterator_spread_map_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { [...m]; }";
+    iterator_spread_array_entries_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { [...a.entries()]; }";
+    set_of_array_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { new Set(a); }";
+    map_of_pairs_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); for (;;) { new Map(p); }";
+    map_of_map_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { new Map(m); }";
+    object_from_entries_of_map_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { Object.fromEntries(m); }";
+    object_from_entries_of_pairs_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); for (;;) { Object.fromEntries(p); }";
+    weak_set_of_objects_in_a_loop => "var o = []; for (var j = 0; j < 102; j++) o.push({}); for (;;) { new WeakSet(o); }";
+    map_group_by_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { Map.groupBy(a, function (x) { return x & 7; }); }";
+    object_group_by_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { Object.groupBy(a, function (x) { return x & 7; }); }";
+    object_group_by_distinct_keys_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { Object.groupBy(a, function (x) { return x; }); }";
+    // Small integer keys hashed into a few buckets, so the n-th insert walked a chain as long as the map.
+    map_set_of_small_integers_in_a_loop => "for (;;) { var m = new Map(); for (var i = 0; i < 2000; i++) m.set(i, i); }";
+    set_of_3000_integers_in_a_loop => "var a = []; for (var j = 0; j < 3000; j++) a.push(j); for (;;) { new Set(a); }";
+    // The fast path of a spread and the array-like path of Array.from have no iterator step to poll.
+    spread_of_a_fast_array_in_a_loop => "var a = new Array(1 << 16).fill(0); for (;;) { [...a]; }";
+    array_from_arraylike_in_a_loop => "for (;;) { Array.from({ length: 1 << 16 }); }";
+    array_from_arraylike_mapped_in_a_loop => "for (;;) { Array.from({ length: 1 << 16 }, function (x, i) { return i; }); }";
+}
+
 // The loop over the collected results of a global replace, with a replacement that has no `$` token.
 hot_cases! {
     regexp_replace_global_plain_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/a/g, 'c'); }";
+    // Each call finds the heap in another layout, so the small-block arenas of the substitution array fill and empty at every
+    // phase within one run.
+    regexp_replace_global_over_a_growing_heap => "var keep = new Array(1024), n = 0, s = 'ab'.repeat(3000); for (;;) { keep[n++] = []; keep[n++] = []; s.replace(/a/g, 'c'); }";
+    regexp_replace_global_function_over_a_growing_heap => "var keep = new Array(1024), n = 0, s = 'ab'.repeat(3000); for (;;) { keep[n++] = []; keep[n++] = []; s.replace(/a/g, function () { return 'c'; }); }";
+}
+
+// The captures of a result: a loop of its own in replace and in split, as long as the result's `length`, and each one built
+// by exec. A custom `exec` sets that length; a regexp with many groups makes it long.
+hot_cases! {
+    regexp_replace_custom_exec_long_result => "var k = 0, re = /a/g; re.exec = function () { return k++ % 2 ? null : { length: 30000, 0: 'a', index: 0 }; }; for (;;) { 'a'.replace(re, 'c'); }";
+    regexp_split_custom_exec_long_result => "var h = 0; RegExp.prototype.exec = function () { if (h++ % 2) return null; this.lastIndex = 1; return { length: 30000, index: 0 }; }; for (;;) { 'ab'.split(/x/); }";
+    regexp_replace_global_two_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(a)(x)?/g, '$1c'); }";
+    regexp_replace_global_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/g, '$1c'); }";
+    regexp_replace_global_named_group_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(?<n>a)/g, '$<n>c'); }";
+    regexp_replace_global_forty_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = new RegExp('(a)' + '(x)?'.repeat(39), 'g'); for (;;) { s.replace(re, function () { return 'c'; }); }";
+    regexp_replace_global_ten_named_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = /(?<a>a)(?<b>x)?(?<c>x)?(?<d>x)?(?<e>x)?(?<f>x)?(?<g>x)?(?<h>x)?(?<i>x)?(?<j>x)?/g; for (;;) { s.replace(re, function () { return 'c'; }); }";
+    regexp_split_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.split(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/); }";
+    // With the d flag each capture also builds its [start, end] array (and a named one its indices.groups property).
+    regexp_exec_indices_two_groups_in_a_loop => "var s = 'ab'.repeat(3000), re = /(a)(b)/dg; for (;;) { re.lastIndex = 0; while (re.exec(s) !== null) {} }";
+    regexp_exec_indices_named_groups_in_a_loop => "var s = 'a'.repeat(512), re = new RegExp(Array.from({ length: 64 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'dg'); for (;;) { re.lastIndex = 0; while (re.exec(s) !== null) {} }";
 }
 
 // A pattern of thousands of back-references to a capture of 33 to 64 bytes: each that matches is a step. (A capture of 32
@@ -974,7 +1031,7 @@ hot_cases! {
 }
 
 // Tiny inputs in a loop to the builtins the sweep patched: a charge for work not done would show here as a tick that costs
-// too little fuel (ADR-0173 D3's floor).
+// too little fuel (ADR-0182 D3's floor).
 floor_cases! {
     for_of_tiny_in_a_loop => "var a = [1, 2, 3]; for (;;) { for (var x of a) {} }";
     typedarray_indexof_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.indexOf(1); }";

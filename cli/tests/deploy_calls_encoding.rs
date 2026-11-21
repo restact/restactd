@@ -22,7 +22,10 @@ async fn host() -> MockHost {
 }
 
 async fn raw_query(extra: &[&str]) -> String {
-    let dir = std::env::temp_dir().join(format!("restact-calls-enc-{}", std::process::id()));
+    // One directory per call: the tests in this file run as threads of one process.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("restact-calls-enc-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("v.js");

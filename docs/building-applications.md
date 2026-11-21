@@ -67,7 +67,7 @@ fn main() -> std::process::ExitCode {
 `RESTACT_DATA_DIR` / `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies
 your `HostBuilder`, bootstraps, and serves. The stock binary calls `restactd::cli::main()`, which
 parses the command line: `--help`, `--version` and the `healthcheck`, `checkpoint`, `restore`, `reown`,
-`audit ancestry` and `token mint` subcommands run to completion without starting a server, and with
+`audit ancestry`, `identity-key create` and `token mint` subcommands run to completion without starting a server, and with
 no subcommand it calls `restactd::run_default()`. `cli::main()` returns `anyhow::Result<ExitCode>`.
 `run_default()` is `run(configure_host())` with the default extension set, and both it and `run` return
 `Result<(), restactd::BootError>`. The host never ends the process itself: a boot refusal (a bad
@@ -103,8 +103,8 @@ plain `HostBuilder::new()` never mounts it and `GET /`/`GET /index.html`/etc. ar
 custom-route territory for your own `register_route` calls.
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
-the same registrations the parent did). Reading env vars to decide what to register is fine (the
-worker inherits them); registering based on a random seed or wall-clock is not.
+the same registrations the parent did). The worker receives only an allowlisted environment, so decide what to
+register from code or from allowlisted variables, and never from a random seed or the wall-clock.
 
 Uploaded Wasm components are compiled in a child process, and the child is your binary re-executed with
 `RESTACT_COMPILE_CHILD` set. So `main` must call `restactd::run` before it writes anything to stdout. A binary that
@@ -153,8 +153,10 @@ identical capability cores so native and wasm behavior match:
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
 | `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
-| `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity |
-| `principal()` / `invoker()` / `actor()` | the full principal; the frame's originator, set only when the spec sets `invoker_grant`; the delegation actor id, or none when no delegation applies |
+| `subject()` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | the run-as-caller identity, as an uploaded verb of the same owner reads it: `subject()` is the caller's pairwise identifier over the native verb's own owner, and `invoker()` the frame's originator in the same form (none unless the spec sets `invoker_grant`). Both return `Result<Option<String>, InvocationError>`; a host with no identity key fails the invocation with `internal` even if the handler ignores the error, and once it has, the frame's later writes, publishes and composes are refused with the same error and `block_on` returns `None`. `claim` passes only operator-listed names, and `actor` reads `delegated` under a delegation. All of them read real values when the operator discloses real identities. Whatever a native verb returns reaches every verb that may compose it, so these are the values it can safely return |
+| `is_anonymous` / `roles` / `scopes` / `groups` | the caller's credential, as an uploaded verb reads it |
+| `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the real identity, for server-side use only (audit, credential lookup, the embedder's own records). The value must never reach a verb an untrusted party wrote: not the native verb's output, a property such a verb may read, an event, or a composed input. `header()` is raw, so an identity-bearing header (`Authorization`, a trusted identity header) falls under the same rule |
+| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property, under the same checks as `set`/`set_at`; the way to name the caller for a `prop:` matcher without reading the subject. On a pairwise host it is refused `forbidden` unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |

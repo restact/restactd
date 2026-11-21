@@ -130,7 +130,7 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
     }
     // Fetch the code blob BEFORE the write: once the record says `to`, a failure here would
     // leave the store and a registry disagreeing.
-    let blob = match store.get_blob(&rec.sha256) {
+    let blob = match crate::store::read_blob(store, &rec.sha256, crate::store::BlobClass::Component) {
         Ok(Some(b)) => b,
         Ok(None) => return RecordMove::Refused(DeployError::Io("code blob missing".into())),
         Err(e) => return RecordMove::Refused(DeployError::Io(format!("could not read the code blob: {e}"))),

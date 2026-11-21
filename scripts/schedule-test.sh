@@ -531,12 +531,13 @@ publisher_check "publisher-isolation"
 
 # ---------------------------------------------------------------------------
 # restact#1044: a slow target of one owner must not delay another owner's firings. Alice registers four
-# schedules whose target busy-waits 3 s; bob registers one fast schedule. With firings awaited one at a time a
-# sweep takes 12 s+ and bob fires at most once in it; with the per-owner-fair pool bob keeps his own 1 s cadence.
-# Bob's firings are counted on an object he owns. Alice's wall limit is lifted so the busy-wait is not cut short.
+# schedules whose target busy-waits 3 s and counts its completions; bob registers one fast schedule. The cell
+# compares the two counts, not bob's against the clock, so a slow disk, which slows both, does not fail it: a fair
+# pool gives bob about 3 firings per alice completion, firings awaited one at a time at most 0.5 (restactd#1706).
+# Alice's wall limit is lifted so the busy-wait is not cut short.
 fairness_check() {
-  local p="$1" i n=0 t0 t1 BUSY
-  BUSY='function invoke(i){ obj.set("n", "1"); var e = Date.now() + 3000; while (Date.now() < e) {} return "slow"; }'
+  local p="$1" i r a=0 b=0 t0 BUSY
+  BUSY='function invoke(i){ var n = Number(obj.get("n")||"0")+1; obj.set("n", String(n)); var e = Date.now() + 3000; while (Date.now() < e) {} return "slow"; }'
   code "[$p] deploy slow:wait (alice, busy-waits 3 s)" 201 -X POST -H 'Content-Type: text/javascript' -H "$AH" \
     --data-binary "$BUSY" "$B/v1/modules?verb=slow:wait&kind=action&lang=text/javascript&wall_ms=30000&fuel=100000000000"
   code "[$p] deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
@@ -545,27 +546,28 @@ fairness_check() {
     code "[$p] alice registers slow schedule $i" 201 -X POST -H "$JA" -H "$AH" -d '{"target":"slow:wait","intervalSeconds":1}' "$B/v1/schedules"
   done
   code "[$p] bob registers a fast schedule" 201 -X POST -H "$JA" -H "$BH" -d '{"target":"bnpc:tick","intervalSeconds":1}' "$B/v1/schedules"
+  # Wait for two alice completions (the control: her targets ran to their end), then read bob's count.
   t0=$(date +%s)
   while :; do
-    n="$(curl -gs -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; n="${n:-0}"
-    [ "$n" -ge 3 ] && break
-    [ $(( $(date +%s) - t0 )) -ge 9 ] && break
+    a="$(curl -gs -m 20 -H "$AH" "$B/v1/slow" | sed -n 's/.*"n":"\([0-9]*\)".*/\1/p')"; a="${a:-0}"
+    b="$(curl -gs -m 20 -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; b="${b:-0}"
+    [ "$a" -ge 2 ] && break
+    [ $(( $(date +%s) - t0 )) -ge 60 ] && break
     sleep 0.25
   done
-  t1=$(( $(date +%s) - t0 ))
-  [ "$n" -ge 3 ] && ok "[$p] bob's schedule fired $n times in ${t1}s while alice's targets ran 3 s each" \
-    || bad "[$p] bob's schedule fired only $n times in ${t1}s: alice's slow targets delayed another owner's firings"
-  # The control: alice's slow firing itself completed (the busy-wait ran to its end and wrote), so bob was not
-  # fast merely because alice's targets never ran.
-  local a=0
-  t0=$(date +%s)
-  while :; do
-    a="$(curl -gs -H "$AH" "$B/v1/slow" | sed -n 's/.*"n":"\([0-9]*\)".*/\1/p')"; a="${a:-0}"
-    [ "$a" -ge 1 ] && break
-    [ $(( $(date +%s) - t0 )) -ge 15 ] && break
+  # A failed read counts as 0; bob's count only grows, so a re-read cannot rescue a starved host.
+  for i in 1 2; do
+    [ $(( 2 * b )) -ge $(( 3 * a )) ] && break
     sleep 0.5
+    r="$(curl -gs -m 20 -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; [ "${r:-0}" -gt "$b" ] && b="$r"
   done
-  [ "$a" -ge 1 ] && ok "[$p] alice's slow firing completed (n=$a)" || bad "[$p] alice's slow firing never completed: the cell proved nothing"
+  if [ "$a" -lt 2 ]; then
+    bad "[$p] alice's slow firing completed $a times in 60 s: the cell proved nothing"
+  elif [ $(( 2 * b )) -ge $(( 3 * a )) ]; then
+    ok "[$p] bob's schedule fired $b times while alice's slow firings completed $a"
+  else
+    bad "[$p] bob's schedule fired only $b times while alice's slow firings completed $a (wanted >= $(( (3 * a + 1) / 2 ))): alice's slow targets delayed another owner's firings"
+  fi
 }
 if command -v openssl >/dev/null 2>&1; then
   say "restact#1044: one owner's slow schedule targets do not delay another owner's (in-process)"
@@ -613,7 +615,11 @@ outcome_check() {
   case "$V" in *SECRET-BOOM-TEXT*) bad "[$p] the guest's message text is in the schedule record: $V";; *) ok "[$p] the guest's message text is not in the record";; esac
   # Counting streak: keeps climbing while the target keeps failing.
   local N1 N2; N1="$(jfield "$V" "v['consecutiveFailures']")"
-  sleep 3; V="$(curl -gs "$B/v1/schedules/$ID")"; N2="$(jfield "$V" "v['consecutiveFailures']")"
+  # Poll rather than sleep: a 1 s schedule's next failed firing can take longer than its interval to record under load.
+  N2=""; for i in $(seq 1 60); do
+    sleep 0.25; V="$(curl -gs "$B/v1/schedules/$ID")"; N2="$(jfield "$V" "v['consecutiveFailures']")"
+    [ -n "$N1" ] && [ -n "$N2" ] && [ "$N2" -gt "$N1" ] && [ "$N2" -ge 2 ] && break
+  done
   [ -n "$N1" ] && [ -n "$N2" ] && [ "$N2" -gt "$N1" ] && [ "$N2" -ge 2 ] && ok "[$p] consecutiveFailures counts up ($N1 -> $N2)" \
     || bad "[$p] consecutiveFailures did not climb ($N1 -> $N2): $V"
   local LF NF; LF="$(jfield "$V" "v['lastFiredAt']")"; NF="$(jfield "$V" "v['nextFireAt']")"

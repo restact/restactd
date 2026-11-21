@@ -1878,9 +1878,21 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
                      &rt->arena_state.free_arena_list[block_size_idx]);
         ar->n_used_blocks--;
         if (unlikely(ar->n_used_blocks == 0)) {
-            list_del(&ar->link);
-            list_del(&ar->free_link);
-            rt->mf.js_free(rt->malloc_state.opaque, ar);
+            /* A class keeps one empty arena, the last of its free list (the last one used): a block allocated and
+               freed in a loop would otherwise build a 4 KiB arena and release it on every pass. A second empty
+               arena is released. */
+            struct list_head *head = &rt->arena_state.free_arena_list[block_size_idx];
+            JSArena *last = list_entry(head->prev, JSArena, free_link);
+            if (last == ar) {
+                /* already the last */
+            } else if (last->n_used_blocks == 0) {
+                list_del(&ar->link);
+                list_del(&ar->free_link);
+                rt->mf.js_free(rt->malloc_state.opaque, ar);
+            } else {
+                list_del(&ar->free_link);
+                list_add_tail(&ar->free_link, head);
+            }
         }
     }
 }
@@ -1971,8 +1983,8 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
     return arena_calloc_large(rt, n);
 }
 
-/* free any arenas still mapped at runtime teardown (normally none: empty
-   arenas are released eagerly as their last block is freed) */
+/* free any arenas still mapped at runtime teardown (normally each class's
+   empty one) */
 static void js_arena_free_all(JSRuntime *rt)
 {
     JSArenaState *s = &rt->arena_state;
@@ -8942,6 +8954,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
 #define JS_POLL_CANDIDATE_UNITS    1 /* string search by first character: a position where it matches and the rest is compared */
 #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
+#define JS_POLL_REPLACE_UNITS      8 /* global replace: one result of the loop that builds the output, its release apart (a function replacer is the dearest) */
+#define JS_POLL_CAPTURE_UNITS      3 /* one capture of a regexp result: built by exec (about 1,200 fuel), then read and stored by replace or split (600 to 2,000) */
+#define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
+#define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
+#define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
+#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
 #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
 #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
@@ -8950,7 +8968,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_BIGINT_ROW         2 /* the fixed part of one row, quotient limb or digit group, in limb steps */
 #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
 #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
-#define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (about 40 fuel each) */
+#define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit is about 290 fuel) */
 #define JS_POLL_NORMALIZE_UNITS   24 /* the call itself: its allocations and the conversions around it, about 8k fuel */
 #define JS_POLL_UTF32_CHUNK     2048 /* characters converted to or from UTF-32 per poll; a power of 2 */
 #define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
@@ -8959,6 +8977,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
 #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
 #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+#define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
+#define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
+#define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
 #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
 #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
 #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
@@ -13987,6 +14008,31 @@ static const js_limb_t js_pow_dec[JS_LIMB_DIGITS + 1] = {
     1000000000U,
 };
 
+/* The digits [from, to) of a power-of-two radix text into `r`, in a function of its own so that the loop a short text
+   runs is the one QuickJS has. */
+static no_inline void js_bigint_pow2_digits(JSBigInt *r, const char *p, int n_digits, int from, int to,
+                                            int log2_radix, int radix)
+{
+    unsigned int bit_pos, shift, pos;
+    js_limb_t c;
+    int i;
+
+    (void)radix; /* read only by the assert */
+    for(i = from; i < to; i++) {
+        c = js_to_digit(p[n_digits - 1 - i]);
+        assert(c < radix);
+        bit_pos = i * log2_radix;
+        shift = bit_pos & (JS_LIMB_BITS - 1);
+        pos = bit_pos / JS_LIMB_BITS;
+        r->tab[pos] |= c << shift;
+        /* if log2_radix does not divide JS_LIMB_BITS, needed an
+           additional op */
+        if (shift + log2_radix > JS_LIMB_BITS) {
+            r->tab[pos + 1] |= c >> (JS_LIMB_BITS - shift);
+        }
+    }
+}
+
 /* syntax: [-]digits in base radix. Return NULL if memory error. radix
    = 10, 2, 8 or 16. */
 static JSBigInt *js_bigint_from_string(JSContext *ctx,
@@ -14060,27 +14106,15 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
             r->tab[len++] = 0;
         r->len = len;
     } else {
-        unsigned int bit_pos, shift, pos;
-
         /* power of two base: no multiplication is needed */
         r->len = n_limbs;
         memset(r->tab, 0, sizeof(r->tab[0]) * n_limbs);
         for(i = 0; i < n_digits; ) {
-            int start = i, end = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
-            for(; i < end; i++) {
-                c = js_to_digit(p[n_digits - 1 - i]);
-                assert(c < radix);
-                bit_pos = i * log2_radix;
-                shift = bit_pos & (JS_LIMB_BITS - 1);
-                pos = bit_pos / JS_LIMB_BITS;
-                r->tab[pos] |= c << shift;
-                /* if log2_radix does not divide JS_LIMB_BITS, needed an
-                   additional op */
-                if (shift + log2_radix > JS_LIMB_BITS) {
-                    r->tab[pos + 1] |= c >> (JS_LIMB_BITS - shift);
-                }
-            }
-            if (js_poll_interrupts_n(ctx, (end - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
+            int start = i;
+            i = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
+            js_bigint_pow2_digits(r, p, n_digits, start, i, log2_radix, radix);
+            /* the last chunk of under 64 digits (about 4,700 fuel) is covered by JS_StringToBigInt's charge for the text */
+            if ((i < n_digits || i - start >= 64) && js_poll_interrupts_n(ctx, (i - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
                 goto interrupted;
         }
     }
@@ -15697,8 +15731,10 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
     JS_FreeValue(ctx, val);
     if (!str)
         return JS_EXCEPTION;
-    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else */
-    if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
+    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else.
+       The count fits an int (a string is under 2^30 characters, so its UTF-8 is under 3 * 2^30 bytes and len >> 3
+       under 2^29), so the unclamped debit is safe. */
+    if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
         JS_FreeCString(ctx, str);
         return JS_EXCEPTION;
     }
@@ -18034,6 +18070,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
             goto general_case;
         /* Handle fast arrays explicitly */
         for (i = 0; i < count32; i++) {
+            /* a fast array is as long as the heap lets it be, and each element is defined here, not iterated */
+            if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
+                js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_COLLECT_UNITS))
+                goto exception;
             if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++,
                                              js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
                 goto exception;
@@ -18049,6 +18089,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                 /* value is JS_UNDEFINED */
                 break;
             }
+            js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
             if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++, value, JS_PROP_C_W_E) < 0)
                 goto exception;
         }
@@ -42344,6 +42385,7 @@ static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
             goto exception;
         if (done)
             break; // v is JS_UNDEFINED
+        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
 
         args[0] = v;
         args[1] = js_int64(idx);
@@ -42753,6 +42795,7 @@ static JSValue js_object_fromEntries(JSContext *ctx, JSValueConst this_val,
             goto fail;
         if (done)
             break;
+        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
 
         key = JS_UNDEFINED;
         value = JS_UNDEFINED;
@@ -43384,6 +43427,7 @@ static JSValue iterator_to_array(JSContext *ctx, JSValueConst items)
             goto exception_close;
         if (done)
             break;
+        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
         if (JS_DefinePropertyValueInt64(ctx, r, k, v,
                                         JS_PROP_C_W_E | JS_PROP_THROW) < 0)
             goto exception_close;
@@ -43812,6 +43856,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
                 if (JS_IsException(v))
                     goto exception_close;
             }
+            js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
             if (JS_DefinePropertyValueInt64(ctx, r, k, v,
                                             JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                 goto exception_close;
@@ -43833,6 +43878,10 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
         if (JS_IsException(r))
             goto exception;
         for(k = 0; k < len; k++) {
+            /* an array-like is as long as its length says, which nothing bounds */
+            if (unlikely((k & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && k != 0 &&
+                js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_VIRTUAL_STEP_UNITS))
+                goto exception;
             v = JS_GetPropertyInt64(ctx, arrayLike, k);
             if (JS_IsException(v))
                 goto exception;
@@ -45557,13 +45606,16 @@ exception:
     return 0;
 }
 
+/* A default sort of at least this many elements makes the strings of its ints before it compares. */
+#define JS_POLL_SORT_PRECONVERT 256
+
 static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
     struct array_sort_context asc = { ctx, 0, 0, argv[0] };
     JSValue obj = JS_UNDEFINED;
     ValueSlot *array = NULL;
-    size_t array_size = 0, pos = 0, n = 0;
+    size_t array_size = 0, pos = 0, n = 0, k;
     int64_t i, len, undefined_count = 0;
     int present;
 
@@ -45605,6 +45657,25 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
         pos++;
     }
     js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + JS_POLL_TAIL(i) * JS_POLL_CHEAP_CHUNK_UNITS / JS_POLL_GENERIC_CHUNK);
+    /* An int's string, made on its first comparison, is about 760 fuel that no comparison pays for: a chunk at a time here,
+       one unit charged for each, and one for each chunk visited (an element that is not an int is about 26 fuel), so that
+       neither the strings nor the visits of a long array run between two polls. */
+    if (!asc.has_method && pos >= JS_POLL_SORT_PRECONVERT) {
+        int converted = 0;
+        for (k = 0; k < pos; k++) {
+            if (unlikely((k & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && k != 0) {
+                if (js_poll_interrupts_n(ctx, converted + 1))
+                    goto exception;
+                converted = 0;
+            }
+            if (JS_VALUE_GET_TAG(array[k].val) == JS_TAG_INT) {
+                if (!js_array_cmp_tostring(&asc, &array[k]))
+                    goto exception;
+                converted++;
+            }
+        }
+        js_interrupt_debit_small(ctx, converted + 1);
+    }
     rqsort(array, pos, sizeof(*array),
            asc.has_method ? js_array_cmp_method : js_array_cmp_default, &asc);
     if (asc.exception)
@@ -45853,6 +45924,7 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
         } else {
             JSValueConst args[2];
             JSValue num;
+            js_interrupt_debit_small(ctx, JS_POLL_PAIR_UNITS);
             num = js_uint32(idx);
             args[0] = num;
             args[1] = val;
@@ -46698,6 +46770,7 @@ static JSValue js_iterator_proto_toArray(JSContext *ctx, JSValueConst this_val,
             goto exception;
         if (done)
             break;
+        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
         if (JS_DefinePropertyValueInt64(ctx, result, idx, item,
                                         JS_PROP_C_W_E | JS_PROP_THROW) < 0)
             goto exception;
@@ -51237,7 +51310,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     }
     if (rc == 1) {
         /* the result and its captures, built for each match */
-        if (js_poll_small(ctx, JS_POLL_CALL_UNITS))
+        if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (capture_count - 1) * JS_POLL_CAPTURE_UNITS +
+                          ((re_flags & LRE_FLAG_INDICES) ? capture_count * JS_POLL_INDICES_UNITS : 0)))
             goto fail;
     }
     if (rc != 1) {
@@ -51308,6 +51382,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                     group_name = JS_NewAtom(ctx, group_name_ptr);
                     if (group_name == JS_ATOM_NULL)
                         goto fail;
+                    js_interrupt_debit_small(ctx, JS_POLL_NAMED_UNITS +
+                                             ((re_flags & LRE_FLAG_INDICES) ? JS_POLL_NAMED_INDICES_UNITS : 0));
                 }
                 group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
             }
@@ -51960,7 +52036,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
         JSValue result;
         /* the results are as many as the matches; a replacement with no token charges nothing of its own */
         if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
-            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_MATCH_UNITS))
+            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_REPLACE_UNITS))
             goto exception;
         result = results->arr[j];
         if (js_get_length32(ctx, &nCaptures, result) < 0)
@@ -51986,6 +52062,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             goto exception;
         for(n = 1; n < nCaptures; n++) {
             JSValue capN;
+            /* a custom exec sets the length of its result, so the loop is as long as the script wants */
+            if ((n & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+                js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_CAPTURE_UNITS))
+                goto exception;
             capN = JS_GetPropertyInt64(ctx, result, n);
             if (JS_IsException(capN))
                 goto exception;
@@ -51998,6 +52078,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
                                             JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                 goto exception;
         }
+        js_interrupt_debit_small(ctx, ((n - 1) & (JS_POLL_GENERIC_CHUNK - 1)) * JS_POLL_CAPTURE_UNITS); /* since the last poll */
         JS_FreeValue(ctx, namedCaptures);
         namedCaptures = JS_GetProperty(ctx, result, JS_ATOM_groups);
         if (JS_IsException(namedCaptures))
@@ -52042,6 +52123,14 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
         }
     }
+    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released at a weight per result, not per capture */
+    for(j = 0; results->len > 0; j++) {
+        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
+            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))
+            goto exception;
+        JS_FreeValue(ctx, results->arr[--results->len]); /* from the end, as value_buffer_free does */
+    }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_RELEASE_UNITS);
     string_buffer_concat(b, sp, nextSourcePosition, sp->len);
     res = string_buffer_end(b);
     goto done1;
@@ -52214,6 +52303,10 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
                 if (js_get_length64(ctx, &numberOfCaptures, z))
                     goto exception;
                 for(i = 1; i < numberOfCaptures; i++) {
+                    /* a custom exec sets the length of its result, so the loop is as long as the script wants */
+                    if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+                        js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_CAPTURE_UNITS))
+                        goto exception;
                     sub = JS_GetPropertyInt64(ctx, z, i);
                     if (JS_IsException(sub))
                         goto exception;
@@ -52227,6 +52320,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
                     if (lengthA == lim)
                         goto done;
                 }
+                js_interrupt_debit_small(ctx, ((i - 1) & (JS_POLL_GENERIC_CHUNK - 1)) * JS_POLL_CAPTURE_UNITS); /* since the last poll */
                 q = p;
             }
         }
@@ -54872,6 +54966,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
                 goto fail;
             if (done)
                 break;
+            /* the adder is a native function unless a script replaced it, and a native call polls nothing */
+            js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
             if (is_set) {
                 ret = JS_Call(ctx, adder, obj, 1, vc(&item));
                 if (JS_IsException(ret)) {
@@ -54995,6 +55091,8 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
     hash_float64:
         u.d = d;
         h = (u.u32[0] ^ u.u32[1]) * 3163;
+        /* a small integer differs only in the high bits of its double, and the table is indexed by the low ones */
+        h ^= h >> 16;
         tag = JS_TAG_FLOAT64;
         break;
     default:
@@ -55504,6 +55602,7 @@ static JSValue js_map_groupBy(JSContext *ctx, JSValueConst this_val,
             goto exception;
         if (done)
             break; // v is JS_UNDEFINED
+        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
 
         args[0] = v;
         args[1] = js_int64(idx);
@@ -55729,6 +55828,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
         if (it->kind == JS_ITERATOR_KIND_VALUE) {
             return js_dup(args[1]);
         } else {
+            js_interrupt_debit_small(ctx, JS_POLL_PAIR_UNITS);
             return js_create_array(ctx, 2, args);
         }
     }
@@ -63569,6 +63669,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
             goto fail;
         if (done)
             break;
+        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
         if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
             goto fail;
         k++;

@@ -129,10 +129,11 @@ impl World {
             inner.set_source_validate_wall_ms(ms);
         }
         let exec: Arc<dyn crate::executors::Executor> = match process_dir {
-            Some(d) => Arc::new(
-                crate::process_exec::ProcessExecutor::new(inner, Some(d.to_str().expect("utf8").to_string()))
-                    .expect("process executor"),
-            ),
+            Some(d) => {
+                let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(d.to_str().expect("utf8").to_string())).expect("process executor");
+                pe.set_confinement(None);
+                Arc::new(pe)
+            }
             None => Arc::new(inner),
         };
         let st = crate::tests::http_tests::mk_state(exec, None, Default::default());

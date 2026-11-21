@@ -35,6 +35,8 @@ RESTACT_BIND=127.0.0.1:9180 restactd   # or pick another port
 
 Stop an old restactd by the port it listens on. Matching by process name also kills hosts you did not mean to stop.
 
+A host running with `RESTACT_ISOLATION=process` is non-dumpable on Linux, so `lsof`, `ss -p` and `fuser` cannot show its pid even though the port is held. Stop it by the pid your supervisor or shell recorded when it started it. Where you have a checkout and a filesystem host, `RESTACT_DATA_DIR=<dir> make kill` (with `RESTACT_BIND` set if the port is not 8080) reads the pid from the data directory's lock and signals it only if the kernel shows that pid holding the lock; a PostgreSQL host has no such lock, so only the recorded pid works. `RESTACT_PARENT_DUMPABLE=1` makes the process visible again, and also lets gdb, perf and core dumps work on it and its workers. Leave it off in production: it lets an escaped worker read the parent's environment and memory.
+
 ### Refuses to start on a non-loopback address
 
 ```text
@@ -71,11 +73,49 @@ Start the host on a new, empty data directory, or restore a snapshot written by 
 fatal: data directory /data is in use (restactd server, pid 812, since 1792512000)
 ```
 
-Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or point this host at its own directory. Under Docker, Kubernetes or systemd a restart policy retries until the old process has exited. A host killed with `SIGKILL` under `RESTACT_ISOLATION=process` leaves its workers holding the lock until they finish. See [Filesystem](storage.md#filesystem).
+Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or point this host at its own directory. Under Docker, Kubernetes or systemd a restart policy retries until the old process has exited. A host killed with `SIGKILL` under `RESTACT_ISOLATION=process` takes its workers with it on Linux, so the directory is free again within seconds. See [Filesystem](storage.md#filesystem).
 
 If the lock file itself cannot be opened (wrong permissions, or a directory or symlink where the file should be), the host exits 1 with `fatal: cannot open RESTACT_DATA_DIR=<dir>`. It does not serve unlocked. Only a filesystem whose `flock` fails makes the host warn that the lock is not held, and then serve; under `RESTACT_ISOLATION=process` the cross-process lock probe refuses that filesystem and the host exits 1.
 
 A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, because an earlier `restactd restore` did not finish. Run `restactd restore --from <source>`, with the snapshot directory the interrupted restore used, to complete or roll it back. The refusal message names that directory.
+
+### Refuses to start over the identity key
+
+Pairwise caller identity needs a per-store key ([Identity key](../configuration.md#identity-key)). A store with no data creates it and boots. Otherwise the boot refuses in these cases, each with a `fatal:` line that names its remedy.
+
+The store's data was written under an identity mode that differs from the one `RESTACT_IDENTITY_DISCLOSE_REAL` asks for:
+
+```text
+fatal: identity mode: this store's data was written under the pairwise identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for real. Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run `restactd identity-key mode real`, which changes every identifier verbs read.
+```
+
+Put the setting back, or switch the record on purpose with the server stopped ([The identity key](storage.md#the-identity-key)). Switching changes every identifier verbs read.
+
+The store holds data but never had a key (written by a build before the feature):
+
+```text
+fatal: identity key: this store holds data but has never had an identity key (it was written by a build before pairwise identity). Stop the server and run `restactd identity-key create`, or set RESTACT_IDENTITY_DISCLOSE_REAL=1 to keep giving verbs the real identity.
+```
+
+Run `restactd identity-key create` ([The identity key](storage.md#the-identity-key)) with the server stopped, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1` to keep real identities. With a new key, verbs read pairwise identifiers, so a verb that stored a real subject and compares it with `subject()` no longer matches; disclose instead if such verbs must keep working.
+
+The key is missing, but a key id shows one existed:
+
+```text
+fatal: identity key: this store's data was written under an identity key that is missing. Put it back from a backup (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key instead, which changes every identifier verbs have stored.
+```
+
+The key present is not the one the data was written under:
+
+```text
+fatal: identity key: this store's data was written under a different identity key than the one present. Put the matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every identifier verbs have stored.
+```
+
+Restore the right key from your backup; `--replace` is the last resort, since every identifier a verb stored under its caller changes. A key file that is not a regular file owned by the server's user, with no group or other permission bits and exactly 32 bytes, refuses boot in every case. With `RESTACT_IDENTITY_DISCLOSE_REAL=1` a missing key does not refuse on a store recorded as real or with no recorded mode: the host boots without one and logs a `warning:`. On a store recorded as pairwise, run `restactd identity-key mode real` first.
+
+A mode record that is neither `pairwise` nor `real` (a damaged `store/identity.mode`) refuses boot too, and the line names `restactd identity-key mode <pairwise|real>`, which overwrites it with the mode the data was written under.
+
+A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY_CLAIMS` that names `sub`, `act`, `grant` or the OIDC subject claim or holds an empty entry, also refuses boot and names the variable.
 
 ### Refuses to start over an authentication setting
 
@@ -124,9 +164,9 @@ fatal: compile child probe failed (fingerprint): ... RESTACT_COMPILE_ALLOW_UNENF
 
 The binary cannot be re-executed as its compile child, or the child's engine differs from the host's. The override never covers these two; run the binary the host was built as.
 
-With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because workers load components from the cache.
+With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because the host serves every component a worker asks for from the cache, compiling it on a miss. A cache directory under the store, under any other path a worker may read, or holding one (the store, a TLS or password file), refuses boot too, unless `RESTACT_WORKER_CONFINEMENT=off`.
 
-Under `RESTACT_ISOLATION=process` the host also makes `slots/<id>/` and `refused/<id>/` directories under the cache directory and holds a lock on `slots/<id>/alive` while it runs. A boot that cannot create them refuses to start, so the cache directory must be writable by the server's user. The next boot removes the directories of a host that has exited; a live host's are never touched.
+Under `RESTACT_ISOLATION=process` the host also makes a `slots/<id>/` directory under the cache directory and holds a lock on `slots/<id>/alive` while it runs. A boot that cannot create them refuses to start, so the cache directory must be writable by the server's user. The next boot removes the directories of a host that has exited; a live host's are never touched.
 
 ### Refuses to start: the compile cache cannot hold this host's pool files
 
@@ -134,7 +174,7 @@ Under `RESTACT_ISOLATION=process` the host also makes `slots/<id>/` and `refused
 fatal: the compile cache <dir> cannot hold this host's pool files (<error>); under RESTACT_ISOLATION=process make it writable on a filesystem where flock works, or point RESTACT_COMPILE_CACHE_DIR at one
 ```
 
-Under `RESTACT_ISOLATION=process` the host keeps its compile slot and marker files under the cache directory. The directory is read-only, not writable by the server's user, or on a filesystem without working `flock`. Make it writable on a local filesystem, or point `RESTACT_COMPILE_CACHE_DIR` at one. Without process isolation the same condition only makes the cache read-only (next entry).
+Under `RESTACT_ISOLATION=process` the host keeps its compile slot files under the cache directory. The directory is read-only, not writable by the server's user, or on a filesystem without working `flock`. Make it writable on a local filesystem, or point `RESTACT_COMPILE_CACHE_DIR` at one. Without process isolation the same condition only makes the cache read-only (next entry).
 
 ### Compile cache is read-only
 
@@ -210,7 +250,7 @@ With `RESTACT_SEND_BUFFER_BYTES` at its default of 64 KiB the kernel no longer g
 
 ### Event streams report a `gap`
 
-A subscriber that reads more slowly than events arrive gets a `gap` frame instead of the events it missed. The host holds each event once for all live subscribers, up to the larger of `RESTACT_EVENT_TOTAL_MAX_BYTES` and `RESTACT_EVENT_RING_MAX_BYTES`; a subscriber that falls further behind than that window gets the `gap`, even when the flood is on another topic. Resubscribe with the last event id to resume from the replay ring, or read faster, or raise the two budgets. See [Configuration](../configuration.md).
+A subscriber that reads more slowly than events arrive gets a `gap` frame instead of the events it missed. The host holds each event once for all live subscribers, up to the larger of `RESTACT_EVENT_TOTAL_MAX_BYTES` and `RESTACT_EVENT_RING_MAX_BYTES`; a subscriber that falls further behind than that window gets the `gap`, even when the flood is on another topic. No `gap` says how many events were missed. Resubscribe with the last event id to resume from the replay ring, or read faster, or raise the two budgets. See [Configuration](../configuration.md).
 
 ### `414` on a deploy
 
@@ -279,7 +319,11 @@ With the ancestor-creation guard on, nobody may create an object above something
 3. For a claimed ancestor or an orphan definition in the audit, `POST /admin/reown` the ancestor to its rightful owner. With the server stopped, or no `RESTACT_ADMIN_REOWN` subject, run `restactd reown` instead (see [Move ownership offline](storage.md#move-ownership-offline)). An orphan definition is reowned with `subtree: true`, or by reowning its anchor path, which also selects the deployments anchored there. Reown pauses the object's lifecycle hooks and withdraws runs-as-owner.
 4. If a same-level pattern pair is listed, accept the new winner (the leftmost literal) or delete one of the two verbs.
 
-A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer.
+A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer. On the filesystem store the check reads each object below the path, so a create above very many existing objects can also answer `504` `timeout` when the check outlives the request or verb deadline; the remedy is the same as for the bound.
+
+### A worker panic backtrace has no symbols
+
+Under `RESTACT_ISOLATION=process` a confined worker cannot read the host binary, so a panic backtrace in its stderr shows addresses and no function names. To get symbols, reproduce the call with `RESTACT_WORKER_CONFINEMENT=off`.
 
 ### `500 verb-unlinkable` when invoking a verb
 
@@ -295,9 +339,13 @@ The stored component imports an interface this host no longer provides, or provi
 {"detail":"the stored component could not be compiled within this host's compile limits","restact_code":"internal",…}
 ```
 
-A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component.
+A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component. A component refused for its loaded-component charge, such as one deployed under a higher ceiling than this host holds now, writes `compile refused: class=refused reason=charge origin=load sha256=<12 hex> charge=<bytes> ceiling=<bytes>` instead, once, and the `500` carries the memory-bound detail rather than the compile-limits one.
 
 A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
+
+### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
+
+A call to a verb that worked before answers `503 unavailable` with `Retry-After`, or a write succeeds but its `onCreate`, `onChange` or `onDelete` hook logged a failure. The host keeps compiled components loaded only up to `RESTACT_LOADED_COMPONENTS_MAX_BYTES` and drops the least recently used for space, so a verb or hook that was dropped is loaded again at its next use. With the disk compile cache on that is a quick open that takes no compile slot. With `RESTACT_COMPILE_CACHE_DIR=off`, or the entry gone from disk, the reload compiles, takes a turn in the deploy queue and, if no slot comes free before the request deadline, answers the same busy `503`; a hook that waited too long is logged and the write stays committed. Retry, then check the boot line `loaded components: up to N bytes per process; runners pinned: M bytes` against how many verbs you deploy and call (see [Performance](performance.md#sizing)); raise the variable, or turn the disk cache on. A reload is never charged to a fuel or call quota.
 
 ### `500 invalid-verb-response` from an HTTP verb
 
@@ -409,7 +457,7 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 
 | Status | `restact_code` | Cause |
 |---|---|---|
-| `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled` or `gc types are disallowed`), or declares a component-typed import or an instance-export alias of a component (the detail names the construct), or compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (the detail names which limit fired and both numbers; split the component, raise `RESTACT_MAX_COMPONENT_FUNCTIONS`, or flatten deeply nested instantiation, which a fixed limit of 2048 component instances caps; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
+| `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled` or `gc types are disallowed`), or declares a component-typed import or an instance-export alias of a component (the detail names the construct), or compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (the detail names which limit fired and both numbers; split the component, raise `RESTACT_MAX_COMPONENT_FUNCTIONS`, or flatten deeply nested instantiation, which a fixed limit of 2048 component instances caps; see [An invalid component](../reference/errors.md#an-invalid-component)), or compiles to something the host cannot keep loaded within its memory bound for one component, 128 MiB (the detail says `the compiled component needs more memory to keep loaded than this host allows`; the host also writes `compile refused: class=refused reason=charge origin=deploy sha256=<12 hex> charge=<bytes> ceiling=<bytes>` to stderr, with `charge=unmeasured` when the component's census could not be read, and a repeat upload of the same bytes is answered from the refusal cache and logs nothing more; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
 | `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
 | `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
 | `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |
@@ -431,13 +479,14 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `429` | `cpu-budget` | `CPU budget exhausted` | The verb used its fuel. It was deployed with a low `fuel=`, or the verb needs more. Redeploy with a higher `fuel=`, up to `RESTACT_MAX_VERB_FUEL`. A composed call tree shares one budget (`shared request compute budget exhausted`). |
 | `429` | `quota` | `per-tenant calls quota exhausted` | The caller used up a cap; the `detail` names the dimension. For calls and fuel (`RESTACT_QUOTA_CALLS`, `RESTACT_QUOTA_FUEL`), `RESTACT_QUOTA_WINDOW_SECS` makes the cap a per-window budget that resets with the window. Without a window the cap is a lifetime total: on the in-memory and filesystem stores it clears when the host restarts, on PostgreSQL it persists in the database until the state is reset. Storage bytes, the object count and the deployed-verb count (`RESTACT_QUOTA_STORAGE_BYTES`, `RESTACT_QUOTA_OBJECTS`, `RESTACT_QUOTA_VERBS`) are never windowed; they cap what an owner holds, so deleting or overwriting objects, blobs or verbs frees budget. A deploy of a new route over the verb cap gets this `429`; redeploying an existing route is never refused. |
 | `429` | `quota` | `too many of this caller's requests are running on this node; retry when one finishes` | The caller already has its maximum number of verbs or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`; `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` for anonymous callers when authentication is configured). It carries `Retry-After: 1`; retry when one of the caller's calls finishes, or raise the cap. |
+| `429` | `quota` | `too many of this caller's schedule or subscription writes are running on this node; retry when one finishes` | The caller already has its maximum number of schedule or subscription creates and deletes in progress on this node (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, 4 by default). It carries `Retry-After: 1`; retry when one of them finishes, or raise the cap. |
 | `504` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). Time spent sleeping or waiting on a WASI clock counts. In a call tree the root verb's `wall_ms` bounds the whole tree, so raise the root's. The same status covers `RESTACT_REQUEST_TIMEOUT_MS`. A request body that arrives too slowly is cut with `408`, also `timeout`. |
-| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). |
+| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). A JavaScript verb also gets it when it exhausts the runner's own 24 MiB script heap, with `script heap limit exceeded` (or `memory limit exceeded` when the store limit binds first); raising `mem_mb` does not raise that heap, so shrink what the script holds. |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
 | `429` | `quota` | `too many requests from unauthenticated callers are in progress; retry later` | Authentication is configured and unauthenticated requests already hold their share of the request slots (`RESTACT_MAX_INFLIGHT_ANONYMOUS`, half of `RESTACT_MAX_INFLIGHT` by default). The request did nothing, so retry after `Retry-After: 1`. A request with a bad or expired token counts as unauthenticated and can get this instead of a `401`. If your real clients are unauthenticated, raise the share or set it to `off`. |
 | `429` | `quota` | `the server's buffer for request bodies from unauthenticated callers is full; retry later` | The same, for the body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`, half of the budget by default). |
 | `503` | `unavailable` | `the server's buffer for request bodies is full; retry later` | The node's budget for buffered request bodies (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, 256 MiB by default) is taken by other uploads. The request did nothing, so retry after `Retry-After: 1`. If it recurs with little traffic, a few large uploads or stalled clients are holding the budget: raise it, or look for clients that send a body slowly. |
-| `503` | `unavailable` | `too many reads in progress; retry later` | Every blocking-read permit (`RESTACT_MAX_BLOCKING_READS`, 64 per node by default) stayed taken for 1 s. Listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event subscribes and a webhook delivery's reads before its signature check share it. Retry after `Retry-After: 1`. If it recurs with little traffic, slow store reads or a flood of dropped requests are holding the permits: check the store's latency first, then raise the limit. |
+| `503` | `unavailable` | `too many reads in progress; retry later` | Every blocking-read permit (`RESTACT_MAX_BLOCKING_READS`, 64 per node by default) stayed taken for 1 s. Listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event subscribes, schedule and subscription list and item reads, a schedule or subscription create's reads and a webhook delivery's reads before its signature check share it. Retry after `Retry-After: 1`. If it recurs with little traffic, slow store reads or a flood of dropped requests are holding the permits: check the store's latency first, then raise the limit. |
 | `429` | `quota` | `too many reads from unauthenticated callers are in progress; retry later` | The anonymous share of the same limit (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`, half by default) is full. Authenticated callers are not affected. |
 | `503` | `unavailable` | `the server's buffer for responses is full; retry later` | The node's budget for response bodies it holds for slow readers (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, 256 MiB by default) is taken by clients that have not read their large responses. A `GET` or `OPTIONS` that got this changed nothing, so retry after `Retry-After: 1`. A write whose response does not fit waits instead, and a wait past the request deadline is a `504` whose outcome is unknown; retry it with its `Idempotency-Key`. If it recurs, look for clients that read slowly or abandon downloads, or raise the budget. |
 | `503` | `unavailable` | `the server is fetching its identity provider's keys; retry later` | OIDC is configured and 256 requests are already waiting on one fetch of the identity provider's keys, each carrying a token whose `kid` the host does not hold (a new or rotated key, or a flood of made-up ones). The request did nothing, so retry after `Retry-After: 1`. The default anonymous share answers `429` before this, so it appears only where that share or the request cap was raised or turned off. If it recurs, check that the host can reach `RESTACT_OIDC_JWKS_URL`. |

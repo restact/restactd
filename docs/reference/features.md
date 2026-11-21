@@ -54,6 +54,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `object-cas` | A verb can write a property only if its current value matches, with `set-at-if`. | **default**; withdrawn when `RESTACT_CONSISTENCY=atomic-invocation` | [Store and query object data](../guides/object-data.md) |
 | `object-self-path` | A verb can read the concrete path of the object it was invoked on with `path`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-remove` | A verb can remove a property with `remove` and `remove-at`, under the authority that sets it. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-set-subject` | A verb can store its caller's real subject in a property with `set-subject` and `set-subject-at`, once the caller's credential carries the `identity:disclose` scope. | **default** | [Store and query object data](../guides/object-data.md#record-the-caller) |
 | `typed-values` | A property value is any JSON value, not only a string: the data plane stores and returns numbers, booleans, arrays and objects as sent, and a verb reads and writes them typed. A host without the token refuses non-string members, refuses typed writes with `invalid-input` and returns only text. | **default** | [Store and query object data](../guides/object-data.md) |
 | `put-null-removes` | A `null` member in a `PUT` body removes that property, under the authority that sets it. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binary` | A verb can read a stored binary value with `get-bytes` and `get-bytes-at`. | **default** | [Store and query object data](../guides/object-data.md) |
@@ -83,7 +84,9 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `path-scoped-tokens` | `POST /v1/tokens/sub` mints a short-lived read-only token limited to a path prefix. | opt-in: `RESTACT_JWT_SECRET`, with `RESTACT_SUB_TOKENS` not set to `off` | [Add authentication](../guides/authentication.md) |
 | `delegated-tokens` | A subject can grant another party bounded authority to act for it, with both identities visible. | opt-in: `RESTACT_JWT_SECRET`; `RESTACT_DELEGATION=off` turns it off | [Add authentication](../guides/authentication.md) |
 | `delegated-client-actors` | A grant's actor can be a client program redeemed through a loopback code-and-PKCE flow. | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
-| `identity-actor` | `identity.actor()` returns the delegation actor that bounds the call. | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
+| `identity-actor` | `identity.actor()` returns `delegated` when a delegation bounds the call (the actor's id on a host that discloses real identities). | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
+| `identity-subject-kind` | `identity.subject-kind()` says whether the subjects a verb reads are `real` or `pairwise` (the default). | **default** | [Add authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller) |
+| `identity-real` | The operator set `RESTACT_IDENTITY_DISCLOSE_REAL`: verbs read real subjects and every claim. | with `RESTACT_IDENTITY_DISCLOSE_REAL` | [Configuration](../configuration.md) |
 
 ## Events, hooks and schedules
 

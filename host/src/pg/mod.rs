@@ -16,11 +16,12 @@
 //! than thread async through the whole executor, the backend owns a DEDICATED
 //! multi-threaded Tokio runtime and bridges via [`run_blocking`]: the calling
 //! thread blocks on a sync channel while the dedicated runtime's own worker threads
-//! drive the query. This is safe from EVERY context the host calls a store from —
-//! the async reactor (startup: `load_from_store` / bootstrap / `RegState`), a
-//! `spawn_blocking` hot-path thread, and (Phase 8) the isolation worker's plain OS
-//! thread — because it never calls `block_on` on the current thread, which would
-//! panic inside an async context.
+//! drive the query. It never calls `block_on` on the current thread, so it does not panic
+//! in any context the host calls a store from: startup (`load_from_store` / bootstrap /
+//! `RegState`), a `spawn_blocking` hot-path thread, and the isolation worker's plain OS
+//! thread. It does park the calling thread, so a runtime worker must not call it: the
+//! registration writes (create, delete, the schedule claim, outcomes, the subscription
+//! claim and the change notifies) run on the blocking pool.
 
 /// The SQL expression for the event log's head: the newest retained seq, or the ledger's `trimmed_to` when that
 /// is higher (an empty log after a reset or a full trim). Every place that starts at the head uses this one text.
@@ -32,6 +33,8 @@ macro_rules! log_head_sql {
 
 #[cfg(test)]
 mod blob_gc_tests;
+#[cfg(test)]
+mod blob_bounded_tests;
 mod coordinator;
 mod events;
 mod shared;
@@ -650,30 +653,69 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     // A pin outlives its holder when the node died or the release failed. An expired pin goes, and the blob it kept is
     // reclaimed if nothing else holds it; a commit that arrives later is refused (blob gone), never
     // left dangling.
-    match sqlx::query_scalar::<_, String>("DELETE FROM blob_pins WHERE pinned_at < $1 RETURNING sha256")
-        .bind(cutoff)
-        .fetch_all(&mut *conn)
-        .await
-    {
-        Ok(shas) => {
-            match store::reclaim_unheld_blobs(conn, shas).await {
-                Ok(freed) => crate::telemetry::facade::record_blob_reclaimed(
-                    "pg",
-                    crate::telemetry::facade::BlobReclaimPath::PinExpiry,
-                    &freed,
-                ),
-                Err(e) => tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE_PG,
-                    "{} reclaim_failed err={e}",
-                    crate::telemetry::facade::LOG_PG_PRUNE
-                ),
-            }
-        }
+    // The pins and the reclaim are one transaction, so a leader that dies or errs between them leaves the pins
+    // for the next tick rather than an unpinned blob.
+    match prune_expired_pins(conn, cutoff).await {
+        Ok(Some(freed)) => crate::telemetry::facade::record_blob_reclaimed(
+            "pg",
+            crate::telemetry::facade::BlobReclaimPath::PinExpiry,
+            &freed,
+        ),
+        Ok(None) => {}
         Err(e) => tracing::warn!(
             target: crate::telemetry::facade::TARGET_STORE_PG,
-            "{} delete_failed sql=\"expire blob pins\" err={e}",
+            "{} expire_failed sql=\"expire blob pins\" err={e}",
             crate::telemetry::facade::LOG_PG_PRUNE
         ),
+    }
+}
+
+/// Delete the expired pins and reclaim what they kept in one transaction. `None` is a test kill point
+/// ending the tick with the transaction open.
+async fn prune_expired_pins(
+    conn: &mut sqlx::PgConnection,
+    cutoff: i64,
+) -> Result<Option<crate::store::Reclaimed>, sqlx::Error> {
+    let sel = store::PinSelector::Expired { cutoff };
+    let seen = store::pinned_shas(&mut *conn, &sel).await?;
+    if seen.is_empty() {
+        return Ok(Some(crate::store::Reclaimed::default()));
+    }
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let shas = store::delete_pins_in(&mut tx, &sel, &seen).await?;
+    #[cfg(test)]
+    if prune_kill_point(&mut tx).await {
+        return Ok(None);
+    }
+    let freed = store::reclaim_unheld_blobs_in(&mut tx, shas).await?;
+    tx.commit().await?;
+    Ok(Some(freed))
+}
+
+/// The next `prune_tick` run on the connection with this backend pid ends after its expired pins are
+/// deleted, as a SIGKILL would, once the closure has run (test-only). Keyed by pid so another test's
+/// tick never takes it.
+#[cfg(test)]
+pub(crate) static PRUNE_KILL: PruneKillSlot = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+type PruneKillSlot = std::sync::Mutex<Option<(i32, Box<dyn FnOnce() + Send>)>>;
+
+#[cfg(test)]
+async fn prune_kill_point(conn: &mut sqlx::PgConnection) -> bool {
+    let Ok(pid) = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *conn).await else {
+        return false;
+    };
+    let armed = {
+        let mut g = PRUNE_KILL.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(p, _)| *p == pid) { g.take() } else { None }
+    };
+    match armed {
+        Some((_, kill)) => {
+            kill();
+            true
+        }
+        None => false,
     }
 }
 
@@ -885,6 +927,9 @@ mod webhook_replay_tests;
 
 #[cfg(test)]
 mod webhook_account_tests;
+
+#[cfg(test)]
+pub(crate) mod identity_key_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

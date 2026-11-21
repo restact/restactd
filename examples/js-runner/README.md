@@ -32,7 +32,7 @@ A tick is one call of the QuickJS interrupt handler, about every 10,000 poll poi
 
 ### Native builtins and the interrupt
 
-The runner's QuickJS is a vendored, patched copy ([ADR-0173](../../spec/decisions/0173-patched-quickjs-builtins-honour-the-interrupt.md),
+The runner's QuickJS is a vendored, patched copy ([ADR-0182](../../spec/decisions/0182-patched-quickjs-builtins-honour-the-interrupt.md),
 `quickjs/README.md`). Its native builtins charge the interrupt counter by the work they do, so the handler runs
 within about 10M fuel of work between clock reads instead of whenever a builtin returns. The exceptions are
 the residuals in `quickjs/POLL-INVENTORY.md`, each tracked by an issue. A fuel-less embedder still needs its own
@@ -63,8 +63,8 @@ unchanged `[0x52 0x41] [mode] [u32 LE script length] [script] [input]`.
 - The floor is 1 MiB (1,048,576 bytes). A smaller cap, including 0, makes the frame malformed and the runner
   answers `internal`. Refuse a deploy limit below 1 MiB.
 - The cap applies to that call alone. Validate mode applies it to its compile too.
-- A script that exhausts the heap fails with `script-error` and the message `Error: out of memory`, the same as
-  at the default heap.
+- A script that exhausts the heap fails with `memory-limit` and the message `script heap limit exceeded`, the
+  same as at the default heap. A script that catches the failure and returns still succeeds.
 - Any other option bit, or an unknown mode, is a malformed frame. Pin the runner build you encode against.
 - restactd sends no cap. Its memory limiter binds a verb below 160 MiB, and the runner's declared maximum (next
   section) binds above it.
@@ -76,9 +76,9 @@ The runner's core module declares a maximum of 2560 pages (160 MiB) on its linea
 allocator fragmentation live beside it. The figure is the largest peak of any successful call measured, a
 roughly 47 MiB Latin-1 input that only `compose` can deliver (119 MiB), plus at least 25%.
 
-- A call that reaches the maximum ends in `script-error` with `Error: out of memory`, or in a wasm trap
+- A call that reaches the maximum ends in `memory-limit` with `memory limit exceeded`, or in a wasm trap
   (`unreachable`). The embedder's process is unaffected.
 - An embedder may bound a call lower with its own limiter. restactd does, at the verb's `mem_mb`.
-- An embedder that reuses one instance across calls should discard it after a trap or an out-of-memory error:
+- An embedder that reuses one instance across calls should discard it after a trap or a `memory-limit` error:
   a call whose result fails to convert leaves memory behind that a later call on the instance cannot use.
 - Check a build with `wasm-tools print js_runner.wasm | rg '^\s*\(memory'`; it prints `19 2560`.

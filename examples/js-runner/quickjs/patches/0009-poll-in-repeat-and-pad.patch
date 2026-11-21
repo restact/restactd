@@ -30,7 +30,7 @@ License: MIT
  1 file changed, 111 insertions(+), 16 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 5e18db4..565d3f5 100644
+index eec5abc..a897acb 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8841,8 +8841,8 @@ static no_inline __exception int js_poll_interrupts_n_cold(JSContext *ctx, int64
@@ -44,7 +44,7 @@ index 5e18db4..565d3f5 100644
  static inline void js_interrupt_debit_small(JSContext *ctx, int64_t units)
  {
      ctx->interrupt_counter -= (int)units;
-@@ -48534,6 +48534,99 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
+@@ -48556,6 +48556,99 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
      return ret;
  }
  
@@ -144,7 +144,7 @@ index 5e18db4..565d3f5 100644
  static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int padEnd)
  {
-@@ -48569,26 +48662,26 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
+@@ -48591,26 +48684,26 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
          JS_ThrowRangeError(ctx, "invalid string length");
          goto fail3;
      }
@@ -181,7 +181,7 @@ index 5e18db4..565d3f5 100644
              goto fail;
      }
      JS_FreeValue(ctx, v);
-@@ -48635,15 +48728,17 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
+@@ -48657,15 +48750,17 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
      if (string_buffer_init2(ctx, b, n * len, p->is_wide_char))
          goto fail;
      if (len == 1) {
@@ -203,6 +203,3 @@ index 5e18db4..565d3f5 100644
  fail:
      JS_FreeValue(ctx, str);
      return JS_EXCEPTION;
--- 
-2.56.0
-

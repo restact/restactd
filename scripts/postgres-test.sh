@@ -7,7 +7,8 @@
 # visibility, cross-node SSE, and a cluster-wide (not per-node) quota.
 #
 # PostgreSQL: set RESTACT_DATABASE_URL to use an existing server (CI service
-# container); otherwise this `docker run`s a throwaway `postgres:16` and removes it.
+# container); the suite EMPTIES the database it names between phases, so point it only at a
+# disposable one. Otherwise this `docker run`s a throwaway `postgres:16` and removes it.
 # Needs: cargo (build with --features postgres), curl, python3, and — unless
 # RESTACT_DATABASE_URL is set — docker.
 set -u
@@ -106,7 +107,7 @@ nodes_ready() {
 ports_free() {
   local i
   for i in $(seq 1 50); do
-    [ -z "$(test_host_listeners "$PORT_A")$(test_host_listeners "$PORT_B")" ] && return 0
+    test_host_port_in_use "$PORT_A" || test_host_port_in_use "$PORT_B" || return 0
     sleep 0.1
   done
   return 1
@@ -156,16 +157,24 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
 fi
 say "Database: $RESTACT_DATABASE_URL"
 
-# Per-process psql (only used to TRUNCATE between phases when we own the container).
+# Empty the database between phases, over pg_sql: our own container, or CI's service container.
 truncate_all() {
-  [ -n "$PG_CONTAINER" ] || return 0
+  local out
+  if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+    echo "truncate_all: no psql and no docker, the database is not emptied" >&2
+    return 0
+  fi
   # blob_refs and blob_pins join the list once their migration has run, in the same statement so a
   # foreign key between them and `blobs` cannot refuse the truncate.
-  docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
+  out=$(pg_sql \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
      DO \$\$ DECLARE t text := 'blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors'; \
      BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
-     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null 2>&1
+     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;") && return 0
+  # A database no host has booted against has no ledger yet and nothing to empty.
+  case "$out" in *'"event_log_ledger" does not exist'*) return 0 ;; esac
+  echo "truncate_all failed: $out" >&2
+  exit 2
 }
 
 # Without a container of our own (CI's service container), a psql on PATH or, failing that, the
@@ -457,8 +466,6 @@ done
 
 # Windowed variant (ADR-0057): the rollover is judged by the DB clock, so a tenant
 # tripped cluster-wide recovers on EVERY node once the window elapses — no restart.
-# Uses its OWN subject: truncate_all is a no-op against a CI service container (no
-# docker exec), so reusing charlie would inherit Phase B's over-cap tally.
 say "Phase B2: windowed cluster-wide quota (cap=2, window=3s; fresh subject 'dora')"
 truncate_all
 DORA=$(mint dora)
@@ -478,6 +485,12 @@ esac
 POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me"; w4=$POLL_GOT
 [ "$w4" = "200" ] && ok "window elapsed -> recovered on the other node (B:$w4)" \
   || bad "windowed recovery: want 200 on B after the window, got $w4"
+
+# alice's pairwise identifier under the shared PG key, read once here and compared in Phase C and Phase L2
+# (the keys table is not truncated between phases; ADR-0173 D3).
+SUBJ_PY='import sys,json; print(json.load(sys.stdin).get("subject") or "")'
+pwA=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+[[ "$pwA" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "node A reads alice as a pairwise identifier" || bad "node A read '$pwA'"
 
 # ============================================================================
 # Phase C: process isolation (ADR-0019) ON the PostgreSQL backend (ADR-0050 Phase 8).
@@ -500,7 +513,14 @@ else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; f
 # A worker runs a verb loaded from PG blobs (the JS runner + script, in the subprocess):
 # whoami:me is a function, so this also exercises the GET + identity-capability path.
 who=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
-printf '%s' "$who" | grep -q "alice" && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+# The verb reads alice as a pairwise identifier, never her name (ADR-0173 D4); the shared PG key makes it the
+# one Phase B2 read, and another caller reads a different one.
+subj() { printf '%s' "$1" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("subject") or "")' 2>/dev/null; }
+whosub=$(subj "$who")
+whoC=$(subj "$(curl -sf -m 30 -H "Authorization: Bearer $CHARLIE" "$A/v1/whoami:me")")
+[[ "$whosub" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+[ -n "$whosub" ] && [ "$whosub" = "$pwA" ] && ok "the isolation parent (decoy data dir) uses the shared PG key: alice reads as on the non-isolated nodes" || bad "isolated read '$whosub', non-isolated '$pwA'"
+[ -n "$whoC" ] && [ "$whoC" != "$whosub" ] && ok "another caller reads a different identifier" || bad "charlie read '$whoC', alice '$whosub'"
 
 # A worker OBJECT-CAPABILITY write persists to the shared PG store: two separate worker
 # subprocesses each obj.get -> obj.set the counter, so 1 then 2 proves durable
@@ -531,6 +551,74 @@ nsse=$(grep -ac '^event:' "$SSEC")
 if [ "$nsse" -gt "$base" ]; then
   ok "worker-published events reach the parent's SSE bus ($nsse event line(s), $base before the increment)"
 else bad "isolation SSE: the increment's event never reached the parent ($nsse event line(s), $base before it)"; fi
+
+# Phase C2: a database password that lives only in `~/.pgpass`. A confined worker holds no HOME, so the
+# host hands it the resolved file as PGPASSFILE; without it the worker cannot authenticate and the verb fails.
+say "Phase C2: process isolation, confinement required, the password only in ~/.pgpass"
+truncate_all
+PGPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-home.XXXXXX")"
+# The password-free URL and the .pgpass line (host:port:db:user:password, `:` and `\\` escaped) come from the suite's URL.
+PGPASS_URL=$(python3 - "$RESTACT_DATABASE_URL" "$PGPASS_HOME/.pgpass" <<'PY'
+import sys, urllib.parse as up
+u = up.urlsplit(sys.argv[1])
+esc = lambda x: (x or "*").replace("\\", "\\\\").replace(":", "\\:")
+user, host, port = up.unquote(u.username or ""), u.hostname or "localhost", u.port or 5432
+open(sys.argv[2], "w").write(":".join([esc(host), str(port), esc(u.path.lstrip("/")), esc(user), esc(up.unquote(u.password or ""))]) + "\n")
+netloc = "%s@%s:%d" % (up.quote(user, safe=""), "[%s]" % host if ":" in host else host, port)
+print(up.urlunsplit((u.scheme, netloc, u.path, u.query, "")))
+PY
+)
+chmod 600 "$PGPASS_HOME/.pgpass"
+# One boot for both C2 legs, so the home directory is the only difference between them. The caller's PGPASSWORD and
+# PGPASSFILE are dropped so they cannot stand in for the password the leg says lives only in ~/.pgpass.
+c2_spawn() { # $1 = the host's HOME
+  stop_hosts
+  ports_free || echo "warning: node ports still held after stop_hosts"
+  env -u PGPASSWORD -u PGPASSFILE RESTACT_ISOLATION=process RESTACT_WORKER_CONFINEMENT=required RESTACT_DATA_DIR="$PHASE_C_DATA" \
+    RESTACT_DATABASE_URL="$PGPASS_URL" HOME="$1" RESTACT_PG_CONNECT_ATTEMPTS=1 RESTACT_PG_CONNECT_TIMEOUT_SECS=10 \
+    RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
+  C2_PID=$!; PG_PIDS+=("$C2_PID"); disown "$C2_PID" 2>/dev/null || true
+}
+if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.exit(0 if up.urlsplit(sys.stdin.read()).password is None else 1)'; then
+  c2_spawn "$PGPASS_HOME"
+  c2_up=""
+  for _ in $(seq 1 3000); do
+    kill -0 "$C2_PID" 2>/dev/null || break
+    curl -sf "$A/healthz" >/dev/null 2>&1 && { c2_up=1; break; }
+    sleep 0.1
+  done
+  [ -n "$c2_up" ] && nodes_ready "$A" || { echo "host did not start; log:"; tail -20 "$LOGA"; exit 2; }
+  p1=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  p2=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  if printf '%s' "$p1" | grep -q '"count":1' && printf '%s' "$p2" | grep -q '"count":2'; then
+    ok "a confined worker authenticated from ~/.pgpass alone ($p1 -> $p2)"
+  else bad "a confined worker could not use ~/.pgpass: $p1 / $p2; log:"; tail -5 "$LOGA"; fi
+  # Negative control: the same boot with an empty home. The URL names no password, so the leg above passed only
+  # because of the `.pgpass` under HOME; without one the host must not authenticate, and its own log must say why.
+  say "Phase C2 control: the same boot with no ~/.pgpass"
+  NOPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-nohome.XXXXXX")"
+  stop_hosts
+  # Wait for the first host to exit, so its log is not truncated under it and its port is free for the control.
+  for _ in $(seq 1 100); do kill -0 "$C2_PID" 2>/dev/null || break; sleep 0.1; done
+  c2_spawn "$NOPASS_HOME"
+  np_up=""
+  for _ in $(seq 1 600); do
+    kill -0 "$C2_PID" 2>/dev/null || break
+    curl -sf "$A/healthz" >/dev/null 2>&1 && { np_up=1; break; }
+    sleep 0.1
+  done
+  np_out=""
+  if [ -n "$np_up" ]; then
+    nodes_ready "$A"
+    np_out=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  fi
+  np_auth=$(grep -a 'cannot connect to RESTACT_DATABASE_URL: error returned from database: password authentication failed' "$LOGA" | head -1)
+  if [ -n "$np_out" ]; then bad "the control authenticated with no ~/.pgpass, so the leg above proves nothing: $np_out"
+  elif [ -n "$np_auth" ]; then ok "without a ~/.pgpass the same boot is refused by the database (host up: ${np_up:-no}): $np_auth"
+  else bad "the control did not authenticate, but its log shows no authentication failure (host up: ${np_up:-no}); log:"; tail -10 "$LOGA"; fi
+  rm -rf "$NOPASS_HOME"
+else bad "Phase C2 could not build a password-free URL"; fi
+rm -rf "$PGPASS_HOME"
 
 # ============================================================================
 # Phase D: cross-node CONTROL-PLANE propagation (ADR-0050). Each node builds its
@@ -1202,7 +1290,7 @@ pev=$(grep -ac '^event:' "$PF")
 [ "$pev" = 3 ] \
   && ok "the cap bounded the event_log on insert: B replays exactly $pev events (cap 3) with no prune tick" \
   || bad "bounded log: replay returned $pev events (want exactly 3); stream: $(grep -aE '^(event|id):' "$PF" | tr '\n' ' ')"
-# A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets a gap of 1.
+# A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets one gap with no count.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/v1/kq$$/1" -o /dev/null
 sse_events kq$$/1
 QID=$(sed -n 's/^id: *//p' "$PF" | head -1)
@@ -1216,24 +1304,24 @@ if [ -z "$QID" ]; then bad "quiet topic: no event id captured (the intercept did
   [ "$g" = 0 ] && ok "a resume at the quiet topic's own trimmed event gets no gap" || bad "quiet topic resume at its own event got $g gap frame(s) (want 0)"
   sse_events kq$$/1 "$((QID - 1))"
   g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
-  { [ "$g" = 1 ] && [ "$m" = 1 ]; } && ok "a cursor one below the trimmed event gets a gap with missed 1" || bad "cursor below the mark: $g gap frame(s), missed='$m' (want 1, 1)"
+  { [ "$g" = 1 ] && [ -z "$m" ]; } && ok "a cursor one below the trimmed event gets one gap that names no count" || bad "cursor below the mark: $g gap frame(s), missed='$m' (want 1, none)"
 fi
 # The host refuses to start on a bad bound and names the variable.
 for kv in RESTACT_PG_EVENT_LOG_MAX_BYTES=1000 RESTACT_PG_EVENT_LOG_CAP=0; do
   stop_hosts; ports_free
   RESTACT_BIND="$A" env "$kv" RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd >"$LOGA" 2>&1 &
   hp=$!; PG_PIDS+=("$hp")
-  rc=""; for _ in $(seq 1 100); do kill -0 "$hp" 2>/dev/null || { wait "$hp"; rc=$?; break; }; sleep 0.1; done
-  if [ -z "$rc" ]; then bad "$kv: the host kept running"; stop_hosts
+  rc=""; test_host_wait_exit "$hp" 60 curl -sf -m 2 "$A/healthz" && rc=$TEST_HOST_EXIT
+  if [ -z "$rc" ]; then bad "$kv: $(test_host_not_refused "$LOGA")"; stop_hosts
   elif [ "$rc" != 0 ] && grep -aq "${kv%%=*}" "$LOGA"; then ok "$kv refused at boot (exit $rc, the message names the variable)"
   else bad "$kv: exit $rc, log: $(head -c 200 "$LOGA" | tr '\n' ' ')"; fi
 done
 
 # ============================================================================
-# Phase K2 (restact#1020, ADR-0156): the gap frame's `missed` count starts after the topic's last onDelete,
-# even once the log trimmed the onDelete row itself. Alice's events, her delete, then mallory's re-create and
-# more writes than the cap, so alice's events, the onDelete and mallory's first events are all trimmed.
-say "Phase K2: missed counts only the re-creator's trimmed events, not the earlier incarnation's (ADR-0156)"
+# Phase K2 (restact#1020, ADR-0156): alice's events, her delete, then mallory's re-create and more writes than the
+# cap, so alice's events, the onDelete and mallory's first events are all trimmed. The resume gap names no count
+# (ADR-0169) and nothing of alice's.
+say "Phase K2: the gap for the re-creator names no count and none of the earlier incarnation's events (ADR-0156)"
 truncate_all
 start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
 KD="k2del$$/1"
@@ -1251,9 +1339,9 @@ for i in 1 2 3 4 5 6 7 8; do KJ "$MALLORY" "{\"m\":\"$i\"}"; done
 if [ -z "$AID" ]; then bad "K2: no event id captured for alice's first event (the intercept did not fire; stream: $(head -c 200 "$PF" | tr '\n' ' '))"; else
   sse_k2 "$KD" "$AID"
   g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
-  # 9 mallory events (onCreate + 8 onChange) against a cap of 6: exactly her first 3 were trimmed.
-  { [ "$g" = 1 ] && [ "$m" = 3 ]; } && ok "K2: alice's cursor resumed by mallory gets a gap counting only mallory's 3 trimmed events" \
-    || bad "K2: $g gap frame(s), missed='$m' (want 1, 3: alice's trimmed events must not count)"
+  { [ "$g" = 1 ] && [ -z "$m" ]; } && ok "K2: alice's cursor resumed by mallory gets one gap that names no count" \
+    || bad "K2: $g gap frame(s), missed='$m' (want 1, none)"
+  case "$(cat "$PF")" in *alice*|*"event: onDelete"*) bad "K2: the earlier incarnation's events reached mallory's resume (got: $(head -c 300 "$PF" | tr '\n' ' '))";; *) ok "K2: nothing of alice's incarnation (subject, onDelete) in mallory's resume";; esac
 fi
 
 # ============================================================================
@@ -1340,10 +1428,10 @@ hk() { # $1 = SQL -> scalar from the shared database (container psql, else a loc
   elif command -v psql >/dev/null 2>&1; then psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>/dev/null
   else echo SKIP; fi
 }
-n=$(hk "SELECT count(*) FROM host_keys")
+n=$(hk "SELECT string_agg(name, ',' ORDER BY name) FROM host_keys")
 if [ "$n" = SKIP ]; then echo "  (skip) no psql available to inspect host_keys"
 else
-  [ "$n" = 1 ] && ok "host_keys holds exactly one row after two nodes booted" || bad "host_keys has '$n' rows (want exactly 1)"
+  [ "$n" = "identity,identity-id,page-token" ] && ok "host_keys holds exactly the identity, identity-id and page-token rows after two nodes booted" || bad "host_keys rows are '$n' (want identity,identity-id,page-token)"
   n=$(hk "SELECT count(*) FROM host_keys WHERE name = 'page-token' AND octet_length(key) = 32")
   [ "$n" = 1 ] && ok "the row is 'page-token' with a 32-byte key" || bad "no 32-byte 'page-token' row (count '$n')"
 fi
@@ -1351,6 +1439,8 @@ start_two RESTACT_DEMO_NATIVE=1 || exit 2   # restart BOTH nodes, no truncate
 for node in "$A" "$B"; do
   c=$(code_of -H "Authorization: Bearer $ALICE" "$node/v1?pageSize=1&pageToken=$LT")
   [ "$c" = 200 ] && ok "the pre-restart listing token is accepted by $node after a full restart ($c)" || bad "pre-restart token refused by $node (HTTP $c)"
+  pw=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$node/v1/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+  [ -n "$pwA" ] && [ "$pw" = "$pwA" ] && ok "$node reads alice as the same identifier after a full restart (shared key)" || bad "$node read '$pw', earlier '$pwA'"
 done
 
 # ============================================================================
@@ -1458,9 +1548,7 @@ if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
 else
   for mode in "" "RESTACT_ISOLATION=process"; do
     lbl="${mode:-in-process}"
-    # truncate_all is a no-op against CI's service container, so each pass uses its own object, topic
-    # and verb: a second pass on the first pass's object would be an update, and a host onChange is
-    # then correctly on the stream.
+    # Each pass uses its own object, topic and verb.
     o_pass=$(( ${o_pass:-0} + 1 )); T="evpg/t$o_pass"; V="evpgv$o_pass"
     truncate_all
     start_two $mode || exit 2
@@ -1496,7 +1584,6 @@ q_put() { # NODE TOKEN PATH JSON
 }
 for mode in "" "RESTACT_ISOLATION=process"; do
   lbl="${mode:-in-process}"
-  # truncate_all is a no-op against CI's service container, so each pass uses its own paths.
   q_pass=$(( ${q_pass:-0} + 1 )); D="belld$q_pass"; TR="bellt$q_pass"
   truncate_all
   start_two $mode || exit 2
@@ -2029,8 +2116,7 @@ t_blob() { # <desc> <present|absent> <sha>
   local want=0 n; [ "$2" = present ] && want=1; n=$(t_count "$3")
   [ "$n" = "$want" ] && ok "V: $1" || bad "V: $1 (blobs rows for $3: '$n', want $want)"
 }
-# Both checks look at this phase's own rows only: CI supplies the database, truncate_all is then a no-op,
-# and Phase P (restactd#999) deliberately leaves media/p999 naming a deleted blob.
+# Both checks look at this phase's own `gct/` rows only.
 t_closed() { # I1: no object this phase wrote names a blob that has no row
   local n; n=$(pg_sql "SELECT count(*) FROM object_attrs o WHERE o.object_path LIKE 'gct/%' AND o.attrs ? '\$blob' AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = o.attrs->>'\$blob')")
   [ "$n" = 0 ] && ok "V: I1 $1: every stored reference has its blob row" || bad "V: I1 $1: $n reference(s) name an absent blob ($n)"
@@ -2091,6 +2177,19 @@ if [ -n "$TOP" ]; then
   c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'bytes' "$A/v1/gct/t6:probe")
   [ "$c" = 200 ] && ok "V6: the verb still invokes" || bad "V6: invoke: HTTP $c"
   t_closed "after V4-V6"
+  # V8: shape lists a parent's direct children in byte order on PostgreSQL, through the real
+  # binary and migrations. The grandchildren and the unrelated rows must not show.
+  for o in '' /a '/a!' /b /B /a/x /a/y; do
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/s8$o" >/dev/null
+  done
+  pg_sql "INSERT INTO object_attrs (object_path, attrs) SELECT 'gct/u8/' || n, '{}'::jsonb FROM generate_series(1, 2000) n ON CONFLICT DO NOTHING" >/dev/null
+  # B sorts before a in byte order, after b under en_US.utf8.
+  want='props=[k] children=[gct/s8/B,gct/s8/a,gct/s8/a!,gct/s8/b] verbs=[]'
+  r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8")
+  [ "$r" = "$want" ] && ok "V8: shapeat lists the direct children in byte order" || bad "V8: shapeat answered '$r' (want '$want')"
+  # A leaf the listing would have found by prefix, not by parent, must not appear.
+  r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8/a")
+  case "$r" in *"children=[gct/s8/a/x,gct/s8/a/y]"*) ok "V8: a subtree lists its own children";; *) bad "V8: shapeat gct/s8/a answered '$r'";; esac
 else
   echo "  (skip) obj-probe not built: V4-V6 and the isolation leg's verb cells"
 fi
@@ -2122,6 +2221,8 @@ if [ -n "$TOP" ]; then
   [ -f "$seen" ] && ok "V7: the worker wrote its blob before the kill" || bad "V7: the worker never wrote before the kill (vacuous)"
   rm -f "$seen"
   t_blob "V7: the killed worker's blob is reclaimed" absent "$ssha"
+  r=$(tprobe "$A" "gct/t7:probe" "shapeat gct/s8")
+  [ "$r" = "$want" ] && ok "V8: the isolated worker lists the same children" || bad "V8: isolated shapeat answered '$r' (want '$want')"
   t_closed "after V7"
   stop_hosts
 fi

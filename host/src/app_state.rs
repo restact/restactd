@@ -348,8 +348,9 @@ impl AppState {
         principal.is_anonymous() && self.auth_configured()
     }
 
-    /// Take a blocking-read permit for the authenticated `principal` (ADR-0175). The anonymous class is
-    /// decided here and nowhere else, from the principal and never from a header.
+    /// Take a blocking-read permit for the authenticated `principal` (ADR-0175). The anonymous class comes
+    /// from `is_anonymous_under_auth` (an open stream takes it once at its subscribe), from the principal and
+    /// never from a header.
     #[allow(clippy::result_large_err)] // the refusal is the response the handler returns as is
     pub(crate) async fn acquire_read(
         &self,

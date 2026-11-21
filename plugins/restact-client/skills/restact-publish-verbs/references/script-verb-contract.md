@@ -49,7 +49,7 @@ function handle(input) {
 | `body` | what `invoke` may return |
 
 Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
-Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`.
+Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`. A verb that composes such a verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
 Any other key (e.g. `statusCode`), a refused status or header, or an undeclared content type is
 `500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
@@ -107,13 +107,15 @@ invoker's rights.
 | `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); feature `verb-object-query` |
 | `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant, not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}` |
-| `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous |
+| `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous; by default an opaque PAIRWISE id (stable per user per verb owner, ADR-0173), not the login name |
+| `caller.subjectKind()` | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` (feature `identity-subject-kind`); an older runner lacks it |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | stores the caller's REAL subject in a property (a `set` of it); feature `object-set-subject`; anonymous caller refused; on a pairwise host the caller's token needs scope `identity:disclose` (never a delegated one; a frame on a chain rooted in its verb's owner, such as `runs_as=owner`, a hook, or the owner's own verb called by the owner, is exempt, delegated or not; on OIDC the IdP must issue the scope); an older runner lacks it |
 | `caller.isAnonymous()` | `caller.is_anonymous()` | `identity.is-anonymous` | |
 | `caller.roles()` / `caller.scopes()` | `caller.roles()` / `caller.scopes()` | `identity.roles/scopes` | arrays/lists |
 | `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
-| `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None` |
+| `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None`; `null` unless the operator lists the name (`RESTACT_IDENTITY_CLAIMS`) or discloses |
 | `caller.invoker()` | `caller.invoker()` | `identity.invoker` | feature `identity-invoker`: the original caller under `runs_as=owner`; `null`/`None` unless the verb was deployed with `?invoker=1` |
-| `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the delegation actor's id under a delegated token's bounds, else `null` |
+| `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the string `delegated` under a delegated token's bounds (the real actor id on a disclosing host), else `null` |
 
 ## No module system → concatenate
 
@@ -132,5 +134,8 @@ scales to dozens of verbs sharing one helper file).
   exception message (and source location) in the problem `detail`. That text is
   **caller-visible** — never put secrets in error messages; do use it as your
   debugging channel.
+- A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
+  (a script that catches the failure and returns still succeeds); Python's heap
+  limit raises `MemoryError`, a `422` `script-error`.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
   hot verbs small.
