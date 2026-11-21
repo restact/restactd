@@ -999,6 +999,60 @@ const HTTPV_GATED_OPS: [(&str, &str); 5] = [
     ("remove-at", "object-remove"),
 ];
 
+/// The sites in `section` (the HTTP verbs checks' source) where a check sends one of `HTTPV_GATED_OPS` without a run
+/// head that keeps the `verb-http-handler` gate inside an enclosing `if has_x { .. }` (with
+/// `let has_x = r.features.contains("<token>")`) or `if r.features.contains("<token>") { .. }` for the op's own token.
+/// Whitespace is dropped first, so spacing and raw strings do not hide an op.
+fn http_gated_op_violations(section: &str) -> Vec<String> {
+    let src: String = section.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = Vec::new();
+    for (op, token) in HTTPV_GATED_OPS {
+        for needle in [format!("\"op\":\"{op}\""), format!("\\\"op\\\":\\\"{op}\\\"")] {
+            for (at, _) in src.match_indices(&needle) {
+                let Some(run) = src[..at].rfind("r.run(") else {
+                    out.push(format!("`{op}` is built outside a check's run site"));
+                    continue;
+                };
+                let head = &src[run..src[run..at].find(",|").map_or(at, |i| run + i)];
+                if !head.ends_with(",tok") && !head.ends_with("Optional(\"verb-http-handler\")") && !head.ends_with("Optional(HTTPV_TOKEN)") {
+                    out.push(format!("a check sends `{op}` and its run head drops the verb-http-handler gate: {head}"));
+                }
+                if !enclosing_ifs(&src[..run]).iter().any(|c| cond_names(&src, c, token)) {
+                    out.push(format!("a check sends the `{op}` op without gating on `{token}`: {head}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The conditions of the `if .. {` blocks still open at the end of `src` (whitespace already dropped).
+fn enclosing_ifs(src: &str) -> Vec<String> {
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut start = 0;
+    for (i, ch) in src.char_indices() {
+        match ch {
+            '{' => {
+                let head = &src[start..i];
+                stack.push(head.strip_prefix("if").map(str::to_string));
+                start = i + 1;
+            }
+            '}' => {
+                stack.pop();
+                start = i + 1;
+            }
+            ';' => start = i + 1,
+            _ => {}
+        }
+    }
+    stack.into_iter().flatten().collect()
+}
+
+/// Whether the `if` condition `cond` tests for `token`: it names the token, or is a `has_x` bound to it.
+fn cond_names(src: &str, cond: &str, token: &str) -> bool {
+    cond.contains(&format!("features.contains(\"{token}\")")) || (cond.starts_with("has_") && src.contains(&format!("let{cond}=r.features.contains(\"{token}\")")))
+}
+
 /// A check that sends an op behind a token of its own gates on that token, so a server without it reports the
 /// check unavailable instead of refusing the upload and failing. The ops are the probe's (examples/http-probe), and
 /// the check's run site is the nearest `r.run(` above the line that builds the op.
@@ -1009,15 +1063,51 @@ fn an_http_verb_check_that_sends_a_gated_op_gates_on_the_ops_token() {
     let section = &src[from..];
     let body = section.find("fn http_verb_checks").expect("http_verb_checks moved");
     let end = section[body..].find("\n}\n").map_or(section.len(), |i| body + i);
-    let section = &section[..end];
-    for (op, token) in HTTPV_GATED_OPS {
-        for needle in [format!("\"op\": \"{op}\""), format!("\\\"op\\\":\\\"{op}\\\"")] {
-            for (at, _) in section.match_indices(&needle) {
-                let site = section[..at].rfind("r.run(").map(|i| &section[i..at]).unwrap_or_else(|| panic!("`{op}` is built outside a check's run site"));
-                let gate = &site[..site.find("|c|").unwrap_or(site.len())];
-                assert!(gate.contains(&format!("\"{token}\"")), "a check sends the `{op}` op without gating on `{token}`: {gate}");
-            }
-        }
+    let bad = http_gated_op_violations(&section[..end]);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The guard itself: spacing, raw strings and the `has_x` idiom do not change its verdict, and a run head that
+/// drops `verb-http-handler` or the op's token fails.
+#[test]
+fn the_gated_op_guard_judges_the_cases_it_is_for() {
+    let run = |head: &str, op: &str| format!("r.run(\"OPT/HTTPV-X\", {head}, |c| {{ let _x = {op}; Ok(()) }});");
+    let spaced = r#"serde_json::json!({"op": "publish", "topic": "t"})"#;
+    let tight = r#"serde_json::json!({"op":"publish","topic":"t"})"#;
+    let raw = r##"r#"[{"op":"publish","topic":"t"}]"#"##;
+    let escaped = r#""[{\"op\":\"publish\"}]""#;
+    for op in [spaced, tight, raw, escaped] {
+        assert!(!http_gated_op_violations(&run("tok", op)).is_empty(), "an ungated publish passed: {op}");
+    }
+    let only_events = format!("let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ {} }}", run("Optional(\"event-subscriptions\")", tight));
+    assert!(http_gated_op_violations(&only_events).iter().any(|v| v.contains("drops the verb-http-handler gate")), "a head gated on the op's token alone passed");
+    let wrong = format!("let has_cas = r.features.contains(\"object-cas\");\nif has_cas {{ {} }}", run("tok", tight));
+    assert!(!http_gated_op_violations(&wrong).is_empty(), "another op's token is not a gate");
+    let idiom = format!("let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ {} }}", run("tok", spaced));
+    assert!(http_gated_op_violations(&idiom).is_empty(), "the has_x idiom is a gate");
+    let direct = format!("if r.features.contains(\"event-subscriptions\") {{ {} }}", run("tok", spaced));
+    assert!(http_gated_op_violations(&direct).is_empty(), "an inline features test is a gate");
+    let unbound = format!("if has_events {{ {} }}", run("tok", spaced));
+    assert!(!http_gated_op_violations(&unbound).is_empty(), "a has_x that is not bound to the token is not a gate");
+    let closed = format!("let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ }}\n{}", run("tok", spaced));
+    assert!(!http_gated_op_violations(&closed).is_empty(), "a closed block does not gate what follows it");
+}
+
+/// What the probe's descriptor may name as its world and interfaces (the draft's rule for an HTTP verb).
+#[test]
+fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
+    use crate::httpv_descriptor_world as ok;
+    use serde_json::json;
+    let ifaces = json!(["rest-act:plugin/request", "rest-act:plugin/response", "rest-act:plugin/object"]);
+    for w in ["plugin-object-compose", "plugin-object-compose-event-http-handler", "plugin-object-compose-event-llm-http-handler", "plugin-object-compose-event-llm-webhook-http-handler"] {
+        assert!(ok(&json!({"world": w, "interfaces": ifaces})).is_ok(), "{w} was refused");
+    }
+    assert!(ok(&json!({"interfaces": ifaces})).is_ok(), "an absent world passes");
+    for w in [json!("plugin-object-http-handler"), json!("plugin-object-compose-event"), json!("plugin"), json!("plugin-bogus-http-handler"), json!("garbage"), json!(7), json!(["plugin-object-compose"])] {
+        assert!(ok(&json!({"world": w, "interfaces": ifaces})).is_err(), "{w} was accepted");
+    }
+    for bad in [json!(["request", "response"]), json!(["rest-act:plugin/request"]), json!(["xrest-act:plugin/request", "rest-act:plugin/response-x"]), json!("rest-act:plugin/request rest-act:plugin/response")] {
+        assert!(ok(&json!({"world": "plugin-object-compose", "interfaces": bad})).is_err(), "{bad} was accepted");
     }
 }
 

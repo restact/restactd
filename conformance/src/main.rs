@@ -4271,9 +4271,9 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 // ---- HTTP-shaped verbs (HTTP Verbs extension, feature `verb-http-handler`) ---------------------
 //
 // Every check deploys the `http-probe` fixture (`RESTACT_FIX_HTTP`) as an HTTP verb and drives it with a list
-// of ops (see examples/http-probe/src/ops.rs). The fixture imports only what a `verb-http-handler` server grants, so
-// a check that sends an op behind another token (events, `object-cas`, `object-remove`, `object-binary-write`)
-// deploys `examples/http-probe-gated` and gates on that token. A function takes its ops as `?input=`, an action as the body.
+// of ops (see examples/http-probe/src/ops.rs). The fixture holds no op that needs a token beyond the probe's own
+// imports (events, `object-cas`, `object-remove`, `object-binary-write`); a check that needs one first needs a second
+// fixture in the `RESTACT_FIX_*` table and a gate on that op's token. A function takes its ops as `?input=`, an action as the body.
 // The checks assert only what the draft fixes; a server's own choices (its ceiling, its redirect origins,
 // refusals the draft leaves open) are not asserted.
 
@@ -4289,6 +4289,32 @@ fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Res
 fn httpv_deploy(c: &Client, route: &str, kind: &str, params: &str) -> Result<(), String> {
     let r = httpv_upload(c, route, kind, &format!("&http=true{params}"))?;
     status(&r, 201).map_err(|e| format!("deploying {route}: {e}"))
+}
+
+/// The world a descriptor names for the probe (object and compose, no event). The HTTP Verbs draft gives only
+/// five worlds a `-http-handler` counterpart and has a descriptor name "that world itself when none of the five is
+/// named for it", so the probe reports its own base world or an HTTP world that includes it; an absent `world`
+/// passes because descriptor members are optional. `interfaces` must list `request` and `response` exactly.
+fn httpv_descriptor_world(caps: &serde_json::Value) -> Result<(), String> {
+    const WORLDS: [&str; 4] = [
+        "plugin-object-compose",
+        "plugin-object-compose-event-http-handler",
+        "plugin-object-compose-event-llm-http-handler",
+        "plugin-object-compose-event-llm-webhook-http-handler",
+    ];
+    match caps.get("world") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(w)) if WORLDS.contains(&w.as_str()) => {}
+        Some(serde_json::Value::String(w)) => return Err(format!("the descriptor's world is {w:?}; the probe imports object and compose, so want one of {WORLDS:?}")),
+        Some(other) => return Err(format!("the descriptor's world is not a string: {other}")),
+    }
+    let ifaces: Vec<&str> = caps["interfaces"].as_array().map(|a| a.iter().filter_map(|i| i.as_str()).collect()).unwrap_or_default();
+    for want in ["rest-act:plugin/request", "rest-act:plugin/response"] {
+        if !ifaces.contains(&want) {
+            return Err(format!("the descriptor's interfaces lack {want}: {}", caps["interfaces"]));
+        }
+    }
+    Ok(())
 }
 
 /// Runs a function probe: its ops travel as `?input=`, never as content of the `GET`.
@@ -5372,17 +5398,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
                 return Err("an unverified verb's httpVerb names a verify scheme".into());
             }
             let caps = &entry["verb"]["capabilities"];
-            let world = caps["world"].as_str().unwrap_or_default();
-            // Only four base worlds have a `-http-handler` counterpart; a verb whose world matches none of them
-            // reports its base world itself (the probe's `plugin-object-compose` is one).
-            let has_counterpart = ["plugin", "plugin-object", "plugin-object-compose-event", "plugin-object-compose-event-llm"].contains(&world);
-            if !world.ends_with("-http-handler") && has_counterpart {
-                return Err(format!("the descriptor's world is {world:?}; an HTTP verb names the -http-handler world of that base"));
-            }
-            let ifaces = caps["interfaces"].to_string();
-            if !ifaces.contains("request") || !ifaces.contains("response") {
-                return Err(format!("the descriptor's interfaces lack request or response: {ifaces}"));
-            }
+            httpv_descriptor_world(caps)?;
             Ok(())
         });
     }

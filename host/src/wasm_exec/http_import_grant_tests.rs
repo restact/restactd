@@ -107,11 +107,9 @@ fn want(spec: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
 /// behind its own token (`event.publish`; `object.set-at-if`, `remove`, `remove-at`, `set-bytes-at`) makes a server
 /// without that token refuse the upload, so every HTTPV check fails there.
 #[test]
-fn the_conformance_probe_imports_only_what_the_http_handler_token_implies() {
+fn the_conformance_probe_imports_no_gated_op() {
     let got = plugin_imports(&probe_bytes());
-    // The draft does not tie `compose` or `object` to `verb-http-handler`; the probe keeps them because the checks
-    // that send them (COMMIT, COMPOSE, REQUEST-FRAMES, IDEMPOTENCY) run on servers that grant them. Tightening is
-    // this table plus one gate.
+    // compose and object stay: the draft ties neither to verb-http-handler.
     let allowed = want(&[
         ("types", &[]),
         ("request", &["method", "header"]),

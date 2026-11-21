@@ -1,7 +1,33 @@
 //! The op interpreter both probe fixtures share: `examples/http-probe` (what the HTTP Verbs checks deploy) and
-//! `examples/http-probe-gated` include this file. The ops behind a token of their own (`publish`, `set-at-if`,
-//! `remove`, `remove-at`, `set-bytes-at`) compile only under the `gated` feature, so the conformance fixture's
-//! component never imports `event` or those `object` functions.
+//! `examples/http-probe-gated` include this file. Its input is a JSON array of ops, run in order, or
+//! `{"ops": [...]}` for a caller that can only send an object (the MCP facet's `invoke_verb`); the payload it
+//! returns is the text the `body` and `compose` ops append.
+//!
+//!   {"op":"set-status","value":<u16>}                  -> response.set-status
+//!   {"op":"set-header","name":..,"value":..}           -> response.set-header
+//!   {"op":"set-content-type","value":..}               -> response.set-content-type
+//!   {"op":"body","value":<string>}                     -> append the text
+//!   {"op":"body-hex","value":<hex string>}             -> append those raw bytes (a body that need not be UTF-8)
+//!   {"op":"compose","route":..,"input":<string>}       -> compose.invoke, append the output
+//!   {"op":"set","value":<json>}                        -> object.set("value", ..)
+//!   {"op":"set-at","path":..,"value":<json>}           -> object.set-at(path, "value", ..)
+//!   {"op":"method"}                                    -> append request.method()
+//!   {"op":"header","name":..}                          -> append request.header(name), or ERR:<code>:<message>;
+//!   {"op":"trap"}                                      -> a Wasm trap
+//!   {"op":"fail","code":..,"message":..}               -> return an invocation-error
+//!
+//! The ops below need a token beyond `verb-http-handler` (events, `object-cas`, `object-remove`,
+//! `object-binary-write`), so they compile only under the `gated` feature and only `http-probe-gated` has them;
+//! `http-probe`'s component never imports `event` or those `object` functions.
+//!
+//!   {"op":"publish","topic":..,"name":..,"data":<string, default "">} -> event.publish
+//!   {"op":"set-at-if","path":..,"value":<json>,"expected":<json, optional>} -> object.set-at-if(path, "value", ..)
+//!   {"op":"remove","name":..}                          -> object.remove
+//!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
+//!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
+//!
+//! A setter, write or compose that fails does not stop the script: `ERR:<code>:<message>;` is
+//! appended and the run goes on.
 use crate::bindings::rest_act::plugin::{compose, object, request, response};
 #[cfg(feature = "gated")]
 use crate::bindings::rest_act::plugin::event;
