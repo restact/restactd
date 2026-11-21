@@ -5373,8 +5373,11 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             }
             let caps = &entry["verb"]["capabilities"];
             let world = caps["world"].as_str().unwrap_or_default();
-            if !world.ends_with("-http-handler") {
-                return Err(format!("the descriptor's world is {world:?}; an HTTP verb names a -http-handler world"));
+            // Only four base worlds have a `-http-handler` counterpart; a verb whose world matches none of them
+            // reports its base world itself (the probe's `plugin-object-compose` is one).
+            let has_counterpart = ["plugin", "plugin-object", "plugin-object-compose-event", "plugin-object-compose-event-llm"].contains(&world);
+            if !world.ends_with("-http-handler") && has_counterpart {
+                return Err(format!("the descriptor's world is {world:?}; an HTTP verb names the -http-handler world of that base"));
             }
             let ifaces = caps["interfaces"].to_string();
             if !ifaces.contains("request") || !ifaces.contains("response") {
