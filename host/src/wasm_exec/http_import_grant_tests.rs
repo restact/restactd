@@ -109,6 +109,9 @@ fn want(spec: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
 #[test]
 fn the_conformance_probe_imports_only_what_the_http_handler_token_implies() {
     let got = plugin_imports(&probe_bytes());
+    // The draft does not tie `compose` or `object` to `verb-http-handler`; the probe keeps them because the checks
+    // that send them (COMMIT, COMPOSE, REQUEST-FRAMES, IDEMPOTENCY) run on servers that grant them. Tightening is
+    // this table plus one gate.
     let allowed = want(&[
         ("types", &[]),
         ("request", &["method", "header"]),

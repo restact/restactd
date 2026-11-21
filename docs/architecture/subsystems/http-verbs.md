@@ -12,6 +12,7 @@ sources:
   - path: host/src/process_exec.rs
   - path: host/src/worker.rs
   - path: examples/http-probe/src/lib.rs
+  - path: examples/http-probe/src/ops.rs
   - path: host/src/http_verb/verify_deploy.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs

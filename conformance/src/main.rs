@@ -4271,7 +4271,9 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 // ---- HTTP-shaped verbs (HTTP Verbs extension, feature `verb-http-handler`) ---------------------
 //
 // Every check deploys the `http-probe` fixture (`RESTACT_FIX_HTTP`) as an HTTP verb and drives it with a list
-// of ops (see examples/http-probe/src/lib.rs). A function takes its ops as `?input=`, an action as the body.
+// of ops (see examples/http-probe/src/ops.rs). The fixture imports only what a `verb-http-handler` server grants, so
+// a check that sends an op behind another token (events, `object-cas`, `object-remove`, `object-binary-write`)
+// deploys `examples/http-probe-gated` and gates on that token. A function takes its ops as `?input=`, an action as the body.
 // The checks assert only what the draft fixes; a server's own choices (its ceiling, its redirect origins,
 // refusals the draft leaves open) are not asserted.
 

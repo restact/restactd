@@ -1,0 +1,132 @@
+//! The op interpreter both probe fixtures share: `examples/http-probe` (what the HTTP Verbs checks deploy) and
+//! `examples/http-probe-gated` include this file. The ops behind a token of their own (`publish`, `set-at-if`,
+//! `remove`, `remove-at`, `set-bytes-at`) compile only under the `gated` feature, so the conformance fixture's
+//! component never imports `event` or those `object` functions.
+use crate::bindings::rest_act::plugin::{compose, object, request, response};
+#[cfg(feature = "gated")]
+use crate::bindings::rest_act::plugin::event;
+use crate::bindings::{InvocationError, Payload};
+use serde_json::Value;
+
+fn err(code: &str, message: &str) -> InvocationError {
+    InvocationError { code: code.to_string(), message: message.to_string() }
+}
+
+fn text<'a>(op: &'a Value, key: &str) -> Result<&'a str, InvocationError> {
+    op.get(key).and_then(Value::as_str).ok_or_else(|| err("invalid-input", &format!("op needs a string `{key}`")))
+}
+
+fn property(v: &Value) -> object::PropertyValue {
+    match v {
+        Value::String(s) => object::PropertyValue::Text(s.clone()),
+        other => object::PropertyValue::Json(other.to_string()),
+    }
+}
+
+fn hex_bytes(s: &str) -> Result<Vec<u8>, InvocationError> {
+    let digit = |b: u8| (b as char).to_digit(16).ok_or_else(|| err("invalid-input", "body-hex needs an even-length hex string"));
+    if s.len() % 2 != 0 {
+        return Err(err("invalid-input", "body-hex needs an even-length hex string"));
+    }
+    s.as_bytes().chunks(2).map(|p| Ok((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
+}
+
+fn note(out: &mut Vec<u8>, code: &str, message: &str) {
+    out.extend_from_slice(format!("ERR:{code}:{message};").as_bytes());
+}
+
+pub fn run(input: Payload) -> Result<Payload, InvocationError> {
+    let parsed: Value = serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
+    let ops: Vec<Value> = match parsed {
+        Value::Object(mut o) => match o.remove("ops") {
+            Some(Value::Array(a)) => a,
+            _ => return Err(err("invalid-input", "an object input needs an `ops` array")),
+        },
+        Value::Array(a) => a,
+        _ => return Err(err("invalid-input", "not a JSON array of ops")),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    for op in &ops {
+        match text(op, "op")? {
+            "set-status" => {
+                let v = op.get("value").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
+                let v = v.ok_or_else(|| err("invalid-input", "set-status needs a u16 `value`"))?;
+                if let Err(e) = response::set_status(v) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            "set-header" => {
+                if let Err(e) = response::set_header(text(op, "name")?, text(op, "value")?) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            "set-content-type" => {
+                if let Err(e) = response::set_content_type(text(op, "value")?) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            "body" => out.extend_from_slice(text(op, "value")?.as_bytes()),
+            "body-hex" => out.extend_from_slice(&hex_bytes(text(op, "value")?)?),
+            "compose" => match compose::invoke(text(op, "route")?, text(op, "input")?.as_bytes()) {
+                Ok(o) => out.extend_from_slice(&o),
+                Err(e) => note(&mut out, &e.code, &e.message),
+            },
+            "set" => {
+                let v = op.get("value").ok_or_else(|| err("invalid-input", "set needs a `value`"))?;
+                if let Err(e) = object::set("value", &property(v)) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            "set-at" => {
+                let v = op.get("value").ok_or_else(|| err("invalid-input", "set-at needs a `value`"))?;
+                if let Err(e) = object::set_at(text(op, "path")?, "value", &property(v)) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "publish" => {
+                let data = op.get("data").and_then(Value::as_str).unwrap_or("");
+                if let Err(e) = event::publish(text(op, "topic")?, text(op, "name")?, data) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "set-at-if" => {
+                let expected = op.get("expected").map(property);
+                let v = property(op.get("value").ok_or_else(|| err("invalid-input", "set-at-if needs a `value`"))?);
+                if let Err(e) = object::set_at_if(text(op, "path")?, "value", &v, expected.as_ref()) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "remove" => {
+                if let Err(e) = object::remove(text(op, "name")?) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "remove-at" => {
+                if let Err(e) = object::remove_at(text(op, "path")?, text(op, "name")?) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "set-bytes-at" => {
+                let data = text(op, "data")?.as_bytes().to_vec();
+                if let Err(e) = object::set_bytes_at(text(op, "path")?, text(op, "content_type")?, &data) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            "method" => out.extend_from_slice(request::method().as_bytes()),
+            "header" => match request::header(text(op, "name")?) {
+                Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
+                Ok(None) => {}
+                Err(e) => note(&mut out, &e.code, &e.message),
+            },
+            "trap" => unreachable!("http-probe was asked to trap"),
+            "fail" => return Err(err(text(op, "code")?, text(op, "message")?)),
+            other => return Err(err("invalid-input", &format!("unknown op `{other}`"))),
+        }
+    }
+    Ok(out)
+}

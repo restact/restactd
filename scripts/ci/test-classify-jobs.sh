@@ -77,6 +77,7 @@ t "false false true true"  cli/build.rs
 # Added triggers (review I2).
 for p in host/tests/support/otlp_stub.rs host/tests/support/c7a_host.rs host/tests/support/c8_support.rs host/tests/support/c9_d5.rs host/tests/support/c9_host.rs; do t "true false false false" "$p"; done
 t "false true false false" host/src/shared_state.rs
+t "false true false false" examples/http-probe-gated/src/lib.rs   # the pg HTTP-frame cells install it
 for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true true" "$p"; done
 t "false true true true" host/src/provenance.rs host/src/registrations.rs
 # wasm_runner: only its own paths, not the rest of the common set.
