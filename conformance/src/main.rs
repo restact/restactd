@@ -66,7 +66,7 @@ struct Record {
     outcome: Outcome,
     /// Wall time of the check closure, in milliseconds (0 for a check that did not run).
     ms: u128,
-    /// Which of several allowed outcomes a passing server gave; shown on the PASS line.
+    /// A passing check's note: which of several allowed outcomes the server gave, or a leg it did not run; shown on the PASS line.
     note: Option<String>,
 }
 
@@ -4393,10 +4393,8 @@ fn httpv_ceiling(disc: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A ceiling name that is a known single-value field, so a repeated field line is refused `400`, or read as
-/// `one, two` where the platform combined the lines (Request access). A field whose definition admits a list is
-/// combined by the server instead, so none is chosen by elimination.
-/// Only `content-type`: RFC 9110 fixes it as single-value; a field a webhook scheme names is left to the webhook checks.
+/// The ceiling's content-type, the one field RFC 9110 fixes as single-value: a repeated line is refused 400, or read
+/// as `one, two` where the platform combined the lines. A scheme-named field is never chosen: verification step 4 refuses it on two lines, not Request access.
 fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
     const SINGLE: [&str; 1] = ["content-type"];
     SINGLE.iter().find(|n| ceiling.iter().any(|c| c == *n)).map(|n| n.to_string())
@@ -8534,7 +8532,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&get(ah, &format!("/v1/{obj}-by-client"))?, 404)
             });
         }
-        // m-3: mirror the required-feature rule. A harness that REQUIRES the feature must not
+        // mirror the required-feature rule. A harness that REQUIRES the feature must not
         // let a missing token hide a regression of the reservation behind a SKIP.
         None if require_features().iter().any(|t| t == "delegated-client-actors") => r.fail(
             "AUTHZ/DELEG-CLIENT-SUBJECT", "feature 'delegated-client-actors' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but RESTACT_TOKEN_CLIENT is not set",
@@ -9853,6 +9851,23 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 
 // ---- reporting ------------------------------------------------------------
 
+/// One check's output line: the table row, or the JSON object under `--format json`.
+fn record_line(rec: &Record, text: bool, color: bool, timing: bool) -> String {
+    // (result, SGR colour, reason, the table's decoration of the reason)
+    let (name, sgr, detail, shown) = match &rec.outcome {
+        Outcome::Pass => ("PASS", "32", rec.note.as_ref(), rec.note.as_ref().map_or(String::new(), |n| format!(" ({n})"))),
+        Outcome::Fail(m) => ("FAIL", "31", Some(m), format!(" — {m}")),
+        Outcome::Skip(m) => ("SKIP", "90", Some(m), format!(" ({m})")),
+        Outcome::Warn(m) => ("WARN", "33", Some(m), format!(" — {m}")),
+    };
+    if !text {
+        return serde_json::json!({"id": rec.id, "result": name, "detail": detail}).to_string();
+    }
+    let tag = if color { format!("\x1b[{sgr}m{name}\x1b[0m") } else { name.to_string() };
+    let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
+    format!("  {tag} {:<13} {:<22}{shown}{took}", rec.id, rec.label)
+}
+
 fn report_and_exit(records: &[Record], format: Format) {
     use std::io::IsTerminal as _;
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
@@ -9863,32 +9878,13 @@ fn report_and_exit(records: &[Record], format: Format) {
         println!();
     }
     for rec in records {
-        // (result, SGR colour, reason, the table's decoration of the reason)
-        let (name, sgr, detail, shown) = match &rec.outcome {
-            Outcome::Pass => {
-                pass += 1;
-                ("PASS", "32", rec.note.as_ref(), rec.note.as_ref().map_or(String::new(), |n| format!(" ({n})")))
-            }
-            Outcome::Fail(m) => {
-                fail += 1;
-                ("FAIL", "31", Some(m), format!(" — {m}"))
-            }
-            Outcome::Skip(m) => {
-                skip += 1;
-                ("SKIP", "90", Some(m), format!(" ({m})"))
-            }
-            Outcome::Warn(m) => {
-                warn += 1;
-                ("WARN", "33", Some(m), format!(" — {m}"))
-            }
-        };
-        if !text {
-            println!("{}", serde_json::json!({"id": rec.id, "result": name, "detail": detail}));
-            continue;
+        match rec.outcome {
+            Outcome::Pass => pass += 1,
+            Outcome::Fail(_) => fail += 1,
+            Outcome::Skip(_) => skip += 1,
+            Outcome::Warn(_) => warn += 1,
         }
-        let tag = if color { format!("\x1b[{sgr}m{name}\x1b[0m") } else { name.to_string() };
-        let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
-        println!("  {tag} {:<13} {:<22}{shown}{took}", rec.id, rec.label);
+        println!("{}", record_line(rec, text, color, timing));
     }
     if text {
         println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
@@ -10239,7 +10235,19 @@ mod profile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, repeated_field_outcome, Resp};
+    use super::{record_line, Outcome, Record, detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, repeated_field_outcome, Resp};
+
+    #[test]
+    fn a_pass_note_shows_in_the_table_and_in_json_detail_and_a_bare_pass_keeps_detail_null() {
+        let mut rec = Record::new("OPT/X-01", Outcome::Pass);
+        rec.label = "doc §s".to_string();
+        assert!(!record_line(&rec, true, false, false).contains('('), "a bare PASS has no suffix");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&record_line(&rec, false, false, false)).unwrap()["detail"], serde_json::Value::Null);
+        rec.note = Some("refused 400".to_string());
+        assert!(record_line(&rec, true, false, false).ends_with(" (refused 400)"));
+        let j: serde_json::Value = serde_json::from_str(&record_line(&rec, false, false, false)).unwrap();
+        assert_eq!((j["result"].as_str(), j["detail"].as_str()), (Some("PASS"), Some("refused 400")));
+    }
 
     #[test]
     fn a_field_on_two_lines_is_refused_or_read_combined_and_nothing_else_passes() {
