@@ -337,6 +337,14 @@ nt --generate
 wantok "generate succeeds when cargo-about reports a licence file from another crate and the crate holds the same text in a nested file"
 grep -E "^host@$T	sharedcrate	" "$R/release/notices/fingerprint.txt" | grep -qE "	$SP=[0-9a-f]{64}$" \
   && ok "the crate's own nested file with the same text is the recorded source" || bad "the crate's own nested file with the same text is the recorded source"
+fresh sl; python3 "$MUT" "$FXD" "$REG" add slicecrate 0.1.0 MIT --text 'SLICE-FIXTURE permission is hereby granted'
+printf 'WHOLE-FILE-FIXTURE preamble\nSLICE-FIXTURE permission is hereby granted\nepilogue\n' > "$REG/slicecrate-0.1.0/LICENSE"
+nt --generate
+wantok "generate succeeds when the text is a slice of a root licence file cargo-about names"
+fresh dg; python3 "$MUT" "$FXD" "$REG" add dangcrate 0.1.0 MIT --srcpath "$SP" --text 'HEADER-FIXTURE permission is hereby granted'
+ln -s nowhere-at-all "$REG/dangcrate-0.1.0/src/dangling"
+nt --generate
+wantok "generate skips a dangling symlink in a crate while looking for a licence text"
 fresh so; python3 "$MUT" "$FXD" "$REG" add outcrate 0.1.0 MIT --srcpath ../outside/LICENSE --text 'OUTSIDE-FIXTURE'
 nt --generate
 wantfail "generate refuses a crate whose licence text cannot be traced to one of its own files" 'outcrate.*cannot tell'
@@ -406,6 +414,12 @@ n="$(printf '%s\n' "$ERR" | wc -l)"
 [ "$n" -le $((VCAP + 20)) ] && ok "--verify caps a long diff (at about $VCAP lines)" || bad "--verify caps a long diff (at about $VCAP lines)" "stderr has $n lines"
 printf '%s\n' "$ERR" | grep -qE '^--- .*restactd-runners' && printf '%s\n' "$ERR" | grep -qiE 'truncat|capped|more lines|omitted' \
   && ok "--verify marks a capped diff as truncated" || bad "--verify marks a capped diff as truncated" "stderr head=[$(printf '%s' "$ERR" | head -n 2 | tr '\n' '|')]"
+clone vd3; for f in restactd-runners.txt restactd-x86_64-unknown-linux-gnu.txt; do seq 1 5000 | sed 's/^/DIFFERENT-LINE-FIXTURE /' > "$R/release/notices/$f"; done; nt --verify
+n="$(printf '%s\n' "$ERR" | wc -l)"
+[ "$n" -le $((VCAP + 20)) ] && ok "--verify spends one line budget across several differing files" || bad "--verify spends one line budget across several differing files" "stderr has $n lines"
+clone vd4; printf '%s' "$(cat "$R/release/notices/restactd-runners.txt")" > "$R/release/notices/restactd-runners.txt"; nt --verify
+printf '%s\n' "$ERR" | grep -qE 'only in line endings or the final newline' && printf '%s\n' "$ERR" | grep -q 'restactd-runners' \
+  && ok "--verify says so when a file differs only in line endings or the final newline" || bad "--verify says so when a file differs only in line endings or the final newline" "stderr=[$(printf '%s' "$ERR" | head -n 3 | tr '\n' '|')]"
 
 # ---- the LLVM exception is appended once -------------------------------------------------------------------------------------
 M='LLVM Exceptions to the Apache 2.0 License'
