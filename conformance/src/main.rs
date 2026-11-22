@@ -41,7 +41,7 @@ enum Outcome {
     Warn(String),
 }
 
-/// What a passing check closure returns: nothing, or a note naming the outcome the server gave.
+/// What a passing check closure returns: nothing, or a note (the outcome the server gave, or a leg that did not run).
 trait Passed {
     fn note(self) -> Option<String>;
 }
@@ -50,7 +50,7 @@ impl Passed for () {
         None
     }
 }
-/// A pass that names the outcome the server gave. A newtype, so a `run_cond` closure (whose `Some` is a skip) cannot
+/// A pass with a note. A newtype, so a `run_cond` closure (whose `Some` is a skip) cannot
 /// be passed to `run` and turn into a pass.
 struct Note(String);
 impl Passed for Note {
@@ -127,7 +127,7 @@ impl Runner {
         self.records.push(rec);
     }
 
-    /// A check that allows several outcomes returns `Ok(Note(..))`: it passes and names the one the server gave.
+    /// A check returns `Ok(Note(..))` to pass with a note: which allowed outcome the server gave, or a leg that did not run.
     fn run<T: Passed>(&mut self, id: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<T, String>) {
         if !self.selected(id) {
             return;
