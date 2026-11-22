@@ -367,7 +367,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -461,12 +461,22 @@ check-pins-current-test: ## Offline self-test of scripts/ci/check-pins-current.s
 update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against a stubbed gh: a SKIPPED line or a failed producer never closes the issue
 	bash scripts/ci/test-update-pins-issue.sh
 
-.PHONY: quickjs-watch quickjs-watch-selftest
+.PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential
+quickjs-upstream-test: ## SLOW, opt-in: quickjs-ng's own tests on upstream + the patch series, under ASan/UBSan (UPDATE_TEST262=1 adds test262; ADR-0182)
+	bash scripts/quickjs-upstream-test.sh
+
+quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
+	bash scripts/quickjs-differential.sh
+
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network)
 	./scripts/quickjs-watch.sh
 
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
+
+check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ (self-test, then the real tree; ADR-0182)
+	bash scripts/quickjs-vendor-selftest.sh
+	bash scripts/quickjs-vendor.sh --check
 
 # A static gate added apart from the STATIC_GATES list, so this line and a pull request that
 # extends the list do not conflict.

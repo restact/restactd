@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Mon, 16 Nov 2026 13:12:49 -0600
+Subject: [PATCH] Poll for interrupts in the built-in iterator step
+
+JS_IteratorNext2 calls a built-in iterator's next function directly, so no
+JS_CallInternal runs and nothing polls: every native consumer of a built-in
+iterator (Iterator.prototype.includes, join, drop, Math.sumPrecise, the Set
+methods through a set-like's keys()) walked an array-like of 2**53-1 items, a
+fast array whose length says 2**32-1, or a typed array, string, Map or Set of
+what the heap holds, without reaching the handler: 35 seconds in one call.
+
+The shared step charges a unit before it calls next, which covers every
+consumer, present and future. The bytecode for-of takes the same step without
+the charge, since its loop polls. An array iterator over an array-like also
+charges 2 units, a generic Get of the length and of the element, when the
+object it walks is not a fast array.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 45 ++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 36 insertions(+), 9 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index a10202c..6cd9c42 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8816,6 +8816,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
+ #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
++#define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
++#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
+ 
+ /* A charge is at most one tick, so the int counter cannot overflow and a huge
+    operand cannot skip the handler. */
+@@ -17371,10 +17373,12 @@ static JSValue JS_GetIterator(JSContext *ctx, JSValueConst obj, bool is_async)
+     return ret;
+ }
+ 
+-/* return *pdone = 2 if the iterator object is not parsed */
+-static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
+-                                JSValueConst method,
+-                                int argc, JSValueConst *argv, int *pdone)
++/* return *pdone = 2 if the iterator object is not parsed. `poll`: a built-in iterator's step is not a call, so
++   JS_CallInternal does not poll for it; a native consumer's loop earns a unit a step here. The bytecode for-of
++   passes false (its loop polls). */
++static inline __attribute__((always_inline))
++JSValue js_iterator_next2(JSContext *ctx, JSValueConst enum_obj, JSValueConst method,
++                          int argc, JSValueConst *argv, int *pdone, bool poll)
+ {
+     JSValue obj;
+ 
+@@ -17392,6 +17396,10 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
+                 args[0] = JS_UNDEFINED;
+                 argv = args;
+             }
++            if (poll && js_poll_small(ctx, JS_POLL_ITERATOR_STEP_UNITS)) {
++                *pdone = false;
++                return JS_EXCEPTION;
++            }
+             func = p->u.cfunc.c_function;
+             return func.iterator_next(ctx, enum_obj, argc, argv,
+                                       pdone, p->u.cfunc.magic);
+@@ -17412,14 +17420,21 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
+     return JS_EXCEPTION;
+ }
+ 
+-static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+-                               JSValueConst method,
+-                               int argc, JSValueConst *argv, int *pdone)
++static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
++                                JSValueConst method,
++                                int argc, JSValueConst *argv, int *pdone)
++{
++    return js_iterator_next2(ctx, enum_obj, method, argc, argv, pdone, true);
++}
++
++static inline __attribute__((always_inline))
++JSValue js_iterator_next(JSContext *ctx, JSValueConst enum_obj, JSValueConst method,
++                         int argc, JSValueConst *argv, int *pdone, bool poll)
+ {
+     JSValue obj, value, done_val;
+     int done;
+ 
+-    obj = JS_IteratorNext2(ctx, enum_obj, method, argc, argv, &done);
++    obj = js_iterator_next2(ctx, enum_obj, method, argc, argv, &done, poll);
+     if (JS_IsException(obj))
+         goto fail;
+     if (likely(done == 0)) {
+@@ -17447,6 +17462,13 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+     return JS_EXCEPTION;
+ }
+ 
++static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
++                               JSValueConst method,
++                               int argc, JSValueConst *argv, int *pdone)
++{
++    return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, true);
++}
++
+ /* return < 0 in case of exception */
+ static int JS_IteratorClose(JSContext *ctx, JSValueConst enum_obj,
+                             bool is_exception_pending)
+@@ -17519,7 +17541,7 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
+     int done = 1;
+ 
+     if (likely(!JS_IsUndefined(sp[offset]))) {
+-        value = JS_IteratorNext(ctx, sp[offset], sp[offset + 1], 0, NULL, &done);
++        value = js_iterator_next(ctx, sp[offset], sp[offset + 1], 0, NULL, &done, false);
+         if (JS_IsException(value))
+             done = -1;
+         if (done) {
+@@ -45547,6 +45569,11 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
+         }
+         len = p->u.array.count;
+     } else {
++        /* An array-like, or a sparse array, has as many steps as its length says, which nothing bounds. The shared
++           step already charges a unit; the 2 more are for the generic Get of the length and of the element, which
++           a fast array (whose own steps are cheap) does not pay. */
++        if (!p->fast_array && js_poll_small(ctx, JS_POLL_VIRTUAL_STEP_UNITS))
++            goto fail1;
+         if (js_get_length32(ctx, &len, it->obj)) {
+         fail1:
+             *pdone = false;
