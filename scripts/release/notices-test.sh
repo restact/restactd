@@ -399,7 +399,7 @@ dupgen db3 no tokio-1.40.0/LICENSE;     wantok "generate succeeds when cargo-abo
 case "$RD1" in *"$N1="*"$N2="*|*"$N2="*"$N1="*) ok "two nested copies of a text with no root copy are both recorded, path=sha256 each";;
   *) bad "two nested copies of a text with no root copy are both recorded" "row=[$RD1]";; esac
 
-# ---- --verify prints what differs ---------------------------------------------------------------------------------------
+# On a mismatch the diffs of the differing files go to stderr before the `notices:` line, capped at VCAP lines in all.
 # On a mismatch the diff of each differing file goes to stderr before the `notices:` line, capped at VCAP lines.
 VCAP=200
 clone vd1; printf 'CHANGED-LINE-FIXTURE\n' >> "$R/release/notices/restactd-runners.txt"; nt --verify
