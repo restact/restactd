@@ -602,7 +602,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
-| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list at most 64 matchers of at most 512 bytes, and a `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`, never truncated; a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a wrapper member other than `dataProperties` is the same `400`, never ignored) | — | the data-property profile |
+| `…/props` | declared data properties, a JSON object whose only member is `dataProperties`, an array of declarations (with its own `ETag`†) | replace every declaration with the same object (a bare array or a missing or non-array `dataProperties` is `400 invalid-input` and changes nothing; a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list at most 64 matchers of at most 512 bytes, and a `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`, never truncated; a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a body member other than `dataProperties` is the same `400`, never ignored) | — | the data-property profile |
 
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the
@@ -1067,6 +1067,10 @@ the shared store, while the other nodes keep serving and writing. A management w
 (including the resetting one, through the held refresh) can land between the two steps, and the next
 resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
 as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
+
+When the wipe fails, the host rebuilds its registry from what the store still holds, so property declarations keep
+applying. If it cannot list the store either, it answers every request except the probes, discovery, `/openapi.json`
+and this route with `503` `unavailable` and `Retry-After: 1` until a reset wipes or a reconcile reads the store.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 

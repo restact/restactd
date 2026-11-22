@@ -61,6 +61,7 @@ B|cas|./scripts/cas-test.sh
 B|quota-deploy|./scripts/quota-deploy-test.sh
 B|component-limits|./scripts/component-limits-test.sh
 B|egress|./scripts/egress-test.sh
+B|fenced-record|./scripts/fenced-record-test.sh
 B|oidc|./scripts/oidc-test.sh
 B|http-sdk|./scripts/http-sdk-test.sh
 B|http-verbs|./scripts/http-verbs-test.sh

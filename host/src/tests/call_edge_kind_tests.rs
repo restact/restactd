@@ -310,7 +310,7 @@ async fn a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_t
             let r = send(&st, "PUT", &format!("/v1/{a}/policy"), &tok, "application/json", br#"{"execute":["public"]}"#.to_vec()).await;
             assert!(r.status.is_success(), "[{}] policy: {} {}", be.name, r.status, r.text);
             assert_eq!(action_calls(&st, &a), recorded, "[{}] a policy write keeps the kinds ({before} -> {after})", be.name);
-            let r = send(&st, "PUT", &format!("/v1/{a}/props"), &tok, "application/json", br#"[{"name":"ok"}]"#.to_vec()).await;
+            let r = send(&st, "PUT", &format!("/v1/{a}/props"), &tok, "application/json", br#"{"dataProperties":[{"name":"ok"}]}"#.to_vec()).await;
             assert!(r.status.is_success(), "[{}] props: {} {}", be.name, r.status, r.text);
             assert_eq!(action_calls(&st, &a), recorded, "[{}] a properties write keeps the kinds ({before} -> {after})", be.name);
 

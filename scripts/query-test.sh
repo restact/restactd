@@ -362,7 +362,7 @@ order_scope_leg() {
   code "[$p] declare ordo:decl (the verb that carries the declarations)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=ordo:decl&exec=public&kind=action&lang=text/javascript&$WALL"
 
   # (a) the declared owner-only ACL: orderValue is the path, rows in path order (restact#261).
-  code "[$p] P declared instance, read owner" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  code "[$p] P declared instance, read owner" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
   code "[$p] alice seeds ordo/1 (m=b)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/v1/ordo/1"
   code "[$p] alice seeds ordo/2 (m=secret)" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"$SEC\",\"body\":\"x\",$PUB}" "$B/v1/ordo/2"
   code "[$p] alice seeds ordo/3 (m=z)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"z\",\"body\":\"x\",$PUB}" "$B/v1/ordo/3"
@@ -371,7 +371,7 @@ order_scope_leg() {
   case "$g" in *'"orderValue":"ordo/1"'*'"orderValue":"ordo/2"'*'"orderValue":"ordo/3"'*) ok "[$p] owner-only P: orderValue is the path, in path order";; *) bad "[$p] owner-only P: wanted path-valued orderValue in path order, got '$g'";; esac
 
   # (b) the stale instance value: the same instance values, then P is redeployed shared + public.
-  code "[$p] P redeployed scope=shared, read public" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","scope":"shared","acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  code "[$p] P redeployed scope=shared, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","scope":"shared","acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *'"m"'*) bad "[$p] shared P: precondition, a row shows m: '$g'";; *) ok "[$p] shared P: precondition, no row shows m";; esac
   case "$g" in *"$SEC"*) bad "[$p] shared P: bob's verb query discloses the stale instance value: '$g'";; *) ok "[$p] shared P: no stale value in bob's verb page";; esac
@@ -383,7 +383,7 @@ order_scope_leg() {
   case "$g" in *"$SEC"*) bad "[$p] shared P: the one-row page discloses the stale value: '$g'";; *) ok "[$p] shared P: the one-row page carries no stale value";; esac
   case "$g" in *'"path":"ordo/1"'*) ok "[$p] shared P: the one-row page is ordo/1";; *) bad "[$p] shared P: the one-row page must be ordo/1, got '$g'";; esac
   # Guard: an instance-scope public P still orders (the column is not dropped needlessly).
-  code "[$p] P redeployed instance, read public" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  code "[$p] P redeployed instance, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *'"path":"ordo/2"'*'"path":"ordo/1"'*'"path":"ordo/3"'*) ok "[$p] public instance P: rows ordered by m";; *) bad "[$p] public instance P: wanted ordo/2,1,3 (m order), got '$g'";; esac
 }

@@ -73,7 +73,7 @@ These components must be correct for the guarantees above to hold:
 
 - The host (`restactd`), including its HTTP layer, policy engine and executor.
 - Wasmtime, the WebAssembly runtime.
-- The two runner components, QuickJS and monty, which interpret all script verbs. Every script verb shares a runner, so a runner defect would affect all of them. They are built once and the host loads them from files you choose.
+- The two runner components, QuickJS and monty, which interpret all script verbs. Every script verb shares a runner, so a runner defect would affect all of them. They are built once and the host loads them from files you choose. The QuickJS runner builds against a vendored, patched QuickJS whose native builtins honour the interrupt; that bounds a fuel-less embedder's loops, not restactd's, which meters fuel. The builtins it does not yet cover are listed in `examples/js-runner/quickjs/POLL-INVENTORY.md`, each with an issue.
 - Native verbs registered by an embedding program, which run as trusted host code.
 
 ## Known limitations

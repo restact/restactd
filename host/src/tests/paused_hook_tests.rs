@@ -392,7 +392,7 @@ async fn carried_by(act: &str) {
                 assert_eq!(g.status, StatusCode::OK, "{}", g.text);
                 raw(&fx.st, "PUT", &url("policy"), &fx.bob, Some("application/json"), &g.text).await
             }
-            _ => raw(&fx.st, "PUT", &url("props"), &fx.bob, Some("application/json"), r#"[{"name":"count","scope":"shared"}]"#).await,
+            _ => raw(&fx.st, "PUT", &url("props"), &fx.bob, Some("application/json"), r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#).await,
         };
         assert_eq!(r.status, StatusCode::NO_CONTENT, "the {act} write: {}", r.text);
         let meta = fx.meta(&route).await;

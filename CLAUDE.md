@@ -256,6 +256,9 @@ features and runs against any compliant server.
   fallback at the pinned commit); the pinned release tag, commit and shas live in `restact-pins.env`, updated per the release ritual
   in `plugins/README.md` via `plugins/tools/update-restact-pins.sh <tag>`. If you change the HTTP surface,
   update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.
+- **A dependency bump may need `make notices`.** `make notices-fingerprint-check` (CI `supply-chain`) names the crate whose
+  licence expression or licence text changed; regenerate `release/notices/`, never hand-edit it
+  (`docs/project/releasing.md#third-party-notices`).
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,
   rules in `.gitleaks.toml`) over the staged changes; `make bootstrap` sets `core.hooksPath`, or
   run `git config core.hooksPath .githooks`. `make secrets-scan` (in `make ci`, and CI's

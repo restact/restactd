@@ -81,7 +81,9 @@ fi
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 build_guest component http-probe || { echo "http-probe build failed"; exit 2; }
+build_guest component http-probe-gated || { echo "http-probe-gated build failed"; exit 2; }
 HPROBE=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm
+HPROBE_GATED=examples/http-probe-gated/target/wasm32-wasip1/release/http_probe_gated.wasm   # also has publish (events)
 
 fresh_data() { [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-http-verbs.XXXXXX")"; }
 
@@ -308,8 +310,9 @@ matrix() {
 
 # ---- the probe verb over HTTP (e)-(g) ---------------------------------------------------------------
 
-# pdep <desc> <route> <kind> <extra query>: upload the probe component as an HTTP verb.
-pdep() { local d="$1" verb="$2" kind="$3"; shift 3; code "$d" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HPROBE" "$B/v1/modules?verb=$verb&kind=$kind&http=true$*"; }
+# pdep <desc> <route> <kind> <extra query>: upload the probe component as an HTTP verb; pdep_with <wasm> does the same with another component.
+pdep_with() { local w="$1" d="$2" verb="$3" kind="$4"; shift 4; code "$d" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$w" "$B/v1/modules?verb=$verb&kind=$kind&http=true$*"; }
+pdep() { pdep_with "$HPROBE" "$@"; }
 # pcall <route> <ops json> [curl args] -> body, newline, status
 pcall() { local r="$1" ops="$2"; shift 2; curl -gs -w '\n%{http_code}' -X POST -H "$JA" --data-binary "$ops" "$@" "$B/v1/$r"; }
 pbody() { printf '%s' "${1%$'\n'*}"; }
@@ -349,7 +352,7 @@ probe_matrix() { # probe_matrix <label> <iso>
 
   say "[$p] a status of 400 or more publishes no event"
   code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ptev/t"
-  pdep "[$p] deploy the publisher probe" 'ptev:act' action '&exec=public'
+  pdep_with "$HPROBE_GATED" "[$p] deploy the publisher probe" 'ptev:act' action '&exec=public'
   r="$(pcall ptev:act '[{"op":"publish","topic":"ptev/t","name":"dropped","data":"{}"},{"op":"set-status","value":409}]')"
   expect "[$p] the 409 publisher answers 409" 409 '' '' "$r"
   r="$(pcall ptev:act '[{"op":"publish","topic":"ptev/t","name":"kept","data":"{}"},{"op":"set-status","value":200}]')"

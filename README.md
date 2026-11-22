@@ -324,3 +324,7 @@ Security tab), not in a public issue. If you cannot use GitHub, email security@r
 restactd is licensed under the [Apache License, Version 2.0](LICENSE). Contributions are accepted
 under the same licence, with a `Signed-off-by:` line on every commit; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Every release archive, the runners tarball and each container image carries `THIRD-PARTY-LICENSES.txt`,
+which lists the licence of each third-party crate that artifact contains and the licence texts. The files
+are generated from the locked dependency graphs and committed under [`release/notices/`](release/notices).

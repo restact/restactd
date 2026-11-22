@@ -207,7 +207,7 @@ async fn stamp_profile_write() {
     for be in backends() {
         let tok = token("alice");
         let (st, route) = unstamped_http_verb(be.store.clone(), &tok, "pw").await;
-        let r = send(&st, "PUT", &format!("/v1/{route}/props"), &tok, "application/json", br#"[{"name":"ok"}]"#.to_vec(), &[]).await;
+        let r = send(&st, "PUT", &format!("/v1/{route}/props"), &tok, "application/json", br#"{"dataProperties":[{"name":"ok"}]}"#.to_vec(), &[]).await;
         assert!(r.status.is_success(), "[{}] {} {}", be.name, r.status, r.text);
         assert_stamped(&st, &route, be.name, "profile write (PUT :verb/props)");
     }

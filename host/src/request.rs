@@ -83,6 +83,10 @@ pub struct RequestContext {
     redirect_origins: Vec<String>,
     /// Set when a worker that may have committed was lost without a decodable reply (ADR-0161 D21).
     unknown_outcome: AtomicBool,
+    /// The root frame refused to run because its stored code could not be read: the route and the fault.
+    /// Set only by the host's fence check (ADR-0016), never from a guest, so an isolation worker can report it
+    /// as a typed field.
+    store_fault: Mutex<Option<(String, crate::registry::CodeFault)>>,
 }
 
 impl RequestContext {
@@ -97,6 +101,7 @@ impl RequestContext {
             read_paths_capped: Mutex::new(false),
             redirect_origins: Vec::new(),
             unknown_outcome: AtomicBool::new(false),
+            store_fault: Mutex::new(None),
         }
     }
 
@@ -116,6 +121,14 @@ impl RequestContext {
 
     pub(crate) fn unknown_outcome(&self) -> bool {
         self.unknown_outcome.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_store_fault(&self, route: &str, fault: crate::registry::CodeFault) {
+        self.store_fault.lock_safe().get_or_insert_with(|| (route.to_string(), fault));
+    }
+
+    pub(crate) fn store_fault(&self) -> Option<(String, crate::registry::CodeFault)> {
+        self.store_fault.lock_safe().clone()
     }
 
     /// A request header value by name (case-insensitive), if present.
@@ -196,6 +209,13 @@ impl RequestContext {
 pub(crate) fn mark_unknown_outcome() {
     if let Some(c) = current() {
         c.mark_unknown_outcome();
+    }
+}
+
+/// Record on the current request that the root frame refused to run because the code of `route` could not be read.
+pub(crate) fn mark_store_fault(route: &str, fault: crate::registry::CodeFault) {
+    if let Some(c) = current() {
+        c.mark_store_fault(route, fault);
     }
 }
 

@@ -71,6 +71,7 @@ fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, 
         invoker_grant: false,
         elevated: None,
         paused: false,
+        code_fault: None,
         native: None,
     };
     exec.ctx.registry.insert(route, "decl", dv);

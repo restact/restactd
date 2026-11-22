@@ -2,7 +2,7 @@
 //! return, so the frame's writes, its hooks and its buffered events are discarded, at every consistency
 //! level and whatever the level's own commit strategy is.
 //!
-//! The guest is `examples/http-probe`. Besides the ops `http_response_tests` lists, these cells use:
+//! The guest is `examples/http-probe-gated`. Besides the ops `http_response_tests` lists, these cells use:
 //!
 //! * `{"op":"publish","topic":..,"name":..,"data":<string, default "">}` calls `event.publish`.
 //! * `{"op":"set-at-if","path":..,"value":<string>,"expected":<string, absent = none>}` calls
@@ -25,7 +25,7 @@
 //! feature is on.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::http_probe::probe_bytes;
+use super::http_probe::gated_probe_bytes;
 use super::*;
 use crate::http_verb::frame::HttpOutcome;
 use crate::http_verb::frame_tests::entry;
@@ -54,7 +54,7 @@ fn levels() -> [(&'static str, bool); 3] {
 pub(crate) fn rig_on(store: Arc<dyn crate::store::Store>, atomic: bool) -> Arc<WasmtimeExecutor> {
     let mut e = WasmtimeExecutor::new(store).expect("executor");
     e.set_atomic_invocation(atomic);
-    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &gated_probe_bytes()).expect("the probe is a component");
     let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
     e.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
@@ -109,6 +109,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         },
     );
@@ -203,6 +204,7 @@ fn hook(e: &WasmtimeExecutor, object: &str, marker: &str) {
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         },
     );

@@ -545,7 +545,7 @@ property_nocache_rows() {
   sleep 2
   # A waiting write holds neither the verb key nor the object lock, so a write that takes the key answers while they
   # still wait behind xavier's slot; one that waited for their key could only answer after the slot's child is gone.
-  printf '%s' '[]' >"$RUN_DIR/props.json"
+  printf '%s' '{"dataProperties":[]}' >"$RUN_DIR/props.json"
   r=$(req PUT /v1/pc:run/props alice application/json "$RUN_DIR/props.json" 40)
   if ! is2xx "${r%% *}"; then bad "PUT :verb/props beside the waiting writes: $r $(cat "$RUN_DIR/r.body")"
   elif xchild_alive; then ok "PUT :verb/props answers while 6 policy writes and a rollback wait behind the slot (${r#* }s)"

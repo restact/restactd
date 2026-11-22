@@ -205,7 +205,7 @@ impl Fx {
         let q = format!("verb={}/{{id}}:decl&kind=action&exec=public&lang=text/javascript&wall_ms=30000", fx.root);
         let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("text/javascript"), br#"function invoke(i){ return "ok"; }"#.to_vec()).await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy the declaring verb: {}", r.text);
-        let props = r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+        let props = r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#;
         let r = fx.call("PUT", &format!("{}/{{id}}:decl/props", fx.root), Some(&fx.alice), Some("application/json"), props.as_bytes().to_vec()).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "declare props: {}", r.text);
         fx.hooks().await;

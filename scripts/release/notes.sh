@@ -101,7 +101,7 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   fi
   printf '%s\n\n' "$BODY" | sed -e '/./,$!d'
   printf '## Downloads\n\n'
-  printf 'Each archive unpacks to `<name>-<version>-<target>/` with `bin/`, `share/` and `LICENSE`.\n\n'
+  printf 'Each archive unpacks to `<name>-<version>-<target>/` with `bin/`, `share/`, `LICENSE` and `THIRD-PARTY-LICENSES.txt` (the licences of the bundled third-party components).\n\n'
   printf '| Archive | Contents |\n|---|---|\n'
   for t in $TARGETS; do
     printf '| `restactd-%s-%s.tar.gz` | the host, without PostgreSQL |\n' "$TAG" "$t"
@@ -115,7 +115,7 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   for t in $TARGETS; do
     printf '| `restact-conformance-%s-%s.tar.gz` | the conformance runner |\n' "$TAG" "$t"
   done
-  printf '| `restactd-runners-%s.tar.gz` | the JavaScript, Python and WebAssembly runner components |\n' "$TAG"
+  printf '| `restactd-runners-%s.tar.gz` | the JavaScript, Python and WebAssembly runner components, with `LICENSE` and `THIRD-PARTY-LICENSES.txt` |\n' "$TAG"
   printf '| `restactd-docs-%s.tar.gz` | the documentation site as static files, for restact.org/docs |\n' "$TAG"
   printf '| `checksums.txt` | SHA-256 of every file above |\n\n'
   if [ "$HAVE_SLIM" = 1 ]; then

@@ -193,7 +193,7 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
         refused(&r, &format!("[{n}] delegated PUT :list/code"));
         let r = jsn(&st, "POST", "/v1/:list/rollback", &dt, &rb.to_string()).await;
         refused(&r, &format!("[{n}] delegated POST :list/rollback"));
-        let r = jsn(&st, "PUT", "/v1/:list/props", &dt, r#"[{"name":"p","acl":{"read":["public"],"write":["public"]}}]"#).await;
+        let r = jsn(&st, "PUT", "/v1/:list/props", &dt, r#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#).await;
         refused(&r, &format!("[{n}] delegated PUT :list/props"));
         assert_eq!(st.exec.verb_source(":list").expect("source").0, before_src, "[{n}] a refused delegated request changed the code");
         assert_eq!(format!("{:?}", st.exec.verb_props(":list")), before_props, "[{n}] a refused delegated request changed the props");
@@ -201,7 +201,7 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
         // The operator's own bearer is unaffected.
         let r = jsn(&st, "POST", "/v1/:list/rollback", &ops, &rb.to_string()).await;
         assert!(r.status.is_success(), "[{n}] control: operator rollback: {} {}", r.status, r.text);
-        let r = jsn(&st, "PUT", "/v1/:list/props", &ops, r#"[{"name":"p","acl":{"read":["public"],"write":["public"]}}]"#).await;
+        let r = jsn(&st, "PUT", "/v1/:list/props", &ops, r#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#).await;
         assert!(r.status.is_success(), "[{n}] control: operator root props: {} {}", r.status, r.text);
     }
 }
