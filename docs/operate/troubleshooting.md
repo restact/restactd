@@ -117,6 +117,14 @@ A mode record that is neither `pairwise` nor `real` (a damaged `store/identity.m
 
 A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY_CLAIMS` that names `sub`, `act`, `grant` or the OIDC subject claim or holds an empty entry, also refuses boot and names the variable.
 
+### Refuses to start: could not read the deployments
+
+```text
+Error: refusing to boot: could not read the deployments from the store: <error>
+```
+
+The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. Under `RESTACT_ISOLATION=process`, a worker that cannot list them cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
+
 ### Refuses to start over an authentication setting
 
 A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:
@@ -343,6 +351,30 @@ A stored component compiles on its first call after a restart, unless the compil
 
 A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
 
+### `503` naming the verb's stored code
+
+```json
+{"detail":"the verb's stored code could not be read; retry","restact_code":"unavailable",…}
+```
+
+```json
+{"detail":"the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it","restact_code":"unavailable",…}
+```
+
+At startup, on a reload and on every worker's restore, the host reads each deployed verb's code from the store. When that read fails or the code is gone, the host writes `warning: blob read failed for '<route>': <error>` or `warning: blob <sha256> missing for '<route>'` to stderr, once per route, and keeps the verb's place. The verb's property declarations, policy and route resolution still apply, so a property it declares `read: owner` stays hidden and a more specific route is not replaced by a less specific one. Only the code is unavailable: invoking the verb answers `503`, and changing its properties is refused with the same `503`.
+
+The first form carries `Retry-After: 1`. The read failed, usually a store under load or a failover, and the same call can succeed once the store answers. What lifts the refusal depends on the store. On PostgreSQL the reconcile tick (`RESTACT_PG_RESYNC_INTERVAL_SECS`) re-reads the code and lifts it. The filesystem store has no tick, so a retry does not heal it: only a restart lifts the refusal, or the owner redeploying the verb.
+
+The second form has no `Retry-After`. The store answered and has no such code, or the bytes it holds fail their content check, so a retry cannot clear it. The usual causes are an incomplete backup or copy of the data directory, a removed file, or a damaged one. The verb's owner heals it by redeploying the verb or by deleting it, on every store. An operator restores the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
+
+### `503` on every request after a failed reset
+
+```json
+{"detail":"the verb's stored code could not be read; retry","restact_code":"unavailable",…}
+```
+
+`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with the same `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does.
+
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 
 A call to a verb that worked before answers `503 unavailable` with `Retry-After`, or a write succeeds but its `onCreate`, `onChange` or `onDelete` hook logged a failure. The host keeps compiled components loaded only up to `RESTACT_LOADED_COMPONENTS_MAX_BYTES` and drops the least recently used for space, so a verb or hook that was dropped is loaded again at its next use. With the disk compile cache on that is a quick open that takes no compile slot. With `RESTACT_COMPILE_CACHE_DIR=off`, or the entry gone from disk, the reload compiles, takes a turn in the deploy queue and, if no slot comes free before the request deadline, answers the same busy `503`; a hook that waited too long is logged and the write stays committed. Retry, then check the boot line `loaded components: up to N bytes per process; runners pinned: M bytes` against how many verbs you deploy and call (see [Performance](performance.md#sizing)); raise the variable, or turn the disk cache on. A reload is never charged to a fuel or call quota.
@@ -409,6 +441,13 @@ A tier can also be off because a runner was refused. If the log says a runner's 
 
 ```text
 warning: JS runner at <path> sha256 is <actual> but this release build pins <expected>; refusing to register (JavaScript tier disabled); to run a different runner set both RESTACT_JS_RUNNER_WASM and RESTACT_JS_RUNNER_SHA
+```
+
+A tier can also be off because the runner took longer to compile than the compile limit allows. The runners compile at boot under `RESTACT_COMPILE_CPU_SECONDS`, and a small or CPU-throttled host can run past it. The host then logs one of these two warnings, and the tier stays off until you raise the variable and restart. On a source build with no runner pin, a runner already stored from an earlier boot keeps serving, and the warning says so in place of "tier off":
+
+```text
+warning: the Python runner at <path> hit the compile CPU limit of 30 s (RESTACT_COMPILE_CPU_SECONDS); Python tier off, raise the limit and restart to register it
+warning: the Python runner at <path> was stopped at the compile wall-clock limit of 61 s, which RESTACT_COMPILE_CPU_SECONDS sets; Python tier off, raise the variable and restart to register it
 ```
 
 A refused or unreadable runner withdraws the tier: discovery drops the language and a new deploy returns `415`, while verbs already deployed keep running with the runner they were deployed with. That holds on the filesystem store and on PostgreSQL alike. The boot line is `javascript: off (<reason>)` when the tier is gone and `javascript: stored runner kept (<reason>)` only when no pin is set, the default file is absent or cannot be registered, and a stored runner still serves it. If the layout line reads `checkout` for a binary you installed, the executable could not be resolved at start (for example it was replaced while running); the warning above the line gives the reason, and restarting the process fixes it.

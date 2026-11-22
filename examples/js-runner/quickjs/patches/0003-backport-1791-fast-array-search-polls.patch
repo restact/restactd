@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sat, 14 Nov 2026 23:08:54 -0600
+Subject: [PATCH] Poll for interrupts in fast-array indexOf, lastIndexOf and
+ includes
+
+Backport of quickjs-ng/quickjs#1791 (head 2f1e1cb6b93308443c989fc17c22f1e5c3ff7325)
+as it applies to 0fdea21f, so the patch can be dropped when upstream merges it.
+A fast array search loop has no poll of its own (the generic loops got one in
+#1674): a search over a large array held the thread without reaching the
+interrupt handler. The loop polls once per JS_INTERRUPT_POLL_INTERVAL
+elements. The poll sits before the element is read and an exception returns
+at once, so nothing read from arrp before it is used after it.
+
+Hunks taken: the three poll sites in js_array_includes, js_array_indexOf and
+js_array_lastIndexOf, verbatim. indexOf is what the fast_indexof and
+reentrancy_indexof cells need; includes and lastIndexOf are the same loop in
+the same file and are taken with fast_includes and fast_lastindexof cells of
+their own.
+Hunks left out: the JS_INTERRUPT_POLL_INTERVAL definition, which an earlier
+patch in this series already adds.
+Deviation: none beyond the omitted definition.
+
+Upstream: backport of https://github.com/quickjs-ng/quickjs/pull/1791 @ 2f1e1cb6b93308443c989fc17c22f1e5c3ff7325
+License: MIT
+---
+ quickjs.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 386d6e5..8f6cf8a 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -43869,6 +43869,8 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
+         }
+         if (js_get_fast_array(ctx, obj, &arrp, &count)) {
+             for (; n < count; n++) {
++                if (unlikely(n % JS_INTERRUPT_POLL_INTERVAL == 0) && js_poll_interrupts(ctx))
++                    goto exception;
+                 if (js_strict_eq2(ctx, argv[0], arrp[n],
+                                   JS_EQ_SAME_VALUE_ZERO)) {
+                     goto done;
+@@ -43918,6 +43920,8 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
+         }
+         if (js_get_fast_array(ctx, obj, &arrp, &count)) {
+             for (; n < count; n++) {
++                if (unlikely(n % JS_INTERRUPT_POLL_INTERVAL == 0) && js_poll_interrupts(ctx))
++                    goto exception;
+                 if (js_strict_eq2(ctx, argv[0], arrp[n], JS_EQ_STRICT)) {
+                     goto done;
+                 }
+@@ -43969,6 +43973,8 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
+         }
+         if (js_get_fast_array(ctx, obj, &arrp, &count) && count == len) {
+             for (; n >= 0; n--) {
++                if (unlikely(n % JS_INTERRUPT_POLL_INTERVAL == 0) && js_poll_interrupts(ctx))
++                    goto exception;
+                 if (js_strict_eq2(ctx, argv[0], arrp[n],
+                                   JS_EQ_STRICT)) {
+                     goto done;
+-- 
+2.56.0
+

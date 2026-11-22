@@ -3048,7 +3048,7 @@ async fn verb_property_span_wraps_a_props_write() {
     let req = Request::builder()
         .method("PUT")
         .uri("/v1/spans:propSpan/props")
-        .body(Body::from(r#"[{"name":"tag"}]"#))
+        .body(Body::from(r#"{"dataProperties":[{"name":"tag"}]}"#))
         .unwrap();
     let (s, b) = send(&st, req).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");

@@ -23,7 +23,7 @@ make run                   # serves http://127.0.0.1:8080
 
 `./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema). Without gitleaks, the first `git commit` fails in the secret-scan hook that bootstrap enables.
 
-Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the `rust:` tag and digest of the Dockerfile's builder and runners stages. `make check-toolchain-pin` fails if they disagree.
+Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the `rust:` tag and digest of the Dockerfile's builder and runners stages. `make check-toolchain-pin` fails if they disagree. A change to `Cargo.lock`, `deny.toml` or that pin can also need `make notices`; see [Third-party notices](releasing.md#third-party-notices).
 
 ## Formatting
 

@@ -34,7 +34,7 @@ use crate::coordinator::Coordinator;
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::quota::Quotas;
-use crate::registry::{DeployedVerb, Registry, VerbInfo};
+use crate::registry::{CodeFault, DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -5571,6 +5571,16 @@ fn invoke_core_resolved(
         });
     }
 
+    // A fenced record (ADR-0016): its code could not be read at restore, so nothing runs. After the
+    // execute check, so a caller who may not run the verb learns nothing of the store, and on the one path
+    // every invocation takes: a root, a composed call, a lifecycle hook and a schedule or subscription firing.
+    if let Some(fault) = dv.code_fault {
+        if is_root {
+            crate::request::mark_store_fault(route, fault);
+        }
+        return Err(code_fault_error(fault));
+    }
+
     // Required features (draft, Deployment profile): after the execute check, so a caller who may
     // not run the verb learns nothing of it, and on this one path every invocation takes: a root,
     // a composed call, a lifecycle hook and a schedule or subscription firing. The host attests the
@@ -6267,6 +6277,9 @@ fn invoke_native(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
+    /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
+    /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
+    restore_fault: std::sync::atomic::AtomicBool,
 }
 
 impl ExecCtx {
@@ -6720,16 +6733,21 @@ impl WasmtimeExecutor {
         // No reconcile may read the store between the registry clear and the wipe: it would
         // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
         // and can, on PostgreSQL only; the next resync heals it.)
-        let (_reconcile, _) = self.ctx.registry.begin_reconcile();
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
         let released = self.ctx.pre_cache.lock_safe().reset();
         drop(released);
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
         self.ctx.source_cache.lock_safe().clear();
-        self.store
-            .wipe_all()
-            .map_err(|e| InvokeError::Trap(format!("store wipe failed: {e}")))?;
+        if let Err(e) = self.store.wipe_all() {
+            // The store may still hold records, and an empty registry applies none of their declarations
+            // (ADR-0016): rebuild what is left while the reconcile guard is held.
+            self.reindex_after_failed_wipe(floor);
+            return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
+        }
+        // The store and the registry are both empty now, so they agree again.
+        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctx.event_bus.reset();
         Ok(())
     }
@@ -6787,6 +6805,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
+        if let Some(e) = self.restore_refusal() {
+            return Err(e);
+        }
         let tenant = entry.map_or_else(|| CostAccount::principal(principal.label()), |e| e.cost_account(principal.label()));
         let (object_path, verb) = split_route(route);
         // `resolve_def_route` (not `resolve`): the DEFINITION path is what the
@@ -6950,8 +6971,13 @@ impl WasmtimeExecutor {
             crate::request::with_request(ctx.clone(), || self.invoke_metered_entered(route, required, principal, input, Some(entry)));
         // with_request clears rather than restores, so the mark the commit set here is carried to the context
         // the worker reports from (ADR-0161 D21).
-        if let (Some(o), true) = (outer, ctx.unknown_outcome()) {
-            o.mark_unknown_outcome();
+        if let Some(o) = outer {
+            if ctx.unknown_outcome() {
+                o.mark_unknown_outcome();
+            }
+            if let Some((route, fault)) = ctx.store_fault() {
+                o.mark_store_fault(&route, fault);
+            }
         }
         let http = ctx.http_response().map(|(status, headers)| crate::process_exec::WireHttp {
             status,
@@ -6969,6 +6995,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
+        if let Some(e) = self.restore_refusal() {
+            return (Err(e), 0, None);
+        }
         let (object_path, verb) = split_route(route);
         let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
             Ok(r) => r,

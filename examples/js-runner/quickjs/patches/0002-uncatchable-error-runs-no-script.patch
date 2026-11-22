@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sat, 14 Nov 2026 22:57:59 -0600
+Subject: [PATCH] Run no script while an uncatchable error is built or
+ propagates
+
+JS_ThrowInterrupted built the error's backtrace before marking it
+uncatchable, and the interpreter builds the backtrace again in each frame the
+error unwinds through. Both read Error.stackTraceLimit (which can call
+valueOf) and call Error.prepareStackTrace, so a script could run in the middle
+of a native builtin, for example to shrink the array that builtin is walking,
+while the host is trying to stop it. JS_IteratorClose likewise looked up and
+called `return` while an interrupt was pending.
+
+Mark the error first, and make build_backtrace skip both for an uncatchable
+error: a numeric limit is honoured, any other value gets the default of 10,
+and the stack string is formatted natively. JS_IteratorClose leaves an
+uncatchable error pending and calls nothing, as the interpreter's own
+for-of unwinding already does. No script can catch an uncatchable error, so
+only code that ran during the abort is lost.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 43 ++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 92c10a3..386d6e5 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8192,7 +8192,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
+     const char *str1;
+     JSObject *p;
+     JSFunctionBytecode *b;
+-    bool backtrace_barrier, has_prepare, has_filter_func;
++    bool backtrace_barrier, has_prepare, has_filter_func, uncatchable;
+     JSRuntime *rt;
+     JSCallSiteData csd[64];
+     uint32_t i;
+@@ -8205,13 +8205,26 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
+     rt->in_build_stack_trace = true;
+     error_obj = js_dup(error_val);
+ 
++    // An uncatchable error (an interrupt) must not run script while it is
++    // built or propagates: no Error.stackTraceLimit coercion, no
++    // Error.prepareStackTrace. The backtrace is formatted natively instead.
++    uncatchable = JS_IsUncatchableError(error_val);
++
+     // Save exception because conversion to double may fail.
+     saved_exception = JS_GetException(ctx);
+ 
+     // Extract stack trace limit.
+     // Ignore error since it sets d to NAN anyway.
+     // coverity[check_return]
+-    JS_ToFloat64(ctx, &d, ctx->error_stack_trace_limit);
++    if (!uncatchable) {
++        JS_ToFloat64(ctx, &d, ctx->error_stack_trace_limit);
++    } else if (JS_VALUE_GET_TAG(ctx->error_stack_trace_limit) == JS_TAG_INT) {
++        d = JS_VALUE_GET_INT(ctx->error_stack_trace_limit);
++    } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(ctx->error_stack_trace_limit))) {
++        d = JS_VALUE_GET_FLOAT64(ctx->error_stack_trace_limit);
++    } else {
++        d = 10; // not a number: coercing it could run script, use the default
++    }
+     if (isnan(d) || d < 0.0)
+         stack_trace_limit = 0;
+     else if (d > INT32_MAX)
+@@ -8229,7 +8242,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
+     has_filter_func = backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC;
+     i = 0;
+ 
+-    if (!JS_IsNull(ctx->error_ctor)) {
++    if (!uncatchable && !JS_IsNull(ctx->error_ctor)) {
+         prepare = js_dup(ctx->error_prepare_stack);
+         has_prepare = JS_IsFunction(ctx, prepare);
+     }
+@@ -8641,8 +8654,24 @@ static JSValue JS_ThrowTypeErrorInvalidClass(JSContext *ctx, int class_id)
+ 
+ static void JS_ThrowInterrupted(JSContext *ctx)
+ {
+-    JS_ThrowInternalError(ctx, "interrupted");
+-    JS_SetUncatchableError(ctx, ctx->rt->current_exception);
++    JSRuntime *rt = ctx->rt;
++    JSStackFrame *sf = rt->current_stack_frame;
++    JSValue obj;
++
++    /* Mark the error before its backtrace is built, so building it runs no
++       script. A bytecode caller adds the backtrace at its exception label,
++       which respects the mark the same way. */
++    obj = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "interrupted");
++    if (unlikely(JS_IsException(obj))) {
++        /* out of memory: throw JS_NULL to avoid recursing */
++        obj = JS_NULL;
++    } else {
++        JS_SetUncatchableError(ctx, obj);
++        if (!rt->in_out_of_memory &&
++            (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
++            build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
++    }
++    JS_Throw(ctx, obj);
+ }
+ 
+ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
+@@ -17105,6 +17134,10 @@ static int JS_IteratorClose(JSContext *ctx, JSValueConst enum_obj,
+     int res;
+ 
+     if (is_exception_pending) {
++        /* An uncatchable error stays pending: looking up and calling `return`
++           would run script while the host is stopping it. */
++        if (JS_IsUncatchableError(ctx->rt->current_exception))
++            return -1;
+         ex_obj = ctx->rt->current_exception;
+         ctx->rt->current_exception = JS_UNINITIALIZED;
+         res = -1;

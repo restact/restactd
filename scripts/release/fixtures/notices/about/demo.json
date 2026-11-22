@@ -1,0 +1,59 @@
+{
+ "crates": [
+  {
+   "license": "Apache-2.0",
+   "package": {
+    "id": "path+file://@ROOT@/examples/demo#fx-demo@0.1.0",
+    "license": "Apache-2.0",
+    "manifest_path": "@ROOT@/examples/demo/Cargo.toml",
+    "name": "fx-demo",
+    "source": null,
+    "version": "0.1.0"
+   }
+  },
+  {
+   "license": "MIT",
+   "package": {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.5.0",
+    "license": "MIT OR Apache-2.0",
+    "manifest_path": "@REG@/bitflags-2.5.0/Cargo.toml",
+    "name": "bitflags",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "2.5.0"
+   }
+  }
+ ],
+ "licenses": [
+  {
+   "first_of_kind": true,
+   "id": "MIT",
+   "name": "MIT",
+   "source_path": "@REG@/bitflags-2.5.0/LICENSE",
+   "text": "Copyright (c) bitflags developers\nBITFLAGS-MIT-FIXTURE\n",
+   "used_by": [
+    {
+     "crate": {
+      "id": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.5.0",
+      "license": "MIT OR Apache-2.0",
+      "manifest_path": "@REG@/bitflags-2.5.0/Cargo.toml",
+      "name": "bitflags",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.5.0"
+     },
+     "path": null
+    }
+   ]
+  }
+ ],
+ "overview": [
+  {
+   "count": 1,
+   "id": "fixture",
+   "indices": [
+    0
+   ],
+   "name": "fixture",
+   "text": "Copyright (c) bitflags developers\nBITFLAGS-MIT-FIXTURE\n"
+  }
+ ]
+}

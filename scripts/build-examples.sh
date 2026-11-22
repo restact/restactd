@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 # EXAMPLES="demo word-count" builds only those; unset builds them all.
 want() { [ -z "${EXAMPLES:-}" ] || case " $EXAMPLES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
-for ex in demo render-html render-pdf obj-probe obj-remove-probe identity-probe http-probe word-count summarize lifecycle-hook; do
+for ex in demo render-html render-pdf obj-probe obj-remove-probe identity-probe http-probe http-probe-gated word-count summarize lifecycle-hook; do
   if want "$ex" && [ -d "examples/$ex" ]; then
     echo "==> building examples/$ex"
     ( cd "examples/$ex" && cargo component build --release )

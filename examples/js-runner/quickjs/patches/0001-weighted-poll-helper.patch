@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sat, 14 Nov 2026 22:28:44 -0600
+Subject: [PATCH] Add a weighted interrupt poll for native work
+
+js_poll_interrupts counts one unit per interpreted poll point, so a builtin
+that loops natively never reaches the handler. js_poll_interrupts_n charges a
+number of units and calls the handler once when the tick is used up;
+js_interrupt_debit charges without polling, for a leaf that cannot return an
+exception and whose enclosing loop polls. A charge is clamped to one tick so
+the counter cannot overflow.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 508a3ca..92c10a3 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8667,6 +8667,49 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+     }
+ }
+ 
++/* Native work is charged in poll units: one unit is what one interpreted poll
++   point costs, and a tick is JS_INTERRUPT_COUNTER_INIT units. A unit should
++   cost between 50 and 1000 fuel on a wasm build, so each constant below is the
++   amount of work that fits that window. */
++#define JS_INTERRUPT_POLL_INTERVAL 2048 /* elements per tight inner chunk */
++#define JS_POLL_CHARS_PER_UNIT   16 /* chars scanned, compared, copied or appended */
++#define JS_POLL_LIMBS_PER_UNIT    8 /* BigInt limb multiply-add or divide steps */
++#define JS_POLL_VALUES_PER_UNIT   4 /* JSValue copies or swaps in a fast array */
++#define JS_POLL_MOVES_PER_UNIT   16 /* insertion-sort moves in libunicode */
++#define JS_POLL_PROP_OP_UNITS     1 /* one Get/Set/Has/Delete on a non-fast object */
++#define JS_POLL_TOKEN_UNITS       1 /* one JSON token */
++
++/* A charge is at most one tick, so the int counter cannot overflow and a huge
++   operand cannot skip the handler. */
++static inline int js_interrupt_units(int64_t units)
++{
++    if (units < 0)
++        return 0;
++    if (units > JS_INTERRUPT_COUNTER_INIT)
++        return JS_INTERRUPT_COUNTER_INIT;
++    return (int)units;
++}
++
++/* Charge `units` and call the handler once if the tick is used up. */
++static inline __maybe_unused __exception int js_poll_interrupts_n(JSContext *ctx, int64_t units)
++{
++    ctx->interrupt_counter -= js_interrupt_units(units);
++    if (unlikely(ctx->interrupt_counter <= 0)) {
++        return __js_poll_interrupts(ctx);
++    } else {
++        return 0;
++    }
++}
++
++/* Charge without polling, for a leaf that cannot return an exception. The
++   caller's enclosing loop polls; the counter stops at 0, so the next poll
++   fires the handler. */
++static inline __maybe_unused void js_interrupt_debit(JSContext *ctx, int64_t units)
++{
++    int n = js_interrupt_units(units);
++    ctx->interrupt_counter = ctx->interrupt_counter > n ? ctx->interrupt_counter - n : 0;
++}
++
+ /* return -1 (exception) or true/false */
+ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
+                                    JSValueConst proto_val, bool throw_flag)

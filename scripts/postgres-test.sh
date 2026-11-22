@@ -723,9 +723,9 @@ for i in $(seq 1 10); do
     poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/props$i:$v/code" || { bad "props$i:$v did not propagate to B"; props_bad=$((props_bad+1)); continue 2; }
   done
   ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-      -d '[{"name":"count"}]' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
+      -d '{"dataProperties":[{"name":"count"}]}' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
   ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-      -d '[{"name":"count"}]' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
+      -d '{"dataProperties":[{"name":"count"}]}' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
   wait
   pa=$(cat "$RACE_DIR/props-$i-A" 2>/dev/null); pb=$(cat "$RACE_DIR/props-$i-B" 2>/dev/null)
   case "$pa $pb" in "204 409"|"409 204") ;; *) props_bad=$((props_bad+1)); echo "    object props$i -> A(props$i:a)=$pa B(props$i:b)=$pb (want one 204 and one 409)";; esac

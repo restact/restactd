@@ -134,7 +134,7 @@ impl Fx {
             &self.alice,
             &format!("{r}/{{id}}:once"),
             &format!(r#"function invoke(i){{ obj.set("once","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#),
-            Some(r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#),
+            Some(r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#),
         )
         .await;
         // Bob's onChange hook counts its runs per object.
@@ -161,7 +161,7 @@ impl Fx {
             &self.alice,
             &format!("{r}/{{id}}:assign"),
             &format!(r#"function invoke(i){{ obj.set("slot","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#),
-            Some(r#"[{"name":"slot","acl":{"read":["public"],"write":["prop:assignee"]}}]"#),
+            Some(r#"{"dataProperties":[{"name":"slot","acl":{"read":["public"],"write":["prop:assignee"]}}]}"#),
         )
         .await;
     }
@@ -432,7 +432,7 @@ enum Fault {
 impl Fx {
     async fn deploy_fault_verbs(&self) {
         let (r, g) = (&self.root, self.gate());
-        self.deploy(&self.alice, &format!("{r}/{{id}}:shr"), &format!(r#"function invoke(i){{ obj.set("cnt","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#), Some(r#"[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]"#)).await;
+        self.deploy(&self.alice, &format!("{r}/{{id}}:shr"), &format!(r#"function invoke(i){{ obj.set("cnt","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#), Some(r#"{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#)).await;
         // `fgn` buffers the foreign write and then parks (atomic consistency commits it on return).
         // `fgw` parks first: a conditional-consistency `set-at` writes through at the call, so the
         // fault must be armed during the hold, before the write runs.
