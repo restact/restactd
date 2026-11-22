@@ -53,7 +53,7 @@ A failure message names the crate or file and ends in the fix. "run make notices
 
 Some texts are tied to a version rather than to a fingerprint. `texts.toml` holds an upstream licence file for `monty`, `ruff` and `rquickjs-core` at the version it was fetched for, and `check-notices` fails when `Cargo.lock` moves off that version. Fetch the new upstream file at the published commit, record its repository, commit, path and sha256, and run `make notices`. The same applies to the Rust toolchain and the WASI SDK: the toolchain section carries the standard library text for the version in `rust-toolchain.toml` and the `wasi-libc` and `compiler-rt` texts for `WASI_SDK_VERSION` in `release/versions.env`, so changing either version fails the check until that section is renewed.
 
-The fingerprint cannot see a bump that adds a licence-bearing file the fingerprint does not already list. `make notices-verify` finds that at tag time, before anything is published, so a release that would ship a stale notices file fails closed. If it fails there, run `make notices` on a branch, merge it and tag again.
+The fingerprint cannot see a bump that adds or changes a licence-bearing file the fingerprint does not already list. `make notices-verify` finds that at tag time, before anything is published, so a release that would ship a stale notices file fails closed. If it fails there, run `make notices` on a branch, merge it and tag again.
 
 ## Local dry runs
 
