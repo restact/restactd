@@ -341,6 +341,12 @@ fresh sl; python3 "$MUT" "$FXD" "$REG" add slicecrate 0.1.0 MIT --text 'SLICE-FI
 printf 'WHOLE-FILE-FIXTURE preamble\nSLICE-FIXTURE permission is hereby granted\nepilogue\n' > "$REG/slicecrate-0.1.0/LICENSE"
 nt --generate
 wantok "generate succeeds when the text is a slice of a root licence file cargo-about names"
+fresh ps; python3 "$MUT" "$FXD" "$REG" add partcrate 0.1.0 MIT --srcpath src/README.md --text 'PART-FIXTURE permission is hereby granted'
+printf 'PART-FIXTURE readme preamble\nPART-FIXTURE permission is hereby granted\nmore readme\n' > "$REG/partcrate-0.1.0/src/README.md"
+nt --generate
+wantok "generate succeeds when the text is a slice of an uncovered in-crate file cargo-about names"
+grep -E "^host@$T	partcrate	" "$R/release/notices/fingerprint.txt" | grep -qE "	src/README.md=[0-9a-f]{64}$" \
+  && ok "an uncovered in-crate file holding the text as part of it is the recorded source" || bad "an uncovered in-crate file holding the text as part of it is the recorded source"
 fresh dg; python3 "$MUT" "$FXD" "$REG" add dangcrate 0.1.0 MIT --srcpath "$SP" --text 'HEADER-FIXTURE permission is hereby granted'
 ln -s nowhere-at-all "$REG/dangcrate-0.1.0/src/dangling"
 nt --generate

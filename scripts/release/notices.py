@@ -436,7 +436,8 @@ def covered_by_root_hashes(rel, base, name):
 
 def used_source_paths(p, aidx, base):
     """In-crate paths holding a licence text of this crate that the root hashes do not cover. The record depends on the
-    crate's files and the text, never on which duplicate (or other crate's file) cargo-about happened to name."""
+    crate's files and the text, never on which duplicate (or other crate's file) cargo-about happened to name. A text no
+    file holds whole (a licence inside a README) is recorded at the in-crate file cargo-about names."""
     out = set()
     d = crate_dir(p)
     name = p["name"]
@@ -464,6 +465,8 @@ def used_source_paths(p, aidx, base):
                     continue
                 if norm_key(read_text(fp)) == key:
                     found.add(frel)
+        if not found and not (rel == ".." or rel.startswith("../")):
+            found.add(rel)
         if not found:
             err("crate %s: cannot tell which of its files cargo-about took a licence text from (its report points at %s)" % (name, sp))
         out |= found
