@@ -103,7 +103,7 @@ For a harness, `--format json` prints one JSON object per line for each check in
 {"id":"OPT/ASYNC-02","result":"SKIP","detail":"feature 'async-operations' not advertised"}
 ```
 
-`result` is `PASS`, `FAIL`, `WARN` or `SKIP`, and `detail` is the reason, or `null` for a `PASS` (a check that allows several outcomes names the one the server gave). The exit status and stderr are the same as for the table. Treat exit 2 as an error: the list may be empty or the run may be unusable.
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`, and `detail` is the reason, or `null` for a `PASS`, except that a check allowing several outcomes names the one the server gave. The exit status and stderr are the same as for the table. Treat exit 2 as an error: the list may be empty or the run may be unusable.
 
 The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `DISCOVERY/`, `IDENT/`, `OPENAPI/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
 

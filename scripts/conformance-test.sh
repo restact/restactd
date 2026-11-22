@@ -206,6 +206,7 @@ run_against() {
     conf >"$out" 2>&1
     sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
     cat "$out"
+    grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out" || { echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS with the 400 outcome"; RC=1; }
     grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
     rm -f "$out"
   else

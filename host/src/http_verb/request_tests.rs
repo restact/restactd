@@ -72,7 +72,8 @@ fn any_other_field_on_two_lines_is_400() {
     assert_eq!(s, 400, "{d}");
     // Control: the same field on one line is read.
     assert_eq!(value(&read(&["x-a"], &["x-a"], &[], &[("x-a", b"1")]), "x-a"), Some("1"));
-    // A field no webhook scheme names is refused by this rule alone, not by signature verification.
+    // content-type is the field OPT/HTTPV-REQUEST-ACCESS sends twice, and that check also accepts a combined read,
+    // so the host's refusal of it is pinned here.
     let (s, d) = refused(&["content-type"], &["content-type"], &[], &[("content-type", b"one"), ("content-type", b"two")]);
     assert_eq!(s, 400, "{d}");
 }

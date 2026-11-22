@@ -50,9 +50,12 @@ impl Passed for () {
         None
     }
 }
-impl Passed for Option<String> {
+/// A pass that names the outcome the server gave. A newtype, so a `run_cond` closure (whose `Some` is a skip) cannot
+/// be passed to `run` and turn into a pass.
+struct Note(String);
+impl Passed for Note {
     fn note(self) -> Option<String> {
-        self
+        Some(self.0)
     }
 }
 
@@ -124,7 +127,7 @@ impl Runner {
         self.records.push(rec);
     }
 
-    /// A check that allows several outcomes returns `Ok(Some(note))`: it passes and names the one the server gave.
+    /// A check that allows several outcomes returns `Ok(Note(..))`: it passes and names the one the server gave.
     fn run<T: Passed>(&mut self, id: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<T, String>) {
         if !self.selected(id) {
             return;
@@ -4390,9 +4393,10 @@ fn httpv_ceiling(disc: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A ceiling name that is a known single-value field, so a repeated field line is an error (Request access).
-/// A field whose definition admits a list is combined by the server instead, so none is chosen by elimination.
-/// No field a webhook scheme names: verification refuses those on two lines whatever the platform combined.
+/// A ceiling name that is a known single-value field, so a repeated field line is refused `400`, or read as
+/// `one, two` where the platform combined the lines (Request access). A field whose definition admits a list is
+/// combined by the server instead, so none is chosen by elimination.
+/// Only `content-type`: RFC 9110 fixes it as single-value; a field a webhook scheme names is left to the webhook checks.
 fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
     const SINGLE: [&str; 1] = ["content-type"];
     SINGLE.iter().find(|n| ceiling.iter().any(|c| c == *n)).map(|n| n.to_string())
@@ -5293,7 +5297,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     });
 
     // Request access: a declared field is read, trimmed, case-insensitively; an undeclared name is an error naming
-    // `request_headers`; a repeated line of a single-value field is a 400.
+    // `request_headers`; a repeated line of a single-value field is refused 400, or read as `one, two` where the platform combined the lines.
     {
         let single = httpv_single_value_name(&ceiling);
         let name = httpv_readable_name(&ceiling, single.as_deref());
@@ -5332,10 +5336,10 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             // server saw them, read joined by ", " (Request access, Values). Only a field the ceiling makes
             // single-value can show it; any other name has said all the rest above.
             if single.as_deref() != Some(n.as_str()) {
-                return Ok(None);
+                return Ok(Note("the ceiling holds no single-value field; the two-line leg did not run".to_string()));
             }
-            let first = httpv_fn(c, "httpv-rq:fn", &serde_json::json!([{"op": "header", "name": n}]), &[(n.as_str(), "one"), (n.as_str(), "two")])?;
-            repeated_field_outcome(first.status, &problem_code(&first), &first.body).map(|o| Some(format!("{n} on two field lines: {o}")))
+            let twice = httpv_fn(c, "httpv-rq:fn", &serde_json::json!([{"op": "header", "name": n}]), &[(n.as_str(), "one"), (n.as_str(), "two")])?;
+            repeated_field_outcome(twice.status, &problem_code(&twice), &twice.body).map(|o| Note(format!("{n} on two field lines: {o}")))
         });
     }
 
@@ -8528,7 +8532,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&get(ah, &format!("/v1/{obj}-by-client"))?, 404)
             });
         }
-        // m-3: mirror `Runner::run`'s T6 rule. A harness that REQUIRES the feature must not
+        // m-3: mirror the required-feature rule. A harness that REQUIRES the feature must not
         // let a missing token hide a regression of the reservation behind a SKIP.
         None if require_features().iter().any(|t| t == "delegated-client-actors") => r.fail(
             "AUTHZ/DELEG-CLIENT-SUBJECT", "feature 'delegated-client-actors' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but RESTACT_TOKEN_CLIENT is not set",
@@ -10243,7 +10247,7 @@ mod tests {
         assert!(ok(400, "invalid-input", "").starts_with("refused"));
         assert!(ok(200, "", "one, two").starts_with("passed combined"));
         assert!(ok(204, "", "one, two").starts_with("passed combined"));
-        for (s, c, b) in [(200, "", "one"), (200, "", "two"), (200, "", "one,two"), (200, "", ""), (403, "forbidden", ""), (500, "", "one, two"), (400, "forbidden", ""), (400, "", "")] {
+        for (s, c, b) in [(200, "", "one"), (200, "", "two"), (422, "invalid-input", ""), (200, "", "two, one"), (200, "", " one, two "), (200, "", "one,two"), (200, "", ""), (403, "forbidden", ""), (500, "", "one, two"), (400, "forbidden", ""), (400, "", "")] {
             assert!(ok(s, c, b).starts_with("ERR"), "{s} {c:?} {b:?}");
         }
     }
