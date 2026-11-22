@@ -69,10 +69,24 @@ fn open_worker_executor(
 
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
 /// reply can tell the parent (ADR-0161 D21).
-pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
+pub(crate) fn run_with_request_marks<R>(f: impl FnOnce() -> R) -> (R, RequestMarks) {
     let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
     let r = request::with_request(ctx.clone(), f);
-    (r, ctx.unknown_outcome())
+    (r, RequestMarks { unknown_outcome: ctx.unknown_outcome(), store_fault: ctx.store_fault() })
+}
+
+/// [`run_with_request_marks`] reduced to the unknown-outcome flag, for the tests that pin only it.
+#[cfg(test)]
+pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let (r, marks) = run_with_request_marks(f);
+    (r, marks.unknown_outcome)
+}
+
+/// What the host recorded on the request while the worker ran it.
+pub(crate) struct RequestMarks {
+    pub unknown_outcome: bool,
+    /// The root route whose stored code the fence check refused, with the fault.
+    pub store_fault: Option<(String, crate::registry::CodeFault)>,
 }
 
 /// The debug-only seam that makes a worker describe itself on stderr right after it applied (or skipped) its
@@ -334,19 +348,22 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let ((result, consumed_fuel, ran_produces, http, superseded), unknown_outcome) = run_in_request_context(|| delegation::with_invoke_actor(req.actor, || match &req.http_entry {
-            None => {
+        let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) = run_with_request_marks(|| delegation::with_invoke_actor(req.actor, || match (exec.restore_refusal(), &req.http_entry) {
+            // A restore that could not list the deployments holds an empty registry, so every request is refused
+            // before the pin or any resolution (ADR-0016).
+            (Some(e), _) => (Err(e), 0, None, None, false, true),
+            (None, None) => {
                 let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
-                (r, f, p, None, false)
+                (r, f, p, None, false, false)
             }
-            Some(h) => {
+            (None, Some(h)) => {
                 // The pin is checked before any guest code: a record that changed since the parent resolved
                 // it runs nothing and commits nothing (ADR-0161 D13).
                 match process_exec::deployment_pin(&exec, &req.root) {
-                    Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (Err(InvokeError::Superseded(String::new())), 0, None, None, true),
-                    Err(e) => (Err(e), 0, None, None, false),
+                    Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (Err(InvokeError::Superseded(String::new())), 0, None, None, true, false),
+                    Err(e) => (Err(e), 0, None, None, false, false),
                     Ok(_) => match http_verb::frame::HttpEntry::from_wire(&h.method, &h.kind, &h.fields) {
-                        Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false),
+                        Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false, false),
                         Ok(mut entry) => {
                             if let Some(a) = &h.cost_account {
                                 entry = entry.with_account(a.clone());
@@ -355,12 +372,19 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                                 entry = entry.with_verified();
                             }
                             let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
-                            (r, f, p, http, false)
+                            (r, f, p, http, false, false)
                         }
                     },
                 }
             }
         }));
+        let unknown_outcome = marks.unknown_outcome;
+        // Typed, host-set only: the restore check above, or the fence check refusing the root frame's own route.
+        let store_fault = if restore_fault {
+            Some(process_exec::StoreFaultKind::ReadError)
+        } else {
+            marks.store_fault.filter(|(route, _)| *route == req.root && result.is_err()).map(|(_, f)| f.into())
+        };
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
@@ -392,6 +416,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 http,
                 superseded: false,
                 unknown_outcome,
+                store_fault: None,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -415,6 +440,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     http: None,
                     superseded,
                     unknown_outcome,
+                    store_fault,
                 }
             }
         };

@@ -330,6 +330,51 @@ fn compile_child_driver_kills_and_reaps_a_child_at_its_deadline() {
     assert!(proc_gone(pid), "the child is reaped, not left a zombie");
 }
 
+/// The child's own watchdog sits five seconds after the host's backstop, whether the backstop is derived from the CPU
+/// limit or overridden.
+#[test]
+fn compile_child_request_watchdog_is_the_backstop_plus_five_seconds() {
+    // The request header: magic (6), mode (1), memory (8), CPU seconds (4), then `wall_ms` (4).
+    let wall_ms = |cfg: &ChildConfig| {
+        let req = crate::compile_child::compile_request(cfg, &[0u8; 32], b"");
+        u32::from_le_bytes(req[19..23].try_into().unwrap())
+    };
+    let derived = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7);
+    assert_eq!(derived.backstop(), Duration::from_secs(15), "twice the CPU limit plus a second");
+    assert_eq!(u128::from(wall_ms(&derived)), (derived.backstop() + Duration::from_secs(5)).as_millis());
+    let overridden = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7).wall_backstop(Duration::from_millis(1500));
+    assert_eq!(u64::from(wall_ms(&overridden)), 6500, "the override moves the watchdog with it");
+}
+
+/// `wall_stop` names the backstop only when the timer ended the child: a deadline, a cancel or a spawn failure
+/// leaves it unset, so a boot line never calls them a wall-clock stop.
+#[test]
+fn compile_child_driver_reports_a_wall_stop_only_when_the_backstop_timer_ended_the_child() {
+    let mut o = DriveOptions::new(Duration::from_secs(60), 1, 64 * MIB);
+    o.wall_backstop = Some(Duration::from_millis(300));
+    let d = drive(sleeper(), b"", o);
+    assert_eq!(d.kill, Some(KillReason::WallBackstop));
+    assert_eq!(d.wall_stop, Some(Duration::from_millis(300)), "the backstop that fired");
+
+    let d = drive(sleeper(), b"", opts(200));
+    assert_eq!(d.kill, Some(KillReason::Deadline));
+    assert_eq!(d.wall_stop, None, "a deadline kill is not a wall stop");
+
+    let mut o = opts(10_000);
+    o.cancel = Arc::new(AtomicBool::new(true));
+    let d = drive(sleeper(), b"", o);
+    assert_eq!(d.kill, Some(KillReason::Cancelled));
+    assert_eq!(d.wall_stop, None, "a cancel is not a wall stop");
+
+    let seams = Arc::new(crate::compile_cache::TestSeams::default());
+    seams.set_spawn_errno(11);
+    let mut o = opts(10_000);
+    o.seams = Some(seams);
+    let d = drive(sleeper(), b"", o);
+    assert_eq!(d.class(), Class::Busy, "an EAGAIN spawn is busy");
+    assert_eq!(d.wall_stop, None, "a spawn failure is not a wall stop");
+}
+
 #[test]
 fn compile_child_driver_wall_backstop_is_twice_the_cpu_limit_plus_a_second() {
     // Deadline far away: the backstop is spawn + 2 x 1 s + 1 s = 3 s.
@@ -567,7 +612,9 @@ fn compile_child_a_compile_past_the_cpu_limit_is_classed_cpu() {
     let cfg = cache_in(tmp.path());
     let engine = parent_engine();
     let cache = CompileCache::for_engine(cfg.clone(), &engine);
-    let mode = child_mode(|c| c.cpu_seconds(1).deadline(Duration::from_secs(60)));
+    // The derived 3 s wall stop can fire before a starved child has burned 1 CPU-second, so the
+    // wall stop is set past the CPU limit and the class depends on the CPU limit alone.
+    let mode = child_mode(|c| c.cpu_seconds(1).deadline(Duration::from_secs(60)).wall_backstop(Duration::from_secs(60)));
 
     let wasm = live_values(10_000, 40_000);
     let start = Instant::now();

@@ -92,6 +92,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         },
     );

@@ -1,0 +1,55 @@
+{
+ "packages": [
+  {
+   "id": "path+file://@ROOT@/examples/py-runner#py-runner@0.1.0",
+   "license": "Apache-2.0",
+   "manifest_path": "@ROOT@/examples/py-runner/Cargo.toml",
+   "name": "py-runner",
+   "source": null,
+   "version": "0.1.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#monty@1.4.0",
+   "license": "MIT",
+   "manifest_path": "@REG@/monty-1.4.0/Cargo.toml",
+   "name": "monty",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "1.4.0"
+  }
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "dependencies": [
+     "registry+https://github.com/rust-lang/crates.io-index#monty@1.4.0"
+    ],
+    "deps": [
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "monty",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#monty@1.4.0"
+     }
+    ],
+    "features": [],
+    "id": "path+file://@ROOT@/examples/py-runner#py-runner@0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#monty@1.4.0"
+   }
+  ],
+  "root": null
+ },
+ "target_directory": "@ROOT@/target",
+ "version": 1,
+ "workspace_members": [
+  "path+file://@ROOT@/examples/py-runner#py-runner@0.1.0"
+ ]
+}

@@ -353,7 +353,7 @@ async fn pn_a_refused_removal_refuses_the_whole_put() {
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
         let o = fx.p("acl");
         fx.must_put(&fx.alice, &o, r#"{"locked":"x","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
-        fx.declare(r#"[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]"#).await;
+        fx.declare(r#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]}"#).await;
         // Control: the declared ACL refuses a set of `locked`, and an undeclared member is free.
         let set = fx.put(&fx.bob, &o, r#"{"locked":"z"}"#).await;
         assert_eq!(set.status, StatusCode::FORBIDDEN, "[{n}] control: the declared write ACL holds: {}", set.body);
@@ -374,7 +374,7 @@ async fn pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
-        fx.declare(r#"[{"name":"cnt","scope":"shared"}]"#).await;
+        fx.declare(r#"{"dataProperties":[{"name":"cnt","scope":"shared"}]}"#).await;
         let o = fx.p("shared");
         fx.must_put(&fx.alice, &o, r#"{"a":"1"}"#).await;
         let set = fx.put(&fx.alice, &o, r#"{"cnt":"1"}"#).await;
@@ -393,7 +393,7 @@ async fn pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op()
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
-        fx.declare(r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#).await;
+        fx.declare(r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#).await;
         let set_obj = fx.p("final-set");
         fx.must_put(&fx.alice, &set_obj, r#"{"once":"v","k":"old"}"#).await;
         // Control: a second set is the 409.
@@ -516,7 +516,7 @@ async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
-        fx.declare(r#"[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]"#).await;
+        fx.declare(r#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]}"#).await;
         let (a, c, d) = (fx.p("free-a"), fx.p("free-b"), fx.p("free-c"));
         let set = fx.put(&fx.bob, &a, r#"{"locked":"z"}"#).await;
         assert_eq!(set.status, StatusCode::FORBIDDEN, "[{n}] control: the declared ACL refuses a set at a free path: {}", set.body);
@@ -556,7 +556,7 @@ async fn pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_def
         let q = format!("verb={}:decl&kind=action&exec=public&lang=text/javascript&wall_ms=30000", fx.root);
         let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("text/javascript"), r#"function invoke(i){ return "ok"; }"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy: {}", r.body);
-        let r = fx.put(&fx.alice, &format!("{}:decl/props", fx.root), r#"[{"name":"theme","inherit":true,"default":"D"}]"#).await;
+        let r = fx.put(&fx.alice, &format!("{}:decl/props", fx.root), r#"{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}"#).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] declare: {}", r.body);
         fx.must_put(&fx.alice, &fx.root, r#"{"theme":"blue"}"#).await;
         let c = fx.p("c1");
@@ -877,7 +877,7 @@ async fn pn_one_refused_member_leaves_every_other_member_untouched() {
         let seed = r#"{"keep":"k","gone":"g","locked":"l","once":"o","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#;
         fx.must_put(&fx.alice, &o, seed).await;
         fx.declare(
-            r#"[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#,
+            r#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#,
         )
         .await;
         let before = fx.members(&o).await;

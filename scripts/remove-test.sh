@@ -170,7 +170,7 @@ runner_cells() { # <label> <js|py>
   code "[$p] seed $o" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",\"once\":\"v\",$pol}" "$B/v1/$o"
   code "[$p] seed $other" 201 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/v1/$other"
   code "[$p] seed $p/hidden (owner only)" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
-  code "[$p] declare once final" 204 -H "$AH" -X PUT -H "$JA" -d '[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]' "$B/v1/$p/%7Bid%7D:rm/props"
+  code "[$p] declare once final" 204 -H "$AH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}' "$B/v1/$p/%7Bid%7D:rm/props"
 
   same  "[$p] remove of a set property answers ok" 'ok' -H "$BH" -X POST -d 'rm a' "$B/v1/$o:rm"
   nbody "[$p] ...and a later GET shows it gone" '"a"' -H "$AH" "$B/v1/$o"
@@ -231,7 +231,7 @@ matrix() {
     code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"locked":"x","once":"v","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/$o"
     code "[$p] seed $p/decl2" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/$p/decl2"
     code "[$p] deploy $p/{id}:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' "$B/v1/modules?verb=$p/%7Bid%7D:decl&kind=action&lang=text/javascript&exec=public&$WALL"
-    code "[$p] declare locked (write: nobody) and once (final)" 204 "${A[@]}" -X PUT -H "$JA" -d '[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]' "$B/v1/$p/%7Bid%7D:decl/props"
+    code "[$p] declare locked (write: nobody) and once (final)" 204 "${A[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}' "$B/v1/$p/%7Bid%7D:decl/props"
     o="$p/decl1"
     code "[$p] control: a set of the locked property is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"locked":"z"}' "$B/v1/$o"
     code "[$p] removing the locked property is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"locked":null}' "$B/v1/$o"

@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Mon, 16 Nov 2026 13:12:49 -0600
+Subject: [PATCH] Poll for interrupts in the JSON.stringify replacer list
+
+A replacer array is read with a generic Get for each index up to its length,
+which a sparse array makes 2**32-1 with nothing in it: 3 seconds in one call
+for 300,000,000 empty slots, the handler never called. The walk of the
+property list was no better: each object read every name of the list whether
+it had the property or not, so 3,000 objects against a list of 30,000 names
+took 3 seconds.
+
+The replacer builder polls every 32 elements, each charged as a generic Get
+and a string check, and the steps left when it ends are handed over at once.
+The loop over an object's property list polls at each key and charges the
+member it writes on top of the lookup, so a key the object lacks costs the
+unit or two of its lookup and a member that is written about four times that,
+the proportion the fuel has.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 205ed2f..26ab13b 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8820,6 +8820,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+ #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
++#define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
++#define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
++#define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
+ #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
+ #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
+ #define JS_POLL_SUBST_TOKENS      32 /* tokens of a replacement pattern per poll, one unit each (150 to 1,700 fuel each) */
+@@ -52751,6 +52754,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+             string_buffer_putc8(jsc->b, '{');
+             has_content = false;
+             for(i = 0; i < len; i++) {
++                /* a key of the replacer's list the object does not have costs a lookup and nothing else */
++                if (js_poll_interrupts_n(ctx, JS_POLL_JSON_KEY_UNITS))
++                    goto exception;
+                 JS_FreeValue(ctx, prop);
+                 prop = JS_GetPropertyInt64(ctx, tab, i);
+                 if (JS_IsException(prop))
+@@ -52776,6 +52782,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+                     if (js_json_to_str(ctx, jsc, val, v, indent1))
+                         goto exception;
+                     has_content = true;
++                    /* the member written: its quoted key, separators and value */
++                    if (js_poll_interrupts_n(ctx, JS_POLL_JSON_MEMBER_UNITS))
++                        goto exception;
+                 }
+             }
+             if (has_content && JS_VALUE_GET_STRING(jsc->gap)->len != 0) {
+@@ -52868,6 +52877,10 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
+                 goto exception;
+             for (i = j = 0; i < n; i++) {
+                 JSValue present;
++                /* the length of a sparse array is not bounded by what it holds */
++                if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
++                    js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_REPLACER_ITEM_UNITS))
++                    goto exception;
+                 v = JS_GetPropertyInt64(ctx, replacer, i);
+                 if (JS_IsException(v))
+                     goto exception;
+@@ -52902,6 +52915,9 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
+                     JS_FreeValue(ctx, v);
+                 }
+             }
++            js_interrupt_debit_small(ctx, JS_POLL_TAIL(n) * JS_POLL_REPLACER_ITEM_UNITS);
++            if (js_poll_debited(ctx))
++                goto exception;
+         }
+     }
+     space = js_dup(space0);

@@ -164,7 +164,7 @@ matrix() {
     CLAIM_SRC='function invoke(i){ if (i === "pw") { obj.set("for", caller.subject()); } else { obj.setSubject("for"); } return "ok"; }'
     [ "$(deploy_js 'pwss/%7Bid%7D:claim' '&object=allow' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] claim verb deployed" || bad "[$LABEL] claim verb deploy failed"
     code "[$LABEL] props declared" 204 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
-      --data-binary '[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]' "$B/v1/pwss/%7Bid%7D:claim/props"
+      --data-binary '{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}' "$B/v1/pwss/%7Bid%7D:claim/props"
     for n in 1 2; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwss/$n"; done
     get_as() { curl -gs -H "Authorization: Bearer $1" "$B/v1/pwss/$2"; }
     case "$(get_as "$BOB" 1)" in *'private note'*) bad "[$LABEL] control: bob read the gated body before any claim";; *) ok "[$LABEL] control: bob cannot read the gated body yet";; esac
@@ -387,7 +387,7 @@ consent_matrix() {
   [ "$(deploy_js 'pwco/%7Bid%7D:claim' '&object=allow' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] claim verb deployed" || bad "[$LABEL] claim verb deploy failed"
   [ "$(deploy_js 'pwco/%7Bid%7D:ownclaim' '&object=allow&runs_as=owner' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] runs_as=owner claim verb deployed" || bad "[$LABEL] owner claim verb deploy failed"
   code "[$LABEL] props declared" 204 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
-    --data-binary '[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]' "$B/v1/pwco/%7Bid%7D:claim/props"
+    --data-binary '{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}' "$B/v1/pwco/%7Bid%7D:claim/props"
   for n in 1 2 3; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwco/$n"; done
   get_as() { curl -gs -H "Authorization: Bearer $1" "$B/v1/pwco/$2"; }
 

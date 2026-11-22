@@ -115,6 +115,19 @@ async fn nul_path_guard(req: axum::extract::Request, next: axum::middleware::Nex
     next.run(req).await
 }
 
+/// While the executor cannot say what the store holds (its registry may be empty over stored declarations, ADR-0016),
+/// every route that reads or writes object data or deployments answers `503`, whatever door it comes through. The
+/// probes, discovery and the operator reset (the way out) stay open.
+async fn restore_guard(State(state): State<Arc<AppState>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if matches!(req.uri().path(), "/healthz" | "/readyz" | "/.well-known/restact" | "/openapi.json" | "/admin/reset") {
+        return next.run(req).await;
+    }
+    match state.exec.restore_refusal() {
+        Some(e) => invoke_error_to_problem("", e),
+        None => next.run(req).await,
+    }
+}
+
 /// [`build_router_with`] plus the one switch the delegation PRs move: whether
 /// the grants API (`/v1/tokens/grants`, ADR-0109 D2) is mounted live or dark.
 pub(crate) fn build_router_assembled(
@@ -361,6 +374,7 @@ pub(crate) fn build_router_rooted(
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::response_budget::layer))
         // #863: innermost of the transport guards, so they keep precedence; refused before auth.
         .layer(axum::middleware::from_fn(nul_path_guard))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), restore_guard))
         // ADR-0117 D5: inside the `http.server` span (a refusal is traced), Host guard
         // first, then the cross-origin guard, then the handlers. Neither reads the body.
         .layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard::cross_origin_guard))

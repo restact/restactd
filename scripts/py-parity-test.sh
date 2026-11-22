@@ -568,7 +568,7 @@ def invoke(i):
 # An absent object (none of its own data) yields no inherited value and no declared default on the bound
 # get, get_at and the data plane; the verb's own set makes it exist for the rest of the invocation (restact#539).
 absent_matrix() {
-  local p="$1" props='[{"name":"pub","inherit":true},{"name":"dflt","inherit":true,"default":"DEF"}]' g
+  local p="$1" props='{"dataProperties":[{"name":"pub","inherit":true},{"name":"dflt","inherit":true,"default":"DEF"}]}' g
   say "[$p] absent object: no inherited value, no declared default (bound get, get_at, data plane)"
   dep "[$p] deploy ab:decl" 'ab:decl' action 'def invoke(i):
     return "d"'
@@ -587,7 +587,7 @@ absent_matrix() {
   dep "[$p] deploy ab/{id}:w" 'ab/%7Bid%7D:w' action 'def invoke(i):
     obj.set("wnote", "x")
     return {"g": obj.get("pub"), "d": obj.get("dflt")}'
-  code "[$p] declare ab/{id}:w props" 204 -X PUT -H 'Content-Type: application/json' --data '[{"name":"wnote"}]' "$B/v1/ab/%7Bid%7D:w/props"
+  code "[$p] declare ab/{id}:w props" 204 -X PUT -H 'Content-Type: application/json' --data '{"dataProperties":[{"name":"wnote"}]}' "$B/v1/ab/%7Bid%7D:w/props"
   exact "[$p] after its own set, bound get inherits and reads the default" '{"g":"OPEN","d":"DEF"}' -X POST "$B/v1/ab/10:w"
   body "[$p] the committed ab/10 shows the inherited value" '"pub":"OPEN"' "$B/v1/ab/10"
 }
@@ -661,7 +661,7 @@ nr_leg() {
 
   dep "[$p] alice deploys nrm:decl (member acl write, no read)" 'nrm:decl' action 'def invoke(i):
     return "d"' '&exec=public'
-  code "[$p] alice declares m" 204 "${A[@]}" -X PUT "${J[@]}" --data '[{"name":"m","acl":{"read":["owner"],"write":["public"]}}]' "$B/v1/nrm:decl/props"
+  code "[$p] alice declares m" 204 "${A[@]}" -X PUT "${J[@]}" --data '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["public"]}}]}' "$B/v1/nrm:decl/props"
   code "[$p] alice creates nrm" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"m":"x","open":"o","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/nrm"
   code "[$p] control: bob reads the object" 200 "${BOB[@]}" "$B/v1/nrm"
   body "[$p] member: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob","exp":"x"}' "$B/v1/nr:cas"

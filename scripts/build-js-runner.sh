@@ -37,18 +37,26 @@ case "$ROOT" in
   *[[:space:]]*) echo "warning: $ROOT contains whitespace, so the build root cannot be mapped out of the C compile; this build embeds the path and is not byte-identical across checkouts" >&2 ;;
   *) export CFLAGS_wasm32_wasip2="${CFLAGS_wasm32_wasip2:+$CFLAGS_wasm32_wasip2 }-ffile-prefix-map=$ROOT=." ;;
 esac
-# rquickjs panic locations embed the registry path under CARGO_HOME; map it to one canonical value. Setting
-# RUSTFLAGS switches off cargo-config rustflags, deliberate for a pinned build; CARGO_ENCODED_RUSTFLAGS wins over it.
+# rquickjs panic locations embed the registry path under CARGO_HOME, and the vendored rquickjs-sys (a path crate
+# outside the workspace) embeds its checkout path; map both to canonical values. Setting RUSTFLAGS switches off
+# cargo-config rustflags, deliberate for a pinned build; CARGO_ENCODED_RUSTFLAGS wins over it.
+add_rustflag() {
+  if [ -n "${CARGO_ENCODED_RUSTFLAGS+set}" ]; then
+    export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}$1"
+  else
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$1"
+  fi
+}
+# rustc applies the last matching mapping, so the root map goes first: a CARGO_HOME inside the checkout keeps its /cargo form.
+case "$ROOT" in
+  *[[:space:]]*) ;; # warned above
+  *) add_rustflag "--remap-path-prefix=$ROOT=." ;;
+esac
 cargo_home="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
 case "$cargo_home" in
   "") ;;
   *[[:space:]]*) echo "warning: CARGO_HOME $cargo_home contains whitespace, so it cannot be mapped; this build embeds the path and is not byte-identical across machines" >&2 ;;
-  *)
-    if [ -n "${CARGO_ENCODED_RUSTFLAGS+set}" ]; then
-      export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}--remap-path-prefix=$cargo_home=/cargo"
-    else
-      export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$cargo_home=/cargo"
-    fi ;;
+  *) add_rustflag "--remap-path-prefix=$cargo_home=/cargo" ;;
 esac
 cargo component build --locked --release --target wasm32-wasip2
 WASM="target/wasm32-wasip2/release/js_runner.wasm"

@@ -929,6 +929,9 @@ mod webhook_replay_tests;
 mod webhook_account_tests;
 
 #[cfg(test)]
+mod fenced_record_tests;
+
+#[cfg(test)]
 pub(crate) mod identity_key_tests;
 
 #[cfg(test)]

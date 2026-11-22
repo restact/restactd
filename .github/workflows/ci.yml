@@ -228,6 +228,8 @@ jobs:
         run: make check-static-gates
       - name: the Makefile deny recipe and the supply-chain job run the same cargo-deny legs
         run: make check-deny-legs
+      - name: the committed third-party notices are complete and consistent (offline)
+        run: make check-notices
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
       - name: the image-pin resolve check and its --list mode (offline self-test)
@@ -296,6 +298,8 @@ jobs:
         run: make otel-tests-test
       - name: QuickJS advisory watch self-test
         run: make quickjs-watch-selftest
+      - name: vendored QuickJS is the pinned crate plus its patch series (+ self-test)
+        run: make check-quickjs-vendor
       # Every scripts/release/*-test.sh but package-check-test.sh: package-test, release-runners-test, crate-metadata-test, build-target-test, ...
       - name: release tooling static tests
         run: make release-static
@@ -337,7 +341,7 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 30  # the weekly wipe makes one PR run fully cold
+    timeout-minutes: 45  # a run on an old rust-cache takes about 30; the weekly wipe makes one PR run fully cold
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -470,9 +474,9 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # ~29 min of black-box suites (serial; ~13 at 3 lanes; plugins-e2e adds about ten seconds when it runs) + ~11 min of
-    # restactd tests, plus headroom.
-    timeout-minutes: 75
+    # About 45 min of black-box suites at 3 lanes and 26 min of restactd tests on a warm cache; a lockfile change
+    # makes the builds cold and adds about 7 min. The rest is headroom.
+    timeout-minutes: 100
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -710,7 +714,7 @@ jobs:
             . -> target
             examples/js-runner -> target
             examples/obj-probe -> target
-            examples/http-probe -> target
+            examples/http-probe-gated -> target
             examples/demo -> target
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
@@ -731,9 +735,9 @@ jobs:
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: cargo-component@0.21.1
-      # The HTTP-frame cells of `pg::events::tests::pg_` in the next step install the http-probe verb.
-      - name: Build http-probe (for the HTTP-frame event tests)
-        run: cd examples/http-probe && cargo component build --release
+      # The HTTP-frame cells of `pg::events::tests::pg_` in the next step install the http-probe-gated verb.
+      - name: Build http-probe-gated (for the HTTP-frame event tests)
+        run: cd examples/http-probe-gated && cargo component build --release
       - name: grants tests against PostgreSQL (--features postgres)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
@@ -1013,6 +1017,10 @@ jobs:
       # hook (.githooks/pre-commit): it catches a commit made without the hook or past it with
       # --no-verify. Same pinned version as mise.toml, sha256-verified against the release's
       # checksums file; rules in .gitleaks.toml, reviewed fixture findings in .gitleaksignore.
+      # A dependency change that adds a crate or changes a licence expression or licence file must regenerate release/notices
+      # (`make notices`); a version-only bump leaves the committed files byte-identical.
+      - name: third-party notices — licence fingerprint of every shipped graph
+        run: make notices-fingerprint-check
       - name: gitleaks — full history
         env:
           GITLEAKS_VERSION: 8.30.1

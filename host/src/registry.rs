@@ -31,6 +31,13 @@ pub enum Seg {
     Wild,
 }
 
+/// Why a restored record carries no runnable code (ADR-0016): its blob read failed, or the blob is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeFault {
+    ReadError,
+    Missing,
+}
+
 /// A deployed verb.
 pub struct DeployedVerb {
     /// Content hash: the lazy-compile cache key (and the content-addressed store
@@ -98,6 +105,9 @@ pub struct DeployedVerb {
     pub elevated: Option<crate::store::DelegatedWrite>,
     /// ADR-0111 D4: a paused lifecycle hook is not fired. Never in `VerbInfo`.
     pub paused: bool,
+    /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
+    /// but its code could not be read, so it never runs (ADR-0016).
+    pub code_fault: Option<CodeFault>,
     /// Native (host-implemented) verb (ADR-0052): when set, the verb is dispatched
     /// to this host Rust function instead of compiling/instantiating wasm — but
     /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
@@ -296,11 +306,19 @@ impl Registry {
         self.warned.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     }
 
-    /// The sha256 of the UPLOADED entry at exactly `(object_path, verb)`, if any.
+    /// The sha256 of the UPLOADED, runnable entry at exactly `(object_path, verb)`, if any. A fenced entry
+    /// reports none, so a reload reads its code again.
     pub fn uploaded_sha(&self, object_path: &str, verb: &str) -> Option<String> {
         let path = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter().find(|e| e.verb == verb && e.path == path && !e.is_native).map(|e| e.dv.sha256.clone())
+        r.iter().find(|e| e.verb == verb && e.path == path && !e.is_native && e.dv.code_fault.is_none()).map(|e| e.dv.sha256.clone())
+    }
+
+    /// Whether a fenced entry (its code could not be read) for exactly `(object_path, verb)` carries `sha256`.
+    pub fn is_fenced_at(&self, object_path: &str, verb: &str, sha256: &str) -> bool {
+        let path = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native && e.dv.code_fault.is_some() && e.dv.sha256 == sha256)
     }
 
     /// Record a local removal, only while a reconcile that could undo it may be running.
@@ -1162,6 +1180,7 @@ mod tests {
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         }
     }

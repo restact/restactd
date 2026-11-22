@@ -164,7 +164,7 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
     // invocation fails closed (503) before the verb runs, and the snapshot-load
     // fault is the `restact.wasm` record emitted on the blocking hop.
     assert_eq!(host.deploy_js("c7bdef/{id}:touch", "action", SHARED_TOUCH_JS), 201, "deploy fixture verb");
-    let props = host.put("/v1/c7bdef/{id}:touch/props", r#"[{"name":"count","scope":"shared"}]"#);
+    let props = host.put("/v1/c7bdef/{id}:touch/props", r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#);
     assert_eq!(props, 204, "declare the shared property on the fixture verb");
     write_state_file(data.path(), "@shared/c7bdef/{id}", NOT_JSON);
 
