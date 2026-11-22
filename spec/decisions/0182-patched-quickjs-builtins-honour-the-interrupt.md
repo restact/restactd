@@ -1,0 +1,305 @@
+---
+status: accepted
+amends: [24, 167]
+summary: >-
+  The JS runner builds against a committed copy of rquickjs-sys 0.14.0 whose QuickJS carries a reviewed patch
+  series: native builtins charge the interrupt counter by the work they do and poll, and an uncatchable error
+  runs no script. A static check proves the copy is the pinned crate plus the series. No wit/, standard,
+  discovery or restactd behaviour change.
+---
+# ADR-0182 — A patched QuickJS whose native builtins honour the interrupt
+
+**Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. The approval covers every decision listed under "Approval" below, with one condition on D8. **Amends:** ADR-0024 sub-decision 4
+(the sentence that builtins looping natively never reach the handler, so a fuel-less host keeps its own
+wall-clock bound) and ADR-0167 (the residual risk "builtins that loop natively without polling still escape", and
+D1's unit: a tick now also counts native work, still deterministic for a script, an input and a runner build).
+**Feature token:** none (D9). **Driven by:** restactd#1349 and #906. **Relates to:** #207 (the weekly QuickJS
+watch), quickjs-ng PRs #1756, #1791, #1857 and #1871, and quickjs-ng issue #1856.
+
+**No draft, `wit/`, x-restact schema or registry change.** restactd's responses, status codes and discovery do
+not change. The per-builtin table, the timed sweep and the task split live in the program's design note; this
+record keeps the decisions.
+
+## Context
+
+The runner's interrupt handler counts a tick and reads the monotonic clock, so a host without wasm fuel or epochs
+(restact-js on Deno, Bun or in-process Node; jco) can end a call by trapping in `monotonic-clock.now` at its
+deadline, and the tick cap (ADR-0024, ADR-0167) can end it cleanly as `cpu-budget`. QuickJS calls the handler only
+every 10,000 poll points, and a poll point is interpreted work. Native builtins do their work without poll points:
+a quadratic `indexOf`, BigInt arithmetic on large values, `normalize` over a long run of combining marks, a sort of
+long strings, or a loop over an array-like of length 2^53 runs for minutes to years in one call; a cheap loop of
+linear builtins earns one poll per call and so reaches the handler once per 10,000 calls. Measured on the shipped
+runner: 224 s between handler calls for `for(;;) s.indexOf('b')` over an 8 MiB string.
+
+restactd is not affected: fuel and epochs meter the runner's own instructions, builtins included. The consumers
+are fuel-less embedders.
+
+Facts the decision rests on:
+
+- `rquickjs =0.14.0` pulls `rquickjs-sys 0.14.0` (crates.io checksum `cee271d0…3423`), the newest release. It
+  vendors quickjs-ng at commit `0fdea21f`, 26 commits past the v0.16.2 tag although `quickjs.h` says 0.16.2.
+  Its build script compiles the C it ships, with pre-generated bindings per target; there is no hook to swap a
+  source file, so patching means replacing the crate.
+- quickjs-ng has merged polls for Array's iterating methods (#1674) and has open PRs for more Array loops
+  (#1756, approved), fast-array search (#1791) and TypedArray, String.raw, JSON and change-by-copy loops (#1857).
+  None of them charges by work: a fast-path poll every 2048 elements counts as one poll point. String search,
+  BigInt, `repeat` and `normalize` are in no PR (issue #1856 asks the maintainers about them).
+- Creating the interrupt error runs script: `build_backtrace` calls `Error.prepareStackTrace` and coerces
+  `Error.stackTraceLimit`, in `JS_ThrowInterrupted` and again in each frame that adds a backtrace on the way out.
+  At a tripping poll inside a builtin, user code can therefore mutate the object the builtin is iterating.
+- `MAX_INTERRUPT_TICKS x MIN_FUEL_PER_TICK >= DEFAULT_MAX_VERB_FUEL` is pinned by a host test, so the tick cap
+  never preempts restactd's fuel. Interpreted poll points cost 50 to 780 fuel each.
+- A stored script verb runs on the runner recorded at its deploy (ADR-0172 D5), so a new runner reaches an
+  existing restactd JS verb only when it is redeployed.
+
+## Decisions
+
+- **D1 — A committed, vendored `rquickjs-sys`, wired with `[patch.crates-io]`.**
+  - `examples/js-runner/quickjs/rquickjs-sys/` is the `.crate` contents minus a short exclude list (`vendor/`, a
+    prebuilt `libc.a` for `wasm32-unknown-unknown`; `quickjs/docs/` and `quickjs/.github/`; the crate's
+    `Cargo.lock`), with the patch series applied. It is never edited by hand.
+  - Beside it: `SOURCE` (crate, version, sha256, URL, the quickjs-ng commit, the exclude list),
+    `patches/NNNN-*.patch` (`git format-patch` output against the quickjs-ng commit, quickjs-ng-relative paths,
+    each with `Upstream:` and `License: MIT` trailers), `README.md` (provenance, the series table, the bump
+    procedure), `LICENSE-rquickjs` (the crate ships no licence file; `quickjs/LICENSE` stays in the tree) and
+    `POLL-INVENTORY.md` (D7).
+  - `examples/js-runner/Cargo.toml` gains `[patch.crates-io] rquickjs-sys = { path = "quickjs/rquickjs-sys" }`
+    and `[workspace] exclude = ["quickjs/rquickjs-sys"]`. `rquickjs` stays `=0.14.0` from crates.io.
+  - Every cargo entry point works unchanged: the build script, the release runners stage (which already copies
+    `examples/js-runner`), the dev Dockerfile, CI's clippy, unit-test and cargo-deny legs, `js-runner-repro` and
+    Dependabot. The Rust side of the runner build gains a remap of the checkout root, since an excluded path crate
+    compiles with absolute paths.
+- **D2 — A static check proves the tree is the pinned crate plus the series.** `scripts/quickjs-vendor.sh`
+  (`make check-quickjs-vendor`, one of the static gates) fetches the pristine `.crate` (from the cargo cache or
+  crates.io, refused on any sha256 mismatch), removes the exclude list, applies the series with no fuzz, and
+  compares file set and bytes with the tracked content of the vendored tree. It also fails when the lockfile's
+  `rquickjs-sys` is not the path crate, the `[patch]` entry is missing, or `rquickjs` is not pinned with `=`:
+  otherwise an `rquickjs` bump makes cargo warn "patch not used" and build the unpatched crate. `--write` is the
+  only sanctioned way to change the tree; `--selftest` proves each failure. With an empty series the built runner
+  is not byte-identical to the registry build: cargo gives a path crate its own `-C metadata` hash, which reaches
+  four C `__FILE__` strings and the code order. It is reproducible, and it gives every output of the recorded
+  differential corpus that the registry build gives, so the empty-series build is the baseline every later patch
+  is measured against.
+- **D3 — One unit, the poll point, charged by work.** The series adds one helper beside `js_poll_interrupts`:
+  `js_poll_interrupts_n(ctx, units)` debits the counter and calls the handler when it runs out;
+  `js_interrupt_debit(ctx, units)` debits only, for leaves with no error return. A tick stays 10,000 units and one
+  handler call. Each site converts its work to units through named constants in one table (characters, limb
+  steps, value copies, sort moves, generic property operations, JSON tokens), calibrated so that one unit costs
+  between **50 and 1,000 fuel** on the runner build:
+  - the ceiling (10M fuel per tick) keeps a clock read within about a millisecond of work, the bound the
+    acceptance test already asserts for interpreted loops;
+  - the floor (500k fuel per tick, above `MIN_FUEL_PER_TICK`) keeps the pinned product true, so the tick cap
+    still cannot preempt restactd's fuel. Over-charging is an availability bug, not a safe default.
+  - Bulk copies are charged by bytes: this build's libc copies and fills cost about one fuel a byte (loops, not
+    `memory.copy` or `memory.fill`, which would cost one unit whatever their length and take the fuel cells below
+    the floor, the alarm for a toolchain that turns bulk memory on), so those sites are charged and tested by
+    fuel like the rest, and a call over 1 MiB is split into pieces with a poll between. The copy of a moved ArrayBuffer
+    `resize` or `transfer` realloc is charged after the move; its single stretch remains, as does the uncharged
+    copy of a moved string-buffer or fast-array realloc (#1578).
+- **D4 — Charging rules.** Charge work actually done, never an upper bound (a search that mismatches at the first
+  character is charged one character). Tight inner loops stay free of per-element checks: they process chunks of
+  at most 2048 elements (upstream's `JS_INTERRUPT_POLL_INTERVAL`) and charge per chunk. One charge is at most a
+  tick, computed in 64 bits and clamped. A debit is always followed, within bounded work, by a poll that can
+  return an error: in an enclosing loop, or the interpreter's next poll point after the builtin returns. A leaf in another translation unit polls through a hook modelled on
+  libregexp's `lre_check_timeout` (libunicode's `sort_cc`).
+- **D5 — How a builtin unwinds.** A poll sits only at a loop head where the function's invariants hold as at the
+  loop's natural exit. A tripped poll jumps to the function's existing exception exit, or to one the patch adds,
+  which frees exactly what the function owns (a string buffer, a fresh BigInt, a fresh array); partial results
+  never escape. In-place mutation stops at an element boundary, which ECMAScript already allows for a generic
+  object whose Get or Set throws. After a trip nothing snapshotted before the poll is used (fast-array pointers,
+  typed-array data pointers and lengths). Between the poll and the return nothing replaces, clears or wraps the
+  pending exception. A collection triggered by allocating the error frees only unreachable objects and runs no
+  script.
+- **D6 — An uncatchable error runs no script.** `build_backtrace` neither calls `Error.prepareStackTrace` nor
+  coerces a non-number `Error.stackTraceLimit` for an uncatchable error, and `JS_ThrowInterrupted` marks the error
+  uncatchable before its backtrace is built. No script can catch such an error, so nothing observable is lost,
+  and the reentrancy that would let a script shrink an array or detach a buffer mid-builtin is gone for every
+  poll site at once, present and future.
+- **D7 — Scope: the seventeen builtins the acceptance test names, and the sweep's findings by one rule.**
+  - Named: `String.prototype` `indexOf`, `lastIndexOf`, `includes`, `split` and `replace` with a string pattern
+    (one search helper), `repeat` (with `padStart`/`padEnd`); `Array.prototype` `join`, `copyWithin`, `reverse`,
+    `splice` (with the rest of #1756's loops); `JSON.parse` (with #1857's loops); BigInt `*`, `/`, `%`,
+    `toString`, `BigInt(string)` (and `**` through `*`); `%TypedArray%.prototype.set`; `normalize`; the default
+    sort comparison and string comparison and equality (a debit by bytes compared).
+  - The sweep's rule: a class V finding (work scales with a size the script chooses and the heap does not back) or
+    class Q finding (super-linear in heap-bounded input) goes in now, unless its only safe fix changes an error
+    model or a data structure; a class L finding (one linear pass over heap-bounded data) goes in now when the fix
+    is a weighted poll at an existing loop head or a charge at an existing exit, and not on the interpreter's own
+    property-access path.
+  - Now, by that rule: the builtin-iterator step in `JS_IteratorNext2` (one poll covers every native consumer,
+    `Iterator.prototype` helpers, `Math.sumPrecise` and the Set methods); libregexp charging the context counter
+    instead of a private budget reset per `lre_exec` (`replace` with an empty string, the match/split/replace
+    collect loops, back-references); `GetSubstitution` (`$<` and `$n`); the `JSON.stringify` replacer loops; the
+    Proxy `ownKeys` checks; typed-array and ArrayBuffer bulk operations (charged by bytes: this build's libc copies cost
+    about a fuel a byte); the remaining linear string builtins; the argument list of `apply`,
+    `Reflect.apply`/`construct` and a spread call; and `exec`'s named groups.
+  - Follow-up issues, each its own decision: compile-time interrupts (the tokenizer, the compiler's variable
+    lookups, regexp compile, and the parser lookahead that swallows errors), shared-rope DAGs whose virtual length
+    reaches 2^30, hash flooding of the atom table and Map/Set, and long prototype chains.
+  - `POLL-INVENTORY.md` lists every audited loop with its class and status, and the areas not yet audited; every
+    polled row has a test cell; a bump re-audits the loops upstream added or changed between the two commits.
+- **D8 — The series order keeps upstream code droppable.** The weighted helper and D6 come first, then
+  backports of #1791, #1756 and #1857 kept verbatim where they apply to `0fdea21f`, then one patch that weights
+  those backported polls by work, then our own patches (string search, string comparison, `repeat`/`pad`, BigInt,
+  libunicode, sweep items). A merged upstream PR is dropped at the next bump without touching the rest. Patches
+  touch only files the crate compiles and never `quickjs.h`, so the pre-generated bindings stay valid.
+- **D9 — No feature token, no off switch.** The patch removes no capability and changes no result of a script
+  that completes; what changes is that the handler runs inside builtins, and that an aborted script's
+  `Error.prepareStackTrace` no longer runs (D6). restactd is unaffected, so no client can observe it.
+  An embedder detects a runner without it by hash, or with a load-time canary documented in the runner's README:
+  under a tick cap of 1, `Array.prototype.copyWithin.call({length: 2**53-1}, 0, 1)` must answer `cpu-budget`
+  within a second.
+- **D10 — Both backends and every store are unaffected alike.** The in-process and process-isolation backends run
+  the same runner component; no store is touched.
+- **D11 — The runner passes a pending exception through `js_to_pv`.** A failed `JSON.stringify` in the `object`
+  bindings propagates its exception; only a value with no JSON form is `invalid-input`. Today any failure,
+  including an uncatchable interrupt, becomes a catchable `invalid-input`.
+- **D12 — Upstream is the exit.** The series is offered to quickjs-ng, coordinated on #1856 first, one PR per
+  patch with `tests/bug1672/`-style tests and callgrind numbers; Chris files them. A declined part stays in the
+  series, rebased at each bump, with its reason in the README. When the series is empty, the vendored tree, the
+  `[patch]` and the exclude go, and the check fails until they do.
+
+## Approval
+
+Approved 2026-11-14 by Nathan Byrd, before task B:
+
+1. D1/D2: about 6 MB of MIT third-party source committed under `examples/js-runner/quickjs/`, and the check in the
+   static gates.
+2. D8: backports of open, third-party upstream PRs (#1756, #1791, #1857) in the trusted base before upstream
+   merges them, on one condition: only the hunks the acceptance, abort and reentrancy cells need, each reviewed as
+   our own code.
+3. D6: changing QuickJS so an uncatchable error never calls `Error.prepareStackTrace`.
+4. D3: native work now counts toward ticks, so an embedder's `RESTACT_JS_MAX_TICKS` (ADR-0167) trips sooner on
+   builtin-heavy scripts than before, at the same work per tick as interpreted code.
+5. D7: the "now" versus "follow-up" line for the sweep, which leaves compile-time interrupts (one `eval` measured
+   at 7 s without a handler call), shared ropes, hash flooding and long prototype chains open.
+6. D11: the runner change in `js_to_pv`.
+7. D12: filing upstream under Chris's name, as for #1871.
+
+Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element input; 2026-11-16, a 3% budget for
+`regexp_replace_delete` alone. Approved by Chris Byrd, 2026-11-18: five cost rows over their limit as named exceptions,
+each at its measured figure (`scripts/quickjs-differential.sh` holds the limits): `bigint_parse_hex/16` +2.67% and
+`proxy_own_keys_non_extensible/16` +2.63% (fixed per-call charges a 16-element input cannot spread),
+`map_has_short_keys/16` and `/100000` +2.66% (the length check every hashed key pays), and `map_has_rope/16` +5.35%
+(a rope key is charged leaf by leaf).
+Against the baseline built the way the runner is (the vendored layout with an empty series, so build paths do not move
+the fuel), `bigint_parse_hex/16` needs no exception, and after the cheaper key check `map_has_short_keys/16` and
+`/100000` are within budget; `proxy_own_keys_non_extensible/16` (+2.63%) and `map_has_rope/16` (now +3.74%) stay
+exceptions under this approval. Approved by Chris Byrd, 2026-11-21: six further rows over budget, each at its measured
+figure, with the list and limits held in `scripts/quickjs-differential.sh`: `map_has_short_keys/2047` and `/2049`
++3.32% and `map_has_string/16` +2.89% (0024's check, 3 fuel a call, and a step that arrives with 0018 and that its code
+does not explain, a data-layout step), `string_trim_both_run/16` +3.05% (0018's per-character count in the trim
+scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 14 fuel on each resize call).
+Approved by Chris Byrd, 2026-11-21: three amendments that bring this text in line with the series. D4 names the
+interpreter's next poll point beside the enclosing loop, D7's list gains the argument lists and `exec`'s named groups,
+and the unaudited GC entry carries its measured figure.
+
+Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
+empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
+empty arena counts as live, so the collection trigger and the out-of-memory boundary move by at most the retained arenas
+(up to 31 x 4 KiB).
+
+## Alternatives considered
+
+- **The series only, with the tree generated into `target/` at build time.** Smallest footprint and integrity by
+  construction. Rejected: cargo needs the `[patch]` path at resolution, so nine entry points (build script, two
+  Dockerfiles, three CI legs, the watch's `cargo fetch`, the repro test, Dependabot) would each need a pre-step,
+  and a forgotten one either fails or builds the unpatched crate.
+- **Git forks of quickjs-ng and rquickjs.** Rejected: the trusted-base diff would live outside this repository's
+  review, two forks need upkeep and access control, cargo would fetch submodules at build time, and no gate would
+  compare the fork with upstream.
+- **Vendoring the crate unmodified.** Rejected: it commits a 2.8 MB prebuilt binary we never link, and the crate's
+  lockfile and the docs site's `package-lock.json` would raise dependency alerts against restactd.
+- **A per-native-call charge** (proposed on #1856). One line at the two call sites, and it reaches natives an
+  embedder registers. Rejected as the mechanism: it bounds neither one long call nor an operator such as `a * b`,
+  and a fixed charge mis-prices cheap and expensive natives alike. It composes with this design if upstream takes
+  it.
+- **An interrupt inside the generic indexed-property primitives** (`JS_GetPropertyInt64` and kin, about 120 call
+  sites). It would cover every class V loop at once, including ones no audit found. Rejected for now: 120 call
+  sites newly see an interrupt at once, including fills of engine-internal objects whose error paths were never
+  exercised; it misses fast paths and leaves; and it departs from upstream's per-site direction. It is the fallback
+  if the inventory keeps growing.
+- **Algorithmic fixes** (a linear string search, a stable counting sort for `sort_cc`, subquadratic BigInt).
+  Rejected as the primary fix: larger diffs with more differential risk, and a loop of linear calls still needs a
+  poll. The counting sort is offered upstream as an alternative to the libunicode hook.
+- **Operand caps or wrapping builtins before the script runs** (#906 option 2). Ruled out by the maintainer; caps
+  break legitimate scripts, and wrappers cannot reach operators or internal callers.
+- **Rewriting the runner's wasm to count every loop back-edge** (gas-metering style). It covers every native loop
+  by construction, with no inventory to rot. Rejected: not the ruled option; a binary-rewriting tool in the trusted
+  build; a slowdown on every loop, the interpreter's included; a trap instead of a clean `cpu-budget`; nothing to
+  offer upstream. It is the strongest fallback if D7's inventory does not hold.
+- **Amending ADR-0024 in place.** Rejected: the vendoring and the patch rules are a new record; ADR-0024 and
+  ADR-0167 get pointers.
+
+## Consequences
+
+- A fuel-less embedder gets a clock read at least every tick of work, about a millisecond, inside every polled
+  builtin, so its deadline trap and its tick cap end them. ADR-0024's "keeps its own wall-clock bound" narrows to
+  the residual risks below.
+- The runner's sha256 changes from the first patch on. The next release's runners tarball and the baked
+  `RESTACT_BUILD_JS_RUNNER_SHA` change through `make release-runners`; embedders that pin by hash re-pin, and the
+  runner's release note is revised. A restactd host keeps running already-deployed JS verbs on their deploy-time
+  runner until they are redeployed, which needs no action, since restactd does not need the fix.
+- Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only
+  code costs the same fuel to within 0.001%, except a `for-of` over a builtin iterator (its step is inlined without the poll, since its loop
+  polls: at most 0%, budget 1%); a
+  patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
+  replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
+  where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except the named rows in
+  `scripts/quickjs-differential.sh`, up to 3.74% (Approval).
+- A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves, rounded timestamps,
+  consecutive IPv4 addresses and two small integers packed into one number spread over the buckets (0022, 0026); hash
+  values change, results do not, and the seed stays out of the mix so fuel is the same on every run. Keys crafted
+  against the mix still share a chain, as does an arithmetic progression whose stride resonates with its one
+  multiply (a mean walk of up to about 24 at 1,000 to 2,047 keys in simulation); both are #1674.
+- About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
+  until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
+  `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
+- The weekly watch reads the vendored `quickjs.h` and reports when a series PR has merged upstream.
+- New opt-in gates: a differential and cost run of the pristine against the patched runner, and an
+  AddressSanitizer run of quickjs-ng with the series, both required at every series change and bump.
+
+## Channel reach
+
+None of the channels sees it. The HTTP API, discovery, the error codes and the OpenAPI document are unchanged:
+restactd meters fuel, results do not change, and `cpu-budget` already exists. The `restact mcp` bridge and the
+`plugins/` skills do not change, and no cheat-sheet needs an edit because a verb cannot observe where the handler
+runs. The consumers are third-party hosts that run the runner without fuel, through the runner artifact and its
+README.
+
+## Residual risk
+
+- **Follow-up paths still escape on a fuel-less host until their own fixes land:** compiling a large or crafted
+  source (`eval`, `new Function`, `new RegExp`), a compare or hash over a shared rope (up to about a second per
+  operation), colliding hash keys (seconds per `JSON.parse`), and property access through a long prototype chain.
+- **Unaudited areas.** `Date.parse`, the bytecode emitter and optimizer, modules, WeakRef and
+  FinalizationRegistry, GC internals and libunicode case conversion were not swept. One collection pass measured
+  about 7M fuel over 1,000 live results of 254 captures, 11.0M between clock reads (#1473). The inventory and the
+  bump audit bound the list; they do not prove it complete.
+- **Linear leaves.** A single linear pass in leaf code that only charges after it returns (libunicode's
+  decomposition, or the copy of a moved ArrayBuffer realloc, for example) can run one
+  heap-bounded pass, under about half a second, without a clock read.
+- **One moved ArrayBuffer copy (accepted, Chris, 2026-11-18).** 0027 charges the copy of a moved `resize` or
+  `transfer` realloc at the exit, so a loop of moves is charged, but the one copy in flight runs inside the
+  allocator first. Measured in the wasm cells, that leaves a gap of about 13.6M fuel for a ping-pong of 12 MiB
+  blocks, and about 15.7M when the grow is zeroed in 1 MiB pieces, against `MAX_GAP_FUEL` of 10M. The gap is one
+  copy and does not grow with the loop.
+- **A new abort path is attacker-timed.** A bug on an exit path is memory corruption inside the runner's wasm
+  instance. It grants no authority (every capability is checked host-side against the caller), and each
+  invocation gets a fresh instance under both real hosts. An embedder that pools one instance across principals
+  inherits a cross-call exposure from any runner memory bug; the review checklist and the AddressSanitizer run
+  target these paths.
+- **Calibration is per build.** A different compiler or optimisation level changes fuel per unit. The floor sits
+  twice above `MIN_FUEL_PER_TICK` and twenty times above the hard limit the pinned product implies; the target
+  range sits 2.5 to 10 times under the ceiling. JIT hosts run at their own speed per wasm instruction, so the
+  bound is in work, not time.
+- **Third-party code before upstream review.** The backports may change before upstream merges them; the bump
+  takes upstream's final form.
+- **Pre-existing, unchanged:** some Promise paths and `JS_IteratorClose` still mishandle an uncatchable error
+  (#1871 and its follow-ups); the runner's backstop still traps those.
+
+## References
+
+ADR-0024 (the runner, sub-decision 4), ADR-0147 (attested codes), ADR-0167 (the tick cap from the embedder),
+ADR-0171 (the per-call heap cap), ADR-0172 D5 (a script verb runs on its record's runner). restactd#1349, #906,
+#207, #818, #1308. quickjs-ng #1674, #1756, #1791, #1856, #1857, #1871.

@@ -11,7 +11,7 @@ use crate::shared_state::SharedState;
 use crate::webhook_replay::*;
 use crate::tests::webhook_replay_tests::{audit_lines, cfg, github_retention_runs_from_acceptance, fill_counts_unexpired_only, fill_gauge_and_warning, id, owner, run_shared_cases, Rig};
 
-fn url(what: &str) -> Option<String> {
+pub(crate) fn url(what: &str) -> Option<String> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
     if url.is_none() {
         assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
@@ -21,7 +21,7 @@ fn url(what: &str) -> Option<String> {
 }
 
 /// Hand `body` the URL of a scratch database, and drop it afterwards.
-async fn with_scratch<F, Fut>(what: &str, nodes: u32, body: F)
+pub(crate) async fn with_scratch<F, Fut>(what: &str, nodes: u32, body: F)
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = ()>,
@@ -44,7 +44,7 @@ where
 
 /// Drops the scratch database when the body returns or panics, from its own thread and runtime so an
 /// unwinding test still cleans up.
-struct DropScratch {
+pub(crate) struct DropScratch {
     url: String,
     name: String,
     /// Reserved with the test's other units, so the drop never waits on the gate while the test holds its share.

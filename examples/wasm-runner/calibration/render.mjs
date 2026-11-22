@@ -60,7 +60,7 @@ const regions = {
     const l = [
       `- Peaks agree to the 64 KiB page across runs${f.peak_disagreements_between_runs ? `, bar ${f.peak_disagreements_between_runs} Node point${f.peak_disagreements_between_runs > 1 ? 's' : ''} (\`agreement\`)` : ''}.`,
       `- On workerd the peak equals the native figure at ${R.workerd.validate_vs_native_pages.equal} of ${R.workerd.validate_vs_native_pages.compared - R.workerd.validate_vs_native_pages.unmatched} points both ran (\`workerd.validate_vs_native_pages\`).`,
-      `- On Node it runs from ${mibN(-f.node_vs_native_peak_mib.lowest.mib)} lower (${f.node_vs_native_peak_mib.lowest.name}) to ${mibN(f.node_vs_native_peak_mib.highest.mib)} higher (${f.node_vs_native_peak_mib.highest.name}: ${mibN(f.node_vs_native_peak_mib.highest.node_mib)} against ${mibN(f.node_vs_native_peak_mib.highest.native_mib)}) than native; the cause is not established.`,
+      `- On Node it runs from ${f.node_vs_native_peak_mib.lowest.mib < 0 ? `${mibN(-f.node_vs_native_peak_mib.lowest.mib)} lower (${f.node_vs_native_peak_mib.lowest.name})` : 'level with native'} to ${mibN(f.node_vs_native_peak_mib.highest.mib)} higher (${f.node_vs_native_peak_mib.highest.name}: ${mibN(f.node_vs_native_peak_mib.highest.node_mib)} against ${mibN(f.node_vs_native_peak_mib.highest.native_mib)}) than native; the cause is not established.`,
     ];
     for (const x of u) l.push(`- Unresolved after the third run: \`${x.point}\`, \`${x.path}\` (${ms(x.run1)}, ${ms(x.run2)}, ${ms(x.run3)}).`);
     return l.join('\n');

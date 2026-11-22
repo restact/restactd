@@ -333,8 +333,9 @@ pub(crate) async fn call(
                 Ok(route) => route,
                 Err(result) => return Ok(result),
             };
-            // The host reads a bare array or `{"dataProperties": [...]}`; send the bare one.
-            match call.verb_put(&route, "props", &args.data_properties).await {
+            // The host takes only the object form `{"dataProperties": [...]}`.
+            let body = json!({"dataProperties": args.data_properties});
+            match call.verb_put(&route, "props", &body).await {
                 Ok(Invocation::Ok { .. }) => Ok(success(
                     format!("Replaced the data properties of '{route}'."),
                     json!({"route": route}),

@@ -539,9 +539,9 @@ fn property_value_boundary_follows_d1() {
 
 #[test]
 fn a_non_string_default_is_admitted_and_normalized() {
-    let ps = crate::management::parse_props_body(br#"[{"name":"c","default":0},{"name":"d","default":5.0},{"name":"e","default":{"a":[1]}}]"#).unwrap();
+    let ps = crate::management::parse_props_body(br#"{"dataProperties":[{"name":"c","default":0},{"name":"d","default":5.0},{"name":"e","default":{"a":[1]}}]}"#).unwrap();
     assert_eq!(ps.iter().map(|p| p.default.clone().unwrap()).collect::<Vec<_>>(), [json!(0), json!(5), json!({"a": [1]})]);
-    assert!(crate::management::parse_props_body(br#"[{"name":"c","default":9007199254740992}]"#).is_err());
+    assert!(crate::management::parse_props_body(br#"{"dataProperties":[{"name":"c","default":9007199254740992}]}"#).is_err());
 }
 
 // ---- depth bound (review fix) --------------------------------------------------------------

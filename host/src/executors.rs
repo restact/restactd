@@ -33,7 +33,7 @@ impl ReownVerbOutcome {
     }
 }
 
-use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, VerbKind};
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind};
 
 /// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
 pub const DAMAGED_VALUE: &str = "the stored value is damaged";
@@ -195,7 +195,7 @@ pub(crate) trait Executor: Send + Sync {
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8])
-        -> Result<String, DeployError>;
+        -> Result<String, RunnerRegisterError>;
 
     /// Withdraw a source media type's interpreter tier from new deploys and discovery
     /// (a runner pin the file did not match). Verbs already deployed keep their runner.
@@ -227,6 +227,13 @@ pub(crate) trait Executor: Send + Sync {
         input: Vec<u8>,
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError>;
+
+    /// The refusal every request gets while this executor cannot say what the store holds, so it serves nothing
+    /// (ADR-0016): an isolation worker whose restore could not list the deployments, or a node whose failed reset
+    /// could not list what the wipe left.
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        None
+    }
 
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;

@@ -30,6 +30,7 @@
 #            examples/js-runner/** (plugins/restact-client/mcp/** is under plugins/**).
 #   otel also: host/tests/support/{otlp_stub,c7a_host,c8_support,c9_d5,c9_host}.rs (only otel tests use them).
 #   postgres also: host/src/shared_state.rs (the ADR-0050 cross-node seam).
+#   postgres also: examples/http-probe-gated/** and examples/http-probe/src/ops.rs (the pg HTTP-frame cells install the gated probe, which includes it).
 #   postgres also: host/src/server/*, custom_routes, demo, edge_auth and sse.rs (they carry no `feature = "postgres"` text, so the content match does not reach them).
 #   plugins_e2e also: host/src/cli/token.rs (`restactd token mint`, which the suite mints its tokens with).
 #   mcp and plugins_e2e also: host/src/{openapi_doc,discovery,registrations,provenance}.rs (the
@@ -59,6 +60,7 @@ while IFS= read -r p || [ -n "$p" ]; do
       core
       case "$p" in Makefile|rust-toolchain.toml|wit/*|.github/workflows/ci.yml) wasm=true ;; esac
       continue ;;
+    examples/http-probe/src/ops.rs) wasm=true; postgres=true ;;   # the gated probe includes it, and the pg HTTP-frame cells install that
     examples/wasm-runner/*|examples/demo/*|examples/word-count/*|examples/netizen/*|examples/http-probe/*|scripts/build-wasm-runner.sh|scripts/build-examples.sh|host/src/wasm_exec/lifecycle.rs|host/src/wasm_exec/component_count.rs|host/src/wasi_limits.rs) wasm=true ;;
     host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
     host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
@@ -68,6 +70,7 @@ while IFS= read -r p || [ -n "$p" ]; do
     host/src/shared_state.rs) postgres=true ;;
     host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|host/src/tests/grants*|host/src/tests/delegation*|scripts/postgres-test.sh|scripts/replay-floor-test.sh) postgres=true ;;
     host/src/server/*|host/src/custom_routes.rs|host/src/demo.rs|host/src/edge_auth.rs|host/src/sse.rs) postgres=true ;;
+    examples/http-probe-gated/*) postgres=true ;;                  # the pg HTTP-frame cells install it
     examples/js-runner/*) postgres=true; plugins=true; mcp=true ;;
     plugins/*|.claude-plugin/*|scripts/plugins-e2e.sh) plugins=true ;;
     cli/*) plugins=true; mcp=true ;;

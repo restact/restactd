@@ -257,6 +257,22 @@ def unresolved_scripts(text):
     return out
 
 
+def check_release_local_notices(text):
+    """release-local.sh checks the notices before anything builds and again after packing, on code lines only
+    (the header comment names these commands too)."""
+    out = []
+    code = [re.sub(r'\s#.*$', '', l) for l in text.split('\n') if not l.lstrip().startswith('#')]
+    for need in ('make check-notices', 'make notices-verify', 'make notices-graph-check', '--notices release/notices'):
+        if not any(need in l for l in code):
+            out.append(f'S06-LOCAL release-local.sh must run {need} (a code line, not a comment)')
+    first = lambda pred: next((i for i, l in enumerate(code) if pred(l)), None)
+    ck = first(lambda l: 'make check-notices' in l)
+    bd = first(lambda l: 'build-runners.sh' in l or 'build-fixtures.sh' in l or ('build-target.sh' in l and '--check' not in l))
+    if ck is not None and bd is not None and ck > bd:
+        out.append('S06-LOCAL release-local.sh must run make check-notices before the first build step')
+    return out
+
+
 def check_build_target(text):
     """build-target.sh builds, packs the four per-target products, then smokes the tarballs it packed."""
     out = []
@@ -754,6 +770,7 @@ def check_scripts_and_make():
     for need in ('scripts/release/build-target.sh', 'scripts/release/checksums.sh', 'scripts/release/notes.sh', 'plugins/tools/update-restact-pins.sh'):
         if need not in rl:
             out.append(f'S06-LOCAL release-local.sh must run {need}')
+    out += check_release_local_notices(rl)
     if 'hashlib' in rl or re.search(r'>\s*"?\$OUT/SHA256SUMS', rl):
         out.append('S06-LOCAL release-local.sh must not hash the tarballs itself (checksums.sh writes checksums.txt)')
     bt = os.path.join(ROOT, 'scripts/release/build-target.sh')
@@ -1698,6 +1715,100 @@ MUTANTS = [
     ('action', 'a script that does not exist', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\" && scripts/release/no-such-script.sh", 'A05-SCRIPTS'),
 ]
 
+def _notices_runs(job):
+    return '\n'.join(runs(job))
+
+
+def _set_step_env(job, needle, env):
+    for st in job['steps']:
+        if needle in st.get('run', ''):
+            st['env'] = env
+            return True
+    return False
+
+
+def _drop_step(job, pred):
+    n = len(job['steps'])
+    job['steps'] = [st for st in job['steps'] if not pred(st)]
+    return len(job['steps']) != n
+
+
+def _set_with_tool(job, tool):
+    for st in job['steps']:
+        if str(st.get('uses', '')).startswith('taiki-e/install-action@'):
+            st['with'] = {'tool': tool}
+            return True
+    return False
+
+
+def _move_install_last(job):
+    for i, st in enumerate(job['steps']):
+        if str(st.get('uses', '')).startswith('taiki-e/install-action@'):
+            job['steps'].append(job['steps'].pop(i))
+            return True
+    return False
+
+
+def check_notices_wiring(d):
+    """Third-party notices: verify packs with --notices release/notices, the runners job regenerates and diffs,
+    each build leg checks its graph, and the PR gate (ci.yml supply-chain) checks the licence fingerprint."""
+    out = []
+    jobs = d['jobs']
+    pk = [r for r in runs(jobs['verify']) if '--product restactd-runners' in r]
+    if not pk or not all('--notices release/notices' in r for r in pk):
+        out.append('N30-VERIFY-NOTICES verify must pass --notices release/notices to package.sh --product restactd-runners')
+    if 'make notices-verify' not in _notices_runs(jobs['runners']):
+        out.append('N31-RUNNERS-VERIFY the runners job must run make notices-verify')
+    action = os.path.join(ROOT, REAL['action'])
+    arun = ''
+    if os.path.isfile(action):
+        arun = '\n'.join(s.get('run', '') for s in yaml.safe_load(open(action))['runs']['steps'])
+    for leg in ('build-linux-x86_64', 'build-hosted'):
+        txt = _notices_runs(jobs[leg]) + (arun if './.github/actions/release-build' in uses(jobs[leg]) else '')
+        if 'make notices-graph-check' not in txt:
+            out.append(f'N32-LEG-GRAPH {leg} must run make notices-graph-check')
+    # The graph checked is the leg's own target, not another one.
+    gx = [s for s in steps(jobs['build-linux-x86_64']) if 'make notices-graph-check' in s.get('run', '')]
+    if gx and not all('TARGET=x86_64-unknown-linux-gnu' in s['run'] for s in gx):
+        out.append('N32-LEG-GRAPH build-linux-x86_64 must check TARGET=x86_64-unknown-linux-gnu')
+    gh = [s for s in steps(jobs['build-hosted']) if 'make notices-graph-check' in s.get('run', '')]
+    if gh and not all('TARGET="$TARGET"' in s['run'] and (s.get('env') or {}).get('TARGET') == '${{ matrix.target }}' for s in gh):
+        out.append('N32-LEG-GRAPH build-hosted must check its own matrix target (env TARGET: ${{ matrix.target }}, make notices-graph-check TARGET="$TARGET")')
+    # The runners job installs cargo-about at the mise.toml version before it regenerates.
+    m = re.search(r'(?m)^"github:EmbarkStudios/cargo-about"\s*=\s*"([^"]+)"', open(os.path.join(ROOT, 'mise.toml')).read())
+    pin = m.group(1) if m else '?'
+    rs = steps(jobs['runners'])
+    vi = [i for i, s in enumerate(rs) if 'make notices-verify' in s.get('run', '')]
+    ii = [i for i, s in enumerate(rs) if str(s.get('uses', '')).startswith('taiki-e/install-action@')
+          and (s.get('with') or {}).get('tool') == 'cargo-about@' + pin]
+    if not vi or not ii or min(ii) > vi[0]:
+        out.append(f'N34-RUNNERS-CARGO-ABOUT the runners job must install cargo-about@{pin} (the mise.toml pin, taiki-e/install-action) before make notices-verify')
+    return out
+
+
+def check_notices_ci():
+    out = []
+    p = os.path.join(ROOT, '.github/workflows/ci.yml')
+    j = yaml.safe_load(open(p))['jobs'].get('supply-chain')
+    if not j or 'make notices-fingerprint-check' not in _notices_runs(j):
+        out.append('N33-CI-FINGERPRINT ci.yml supply-chain job must run make notices-fingerprint-check')
+    return out
+
+
+NOTICES_MUTANTS = [
+    ('verify: --notices dropped', lambda d: _sub_runs(d['jobs']['verify'], ' --notices release/notices', ''), 'N30-VERIFY-NOTICES'),
+    ('verify: a different notices dir', lambda d: _sub_runs(d['jobs']['verify'], '--notices release/notices', '--notices nowhere'), 'N30-VERIFY-NOTICES'),
+    ('runners: notices-verify dropped', lambda d: _sub_runs(d['jobs']['runners'], 'make notices-verify', 'true'), 'N31-RUNNERS-VERIFY'),
+    ('build-linux-x86_64: graph check dropped', lambda d: _sub_runs(d['jobs']['build-linux-x86_64'], 'make notices-graph-check', 'true'), 'N32-LEG-GRAPH'),
+    ('build-hosted: graph check dropped', lambda d: _sub_runs(d['jobs']['build-hosted'], 'make notices-graph-check', 'true'), 'N32-LEG-GRAPH'),
+    ('build-linux-x86_64: another target\'s graph', lambda d: _sub_runs(d['jobs']['build-linux-x86_64'], 'TARGET=x86_64-unknown-linux-gnu', 'TARGET=aarch64-unknown-linux-gnu'), 'N32-LEG-GRAPH'),
+    ('build-hosted: a fixed target instead of the matrix one', lambda d: _set_step_env(d['jobs']['build-hosted'], 'make notices-graph-check', {'TARGET': 'aarch64-apple-darwin'}), 'N32-LEG-GRAPH'),
+    ('runners: cargo-about install dropped', lambda d: _drop_step(d['jobs']['runners'], lambda s: str(s.get('uses', '')).startswith('taiki-e/install-action@')), 'N34-RUNNERS-CARGO-ABOUT'),
+    ('runners: cargo-about at another version', lambda d: _set_with_tool(d['jobs']['runners'], 'cargo-about@0.0.1'), 'N34-RUNNERS-CARGO-ABOUT'),
+    ('runners: cargo-about installed after the verify', lambda d: _move_install_last(d['jobs']['runners']), 'N34-RUNNERS-CARGO-ABOUT'),
+]
+
+
 GOOD = {'release': 'release.good.yml', 'docker': 'docker.good.yml', 'action': 'action.good.yml'}
 REAL = {'release': '.github/workflows/release.yml', 'docker': '.github/workflows/docker.yml',
         'action': '.github/actions/release-build/action.yml'}
@@ -1793,6 +1904,17 @@ def main():
         clean = not [x for x in r50 if x.split()[0] == rule]
         row(bool(hit) and clean, f'docs: [{name}] is rejected as {rule}',
             ('the unmutated real file already violates ' + rule + '. ' if not clean else '') + 'reported: ' + (' | '.join(mv) or 'nothing'))
+    nw = check_notices_wiring(rd)
+    row(not nw, 'the real release.yml wires the third-party notices (verify flag, runners verify, build-leg graph check)', '\n'.join(nw))
+    for name, mut, rule in NOTICES_MUTANTS:
+        md = copy.deepcopy(rd)
+        if not apply_if_present(md, mut):
+            row(False, f'notices mutant [{name}] applies', 'the mutation target is absent from the real file (the wiring is not there yet)')
+            continue
+        mv = check_notices_wiring(md)
+        row(bool([x for x in mv if x.split()[0] == rule]) and not [x for x in nw if x.split()[0] == rule], f'notices: [{name}] is rejected as {rule}', 'reported: ' + (' | '.join(mv) or 'nothing'))
+    nc = check_notices_ci()
+    row(not nc, 'ci.yml supply-chain runs make notices-fingerprint-check', '\n'.join(nc))
     ft, fd = load(os.path.join(here, GOOD['release']))
     base = check_release_nightly(ft, fd)
     row(not base, 'the good release fixture satisfies every nightly rule (the rules are sound)', '\n'.join(base))
@@ -1840,6 +1962,18 @@ def main():
             ('no docker build', lambda x: x.replace('build-linux.sh', 'nothing.sh'), 'A06-BUILD')):
         mv = check_build_target(f(btx)) if btx else []
         row(any(m.split()[0] == rule for m in mv), f'build-target.sh: [{name}] is rejected as {rule}', 'reported: ' + (' | '.join(mv) or 'nothing'))
+    rl_path = os.path.join(ROOT, 'scripts/release/release-local.sh')
+    rlx = open(rl_path).read() if os.path.isfile(rl_path) else ''
+    for name, f in (
+            ('the check-notices command line deleted', lambda x: '\n'.join(l for l in x.split('\n') if not l.startswith('make check-notices'))),
+            ('check-notices moved after the build', lambda x: x.replace('\nmake check-notices', '\ntrue', 1) + '\nmake check-notices\n'),
+            ('notices-verify replaced by true', lambda x: x.replace('make notices-verify', 'true')),
+            ('notices-graph-check replaced by true', lambda x: x.replace('make notices-graph-check', 'true')),
+            ('--notices dropped', lambda x: x.replace('--notices release/notices', ''))):
+        mut = f(rlx)
+        mv = check_release_local_notices(mut) if rlx else []
+        row(bool(mv) and mut != rlx, f'release-local.sh: [{name}] is rejected as S06-LOCAL', 'reported: ' + (' | '.join(mv) or 'nothing'))
+    row(not check_release_local_notices(rlx), 'release-local.sh runs the notices commands on code lines, check-notices first')
     print(f'\n{ok} passed, {bad} failed')
     sys.exit(1 if bad else 0)
 
