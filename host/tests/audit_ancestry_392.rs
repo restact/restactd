@@ -1192,9 +1192,9 @@ fn an_unreadable_docs_dir_is_the_fail_safe_case() {
 #[test]
 fn a_stop_does_not_wait_for_the_boot_precedence_count() {
     require_js!();
-    // 12000 same-length patterns of one verb name in one bucket, half of them crossing the other half:
-    // the count takes many seconds in a debug build.
-    let n = 6000;
+    // 6000 same-length patterns of one verb name in one bucket, half of them crossing the other half:
+    // the count takes a few seconds in a debug build, and the restore before it stays well inside `boot`'s limit.
+    let n = 3000;
     let routes: Vec<String> = (0..n).flat_map(|i| [format!("r/a{i}/{{id}}:v"), format!("r/{{id}}/b{i}:v")]).collect();
     let d = private_tempdir::private_tempdir();
     store_with_one_js_verb(d.path());
