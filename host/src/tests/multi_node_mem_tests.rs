@@ -26,7 +26,7 @@ use crate::wasm_exec::{InvokeError, WasmtimeExecutor};
 
 /// `InProcessCoordinator` that claims to span nodes. Both nodes share ONE instance, so its
 /// stripes model the cluster lock.
-struct SpanningCoord(InProcessCoordinator);
+pub(crate) struct SpanningCoord(pub(crate) InProcessCoordinator);
 
 impl Coordinator for SpanningCoord {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
