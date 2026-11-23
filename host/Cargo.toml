@@ -76,7 +76,7 @@ serde = { version = "1", features = ["derive"] }
 ryu = "1"
 serde_json = "1"
 # YAML `RESTACT_OPENAPI_SPEC` (ADR-0055); pure Rust, unlike serde_yaml (`unsafe-libyaml`, RUSTSEC-2024-0449).
-serde-saphyr = { version = "~2.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "~2.2", default-features = false, features = ["deserialize"] }
 
 # ADR-0100: no `tracing-log`, or `ureq`'s debug request logs (secret headers) would reach stderr; keep it off.
 tracing = "0.1"
