@@ -79,8 +79,8 @@ its dropped request is capacity an attacker can pile up by connecting and discon
     `Retry-After: 1`. Nothing is claimed or created, and other principals are unaffected. This is `429`, not `503`,
     because the caller is refused for its own load. `503` stays the answer that the node is full: a request that
     holds its slot but is still waiting for a limiter permit at the deadline gets `503`.
-  - **Implementation shape.** `PrincipalInflight` gains a waiting acquire with a deadline. Dropping a slot notifies
-    the waiters on that key, and the immediate try-acquire that ADR-0144's cap uses is unchanged.
+  - **Implementation shape.** `PrincipalInflight` gains a waiting acquire with a deadline. Dropping a slot hands it to
+    that key's oldest waiter, first in, first out, and the immediate try-acquire that ADR-0144's cap uses is unchanged.
   - **Replays.** The claim statement decides whether a key replays, so a replay takes a share slot too.
   - **Anonymous callers.** Under authentication an anonymous caller's key is ignored and its `respond-async` runs
     synchronously, so the anonymous bucket binds no path this decision covers. It keeps the share's shape uniform
@@ -113,6 +113,8 @@ its dropped request is capacity an attacker can pile up by connecting and discon
   replay, a `409` or a new claim. A new claim continues to the per-principal wasm slot, the wasm permit and the
   run. A replay or `409` holds no wasm slot and no wasm permit, as ADR-0144 decision 5 says. A disconnected
   request keeps its key claimed until its verb ends, because the guard still moves into the run.
+  On the webhook path the audit reason is `quota` for the owner's share and `guard-full`, with no `scope`, for the
+  limiter, both from the draft's closed set; both answer with `Retry-After: 1` and claim nothing.
 - **D8. The registry is a published snapshot behind a writer mutex.**
   - **Readers** clone a shared pointer to the current map under a lock held only for the clone, then read
     without a lock. The readers are the schedule sweep, delivery's matching, the list and item reads, a delete's

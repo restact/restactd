@@ -215,13 +215,13 @@ own cap is tested before the host's, and an identity already present answers bef
 - **Fs:** the same table plus `webhook-replay.log` at the data-directory root (`host/src/webhook_replay_fs.rs`), loaded and
   compacted when the parent builds its `SharedState`, never in `FsStore::open`, so a worker leaves it alone.
   Pending claims are not written, so a restart forgets them.
-- **Claim capacity:** `SharedState::claim_capacity()` sizes the node's claim limiter, which bounds the blocking hops that claim
-  and release idempotency keys and replay identities. Mem and Fs take the trait default (16); PostgreSQL returns its query pool's
-  size (`RESTACT_PG_POOL_SIZE`), since a claim hop holds one query connection.
 - **PostgreSQL:** the `webhook_replay` table (migrations 0019 and 0020). Every time is the database's `now()`:
   a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
   finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
+- **Claim capacity:** `SharedState::claim_capacity()` sizes the node's claim limiter, which bounds the blocking hops that claim
+  and release idempotency keys and replay identities. Mem and Fs take the trait default (16); PostgreSQL returns its query pool's
+  size (`RESTACT_PG_POOL_SIZE`), since a claim hop holds one query connection.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
 
