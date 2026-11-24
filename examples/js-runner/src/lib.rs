@@ -172,14 +172,20 @@ const _: () = assert!(MAX_INTERRUPT_TICKS as u64 * MIN_FUEL_PER_TICK >= 100_000_
 /// Handler calls allowed after a trip before the instance is stopped. After a trip each further
 /// call means the script ran about 10,000 more poll points, so a legitimate unwind never gets here.
 const BACKSTOP_CALLS: u32 = 8;
+/// The same after a stack overflow, which is not a trip: a swallowing builtin polls once or twice at each
+/// level of the recursion it unwinds (about 80 calls for 340 levels of the Promise constructor), so the
+/// allowance covers the deepest stack the limit admits several times over. A script that nothing stops
+/// would need far more, and the engine stops every call and loop after the first.
+const OVERFLOW_BACKSTOP_CALLS: u32 = 4096;
 /// Exit code of the native backstop (tests only; on wasm the instance traps).
 #[cfg(not(target_arch = "wasm32"))]
 const BACKSTOP_EXIT: i32 = 97;
 
 /// Bytes of shadow stack a script may use before the engine raises its uncatchable overflow. It must
 /// bind before the smallest native stack an embedder gives the component: Wasmtime's 1 MiB
-/// `max_wasm_stack`, where a native frame costs about 3 to 3.8 times its shadow bytes (JSON.parse
-/// nesting about 13 times, which the native trap answers first, still `memory-limit`). Measured on
+/// `max_wasm_stack`, where a native frame costs about 3 to 3.8 times its shadow bytes. That holds for
+/// interpreted recursion; a C builtin with small shadow frames, such as `JSON.parse` (about 13 times), can
+/// still reach the embedder's trap first, which the host also answers `memory-limit`. Measured on
 /// the wasm runner with this limit, the deepest recursion that returns: plain 681, `[1].map` 207,
 /// getter 612, the same under 1 MiB and 8 MiB (so the shadow limit binds); with the limit off the
 /// 1 MiB native stack gives getter 859. The host's `js_stack_overflow_tests` pin the getter and map
@@ -203,8 +209,9 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
 /// A stack overflow is handled the same way without a trip: the engine remembers it
-/// (`stack_overflowed`), the handler interrupts at every poll from then on and counts those calls
-/// toward the backstop, and `run_mode` reports `memory-limit` instead of `cpu-budget`.
+/// (`stack_overflowed`) and polls at every call and backward branch from then on, the handler stops the
+/// script at each and counts those calls toward the backstop, and `run_mode` reports `memory-limit`
+/// instead of `cpu-budget`.
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
@@ -213,16 +220,26 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
     ENGINE.with(|e| e.set(std::ptr::null_mut()));
     cap.set(heap);
-    // Stack cap, measured in the shadow stack, which the vendored QuickJS checks on wasm32
-    // (ADR-0182). It must fire before the smallest native stack an embedder gives the
-    // component (Wasmtime's 1 MiB `max_wasm_stack`, Node's default V8 stack), so every
-    // embedder sees the same uncatchable overflow (`run_mode`) and none the engine's trap.
+    // Stack cap, measured in the shadow stack, which the vendored QuickJS checks on wasm32 (ADR-0182).
+    // Interpreted recursion reaches it before Wasmtime's 1 MiB native stack (see `STACK_LIMIT_BYTES`), so
+    // the overflow is uncatchable and `run_mode` reports it, not the engine's trap.
     rt.set_max_stack_size(STACK_LIMIT_BYTES);
     let tripped = Rc::new(Cell::new(false));
     let flag = tripped.clone();
     let mut ticks: u32 = 0;
     let mut after_trip: u32 = 0;
+    let mut after_overflow: u32 = 0;
     rt.set_interrupt_handler(Some(Box::new(move || {
+        // After an overflow the engine polls at every call and backward branch, and this stops the script
+        // first, before a tick is counted: the overflow is not a trip, so a swallow on a host with a small
+        // cap still ends `memory-limit` (`run_mode`). The calls count toward the backstop, with its own allowance.
+        if stack_overflowed_in_engine() {
+            after_overflow += 1;
+            if after_overflow > OVERFLOW_BACKSTOP_CALLS {
+                backstop();
+            }
+            return true;
+        }
         ticks = ticks.saturating_add(1);
         // Read the monotonic clock and discard it, so a host with no fuel or epochs can end a
         // runaway script by trapping in its clock import at its deadline. On the costliest simple
@@ -232,17 +249,13 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
         if ticks > max_ticks {
             flag.set(true);
         }
-        // An overflow stops the script like a trip, so a builtin that swallows it (the Promise
-        // constructor) cannot let the call go on, but it is not a trip: `run_mode` reports it as
-        // `memory-limit`.
-        let stop = flag.get() || stack_overflowed_in_engine();
-        if stop {
+        if flag.get() {
             after_trip += 1;
             if after_trip > BACKSTOP_CALLS {
                 backstop();
             }
         }
-        stop
+        flag.get()
     })));
     Ok((rt, tripped, refused))
 }
@@ -507,38 +520,42 @@ fn read_completion_request<'js>(
     req: &Object<'js>,
 ) -> rquickjs::Result<llm::CompletionRequest> {
     let invalid = |detail: String| throw(ctx, "invalid-input", &detail);
+    // A read that failed with a pending exception ran guest code (a getter, a `toString`), and the exception may be
+    // the uncatchable overflow or interrupt: it stays as raised. Only a value of the wrong type is `invalid-input`
+    // (the rule `js_to_pv` follows, ADR-0182).
+    let field = |e: rquickjs::Error, detail: String| if matches!(e, rquickjs::Error::Exception) { e } else { invalid(detail) };
 
     let connector: String = req
         .get::<_, Option<String>>("connector")
-        .map_err(|_| invalid("`connector` must be a string".to_string()))?
+        .map_err(|e| field(e, "`connector` must be a string".to_string()))?
         .ok_or_else(|| invalid("`connector` is required".to_string()))?;
     let system: Option<String> = req
         .get::<_, Option<String>>("system")
-        .map_err(|_| invalid("`system` must be a string when present".to_string()))?;
+        .map_err(|e| field(e, "`system` must be a string when present".to_string()))?;
     let model: Option<String> = req
         .get::<_, Option<String>>("model")
-        .map_err(|_| invalid("`model` must be a string when present".to_string()))?;
+        .map_err(|e| field(e, "`model` must be a string when present".to_string()))?;
     let max_output_tokens: Option<u32> =
-        req.get::<_, Option<u32>>("maxOutputTokens").map_err(|_| {
-            invalid("`maxOutputTokens` must be a non-negative integer when present".to_string())
+        req.get::<_, Option<u32>>("maxOutputTokens").map_err(|e| {
+            field(e, "`maxOutputTokens` must be a non-negative integer when present".to_string())
         })?;
     let temperature: Option<f32> = req
         .get::<_, Option<f32>>("temperature")
-        .map_err(|_| invalid("`temperature` must be a number when present".to_string()))?;
+        .map_err(|e| field(e, "`temperature` must be a number when present".to_string()))?;
     let raw_messages: Array = req
         .get::<_, Option<Array>>("messages")
-        .map_err(|_| invalid("`messages` must be an array".to_string()))?
+        .map_err(|e| field(e, "`messages` must be an array".to_string()))?
         .ok_or_else(|| invalid("`messages` is required".to_string()))?;
     let mut messages = Vec::with_capacity(raw_messages.len());
     for (i, item) in raw_messages.iter::<Object>().enumerate() {
-        let m = item.map_err(|_| invalid(format!("`messages[{i}]` must be an object")))?;
+        let m = item.map_err(|e| field(e, format!("`messages[{i}]` must be an object")))?;
         let role: String = m
             .get::<_, Option<String>>("role")
-            .map_err(|_| invalid(format!("`messages[{i}].role` must be a string")))?
+            .map_err(|e| field(e, format!("`messages[{i}].role` must be a string")))?
             .ok_or_else(|| invalid(format!("`messages[{i}].role` is required")))?;
         let content: String = m
             .get::<_, Option<String>>("content")
-            .map_err(|_| invalid(format!("`messages[{i}].content` must be a string")))?
+            .map_err(|e| field(e, format!("`messages[{i}].content` must be a string")))?
             .ok_or_else(|| invalid(format!("`messages[{i}].content` is required")))?;
         messages.push(llm::Message { role, content });
     }

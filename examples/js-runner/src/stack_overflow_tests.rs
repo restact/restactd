@@ -214,50 +214,24 @@ mod swallowed {
         assert_eq!(out, b"fine");
     }
 
-    /// Child half of `a_script_that_keeps_swallowing_after_an_overflow_hits_the_backstop`.
+    /// After a swallowed overflow the next poll interrupts, so a script that tries to keep going (a loop of
+    /// swallowing builtins) is stopped at once, as `memory-limit`, long before the backstop.
     #[test]
-    #[ignore]
-    fn backstop_child() {
-        if let Ok(script) = std::env::var("OVERFLOW_BACKSTOP_SCRIPT") {
-            let _ = run(script.as_bytes(), b"");
-            std::process::exit(0);
-        }
-    }
-
-    fn child_exit(script: &str) -> Option<i32> {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "stack_overflow_tests::swallowed::backstop_child", "--ignored", "--nocapture"])
-            .env("OVERFLOW_BACKSTOP_SCRIPT", script)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                return status.code();
-            }
-            if start.elapsed() > std::time::Duration::from_secs(60) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-
-    /// After an overflow every poll interrupts the script without a trip, and each counts toward the
-    /// backstop, so a script that keeps swallowing through builtins is stopped like the interrupt case.
-    #[test]
-    fn a_script_that_keeps_swallowing_after_an_overflow_hits_the_backstop() {
-        assert_eq!(
-            child_exit(
-                "function invoke(i){ function r(){ new Promise(r); } r(); \
-                 while(true){ new Promise(()=>{ while(true){} }); } }"
-            ),
-            Some(crate::BACKSTOP_EXIT),
-            "the instance must be stopped"
+    fn a_script_that_keeps_swallowing_after_an_overflow_is_stopped_at_the_next_poll() {
+        assert_memory_limit(
+            "function invoke(i){ function r(){ new Promise(r); } r(); \
+             while(true){ new Promise(()=>{ while(true){} }); } }",
+            "keeps swallowing",
         );
+    }
+
+    /// The unwind of a swallowing builtin polls at each level on the way out, so the overflow's allowance
+    /// before the backstop must cover the deepest recursion: the plain Promise-constructor shape polls about
+    /// 80 times, and a run that exhausts the allowance would be a wasm trap, not `memory-limit`.
+    #[test]
+    fn the_unwind_of_a_swallowing_builtin_stays_under_the_backstop() {
+        assert_memory_limit("function invoke(i){ function r(){ new Promise(r); } r(); return 'resumed'; }", "Promise constructor unwind");
+        assert_memory_limit("function invoke(i){ function r(){ Promise.try(r); } r(); return 'resumed'; }", "Promise.try unwind");
     }
 }
 
@@ -281,7 +255,8 @@ mod no_guest_code {
             ctx.eval::<(), _>(script).catch(&ctx).unwrap();
             let f: Function = ctx.globals().get("invoke").unwrap();
             let _ = f.call::<_, Value>((String::new(),)).catch(&ctx);
-            ctx.eval::<i32, _>("globalThis.marked | 0").catch(&ctx).unwrap() != 0
+            // A property read, not a script: after an overflow every script poll is interrupted.
+            ctx.globals().get::<_, Option<i32>>("marked").unwrap().is_some()
         })
     }
 
@@ -434,11 +409,12 @@ mod no_guest_code {
     }
 
     /// A deploy-time compile of a source nested deep enough to overflow the parser answers a `syntax-error`
-    /// carrying the engine's text, not a trap.
+    /// carrying the engine's text ("Error: Maximum call stack size exceeded"), not a trap.
     #[test]
     fn a_source_nested_deeper_than_the_parser_can_follow_is_a_syntax_error() {
         let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
         let e = fail(validate(src.as_bytes()), "deeply nested source");
         assert_eq!(e.code, "syntax-error", "{}", e.message);
+        assert!(e.message.contains("Maximum call stack size exceeded"), "the engine's own text: {}", e.message);
     }
 }

@@ -8819,8 +8819,13 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
        uncatchable, marked before its backtrace is built so that building it
        runs no script (see JS_ThrowInterrupted). A few builtins (the Promise
        constructor, a thenable lookup) catch any exception whatever its mark,
-       so the runtime also remembers the overflow for an embedder to read. */
+       so the runtime also remembers the overflow for an embedder to read. The
+       counter is zeroed so that the next poll, which every call and every
+       backward branch makes, reaches the embedder's handler at once instead
+       of after a tick of work: nothing that swallowed the error gets to make
+       a call or loop before the handler stops it. */
     rt->stack_overflowed = true;
+    ctx->interrupt_counter = 0;
     obj = JS_MakeError2(ctx, JS_RANGE_ERROR, false,
                         "Maximum call stack size exceeded");
     if (unlikely(JS_IsException(obj))) {
@@ -8939,7 +8944,8 @@ static void JS_ThrowInterrupted(JSContext *ctx)
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
-    ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    /* After a stack overflow every poll reaches the handler (see JS_ThrowStackOverflow). */
+    ctx->interrupt_counter = rt->stack_overflowed ? 0 : JS_INTERRUPT_COUNTER_INIT;
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
             JS_ThrowInterrupted(ctx);
@@ -51232,7 +51238,7 @@ static int js_regexp_charge(void *opaque, int steps)
     ctx->interrupt_counter -= steps >> 1;
     if (ctx->interrupt_counter > 0)
         return 0;
-    ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    ctx->interrupt_counter = rt->stack_overflowed ? 0 : JS_INTERRUPT_COUNTER_INIT;
     return (rt->interrupt_handler &&
             rt->interrupt_handler(rt, rt->interrupt_opaque));
 }
