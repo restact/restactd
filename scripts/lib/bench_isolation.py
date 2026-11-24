@@ -235,6 +235,19 @@ def cmd_load(a):
 MARK = "restact-phase"
 
 
+def phase_text(raw):
+    """The phase line in `raw`: the line itself in the text log format, or the `message` of a `restact.phase`
+    event in the JSON format. Anything else comes back unchanged, so the intact-line check below rejects it."""
+    if raw.startswith("{"):
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            return raw
+        if isinstance(ev, dict) and ev.get("target") == "restact.phase" and isinstance(ev.get("message"), str):
+            return ev["message"]
+    return raw
+
+
 def parse_lines(path, offset):
     """(rows, dropped): every parsed phase line, and the count of lines that name the prefix but are not
     exactly one intact line (an interleaved or truncated write)."""
@@ -245,6 +258,7 @@ def parse_lines(path, offset):
         for raw in f.read().decode(errors="replace").splitlines():
             if MARK not in raw:
                 continue
+            raw = phase_text(raw)
             if not raw.startswith(MARK + " ") or raw.count(MARK) != 1:
                 dropped += 1
                 continue

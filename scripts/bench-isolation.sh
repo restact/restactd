@@ -5,8 +5,8 @@
 # A point is one host boot over one seeded store. Per point it reports boot time, seeding time (kept out
 # of the measurement), isolated-invocation p50/p99 latency and throughput at a fixed small concurrency,
 # the parent's RSS, the peak RSS of each worker, and the p50/p99 of every phase of a worker's life
-# (RESTACT_WORKER_PHASE_TIMING; host/src/phase_timing.rs). Axes, each from the baseline of one verb,
-# one digest and no objects:
+# (RESTACT_WORKER_PHASE_TIMING, INFO events on restact.phase; host/src/phase_timing.rs). Axes, each from the
+# baseline of one verb, one digest and no objects:
 #   verbs    N routes sharing one component digest
 #   digests  N routes with N distinct digests (a custom section appended to one real component, so no
 #            build per digest); compare with the verbs point of the same N
@@ -122,6 +122,8 @@ start_host() {
   local envs
   envs=("RESTACT_BIND=127.0.0.1:$PORT" "RESTACT_WORKER_PHASE_TIMING=1" "RESTACT_COMPILE_CACHE_DIR=$cc")
   [ "$iso" = process ] && envs+=("RESTACT_ISOLATION=process")
+  # The phase lines are INFO events on restact.phase; an inherited narrower filter must still admit them.
+  [ -n "${RESTACT_LOG:-}" ] && envs+=("RESTACT_LOG=$RESTACT_LOG,restact.phase=info")
   if [ -n "$url" ]; then envs+=("RESTACT_DATABASE_URL=$url" "RESTACT_PG_ALLOW_PLAINTEXT=1"); else envs+=("RESTACT_DATA_DIR=$data"); fi
   env "${envs[@]}" "$bin" >"$log.out" 2>"$log.err" &
   HOST=$!
