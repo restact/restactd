@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0185 — A commit grant before an isolated worker's batched write
 
-**Status.** Accepted 2026-11-24: Chris Byrd chose options O3 and O4 of restactd#1793 as two PRs and approved a new ADR amending ADR-0046, ADR-0161 (D9, D21), ADR-0050, ADR-0019 and ADR-0180 for exactly this scope. **Date:** 2026-11-24 · **Amends:** ADR-0019 (the worker's hard wall-clock deadline), ADR-0046 (the crash residual on the filesystem store), ADR-0050 (the batch commit), ADR-0161 (D9, D21), ADR-0180 (D4, "any other frame type exits the worker", and its forged-frame consequences) · **Feature token:** none · **Driven by:** restactd#1793 · **Relates to:** restactd#229, ADR-0178. The filesystem batch rollback is ADR-0184, a separate decision on a separate branch.
+**Status.** Accepted 2026-11-24: Chris Byrd chose options O3 and O4 of restactd#1793 as two PRs and approved a new ADR amending ADR-0046, ADR-0161 (D9, D21), ADR-0050, ADR-0019 and ADR-0180 for exactly this scope. **Date:** 2026-11-24 · **Amends:** ADR-0019 (the worker's hard wall-clock deadline), ADR-0046 (the crash residual on the filesystem store), ADR-0050 (the batch commit), ADR-0161 (D9, D21), ADR-0180 (D4, "any other frame type exits the worker", and its forged-frame consequences) · **Feature token:** none · **Driven by:** restactd#1793 · **Relates to:** restactd#229, ADR-0178. ADR-0184 puts a filesystem batch back when a write in it fails.
 
 **No draft, `wit/`, x-restact schema, registry or discovery change, and no new variable.** No request or response changes shape or status.
 
@@ -50,7 +50,7 @@ Host-internal and neutral to every channel, per ADR-0052. The HTTP API, discover
 ## Residual risk
 
 - **A host crash or power loss mid-batch** still leaves a subset of the per-key files on the filesystem store. Tracked by restactd#229 (ADR-0046).
-- **A disk stalled past the cap.** A grant bounds the wait at 10 s past the original deadline; a write that outlasts it is killed and can tear.
+- **A disk stalled past the cap.** A grant bounds the wait at 10 s past the original deadline; a write that outlasts it is killed and can tear. ADR-0184's rollback runs only on an error the worker sees, so a killed batch keeps the rows it wrote, and the shadow files that held the old rows stay in `state/` until the next boot sweep removes them.
 - **The outer request deadline** can still answer `504` for a commit that completes, which is all or nothing but unknown to the caller (ADR-0161 D21).
 
 ## References
