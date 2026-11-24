@@ -233,3 +233,40 @@ fn a_deep_json_parse_under_the_default_ceiling_reaches_the_hosts_trap() {
     let Some(r) = run_under(MIB, "function invoke(i){ JSON.parse('['.repeat(8000)); return 'x'; }") else { return };
     assert!(matches!(r, Err(InvokeError::OutOfMemory)), "expected the host's stack-overflow mapping, got {r:?}");
 }
+
+// A source nested deeper than the parser can follow overflows while compiling; the deploy refuses it as
+// `InvalidSource` (422 `invalid-source`), not a trap, on both backends. The detail's wording varies with which
+// limit the parser reaches first, so it is not pinned.
+#[test]
+fn a_source_nested_deeper_than_the_parser_can_follow_is_refused_at_deploy_on_both_backends() {
+    let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
+    for be in [Be::InProc, Be::Proc] {
+        let Some((exec, _dir)) = rig(be) else { return };
+        let opts = DeployOptions {
+            http: None,
+            kind: VerbKind::Function,
+            limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
+            allowed_calls: HashSet::new(),
+            source_media_type: "text/javascript".to_string(),
+            policy: Policy::default_for("alice"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            paused: false,
+            deployed_by: None,
+            description: None,
+            requires: Vec::new(),
+            schemas: Default::default(),
+            stamp: Default::default(),
+        };
+        let r = exec.deploy_source("jso:deep", src.as_bytes(), opts);
+        match r {
+            Err(DeployError::InvalidSource(m)) => assert!(!m.is_empty(), "[{be:?}] the refusal carries a detail"),
+            other => panic!("[{be:?}] expected InvalidSource, got {:?}", other.err()),
+        }
+    }
+}

@@ -175,21 +175,15 @@ const BACKSTOP_CALLS: u32 = 8;
 /// The same after a stack overflow, which is not a trip: a swallowing builtin polls once or twice at each
 /// level of the recursion it unwinds (about 80 calls for 340 levels of the Promise constructor), so the
 /// allowance covers the deepest stack the limit admits several times over. A script that nothing stops
-/// would need far more, and the engine stops every call and loop after the first.
+/// would need far more, and the engine stops every call and loop after the first. Past 4096 overflow
+/// polls the call ends in a wasm trap, not `memory-limit`; 4096 is empirical (ADR-0186).
 const OVERFLOW_BACKSTOP_CALLS: u32 = 4096;
 /// Exit code of the native backstop (tests only; on wasm the instance traps).
 #[cfg(not(target_arch = "wasm32"))]
 const BACKSTOP_EXIT: i32 = 97;
 
-/// Bytes of shadow stack a script may use before the engine raises its uncatchable overflow. It must
-/// bind before the smallest native stack an embedder gives the component: Wasmtime's 1 MiB
-/// `max_wasm_stack`, where a native frame costs about 3 to 3.8 times its shadow bytes. That holds for
-/// interpreted recursion; a C builtin with small shadow frames, such as `JSON.parse` (about 13 times), can
-/// still reach the embedder's trap first, which the host also answers `memory-limit`. Measured on
-/// the wasm runner with this limit, the deepest recursion that returns: plain 681, `[1].map` 207,
-/// getter 612, the same under 1 MiB and 8 MiB (so the shadow limit binds); with the limit off the
-/// 1 MiB native stack gives getter 859. The host's `js_stack_overflow_tests` pin the getter and map
-/// shapes; re-measure by bisecting the depth of a recursive script under both stacks.
+/// Bytes of shadow stack a script may use before the engine's uncatchable overflow. It binds before the host's
+/// 1 MiB native stack for interpreted recursion; the measurements and the `JSON.parse` exception are in ADR-0186.
 const STACK_LIMIT_BYTES: usize = 192 * 1024;
 /// The fixed detail of a stack overflow's `memory-limit`: no script or engine text rides on it.
 const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";

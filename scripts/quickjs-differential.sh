@@ -65,22 +65,20 @@ for r in pristine patched; do
   [ -s "$W/cost-$r.tsv" ] || { echo "quickjs-differential: the cost run wrote no table (the $r runner)" >&2; exit 1; }
 done
 CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
-# Named exceptions, each the measured figure rounded up:
+# Named exceptions, each the measured figure rounded up; the cause of each row is its own, listed here:
 # - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
-# - map_has_short_keys/2047 and /2049 (+4.06%; +3.32% before the overflow check): 0024's check, 3 fuel a call as at /16, and 64 from 0005 to 0008 and 0020, plus a
-#   step of 1,831 that arrives with 0018 and that 0018's code does not explain (it touches no Map, hash or string comparison:
-#   data layout).
-# - map_has_string/16 (+2.89%): 0024's check, 3 fuel a call, plus 0018's layout step of 2,248 (the row is +0.35% without it).
+# - map_has_short_keys/2047 and /2049 (+4.06%): 0024's check, 3 fuel a call as at /16, 64 from 0005 to 0008 and 0020, and a
+#   step of 1,831 that arrives with 0018 and that its code does not explain (it touches no Map, hash or string
+#   comparison): data layout.
+# - map_has_string/16 (+2.89%): 0024's check, 3 fuel a call, plus 0018's layout step of 2,248.
 # - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
-# - string_trim_both_run/16 (+3.05%): work in the base series, 0018's 94 fuel a call (the per-character count in the trim
-#   scan and one combined charge for 32 spaces); 0023 to 0025 add nothing.
-# - ab_resize/2047 and /2049 (+2.36%; +2.17% before the overflow check): on top of 0017's +1.6%, 0027 adds no units here (8 bytes move, and ceil(2047/800) is 3
-#   units with or without it) but 14 fuel a resize call, 1,400 over the row's 100 calls: the instructions of the moved test and
-#   of the fold.
-# - ta_copywithin/2047 and /2049 (+2.28%), and the +4.06% and +2.36% above: the runner's overflow check moves rows that
-#   touch no stack, typed-array copy or Map code of theirs by about 2% in either direction (ta_set_same_type read +2.2% with
-#   one build of the runner and -0.5% with the next), while every interpreter-only control stays within 0.001%: data layout.
-#   Patch 0033 itself moves none of the ten: the series without it, built with the same runner source, measures the same fuel.
+# - string_trim_both_run/16 (+3.05%): 0018's 94 fuel a call (the per-character count in the trim scan and one combined
+#   charge for 32 spaces); 0023 to 0025 add nothing.
+# - ab_resize/2047 and /2049 (+2.36%): 0017's +1.6%, plus 14 fuel a resize call from 0027 (the instructions of the moved
+#   test and of the fold; ceil(2047/800) is 3 units with or without it).
+# - ta_copywithin/2047 and /2049 (+2.28%): data layout. Rows that touch no stack, typed-array copy or Map code of the
+#   series move by about 2% in either direction with the runner build, while every interpreter-only control stays within
+#   0.001%. Patch 0033 moves none of the ten rows (the series without it, with the same runner source, measures the same fuel).
 EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=4.1 map_has_short_keys/2049=4.1 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.4 ab_resize/2049=2.4 ta_copywithin/2047=2.3 ta_copywithin/2049=2.3"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
