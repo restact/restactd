@@ -62,11 +62,11 @@ Every release names what it implements, in a `## Compatibility baseline` section
 ```
 ## Compatibility baseline
 
-Protocol revision: stackumi/restact@<40-hex commit>
-WIT package: rest-act:plugin@0.1.0
-WIT digest: sha256:<64-hex>
-Conformance: restact-conformance X.Y.Z
-WIT status: <see below>
+- Protocol revision: stackumi/restact@<40-hex commit>
+- WIT package: rest-act:plugin@0.1.0
+- WIT digest: sha256:<64-hex>
+- Conformance: restact-conformance X.Y.Z
+- WIT status: <see below>
 ```
 
 - The protocol revision is the commit of the [specification repository](https://github.com/stackumi/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that the conformance suite passes against it.

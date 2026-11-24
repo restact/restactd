@@ -141,11 +141,11 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
     printf 'Only the `restactd-full` archives carry PostgreSQL support.\n\n'
   fi
   printf '## Compatibility baseline\n\n'
-  printf 'Protocol revision: stackumi/restact@%s\n' "$PROTO_REV"
-  printf 'WIT package: %s\n' "$WIT_PKG"
-  printf 'WIT digest: sha256:%s\n' "$WIT_DIGEST"
-  printf 'Conformance: restact-conformance %s\n' "$VERSION"
-  printf 'WIT status: %s\n\n' "$WIT_STATUS"
+  printf -- '- Protocol revision: stackumi/restact@%s\n' "$PROTO_REV"
+  printf -- '- WIT package: %s\n' "$WIT_PKG"
+  printf -- '- WIT digest: sha256:%s\n' "$WIT_DIGEST"
+  printf -- '- Conformance: restact-conformance %s\n' "$VERSION"
+  printf -- '- WIT status: %s\n\n' "$WIT_STATUS"
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
   printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners\n' "$REPO"
   if [ "$HAVE_SLIM" = 1 ]; then

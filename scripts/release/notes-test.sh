@@ -190,7 +190,7 @@ refused "a tag run (no --dispatch) with only [Unreleased] is refused" "$(fx_repo
 R="$(fx_repo "$TMP" noimg 0.1.0 final)"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS"
 [ "$RC" -eq 0 ] && ok "notes without image digests still render" || bad "notes without image digests still render" "rc=$RC stderr=[$ERR]"
-if [ "$RC" -eq 0 ] && ! printf '%s\n' "$OUT" | grep 'sha256:' | grep -qv '^WIT digest: '; then ok "notes without image digests print no image digest"; else bad "notes without image digests print no image digest"; fi
+if [ "$RC" -eq 0 ] && ! printf '%s\n' "$OUT" | grep 'sha256:' | grep -qv '^- WIT digest: '; then ok "notes without image digests print no image digest"; else bad "notes without image digests print no image digest"; fi
 want    "notes without image digests still print the runner hashes" "$JS"
 
 # ---- --no-images: PUBLISH_APPROVED off, nothing was pushed, so no image is named -------------------
@@ -212,26 +212,26 @@ REV=e4d8db703deddfa01042eb0fbcce2fdedbb1bd81
 digest_of() { (cd "$1/wit" && LC_ALL=C sha256sum -- *.wit) | sha256sum | cut -d' ' -f1; }
 R="$(fx_repo "$TMP" base 0.1.0 final)"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-want "the baseline names the protocol revision" "Protocol revision: stackumi/restact@$REV"
-want "the baseline names the WIT package" "WIT package: rest-act:plugin@0.1.0"
-want "the baseline carries the WIT digest, computed independently from the fixture's wit/" "WIT digest: sha256:$(digest_of "$R")"
-want "the baseline names the conformance version" "Conformance: restact-conformance 0.1.0"
-want "a final tag's WIT is frozen from the release" "WIT status: frozen from this release."
+want "the baseline names the protocol revision" "- Protocol revision: stackumi/restact@$REV"
+want "the baseline names the WIT package" "- WIT package: rest-act:plugin@0.1.0"
+want "the baseline carries the WIT digest, computed independently from the fixture's wit/" "- WIT digest: sha256:$(digest_of "$R")"
+want "the baseline names the conformance version" "- Conformance: restact-conformance 0.1.0"
+want "a final tag's WIT is frozen from the release" "- WIT status: frozen from this release."
 wantnot "a final tag never says not frozen" "not frozen"
 if printf '%s\n' "$OUT" | awk '/^## /{h=$0; if (h == "## Compatibility baseline") n=NR} /^## Downloads/{d=NR} /^## Verify/{v=NR} END{exit !(d && n > d && v > n)}'; then ok "the baseline sits between Downloads and Verify"; else bad "the baseline sits between Downloads and Verify"; fi
 if printf '%s\n' "$OUT" | grep -A1 -x '## Compatibility baseline' | tail -1 | grep -qx ''; then ok "a blank line follows the baseline heading"; else bad "a blank line follows the baseline heading"; fi
 D1="$(digest_of "$R")"
 printf '// fixture types, edited\n\ninterface types {}\n' > "$R/wit/types.wit"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-if [ "$(digest_of "$R")" != "$D1" ] && has "WIT digest: sha256:$(digest_of "$R")" && ! has "$D1"; then ok "a one-comment change to a .wit file changes the digest"; else bad "a one-comment change to a .wit file changes the digest"; fi
+if [ "$(digest_of "$R")" != "$D1" ] && has "- WIT digest: sha256:$(digest_of "$R")" && ! has "$D1"; then ok "a one-comment change to a .wit file changes the digest"; else bad "a one-comment change to a .wit file changes the digest"; fi
 printf 'changed\n' > "$R/wit/README.md"; printf 'x\n' > "$R/wit/notes.txt"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-if has "WIT digest: sha256:$(digest_of "$R")"; then ok "files that are not .wit are outside the digest"; else bad "files that are not .wit are outside the digest"; fi
+if has "- WIT digest: sha256:$(digest_of "$R")"; then ok "files that are not .wit are outside the digest"; else bad "files that are not .wit are outside the digest"; fi
 R="$(fx_repo "$TMP" base-rc 0.1.0-rc.1 rc)"
 notes "$R" --tag v0.1.0-rc.1 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-want    "a candidate's WIT is not frozen" "WIT status: not frozen; this release candidate may still change it."
+want    "a candidate's WIT is not frozen" "- WIT status: not frozen; this release candidate may still change it."
 wantnot "a candidate never says frozen from this release" "frozen from this release"
-want    "a candidate's conformance version is the tag version" "Conformance: restact-conformance 0.1.0-rc.1"
+want    "a candidate's conformance version is the tag version" "- Conformance: restact-conformance 0.1.0-rc.1"
 R="$(fx_repo "$TMP" base-nopin 0.1.0 final)"
 rm "$R/release/protocol-revision"
 refused "a missing protocol-revision file is refused" "$R" 'protocol' --tag v0.1.0 "${A[@]}"
