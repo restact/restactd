@@ -38,7 +38,7 @@ use crate::wasm_exec::WasmtimeExecutor;
 use crate::webhook_replay::{ReplayCaps, ReplayConfig, SystemClock};
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
-const KEY: &str = "0123456789abcdef0123456789abcdef";
+pub(crate) const KEY: &str = "0123456789abcdef0123456789abcdef";
 // Spelled in two pieces: the facade pin forbids a `restact.` literal outside the facade file.
 const AUDIT_TARGET: &str = concat!("restact", ".webhook.audit");
 const SIGNED_ONLY: &str = "this route accepts only signed deliveries";
@@ -50,7 +50,7 @@ const HOST_FULL: &str = "this server's replay guard is full; the server operator
 const DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Be {
+pub(crate) enum Be {
     InProc,
     Proc,
 }
@@ -73,7 +73,7 @@ fn now_secs() -> u64 {
 }
 
 /// The header fields of a signed `github` delivery of `body`.
-fn github(key: &str, body: &[u8]) -> Vec<(String, String)> {
+pub(crate) fn github(key: &str, body: &[u8]) -> Vec<(String, String)> {
     vec![("x-hub-signature-256".into(), format!("sha256={}", mac(key.as_bytes(), body))), ("x-github-event".into(), "push".into())]
 }
 
@@ -122,7 +122,7 @@ impl SecretsBackend for Counting {
 /// Writes the stand-in worker executable under the data directory and returns its path.
 type WorkerMaker = Box<dyn FnOnce(&Path) -> PathBuf>;
 
-struct Opts {
+pub(crate) struct Opts {
     be: Be,
     caps: ReplayCaps,
     /// `(fuel, calls)` caps for the quota ledger; webhook accounts take them like principals.
@@ -141,13 +141,13 @@ struct Opts {
 }
 
 impl Opts {
-    fn new(be: Be) -> Self {
+    pub(crate) fn new(be: Be) -> Self {
         Opts { be, caps: ReplayCaps { host: 10_000, per_owner: None }, quotas: (None, None), worker: None, mcp: false, fault: false, atomic: false, native_caller: false, read_limit: None }
     }
 }
 
-struct Rig {
-    st: Arc<AppState>,
+pub(crate) struct Rig {
+    pub(crate) st: Arc<AppState>,
     backend: Arc<Counting>,
     quotas: Arc<crate::quota::Quotas>,
     dir: tempfile::TempDir,
@@ -182,7 +182,7 @@ impl Rig {
         Some(rig)
     }
 
-    fn assemble(o: Opts, js: String, dir: tempfile::TempDir, store: Arc<dyn Store>, shared: Arc<dyn crate::shared_state::SharedState>, keep: Vec<Box<dyn std::any::Any>>) -> Rig {
+    pub(crate) fn assemble(o: Opts, js: String, dir: tempfile::TempDir, store: Arc<dyn Store>, shared: Arc<dyn crate::shared_state::SharedState>, keep: Vec<Box<dyn std::any::Any>>) -> Rig {
         store.page_token_key(&[7u8; 32]).expect("page-token key");
         let backend = Arc::new(Counting::default());
         let (wrapped, cache) = crate::http_verb::webhook::keys::wrap_for_boot(backend.clone());
@@ -292,7 +292,7 @@ fn owner_tag(owner: &str) -> [u8; 16] {
 }
 
 /// The JS runner's path; a missing build fails under `RESTACT_REQUIRE_JS=1` and skips otherwise.
-fn runner() -> Option<String> {
+pub(crate) fn runner() -> Option<String> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
@@ -305,18 +305,18 @@ fn runner() -> Option<String> {
 // ---- requests ---------------------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct R {
-    status: StatusCode,
-    headers: Vec<(String, String)>,
-    text: String,
+pub(crate) struct R {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) text: String,
     json: Value,
 }
 
 impl R {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
-    fn code(&self) -> &str {
+    pub(crate) fn code(&self) -> &str {
         self.json["restact_code"].as_str().unwrap_or("")
     }
     fn detail(&self) -> &str {
@@ -342,7 +342,7 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ct
 }
 
 /// What a verb run leaves: `n` counts its commits on the bound object.
-const RUN: &str = r#"function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }"#;
+pub(crate) const RUN: &str = r#"function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }"#;
 /// `RUN` for a plain (non-HTTP) verb, whose entry point is `invoke`.
 const RUN_PLAIN: &str = r#"function invoke(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return "ran:" + n; }"#;
 const RUN_422: &str = r#"function handle(i){ return {status: 422, body: "no"}; }"#;
@@ -355,8 +355,8 @@ const SLOW: &str = r#"function handle(i){ for (;;) { if (String(obj.getAt(obj.pa
 
 type Case<'a> = (&'a str, &'a Gated, Vec<(String, String)>, &'a str);
 
-struct Gated {
-    route: String,
+pub(crate) struct Gated {
+    pub(crate) route: String,
     object: String,
     reference: String,
 }
@@ -382,7 +382,7 @@ async fn write_ref(st: &Arc<AppState>, who: &str, path: &str, value: &str, verif
 }
 
 /// Deploy `src` at a fresh `<ns>:recv` as a verify-gated action of `who`, with a bound, long-enough key.
-async fn gated(st: &Arc<AppState>, who: &str, scheme: &str, src: &str, extra: &str) -> Gated {
+pub(crate) async fn gated(st: &Arc<AppState>, who: &str, scheme: &str, src: &str, extra: &str) -> Gated {
     let route = format!("{}:recv", uniq("t21b"));
     let reference = put_ref(st, who, KEY, Some(&format!("[{}]", entry(&route, who)))).await;
     deploy_gated(st, who, &route, &reference, scheme, src, extra).await;
@@ -407,7 +407,7 @@ fn path_of(route: &str) -> String {
 }
 
 /// A delivery of `body` to `route`, signed by `headers`, with no credential.
-async fn deliver(st: &Arc<AppState>, route: &str, body: &[u8], headers: &[(String, String)]) -> R {
+pub(crate) async fn deliver(st: &Arc<AppState>, route: &str, body: &[u8], headers: &[(String, String)]) -> R {
     send(st, "POST", &path_of(route), None, "application/json", body.to_vec(), headers).await
 }
 

@@ -92,7 +92,7 @@ fn register(st: &Arc<AppState>, kind: &str, target: &str, topic: Option<&str>) -
     }
     let rec: RegistrationRecord = serde_json::from_value(v).expect("record from json");
     st.regs.store.put_registration(&rec).expect("persist");
-    st.regs.live.write().unwrap().insert(rec.id.clone(), rec);
+    st.regs.test_insert(rec);
     id
 }
 
@@ -129,7 +129,7 @@ async fn a_schedule_firing_an_http_verb_that_answers_422_fails_with_invalid_inpu
         let id = register(&st, "schedule", &good, None);
         fire_schedule(&st).await;
         assert_eq!(record(&st, "schedule", &id).await["lastOutcome"], "ok", "[{be}] control: a 200 is a good firing");
-        st.regs.live.write().unwrap().clear();
+        st.regs.test_clear();
 
         let id = register(&st, "schedule", &bad, None);
         fire_schedule(&st).await;
@@ -151,7 +151,7 @@ async fn a_subscription_delivering_to_an_http_verb_that_answers_409_fails_with_c
         let id = register(&st, "subscription", &good, Some(topic));
         fire_subscription(&st, topic).await;
         assert_eq!(record(&st, "subscription", &id).await["lastOutcome"], "ok", "[{be}] control: a 200 is a good delivery");
-        st.regs.live.write().unwrap().clear();
+        st.regs.test_clear();
 
         let id = register(&st, "subscription", &bad, Some(topic));
         fire_subscription(&st, topic).await;
