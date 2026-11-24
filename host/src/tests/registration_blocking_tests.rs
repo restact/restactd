@@ -352,7 +352,7 @@ async fn held<T: Send + 'static>(gate: &Arc<Gate>, what: &str, op: impl Future<O
 
 pub(super) const LEGS: [&str; 2] = ["mem", "fs"];
 
-/// The schedule claim in `fire_due_schedules`: the coordinator's write, under the live lock.
+/// The schedule claim in `fire_due_schedules`: the coordinator's write, under the writer mutex.
 #[tokio::test]
 async fn a_schedule_claim_does_not_park_the_runtime() {
     let Some(runner) = have_runner() else { return };
@@ -445,7 +445,7 @@ async fn a_registration_create_does_not_park_the_runtime() {
     }
 }
 
-/// Registration DELETE over HTTP: the store delete runs under the live write lock.
+/// Registration DELETE over HTTP: the store delete runs under the writer mutex.
 #[tokio::test]
 async fn a_registration_delete_does_not_park_the_runtime() {
     let Some(runner) = have_runner() else { return };
@@ -505,14 +505,13 @@ async fn concurrent_creates_at_the_cap_cannot_exceed_it() {
     }
 }
 
-/// A create at its owner's cap is refused under the shared lock: with a reader holding `live`, a flood
-/// of refused creates must still be answered, and another tenant's read must still get through. A
-/// refusal that took the write lock would queue behind the held reader, and block every later reader
-/// behind itself, so it would never answer.
-// The held read guard is the cell: it stands for another tenant's reader on the same thread.
+/// A create at its owner's cap is refused from the snapshot, before the writer mutex: with a writer parked
+/// holding it, a flood of refused creates must still be answered, and another tenant's read must still get
+/// through. A refusal that took the writer mutex would queue behind the parked writer, so it would never answer.
+// The held writer mutex is the cell: it stands for a writer parked in its store call on the same thread.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
-async fn creates_over_the_cap_never_take_the_live_write_lock() {
+async fn creates_over_the_cap_never_wait_on_the_registry_writer() {
     let Some(runner) = have_runner() else { return };
     for leg in LEGS {
         // The write cap is off so the refusal tested is the per-owner count cap's.
@@ -522,7 +521,7 @@ async fn creates_over_the_cap_never_take_the_live_write_lock() {
         let (s, b) = f.post_schedule(&root).await;
         assert_eq!(s, StatusCode::CREATED, "[{leg}] the create that fills the cap: {b}");
         let bound = Duration::from_secs(5);
-        let reader = f.st.regs.test_hold_writer();
+        let writer = f.st.regs.test_hold_writer();
         let flood: Vec<_> = (0..4)
             .map(|_| {
                 let (st, tok, root) = (f.st.clone(), f.tok.clone(), root.clone());
@@ -534,7 +533,7 @@ async fn creates_over_the_cap_never_take_the_live_write_lock() {
         for c in flood {
             let s = tokio::time::timeout(bound, c)
                 .await
-                .unwrap_or_else(|_| panic!("[{leg}] a create over the cap waited for the live lock (it took the write lock)"))
+                .unwrap_or_else(|_| panic!("[{leg}] a create over the cap waited for the writer mutex"))
                 .unwrap();
             assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "[{leg}] a create over the cap is refused");
         }
@@ -542,7 +541,7 @@ async fn creates_over_the_cap_never_take_the_live_write_lock() {
             .await
             .unwrap_or_else(|_| panic!("[{leg}] another tenant's read did not answer"));
         assert_eq!(s, StatusCode::OK, "[{leg}] {b}");
-        drop(reader);
+        drop(writer);
         assert_eq!(f.inner.registrations().unwrap().len(), 1, "[{leg}] the refusals stored nothing");
     }
 }

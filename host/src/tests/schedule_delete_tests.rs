@@ -2,7 +2,7 @@
 //! memory, in the store, or after a restart.
 //!
 //! Two races. A schedule deleted while its firing is QUEUED: the sweep claims both due schedules
-//! before any firing runs, and the first firing's write lock (through the coordinator) is the hold
+//! before any firing runs, and the first firing's claim (through the coordinator) is the hold
 //! point where a wrapper DELETEs the other, already claimed, schedule over the real HTTP handler;
 //! the run-time presence re-check in `fire` must keep its target from running. And a schedule
 //! deleted (or reset away) BEFORE ITS CLAIM: a `#[cfg(test)]` hook in the sweep, awaited between
@@ -52,7 +52,7 @@ fn have_runner() -> Option<String> {
 }
 
 /// Delegates to a real coordinator. Remembers which schedule was claimed first (the one that fires first); once armed, the
-/// first write lock taken after a claim deletes the OTHER schedule over HTTP (the hold point).
+/// first registry write after a claim deletes the OTHER schedule over HTTP (the hold point).
 struct HoldCoord {
     inner: Arc<dyn Coordinator>,
     state: OnceLock<Weak<AppState>>,
@@ -105,7 +105,7 @@ impl HoldCoord {
                 let st2 = st.clone();
                 *self.reset_thread.lock().unwrap() = Some(std::thread::spawn(move || st2.regs.clear()));
                 plan.parked.recv_timeout(Duration::from_secs(10)).expect("the reset reached its park after the last row delete");
-                // The sweep's claim now blocks on the live lock the parked reset holds; let the reset
+                // The sweep's claim now blocks on the writer mutex the parked reset holds; let the reset
                 // go once it has had time to get there.
                 let rel = self.release.lock().unwrap().take();
                 std::thread::spawn(move || {
@@ -166,7 +166,7 @@ impl Coordinator for HoldCoord {
         let won = self.inner.claim_schedule(rec, prev)?;
         if won.is_some() {
             // The FIRST claim: claims precede firings, and the first claimed is the one firing
-            // (and holding a write lock) when the hold point runs, so the victim is the other.
+            // (and holding the writer mutex) when the hold point runs, so the victim is the other.
             self.last_claimed.lock().unwrap().get_or_insert_with(|| rec.id.clone());
             self.claims.lock().unwrap().push(rec.id.clone());
             if let Some(tx) = self.release.lock().unwrap().take() {
@@ -182,7 +182,7 @@ impl Coordinator for HoldCoord {
 
 /// A store handle for the registry that parks a caller after its Nth `delete_registration`
 /// (once armed), until released or a timeout passes. The timeout keeps a correct implementation,
-/// where the park holds the live lock the sweep needs, from deadlocking the test.
+/// where the park holds the writer mutex the sweep needs, from deadlocking the test.
 struct ParkStore {
     inner: Arc<dyn Store>,
     remaining: AtomicUsize,
@@ -619,8 +619,8 @@ async fn a_host_restarted_after_the_race_does_not_load_the_deleted_schedule() {
 
 /// Two schedules due together. The first is claimed, queued and fired; before the second is
 /// claimed, a sweep hook runs the operator reset to its park point, after its last row delete and
-/// before it clears the live table, so the second claim lands in that gap (blocked on the live
-/// lock the parked reset holds). Returns both (id, root) pairs once the sweep and the reset have
+/// before it clears the live table, so the second claim lands in that gap (blocked on the writer
+/// mutex the parked reset holds). Returns both (id, root) pairs once the sweep and the reset have
 /// both finished.
 async fn reset_race(f: &Fx, regs_store: &Arc<ParkStore>, t0: u64) -> ((String, String), (String, String)) {
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -746,7 +746,7 @@ async fn a_subscription_deleted_while_waiting_for_a_permit_does_not_fire() {
 }
 
 /// A reload that has read the store, then a create that completes, then the reload's swap: the new
-/// registration stays. The reload holds the live table from before its read through its swap.
+/// registration stays. The reload holds the writer mutex from before its read through its swap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reload_does_not_drop_a_registration_created_while_it_ran() {
     let Some(runner) = have_runner() else { return };
@@ -768,8 +768,8 @@ async fn a_reload_does_not_drop_a_registration_created_while_it_ran() {
             let body = format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#);
             async move { raw(&st, "POST", "/v1/schedules", &tok, Some("application/json"), &body).await }
         });
-        // Once the create has persisted, let the reload swap. A reload that holds the live table
-        // keeps the create's own insert waiting, so give the row a bounded time to appear.
+        // Once the create has persisted, let the reload swap. A reload that holds the writer mutex
+        // keeps the create's own publish waiting, so give the row a bounded time to appear.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while f.stored_ids().len() == before && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;

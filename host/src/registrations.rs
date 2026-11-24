@@ -69,7 +69,7 @@ fn write_cap_problem(noun: &str) -> Response {
     )
 }
 
-/// The published registry map. Records are shared, so a writer's copy of the map bumps pointers.
+/// The published registry map. Records are shared, so a writer's copy clones the keys and bumps the record pointers.
 pub(crate) type LiveMap = HashMap<String, Arc<RegistrationRecord>>;
 
 /// Live registration state: the in-memory registry the firing loops consult,
@@ -200,14 +200,15 @@ impl RegState {
         self.live.read_safe().clone()
     }
 
-    /// Take the writer mutex. Blocks the thread, so call it from a blocking closure, never a runtime worker.
-    pub(crate) fn writer(&self) -> RegWriter<'_> {
+    /// Take the writer mutex. Blocks the thread, so call it from a blocking closure, never a runtime worker. Private
+    /// so that rule can be audited in this file.
+    fn writer(&self) -> RegWriter<'_> {
         RegWriter { regs: self, _guard: self.writer.lock_safe() }
     }
 
     /// Test seam: hold the writer mutex, as a writer parked in its store I/O does.
     #[cfg(test)]
-    pub(crate) fn test_hold_writer(&self) -> RegWriter<'_> {
+    pub(crate) fn test_hold_writer(&self) -> impl Sized + '_ {
         self.writer()
     }
 
@@ -333,30 +334,32 @@ fn render_outcome(rec: &RegistrationRecord, v: &mut serde_json::Value) {
 
 /// The writer mutex held: the one place the published map changes. The map cannot move while this guard is
 /// alive, so a writer reads [`RegWriter::current`], does its store I/O, then publishes the next map (ADR-0183).
-pub(crate) struct RegWriter<'a> {
+struct RegWriter<'a> {
     regs: &'a RegState,
     _guard: std::sync::MutexGuard<'a, ()>,
 }
 
 impl RegWriter<'_> {
-    pub(crate) fn current(&self) -> Arc<LiveMap> {
+    fn current(&self) -> Arc<LiveMap> {
         self.regs.snapshot()
     }
 
-    /// Swap in `next`. The snapshot lock is held for the pointer swap only.
-    pub(crate) fn publish(&self, next: LiveMap) {
-        *self.regs.live.write_safe() = Arc::new(next);
+    /// Swap in `next`. The snapshot lock is held for the pointer swap only: the previous map is freed after
+    /// the guard is released, so a reader never waits behind that free.
+    fn publish(&self, next: LiveMap) {
+        let old = std::mem::replace(&mut *self.regs.live.write_safe(), Arc::new(next));
+        drop(old);
     }
 
     /// Publish the current map with `rec` inserted or replaced.
-    pub(crate) fn insert(&self, rec: RegistrationRecord) {
+    fn insert(&self, rec: RegistrationRecord) {
         let mut next = (*self.current()).clone();
         next.insert(rec.id.clone(), Arc::new(rec));
         self.publish(next);
     }
 
     /// Publish the current map without `id`.
-    pub(crate) fn remove(&self, id: &str) {
+    fn remove(&self, id: &str) {
         let mut next = (*self.current()).clone();
         next.remove(id);
         self.publish(next);
@@ -887,7 +890,7 @@ async fn list_registrations(
         return axum::Json(serde_json::json!({ noun: Vec::<serde_json::Value>::new() }))
             .into_response();
     }
-    // The snapshot read takes no lock, but the filter and sort walk every registration on the node, so the
+    // The snapshot is a pointer clone under a lock held only for the clone, but the filter and sort walk every registration on the node, so the
     // read runs on the blocking pool under a read permit like the other listings (ADR-0175).
     let permit = match state.acquire_read(&principal, noun).await {
         Ok(p) => p,
@@ -957,7 +960,7 @@ async fn registration_item(
     let owned = if state.is_anonymous_under_auth(&principal) {
         None
     } else {
-        // A snapshot lookup waits on nothing, so a DELETE needs no hop for it and a GET or HEAD keeps
+        // A snapshot lookup waits on no writer, so a DELETE needs no hop for it and a GET or HEAD keeps
         // only its read permit (ADR-0175).
         let (st, rid, label) = (state.clone(), id.clone(), principal.label().to_string());
         let lookup = move || st.regs.snapshot().get(&rid).filter(|r| r.kind == kind && r.owner == label).map(|r| (**r).clone());

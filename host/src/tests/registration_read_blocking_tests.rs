@@ -474,7 +474,7 @@ async fn a_firing_quota_read_does_not_park_the_runtime() {
 /// shorter than the write's own hold, so a read parked behind the write on the runtime thread fails.
 const READ_BOUND: Duration = Duration::from_secs(3);
 
-/// D: with a registration write held (it holds the live table's write lock), a read of the live
+/// D: with a registration write held (it holds the writer mutex), a read of the live
 /// table must leave the runtime free for a task that releases the write.
 async fn read_behind_a_held_write(item: bool) {
     let Some(runner) = have_runner() else { return };
