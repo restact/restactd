@@ -7,7 +7,7 @@
 //! path segment may be a wildcard (`{id}`) that matches any single concrete
 //! segment, giving bound-verb pattern matching.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::policy::{Policy, PropertyDef};
@@ -251,13 +251,6 @@ struct Entry {
     stamp: u64,
 }
 
-/// A local removal of an uploaded `(path, verb)`, stamped from the same sequence as entries.
-struct Tombstone {
-    path: Vec<Seg>,
-    verb: String,
-    stamp: u64,
-}
-
 /// Clears the thread's reconcile floor when dropped (also on unwind).
 struct FloorGuard(Option<u64>);
 
@@ -273,31 +266,161 @@ thread_local! {
     static RECONCILE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Remove the entries `pred` matches; whether any went, and their shas.
-fn take_where(w: &mut Vec<Entry>, pred: impl Fn(&Entry) -> bool) -> (bool, Vec<String>) {
-    let shas: Vec<String> = w.iter().filter(|e| pred(e)).map(|e| e.dv.sha256.clone()).collect();
-    w.retain(|e| !pred(e));
-    (!shas.is_empty(), shas)
+/// One node of a verb's path trie: a literal segment's child, the wildcard child, and the entries
+/// defined at exactly this path. An exact key and a resolution step walk the path, never the entries.
+#[derive(Default)]
+struct Node {
+    lits: HashMap<String, Node>,
+    wild: Option<Box<Node>>,
+    /// Stamps of the entry at this path: `[uploaded, native default]`.
+    slots: [Option<u64>; 2],
 }
 
-/// Of `shas`, those no uploaded entry references (each once). A scan, not a counter: a removal already walks every entry.
-fn unreferenced(w: &[Entry], mut shas: Vec<String>) -> Vec<String> {
-    shas.sort();
-    shas.dedup();
-    shas.retain(|s| !w.iter().any(|e| !e.is_native && &e.dv.sha256 == s));
-    shas
+impl Node {
+    fn is_empty(&self) -> bool {
+        self.lits.is_empty() && self.wild.is_none() && self.slots.iter().all(Option::is_none)
+    }
+
+    fn at(&self, path: &[Seg]) -> Option<&Node> {
+        let mut n = self;
+        for s in path {
+            n = match s {
+                Seg::Lit(l) => n.lits.get(l)?,
+                Seg::Wild => n.wild.as_deref()?,
+            };
+        }
+        Some(n)
+    }
+
+    fn at_or_insert(&mut self, path: &[Seg]) -> &mut Node {
+        let mut n = self;
+        for s in path {
+            n = match s {
+                Seg::Lit(l) => n.lits.entry(l.clone()).or_default(),
+                Seg::Wild => n.wild.get_or_insert_with(Default::default),
+            };
+        }
+        n
+    }
+
+    /// Clear `slot` at `path`, returning the stamp it held and dropping the nodes left empty.
+    fn unset(&mut self, path: &[Seg], slot: usize) -> Option<u64> {
+        let Some((head, rest)) = path.split_first() else { return self.slots[slot].take() };
+        match head {
+            Seg::Lit(l) => {
+                let c = self.lits.get_mut(l)?;
+                let taken = c.unset(rest, slot);
+                if c.is_empty() {
+                    self.lits.remove(l);
+                }
+                taken
+            }
+            Seg::Wild => {
+                let c = self.wild.as_mut()?;
+                let taken = c.unset(rest, slot);
+                if c.is_empty() {
+                    self.wild = None;
+                }
+                taken
+            }
+        }
+    }
+
+    /// The stamp of the most specific entry whose pattern matches `concrete` exactly. Trying the literal
+    /// child before the wildcard at each segment is the leftmost-literal rule (see `rank`); an uploaded
+    /// entry outranks a native default at one pattern (ADR-0052).
+    fn best(&self, concrete: &[&str]) -> Option<u64> {
+        let Some((head, rest)) = concrete.split_first() else { return self.slots[0].or(self.slots[1]) };
+        if let Some(s) = self.lits.get(*head).and_then(|c| c.best(rest)) {
+            return Some(s);
+        }
+        self.wild.as_ref()?.best(rest)
+    }
 }
+
+/// The registered entries, kept in write order, with the indexes that keep an insert, an exact lookup
+/// and a resolution from scanning them (restactd#1787). Each entry costs one extra trie path (shared
+/// among entries with a common prefix) and an 8-byte stamp slot; a restore of N records is O(N).
+#[derive(Default)]
+struct Entries {
+    /// Write order: a replace moves an entry to the end, as a push after a removal would.
+    by_stamp: BTreeMap<u64, Entry>,
+    /// A trie per verb name.
+    roots: HashMap<String, Node>,
+    /// How many uploaded entries run each sha, so "no route references it" is a lookup.
+    uploaded_refs: HashMap<String, usize>,
+}
+
+impl Entries {
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &Entry> {
+        self.by_stamp.values()
+    }
+
+    /// The entry of the given kind at exactly `(path, verb)`.
+    fn get(&self, path: &[Seg], verb: &str, native: bool) -> Option<&Entry> {
+        let stamp = self.roots.get(verb)?.at(path)?.slots[usize::from(native)]?;
+        self.by_stamp.get(&stamp)
+    }
+
+    /// The entry that resolves `verb` at exactly the concrete `concrete` (one ancestor level).
+    fn best(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
+        let stamp = self.roots.get(verb)?.best(concrete)?;
+        self.by_stamp.get(&stamp)
+    }
+
+    fn take(&mut self, path: &[Seg], verb: &str, native: bool) -> Option<Entry> {
+        let root = self.roots.get_mut(verb)?;
+        let stamp = root.unset(path, usize::from(native))?;
+        if root.is_empty() {
+            self.roots.remove(verb);
+        }
+        let e = self.by_stamp.remove(&stamp)?;
+        if !e.is_native {
+            if let Some(n) = self.uploaded_refs.get_mut(&e.dv.sha256) {
+                *n -= 1;
+                if *n == 0 {
+                    self.uploaded_refs.remove(&e.dv.sha256);
+                }
+            }
+        }
+        Some(e)
+    }
+
+    /// Add `e`; its key's slot of that kind must be empty (`take` first).
+    fn put(&mut self, e: Entry) {
+        self.roots.entry(e.verb.clone()).or_default().at_or_insert(&e.path).slots[usize::from(e.is_native)] = Some(e.stamp);
+        if !e.is_native {
+            *self.uploaded_refs.entry(e.dv.sha256.clone()).or_default() += 1;
+        }
+        self.by_stamp.insert(e.stamp, e);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Of `shas`, those no uploaded entry references (each once).
+    fn unreferenced(&self, mut shas: Vec<String>) -> Vec<String> {
+        shas.sort();
+        shas.dedup();
+        shas.retain(|s| !self.uploaded_refs.contains_key(s));
+        shas
+    }
+}
+
+/// A removed route's key: the verb and the rendered definition path (injective: a literal segment is never `{id}`).
+type TombKey = (String, String);
 
 /// Thread-safe registry of verb definitions.
 #[derive(Default)]
 pub struct Registry {
-    inner: RwLock<Vec<Entry>>,
+    inner: RwLock<Entries>,
     /// Monotonic write sequence: every insert takes the next value as its entry's stamp.
     seq: std::sync::atomic::AtomicU64,
     /// Local removals newer than the oldest running reconcile's floor. An `insert` under a
     /// floor skips a key removed after it, so a read older than the removal cannot re-add the
     /// verb. Pruned at the start of each reconcile. Lock order: `inner`, then `tombs`.
-    tombs: std::sync::Mutex<Vec<Tombstone>>,
+    tombs: std::sync::Mutex<HashMap<TombKey, u64>>,
     /// Serializes reconciles (`reload_all`, `reload_route`, `refresh_route` and `refresh_definitions`): each takes its floor and reads
     /// the RECORDS it applies only while holding it, so a read is never older than an earlier reconcile's
     /// write. (`refresh_definitions` lists routes outside it, as candidates only, and re-reads each record under it.)
@@ -332,7 +455,7 @@ impl Registry {
     pub fn begin_reconcile(&self) -> (std::sync::MutexGuard<'_, ()>, u64) {
         let guard = self.reconcile.lock().unwrap_or_else(|e| e.into_inner());
         let floor = self.mark();
-        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.stamp > floor);
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, stamp| *stamp > floor);
         (guard, floor)
     }
 
@@ -351,14 +474,14 @@ impl Registry {
     pub fn uploaded_sha(&self, object_path: &str, verb: &str) -> Option<String> {
         let path = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter().find(|e| e.verb == verb && e.path == path && !e.is_native && e.dv.code_fault.is_none()).map(|e| e.dv.sha256.clone())
+        r.get(&path, verb, false).filter(|e| e.dv.code_fault.is_none()).map(|e| e.dv.sha256.clone())
     }
 
     /// Whether a fenced entry (its code could not be read) for exactly `(object_path, verb)` carries `sha256`.
     pub fn is_fenced_at(&self, object_path: &str, verb: &str, sha256: &str) -> bool {
         let path = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native && e.dv.code_fault.is_some() && e.dv.sha256 == sha256)
+        r.get(&path, verb, false).is_some_and(|e| e.dv.code_fault.is_some() && e.dv.sha256 == sha256)
     }
 
     /// Record a local removal, only while a reconcile that could undo it may be running.
@@ -374,7 +497,7 @@ impl Registry {
         if !matches!(self.reconcile.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
             return;
         }
-        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).push(Tombstone { path, verb, stamp });
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).insert((verb, render_path(&path)), stamp);
     }
 
     /// Tombstones currently held (tests).
@@ -428,32 +551,35 @@ impl Registry {
     /// without a route.
     pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) -> Vec<String> {
         let path = parse_pattern(object_path);
-        let verb = verb.to_string();
         let is_native = dv.native.is_some();
         let mut w = self.inner.write_safe();
         // Replace a prior entry of the SAME kind at this key (an upload replaces an
         // upload, a native default replaces a native default), but let an upload and
         // a native default COEXIST — resolution prefers the upload (ADR-0052).
         if let Some(floor) = RECONCILE_FLOOR.with(|c| c.get()) {
-            if w.iter().any(|e| e.verb == verb && e.path == path && e.is_native == is_native && e.stamp > floor) {
+            if w.get(&path, verb, is_native).is_some_and(|e| e.stamp > floor) {
                 return Vec::new();
             }
-            if !is_native
-                && self.tombs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.verb == verb && t.path == path && t.stamp > floor)
-            {
-                return Vec::new();
+            if !is_native {
+                let tombs = self.tombs.lock().unwrap_or_else(|e| e.into_inner());
+                if !tombs.is_empty() && tombs.get(&(verb.to_string(), render_path(&path))).is_some_and(|stamp| *stamp > floor) {
+                    return Vec::new();
+                }
             }
         } else if !is_native {
-            self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !(t.verb == verb && t.path == path));
+            let mut tombs = self.tombs.lock().unwrap_or_else(|e| e.into_inner());
+            if !tombs.is_empty() {
+                tombs.remove(&(verb.to_string(), render_path(&path)));
+            }
         }
-        let (_, mut replaced) = take_where(&mut w, |e| e.verb == verb && e.path == path && e.is_native == is_native);
         // A native default holds no stored component.
-        if is_native {
-            replaced.clear();
-        }
+        let replaced: Vec<String> = match w.take(&path, verb, is_native) {
+            Some(old) if !is_native => vec![old.dv.sha256.clone()],
+            _ => Vec::new(),
+        };
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        w.push(Entry { path, verb, dv: Arc::new(dv), is_native, stamp });
-        unreferenced(&w, replaced)
+        w.put(Entry { path, verb: verb.to_string(), dv: Arc::new(dv), is_native, stamp });
+        w.unreferenced(replaced)
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
@@ -468,7 +594,7 @@ impl Registry {
             // Within a level, the leftmost literal-versus-wildcard difference
             // decides, so `counters/2` overrides `counters/{id}` — independent of
             // insertion order (see `rank`).
-            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+            if let Some(e) = r.best(anc, verb) {
                 return Some(e.dv.clone());
             }
         }
@@ -483,7 +609,7 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+            if let Some(e) = r.best(anc, verb) {
                 return Some((e.dv.clone(), render_path(&e.path)));
             }
         }
@@ -510,7 +636,7 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+            if let Some(e) = r.best(anc, verb) {
                 return Some((
                     e.dv.clone(),
                     render_path(&e.path),
@@ -616,10 +742,7 @@ impl Registry {
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter()
-            .filter(|e| e.verb == verb && e.path == pattern)
-            .max_by_key(|e| usize::from(!e.is_native))
-            .map(|e| e.dv.clone())
+        r.get(&pattern, verb, false).or_else(|| r.get(&pattern, verb, true)).map(|e| e.dv.clone())
     }
 
     /// Every same-level pair of distinct patterns for one verb name that match a common path and
@@ -751,7 +874,7 @@ impl Registry {
     pub fn exists_exact_uploaded(&self, object_path: &str, verb: &str) -> bool {
         let path = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native)
+        r.get(&path, verb, false).is_some()
     }
 
     /// The canonical routes of every UPLOADED entry of `verb` that could resolve for a prefix of
@@ -790,17 +913,20 @@ impl Registry {
     pub fn remove_exact_gone(&self, object_path: &str, verb: &str) -> (bool, Vec<String>) {
         let path = parse_pattern(object_path);
         let mut w = self.inner.write_safe();
-        let (removed, shas) = take_where(&mut w, |e| e.verb == verb && e.path == path && !e.is_native);
+        let taken = w.take(&path, verb, false);
         self.tombstone(path, verb.to_string());
-        (removed, unreferenced(&w, shas))
+        (taken.is_some(), w.unreferenced(taken.map(|e| e.dv.sha256.clone()).into_iter().collect()))
     }
 
     /// [`remove_exact_gone`](Self::remove_exact_gone), except an uploaded entry written after `floor` stays.
     pub fn remove_exact_unless_newer_gone(&self, object_path: &str, verb: &str, floor: u64) -> (bool, Vec<String>) {
         let path = parse_pattern(object_path);
         let mut w = self.inner.write_safe();
-        let (removed, shas) = take_where(&mut w, |e| e.verb == verb && e.path == path && !e.is_native && e.stamp <= floor);
-        (removed, unreferenced(&w, shas))
+        if !w.get(&path, verb, false).is_some_and(|e| e.stamp <= floor) {
+            return (false, Vec::new());
+        }
+        let taken = w.take(&path, verb, false);
+        (taken.is_some(), w.unreferenced(taken.map(|e| e.dv.sha256.clone()).into_iter().collect()))
     }
 
     /// Build a descriptor for a single resolved verb (for the `meta` property).
@@ -809,7 +935,7 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+            if let Some(e) = r.best(anc, verb) {
                 let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
                 calls.sort();
                 return Some(VerbInfo {
@@ -1820,10 +1946,8 @@ mod tests {
         assert!(w <= EXACT_KEY_BOUND, "resolve_exact among {MANY} entries made {w} comparisons");
     }
 
-    /// Documents the cost that remains: `resolve` tests every entry once per path level. Not asserted by
-    /// the default run; a change that indexes the walk drops `#[ignore]`.
+    /// `resolve` walks a trie, so its per-entry `pattern_matches` cost does not grow with the entry count.
     #[test]
-    #[ignore = "documents the resolve walk's remaining per-entry cost (restactd#1787)"]
     fn resolve_work_is_independent_of_entry_count() {
         let r = filled(MANY);
         work::reset();
