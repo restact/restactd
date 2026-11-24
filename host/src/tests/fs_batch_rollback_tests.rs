@@ -301,6 +301,36 @@ fn fsb_a_rolled_back_batch_gives_back_the_blob_references_it_raised() {
     assert_eq!(fx.refs(&sha), refs_before, "the references are back to their value before the batch");
 }
 
+/// A batch whose rollback failed may leave a row that names the blob, so the references it raised stay: giving them
+/// back would let a later delete reclaim bytes a stored row still points at.
+#[test]
+fn fsb_a_torn_batch_keeps_the_blob_references_it_raised() {
+    let fx = Fx::new(None);
+    let bytes = b"fsb torn refs";
+    let sha = sha256_hex(bytes);
+    fx.s.put_data_blob(&sha, bytes, &BlobPin { scope: "fsb".into(), tree: "t".into() }).unwrap();
+    fx.s.put_attrs(A, &owned("alice", "old")).unwrap();
+    fx.s.put_attrs(B, &owned("alice", "old")).unwrap();
+    fx.s.put_attrs(C, &blob_row("alice", &sha, bytes.len())).unwrap();
+    let refs_before = fx.refs(&sha);
+    fx.arm(B);
+    fx.s.set_fail_undo(true);
+    let e = fx.s.put_attrs_batch(&batch(&[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))])).expect_err("refused");
+    assert!(is_batch_torn(&e), "got {e}");
+    assert_eq!(fx.refs(&sha), refs_before + 1, "row A may name the blob, so its reference stays");
+    assert!(fx.dir.path().join("blobs").join(format!("{sha}.wasm")).is_file(), "the blob is still stored");
+}
+
+/// A row naming an absent blob is refused as the absent-blob fault, not as a generic rolled-back batch.
+#[test]
+fn fsb_an_absent_blob_on_the_batch_path_stays_the_blob_gone_fault() {
+    let fx = Fx::new(None);
+    seed_owned(&fx);
+    let ghost = sha256_hex(b"fsb ghost");
+    let e = fx.s.put_attrs_batch(&batch(&[(A, blob_row("bob", &ghost, 3))])).expect_err("refused");
+    assert!(crate::store::is_blob_gone_fault(&e), "got {e}");
+}
+
 /// A fault before any row is written (the counts, the blob references) answers as a batch that was put back,
 /// and the counts it had raised go back.
 #[test]

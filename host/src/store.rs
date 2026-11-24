@@ -5100,7 +5100,7 @@ impl Store for FsStore {
         // A batch that moves no count, no blob and no charge, and adds no index entry, needs no index
         // lock (as `put_row`).
         {
-            let _shared = self.index_lock_shared()?;
+            let _shared = self.index_lock_shared().map_err(refused_before_write)?;
             let prelim = self.batch_moves(writes);
             if prelim.iter().all(|(o, n)| o == n) && {
                 let cached = self.objects.lock_safe();
@@ -5109,7 +5109,7 @@ impl Store for FsStore {
                 return self.write_batch_rows(&rows, || Ok(()));
             }
         }
-        let _guard = self.index_lock()?;
+        let _guard = self.index_lock().map_err(refused_before_write)?;
         // A damaged index refuses the whole batch before any count or state file is written.
         let mut idx = read_object_index(&self.objects_path)?;
         let moves = self.batch_moves(writes);
