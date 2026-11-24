@@ -757,7 +757,7 @@ declaration on a root-scope verb would reshape every object's reads and writes: 
 (3) **The operator may remove any root-scope verb**: on an auth-on host `DELETE /v1/:get/code` (and
 likewise any other root-scope route) by a `sub:` operator of `RESTACT_ADMIN_RESET` succeeds even when the
 operator does not own the verb; everyone else is unchanged. This is the clean-up for a registration
-planted earlier; `/admin/reset` wipes the whole host and is not the remedy. The specification permits it:
+planted earlier; `/admin/reset` wipes the whole host and is not the remedy. The specification permits this removal:
 a server may let an operator subject remove a verb at root scope without that verb's `write` authority,
 because removal introduces no code. **A delegated request is never the operator**, even when its grant's subject is a root-scope operator: it is an ordinary caller at the four operator paths (deploy via `POST /v1/modules`, `PUT :verb/code` and rollback, root `PUT :verb/props`, and the operator root `DELETE`). To find a planted root-scope verb,
 read the verbs listed in discovery (`GET …/meta` answers `403` to the operator on a verb it does not
