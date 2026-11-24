@@ -159,3 +159,104 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
     drop(_enter);
     rt.shutdown_timeout(Duration::from_secs(5));
 }
+
+/// An operation create waiting on another node's per-owner advisory lock leaves the one worker serving, and the
+/// `respond-async` start still answers 202 and settles once the lock is gone.
+#[test]
+fn pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_serving() {
+    let Some(url) = url("pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_serving") else { return };
+    let _scope = crate::pg::test_support::scope_for(1, 2);
+    let pg = crate::pg::test_support::connect(&url).expect("connect postgres");
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("runtime");
+    let aux = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("aux runtime");
+    let _enter = rt.enter();
+
+    let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
+    let spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+    let h: crate::wasm_exec::NativeHandler = Arc::new(move |_| Ok(b"ran".to_vec()));
+    exec.register_native_verb(ROUTE, spec, h);
+    let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").shared = pg.shared.clone();
+
+    let mut monitor = aux.block_on(crate::pg::test_support::raw_connect(&url)).expect("monitor connection");
+    let mut locker = aux.block_on(crate::pg::test_support::raw_connect(&url)).expect("locker connection");
+
+    // Another node's create holds alice's per-owner lock in an open transaction.
+    aux.block_on(async {
+        sqlx::query("BEGIN").execute(&mut locker).await.expect("begin");
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(crate::pg::shared::OP_CREATE_LOCK_CLASS)
+            .bind("alice")
+            .execute(&mut locker)
+            .await
+            .expect("hold the owner's create lock");
+    });
+    let locker_pid: i32 = aux.block_on(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut locker)).expect("locker pid");
+    let rollback = |locker: &mut sqlx::PgConnection| {
+        aux.block_on(sqlx::query("ROLLBACK").execute(locker)).expect("release the owner lock");
+    };
+
+    let (post_tx, post_rx) = mpsc::channel();
+    {
+        let st = st.clone();
+        let uri = format!("/v1/{ROUTE}");
+        rt.spawn(async move {
+            let mut req = request("POST", &uri, None, true);
+            req.headers_mut().insert("prefer", "respond-async".parse().unwrap());
+            let _ = post_tx.send(send(st, req).await);
+        });
+    }
+
+    let start = Instant::now();
+    loop {
+        let waiting: i64 = aux
+            .block_on(
+                sqlx::query_scalar("SELECT count(DISTINCT l.pid) FROM pg_locks l WHERE NOT l.granted AND $1 = ANY(pg_blocking_pids(l.pid))")
+                    .bind(locker_pid)
+                    .fetch_one(&mut monitor),
+            )
+            .expect("poll pg_locks");
+        if waiting > 0 {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            rollback(&mut locker);
+            panic!("the operation create never waited on the held owner lock");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let probe = |req: Request<Body>| {
+        let (tx, rx) = mpsc::channel();
+        let st = st.clone();
+        rt.spawn(async move {
+            let _ = tx.send(send(st, req).await);
+        });
+        rx.recv_timeout(PROBE)
+    };
+    let health = probe(request("GET", "/healthz", None, false));
+    let data = probe(request("GET", "/v1/pgrt/obj", None, true));
+    rollback(&mut locker);
+
+    let (hs, _) = health.unwrap_or_else(|_| panic!("GET /healthz did not answer within {PROBE:?} while an operation create waited on the owner lock"));
+    assert_eq!(hs, StatusCode::OK);
+    let (ds, db) = data.unwrap_or_else(|_| panic!("a data-plane GET did not answer within {PROBE:?} while an operation create waited on the owner lock"));
+    assert!(ds.as_u16() < 500, "the data-plane GET failed: {ds} {db}");
+
+    let (s, b) = post_rx.recv_timeout(Duration::from_secs(10)).expect("the start never answered after the lock was released");
+    assert_eq!(s, StatusCode::ACCEPTED, "the start answers 202 once the lock is gone: {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).expect("a 202 body is JSON");
+    let name = v["name"].as_str().expect("the 202 body names its operation").to_string();
+    let t = Instant::now();
+    loop {
+        let (s, b) = rt.block_on(send(st.clone(), request("GET", &format!("/{name}"), None, true)));
+        if s == StatusCode::OK && b.contains("\"done\":true") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "the operation never settled: {s} {b}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(_enter);
+    rt.shutdown_timeout(Duration::from_secs(5));
+}

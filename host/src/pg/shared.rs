@@ -38,7 +38,7 @@ type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>);
 /// The class key of `op_create`'s per-owner advisory lock (`pg_advisory_xact_lock(class,
 /// hashtext(owner))`). The two-key space never overlaps the single-key locks the coordinator,
 /// grants and the prune leader take.
-const OP_CREATE_LOCK_CLASS: i32 = 0x6f70_6331;
+pub(crate) const OP_CREATE_LOCK_CLASS: i32 = 0x6f70_6331;
 
 pub struct PgSharedState {
     backend: Arc<PgBackend>,

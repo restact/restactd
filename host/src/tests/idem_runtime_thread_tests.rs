@@ -46,6 +46,12 @@ struct Rec {
     wh_armed: AtomicBool,
     /// Claims whose ck starts with this prefix are held until released (`HOLD` at most, once one has timed out).
     hold: Mutex<Option<String>>,
+    /// Hold the next operation create at the gate.
+    op_armed: AtomicBool,
+    /// Operation creates by an owner whose label starts with this prefix are held until released.
+    op_hold: Mutex<Option<String>>,
+    ops_created: AtomicUsize,
+    ops_settled: AtomicUsize,
     in_claim: AtomicUsize,
     max_in_claim: AtomicUsize,
     entered: AtomicUsize,
@@ -67,6 +73,10 @@ impl Rec {
             armed: AtomicBool::new(false),
             wh_armed: AtomicBool::new(false),
             hold: Mutex::new(None),
+            op_armed: AtomicBool::new(false),
+            op_hold: Mutex::new(None),
+            ops_created: AtomicUsize::new(0),
+            ops_settled: AtomicUsize::new(0),
             in_claim: AtomicUsize::new(0),
             max_in_claim: AtomicUsize::new(0),
             entered: AtomicUsize::new(0),
@@ -90,6 +100,22 @@ impl Rec {
     fn hold(&self, prefix: &str) {
         *self.released.lock().unwrap() = false;
         *self.hold.lock().unwrap() = Some(prefix.to_string());
+    }
+
+    /// Hold the next operation create until `release` (or `HOLD`).
+    fn arm_op(&self) {
+        self.reopen_gate();
+        self.op_armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Hold every operation create of the owners whose label starts with `prefix`, until released.
+    fn hold_ops(&self, prefix: &str) {
+        self.reopen_gate();
+        *self.op_hold.lock().unwrap() = Some(prefix.to_string());
+    }
+
+    fn reopen_gate(&self) {
+        *self.released.lock().unwrap() = false;
     }
 
     /// Hold the next webhook replay claim until `release` (or `HOLD`).
@@ -170,15 +196,25 @@ impl SharedState for RecShared {
         self.0.inner.idem_release(ck)
     }
     fn op_create(&self, owner: &str) -> OpCreate {
-        self.0.note("op_create");
-        self.0.inner.op_create(owner)
+        let r = &self.0;
+        r.note("op_create");
+        let held = r.op_hold.lock().unwrap().as_deref().is_some_and(|p| owner.starts_with(p));
+        if r.op_armed.swap(false, Ordering::SeqCst) || held {
+            r.park();
+        }
+        let out = r.inner.op_create(owner);
+        if matches!(out, OpCreate::Created(_)) {
+            r.ops_created.fetch_add(1, Ordering::SeqCst);
+        }
+        out
     }
     fn op_get(&self, id: &str, owner: &str) -> Option<OperationView> {
         self.0.inner.op_get(id, owner)
     }
     fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
         self.0.note("op_settle");
-        self.0.inner.op_settle(id, outcome)
+        self.0.inner.op_settle(id, outcome);
+        self.0.ops_settled.fetch_add(1, Ordering::SeqCst);
     }
     fn op_cancel(&self, id: &str, owner: &str) -> Option<OperationView> {
         self.0.inner.op_cancel(id, owner)
@@ -565,6 +601,147 @@ async fn a_principal_past_its_claim_share_gets_429_and_others_are_unaffected() {
     for (i, h) in burst.into_iter().enumerate() {
         let (s, _, b) = tokio::time::timeout(WAIT, h).await.expect("a burst call must answer").unwrap();
         assert_eq!(s, StatusCode::OK, "burst call {i} must wait for its share, not be refused: {b}");
+    }
+}
+
+// ---- the asynchronous start's store calls (ADR-0183 D2, D3, D5, D6, D7) ----
+
+fn async_post(st: &Arc<AppState>, who: &str, key: Option<&str>) -> impl std::future::Future<Output = (StatusCode, axum::http::HeaderMap, String)> {
+    let st = st.clone();
+    let req = request_as(who, "POST", &format!("/v1/{ROUTE}"), key, true);
+    async move { send_h(&st, req).await }
+}
+
+/// Poll the operation a 202 body names, as `who`, until it is done, failing after `WAIT`.
+async fn wait_op_done(st: &Arc<AppState>, who: &str, accepted_body: &str, what: &str) {
+    let v: serde_json::Value = serde_json::from_str(accepted_body).unwrap_or_else(|_| panic!("{what}: a 202 body is JSON: {accepted_body}"));
+    let name = v["name"].as_str().unwrap_or_else(|| panic!("{what}: the 202 body names its operation: {accepted_body}")).to_string();
+    let t = Instant::now();
+    loop {
+        let (s, b) = send(st, request_as(who, "GET", &format!("/{name}"), None, false)).await;
+        if s == StatusCode::OK && b.contains("\"done\":true") {
+            return;
+        }
+        assert!(t.elapsed() < WAIT, "{what}: the operation never settled: {s} {b}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// (e) An unkeyed `respond-async` start's operation create and settle run off the runtime thread.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unkeyed_async_start_makes_no_operation_store_call_on_the_runtime_thread() {
+    let rt = std::thread::current().id();
+    for leg in LEGS {
+        let fx = host(leg, None, 256);
+        let (s, _, b) = async_post(&fx.st, "alice", None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] {b}");
+        wait_for("the operation to settle", || fx.rec.has("op_settle")).await;
+        assert_off_runtime(&fx.rec, rt, &format!("[{leg}] unkeyed respond-async"), &["op_create", "op_settle"]);
+        assert!(!fx.rec.has("idem_claim"), "[{leg}] an unkeyed start claims no key");
+    }
+}
+
+/// (f) A parked operation create leaves the node serving, and the start still answers 202 and settles.
+#[tokio::test(flavor = "current_thread")]
+async fn a_parked_operation_create_leaves_the_runtime_serving() {
+    for leg in LEGS {
+        let fx = host(leg, None, 256);
+        let _free = ReleaseOnDrop(fx.rec.clone());
+        fx.rec.arm_op();
+        let post = tokio::spawn(async_post(&fx.st, "alice", None));
+        wait_for("the operation create to reach the gate", || fx.rec.entered() >= 1).await;
+
+        let t = Instant::now();
+        let health = tokio::time::timeout(PROBE, send(&fx.st, request("GET", "/healthz", None, false))).await;
+        let data = tokio::time::timeout(PROBE, send(&fx.st, request("GET", "/v1/rt/obj", None, false))).await;
+        let probed = t.elapsed();
+        fx.rec.release();
+
+        assert!(
+            !fx.rec.timed_out(),
+            "[{leg}] the operation create parked the runtime thread until the {HOLD:?} fallback released it: no unrelated request ran while it was held"
+        );
+        assert!(probed < PROBE * 2, "[{leg}] unrelated requests took {probed:?} with an operation create held");
+        let (s, _) = health.unwrap_or_else(|_| panic!("[{leg}] GET /healthz did not answer within {PROBE:?} while an operation create was held"));
+        assert_eq!(s, StatusCode::OK, "[{leg}] healthz");
+        let (s, b) = data.unwrap_or_else(|_| panic!("[{leg}] a data-plane GET did not answer within {PROBE:?} while an operation create was held"));
+        assert!(s.as_u16() < 500, "[{leg}] the data-plane GET failed: {s} {b}");
+
+        let (s, _, b) = tokio::time::timeout(WAIT, post).await.expect("the start never answered after release").unwrap();
+        assert_eq!(s, StatusCode::ACCEPTED, "[{leg}] the start answers 202 once the gate is released: {b}");
+        wait_op_done(&fx.st, "alice", &b, &format!("[{leg}]")).await;
+    }
+}
+
+/// (g) A keyed start aborted at its operation create never strands an operation or its key: either nothing was
+/// created and the resend is a fresh 202, or the operation ran and the resend replays its 202.
+#[tokio::test(flavor = "current_thread")]
+async fn a_start_aborted_at_its_operation_create_strands_neither_operation_nor_key() {
+    for leg in LEGS {
+        let fx = host(leg, None, 256);
+        let _free = ReleaseOnDrop(fx.rec.clone());
+        fx.rec.arm_op();
+        let post = tokio::spawn(async_post(&fx.st, "alice", Some("k-g")));
+        wait_for("the operation create to reach the gate", || fx.rec.entered() >= 1).await;
+        post.abort();
+        let _ = post.await;
+        fx.rec.release();
+        assert!(
+            !fx.rec.timed_out(),
+            "[{leg}] the operation create parked the runtime thread until the {HOLD:?} fallback released it, so the abort could not run"
+        );
+
+        // The key is free or its operation committed within a deadline, never 409 for longer.
+        let t = Instant::now();
+        let first = loop {
+            let r = async_post(&fx.st, "alice", Some("k-g")).await;
+            if r.0 != StatusCode::CONFLICT {
+                break r;
+            }
+            assert!(t.elapsed() < Duration::from_secs(3), "[{leg}] the key stayed claimed 3 s after its request was aborted: {}", r.2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(first.0, StatusCode::ACCEPTED, "[{leg}] a resend after an abort at the operation create answers 202: {}", first.2);
+        let loc = first.1.get("location").and_then(|v| v.to_str().ok()).map(str::to_string).expect("a 202 carries a Location");
+
+        // Every operation that was created runs and settles.
+        wait_for("every created operation to settle", || fx.rec.ops_created.load(Ordering::SeqCst) == fx.rec.ops_settled.load(Ordering::SeqCst) && fx.rec.has("op_settle")).await;
+        let created = fx.rec.ops_created.load(Ordering::SeqCst);
+        assert_eq!(created, 1, "[{leg}] either the aborted start's operation or the resend's exists, not both: {created} created");
+
+        let again = async_post(&fx.st, "alice", Some("k-g")).await;
+        assert_eq!(again.0, StatusCode::ACCEPTED, "[{leg}] the key replays its 202: {}", again.2);
+        assert_eq!(again.1.get("location").and_then(|v| v.to_str().ok()), Some(loc.as_str()), "[{leg}] the replay names the same operation");
+    }
+}
+
+/// (h) The per-principal share covers the start: A's slots held at the operation create make A's next start 429,
+/// and another principal's start is served.
+#[tokio::test(flavor = "current_thread")]
+async fn a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are_served() {
+    let fx = host("mem", None, 256);
+    let _free = ReleaseOnDrop(fx.rec.clone());
+    fx.rec.hold_ops("pa");
+    let base = fx.rec.entered();
+    let a: Vec<_> = (0..SHARE).map(|_| tokio::spawn(async_post(&fx.st, "pa", None))).collect();
+    wait_for("principal A's operation creates to reach the gate", || fx.rec.entered() >= base + SHARE).await;
+    assert!(!fx.rec.timed_out(), "an operation create parked the runtime thread until the {HOLD:?} fallback released it");
+
+    let t = Instant::now();
+    let r = tokio::time::timeout(Duration::from_millis(2500), async_post(&fx.st, "pa", None))
+        .await
+        .expect("A's start past its share must be refused within 2.5 s");
+    let waited = t.elapsed();
+    assert_refused(&r, StatusCode::TOO_MANY_REQUESTS, "quota", "A's start past its share");
+    assert!(waited >= Duration::from_millis(900), "the share waits for the principal's own slots before refusing, got {waited:?}");
+
+    let r = tokio::time::timeout(PROBE, async_post(&fx.st, "pb", None)).await.expect("principal B must be served while A's starts are held");
+    assert_eq!(r.0, StatusCode::ACCEPTED, "B is unaffected by A's held starts: {}", r.2);
+
+    fx.rec.release();
+    for h in a {
+        let (s, _, b) = tokio::time::timeout(WAIT, h).await.expect("a held start must answer after release").unwrap();
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
     }
 }
 
