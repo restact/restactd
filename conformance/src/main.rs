@@ -1034,7 +1034,15 @@ fn setup(c: &Client) -> Option<String> {
         // Keeps `client::SETUP_ROUTES` (what a skipped setup blocks) in step with this list.
         let route = q.split('&').next().unwrap_or(q);
         debug_assert!(client::is_setup_route(&format!("/v1/{route}")), "{route} missing from SETUP_ROUTES");
-        let r = c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let send = |q: &str| c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let mut q = q.to_string();
+        let mut r = send(&q);
+        // A compute limit is optional, so a server that enforces none refuses the declaration with 501;
+        // the fixture then goes up without it and keeps its wall-clock deadline.
+        if matches!(&r, Ok(resp) if resp.status == 501) && q.contains("&fuel=") {
+            q = q.split('&').filter(|p| !p.starts_with("fuel=")).collect::<Vec<_>>().join("&");
+            r = send(&q);
+        }
         match r {
             Ok(resp) if resp.status == 201 => {}
             Ok(resp) => {
@@ -1109,7 +1117,7 @@ fn setup(c: &Client) -> Option<String> {
         }
     }
     // A short wall-clock + huge fuel verb, so the wall-clock limit (504) fires
-    // before the compute budget (429).
+    // before the compute budget (429). A server with no compute limit gets it without the fuel.
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
     // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
@@ -3175,10 +3183,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Object-binding mode advert. Draft §Object binding. The `object-binding` token names a
     // COUPLED mode (`auto-create` / `strict`): a server in a coupled mode MUST advertise it, an
     // `implicit` server MUST NOT, and the advertised mode MUST be one of the three.
+    // An absent `objectBinding` means `implicit` (the draft's default), so such a server runs the implicit checks.
     let binding_mode = serde_json::from_str::<serde_json::Value>(&disc.body)
         .ok()
         .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(String::from))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "implicit".to_string());
     let binding_token = r.features.contains("object-binding");
     {
         let mode = binding_mode.clone();
