@@ -223,6 +223,9 @@ own cap is tested before the host's, and an identity already present answers bef
   a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
   finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
+- **Claim capacity:** `SharedState::claim_capacity()` sizes the node's claim limiter, which bounds the blocking hops that claim
+  and release idempotency keys and replay identities, and that start an asynchronous operation. Mem and Fs take the trait default (16); PostgreSQL returns its query pool's
+  size (`RESTACT_PG_POOL_SIZE`), since a claim hop holds one query connection.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
 
