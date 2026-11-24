@@ -51,15 +51,18 @@ resuming the script.
   After the call, `run_mode` answers `memory-limit` with the fixed detail `script stack limit exceeded` when the
   flag is set, even if the call returned `Ok`. The decision is the engine's flag, which a script cannot set, so
   a script's own `RangeError` with the same words stays an ordinary, catchable `script-error`. After a swallowing
-  builtin catches the overflow, the engine fires the uncatchable interrupt at the very next call or backward
-  branch (the poll counter is held at zero), so no call, host capability calls included, runs after an overflow. A
-  script that keeps swallowing through builtins is stopped by the runner's backstop, as in the interrupt case. A
-  runner bridge never turns the pending overflow into a catchable error: it passes the engine's exception through,
-  as `js_to_pv` does. The handler reaches
-  the runtime through a thread-local set once the one real context exists; a second context made only to read the
-  pointer moved a cost row by 0.23% through heap layout.
-- **D4 — Precedence.** `cpu-budget` (the tick cap tripped) wins over everything, then `memory-limit` from the
-  overflow flag, then ADR-0179 D4 as it stands. An overflow keeps its stack detail even if the script earlier
+  builtin catches the overflow, the engine holds its interrupt poll counter at zero (set in
+  `JS_ThrowStackOverflow`, and kept there by `__js_poll_interrupts` and `js_regexp_charge`). `JS_CallInternal`
+  polls before it dispatches a C function, so every call, host capability calls included, and every backward
+  branch reaches the handler, which stops the script. After a swallow no call runs. Straight-line code with no
+  call can still run until the next poll, but it has no way to make an effect visible: the result is replaced
+  and the instance is discarded. The out-of-memory branch of the overflow throw is covered by the same counter.
+  Overflow polls have their own backstop allowance (4096), separate from the trip's, because a swallowing
+  builtin polls about 50 to 80 times while it unwinds; a script that keeps swallowing is stopped by it. Runner
+  bridges pass the engine's pending exception through and never turn it into a catchable error (the
+  `llm.complete` request read was the one that did).
+- **D4 — Precedence.** Checked once after the call: `cpu-budget` (the tick cap tripped) wins over everything, then
+  `memory-limit` from the overflow flag, then ADR-0179 D4's heap conversion. An overflow keeps its stack detail even if the script earlier
   caught a heap refusal, because the overflow is what ended the call. The fixed detail carries no script text
   (ADR-0147).
 - **D5 — The limit is 192 KiB of the runner's shadow stack.** It must fire before Wasmtime's 1 MiB native stack
@@ -85,12 +88,14 @@ resuming the script.
   and pristine runners' fuel per corpus row against a 2% budget. The result corpus agrees on both. A few cost rows
   moved: against the base commit's runner 81 of 507 rows changed by small amounts in both directions (for example
   `map_has_int` -4.5% and `string_repeat/16` -1.5%, none in a path the patch touches), and the rows that exceed the
-  budget changed again between runs as the patch changed (`ta_set_same_type` +2.17% then -0.47%; `ta_copywithin`
-  +2.28%, `ab_resize` +2.36%, `map_has_short_keys` +4.06%). The controls stay within 0.001%. They are named
+  budget changed again between runs as the runner source changed (`ta_set_same_type` +2.17% then -0.47%; `ta_copywithin`
+  +2.28%, `ab_resize` +2.36%, `map_has_short_keys` +4.06%). The controls stay within 0.001%. Separating the two (the series without patch 0033 against the full series, same runner source), every excepted
+  row has identical fuel with and without 0033: the patch alone moves none of them, and the moved figures come from
+  the runner source's layout. They are named
   exceptions with the measured figures, the precedent of `ab_resize`. For the unpatched engine the script appends a
-  stub for `JS_HasStackOverflowed` that returns false. ADR-0182's Approval section records a maintainer's approval
-  of these exceptions: [[COST-APPROVAL]] (rows: `ta_set_same_type`, `ta_copywithin`, `ab_resize`,
-  `map_has_short_keys`).
+  stub for `JS_HasStackOverflowed` that returns false. Three limit changes await a maintainer's approval, which ADR-0182's Approval section will record:
+  `map_has_short_keys/2047` and `/2049` from 3.4 to 4.1, `ab_resize/2047` and `/2049` from 2.2 to 2.4, and
+  `ta_copywithin/2047` and `/2049`, new at 2.3.
 
 ## Alternatives considered
 
