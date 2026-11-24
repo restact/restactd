@@ -146,6 +146,13 @@ import os, sys, http.server, socketserver
 if len(sys.argv) > 1 and sys.argv[1] == "--version":
     print("restactd 0.1.0 commit=abc123f target=x86_64-unknown-linux-gnu profile=release features=none js-runner=$jsh py-runner=$pyh"); sys.exit(0)
 e = os.environ
+if len(sys.argv) > 2 and sys.argv[1:3] == ["token", "mint"]:
+    with open("$tmp/serve.jwt", "a") as f:
+        f.write("mint secret=%s\n" % ("set" if e.get("RESTACT_JWT_SECRET") else "unset"))
+    print("fake.token." + sys.argv[sys.argv.index("--sub") + 1]); sys.exit(0)
+if e.get("RESTACT_JWT_SECRET"):
+    with open("$tmp/serve.jwt", "a") as f:
+        f.write("boot secret=set\n")
 with open("$tmp/serve.boots", "a") as f:
     f.write("iso=%s conf=%s\n" % (e.get("RESTACT_ISOLATION", "-"), e.get("RESTACT_WORKER_CONFINEMENT", "-")))
 if e.get("RESTACT_DATABASE_URL"):
@@ -201,10 +208,18 @@ S
 tcw="$(mkclient wrongclient 9.9.9)"
 [ "$(rc "$t" --flavour slim --client "$tcw")" = 2 ] && ok "a restact archive of another version exits 2" || bad "a restact archive of another version must exit 2"
 tcl="$(mkclient goodclient 0.1.0)"
+rm -f "$tmp/serve.jwt"
 rc "$serve_t" --flavour slim --commit abc123f --client "$tcl" >/dev/null
+# The caller walkthrough boots one authenticated host and mints both tokens from the archive's restactd under the same secret;
+# every other boot stays unauthenticated. The log is a separate file so the iso_row boot rows keep matching exactly.
+[ "$(grep -c '^boot secret=set$' "$tmp/serve.jwt" 2>/dev/null || true)" = 1 ] && ok "exactly one client boot carries RESTACT_JWT_SECRET" || bad "want one boot with RESTACT_JWT_SECRET: $(tr '\n' ' ' <"$tmp/serve.jwt" 2>/dev/null)"
+[ "$(grep -c '^mint secret=set$' "$tmp/serve.jwt" 2>/dev/null || true)" = 2 ] && [ "$(grep -c '^mint secret=unset$' "$tmp/serve.jwt" 2>/dev/null || true)" = 0 ] \
+  && ok "restactd token mint ran twice, each with the secret" || bad "want two token mints under RESTACT_JWT_SECRET: $(tr '\n' ' ' <"$tmp/serve.jwt" 2>/dev/null)"
 for want in 'argv=--version' 'argv=deploy hello.js --verb greeter:hello --kind function' 'argv=call greeter:hello --query input=Ada' \
             "argv=deploy visit.js --verb pages/{id}:visit --kind action" 'argv=call pages/home:visit' 'argv=get pages/home' \
-            'argv=discover' 'argv=discover --raw' 'argv=call greeter:spin' 'argv=ls objects' 'argv=deploy bump.js --verb counters/{id}:bump --kind action' 'argv=mcp' 'argv=get counters/a'; do
+            'argv=discover' 'argv=discover --raw' 'argv=call greeter:spin' 'argv=ls objects' 'argv=deploy bump.js --verb counters/{id}:bump --kind action' 'argv=mcp' 'argv=get counters/a' \
+            'argv=deploy summary.js --verb library:summary --kind function --exec public --deny compose --deny event' 'argv=call library:summary' \
+            'argv=get library/book/2' 'argv=ls objects --prefix library/book/' 'argv=put library/book/3 --content-type application/json' 'argv=get library:summary/meta'; do
   grep -qxF -- "$want" "$tmp/goodclient.log" 2>/dev/null && ok "the smoke ran restact: $want" || bad "the smoke never ran restact: $want"
 done
 grep -qxF "url=http://127.0.0.1:$RESTACT_TEST_PORT" "$tmp/goodclient.log" 2>/dev/null && ok "restact is aimed at the smoke's host through RESTACT_URL" || bad "RESTACT_URL is not http://127.0.0.1:$RESTACT_TEST_PORT: $(grep '^url=' "$tmp/goodclient.log" 2>/dev/null | sort -u | tr '\n' ' ')"

@@ -346,6 +346,59 @@ PY
     bad "the client host did not become ready"; dump_log "$curlog"
   fi
   stop_host
+
+  # docs/guides/caller-walkthrough.md: one function, two callers. The first client host stays unauthenticated (the README and the
+  # agent walkthrough deploy anonymously, which an authenticated host refuses); this one signs tokens with a secret.
+  secret="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  start_host client-auth "$prefix" RESTACT_JWT_SECRET="$secret"
+  if wait_ready; then
+    grep -q '^auth: HS256 bearer tokens' "$curlog"; chk $? "the authenticated client host logs auth: HS256 bearer tokens"
+    mint() { client_run env RESTACT_JWT_SECRET="$secret" restactd token mint "$@" 2>&1; }
+    ALICE="$(mint --sub alice --role staff)"; BOB="$(mint --sub bob)"
+    distinct=1; if [ -n "$ALICE" ] && [ -n "$BOB" ] && [ "$ALICE" != "$BOB" ]; then distinct=0; fi
+    chk "$distinct" "restactd token mint gives alice and bob distinct tokens"
+    as() { local t="$1"; shift; client_run env RESTACT_TOKEN="$t" "$@" 2>&1; }
+    cat >"$work/cwd/summary.js" <<'JS'
+function invoke(input) {
+  const page = obj.query({ prefix: "library/book/" });
+  const titles = page.objects.map(r => r.properties.title);
+  const pages = page.objects.reduce((sum, r) => sum + Number(r.properties.pages), 0);
+  return { books: titles.length, pages, titles };
+}
+JS
+    seed() { printf '%s\n' "$2" | as "$ALICE" restact put "$1" --content-type application/json >/dev/null; }
+    seed library '{"name":"City Library"}'; chk $? "restact put library as alice exits 0"
+    seed library/book/1 '{"title":"Dune","pages":"412","author":"frank-herbert","series":"dune"}'; chk $? "restact put library/book/1 as alice exits 0"
+    seed library/book/2 '{"title":"Dune Messiah","pages":"256","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}'; chk $? "restact put library/book/2 (staff-only) as alice exits 0"
+    seed library/book/3 '{"title":"Children of Dune","pages":"444","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}'; chk $? "restact put library/book/3 (staff-only) as alice exits 0"
+    seed library/book/9 '{"title":"Foundation","pages":"255","author":"isaac-asimov","series":"foundation"}'; chk $? "restact put library/book/9 as alice exits 0"
+    is "$(as "$ALICE" restact deploy summary.js --verb library:summary --kind function --exec public --deny compose --deny event)" "deployed library:summary"; chk $? "restact deploy summary.js as alice prints deployed library:summary"
+    is "$(as "$ALICE" restact call library:summary)" '{"books":4,"pages":1367,"titles":["Dune","Dune Messiah","Children of Dune","Foundation"]}'; chk $? "restact call library:summary as alice sees all four books"
+    bobs='{"books":2,"pages":667,"titles":["Dune","Foundation"]}'
+    is "$(as "$BOB" restact call library:summary)" "$bobs"; chk $? "restact call library:summary as bob sees the two public books"
+    is "$(client_run restact call library:summary 2>&1)" "$bobs"; chk $? "restact call library:summary with no token is bob's answer"
+    out="$(as "$BOB" restact get library/book/2)"; rcode=$?
+    is "$rcode:$out" "1:restact: not-found (HTTP 404): no object data at /v1/library/book/2"; chk $? "restact get library/book/2 as bob is not-found, exit 1 (got $rcode: $out)"
+    out="$(as "$BOB" restact ls objects --prefix library/book/)"
+    is "$out" "$(printf 'library/book/1  4\nlibrary/book/9  4')"; chk $? "restact ls objects --prefix library/book/ as bob lists only books 1 and 9"
+    out="$(printf '%s\n' '{"$policy":{"read":["role:staff"]}}' | as "$BOB" restact put library/book/1 --content-type application/json)"; rcode=$?
+    [ "$rcode" = 4 ] && case "$out" in *"requires its owner"*) true ;; *) false ;; esac; chk $? "restact put of a policy on library/book/1 as bob is refused with requires its owner, exit 4 (got $rcode: $out)"
+    printf '%s\n' '{"$policy":null}' | as "$ALICE" restact put library/book/3 --content-type application/json >/dev/null; chk $? "restact put library/book/3 with a null policy as alice exits 0"
+    is "$(as "$BOB" restact call library:summary)" '{"books":3,"pages":1111,"titles":["Dune","Children of Dune","Foundation"]}'; chk $? "restact call library:summary as bob includes book 3 once its policy is removed"
+    as "$BOB" restact discover --raw | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+v = [x for x in d["verbs"] if x["route"] == "library:summary"][0]["verb"]
+c = v["capabilities"]
+ok = c["interfaces"] == ["rest-act:plugin/host", "rest-act:plugin/object", "rest-act:plugin/identity"] and c["world"] == "plugin-object" and "runsAs" not in v
+sys.exit(0 if ok else 1)'
+    chk $? "restact discover --raw as bob shows library:summary with host, object, identity, world plugin-object and no runsAs"
+    out="$(as "$ALICE" restact get library:summary/meta)"
+    case "$out" in *'"interfaces":["rest-act:plugin/host","rest-act:plugin/object","rest-act:plugin/identity"]'*) true ;; *) false ;; esac; chk $? "restact get library:summary/meta as alice shows the same interfaces"
+  else
+    bad "the authenticated client host did not become ready"; dump_log "$curlog"
+  fi
+  stop_host
 fi
 
 # ---- conformance tarball -------------------------------------------------------------------------
