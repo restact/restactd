@@ -41,6 +41,7 @@ fn open_worker_executor(
     loaded_bound: u64,
 ) -> anyhow::Result<WasmtimeExecutor> {
     tracing::debug!(target: crate::telemetry::facade::TARGET_BOOT, "loaded components: up to {loaded_bound} bytes per process");
+    let store_open = phase_timing::worker("store_open");
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
         .ok()
@@ -50,6 +51,7 @@ fn open_worker_executor(
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
+        drop(store_open);
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits, loaded_bound);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
@@ -64,6 +66,7 @@ fn open_worker_executor(
     )?;
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
+    drop(store_open);
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits, loaded_bound)
 }
 
@@ -198,6 +201,8 @@ fn print_test_probe() {
 /// to stdout (stdout carries ONLY frames, and the one reply — all diagnostics go to stderr). `builder`
 /// carries the embedder's native verbs so they resolve here as in the parent.
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
+    let mut total = phase_timing::worker("total");
+    let read_request = phase_timing::worker("read_request");
     // The OOM killer takes a worker first, as it does the compile child. Written before the process turns
     // non-dumpable, since a non-dumpable process cannot write its own `oom_score_adj` (ADR-0177 D7, ADR-0178).
     #[cfg(target_os = "linux")]
@@ -249,7 +254,11 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     }
     let buf = zeroize::Zeroizing::new(frame.payload);
     let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
-    confine_worker(&req)?;
+    drop(read_request);
+    {
+        let _confine = phase_timing::worker("confine");
+        confine_worker(&req)?;
+    }
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
     // wasmtime-wasi's sync shims `block_on` internally (e.g. a guest panic writing to
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
@@ -282,7 +291,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             disclose_real: req.identity_disclose_real,
             claims: req.identity_claims.clone(),
         };
+        let executor_build = phase_timing::worker("executor_build");
         let mut exec = build_worker_executor(req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, identity, req.loaded_components_max_bytes)?;
+        drop(executor_build);
         // ADR-0180 D2, D5: components come from the parent, opened under the per-boot key. The channel opens here,
         // after the request is read and the confinement applied. A key without a cap, or a cap without a key, is a
         // broken request: refusing it here ends the worker without a reply, where skipping it would run the verb
@@ -348,6 +359,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
+        let invoke_phase = phase_timing::worker("invoke");
         let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) = run_with_request_marks(|| delegation::with_invoke_actor(req.actor, || match (exec.restore_refusal(), &req.http_entry) {
             // A restore that could not list the deployments holds an empty registry, so every request is refused
             // before the pin or any resolution (ADR-0016).
@@ -378,6 +390,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 }
             }
         }));
+        drop(invoke_phase);
         let unknown_outcome = marks.unknown_outcome;
         // Typed, host-set only: the restore check above, or the fence check refusing the root frame's own route.
         let store_fault = if restore_fault {
@@ -447,12 +460,16 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // The response goes out before the executor and the telemetry guard are dropped, which
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
+        let _reply = phase_timing::worker("reply");
         let json = serde_json::to_vec(&resp)?;
         frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
         Ok(())
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
+    if let Some(kb) = phase_timing::peak_rss_kb() {
+        total.note(format_args!("peak_rss_kb={kb}"));
+    }
     Ok(())
 }
 

@@ -109,6 +109,7 @@ mod mcp_facet;
 mod object_list;
 mod origin_guard;
 mod page_token;
+mod phase_timing;
 mod preconditions;
 /// restact#1026: per-principal in-flight wasm cap.
 mod principal_inflight;

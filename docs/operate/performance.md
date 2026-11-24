@@ -74,6 +74,10 @@ RESTACT_TEST_PORT=9420 BENCH_OUT=bench.tsv ./scripts/bench-invoke.sh 20000 8 3
 
 The arguments are the request count, the concurrency and the number of runs. The script builds the release host and the Rust verb, starts its own host on `RESTACT_TEST_PORT`, runs the three sections (latency, cold start, memory) in process and under process isolation, writes every sample with the one-minute load average to `BENCH_OUT`, and prints the medians. A tier whose runner component is missing is skipped. Run it on an idle machine; the load column in the raw file tells you when it was not.
 
+### Isolation start-up against deployment and object counts
+
+`./scripts/bench-isolation.sh RESULTS_DIR` (or `make bench-isolation`) measures an isolating host as the number of deployed routes, distinct component digests and stored objects grows, on the filesystem store and, with a PostgreSQL-enabled build, on PostgreSQL. Each point reports boot time, isolated p50 and p99 latency, throughput at a fixed concurrency, the parent's RSS, the peak RSS of a worker and the p50 and p99 of every phase of a worker's start (`RESTACT_WORKER_PHASE_TIMING`). The script header lists its knobs; its results are one JSON line per point plus a summary table. It reads `/proc` and `/sys`, so it is Linux only. Run it on an idle machine and from a release build.
+
 ## Sizing
 
 - **Memory, in process.** Start from the idle host, about 40 MB. The measured peaks at 8 concurrent calls were 59 MB (Rust), 54 MB (JavaScript) and 49 MB (Python), which is 10 to 17 MB above idle, or about 1.2 to 2 MB a call. At 64 calls the peaks were 67, 78 and 93 MB, about 0.4 to 0.8 MB for each call beyond the first. Per tier, a rule that covers the 8-call peaks is 40 MB plus 2 MB for each call you expect to run at once for compiled verbs (59 MB at 8), and 1.5 MB for JavaScript (54 MB) and Python (49 MB); add whatever your own verbs allocate. The per-verb `mem_mb` limit is a ceiling for a single call, not a reservation: `RESTACT_MAX_VERB_MEMORY_MB` sizes address space, not resident memory. Set a container memory limit well above the figure you compute, since the peaks are sampled and short-lived.
