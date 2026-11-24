@@ -81,10 +81,10 @@ A public release candidate does not freeze the WIT package. The package `rest-ac
 
 At that first final tag, and not at a candidate, do the freeze steps. The same steps run when a maintainer declares an earlier freeze.
 
-1. Fill in the adoption date and take the lock step from the freeze list in the Consequences of the WIT freeze decision (`spec/decisions/0116-wit-freeze-scope.md`).
+1. Fill in the adoption date and add the byte gate on `world.wit` and its `sdk/rust/wit/` copy, as the freeze list in the Consequences of the WIT freeze decision (`spec/decisions/0116-wit-freeze-scope.md`) describes.
 2. Switch the docs to the post-adoption wording.
-3. Change the prerelease status line in `scripts/release/notes.sh` to `- WIT status: frozen.`, and update its test in `scripts/release/notes-test.sh` in the same change. After the freeze, a later release candidate such as `v0.1.1-rc.1` would otherwise say the package is not frozen.
-4. Record the WIT digest from the freezing tag's notes next to the adoption date.
+3. Change the prerelease `WIT_STATUS` in `scripts/release/notes.sh` to `frozen.`, and update its test in `scripts/release/notes-test.sh` in the same change. After the freeze, a later release candidate such as `v0.1.1-rc.1` would otherwise say the package is not frozen.
+4. Record the WIT digest from the freezing tag's notes next to the adoption date. For an earlier declared freeze, record the digest the recipe above gives at the declared commit.
 
 ## Local dry runs
 
