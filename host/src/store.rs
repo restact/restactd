@@ -3291,6 +3291,10 @@ pub struct FsStore {
     /// test can reach "counts moved, state file did not".
     #[cfg(test)]
     fail_state_write: std::sync::atomic::AtomicBool,
+    /// Test fault: the object path whose state-file write fails inside `put_attrs_batch`, after the
+    /// keys before it have landed (#1793). Debug builds only; `RESTACT_TEST_FS_BATCH_FAIL_AT` sets it at open.
+    #[cfg(debug_assertions)]
+    batch_fail_at: Mutex<Option<String>>,
     /// The reclaim race hooks (test-only).
     #[cfg(test)]
     blob_gc_hooks: BlobGcHooks,
@@ -3732,6 +3736,8 @@ impl FsStore {
             fail_index_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            batch_fail_at: Mutex::new(std::env::var("RESTACT_TEST_FS_BATCH_FAIL_AT").ok().filter(|v| !v.is_empty())),
             #[cfg(test)]
             blob_gc_hooks: BlobGcHooks::default(),
             #[cfg(test)]
@@ -3765,6 +3771,22 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn set_fail_state_write(&self, on: bool) {
         self.fail_state_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the state-file write of `object_path` fail inside `put_attrs_batch` (`None` heals it): the
+    /// keys before it have landed, the key itself does not.
+    #[cfg(test)]
+    pub(crate) fn set_fail_state_write_for(&self, object_path: Option<String>) {
+        *self.batch_fail_at.lock_safe() = object_path;
+    }
+
+    /// The state-file write of one key of `put_attrs_batch` (a seam for the batch fault).
+    fn batch_write_state(&self, object_path: &str, data: &[u8]) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        if self.batch_fail_at.lock_safe().as_deref() == Some(object_path) {
+            return Err(io::Error::other("injected batch state write failure"));
+        }
+        write_atomic(&self.state_path(object_path), data)
     }
 
     /// The reclaim race hooks (test-only).
@@ -4887,7 +4909,7 @@ impl Store for FsStore {
                 for (key, attrs) in writes {
                     let one = serde_json::to_vec(attrs)
                         .map_err(io::Error::other)
-                        .and_then(|data| write_atomic(&self.state_path(key), &data));
+                        .and_then(|data| self.batch_write_state(key, &data));
                     if let Err(e) = one {
                         result = Err(e);
                     }
@@ -4934,7 +4956,7 @@ impl Store for FsStore {
         for (key, attrs) in writes {
             let one = serde_json::to_vec(attrs)
                 .map_err(io::Error::other)
-                .and_then(|data| write_atomic(&self.state_path(key), &data))
+                .and_then(|data| self.batch_write_state(key, &data))
                 .and_then(|_| self.index_add_with(key, &mut idx));
             if let Err(e) = one {
                 result = Err(e); // attempt all keys (per-key best-effort), surface an error
