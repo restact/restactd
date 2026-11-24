@@ -405,7 +405,7 @@ async fn t7_a_subscription_skips_an_event_a_regrant_overtook() {
         };
         let o = fx.p("t7");
         let rec = crate::store::RegistrationRecord { topic: Some(o.clone()), ..rec };
-        regs.live.write().unwrap().insert(rec.id.clone(), rec);
+        regs.test_insert(rec);
         let mut st = Arc::try_unwrap(fx.st).unwrap_or_else(|_| panic!("state already shared"));
         st.regs = regs;
         fx.st = Arc::new(st);

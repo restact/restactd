@@ -6732,6 +6732,7 @@ mod tests {
         ("management.rs", "the serving parent's management handlers"),
         ("mcp_facet.rs", "the serving parent's router"),
         ("origin_guard.rs", "the serving parent's transport guard"),
+        ("claim_limiter.rs", "the serving parent's claim limiter: permits are taken only in its HTTP handlers, never in a worker"),
         ("principal_inflight.rs", "the serving parent's per-principal slots"),
         ("registrations.rs", "the serving parent's schedule and subscription timers"),
         ("response_budget.rs", "the serving parent's response-byte budget"),
