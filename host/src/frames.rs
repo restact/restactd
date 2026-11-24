@@ -34,6 +34,7 @@ pub(crate) const COMMIT_GRACE: Duration = Duration::from_secs(5);
 /// The kill deadline never moves past the original plus this, however many requests arrive, so a compromised
 /// worker gains at most this much wall clock.
 pub(crate) const COMMIT_GRACE_CAP: Duration = Duration::from_secs(10);
+const _: () = assert!(COMMIT_GRACE_CAP.as_secs() >= COMMIT_GRACE.as_secs());
 /// An exchange may make this many commit requests; one more is a protocol violation. A legal call tree commits a
 /// frame and its hooks one at a time, and the one deadline bounds the rest.
 pub(crate) const COMMIT_REQUEST_CAP: usize = 1024;
@@ -421,6 +422,14 @@ struct DeadlineState {
     moved: bool,
 }
 
+impl DeadlineState {
+    /// A refused worker is blocked on its answer and writes nothing, so an earlier grant no longer has a commit in flight.
+    fn refuse(&mut self) {
+        self.last_grant = None;
+        self.moved = false;
+    }
+}
+
 impl ExchangeDeadline {
     /// A deadline a granted `commit` request moves to now plus `grace`, never past `at` plus `max_extra`.
     pub(crate) fn with_commit_grace(at: Instant, grace: Duration, max_extra: Duration) -> Self {
@@ -444,6 +453,7 @@ impl ExchangeDeadline {
     pub(crate) fn grant_commit(&self, now: Instant) -> bool {
         let mut st = self.state.lock_safe();
         if now >= st.at {
+            st.refuse();
             return false;
         }
         let want = (now + st.grace).min(st.cap);
@@ -452,6 +462,7 @@ impl ExchangeDeadline {
             st.moved = true;
         }
         if st.at.saturating_duration_since(now) < st.grace {
+            st.refuse();
             return false;
         }
         st.last_grant = Some(now);
@@ -460,6 +471,7 @@ impl ExchangeDeadline {
 }
 
 /// A plain deadline: `commit` requests are granted while it has not passed, and move nothing.
+#[cfg(test)]
 impl From<Instant> for ExchangeDeadline {
     fn from(at: Instant) -> Self {
         ExchangeDeadline::with_commit_grace(at, Duration::ZERO, Duration::ZERO)
@@ -676,6 +688,9 @@ struct AskIo<R, W> {
     reader: R,
     writer: W,
     next_id: u64,
+    /// A request or query went unanswered or was answered wrongly, so the pipe's position is lost: nothing more is
+    /// read from it, whatever the parent sends later (ADR-0180 D4). The reply still writes.
+    broken: bool,
 }
 
 /// The worker's end of the exchange over its stdin and stdout. One handle pair behind one mutex, so a query and
@@ -688,7 +703,7 @@ pub(crate) struct AskChannel<R: Read, W: Write> {
 
 impl<R: Read, W: Write> AskChannel<R, W> {
     pub(crate) fn new(reader: R, writer: W, answer_cap: usize) -> Self {
-        AskChannel { io: Mutex::new(AskIo { reader, writer, next_id: 0 }), answer_cap }
+        AskChannel { io: Mutex::new(AskIo { reader, writer, next_id: 0, broken: false }), answer_cap }
     }
 
     /// Writes one query and reads frames until its answer. A wrong id, any other frame type, EOF or an answer
@@ -696,6 +711,9 @@ impl<R: Read, W: Write> AskChannel<R, W> {
     /// An `ok:false` answer is data for the caller.
     pub(crate) fn ask(&self, kind: QueryKind, body: &Value) -> Result<DecodedAnswer, FrameError> {
         let mut io = self.io.lock_safe();
+        if io.broken {
+            return Err(FrameError::Malformed("the exchange is broken"));
+        }
         io.next_id += 1;
         let id = io.next_id;
         write_frame(&mut io.writer, FrameType::Query, &encode_query(id, kind, body)?)?;
@@ -717,18 +735,33 @@ impl<R: Read, W: Write> AskChannel<R, W> {
     /// a grant (too late, a wrong frame, EOF, no answer in time) is an error and the caller writes nothing.
     pub(crate) fn commit_request(&self, wait: Duration, ready: &dyn Fn(Duration) -> io::Result<bool>) -> Result<(), FrameError> {
         let mut io = self.io.lock_safe();
+        if io.broken {
+            return Err(FrameError::Malformed("the exchange is broken"));
+        }
         write_frame(&mut io.writer, FrameType::Commit, &[])?;
-        if !ready(wait)? {
-            return Err(FrameError::Malformed("no answer to the commit request in time"));
-        }
-        let frame = read_frame(&mut io.reader, |ty| usize::from(ty == FrameType::Answer))?;
-        if frame.ty != FrameType::Answer || frame.payload.len() != 1 {
-            return Err(FrameError::Malformed("a commit answer is one byte"));
-        }
-        match frame.payload[0] {
-            COMMIT_GRANT => Ok(()),
-            COMMIT_LATE => Err(FrameError::Malformed("the parent refused the commit as past its deadline")),
-            _ => Err(FrameError::Malformed("unknown commit answer")),
+        // From here the request is outstanding: an error that leaves its answer unread would let a later request
+        // take that answer as its own, so every error but a clean refusal breaks the exchange.
+        let answer = (|| {
+            if !ready(wait)? {
+                return Err(FrameError::Malformed("no answer to the commit request in time"));
+            }
+            let frame = read_frame(&mut io.reader, |ty| usize::from(ty == FrameType::Answer))?;
+            if frame.ty != FrameType::Answer || frame.payload.len() != 1 {
+                return Err(FrameError::Malformed("a commit answer is one byte"));
+            }
+            Ok(frame.payload[0])
+        })();
+        match answer {
+            Ok(COMMIT_GRANT) => Ok(()),
+            Ok(COMMIT_LATE) => Err(FrameError::Malformed("the parent refused the commit as past its deadline")),
+            Ok(_) => {
+                io.broken = true;
+                Err(FrameError::Malformed("unknown commit answer"))
+            }
+            Err(e) => {
+                io.broken = true;
+                Err(e)
+            }
         }
     }
 

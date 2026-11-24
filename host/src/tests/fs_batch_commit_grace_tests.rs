@@ -19,8 +19,8 @@ use crate::process_exec::ProcessExecutor;
 use crate::store::{Attrs, FsStore, Store};
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
-/// Longer than the release delay below, shorter than the parent's grant (the notice moves the kill to now + grace),
-/// so the cell proves the grant and not a lucky original deadline.
+/// The release lands 200 ms past this original kill time, inside the grant, so the cell proves the grant and not a
+/// lucky original deadline.
 const KILL_MS: u64 = 4_000;
 
 fn js_opts() -> DeployOptions {

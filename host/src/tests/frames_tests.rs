@@ -1414,3 +1414,29 @@ fn a_parent_that_never_answers_is_given_up_on() {
     let r = ch.commit_request(Duration::from_millis(10), &|_| Ok(false));
     assert!(r.is_err(), "no answer within the wait: nothing is written ({r:?})");
 }
+
+#[test]
+fn a_commit_request_that_errs_after_its_frame_breaks_the_exchange_so_a_stale_grant_is_never_read() {
+    // The parent's answer is already on the wire, but the first wait reports nothing in time: the request errs
+    // with its answer unread. A second request, or a query, must not take that byte as its own.
+    let wire = Wire::default();
+    let reader = Counting { inner: Cursor::new(answer_wire(FrameType::Answer, &[1])), taken: Arc::default() };
+    let taken = reader.taken.clone();
+    let ch = AskChannel::new(reader, wire.clone(), 1 << 20);
+    assert!(ch.commit_request(Duration::from_millis(10), &|_| Ok(false)).is_err(), "the wait expired");
+    assert!(ch.commit_request(Duration::from_secs(1), &ready_now).is_err(), "a broken exchange grants nothing");
+    assert!(ch.ask(QueryKind::Artifact, &sha_body(1)).is_err(), "nor answers a query");
+    assert_eq!(*taken.lock().unwrap(), 0, "the stale answer was never read");
+    assert_eq!(wire.0.lock().unwrap().clone(), answer_wire(FrameType::Commit, b""), "only the first request's frame was written");
+    ch.reply(b"r").expect("the reply still writes");
+}
+
+#[test]
+fn a_refusal_clears_an_earlier_grant_so_a_kill_after_it_is_not_reported_as_a_cut_commit() {
+    let start = Instant::now();
+    let d = ExchangeDeadline::with_commit_grace(start + Duration::from_secs(1), COMMIT_GRACE, COMMIT_GRACE_CAP);
+    assert!(d.grant_commit(start));
+    assert!(d.commit_in_flight(d.at()));
+    assert!(!d.grant_commit(start + Duration::from_secs(8)), "less than the grace left");
+    assert!(!d.commit_in_flight(d.at()), "the refused worker writes nothing");
+}
