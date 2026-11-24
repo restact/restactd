@@ -55,7 +55,7 @@ fn node(url: &str) -> Node {
     st.coordinator = pg.coordinator.clone();
     st.event_bus = bus;
     st.regs = Arc::new(RegState::new(pg.store.clone(), true, 10, CAP, CAP, 0));
-    st.regs.live.write().unwrap().clear();
+    st.regs.test_clear();
     Node { st: Arc::new(st), pg }
 }
 
@@ -140,7 +140,7 @@ fn seed(nodes: &[&Node], owner: &str, kind: &str, tag: &str) -> String {
     };
     nodes[0].pg.store.put_registration(&rec).unwrap();
     for n in nodes {
-        n.st.regs.live.write().unwrap().insert(id.clone(), rec.clone());
+        n.st.regs.test_insert(rec.clone());
     }
     id
 }
@@ -176,7 +176,7 @@ async fn pg_reg_cap_stale_peer_cannot_exceed_the_cap() {
         let first = create(&a.st, &owner, kind).await;
         assert_eq!(first.0, StatusCode::CREATED, "setup: node A's create fits under the cap ({kind}): {}", first.2);
         // Node B was not told of A's create (no reload): its registry still shows cap minus one.
-        assert_eq!(b.st.regs.live.read().unwrap().values().filter(|r| r.owner == owner && r.kind == kind).count(), CAP - 1, "setup: B's registry is stale");
+        assert_eq!(b.st.regs.snapshot().values().filter(|r| r.owner == owner && r.kind == kind).count(), CAP - 1, "setup: B's registry is stale");
         let second = create(&b.st, &owner, kind).await;
         let held = rows(&a, &owner, kind);
         cleanup(&a, &owner);

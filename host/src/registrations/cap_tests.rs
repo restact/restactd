@@ -114,7 +114,7 @@ async fn a_failed_store_create_fails_closed() {
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{noun}: {v}");
         assert!(h.get(header::LOCATION).is_none(), "{noun}: no registration was created");
         assert_eq!(faulty.injected(), 1, "{noun}: the create reached the failing store");
-        assert!(st.regs.live.read().unwrap().is_empty(), "{noun}: the live registry holds nothing");
+        assert!(st.regs.snapshot().is_empty(), "{noun}: the live registry holds nothing");
         assert!(inner.registrations().unwrap().is_empty(), "{noun}: the store holds nothing");
     }
 }

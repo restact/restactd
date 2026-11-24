@@ -435,7 +435,7 @@ async fn a_firing_grant_read_does_not_park_the_runtime() {
         deploy_tick(&f.st, &f.tok, &root).await;
         let id = create_schedule(&f.st, &f.tok, &root).await;
         // Follows a grant (a missing one reads as dead, which still reads the store).
-        f.st.regs.live.write().unwrap().get_mut(&id).expect("live").grant = Some(format!("gr{}", uniq()));
+        f.st.regs.test_update(&id, |r| r.grant = Some(format!("gr{}", uniq())));
         let t0 = crate::store::now_unix() + 30;
         f.gate.arm_grants();
         let st = f.st.clone();

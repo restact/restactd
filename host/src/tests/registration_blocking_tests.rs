@@ -370,7 +370,7 @@ async fn a_schedule_claim_does_not_park_the_runtime() {
         .await;
         assert_eq!(fired, 1, "[{leg}] the due schedule was claimed and fired");
         assert_eq!(f.stored(&id).expect("the schedule is stored").last_fired_unix, t0 + 10, "[{leg}] the claim persisted");
-        assert_eq!(f.st.regs.live.read().unwrap()[&id].last_fired_unix, t0 + 10, "[{leg}] the claim reached the live table");
+        assert_eq!(f.st.regs.snapshot()[&id].last_fired_unix, t0 + 10, "[{leg}] the claim reached the live table");
     }
 }
 
@@ -390,7 +390,7 @@ async fn a_schedule_outcome_write_does_not_park_the_runtime() {
         })
         .await;
         assert!(f.stored(&id).expect("stored").outcome.last.is_some(), "[{leg}] the outcome was persisted");
-        assert!(f.st.regs.live.read().unwrap()[&id].outcome.last.is_some(), "[{leg}] the outcome reached the live table");
+        assert!(f.st.regs.snapshot()[&id].outcome.last.is_some(), "[{leg}] the outcome reached the live table");
     }
 }
 
@@ -441,7 +441,7 @@ async fn a_registration_create_does_not_park_the_runtime() {
         assert_eq!(s, StatusCode::CREATED, "[{leg}] {b}");
         let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
         assert!(f.stored(&id).is_some(), "[{leg}] the created schedule is stored");
-        assert!(f.st.regs.live.read().unwrap().contains_key(&id), "[{leg}] the created schedule is live");
+        assert!(f.st.regs.snapshot().contains_key(&id), "[{leg}] the created schedule is live");
     }
 }
 
@@ -457,7 +457,7 @@ async fn a_registration_delete_does_not_park_the_runtime() {
         let (s, b) = held(&f.gate, &format!("[{leg}] delete"), async move { raw(&st, "DELETE", &uri, &tok, None, "").await }).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{leg}] {b}");
         assert!(f.stored(&id).is_none(), "[{leg}] the deleted schedule left the store");
-        assert!(!f.st.regs.live.read().unwrap().contains_key(&id), "[{leg}] the deleted schedule left the live table");
+        assert!(!f.st.regs.snapshot().contains_key(&id), "[{leg}] the deleted schedule left the live table");
     }
 }
 
@@ -498,7 +498,7 @@ async fn concurrent_creates_at_the_cap_cannot_exceed_it() {
             None => tokio::time::timeout(bound, b).await.unwrap_or_else(|_| panic!("[{leg}] the second create never finished")).unwrap(),
         };
         let created = [sa, sb].iter().filter(|s| **s == StatusCode::CREATED).count();
-        let live = f.st.regs.live.read().unwrap().values().filter(|r| r.kind == "schedule").count();
+        let live = f.st.regs.snapshot().values().filter(|r| r.kind == "schedule").count();
         let stored = f.inner.registrations().unwrap().len();
         assert!(created <= 1, "[{leg}] both concurrent creates succeeded at cap minus one: {sa} and {sb}");
         assert!(live <= CAP && stored <= CAP, "[{leg}] the cap of {CAP} was exceeded: live {live}, stored {stored}");
@@ -522,7 +522,7 @@ async fn creates_over_the_cap_never_take_the_live_write_lock() {
         let (s, b) = f.post_schedule(&root).await;
         assert_eq!(s, StatusCode::CREATED, "[{leg}] the create that fills the cap: {b}");
         let bound = Duration::from_secs(5);
-        let reader = f.st.regs.live.read().unwrap();
+        let reader = f.st.regs.test_hold_writer();
         let flood: Vec<_> = (0..4)
             .map(|_| {
                 let (st, tok, root) = (f.st.clone(), f.tok.clone(), root.clone());
