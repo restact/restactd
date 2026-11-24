@@ -69,17 +69,22 @@ Every release names what it implements, in a `## Compatibility baseline` section
 - WIT status: <see below>
 ```
 
-- The protocol revision is the commit of the [specification repository](https://github.com/stackumi/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that restactd implements the drafts at that commit. Before tagging, compare the file with `git -C ../restact rev-parse origin/main`, where `../restact` is the specification checkout beside this one. If they differ, update the file in the bump pull request or say in it why not.
+- The protocol revision is the commit of the [specification repository](https://github.com/stackumi/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that restactd implements the drafts at that commit. Before merging the bump pull request, compare the file with `git -C ../restact fetch -q origin && git -C ../restact rev-parse origin/main`, where `../restact` is the specification checkout beside this one. If they differ, update the file in the bump pull request or say in it why not.
 - The WIT package is the `package` line of `wit/world.wit`.
 - The WIT digest is the SHA-256 of this listing: one line `<sha256 of the file>  <file name>` for each `wit/*.wit` file, sorted by file name in the C locale, exactly as `sha256sum` prints it. It covers the files byte for byte, comments included, so two releases with the same digest ship the same package. Compute it by hand with `(cd wit && export LC_ALL=C && sha256sum *.wit) | sha256sum`.
 - The conformance version is the workspace version, the same as the tag. The runner is the `restact-conformance-vX.Y.Z-<target>.tar.gz` archive in the release, and its fixtures travel with it under `share/restact-conformance/fixtures/`. What the suite covers, and what it does not, is on the [Conformance suite](../reference/conformance.md#what-the-suite-covers) page.
-- The status line is `- WIT status: frozen.` for a final tag, and `- WIT status: not frozen; it may still change before the final release.` for a prerelease tag. If a maintainer declares an earlier freeze, edit the status line of later release-candidate notes by hand.
+- The status line is `- WIT status: frozen.` for a final tag, and `- WIT status: not frozen; it may still change before the final release.` for a prerelease tag, until the freeze steps below change it.
 
 ## Release candidates and the freeze
 
 A public release candidate does not freeze the WIT package. The package `rest-act:plugin@0.1.0` freezes at the first tag that has no `-rc` suffix, or earlier if a maintainer declares it. Until then a change to anything under `wit/` still needs a maintainer's approval, and a candidate's release notes say the package may still change. A verb compiled against a candidate has no promise of linking on the final release unless the two notes carry the same WIT digest.
 
-At that first final tag, and not at a candidate, do the freeze steps: fill in the adoption date, run the freeze-lock step, and switch the docs to the post-adoption wording. Record the WIT digest from that tag's notes next to the adoption date.
+At that first final tag, and not at a candidate, do the freeze steps. The same steps run when a maintainer declares an earlier freeze.
+
+1. Fill in the adoption date and take the lock step from the freeze list in the Consequences of the WIT freeze decision (`spec/decisions/0116-wit-freeze-scope.md`).
+2. Switch the docs to the post-adoption wording.
+3. Change the prerelease status line in `scripts/release/notes.sh` to `- WIT status: frozen.`, and update its test in `scripts/release/notes-test.sh` in the same change. After the freeze, a later release candidate such as `v0.1.1-rc.1` would otherwise say the package is not frozen.
+4. Record the WIT digest from the freezing tag's notes next to the adoption date.
 
 ## Local dry runs
 

@@ -2,10 +2,11 @@
 status: accepted
 amends: [23]
 summary: >-
-  The WIT package rest-act:plugin@0.1.0 is not frozen until outside adoption: the first release of
-  restactd that is not a release candidate, or earlier if a maintainer declares it. Until then each
-  change needs maintainer approval. After adoption, additions stay in 0.1.0 behind feature tokens, a
-  breaking change needs a new package version, and world.wit is not edited.
+  The WIT package rest-act:plugin@0.1.0 is not frozen until outside adoption: the first restactd
+  release without an -rc suffix, or earlier if a maintainer declares it. Until then each change needs
+  maintainer approval and a breaking one lands as one change set. After adoption, additions stay in
+  0.1.0 behind feature tokens, a breaking change needs a new package version, and world.wit is not
+  edited.
 ---
 # ADR-0116 — The WIT package freezes at outside adoption
 
