@@ -169,11 +169,11 @@ impl FaultStore {
     pub(crate) fn fail_list_objects(&self) {
         self.fail_list.store(true, Ordering::SeqCst);
     }
-    /// Arm: `Store::query` now returns `Err`.
     /// Arm: `create_registration` now returns `Err` (counted by `injected()`).
     pub(crate) fn fail_create_registration(&self) {
         self.fail_create_registration.store(true, Ordering::SeqCst);
     }
+    /// Arm: `Store::query` now returns `Err`.
     pub(crate) fn fail_query(&self) {
         self.fail_query.store(true, Ordering::SeqCst);
     }

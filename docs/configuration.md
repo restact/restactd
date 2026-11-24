@@ -38,7 +38,7 @@ advertised in discovery.
 unless `RESTACT_PG_ALLOW_PLAINTEXT=1` (the loopback/dev opt-out — a throwaway `postgres:16`
 has no TLS). Use `sslmode=verify-full` (with a CA) for MITM protection in production.
 
-Every connection the host opens runs at `READ COMMITTED`, whatever the database or role defaults to; the per-owner operation cap relies on it.
+Every connection the host opens runs at `READ COMMITTED`, whatever the database or role defaults to; the per-owner operation cap and the per-owner schedule and subscription caps rely on it.
 
 **Clocks.** Nodes need NTP, each within 60 seconds of the database's clock. The webhook replay guard ages identities (retention, claim lapse, prune) by the database's clock; each node checks a delivery's timestamp against its own clock.
 

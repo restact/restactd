@@ -248,9 +248,7 @@ async fn pg_reg_cap_a_delete_frees_capacity() {
     }
 }
 
-/// The create takes the owner's advisory lock before it counts: while a peer holds it, the create waits, and
-/// once the peer commits the row that fills the cap, the create is refused. Without the lock the create would
-/// count at once, see room, and insert beside the peer's row.
+/// The create waits on a peer's held owner lock, then counts the row the peer committed and is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_reg_cap_a_create_waits_on_a_held_owner_lock_and_counts_after_it() {
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
