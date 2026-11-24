@@ -2101,4 +2101,340 @@ mod tests {
         assert_eq!(def, "items/{id}", "resolve_def reports the definition pattern");
         assert!(r.resolve("elsewhere", "run").is_none());
     }
+
+    /// The indexed registry against an oracle that scans the entries in write order exactly as a linear
+    /// registry would: one `Vec`, a per-level most-specific pick, a scan for every exact key and sha.
+    mod differential {
+        use super::*;
+
+        struct Lcg(u64);
+
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+        }
+
+        const LITS: [&str; 3] = ["a", "b", "c"];
+        const VERBS: [&str; 3] = ["get", "run", "list"];
+        const SHAS: [&str; 5] = ["s0", "s1", "s2", "s3", "s4"];
+
+        #[derive(Clone)]
+        struct OEntry {
+            path: Vec<Seg>,
+            verb: String,
+            id: String,
+            sha: String,
+            native: bool,
+            fenced: bool,
+            stamp: u64,
+        }
+
+        #[derive(Default)]
+        struct Oracle {
+            entries: Vec<OEntry>,
+            tombs: Vec<(Vec<Seg>, String, u64)>,
+            seq: u64,
+            reconciling: bool,
+        }
+
+        fn matches(pattern: &[Seg], concrete: &[&str]) -> bool {
+            pattern.len() == concrete.len()
+                && pattern.iter().zip(concrete).all(|(p, c)| match p {
+                    Seg::Lit(l) => l == c,
+                    Seg::Wild => true,
+                })
+        }
+
+        fn lit_flags(p: &[Seg]) -> Vec<bool> {
+            p.iter().map(|s| matches!(s, Seg::Lit(_))).collect()
+        }
+
+        impl Oracle {
+            fn unreferenced(&self, mut shas: Vec<String>) -> Vec<String> {
+                shas.sort();
+                shas.dedup();
+                shas.retain(|s| !self.entries.iter().any(|e| !e.native && &e.sha == s));
+                shas
+            }
+
+            fn take_where(&mut self, pred: impl Fn(&OEntry) -> bool) -> (bool, Vec<String>) {
+                let shas: Vec<String> = self.entries.iter().filter(|e| pred(e)).map(|e| e.sha.clone()).collect();
+                self.entries.retain(|e| !pred(e));
+                (!shas.is_empty(), shas)
+            }
+
+            fn insert(&mut self, floor: Option<u64>, e: OEntry) -> Vec<String> {
+                let same = |x: &OEntry| x.verb == e.verb && x.path == e.path;
+                if let Some(floor) = floor {
+                    if self.entries.iter().any(|x| same(x) && x.native == e.native && x.stamp > floor) {
+                        return Vec::new();
+                    }
+                    if !e.native && self.tombs.iter().any(|t| t.1 == e.verb && t.0 == e.path && t.2 > floor) {
+                        return Vec::new();
+                    }
+                } else if !e.native {
+                    self.tombs.retain(|t| !(t.1 == e.verb && t.0 == e.path));
+                }
+                let (_, mut replaced) = self.take_where(|x| same(x) && x.native == e.native);
+                if e.native {
+                    replaced.clear();
+                }
+                self.seq += 1;
+                self.entries.push(OEntry { stamp: self.seq, ..e });
+                self.unreferenced(replaced)
+            }
+
+            fn remove(&mut self, path: &[Seg], verb: &str) -> (bool, Vec<String>) {
+                let (removed, shas) = self.take_where(|e| e.verb == verb && e.path == path && !e.native);
+                self.seq += 1;
+                if self.reconciling {
+                    self.tombs.push((path.to_vec(), verb.to_string(), self.seq));
+                }
+                (removed, self.unreferenced(shas))
+            }
+
+            fn remove_unless_newer(&mut self, path: &[Seg], verb: &str, floor: u64) -> (bool, Vec<String>) {
+                let (removed, shas) = self.take_where(|e| e.verb == verb && e.path == path && !e.native && e.stamp <= floor);
+                (removed, self.unreferenced(shas))
+            }
+
+            fn best(&self, anc: &[&str], verb: &str) -> Option<&OEntry> {
+                self.entries
+                    .iter()
+                    .filter(|e| e.verb == verb)
+                    .filter(|e| matches(&e.path, anc))
+                    .max_by_key(|e| (lit_flags(&e.path), usize::from(!e.native)))
+            }
+
+            fn resolve(&self, concrete: &[&str], verb: &str) -> Option<&OEntry> {
+                (0..=concrete.len()).rev().find_map(|n| self.best(&concrete[..n], verb))
+            }
+
+            fn exact(&self, path: &[Seg], verb: &str, native: bool) -> Option<&OEntry> {
+                self.entries.iter().find(|e| e.verb == verb && e.path == path && e.native == native)
+            }
+        }
+
+        fn id_of(dv: &Option<Arc<DeployedVerb>>) -> Option<String> {
+            dv.as_ref().map(|d| d.description.clone().unwrap())
+        }
+
+        struct Ctx {
+            seed: u64,
+            reg: usize,
+            op: usize,
+            log: Vec<String>,
+        }
+
+        impl Ctx {
+            fn check<T: PartialEq + std::fmt::Debug>(&self, what: &str, at: &str, got: T, want: T) {
+                if got != want {
+                    panic!(
+                        "differential mismatch: {what} at {at:?}\n  indexed: {got:?}\n  oracle:  {want:?}\n  seed {} registry {} op {}\n  ops so far:\n    {}",
+                        self.seed,
+                        self.reg,
+                        self.op,
+                        self.log.join("\n    ")
+                    );
+                }
+            }
+        }
+
+        fn pattern_text(rng: &mut Lcg) -> String {
+            let depth = [0, 1, 1, 2, 2, 3, 3, 4][rng.below(8)];
+            let segs: Vec<String> = (0..depth)
+                .map(|_| match rng.below(5) {
+                    0 => "{id}".to_string(),
+                    1 => "{x}".to_string(),
+                    n => LITS[n % 3].to_string(),
+                })
+                .collect();
+            segs.join("/")
+        }
+
+        fn concrete_text(rng: &mut Lcg) -> String {
+            let depth = rng.below(6);
+            let segs: Vec<&str> = (0..depth).map(|_| ["a", "b", "c", "z"][rng.below(4)]).collect();
+            segs.join("/")
+        }
+
+        fn compare_state(ctx: &Ctx, reg: &Registry, o: &Oracle, rng: &mut Lcg) {
+            ctx.check("mark", "", reg.mark(), o.seq);
+            for _ in 0..8 {
+                let path = concrete_text(rng);
+                let concrete = split_segments(&path);
+                let verb = VERBS[rng.below(3)];
+                let want = o.resolve(&concrete, verb);
+                ctx.check("resolve", &path, id_of(&reg.resolve(&path, verb)), want.map(|e| e.id.clone()));
+                ctx.check(
+                    "resolve_def",
+                    &path,
+                    reg.resolve_def(&path, verb).map(|(d, p)| (d.description.clone().unwrap(), p)),
+                    want.map(|e| (e.id.clone(), render_path(&e.path))),
+                );
+                ctx.check(
+                    "resolve_def_route",
+                    &path,
+                    reg.resolve_def_route(&path, verb).map(|(d, p, r)| (d.description.clone().unwrap(), p, r)),
+                    want.map(|e| (e.id.clone(), render_path(&e.path), render_route(&e.path, &e.verb))),
+                );
+                ctx.check(
+                    "info",
+                    &path,
+                    reg.info(&path, verb).map(|i| (i.route, i.description.unwrap())),
+                    want.map(|e| (render_route(&e.path, &e.verb), e.id.clone())),
+                );
+            }
+            // Exact lookups over every spelling the registry could hold, found or not.
+            for _ in 0..8 {
+                let text = pattern_text(rng);
+                let pat = parse_pattern(&text);
+                let verb = VERBS[rng.below(3)];
+                let sha = SHAS[rng.below(5)];
+                let up = o.exact(&pat, verb, false);
+                ctx.check(
+                    "resolve_exact",
+                    &text,
+                    id_of(&reg.resolve_exact(&text, verb)),
+                    up.or_else(|| o.exact(&pat, verb, true)).map(|e| e.id.clone()),
+                );
+                ctx.check(
+                    "uploaded_sha",
+                    &text,
+                    reg.uploaded_sha(&text, verb),
+                    up.filter(|e| !e.fenced).map(|e| e.sha.clone()),
+                );
+                ctx.check(
+                    "is_fenced_at",
+                    &text,
+                    reg.is_fenced_at(&text, verb, sha),
+                    up.is_some_and(|e| e.fenced && e.sha == sha),
+                );
+                ctx.check("exists_exact_uploaded", &text, reg.exists_exact_uploaded(&text, verb), up.is_some());
+            }
+            // Discovery order: by route, ties (an upload beside a native default) in write order.
+            let mut want: Vec<(String, String)> =
+                o.entries.iter().map(|e| (render_route(&e.path, &e.verb), e.id.clone())).collect();
+            want.sort_by(|a, b| a.0.cmp(&b.0));
+            let got: Vec<(String, String)> = reg.descriptors().into_iter().map(|d| (d.route, d.description.unwrap())).collect();
+            ctx.check("descriptors", "", got, want);
+            let path = concrete_text(rng);
+            let concrete = split_segments(&path);
+            let mut names: Vec<String> = o
+                .entries
+                .iter()
+                .filter(|e| e.path.len() <= concrete.len() && matches(&e.path, &concrete[..e.path.len()]))
+                .map(|e| e.verb.clone())
+                .collect();
+            names.sort();
+            names.dedup();
+            ctx.check("resolvable_verbs", &path, reg.resolvable_verbs(&path), names);
+            let verb = VERBS[rng.below(3)];
+            let routes: Vec<String> = o
+                .entries
+                .iter()
+                .filter(|e| e.verb == verb && !e.native && e.path.len() <= concrete.len() && matches(&e.path, &concrete[..e.path.len()]))
+                .map(|e| render_route(&e.path, &e.verb))
+                .collect();
+            ctx.check("matching_routes", &path, reg.matching_routes(&path, verb), routes);
+        }
+
+        fn run_registry(seed: u64, reg_no: usize, ops: usize) {
+            let mut rng = Lcg(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ reg_no as u64);
+            let reg = Registry::new();
+            let mut o = Oracle::default();
+            let mut ctx = Ctx { seed, reg: reg_no, op: 0, log: Vec::new() };
+            let mut guard: Option<(std::sync::MutexGuard<'_, ()>, u64)> = None;
+            let mut next_id = 0u32;
+            for op in 0..ops {
+                ctx.op = op;
+                let text = pattern_text(&mut rng);
+                let pat = parse_pattern(&text);
+                let verb = VERBS[rng.below(3)];
+                let sha = SHAS[rng.below(5)];
+                let mut mk = |native: bool, rng: &mut Lcg| {
+                    next_id += 1;
+                    let fenced = !native && rng.below(5) == 0;
+                    let id = format!("v{next_id}");
+                    let base = if native { dv_native(VerbKind::Action) } else { dv(VerbKind::Action) };
+                    let d = DeployedVerb {
+                        sha256: sha.to_string(),
+                        description: Some(id.clone()),
+                        code_fault: fenced.then_some(CodeFault::Missing),
+                        ..base
+                    };
+                    let e = OEntry { path: pat.clone(), verb: verb.to_string(), id, sha: sha.to_string(), native, fenced, stamp: 0 };
+                    (d, e)
+                };
+                match rng.below(13) {
+                    0..=3 => {
+                        let (d, e) = mk(false, &mut rng);
+                        ctx.log.push(format!("insert upload {text:?}:{verb} {} sha {sha} fenced {}", e.id, e.fenced));
+                        ctx.check("insert returns", &text, reg.insert(&text, verb, d), o.insert(None, e));
+                    }
+                    4 | 5 => {
+                        let (d, e) = mk(true, &mut rng);
+                        ctx.log.push(format!("insert native {text:?}:{verb} {}", e.id));
+                        ctx.check("insert returns", &text, reg.insert(&text, verb, d), o.insert(None, e));
+                    }
+                    6 | 7 => {
+                        ctx.log.push(format!("remove {text:?}:{verb}"));
+                        ctx.check("remove_exact_gone", &text, reg.remove_exact_gone(&text, verb), o.remove(&pat, verb));
+                    }
+                    8 => {
+                        let floor = rng.below(o.seq as usize + 1) as u64;
+                        ctx.log.push(format!("remove_unless_newer {text:?}:{verb} floor {floor}"));
+                        ctx.check(
+                            "remove_exact_unless_newer_gone",
+                            &text,
+                            reg.remove_exact_unless_newer_gone(&text, verb, floor),
+                            o.remove_unless_newer(&pat, verb, floor),
+                        );
+                    }
+                    9 => {
+                        if guard.is_none() {
+                            ctx.log.push("begin_reconcile".into());
+                            let g = reg.begin_reconcile();
+                            o.tombs.retain(|t| t.2 > g.1);
+                            o.reconciling = true;
+                            guard = Some(g);
+                        } else {
+                            ctx.log.push("end_reconcile".into());
+                            guard = None;
+                            o.reconciling = false;
+                        }
+                    }
+                    10 | 11 => {
+                        let floor = guard.as_ref().map_or_else(|| rng.below(o.seq as usize + 1) as u64, |g| g.1);
+                        let native = rng.below(3) == 0;
+                        let (d, e) = mk(native, &mut rng);
+                        ctx.log.push(format!("insert under floor {floor} native {native} {text:?}:{verb} {} sha {sha}", e.id));
+                        let got = reg.with_floor(floor, || reg.insert(&text, verb, d));
+                        ctx.check("insert under floor returns", &text, got, o.insert(Some(floor), e));
+                    }
+                    _ => {
+                        if rng.below(8) == 0 {
+                            ctx.log.push("clear".into());
+                            reg.clear();
+                            o.entries.clear();
+                        }
+                    }
+                }
+                compare_state(&ctx, &reg, &o, &mut rng);
+            }
+        }
+
+        #[test]
+        fn the_indexed_registry_answers_as_a_scan_of_the_entries_does() {
+            const SEED: u64 = 0x1787;
+            for reg_no in 0..80 {
+                run_registry(SEED, reg_no, 150);
+            }
+        }
+    }
 }
