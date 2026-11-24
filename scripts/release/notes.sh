@@ -9,6 +9,7 @@
 #
 # Writes the Release body (Markdown) to stdout: the CHANGELOG section of the tree this script lives in
 # (`## [X.Y.Z]` for a final tag, `## [Unreleased]` for a candidate), the download names, the
+# compatibility baseline (spec revision from release/protocol-revision, WIT package and digest from wit/), the
 # verification lines, the full runner hashes (--runner-sums is the js/py runners' SHA256SUMS,
 # --wasm-runner-sums the WebAssembly pair's, whose own sha256 is the single pin for the pair) and, when given, the
 # image digests. Every input is validated before it is spliced into the text. Failure: exit 1 with
@@ -94,6 +95,22 @@ if [ "$DISPATCH" = 1 ]; then
 fi
 printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-empty [$SECTION] section"
 
+# The compatibility baseline: what this release was built and checked against. Every input is committed in the tree.
+REV_FILE="$ROOT/release/protocol-revision"
+[ -f "$REV_FILE" ] || die "release/protocol-revision does not exist"
+[ "$(awk 'END { print NR }' "$REV_FILE")" = 1 ] || die "release/protocol-revision must be exactly one line"
+PROTO_REV="$(head -n 1 "$REV_FILE")"
+[[ "$PROTO_REV" =~ ^[0-9a-f]{40}$ ]] || die "release/protocol-revision is not a 40-character lowercase hex commit"
+WIT_PKG="$(awk '/^package [^ ]+;[ \t]*$/ { sub(/^package /, ""); sub(/;[ \t]*$/, ""); print; exit }' "$ROOT/wit/world.wit" 2>/dev/null)"
+[[ "$WIT_PKG" =~ ^[a-z][a-z0-9-]*:[a-z][a-z0-9-]*@${NUM}\.${NUM}\.${NUM}$ ]] || die "wit/world.wit has no package line of the form namespace:name@X.Y.Z;"
+# The digest is the sha256 of the `sha256sum *.wit` listing, in C-locale name order, so two releases that share it ship the same package.
+[ -z "$(find "$ROOT/wit" -mindepth 2 -name '*.wit' -print -quit)" ] || die "wit/ has a .wit file below the top level, which the digest does not cover"
+if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi
+WIT_LISTING="$(cd "$ROOT/wit" && "${SHA[@]}" -- *.wit 2>/dev/null)" && [ -n "$WIT_LISTING" ] || die "wit/ has no .wit files to digest"
+WIT_DIGEST="$(printf '%s\n' "$WIT_LISTING" | "${SHA[@]}")"
+WIT_DIGEST="${WIT_DIGEST%% *}"
+if [ "$PRE" = 1 ]; then WIT_STATUS="not frozen; this release candidate may still change it."; else WIT_STATUS="frozen from this release."; fi
+
 TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin"
 {
   if [ "$PRE" = 1 ]; then
@@ -123,6 +140,12 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   else
     printf 'Only the `restactd-full` archives carry PostgreSQL support.\n\n'
   fi
+  printf '## Compatibility baseline\n\n'
+  printf 'Protocol revision: stackumi/restact@%s\n' "$PROTO_REV"
+  printf 'WIT package: %s\n' "$WIT_PKG"
+  printf 'WIT digest: sha256:%s\n' "$WIT_DIGEST"
+  printf 'Conformance: restact-conformance %s\n' "$VERSION"
+  printf 'WIT status: %s\n\n' "$WIT_STATUS"
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
   printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners\n' "$REPO"
   if [ "$HAVE_SLIM" = 1 ]; then
