@@ -69,17 +69,17 @@ Every release names what it implements, in a `## Compatibility baseline` section
 - WIT status: <see below>
 ```
 
-- The protocol revision is the commit of the [specification repository](https://github.com/stackumi/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that the conformance suite passes against it.
-- The WIT package is the `package` line of the files under `wit/`.
-- The WIT digest is the SHA-256 of this listing: one line `<sha256 of the file>  <file name>` for each `wit/*.wit` file, sorted by file name in the C locale, exactly as `sha256sum` prints it. It covers the files byte for byte, comments included, so two releases with the same digest ship the same package. Compute it by hand with `(cd wit && LC_ALL=C sha256sum *.wit) | sha256sum`.
+- The protocol revision is the commit of the [specification repository](https://github.com/stackumi/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that restactd implements the drafts at that commit. Before tagging, compare the file with `git -C ../restact rev-parse origin/main`, where `../restact` is the specification checkout beside this one. If they differ, update the file in the bump pull request or say in it why not.
+- The WIT package is the `package` line of `wit/world.wit`.
+- The WIT digest is the SHA-256 of this listing: one line `<sha256 of the file>  <file name>` for each `wit/*.wit` file, sorted by file name in the C locale, exactly as `sha256sum` prints it. It covers the files byte for byte, comments included, so two releases with the same digest ship the same package. Compute it by hand with `(cd wit && export LC_ALL=C && sha256sum *.wit) | sha256sum`.
 - The conformance version is the workspace version, the same as the tag. The runner is the `restact-conformance-vX.Y.Z-<target>.tar.gz` archive in the release, and its fixtures travel with it under `share/restact-conformance/fixtures/`. What the suite covers, and what it does not, is on the [Conformance suite](../reference/conformance.md#what-the-suite-covers) page.
-- The WIT status line is `frozen from this release` for a tag with no `-rc`, and `not frozen; this release candidate may still change it` for a candidate.
+- The status line is `- WIT status: frozen.` for a final tag, and `- WIT status: not frozen; it may still change before the final release.` for a prerelease tag. If a maintainer declares an earlier freeze, edit the status line of later release-candidate notes by hand.
 
 ## Release candidates and the freeze
 
 A public release candidate does not freeze the WIT package. The package `rest-act:plugin@0.1.0` freezes at the first tag that has no `-rc` suffix, or earlier if a maintainer declares it. Until then a change to anything under `wit/` still needs a maintainer's approval, and a candidate's release notes say the package may still change. A verb compiled against a candidate has no promise of linking on the final release unless the two notes carry the same WIT digest.
 
-At that first final tag, and not at a candidate, record the adoption date with the other freeze steps (the byte gate on `world.wit` and the post-adoption wording), and check that the digest in its notes is the one the freeze recorded.
+At that first final tag, and not at a candidate, do the freeze steps: fill in the adoption date, run the freeze-lock step, and switch the docs to the post-adoption wording. Record the WIT digest from that tag's notes next to the adoption date.
 
 ## Local dry runs
 

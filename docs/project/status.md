@@ -1,10 +1,10 @@
 # Status and roadmap
 
-restactd is pre-1.0 software. The WIT contract that compiled verbs depend on freezes at outside adoption, the first release that is not a release candidate or earlier if the maintainer declares it; until then it changes rarely and only with the maintainer's approval. The HTTP surface and the optional features are still moving.
+restactd is pre-1.0 software. The WIT contract that compiled verbs depend on freezes at outside adoption, the first release that is not a release candidate or earlier if a maintainer declares it; until then it changes rarely and only with a maintainer's approval. The HTTP surface and the optional features are still moving.
 
 ## What freezes at release
 
-- The WIT package `rest-act:plugin@0.1.0`. After the freeze (the first release that is not a release candidate, or earlier if the maintainer declares it) its declarations do not change, and new capabilities are added beside it, so a verb compiled then keeps linking. Before that, a change needs the maintainer's approval. See [WIT interfaces](../reference/wit.md#stability).
+- The WIT package `rest-act:plugin@0.1.0`. After the freeze (the first release that is not a release candidate, or earlier if a maintainer declares it) its declarations do not change, and new capabilities are added beside it, so a verb compiled then keeps linking. Before that, a change needs a maintainer's approval. See [WIT interfaces](../reference/wit.md#stability).
 
 See also [Stability and versioning](stability.md), [Limits, and when not to use restactd](limits.md) and the [Glossary](../reference/glossary.md).
 

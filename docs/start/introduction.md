@@ -55,7 +55,7 @@ All three run under the same limits and reach the same capabilities. [Language t
 
 ## Project status
 
-restactd is pre-1.0, and its HTTP surface may still change. The WebAssembly interface `rest-act:plugin@0.1.0` freezes at the first release that is not a release candidate. After that it only grows, so verbs you compile keep linking. A release candidate does not freeze it, and its release notes say whether the interface may still change.
+restactd is pre-1.0, and its HTTP surface may still change. The WebAssembly interface `rest-act:plugin@0.1.0` freezes at the first release that is not a release candidate, or earlier if a maintainer declares it. After that it only grows, so verbs you compile keep linking. A release candidate does not freeze it, and its release notes say the interface may still change.
 
 The protocol itself is a draft, kept in the [stackumi/restact](https://github.com/stackumi/restact) repository along with the conceptual model and the registries. restactd is one implementation of it. The draft is written as an Internet-Draft and not yet submitted to the IETF.
 
