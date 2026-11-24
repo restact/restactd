@@ -756,7 +756,7 @@ jobs:
         # `nul_863_` is the U+0000 refusal tests (restactd#863): every write surface on Mem, Fs and PostgreSQL.
         # `nul_937_` is the read-side U+0000 tests (restactd#937): `filter=`, native/verb `query` and the exchange `subject_token` answer as on Mem and Fs.
         # `pg_sf_` is the store-read-fault tests (restactd#1082): a FaultStore over PgStore, so the deploy gate and the bound snapshot answer 503, not absent.
-        # `pg::shared::tests::pg_` is the shared operations table, e.g. a cancelled op's error shape (restactd#1025).
+        # `pg::shared::tests::pg_` is the shared operations and idempotency tables, e.g. a cancelled op's error shape (restactd#1025).
         # `pg_vcr_` is the two-node create-only / policy-write cells (restactd#204): each node re-reads the route under the cluster verb lock.
         # `the_store_lists_routes` is `Store::deployment_routes` (prefix + verb route listing) on each store (restactd#1167).
         # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
