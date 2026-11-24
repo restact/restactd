@@ -202,33 +202,46 @@ impl SharedState for PgSharedState {
         let owner = ck_owner(ck).to_string();
         let now = crate::store::now_unix() as i64;
         let outcome: io::Result<IdemOutcome> = self.backend.block(async move {
-            // ONE round-trip claim-or-read (review 4A-M4): the CTE atomically
-            // INSERTs … ON CONFLICT DO NOTHING; the outer SELECT reports whether we won
-            // (`inserted`) and the row's current state either way, so a conflict (the
-            // contended double-submit path) costs one statement, not two.
-            let row: Option<(bool, String, Option<Vec<u8>>)> = sqlx::query_as(
-                "WITH ins AS ( \
-                     INSERT INTO idempotency (ck, state, owner, created_at) \
-                     VALUES ($1, 'pending', $2, $3) ON CONFLICT (ck) DO NOTHING RETURNING 1 \
-                 ) \
-                 SELECT EXISTS (SELECT 1 FROM ins) AS inserted, i.state, i.result \
-                 FROM idempotency i WHERE i.ck = $1",
-            )
-            .bind(&ck_s)
-            .bind(&owner)
-            .bind(now)
-            .fetch_optional(&pool)
-            .await
-            .map_err(to_io)?;
-            Ok(match row {
-                Some((true, _, _)) => IdemOutcome::Claimed,
-                Some((false, state, result)) if state == "done" => {
-                    IdemOutcome::Replay(result.unwrap_or_default())
+            // Only a proven insert grants the claim. `inserted` is read from the CTE, which is the only
+            // place that sees this statement's own insert; the row subqueries run on the statement's
+            // snapshot, so they miss both that insert and a conflicting one another node committed after
+            // the snapshot was taken (the insert waited on it, then did nothing). A missed row therefore
+            // is not an absent one: it is read again in a new statement, which takes a fresh snapshot.
+            for _ in 0..3 {
+                let (inserted, state, result): (bool, Option<String>, Option<Vec<u8>>) = sqlx::query_as(
+                    "WITH ins AS ( \
+                         INSERT INTO idempotency (ck, state, owner, created_at) \
+                         VALUES ($1, 'pending', $2, $3) ON CONFLICT (ck) DO NOTHING RETURNING 1 \
+                     ) \
+                     SELECT EXISTS (SELECT 1 FROM ins), \
+                            (SELECT i.state FROM idempotency i WHERE i.ck = $1), \
+                            (SELECT i.result FROM idempotency i WHERE i.ck = $1)",
+                )
+                .bind(&ck_s)
+                .bind(&owner)
+                .bind(now)
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)?;
+                if inserted {
+                    return Ok(IdemOutcome::Claimed);
                 }
-                Some((false, _, _)) => IdemOutcome::InProgress,
-                // The row vanished (a racing release in the same instant) — fresh claim.
-                None => IdemOutcome::Claimed,
-            })
+                let seen = match state {
+                    Some(state) => Some((state, result)),
+                    None => sqlx::query_as::<_, (String, Option<Vec<u8>>)>("SELECT state, result FROM idempotency WHERE ck = $1")
+                        .bind(&ck_s)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(to_io)?,
+                };
+                match seen {
+                    Some((state, result)) if state == "done" => return Ok(IdemOutcome::Replay(result.unwrap_or_default())),
+                    Some(_) => return Ok(IdemOutcome::InProgress),
+                    // A release or the prune removed the row between the two statements; claim again.
+                    None => {}
+                }
+            }
+            Ok(IdemOutcome::InProgress)
         });
         outcome.unwrap_or_else(|e| {
             // Fail CLOSED (review SEC-H3): a DB error must NOT silently grant the claim —
