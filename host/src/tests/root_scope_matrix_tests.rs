@@ -397,3 +397,104 @@ async fn root_scope_operator_is_never_conferred_by_the_public_or_owner_matcher()
     }
     assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
 }
+
+fn seed_owned(st: &Arc<AppState>, route: &str, owner: &str, src: &str) {
+    st.exec
+        .deploy_source(
+            route,
+            src.as_bytes(),
+            crate::wasm_exec::DeployOptions {
+                http: None,
+                kind: crate::wasm_exec::VerbKind::Function,
+                limits: crate::wasm_exec::Limits::default(),
+                allowed_calls: Default::default(),
+                source_media_type: "text/javascript".to_string(),
+                policy: crate::policy::Policy::owner_only(owner),
+                grant_compose: false,
+                grant_data: true,
+                grant_event: true,
+                grant_llm: false,
+                produces: None,
+                description: None,
+                requires: Vec::new(),
+                schemas: Default::default(),
+                runs_as_owner: false,
+                invoker_grant: false,
+                paused: false,
+                deployed_by: Some(owner.to_string()),
+                stamp: Default::default(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("seed '{route}': {e}"));
+}
+
+/// Passing the root-scope gate is not enough to replace a root verb another principal owns:
+/// the operator also needs the verb's own `write` action, which an owner-only policy withholds.
+/// The operator's DELETE is the one cleanup that skips it.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_operator_still_needs_write_on_a_verb_another_principal_owns() {
+    if !have_runner() {
+        return;
+    }
+    let mut fails = Vec::new();
+    for (binding, bname) in BINDINGS {
+        let st = build(fresh_stores().remove(0).1, binding, Auth::On(Some(&["sub:ops"])));
+        let ops = token("ops");
+        for (route, enc) in ROUTES {
+            seed_owned(&st, route, "carol", SRC);
+            let got = run(&st, Op::Replace, enc, Some(&ops)).await;
+            // A leading wildcard under a coupled mode is the binding gate's `409`, which also
+            // refuses the operator; the unbound root and `implicit` reach the verb's own policy.
+            let want = if route.starts_with("{id}") && !matches!(binding, ObjectBinding::Implicit) { Want::Exact(409, "object-binding") } else { REFUSED };
+            if !check(got.clone(), want) {
+                fails.push(format!("{bname} {route} operator replace of carol's verb: got {got:?}, want {want:?}"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// The root-scope refusal of a rollback does not depend on what the history holds: a stale
+/// expected-echo (the source digest names no recorded entry) is `403`, not the `409` a caller
+/// who cleared the gate gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_rollback_refusal_ignores_a_stale_expected_echo() {
+    if !have_runner() {
+        return;
+    }
+    let stale = r#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","sourceSha256":"1111111111111111111111111111111111111111111111111111111111111111","sourceMediaType":"text/javascript"}"#;
+    for (binding, bname) in BINDINGS {
+        let st = seeded(fresh_stores().remove(0).1, binding, Auth::On(Some(&["sub:ops"]))).await;
+        for (route, enc) in ROUTES {
+            let router = || crate::grants::test_router(&st);
+            let carol = rq(router(), "POST", &format!("/v1/{enc}/rollback"), Some(&token("carol")), &[], Some("application/json"), stale).await;
+            assert_eq!((carol.status.as_u16(), carol.json["restact_code"].as_str().unwrap_or("")), (403, "forbidden"), "{bname} {route}: non-operator, stale echo");
+            let ops = rq(router(), "POST", &format!("/v1/{enc}/rollback"), Some(&token("ops")), &[], Some("application/json"), stale).await;
+            assert_ne!(ops.status.as_u16(), 403, "{bname} {route}: the operator clears the gate: {}", ops.text);
+        }
+    }
+}
+
+/// The operator removes a root verb another principal deployed, in every mode and on every
+/// route, skipping the verb's own write check: the only cleanup of a planted root verb.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_operator_can_delete_a_root_verb_another_principal_owns() {
+    if !have_runner() {
+        return;
+    }
+    let mut fails = Vec::new();
+    for (binding, bname) in BINDINGS {
+        for (route, enc) in ROUTES {
+            let st = build(fresh_stores().remove(0).1, binding, Auth::On(Some(&["sub:ops"])));
+            seed_owned(&st, route, "carol", SRC);
+            let got = rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&token("ops")), &[], None, "").await;
+            if got.status.as_u16() != 204 {
+                fails.push(format!("{bname} {route}: operator DELETE of carol's verb: got {} {}", got.status, got.text));
+            }
+            if st.exec.verb_policy(route).is_some() {
+                fails.push(format!("{bname} {route}: the verb is still registered after the operator's DELETE"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}

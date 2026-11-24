@@ -4086,7 +4086,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
                 r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -5665,6 +5665,47 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     } else {
         for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
             r.skip(id, "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
+        }
+    }
+    // Core "Verbs at Root Scope": with authentication configured, only an operator may define, replace or
+    // roll back a verb at the unbound root or a leading-wildcard route. The caller is alice, an ordinary
+    // credential. A refusal is `403` ahead of any object-binding answer, so a non-operator learns nothing
+    // of the binding mode, and it registers nothing.
+    r.run("AUTHZ/ROOT-SCOPE-DEFINE-403", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        for route in [":confrootd", "%7Bid%7D:confrootd", "%7Bid%7D/x:confrootd"] {
+            let refused = c.send("POST", &format!("/v1/modules?verb={route}&kind=action"), &aw, Some(&demo))?;
+            status(&refused, 403).map_err(|e| format!("an ordinary credential defining '{route}': {e}"))?;
+        }
+        // Nothing was defined: the route does not resolve for anyone.
+        status(&c.send("GET", "/v1/:confrootd/meta", &[("authorization", ah.as_str())], None)?, 404)
+    });
+    match std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|s| !s.is_empty()) {
+        None => r.skip("AUTHZ/ROOT-SCOPE-REPLACE-403", "RESTACT_TOKEN_OPERATOR not set: no existing root verb to replace"),
+        Some(op) => {
+            let oh = format!("Bearer {op}");
+            r.run("AUTHZ/ROOT-SCOPE-REPLACE-403", Must, |c| {
+                let demo = fixture("RESTACT_FIX_DEMO")?;
+                let ow = [("authorization", oh.as_str()), ("content-type", "application/wasm")];
+                let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
+                let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+                let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+                // The operator's verb is writable by everyone, so a refusal below is the root-scope rule
+                // and not the verb's own write policy.
+                let dep = c.send("POST", "/v1/modules?verb=:confrootr&kind=action", &ow, Some(&demo))?;
+                if dep.status != 201 {
+                    return Err(format!("{UNAVAILABLE}the operator credential could not define ':confrootr' (got {})", dep.status));
+                }
+                status(&c.send("PUT", "/v1/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?, 204)?;
+                let put = c.send("PUT", "/v1/:confrootr/code", &aw, Some(&demo))?;
+                status(&put, 403).map_err(|e| format!("an ordinary credential replacing the code of a root verb: {e}"))?;
+                let target = br#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+                let back = c.send("POST", "/v1/:confrootr/rollback", &aj, Some(target))?;
+                status(&back, 403).map_err(|e| format!("an ordinary credential rolling back a root verb: {e}"))?;
+                let run = c.send("POST", "/v1/:confrootr", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
+                status(&run, 200).and_then(|_| contains(&run.body, "mine"))
+            });
         }
     }
     // Coupled binding modes: a stranger may not define a verb on an object another principal owns,
