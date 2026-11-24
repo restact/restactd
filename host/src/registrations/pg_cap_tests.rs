@@ -316,7 +316,6 @@ async fn pg_reg_cap_a_create_waits_on_a_held_owner_lock_and_counts_after_it() {
 /// leave the cap intact once the lock frees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owner_lock() {
-    use sqlx::Connection;
     const PROBE: std::time::Duration = std::time::Duration::from_secs(3);
     const FALLBACK: std::time::Duration = std::time::Duration::from_secs(4);
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
@@ -374,7 +373,7 @@ async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owne
             }
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("fallback runtime");
             rt.block_on(async {
-                let mut c = sqlx::PgConnection::connect(&url).await.expect("fallback connection");
+                let mut c = crate::pg::test_support::raw_connect(&url).await.expect("fallback connection");
                 sqlx::query("SELECT pg_terminate_backend($1)").bind(holder_pid).execute(&mut c).await.expect("terminate the holder");
             });
             true

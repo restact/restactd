@@ -328,7 +328,7 @@ pub(crate) async fn invoke_op(
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
-            eprintln!("execution task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
         }
     }
@@ -499,7 +499,7 @@ async fn idem_gate_in(
         Err(StartingHopError::Refused(r)) => return Err(Box::new(r.response(route))),
         Err(StartingHopError::Join(join)) => {
             // The panic text can carry store detail, so the client gets a fixed one.
-            eprintln!("idempotency claim task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "idempotency claim task failed: {join}");
             return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the idempotency claim could not be completed".to_string(), route)));
         }
     };
@@ -647,7 +647,7 @@ pub(crate) async fn invoke_action(
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
-            eprintln!("execution task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
         }
     }
@@ -985,7 +985,7 @@ fn http_run_response(
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => {
-            eprintln!("execution task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
         }
     }
@@ -1189,7 +1189,7 @@ async fn webhook_pipeline(
         Ok(r) => r,
         Err(j) => {
             // The panic text can carry internal detail, so the client gets a fixed one.
-            eprintln!("execute check failed: {j}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execute check failed: {j}");
             return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execute check could not be completed".to_string(), route)));
         }
     };
@@ -1238,8 +1238,8 @@ async fn webhook_pipeline(
         .await
     };
     let claimed = claimed.map_err(|join| {
-        // A panic is not claim capacity, so it answers as a failed check, not a retry-in-a-second refusal.
-        eprintln!("webhook claim task failed: {join}");
+        // A panic answers as a failed check, like the reference hop above, not as claim capacity.
+        tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "webhook claim task failed: {join}");
         refuse(v::unavailable("secret-unavailable"))
     })?;
     let guard = match claimed {
@@ -1383,7 +1383,7 @@ async fn continue_operation(
     .await;
     if let Err(join) = result {
         // The panic text can carry store detail, and the operation record is readable by the caller.
-        eprintln!("asynchronous operation task failed: {join}");
+        tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "asynchronous operation task failed: {join}");
         let outcome = Err(problem_value(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), &route));
         let permit = st.claim_limiter.finish().await;
         let _ = hop_holding(permit, move || st.shared.op_settle(&id, outcome)).await;
@@ -1440,7 +1440,7 @@ pub(crate) async fn start_async(
         Ok((resp, _adm)) => resp,
         Err(join) => {
             // The claim's guard went down with the closure and released itself.
-            eprintln!("asynchronous start task failed: {join}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "asynchronous start task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the asynchronous start could not be completed".to_string(), route)
         }
     }
