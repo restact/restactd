@@ -23,11 +23,12 @@ LOG="$RUN_DIR/host.log"
 PASS=0
 FAIL=0
 HOST=
+OUTER_DATA=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA" ${OUTER_DATA:+"$OUTER_DATA"}; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -103,7 +104,8 @@ stop_host
 # The restart must also hold when the registry is restored by an isolation worker, so the cell runs in
 # both roles; the second pass uses its own data dir so it restores only what it deployed.
 registry_restart_cell() {
-  local label="$1" saved="$DATA"
+  local label="$1"
+  OUTER_DATA="$DATA"
   say "Several deployments restart as they were ($label): replace at one key, a wildcard beside a literal, discovery order"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-persist-reg.XXXXXX")"
   # One registry key is deployed twice (the later upload wins), a wildcard route sits beside a literal one,
@@ -129,7 +131,7 @@ registry_restart_cell() {
   AFTER_REG="$(reg_state | tr '\n' ' ')"; AFTER_REG="${AFTER_REG% }"
   [ "$AFTER_REG" = "$BEFORE_REG" ] && ok "after the restart every route resolves and lists as it did" || bad "after the restart: '$AFTER_REG' (before: '$BEFORE_REG')"
   stop_host
-  rm -rf "$DATA"; DATA="$saved"
+  rm -rf "$DATA"; DATA="$OUTER_DATA"; OUTER_DATA=
 }
 registry_restart_cell "in process"
 RESTACT_ISOLATION=process registry_restart_cell "process isolation"
