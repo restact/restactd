@@ -556,3 +556,20 @@ async fn a_caught_callee_trap_keeps_the_callers_writes() {
         }
     }
 }
+
+// ---- a stack overflow a builtin swallows still ends the call and runs no guest code ---------------------
+
+// The Promise constructor swallows the overflow; the script then writes through a call. The call ends 507
+// `memory-limit` and the write never happened, read back from the store.
+cell!(a_swallowed_stack_overflow_runs_no_write, |st, tok, be| {
+    let root = uniq("so").replace('-', "");
+    let src = format!(
+        "function invoke(i){{ function r(){{ new Promise(r); }} r(); obj.setAt('{root}/fin', 'fin', '1'); return 'resumed'; }}"
+    );
+    let route = deploy(&st, &tok, "action", "&object=allow&exec=public&wall_ms=30000", &src, "so").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::INSUFFICIENT_STORAGE, "[{be}] {}", o.text);
+    assert!(o.text.contains("memory-limit"), "[{be}] {}", o.text);
+    let l = send(&st, "GET", &format!("/v1/{root}/fin"), &tok, "application/json", Vec::new(), &[]).await;
+    assert_eq!(l.status, StatusCode::NOT_FOUND, "[{be}] the write after the swallowed overflow never happened: {}", l.text);
+});

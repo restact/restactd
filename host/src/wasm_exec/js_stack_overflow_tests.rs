@@ -18,6 +18,7 @@ const PLAIN: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } ret
 const CAUGHT: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return 'caught'; } }";
 const THEN_DEEP: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { r(0) } catch (e) {} \
     var a = []; for (var k = 0; k < 3000; k++) a = [a]; return JSON.stringify(a); }";
+const RUNNER_DETAIL: &str = "script stack limit exceeded";
 const OK: &str = "function invoke(i){ return 'fine'; }";
 
 fn runner_bytes() -> Option<Vec<u8>> {
@@ -34,8 +35,9 @@ fn who() -> Principal {
     Principal { subject: Some("alice".into()), ..Default::default() }
 }
 
-// Both executor backends, through the edge's own error mapping. Whose trap it is (the runner's or the
-// host's `StackOverflow` mapping) shows in the direct cells below, since both word the detail alike.
+// Both executor backends, through the edge's own error mapping. The two traps word their detail differently
+// (the runner's "script stack limit exceeded", the host's `StackOverflow` mapping "memory limit exceeded"), so
+// asserting the runner's detail is what shows, on each backend, that its limit bound first.
 
 #[derive(Clone, Copy, Debug)]
 enum Be {
@@ -101,7 +103,7 @@ fn overflow_answers_memory_limit_and_the_host_serves_on(src: &str, what: &str) {
         deploy(&exec, "jso:over", src);
         deploy(&exec, "jso:ok", OK);
         let (status, code, detail) = call(&exec, "jso:over").expect_err(&format!("[{be:?}] {what}: unbounded recursion cannot succeed"));
-        assert_eq!((status, code.as_str()), (507, "memory-limit"), "[{be:?}] {what}: {detail}");
+        assert_eq!((status, code.as_str(), detail.as_str()), (507, "memory-limit", RUNNER_DETAIL), "[{be:?}] {what}");
         assert_eq!(call(&exec, "jso:ok").as_deref(), Ok(&b"fine"[..]), "[{be:?}] {what}: the host keeps serving");
     }
 }
@@ -156,8 +158,7 @@ fn assert_runner_memory_limit(r: &Outcome, what: &str) {
     match r {
         Err(InvokeError::Guest { code, message }) => {
             assert_eq!(code, "memory-limit", "{what}: {message}");
-            assert!(!message.is_empty(), "{what}: the refusal says what happened");
-            assert!(!message.contains("SECRET"), "{what}: guest text in the detail: {message}");
+            assert_eq!(message, RUNNER_DETAIL, "{what}: the runner's own detail, not the host trap's");
         }
         other => panic!("{what}: expected the runner's memory-limit, got {other:?}"),
     }
@@ -216,4 +217,19 @@ fn getter_recursion_overflows_in_the_runner_before_wasmtimes_native_stack() {
 fn array_map_recursion_overflows_in_the_runner_before_wasmtimes_native_stack() {
     let Some(r) = run_under(MIB, MAP) else { return };
     assert_runner_memory_limit(&r, "[1].map recursion, default 1 MiB wasm stack");
+}
+
+// The swallowing builtin on both backends: the overflow ends the call `memory-limit` with the runner's detail.
+#[test]
+fn a_swallowed_overflow_is_memory_limit_on_both_backends() {
+    overflow_answers_memory_limit_and_the_host_serves_on(SWALLOWED, "swallowed by the Promise constructor");
+}
+
+// A C builtin with small shadow frames can still reach the embedder's native limit before the runner's: a
+// `JSON.parse` nested 8000 deep under the default 1 MiB ceiling ends in the host's `StackOverflow` mapping. The
+// answer is still `memory-limit` to a caller; this pins where it comes from, so a change in either limit shows.
+#[test]
+fn a_deep_json_parse_under_the_default_ceiling_reaches_the_hosts_trap() {
+    let Some(r) = run_under(MIB, "function invoke(i){ JSON.parse('['.repeat(8000)); return 'x'; }") else { return };
+    assert!(matches!(r, Err(InvokeError::OutOfMemory)), "expected the host's stack-overflow mapping, got {r:?}");
 }
