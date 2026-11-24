@@ -4,9 +4,9 @@ This walkthrough deploys one function once and calls it as two users who get dif
 
 You need `restactd` and `restact` on your `PATH`, as set up in [Install](../start/install.md#unpack-and-run), plus `openssl` and `curl`. `jq` is needed for one optional command. Stop any `restactd` still running from Install: this walkthrough starts its own on port 8080, in the same terminal.
 
-Work in one terminal, in one empty directory: `restactd.log` and `summary.js` land there, and the `SERVER`, `ALICE` and `BOB` variables below live in that one shell. If you opened a new shell, set `VERSION` and `TARGET` and run the `export PATH=` line from [Install](../start/install.md#unpack-and-run) again first, so `restactd` and `restact` are found.
+Work in one terminal, in the directory where you unpacked the archives: `restactd.log` and `summary.js` land there, and the `SERVER`, `ALICE` and `BOB` variables below live in that one shell. If you opened a new shell, `cd` to that directory, set `VERSION` and `TARGET` and run the `export PATH=` line from [Install](../start/install.md#unpack-and-run) again first, so `restactd` and `restact` are found.
 
-If port 8080 is taken, set `RESTACT_BIND=127.0.0.1:PORT` for `restactd` and `RESTACT_URL=http://127.0.0.1:PORT` to match, and use that port in the `curl` line below.
+If port 8080 is taken, start `restactd` with `RESTACT_BIND=127.0.0.1:PORT` and use that port in the `curl` line below and in the `export RESTACT_URL` line of step 2.
 
 ## 1. Start a server with authentication on
 
@@ -24,17 +24,18 @@ ok
 If that does not print `ok`, stop and check the port before going on: another program may hold it.
 
 ```sh
-grep -E '^(auth|javascript):' restactd.log
+grep -E '^(auth:|javascript:|REST:ACT host on)' restactd.log
 ```
 
 ```text
 auth: HS256 bearer tokens
 javascript: /…/restactd-v0.1.0-x86_64-unknown-linux-gnu/share/restactd/runners/js_runner.wasm sha256 d7e4ac383415… (pin: this release build)
+REST:ACT host on http://127.0.0.1:8080
 ```
 
-The server signs and checks tokens with `RESTACT_JWT_SECRET`, and `restactd token mint` below reads the same exported secret. The data stays in memory, so `kill $SERVER` at the end resets everything. If the `auth:` line is missing, another server already holds the port. The `javascript:` path and sha256 differ between builds.
+The server checks tokens with `RESTACT_JWT_SECRET`, and `restactd token mint` below signs them with the same exported secret. The data stays in memory, so `kill $SERVER` at the end resets everything. If the `REST:ACT host on` line is missing, this server did not start: `fatal: Address already in use` in `restactd.log` means another server holds the port and answered the `ok` above. Stop it and start again. The `javascript:` path and sha256 differ between builds.
 
-With authentication on, an anonymous caller can still read but cannot write, and a verb can be deployed only onto an object its deployer owns.
+With authentication on, an anonymous caller can still read and call public verbs but cannot write, and a verb can be deployed only onto an object its deployer owns.
 
 ## 2. Mint a token for each user
 
@@ -114,7 +115,7 @@ The URL and the code are the same, and the token is the only difference. The fun
 
 Alice reads books 2 and 3 because her token carries `staff`, not because she wrote them: a token for `alice` without `--role staff` gets the same two books as Bob. A policy that should always admit the owner lists `owner` too.
 
-The response is marked `Cache-Control: private` and `Vary: Authorization`, so a shared cache does not hand Alice's answer to Bob.
+The response is marked `Cache-Control: private, no-cache` and `Vary: Authorization`, so a shared cache does not hand Alice's answer to Bob.
 
 ## 6. The data plane agrees
 
@@ -218,9 +219,9 @@ RESTACT_TOKEN=$ALICE restact get library:summary/policy
 
 `compose` and `event` are absent because the deploy withheld them, and `networkAccess` is `none`.
 
-There is no `runsAs` member, so the verb runs as its caller. A verb deployed with `--runs-as owner` shows `"runsAs": "owner"` here and reads with its owner's permissions, not yours, so look for it before you call a verb someone else wrote.
+There is no `runsAs` member, so the verb runs as its caller and reaches only what you can. A verb deployed with `--runs-as owner` shows `"runsAs": "owner"` here and reads with its owner's permissions instead, so its answer is not bounded by yours. Check `kind` too before you call a verb someone else wrote: this one is a `function`, which cannot change data, while an `action` that runs as you can change anything you can.
 
-JavaScript and compiled components differ in how the grant is enforced. Every JavaScript verb runs inside the same runner component, and that component imports every interface the host offers. For a script, the grant is therefore a record the host keeps for each verb: it starts from what the host offers scripts, `--deny` takes interfaces away, and the host checks every call the script makes against it. A compiled component's grant is the list of interfaces it imports: the host links only those, refuses an upload that imports one it does not offer, and `--deny` can only remove from that list. Discovery shows the result either way. See [Shared properties of the script tiers](../concepts/language-tiers.md#shared-properties-of-the-script-tiers) and [The worlds](../authoring-verbs.md#the-worlds).
+JavaScript and compiled components differ in how the grant is enforced. Every JavaScript verb runs inside the same runner component, and that component imports every interface the host offers. For a script, the grant is therefore a record the host keeps for each verb: it starts from what the host offers scripts, `--deny` takes interfaces away, and the host checks every call the script makes against it. A compiled component's grant is the list of interfaces it imports: the host links only those, refuses an upload that imports one it does not offer, and `--deny` can only withhold one of them, which the host then refuses at each call. Discovery lists a script's grant after `--deny`, but a compiled component's imports as declared, so an import withheld with `--deny` still appears there. See [Shared properties of the script tiers](../concepts/language-tiers.md#shared-properties-of-the-script-tiers) and [The worlds](../authoring-verbs.md#the-worlds); [Capabilities and budgets](../concepts/capabilities-and-budgets.md) lists what each verb holds.
 
 ## 10. Clean up
 
@@ -228,7 +229,7 @@ JavaScript and compiled components differ in how the grant is enforced. Every Ja
 kill $SERVER
 ```
 
-The data was in memory, so no data remains. The server also keeps a compile cache under `$XDG_CACHE_HOME/restactd`, or `$HOME/.cache/restactd` when that is not set (see `RESTACT_COMPILE_CACHE_DIR` in [Configuration](../configuration.md)). Delete that directory if you want it gone too.
+The data was in memory, so no data remains. The server also keeps a compile cache under `$XDG_CACHE_HOME/restactd`, or `$HOME/.cache/restactd` when that is not set (see `RESTACT_COMPILE_CACHE_DIR` in [Configuration](../configuration.md)). The `compile cache:` line in `restactd.log` names the directory. Delete it if you want it gone too.
 
 The host checked the verb's `execute` policy against each caller, ran it as that caller, and checked each object read against the caller. One deployed function gave each user the answer that user may see.
 
