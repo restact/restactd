@@ -347,7 +347,8 @@ impl RegWriter<'_> {
     /// Swap in `next`. The snapshot lock is held for the pointer swap only: the previous map is freed after
     /// the guard is released, so a reader never waits behind that free.
     fn publish(&self, next: LiveMap) {
-        let old = std::mem::replace(&mut *self.regs.live.write_safe(), Arc::new(next));
+        let next = Arc::new(next);
+        let old = std::mem::replace(&mut *self.regs.live.write_safe(), next);
         drop(old);
     }
 

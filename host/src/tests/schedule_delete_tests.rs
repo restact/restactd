@@ -2,7 +2,7 @@
 //! memory, in the store, or after a restart.
 //!
 //! Two races. A schedule deleted while its firing is QUEUED: the sweep claims both due schedules
-//! before any firing runs, and the first firing's claim (through the coordinator) is the hold
+//! before any firing runs, and the first firing's object write lock (the coordinator's `with_locks`) is the hold
 //! point where a wrapper DELETEs the other, already claimed, schedule over the real HTTP handler;
 //! the run-time presence re-check in `fire` must keep its target from running. And a schedule
 //! deleted (or reset away) BEFORE ITS CLAIM: a `#[cfg(test)]` hook in the sweep, awaited between
@@ -52,7 +52,7 @@ fn have_runner() -> Option<String> {
 }
 
 /// Delegates to a real coordinator. Remembers which schedule was claimed first (the one that fires first); once armed, the
-/// first registry write after a claim deletes the OTHER schedule over HTTP (the hold point).
+/// first object write lock (`with_locks`) taken after a claim deletes the OTHER schedule over HTTP (the hold point).
 struct HoldCoord {
     inner: Arc<dyn Coordinator>,
     state: OnceLock<Weak<AppState>>,
@@ -166,7 +166,7 @@ impl Coordinator for HoldCoord {
         let won = self.inner.claim_schedule(rec, prev)?;
         if won.is_some() {
             // The FIRST claim: claims precede firings, and the first claimed is the one firing
-            // (and holding the writer mutex) when the hold point runs, so the victim is the other.
+            // (and holding its object write lock) when the hold point runs, so the victim is the other.
             self.last_claimed.lock().unwrap().get_or_insert_with(|| rec.id.clone());
             self.claims.lock().unwrap().push(rec.id.clone());
             if let Some(tx) = self.release.lock().unwrap().take() {
