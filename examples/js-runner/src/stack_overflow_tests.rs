@@ -151,3 +151,111 @@ mod unwind {
         assert_eq!(callbacks_in(&format!("{LIMIT} {CAUGHT}")), 0);
     }
 }
+
+/// Builtins that swallow an exception whatever its flag (the Promise constructor, a thenable lookup,
+/// `Promise.try`) must not let the call return normally after an overflow: the engine remembers the
+/// overflow for the runtime's life, and the call ends `memory-limit`.
+mod swallowed {
+    use super::*;
+
+    const PROMISE_CTOR: &str = "function invoke(i){ function r(){ new Promise(r); } r(); return 'resumed'; }";
+    const THENABLE: &str = "function invoke(i){ function r(){ return Promise.resolve({ get then(){ return r(); } }); } r(); return 'resumed'; }";
+    const PROMISE_TRY: &str = "function invoke(i){ function r(){ Promise.try(r); } r(); return 'resumed'; }";
+
+    #[test]
+    fn an_overflow_swallowed_by_the_promise_constructor_is_memory_limit() {
+        assert_memory_limit(PROMISE_CTOR, "Promise constructor");
+    }
+
+    #[test]
+    fn an_overflow_swallowed_by_a_thenable_lookup_is_memory_limit() {
+        assert_memory_limit(THENABLE, "thenable lookup");
+    }
+
+    #[test]
+    fn an_overflow_swallowed_by_promise_try_is_memory_limit() {
+        assert_memory_limit(PROMISE_TRY, "Promise.try");
+    }
+
+    #[test]
+    fn a_swallowed_overflow_beats_what_the_resumed_script_throws_or_returns() {
+        assert_memory_limit(
+            "function invoke(i){ function r(){ new Promise(r); } r(); throw new Error('later'); }",
+            "throw after the swallow",
+        );
+        let e = assert_memory_limit(
+            "function invoke(i){ function r(){ new Promise(r); } r(); throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); }",
+            "host-error tag after the swallow",
+        );
+        assert!(!e.message.contains("forbidden"), "{}", e.message);
+    }
+
+    /// After a swallowed overflow the next poll interrupts the script without a trip, so a spin ends
+    /// `memory-limit` at once instead of running to the tick cap and answering `cpu-budget`.
+    #[test]
+    fn a_spin_after_a_swallowed_overflow_is_cut_off_as_memory_limit() {
+        assert_memory_limit(
+            "function invoke(i){ function r(){ new Promise(r); } r(); while(true){} }",
+            "spin after the swallow",
+        );
+    }
+
+    /// A guest's own `RangeError` with the engine's words, thrown inside the constructor, is an ordinary
+    /// rejection: nothing was overflowed.
+    #[test]
+    fn a_guest_range_error_inside_a_promise_constructor_is_ordinary() {
+        let out = run(
+            b"function invoke(i){ var p = new Promise(function(){ throw new RangeError('Maximum call stack size exceeded'); }); \
+              p.catch(function(){}); return 'fine'; }",
+            b"",
+        )
+        .expect("a rejected promise is the script's own business");
+        assert_eq!(out, b"fine");
+    }
+
+    /// Child half of `a_script_that_keeps_swallowing_after_an_overflow_hits_the_backstop`.
+    #[test]
+    #[ignore]
+    fn backstop_child() {
+        if let Ok(script) = std::env::var("OVERFLOW_BACKSTOP_SCRIPT") {
+            let _ = run(script.as_bytes(), b"");
+            std::process::exit(0);
+        }
+    }
+
+    fn child_exit(script: &str) -> Option<i32> {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stack_overflow_tests::swallowed::backstop_child", "--ignored", "--nocapture"])
+            .env("OVERFLOW_BACKSTOP_SCRIPT", script)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            if start.elapsed() > std::time::Duration::from_secs(60) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// After an overflow every poll interrupts the script without a trip, and each counts toward the
+    /// backstop, so a script that keeps swallowing through builtins is stopped like the interrupt case.
+    #[test]
+    fn a_script_that_keeps_swallowing_after_an_overflow_hits_the_backstop() {
+        assert_eq!(
+            child_exit(
+                "function invoke(i){ function r(){ new Promise(r); } r(); \
+                 while(true){ new Promise(()=>{ while(true){} }); } }"
+            ),
+            Some(crate::BACKSTOP_EXIT),
+            "the instance must be stopped"
+        );
+    }
+}

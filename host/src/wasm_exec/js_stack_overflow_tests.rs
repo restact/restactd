@@ -187,3 +187,33 @@ fn ordinary_recursion_runs_under_the_larger_stack() {
     let Some(r) = run_under(8 * MIB, "function invoke(i){ function r(n){ return n == 0 ? 0 : 1 + r(n-1); } return String(r(200)); }") else { return };
     assert_eq!(r.expect("depth 200 is fine"), b"200");
 }
+
+// An overflow a builtin swallows (the Promise constructor catches any exception) still ends the call
+// `memory-limit`: the engine remembers it and the runner reports it whatever the script returned.
+const SWALLOWED: &str = "function invoke(i){ function r(){ new Promise(r); } r(); return 'resumed'; }";
+
+#[test]
+fn an_overflow_swallowed_by_the_promise_constructor_is_the_runners_memory_limit() {
+    let Some(r) = run_under(MIB, SWALLOWED) else { return };
+    assert_runner_memory_limit(&r, "default 1 MiB wasm stack, swallowed overflow");
+    let Some(r) = run_under(8 * MIB, SWALLOWED) else { return };
+    assert_runner_memory_limit(&r, "8 MiB wasm stack, swallowed overflow");
+}
+
+// The limit must stay under Wasmtime's native 1 MiB for the shapes whose native frames are fattest per
+// shadow byte: if a Wasmtime or compiler change eats the margin, the host's `Trap::StackOverflow`
+// mapping answers first and these turn red (see `STACK_LIMIT_BYTES` in the runner for the depths).
+const GETTER: &str = "function invoke(i){ var o = { get x(){ return this.x; } }; return String(o.x); }";
+const MAP: &str = "function invoke(i){ function r(){ return [1].map(r); } return String(r()); }";
+
+#[test]
+fn getter_recursion_overflows_in_the_runner_before_wasmtimes_native_stack() {
+    let Some(r) = run_under(MIB, GETTER) else { return };
+    assert_runner_memory_limit(&r, "getter recursion, default 1 MiB wasm stack");
+}
+
+#[test]
+fn array_map_recursion_overflows_in_the_runner_before_wasmtimes_native_stack() {
+    let Some(r) = run_under(MIB, MAP) else { return };
+    assert_runner_memory_limit(&r, "[1].map recursion, default 1 MiB wasm stack");
+}
