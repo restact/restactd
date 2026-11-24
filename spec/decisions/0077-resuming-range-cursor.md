@@ -60,6 +60,9 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
 3. **Property-`order_by` on Fs/Mem stays O(collection) per page** (What is NOT asked for) — neither backend holds an index
    over property values, and building one (real cost, real invalidation surface) is out of scope.
    `Store::query`'s doc comment states the divergence plainly; PostgreSQL gets it from SQL.
+   Amended 2026-11-24: a page costs one pass over the prefix, with only the page's rows held in
+   memory, and `query_objects_bounded` does not repeat the pass per ACL batch when filtering leaves
+   the page short; `MAX_QUERY_SCAN` and `MAX_QUERY_ANCESTOR_READS` still end a page short with a cursor.
 
 ## Alternatives considered
 
@@ -80,6 +83,7 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
 - Paginated collection views are scale-independent on every backend: page cost tracks window size.
 - **Cost divergence that remains, on purpose:** property-ordered queries on Fs/Mem are
   O(collection) per page, PostgreSQL's are not.
+  One page is one pass over the prefix (2026-11-24), not one per ACL batch.
 - A read is served the index as of the last bump, so a write completing in parallel with an
   in-flight read may not appear in it — ordinary concurrent-write linearization, never a lost
   *completed* write. Inside a worker the same rule gives an invocation a consistent snapshot of

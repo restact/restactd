@@ -160,6 +160,17 @@ Details of process isolation:
 
 A verb that exceeds its own limit fails with `429` (fuel), `504` (wall clock) or `507` (memory); see [Troubleshooting](troubleshooting.md#budget-exhaustion).
 
+### Query cost on the filesystem and memory stores
+
+A listing (`GET /v1`), a verb's `object.query` and the native `query` capability page through a path prefix, and their cost depends on the order and the store.
+
+- **Path order** (no `orderBy`): a page after the first starts at its cursor in the sorted path index, so it costs about the size of the page, however large the collection.
+- **Property order** (`orderBy` set): the filesystem and memory stores keep no index over property values. A page reads every object under the prefix once, keeps only the rows that page needs in memory, and does not read the prefix again when access control or the predicate leaves the page short. A page costs one pass over the prefix, so the cost of walking a collection grows with the prefix size times the pages walked. PostgreSQL orders in SQL with an index and is not bound by this.
+- **Scan cap**: one page examines at most 10,000 candidate rows and spends at most 20,000 ancestor reads. Past either, the page comes back short with a continuation token. Page off the token, never off a short page.
+- The request's wall-clock deadline applies to the scan, so a verb that outruns it ends with `504`.
+
+For a large collection ordered by a property, use PostgreSQL, or keep the prefixes narrow.
+
 ### Recount the owner tally
 
 On PostgreSQL the per-owner object count and stored bytes live in `object_counts`. During a rolling
