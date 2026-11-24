@@ -305,8 +305,9 @@ if [ "$r1" = "$r2" ] && printf '%s' "$c" | grep -q '"1"'; then
   ok "Idempotency-Key claimed on A replays on B; side effect ran once ($r1 == $r2, count=$c)"
 else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
 
-# 3a. Concurrent idempotency across nodes: each key goes to both nodes at once, several times. The verb must
-# run exactly once per key, and every answer must be the one result (200) or an in-flight refusal (409).
+# 3a. Concurrent idempotency across nodes: each key goes to both nodes at once, several times. Each key's counter
+# must end at 1 and every answer must be the one result (200) or an in-flight refusal (409). A probabilistic smoke
+# check: two overlapping runs that both store 1 look the same, so the Rust claim tests carry the proof.
 irdir="$RUN_DIR/idemrace"; mkdir -p "$irdir"
 ir_pids=""
 for k in $(seq 1 12); do
@@ -339,8 +340,8 @@ $body";;
     || ir_bad="$ir_bad idemrace-$k(count=$c,non200/409=$other,distinct-bodies=$nb,200s=$ok200)"
 done
 [ -z "$ir_bad" ] \
-  && ok "6 concurrent keyed POSTs across both nodes x 12 keys: every verb ran once, answers 200-same-body or 409" \
-  || bad "concurrent cross-node idempotency ran a keyed action more than once or answered oddly:$ir_bad"
+  && ok "6 concurrent keyed POSTs across both nodes x 12 keys: each counter ends at 1, every answer is the one result or 409" \
+  || bad "concurrent cross-node idempotency left a counter off 1 or answered oddly:$ir_bad"
 
 # 3b. An over-long Idempotency-Key (the cap is 255 bytes) is refused 400 before the shared claim
 # table is touched, on either node; the 255-byte key is the positive control.
