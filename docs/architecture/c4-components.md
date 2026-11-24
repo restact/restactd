@@ -30,7 +30,7 @@ The code that decides what a verb may do: the policy matchers, the identity chai
 
 The seam between the HTTP layer and the code that runs verbs, with the in-process executor and the process-isolation executor behind it, plus the stores: memory, filesystem and PostgreSQL, and the coordination of writes.
 
-<!-- c4:HostExecutorBackends -->
+<!-- c4:HostExecutorBackends* -->
 
 ## Discovery
 

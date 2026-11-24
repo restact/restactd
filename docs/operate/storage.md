@@ -132,10 +132,10 @@ The store decides where state lives. The executor decides where verb code runs. 
 | Select with | nothing | `RESTACT_ISOLATION=process` |
 | Where a verb runs | A Wasmtime instance inside the host process | A fresh worker process per request, the same binary re-executed |
 | Protects against | Everything the sandbox enforces: no ambient authority, capability confinement, fuel, wall-clock and memory limits | The above, plus a separate address space per request: one request cannot read another request's memory or the host process's |
-| Costs | Lowest latency | A process spawn and engine start per request, no worker pool |
+| Costs | Lowest latency | A process spawn and engine start per request, no worker pool, plus a reload of the deployed verbs, their components and, on the filesystem store, the object index, per request |
 | Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host refuses to start (exit 1) and names `RESTACT_ISOLATION`, `RESTACT_DATA_DIR` and `RESTACT_DATABASE_URL`. On macOS, or a Linux kernel or container without Landlock, it also refuses to start until `RESTACT_WORKER_CONFINEMENT` is `best-effort` or `off` (workers then run unconfined); see [what process isolation buys](../project/limits.md#what-process-isolation-buys) |
 
-Choose process isolation when untrusted tenants share the host. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
+Choose process isolation when untrusted tenants share the host. The [process-isolation envelope](performance.md#process-isolation-envelope) measures how its cost grows with deployed verbs, distinct components and stored objects. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
 
 Details of process isolation:
 

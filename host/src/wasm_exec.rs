@@ -771,7 +771,13 @@ impl ExecCtx {
             Err(PreError::Other(InvokeError::Internal(detail.to_string())))
         };
         let Some(digest) = digest else { return fail(lead, "the stored component's hash is not a digest") };
-        let answer = match (ch.ask)(sha, &ch.fp) {
+        let mut ask_phase = crate::phase_timing::worker("artifact_ask");
+        let asked = (ch.ask)(sha, &ch.fp);
+        if let Ok(crate::frames::DecodedAnswer::Ok { tail, .. }) = &asked {
+            ask_phase.note(format_args!("bytes={}", tail.len()));
+        }
+        drop(ask_phase);
+        let answer = match asked {
             Ok(a) => a,
             // The production closure exits the worker on a broken exchange, so only a stand-in ask reaches this arm.
             Err(e) => {
@@ -786,9 +792,11 @@ impl ExecCtx {
         match fields.get("outcome").and_then(|o| o.as_str()) {
             Some("entry") => {
                 let admit = |c: &[u8], n: usize| self.census.admit(c, n).map(|_| ());
+                let open_phase = crate::phase_timing::worker("artifact_open");
                 let opened = restact_cwasm::open(&self.engine, &ch.boot_key, &ch.fp, &digest, &tail, admit)
                     .map_err(|e| e.to_string())
                     .and_then(|(c, sealed)| component_charge::Census::decode(&sealed).map(|census| (c, census)));
+                drop(open_phase);
                 let (component, census) = match opened {
                     Ok(x) => x,
                     Err(e) => {

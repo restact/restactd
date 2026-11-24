@@ -3804,6 +3804,7 @@ impl FsStore {
         // at the dir exactly as `FsStore::open` first found it — creating
         // those side effects before the refusal would falsify that premise. A
         // missing manifest file is unchanged by this move: still "no records".
+        let mut manifests_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_manifests"));
         let manifest: HashMap<String, DeploymentRecord> =
             read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
                 .into_iter()
@@ -3819,6 +3820,10 @@ impl FsStore {
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
+        if let Some(p) = manifests_phase.as_mut() {
+            p.note(format_args!("deployments={}", manifest.len()));
+        }
+        drop(manifests_phase);
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
         if !stamp.is_file() {
@@ -3836,8 +3841,14 @@ impl FsStore {
                     .as_bytes(),
             )?;
         }
+        let mut index_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_index"));
         let objects = match read_object_index(&objects_path) {
-            Ok(v) => v,
+            Ok(v) => {
+                if let Some(p) = index_phase.as_mut() {
+                    p.note(format_args!("objects={}", v.len()));
+                }
+                v
+            }
             Err(e) if tolerate_damaged_index => {
                 // A tracing event on stderr: a worker's stdout carries nothing but its response.
                 tracing::warn!(
@@ -3853,6 +3864,7 @@ impl FsStore {
                 ));
             }
         };
+        drop(index_phase);
         Ok(Self {
             blobs_dir,
             manifest_path,
