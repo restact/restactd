@@ -464,7 +464,9 @@ async fn idem_gate(state: &Arc<AppState>, route: &str, principal: &Principal, ke
         Ok(Ok(claim)) => return Ok(claim),
         Ok(Err(outcome)) => outcome,
         Err(join) => {
-            return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("claim task failed: {join}"), route)));
+            // The panic text can carry store detail, so the client gets a fixed one.
+            eprintln!("idempotency claim task failed: {join}");
+            return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the idempotency claim could not be completed".to_string(), route)));
         }
     };
     Err(Box::new(match outcome {
@@ -949,7 +951,10 @@ fn http_run_response(
             http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, Some((reqctx, principal)), pre, route)
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
-        Err(join) => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("execution task failed: {join}"), route),
+        Err(join) => {
+            eprintln!("execution task failed: {join}");
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
+        }
     }
 }
 
@@ -1195,7 +1200,10 @@ async fn webhook_pipeline(
         })
         .await
     };
-    let claimed = claimed.map_err(|_| refuse(v::unavailable("secret-unavailable")))?;
+    let claimed = claimed.map_err(|join| {
+        eprintln!("webhook claim task failed: {join}");
+        refuse(v::claim_not_admitted(false))
+    })?;
     let guard = match claimed {
         Ok(g) => g,
         Err(WebhookClaim::Accepted) => {

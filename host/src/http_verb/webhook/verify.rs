@@ -52,12 +52,13 @@ pub(crate) fn unavailable(reason: &'static str) -> Refused {
 }
 
 /// A delivery the claim limiter did not admit (ADR-0183), refused before anything was claimed: the owner's
-/// account share is `429` `quota`, a node with no capacity left `503` `unavailable`.
+/// account share is `429` `quota`, a node with no capacity left `503` `unavailable`. The detail says it is
+/// the node's claim capacity, not the replay guard, so no variable is named.
 pub(crate) fn claim_not_admitted(account_share: bool) -> Refused {
     let r = if account_share {
         refused(StatusCode::TOO_MANY_REQUESTS, "quota", "the owner's webhook account has too many deliveries starting on this node; retry shortly".to_string(), "quota")
     } else {
-        refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "too many deliveries are being started on this node; retry later".to_string(), "guard-full")
+        refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "this node is starting too many deliveries (its claim capacity, not the replay guard); retry later".to_string(), "guard-full")
     };
     Refused { retry_after: true, ..r }
 }

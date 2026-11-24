@@ -301,7 +301,9 @@ marker: a resend answers `409 conflict` and the verb does not run again. So does
 
 - **Pipeline.** `invoke.rs` `verify_gate` finds the verify-gated record of a `POST`, and `webhook_pipeline` runs
   steps 1 to 8 of the draft in order (size, own route, credential, headers, key, MAC, replay claim, webhook
-  account); step 9 is the run. Its `Err` is the answer, so a refused delivery never reaches the executor. One
+  account); step 9 is the run. Step 7's claim first passes the claim limiter under the owner's webhook account
+  (`claim_limiter.rs`): `429` `quota` past the account's share, `503` `unavailable` with `Retry-After: 1` when the limiter
+  stays full, both before anything is claimed. Its `Err` is the answer, so a refused delivery never reaches the executor. One
   read-limiter permit (ADR-0175) is taken after step 2 and held across the execute check (step 3) and the
   secret-reference read (step 5), and released before the signature check; a full limiter answers `503` `unavailable`, a
   full anonymous share `429` `quota`, before either read.

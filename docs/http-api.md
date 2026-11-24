@@ -923,7 +923,7 @@ retry with its key runs the action again.
 
 Claiming a key is a store call, so a node bounds how many it makes at once: the claim capacity, which is the
 PostgreSQL query pool size (`RESTACT_PG_POOL_SIZE`) and 16 on the other stores. A caller may have a quarter of it
-starting at a time (unauthenticated callers, under authentication, half). A keyed call past that share waits for the
+starting at a time. A keyed call past that share waits for the
 caller's own earlier ones, and answers `429` `quota` with `Retry-After: 1` if its share is still full after a
 second. A keyed call that holds its share but finds the whole node's capacity full for that second answers `503`
 `unavailable` with `Retry-After: 1`. Either way nothing was claimed, started or run, so retry with the same key.

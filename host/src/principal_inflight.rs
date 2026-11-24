@@ -15,13 +15,17 @@
 //!
 //! A third, owned by the claim limiter, is a share of that limiter and waits for the principal's own
 //! slots up to a deadline ([`PrincipalInflight::acquire_until`], ADR-0183 D3); the other two never wait.
+//! A waiter queues on its key and a dropped slot passes straight to the oldest waiter of that key, so a drop
+//! wakes one task and never another principal's, and a principal's waiters are served in arrival order.
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::sync::LockExt;
 use axum::http::StatusCode;
 use axum::response::Response;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 
 /// The detail of the per-principal refusal, shared with the embedder seam.
 pub(crate) const QUOTA_DETAIL: &str = "too many of this caller's requests are running on this node; retry when one finishes";
@@ -30,29 +34,33 @@ pub(crate) const QUOTA_DETAIL: &str = "too many of this caller's requests are ru
 pub(crate) struct PrincipalInflight {
     cap: Option<u32>,
     anon_cap: Option<u32>,
-    map: Mutex<HashMap<String, u32>>,
-    /// Woken when any slot drops, for [`Self::acquire_until`]'s waiters.
-    freed: tokio::sync::Notify,
+    map: Mutex<HashMap<String, Entry>>,
+    next_waiter: AtomicU64,
+    /// Polls of a waiting acquire's receiver, for the test that a drop wakes only its own key's waiters.
+    #[cfg(test)]
+    polls: std::sync::atomic::AtomicUsize,
 }
 
-/// RAII slot: decrements on drop and removes the entry at zero.
+/// One key's live count and its queue of [`PrincipalInflight::acquire_until`] waiters, oldest first.
+#[derive(Default)]
+struct Entry {
+    n: u32,
+    waiters: VecDeque<(u64, oneshot::Sender<Slot>)>,
+}
+
+/// RAII slot: decrements on drop and removes the entry at zero, or passes itself to the key's oldest waiter.
 pub(crate) struct Slot {
     owner: Arc<PrincipalInflight>,
     key: String,
+    /// False for a slot whose count was already given back or handed on.
+    live: bool,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        {
-            let mut m = self.owner.map.lock_safe();
-            if let Some(n) = m.get_mut(&self.key) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    m.remove(&self.key);
-                }
-            }
+        if self.live {
+            self.owner.release(&self.key);
         }
-        self.owner.freed.notify_waiters();
     }
 }
 
@@ -61,7 +69,40 @@ impl PrincipalInflight {
     /// `anon_cap`: the shared anonymous bucket, applied only when auth is configured
     /// (`RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS`).
     pub(crate) fn new(cap: Option<u32>, anon_cap: Option<u32>) -> Self {
-        Self { cap, anon_cap, map: Mutex::new(HashMap::new()), freed: tokio::sync::Notify::new() }
+        Self {
+            cap,
+            anon_cap,
+            map: Mutex::new(HashMap::new()),
+            next_waiter: AtomicU64::new(0),
+            #[cfg(test)]
+            polls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Give one count of `key` back, or hand it to the key's oldest live waiter, whose slot then carries it.
+    fn release(self: &Arc<Self>, key: &str) {
+        loop {
+            let waiter = {
+                let mut m = self.map.lock_safe();
+                let Some(e) = m.get_mut(key) else { return };
+                match e.waiters.pop_front() {
+                    Some((_, tx)) => tx,
+                    None => {
+                        e.n = e.n.saturating_sub(1);
+                        if e.n == 0 {
+                            m.remove(key);
+                        }
+                        return;
+                    }
+                }
+            };
+            // The count stays with the new slot. A waiter that gave up hands it back, and the next one is tried.
+            let slot = Slot { owner: self.clone(), key: key.to_string(), live: true };
+            match waiter.send(slot) {
+                Ok(()) => return,
+                Err(mut unclaimed) => unclaimed.live = false,
+            }
+        }
     }
 
     /// Synchronous try-acquire. `Ok(None)` = exempt or disabled. `Err` = the 429 `quota`
@@ -124,34 +165,50 @@ impl PrincipalInflight {
     }
 
     async fn wait_for(self: &Arc<Self>, cap: Option<u32>, key: String, deadline: tokio::time::Instant) -> Result<Option<Slot>, ()> {
-        loop {
-            // Registered before the attempt, so a slot that drops in between still wakes this wait.
-            let mut freed = std::pin::pin!(self.freed.notified());
-            freed.as_mut().enable();
-            if let Ok(slot) = self.take(cap, key.clone()) {
-                return Ok(slot);
+        let Some(cap) = cap else { return Ok(None) };
+        let (id, mut rx) = {
+            let mut m = self.map.lock_safe();
+            let e = m.entry(key.clone()).or_default();
+            if e.n < cap {
+                e.n += 1;
+                drop(m);
+                return Ok(Some(Slot { owner: self.clone(), key, live: true }));
             }
-            if tokio::time::timeout_at(deadline, freed).await.is_err() {
-                return self.take(cap, key);
-            }
+            let id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            e.waiters.push_back((id, tx));
+            (id, rx)
+        };
+        // Leaves the queue when the wait ends any way, including the future being dropped.
+        let _queued = Queued { owner: self, key: &key, id };
+        let polled = std::future::poll_fn(|cx| {
+            #[cfg(test)]
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            std::future::Future::poll(std::pin::Pin::new(&mut rx), cx)
+        });
+        if let Ok(Ok(slot)) = tokio::time::timeout_at(deadline, polled).await {
+            return Ok(Some(slot));
         }
+        // A slot handed over as the deadline fired is still taken.
+        rx.close();
+        rx.try_recv().map(Some).map_err(|_| ())
     }
 
     fn take(self: &Arc<Self>, cap: Option<u32>, key: String) -> Result<Option<Slot>, ()> {
         let Some(cap) = cap else { return Ok(None) };
         {
             let mut m = self.map.lock_safe();
-            let n = m.entry(key.clone()).or_insert(0);
-            if *n >= cap {
-                if *n == 0 {
+            let e = m.entry(key.clone()).or_default();
+            if e.n >= cap {
+                if e.n == 0 && e.waiters.is_empty() {
                     m.remove(&key);
                 }
                 drop(m);
                 return Err(());
             }
-            *n += 1;
+            e.n += 1;
         }
-        Ok(Some(Slot { owner: self.clone(), key }))
+        Ok(Some(Slot { owner: self.clone(), key, live: true }))
     }
 
     /// A verified delivery's slot, taken under the owner's webhook account key at the per-principal cap
@@ -177,6 +234,25 @@ impl PrincipalInflight {
     /// Number of keys currently holding a slot (the map must hold only live principals).
     pub(crate) fn live_keys(&self) -> usize {
         self.map.lock_safe().len()
+    }
+}
+
+/// A queued waiter's place, removed when the wait ends.
+struct Queued<'a> {
+    owner: &'a PrincipalInflight,
+    key: &'a str,
+    id: u64,
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        let mut m = self.owner.map.lock_safe();
+        if let Some(e) = m.get_mut(self.key) {
+            e.waiters.retain(|(id, _)| *id != self.id);
+            if e.n == 0 && e.waiters.is_empty() {
+                m.remove(self.key);
+            }
+        }
     }
 }
 
@@ -410,6 +486,93 @@ mod tests {
         assert!(pi.acquire_until(&st, &p("bob"), soon(50)).await.expect("bob has his own slots").is_some());
         let open = fresh_state();
         assert!(pi.acquire_until(&open, &Principal::anonymous(), soon(50)).await.expect("exempt").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_slot_drop_wakes_only_its_own_keys_waiters() {
+        let st = authed();
+        let pi = pi(Some(1), Some(1));
+        let held_a = take(&pi, &st, &p("alice"));
+        let held_b = take(&pi, &st, &p("bob"));
+        let waiters: Vec<_> = (0..8)
+            .map(|_| {
+                let (pi, st) = (pi.clone(), st.clone());
+                tokio::spawn(async move {
+                    let slot = pi.acquire_until(&st, &p("alice"), soon(5000)).await;
+                    // A served waiter keeps its slot, so the next one is not woken in turn.
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    slot.map(|s| s.is_some())
+                })
+            })
+            .collect();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let parked = pi.polls.load(Ordering::Relaxed);
+        assert_eq!(parked, 8, "each waiter polled once to park");
+        drop(held_b);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pi.polls.load(Ordering::Relaxed), parked, "another principal's drop polled no waiter on alice");
+        assert!(waiters.iter().all(|w| !w.is_finished()));
+        drop(held_a);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pi.polls.load(Ordering::Relaxed), parked + 1, "alice's own drop woke exactly one waiter");
+        for w in waiters {
+            w.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn waiters_on_one_key_are_served_in_arrival_order_and_a_new_arrival_does_not_overtake() {
+        let st = authed();
+        let pi = pi(Some(1), Some(1));
+        let held = take(&pi, &st, &p("alice"));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut joins = Vec::new();
+        for i in 0..3u32 {
+            let (pi, st, order) = (pi.clone(), st.clone(), order.clone());
+            joins.push(tokio::spawn(async move {
+                let slot = pi.acquire_until(&st, &p("alice"), soon(5000)).await.expect("served");
+                order.lock_safe().push(i);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                drop(slot);
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(held);
+        // A caller arriving while the slot is passed along queues behind the three.
+        assert!(pi.try_slot(&st, &p("alice")).is_err(), "the freed slot went to a waiter, not a newcomer");
+        for j in joins {
+            j.await.unwrap();
+        }
+        assert_eq!(*order.lock_safe(), vec![0, 1, 2]);
+        assert_eq!(pi.live_keys(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_waiter_that_gave_up_passes_its_turn_on() {
+        let st = authed();
+        let pi = pi(Some(1), Some(1));
+        let held = take(&pi, &st, &p("alice"));
+        let quitter = {
+            let (pi, st) = (pi.clone(), st.clone());
+            tokio::spawn(async move { pi.acquire_until(&st, &p("alice"), soon(5000)).await.map(|s| s.is_some()) })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let next = {
+            let (pi, st) = (pi.clone(), st.clone());
+            tokio::spawn(async move { pi.acquire_until(&st, &p("alice"), soon(5000)).await.map(|s| s.is_some()) })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        quitter.abort();
+        let _ = quitter.await;
+        drop(held);
+        assert_eq!(next.await.unwrap(), Ok(true));
+        assert_eq!(pi.live_keys(), 0);
     }
 
     // ---- config parsing ----

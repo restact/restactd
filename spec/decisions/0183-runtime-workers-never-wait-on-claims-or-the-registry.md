@@ -164,6 +164,8 @@ its dropped request is capacity an attacker can pile up by connecting and discon
 
 ## Consequences
 
+- A guard dropped after the shutdown drain may find the runtime gone, so its release task never runs: on PostgreSQL the
+  `idempotency` row stays `pending` until the prune removes it, and a retry sees `409` until then.
 - At most the limiter's size of blocking threads do idempotency or asynchronous-start store work on a node, however
   many requests were dropped. Runtime workers keep serving through a database stall.
 - Under a flood, keyed actions, keyed HTTP-verb calls, `respond-async` starts and verified webhook deliveries answer
