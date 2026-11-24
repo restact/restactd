@@ -6,6 +6,7 @@ sources:
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
+  - path: host/src/phase_timing.rs
   - path: host/src/frames.rs
   - path: host/src/compile_cache/artifact.rs
   - path: host/src/compile_cache/instance.rs
@@ -78,6 +79,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.
+  `RESTACT_WORKER_PHASE_TIMING` (`phase_timing.rs`) makes the parent and each worker log one `restact-phase` line per
+  phase of an isolated call, an `INFO` event on the `restact.phase` target, for `scripts/bench-isolation.sh`; it is
+  off by default and never writes to stdout.
 
   **A worker's confinement** (ADR-0177, `confine.rs`, `confine/socket_filter.rs`) is decided once at boot and handed
   to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
