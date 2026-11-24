@@ -4,6 +4,10 @@ This walkthrough deploys one function once and calls it as two users who get dif
 
 You need `restactd` and `restact` on your `PATH`, as set up in [Install](../start/install.md#unpack-and-run), plus `openssl` and `curl`. `jq` is needed for one optional command. Stop any `restactd` still running from Install: this walkthrough starts its own on port 8080, in the same terminal.
 
+Work in one terminal, in one empty directory: `restactd.log` and `summary.js` land there, and the `SERVER`, `ALICE` and `BOB` variables below live in that one shell. If you opened a new shell, set `VERSION` and `TARGET` and run the `export PATH=` line from [Install](../start/install.md#unpack-and-run) again first, so `restactd` and `restact` are found.
+
+If port 8080 is taken, set `RESTACT_BIND=127.0.0.1:PORT` for `restactd` and `RESTACT_URL=http://127.0.0.1:PORT` to match, and use that port in the `curl` line below.
+
 ## 1. Start a server with authentication on
 
 ```sh
@@ -16,6 +20,8 @@ curl -s --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/hea
 ```text
 ok
 ```
+
+If that does not print `ok`, stop and check the port before going on: another program may hold it.
 
 ```sh
 grep -E '^(auth|javascript):' restactd.log
@@ -222,7 +228,7 @@ JavaScript and compiled components differ in how the grant is enforced. Every Ja
 kill $SERVER
 ```
 
-The data was in memory, so nothing remains.
+The data was in memory, so no data remains. The server also keeps a compile cache under `$XDG_CACHE_HOME/restactd`, or `$HOME/.cache/restactd` when that is not set (see `RESTACT_COMPILE_CACHE_DIR` in [Configuration](../configuration.md)). Delete that directory if you want it gone too.
 
 The host checked the verb's `execute` policy against each caller, ran it as that caller, and checked each object read against the caller. One deployed function gave each user the answer that user may see.
 
