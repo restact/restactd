@@ -232,40 +232,59 @@ def cmd_load(a):
     })
 
 
-LINE = re.compile(r"^restact-phase ")
+MARK = "restact-phase"
 
 
 def parse_lines(path, offset):
+    """(rows, dropped): every parsed phase line, and the count of lines that name the prefix but are not
+    exactly one intact line (an interleaved or truncated write)."""
     rows = []
+    dropped = 0
     with open(path, "rb") as f:
         f.seek(offset)
         for raw in f.read().decode(errors="replace").splitlines():
-            if not LINE.match(raw):
+            if MARK not in raw:
+                continue
+            if not raw.startswith(MARK + " ") or raw.count(MARK) != 1:
+                dropped += 1
                 continue
             kv = dict(p.split("=", 1) for p in raw.split(" ")[1:] if "=" in p)
             try:
-                rows.append((kv["side"], kv["phase"], int(kv["dur_us"]), kv))
+                rows.append((kv["side"], kv["phase"], int(kv["dur_us"]), int(kv["at_us"]), kv))
             except (KeyError, ValueError):
-                continue
-    return rows
+                dropped += 1
+    return rows, dropped
 
 
 def cmd_phases(a):
     by = {}
     peaks = []
     workers = set()
-    for side, phase, dur, kv in parse_lines(a.log, a.offset):
+    rows, dropped = parse_lines(a.log, a.offset)
+    # The process start-up between the parent's spawn() returning and the worker's first stamp (loader, main,
+    # telemetry set-up) is in no phase of its own, so derive it per worker pid.
+    spawn_end = {}
+    first = {}
+    for side, phase, dur, at, kv in rows:
+        pid = kv.get("worker")
         by.setdefault("%s.%s" % (side, phase), []).append(dur)
-        workers.add(kv.get("worker"))
-        if side == "worker" and phase == "total" and "peak_rss_kb" in kv:
-            peaks.append(int(kv["peak_rss_kb"]))
+        workers.add(pid)
+        if side == "parent" and phase == "spawn":
+            spawn_end[pid] = at + dur
+        if side == "worker" and phase == "total":
+            first[pid] = at
+            if "peak_rss_kb" in kv:
+                peaks.append(int(kv["peak_rss_kb"]))
+    for pid, at in first.items():
+        if pid in spawn_end:
+            by.setdefault("worker.startup", []).append(max(0, at - spawn_end[pid]))
     res = {}
     for k, v in by.items():
         v.sort()
         res[k] = {"n": len(v), "p50_ms": round(pct(v, 0.5) / 1000.0, 3), "p99_ms": round(pct(v, 0.99) / 1000.0, 3)}
     peaks.sort()
     out({
-        "workers": len(workers), "phases": res,
+        "workers": len(workers), "phases": res, "phase_lines_dropped": dropped,
         "worker_peak_rss_kb_p50": pct(peaks, 0.5), "worker_peak_rss_kb_max": peaks[-1] if peaks else None,
     })
 
@@ -392,11 +411,11 @@ def table(rows, cols):
 
 
 KEY_PHASES = [
-    ("parent.spawn", "spawn"), ("worker.confine", "confine"), ("worker.store_open", "store_open"),
+    ("parent.spawn", "spawn"), ("worker.startup", "startup"), ("worker.confine", "confine"), ("worker.store_open", "store_open"),
     ("worker.store_manifests", "manifests"), ("worker.store_index", "index"),
     ("worker.registry_restore", "restore"), ("worker.registry_blob_read", "blob_read"),
     ("worker.artifact_ask", "art_ask"), ("worker.artifact_open", "art_open"),
-    ("worker.invoke", "invoke"), ("parent.exit_wait", "exit_wait"), ("worker.total", "w_total"),
+    ("worker.invoke", "invoke"), ("parent.exit_wait", "exit_wait"), ("parent.reap", "reap"), ("worker.total", "w_total"),
 ]
 
 
@@ -407,7 +426,7 @@ def cmd_table(a):
             if line.strip():
                 rows.append(json.loads(line))
     main_cols = ["axis", "backend", "verbs", "digests", "objects", "seed_s", "boot_s", "n", "err", "p50_ms", "p99_ms",
-                 "req/s", "parent_rss_mb", "worker_peak_mb", "data_mb"]
+                 "req/s", "parent_rss_mb", "worker_peak_mb", "data_mb", "lines_dropped"]
     main = []
     for r in rows:
         mb = lambda kb: None if kb is None else kb / 1024.0
@@ -415,7 +434,7 @@ def cmd_table(a):
             fmt(r.get("axis")), fmt(r.get("backend")), fmt(r.get("verbs")), fmt(r.get("digests")), fmt(r.get("objects")),
             fmt(r.get("seed_s")), fmt(r.get("boot_s")), fmt(r.get("n")), fmt(r.get("errors")),
             fmt(r.get("p50_ms")), fmt(r.get("p99_ms")), fmt(r.get("rps")), fmt(mb(r.get("parent_rss_kb"))),
-            fmt(mb(r.get("worker_peak_rss_kb_max"))), fmt(r.get("data_mb")),
+            fmt(mb(r.get("worker_peak_rss_kb_max"))), fmt(r.get("data_mb")), fmt(r.get("phase_lines_dropped")),
         ])
     print("Isolated invocation, per point (informational; noisy unless the box was quiet)")
     print(table(main, main_cols))

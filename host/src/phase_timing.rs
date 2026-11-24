@@ -49,6 +49,13 @@ pub(crate) fn format_line(side: Side, pid: u32, phase: &str, at_us: u64, dur: Du
     format!("{PREFIX} worker={pid} side={} phase={phase} at_us={at_us} dur_us={}{sep}{extra}", side.name(), dur.as_micros())
 }
 
+/// Write one line with a single `write`: workers share the host's stderr, and `eprintln!` writes the line and its
+/// newline separately, so another process's line could land between them and corrupt both.
+fn write_line(mut line: String) {
+    line.push('\n');
+    let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+}
+
 /// A phase's start, taken only when timing is on.
 pub(crate) struct Stamp {
     at_us: u64,
@@ -68,7 +75,7 @@ pub(crate) struct Stopped {
 
 impl Stopped {
     pub(crate) fn emit(&self, side: Side, pid: u32, phase: &str, extra: &str) {
-        eprintln!("{}", format_line(side, pid, phase, self.at_us, self.dur, extra));
+        write_line(format_line(side, pid, phase, self.at_us, self.dur, extra));
     }
 }
 
@@ -101,10 +108,16 @@ pub(crate) fn parent(pid: u32, name: &'static str) -> Phase {
 /// A phase of this worker process. Inert outside a worker, so code shared with the server can name it freely.
 pub(crate) fn worker(name: &'static str) -> Phase {
     let stamp = if crate::telemetry::is_worker() { stamp() } else { None };
-    Phase { stamp, side: Side::Worker, pid: std::process::id(), name, extra: String::new() }
+    let pid = if stamp.is_some() { std::process::id() } else { 0 };
+    Phase { stamp, side: Side::Worker, pid, name, extra: String::new() }
 }
 
 impl Phase {
+    /// Whether this phase will write a line, so work only a line needs can be skipped.
+    pub(crate) fn is_on(&self) -> bool {
+        self.stamp.is_some()
+    }
+
     /// Add a `k=v` pair to the line; skipped when timing is off.
     pub(crate) fn note(&mut self, pair: std::fmt::Arguments<'_>) {
         if self.stamp.is_some() {
@@ -144,7 +157,8 @@ impl Accum {
 
     /// Record one occurrence, from a stamp taken before it.
     pub(crate) fn add(&self, started: Option<Stamp>, bytes: u64) {
-        let Some(s) = started else { return };
+        // Only a worker emits the total, so the server process does not accumulate it.
+        let Some(s) = started.filter(|_| crate::telemetry::is_worker()) else { return };
         self.n.fetch_add(1, Ordering::Relaxed);
         self.us.fetch_add(u64::try_from(s.start.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -159,7 +173,7 @@ impl Accum {
         let us = self.us.swap(0, Ordering::Relaxed);
         let bytes = self.bytes.swap(0, Ordering::Relaxed);
         let extra = format!("n={n} bytes={bytes}");
-        eprintln!("{}", format_line(Side::Worker, std::process::id(), phase, unix_us(), Duration::from_micros(us), &extra));
+        write_line(format_line(Side::Worker, std::process::id(), phase, unix_us(), Duration::from_micros(us), &extra));
     }
 }
 
@@ -189,11 +203,16 @@ mod tests {
     }
 
     #[test]
-    fn off_by_default_a_phase_takes_no_stamp() {
-        // The unit-test environment never sets the switch.
-        assert!(stamp().is_none());
-        let mut p = worker("x");
+    fn a_phase_without_a_stamp_is_off_and_takes_no_note() {
+        let mut p = Phase { stamp: None, side: Side::Worker, pid: 0, name: "x", extra: String::new() };
+        assert!(!p.is_on());
         p.note(format_args!("k={}", 1));
         assert!(p.extra.is_empty());
+        let mut p = Phase { stamp: Some(Stamp { at_us: 1, start: Instant::now() }), side: Side::Worker, pid: 1, name: "x", extra: String::new() };
+        assert!(p.is_on());
+        p.note(format_args!("k={}", 1));
+        p.note(format_args!("j={}", 2));
+        assert_eq!(p.extra, "k=1 j=2");
+        std::mem::forget(p); // its drop would write a line
     }
 }

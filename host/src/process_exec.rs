@@ -1068,8 +1068,11 @@ impl ProcessExecutor {
         let mut phase = phase_timing::parent(worker_pid, "artifact_answer");
         let loaded = std::cell::Cell::new(false);
         let answer = self.answer_artifact_inner(id, body, principal, asked, deadline_at, &loaded);
-        // A cache hit never reads the blob; a miss reads it to compile.
-        phase.note(format_args!("cache={}", if loaded.get() { "miss" } else { "hit" }));
+        // `miss` read the blob to compile; `hit` answered an entry without reading it (a cached one, or another
+        // request's compile); `error` answered a failure or an absent blob.
+        let entry = matches!(&answer, crate::frames::Answer::Ok { fields, .. } if fields["outcome"] == "entry");
+        let cache = if loaded.get() { "miss" } else if entry { "hit" } else { "error" };
+        phase.note(format_args!("cache={cache}"));
         answer
     }
 
@@ -1244,8 +1247,9 @@ impl ProcessExecutor {
                 )
             }
         };
+        let spawned = spawn_phase.map(|s| s.stop());
         let worker_pid = child.id();
-        if let (Some(p), Some(c), Some(s)) = (&prepared, &command_built, &spawn_phase) {
+        if let (Some(p), Some(c), Some(s)) = (&prepared, &command_built, &spawned) {
             p.emit(Side::Parent, worker_pid, "prepare", "");
             c.emit(Side::Parent, worker_pid, "command", "");
             s.emit(Side::Parent, worker_pid, "spawn", "");
@@ -1425,7 +1429,10 @@ impl ProcessExecutor {
         // anything a client could observe (the events republished below, the
         // response returned after) can depend on it.
         reap.clean_exit = !timed_out && exit_status.is_some_and(|s| s.success());
-        reap.fire();
+        {
+            let _reap = phase_timing::parent(worker_pid, "reap");
+            reap.fire();
+        }
         let _settle = phase_timing::parent(worker_pid, "settle");
 
         // A worker killed at the deadline may already have written its whole response; that

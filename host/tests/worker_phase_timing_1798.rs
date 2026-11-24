@@ -36,9 +36,16 @@ fn free_port() -> u16 {
 }
 
 fn get(port: u16, path: &str) -> Option<(u16, Vec<u8>)> {
+    request(port, "GET", path, "", &[])
+}
+
+fn request(port: u16, method: &str, path: &str, content_type: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
+    let ct = if content_type.is_empty() { String::new() } else { format!("Content-Type: {content_type}\r\n") };
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n{ct}Content-Length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).ok()?;
+    s.write_all(body).ok()?;
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).ok()?;
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
@@ -96,23 +103,49 @@ struct Line {
     extra: BTreeMap<String, String>,
 }
 
-fn parse(text: &str) -> Vec<Line> {
-    text.lines()
-        .filter(|l| l.starts_with("restact-phase "))
-        .map(|l| {
-            let kv: BTreeMap<String, String> = l.split(' ').skip(1).map(|p| {
-                let (k, v) = p.split_once('=').unwrap_or_else(|| panic!("not key=value: {p:?} in {l:?}"));
-                (k.to_string(), v.to_string())
-            }).collect();
-            let num = |k: &str| kv.get(k).unwrap_or_else(|| panic!("no {k} in {l:?}")).parse::<u64>().unwrap_or_else(|_| panic!("{k} is not a number in {l:?}"));
-            let mut extra = kv.clone();
-            for k in ["side", "worker", "phase", "at_us", "dur_us"] {
-                extra.remove(k);
+/// Every parsed line, and the lines that mention the prefix but are not exactly one intact line.
+fn parse(text: &str) -> (Vec<Line>, Vec<String>) {
+    let mut lines = Vec::new();
+    let mut bad = Vec::new();
+    for l in text.lines().filter(|l| l.contains("restact-phase")) {
+        let ok = l.starts_with("restact-phase ") && l.matches("restact-phase").count() == 1;
+        let kv: Option<BTreeMap<String, String>> =
+            l.split(' ').skip(1).map(|p| p.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
+        match (ok, kv) {
+            (true, Some(kv)) if ["side", "worker", "phase", "at_us", "dur_us"].iter().all(|k| kv.get(*k).is_some_and(|v| v.parse::<u64>().is_ok() || *k == "side" || *k == "phase")) => {
+                let num = |k: &str| kv[k].parse::<u64>().unwrap_or(0);
+                let mut extra = kv.clone();
+                for k in ["side", "worker", "phase", "at_us", "dur_us"] {
+                    extra.remove(k);
+                }
+                lines.push(Line { side: kv["side"].clone(), worker: num("worker") as u32, phase: kv["phase"].clone(), at_us: num("at_us"), extra });
             }
-            num("dur_us");
-            Line { side: kv["side"].clone(), worker: num("worker") as u32, phase: kv["phase"].clone(), at_us: num("at_us"), extra }
-        })
-        .collect()
+            _ => bad.push(l.to_string()),
+        }
+    }
+    (lines, bad)
+}
+
+const PARENT_PHASES: &[&str] = &["prepare", "command", "spawn", "request_write", "exchange", "exit_wait", "reap", "settle"];
+const WORKER_PHASES: &[&str] = &[
+    "total", "read_request", "confine", "store_open", "store_manifests", "store_index", "engine_init", "registry_list",
+    "registry_restore", "registry_blob_read", "executor_build", "invoke", "reply",
+];
+
+/// Every worker pid in the log has each listed phase once on its side.
+fn assert_each_phase_once_per_worker(lines: &[Line], extra_worker: &[&str], err: &str) -> usize {
+    let pids: std::collections::BTreeSet<u32> = lines.iter().filter(|l| l.side == "worker").map(|l| l.worker).collect();
+    assert!(!pids.is_empty(), "no worker line:\n{err}");
+    for pid in &pids {
+        let mine: Vec<&Line> = lines.iter().filter(|l| l.worker == *pid).collect();
+        for (side, phases) in [("parent", PARENT_PHASES), ("worker", WORKER_PHASES)] {
+            for phase in phases.iter().chain(if side == "worker" { extra_worker.iter() } else { [].iter() }) {
+                let n = mine.iter().filter(|l| l.side == side && l.phase == *phase).count();
+                assert_eq!(n, 1, "{side} phase {phase} appears {n} times for worker {pid}:\n{err}");
+            }
+        }
+    }
+    pids.len()
 }
 
 #[test]
@@ -140,18 +173,11 @@ fn on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answe
     assert_eq!(on_body, off_body, "the switch changes the answer");
     assert!(!out.contains("restact-phase"), "a phase line reached stdout:\n{out}");
 
-    let lines = parse(&err);
-    let pid = lines.iter().find(|l| l.side == "worker").expect("a worker line").worker;
+    let (lines, bad) = parse(&err);
+    assert!(bad.is_empty(), "unparseable phase lines: {bad:?}");
+    assert_eq!(assert_each_phase_once_per_worker(&lines, &[], &err), 1);
+    let pid = lines.iter().find(|l| l.side == "worker").unwrap().worker;
     let mine: Vec<&Line> = lines.iter().filter(|l| l.worker == pid).collect();
-    for (side, phases) in [
-        ("parent", &["prepare", "command", "spawn", "request_write", "exchange", "exit_wait", "settle"][..]),
-        ("worker", &["total", "read_request", "confine", "store_open", "store_manifests", "store_index", "engine_init", "registry_list", "registry_restore", "registry_blob_read", "executor_build", "invoke", "reply"][..]),
-    ] {
-        for phase in phases {
-            let n = mine.iter().filter(|l| l.side == side && l.phase == *phase).count();
-            assert_eq!(n, 1, "{side} phase {phase} appears {n} times for worker {pid}:\n{err}");
-        }
-    }
     // The line names what it counted.
     let index = mine.iter().find(|l| l.phase == "store_index").unwrap();
     assert!(index.extra.contains_key("objects"), "{:?}", index.extra);
@@ -163,4 +189,68 @@ fn on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answe
     let spawn = mine.iter().find(|l| l.side == "parent" && l.phase == "spawn").unwrap();
     let read = mine.iter().find(|l| l.side == "worker" && l.phase == "read_request").unwrap();
     assert!(read.at_us >= spawn.at_us, "the worker started before the parent spawned it");
+}
+
+/// Workers share one stderr; a line must land whole whatever else is writing.
+#[test]
+fn concurrent_isolated_calls_write_whole_lines_and_every_worker_has_every_phase_once() {
+    let host = start(Some("1"));
+    let port = host.port;
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(move || {
+                for _ in 0..4 {
+                    let (status, _) = get(port, "/v1/sys:objects").expect("the call answers");
+                    assert_eq!(status, 200);
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let err = host.log("host.err");
+    let (lines, bad) = parse(&err);
+    assert!(bad.is_empty(), "{} interleaved or malformed phase lines, first: {:?}", bad.len(), bad.first());
+    let workers = assert_each_phase_once_per_worker(&lines, &[], &err);
+    assert_eq!(workers, 32, "one worker per call");
+}
+
+/// The component path the benchmark measures: a deployed Wasm verb asks the parent for its artifact.
+#[test]
+fn a_component_verb_reports_the_artifact_phases_on_both_sides() {
+    let wasm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm");
+    let Ok(bytes) = std::fs::read(&wasm) else {
+        eprintln!("skipped: {} is not built", wasm.display());
+        return;
+    };
+    let host = start(Some("1"));
+    let (status, body) = request(host.port, "POST", "/v1/modules?verb=bench:a&kind=action", "application/wasm", &bytes).expect("deploy answers");
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let mut answer = Vec::new();
+    for _ in 0..2 {
+        let (status, body) = request(host.port, "POST", "/v1/bench:a", "text/plain", b"a b c").expect("call answers");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        answer = body;
+    }
+    assert!(!answer.is_empty());
+    std::thread::sleep(Duration::from_millis(500));
+    let err = host.log("host.err");
+    let (lines, bad) = parse(&err);
+    assert!(bad.is_empty(), "{bad:?}");
+    // The first call may compile or find the deploy's entry; either way every worker asked and the parent answered.
+    for pid in lines.iter().filter(|l| l.side == "worker" && l.phase == "total").map(|l| l.worker) {
+        let mine: Vec<&Line> = lines.iter().filter(|l| l.worker == pid).collect();
+        for (side, phase) in [("worker", "artifact_ask"), ("worker", "artifact_open"), ("parent", "artifact_answer")] {
+            let n = mine.iter().filter(|l| l.side == side && l.phase == phase).count();
+            assert_eq!(n, 1, "{side} {phase} appears {n} times for worker {pid}:\n{err}");
+        }
+        let answer = mine.iter().find(|l| l.phase == "artifact_answer").unwrap();
+        assert!(matches!(answer.extra.get("cache").map(String::as_str), Some("hit" | "miss")), "{:?}", answer.extra);
+        let ask = mine.iter().find(|l| l.phase == "artifact_ask").unwrap();
+        assert!(ask.extra.get("bytes").is_some_and(|b| b.parse::<u64>().is_ok_and(|b| b > 0)), "{:?}", ask.extra);
+        let read = mine.iter().find(|l| l.phase == "registry_blob_read").unwrap();
+        assert!(read.extra.get("n").is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n >= 1)), "{:?}", read.extra);
+    }
 }

@@ -467,8 +467,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
-    if let Some(kb) = phase_timing::peak_rss_kb() {
-        total.note(format_args!("peak_rss_kb={kb}"));
+    if total.is_on() {
+        if let Some(kb) = phase_timing::peak_rss_kb() {
+            total.note(format_args!("peak_rss_kb={kb}"));
+        }
     }
     Ok(())
 }

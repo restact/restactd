@@ -21,6 +21,9 @@
 # rows by SQL. Every point then invokes its last seeded route and reads its last seeded object, and a
 # point where either fails is recorded as not measured.
 #
+# Every point runs warm: seeding leaves the store in the page cache, so the filesystem numbers are not a cold
+# start after a reboot. A phase line that reaches stderr corrupted is dropped and counted (lines_dropped).
+#
 # Linux only: RSS comes from /proc, the storage class from /sys. Needs bash, python3, curl; the
 # PostgreSQL leg needs docker and a host built with `--features postgres` (BENCH_PG_BIN).
 #
