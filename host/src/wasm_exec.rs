@@ -802,7 +802,13 @@ impl ExecCtx {
             Err(PreError::Other(InvokeError::Internal(detail.to_string())))
         };
         let Some(digest) = digest else { return fail(lead, "the stored component's hash is not a digest") };
-        let answer = match (ch.ask)(sha, &ch.fp) {
+        let mut ask_phase = crate::phase_timing::worker("artifact_ask");
+        let asked = (ch.ask)(sha, &ch.fp);
+        if let Ok(crate::frames::DecodedAnswer::Ok { tail, .. }) = &asked {
+            ask_phase.note(format_args!("bytes={}", tail.len()));
+        }
+        drop(ask_phase);
+        let answer = match asked {
             Ok(a) => a,
             // The production closure exits the worker on a broken exchange, so only a stand-in ask reaches this arm.
             Err(e) => {
@@ -817,9 +823,11 @@ impl ExecCtx {
         match fields.get("outcome").and_then(|o| o.as_str()) {
             Some("entry") => {
                 let admit = |c: &[u8], n: usize| self.census.admit(c, n).map(|_| ());
+                let open_phase = crate::phase_timing::worker("artifact_open");
                 let opened = restact_cwasm::open(&self.engine, &ch.boot_key, &ch.fp, &digest, &tail, admit)
                     .map_err(|e| e.to_string())
                     .and_then(|(c, sealed)| component_charge::Census::decode(&sealed).map(|census| (c, census)));
+                drop(open_phase);
                 let (component, census) = match opened {
                     Ok(x) => x,
                     Err(e) => {
@@ -1923,7 +1931,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // write-back erase every other key on the object (review M-int1). Bail instead.
     // A reload, `put_attrs` or lock failure is logged (stderr; worker-stdout is sacred;
     // conditional on `RESTACT_LOG`, which can silence the `TARGET_WASM` line) and returned
-    // as `Unavailable`, so the call never reports success for a write that did not happen.
+    // as `Unavailable`, so the call never reports success for a write that is not known to be in place.
     let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
         let mut failure: Option<InvokeError> = None;
         let locked = commit_locked(ctx, &[key], &mut || {
@@ -2333,8 +2341,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     claim.map_or(Ok(()), Err)
 }
 
-/// The failure a store fault at commit answers (restact#947): the write did not happen, so the
-/// call must not report success. The one place the status is chosen (`unavailable`, 503).
+/// The failure a store fault at commit answers (restact#947): the call must not report success, whether
+/// the write did not happen or its outcome is unknown. The one place the status is chosen (`unavailable`, 503).
 fn commit_store_failure() -> InvokeError {
     InvokeError::Unavailable("the object store failed while committing the invocation's writes".into())
 }
@@ -2401,9 +2409,9 @@ fn log_ancestry_discard(path: &str) {
 /// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
 /// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
 /// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
-/// transaction, but on FsStore a batch that fails part-way can leave earlier keys written
-/// (no journal; recorded in ADR-0046). Lifecycle reactions fire per changed OBJECT after all
-/// locks are released.
+/// transaction, and FsStore puts the rows back when a write fails (ADR-0184); a crash mid-batch
+/// can still leave part of the set on FsStore (no journal; recorded in ADR-0046). Lifecycle
+/// reactions fire per changed OBJECT after all locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
 fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
@@ -2644,11 +2652,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             staged.push((merged, created, true));
         }
-        // Phase B — commit the WHOLE write set as one unit (ADR-0050 / review C1): on
-        // PostgreSQL this is a single transaction, so the multi-key commit is atomic
-        // (all-or-nothing on a crash) and isolated (a cross-node reader never sees a
-        // torn subset); on FsStore/MemStore it is the prior per-key best-effort. The
-        // keys' write locks are held for the whole body, so no other writer interleaves.
+        // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
+        // puts every row back on any error the call returns, and a cross-node reader never
+        // sees a torn subset. Only PostgreSQL (one transaction) is also atomic across a crash.
+        // The keys' write locks are held for the whole body, so no other writer interleaves.
         let batch: Vec<(String, crate::store::Attrs)> = pending
             .iter()
             .zip(&staged)
@@ -2690,9 +2697,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            // The host can't tell what a faulted batch committed, so the outcome is unknown and an edge keeps its
-            // claim (ADR-0161 D21); only a fault raised before any write is a known failure.
-            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) {
+            // A fault raised before any write, or a batch the store put back whole (ADR-0184), is a known
+            // failure. Any other fault (a rollback that failed, a PostgreSQL commit whose answer was lost)
+            // leaves the outcome unknown, so an edge keeps its claim (ADR-0161 D21).
+            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) && !crate::store::is_batch_rolled_back(&e) {
                 crate::request::mark_unknown_outcome();
             }
             return Err(commit_fault("write", &e));

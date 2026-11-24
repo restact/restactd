@@ -1,3 +1,4 @@
 # Files that boot under RESTACT_ISOLATION=process without sourcing lib/test-host.sh, or lib/confinement-default.sh and calling it.
 # One `path  # reason` per line; a reasonless entry fails, and so does one whose file no longer boots under isolation.
 scripts/ci/image-boot-smoke.sh  # boots the image in a Linux container with the default `required`; the Docker host's kernel (on Docker Desktop, its VM's) and seccomp profile must provide Landlock
+scripts/bench-isolation.sh  # Linux-only benchmark; it measures the default `required` confinement on purpose, since that is what an isolating host runs

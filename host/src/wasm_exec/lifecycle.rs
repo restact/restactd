@@ -184,6 +184,7 @@ impl WasmtimeExecutor {
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
+        let engine_init = (role == StoreRole::Worker).then(|| crate::phase_timing::worker("engine_init"));
         let mut config = engine_config();
         // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
         // never configured, so no per-user wasmtime configuration file can feed this engine
@@ -252,6 +253,7 @@ impl WasmtimeExecutor {
         // reused for every per-component InstancePre.
         let linker = Arc::new(build_linker(&engine)?);
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
+        drop(engine_init);
         let ctx = ExecCtx {
             engine,
             wasi_limits,
@@ -372,8 +374,17 @@ impl WasmtimeExecutor {
             egress: None,
         };
         let exec = Self { ctx, store, restore_fault: std::sync::atomic::AtomicBool::new(false) };
+        let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("registry_restore"));
         exec.load_from_store(role)?;
+        drop(restore);
+        BLOB_READ.emit_worker("registry_blob_read");
         Ok(exec)
+    }
+
+    /// Writes the worker's invoke-time code-check reads as one phase line (#1816: an isolation worker reads a
+    /// record's code when it runs, not at restore).
+    pub(crate) fn emit_code_check_reads() {
+        BLOB_READ.emit_worker("code_check_read");
     }
 
     /// The refusal every request gets while the registry may not describe the store: a worker whose restore could
@@ -408,6 +419,7 @@ impl WasmtimeExecutor {
     /// through [`index_one`](Self::index_one) (blob → index → source-runtime register), the
     /// same per-record path the cross-node reload uses (review M-B).
     fn load_from_store(&self, role: StoreRole) -> Result<()> {
+        let mut list = (role == StoreRole::Worker).then(|| crate::phase_timing::worker("registry_list"));
         let recs = match self.store.deployments() {
             Ok(r) => r,
             // An empty registry would apply no declaration, so no role serves from it (ADR-0016). A server
@@ -424,6 +436,10 @@ impl WasmtimeExecutor {
                 return Ok(());
             }
         };
+        if let Some(l) = list.as_mut() {
+            l.note(format_args!("records={}", recs.len()));
+        }
+        drop(list);
         if role == StoreRole::Server {
             Self::check_route_layout(&recs)?;
         }
@@ -1143,6 +1159,10 @@ pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
 /// a worker serves a single request.
 pub(super) struct BlobMemo(std::collections::HashMap<String, BlobVerdict>);
 
+/// The worker's component-blob reads, reported as two phase lines: those while it restores the registry, then those
+/// its invoke-time code checks make.
+static BLOB_READ: crate::phase_timing::Accum = crate::phase_timing::Accum::new();
+
 /// A blob read's outcome: whether it is a component, absent, or why the read failed.
 pub(super) type BlobVerdict = std::result::Result<Option<bool>, BlobFault>;
 
@@ -1191,8 +1211,13 @@ impl BlobMemo {
     }
 
     /// One read of `sha` from `store`, kept apart from the memo so a caller can read without holding its lock.
+    /// Timed for the worker's phase lines: a restore read counts toward `registry_blob_read`, an invoke-time code
+    /// check toward `code_check_read`.
     pub(super) fn read(store: &dyn crate::store::Store, sha: &str) -> BlobVerdict {
-        match crate::store::read_blob(store, sha, crate::store::BlobClass::Component) {
+        let started = crate::phase_timing::stamp();
+        let read = crate::store::read_blob(store, sha, crate::store::BlobClass::Component);
+        BLOB_READ.add(started, read.as_ref().ok().and_then(|b| b.as_ref()).map_or(0, |b| b.len() as u64));
+        match read {
             Ok(Some(b)) => Ok(Some(looks_like_component(&b))),
             Ok(None) => Ok(None),
             Err(e) => Err(BlobFault { permanent: crate::store::is_blob_integrity_fault(&e), text: e.to_string() }),
