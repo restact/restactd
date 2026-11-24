@@ -3183,10 +3183,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Object-binding mode advert. Draft §Object binding. The `object-binding` token names a
     // COUPLED mode (`auto-create` / `strict`): a server in a coupled mode MUST advertise it, an
     // `implicit` server MUST NOT, and the advertised mode MUST be one of the three.
+    // An absent `objectBinding` means `implicit` (the draft's default), so such a server runs the implicit checks.
     let binding_mode = serde_json::from_str::<serde_json::Value>(&disc.body)
         .ok()
         .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(String::from))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "implicit".to_string());
     let binding_token = r.features.contains("object-binding");
     {
         let mode = binding_mode.clone();
