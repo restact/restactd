@@ -1,6 +1,6 @@
-//! The object capability's read tier: `object-data-read` covers `get` and `get-at`, and
-//! `object-data-access` (read and write) implies it (Objects draft, object data access). This host
-//! always implements writes, so it advertises the two together or neither.
+//! The object capability's read tier (Objects draft, "The read tier"): `object-data-read` covers
+//! `get` and `get-at`, and every token that implies it or `object-data-access` is advertised with it.
+//! This host always writes, so discovery carries `object-data-read` beside `object-data-access`.
 
 use std::sync::Arc;
 
@@ -50,7 +50,7 @@ async fn features(st: &Arc<AppState>, tok: &str) -> Vec<String> {
 
 /// This host always writes, so it advertises the read token with the access token.
 #[tokio::test(flavor = "multi_thread")]
-async fn read_and_access_are_advertised_together_or_not_at_all() {
+async fn discovery_advertises_the_read_token_with_the_access_token() {
     let st = state();
     let f = features(&st, &token("alice")).await;
     assert!(f.iter().any(|t| t == ACCESS), "control: this host advertises {ACCESS}");
