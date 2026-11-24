@@ -67,6 +67,7 @@ mod canonical_json;
 mod cron;
 mod verb_schema;
 mod checkpoint;
+mod claim_limiter;
 mod compile_cache;
 // The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
 #[allow(dead_code)]

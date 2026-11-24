@@ -1,6 +1,7 @@
 //! `RESTACT_WORKER_PHASE_TIMING` (restactd#1798): off, an isolating host writes no `restact-phase` line and
-//! answers as it always did; on, the parent and the worker each write one parseable line per phase to stderr,
-//! never to stdout, and the answer is the same bytes.
+//! answers as it always did; on, the parent and the worker each log one parseable line per phase as an `INFO`
+//! event on `restact.phase`, to stderr and never to stdout, in the text and the JSON log formats, and the answer
+//! is the same bytes.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -56,6 +57,11 @@ fn request(port: u16, method: &str, path: &str, content_type: &str, body: &[u8])
 
 /// An isolating host over a fresh data directory, with the demo native verbs so a call needs no component.
 fn start(timing: Option<&str>) -> Host {
+    start_with(timing, &[])
+}
+
+/// [`start`] with extra environment, such as a log format or filter.
+fn start_with(timing: Option<&str>, extra: &[(&str, &str)]) -> Host {
     let port = free_port();
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
@@ -71,6 +77,9 @@ fn start(timing: Option<&str>) -> Host {
         .stderr(std::fs::File::create(dir.path().join("host.err")).unwrap());
     if let Some(v) = timing {
         cmd.env(VAR, v);
+    }
+    for (k, v) in extra {
+        cmd.env(k, v);
     }
     let mut host = Host { child: cmd.spawn().expect("spawn restactd"), port, dir };
     let end = Instant::now() + Duration::from_secs(60);
@@ -189,6 +198,39 @@ fn on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answe
     let spawn = mine.iter().find(|l| l.side == "parent" && l.phase == "spawn").unwrap();
     let read = mine.iter().find(|l| l.side == "worker" && l.phase == "read_request").unwrap();
     assert!(read.at_us >= spawn.at_us, "the worker started before the parent spawned it");
+}
+
+/// In the JSON log format each phase is one whole JSON object on `restact.phase` at `INFO`, carrying the same line.
+#[test]
+fn in_the_json_log_format_each_phase_is_one_object_whose_message_is_the_line() {
+    let host = start_with(Some("1"), &[("RESTACT_LOG_FORMAT", "json")]);
+    let (_, err, out) = call(&host);
+    assert!(!out.contains("restact-phase"), "a phase line reached stdout:\n{out}");
+    let mut messages = Vec::new();
+    for l in err.lines().filter(|l| l.contains("restact-phase")) {
+        let ev: serde_json::Value = serde_json::from_str(l).unwrap_or_else(|e| panic!("not one JSON object ({e}): {l}"));
+        assert_eq!(ev["target"], "restact.phase", "{l}");
+        assert_eq!(ev["level"], "INFO", "{l}");
+        messages.push(ev["message"].as_str().unwrap_or_else(|| panic!("no message: {l}")).to_string());
+    }
+    let text = messages.join("\n");
+    let (lines, bad) = parse(&text);
+    assert!(bad.is_empty(), "unparseable phase messages: {bad:?}");
+    assert_eq!(assert_each_phase_once_per_worker(&lines, &[], &text), 1);
+}
+
+/// The lines are log events, so `RESTACT_LOG` decides whether they print: a filter that drops `restact.` at
+/// `INFO` hides them, and naming the target brings them back.
+#[test]
+fn a_narrower_log_filter_hides_the_lines_unless_it_names_restact_phase() {
+    let quiet = start_with(Some("1"), &[("RESTACT_LOG", "warn")]);
+    let (_, err, _) = call(&quiet);
+    assert!(!err.contains("restact-phase"), "RESTACT_LOG=warn still printed phase lines:\n{err}");
+    let named = start_with(Some("1"), &[("RESTACT_LOG", "warn,restact.phase=info")]);
+    let (_, err, _) = call(&named);
+    let (lines, bad) = parse(&err);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(assert_each_phase_once_per_worker(&lines, &[], &err), 1);
 }
 
 /// Workers share one stderr; a line must land whole whatever else is writing.

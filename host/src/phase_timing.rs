@@ -1,9 +1,15 @@
 //! Per-phase timing of one isolated invocation, for `scripts/bench-isolation.sh`.
 //!
-//! Off unless `RESTACT_WORKER_PHASE_TIMING` is `1` or `true`, and then each phase writes one line to stderr:
-//! `restact-phase worker=<pid> side=<parent|worker> phase=<name> at_us=<unix us> dur_us=<us>[ k=v ...]`. The parent
-//! and its worker share the host's stderr, so the line is the only place the two halves meet; `worker=` is the
-//! worker's pid on both. Stdout is never written here: a worker's stdout carries frames only (`frames.rs`).
+//! Off unless `RESTACT_WORKER_PHASE_TIMING` is `1` or `true`, and then each phase is one `INFO` event on the
+//! `restact.phase` target whose message is
+//! `restact-phase worker=<pid> side=<parent|worker> phase=<name> at_us=<unix us> dur_us=<us>[ k=v ...]`.
+//! The text log format prints exactly that line; the JSON format carries it as `message`. The default
+//! `RESTACT_LOG` admits it, and a narrower filter needs `restact.phase=info`. The parent and its worker share the
+//! host's stderr, so the line is the only place the two halves meet; `worker=` is the worker's pid on both. Every
+//! value in it is host-made: pids, static names, counts and durations. Both processes install their subscriber
+//! before their first phase, and the subscriber writes each event, newline included, with one `write_all`, so two
+//! processes' lines do not interleave. Stdout is never written here: a worker's stdout carries frames only
+//! (`frames.rs`).
 //!
 //! Phases nest (a worker's `invoke` contains its `artifact_ask`), so a table of them is not a partition.
 
@@ -49,11 +55,9 @@ pub(crate) fn format_line(side: Side, pid: u32, phase: &str, at_us: u64, dur: Du
     format!("{PREFIX} worker={pid} side={} phase={phase} at_us={at_us} dur_us={}{sep}{extra}", side.name(), dur.as_micros())
 }
 
-/// Write one line with a single `write`: workers share the host's stderr, and `eprintln!` writes the line and its
-/// newline separately, so another process's line could land between them and corrupt both.
-fn write_line(mut line: String) {
-    line.push('\n');
-    let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+/// Log one line as an event on its own target, so it reaches stderr through the subscriber's writer.
+fn write_line(line: String) {
+    tracing::info!(target: crate::telemetry::facade::TARGET_PHASE, "{line}");
 }
 
 /// A phase's start, taken only when timing is on.
