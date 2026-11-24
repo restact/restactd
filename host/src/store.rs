@@ -1093,7 +1093,7 @@ fn query_full_prefix_scan(
 }
 
 /// The first `limit + 1` rows strictly after the cursor in the query's order, kept as the scan goes so a
-/// page holds O(limit) rows, not the whole prefix. It serves every query `query_full_prefix_scan` runs:
+/// page holds O(limit) rows, not the whole prefix. It serves every limited query `query_full_prefix_scan` runs:
 /// property order, a descending first page and an out-of-scope cursor. The sort key ends in the unique
 /// path, so the selection is exactly what `finish_query` sorts, filters and truncates to.
 struct PageSelector<'a> {

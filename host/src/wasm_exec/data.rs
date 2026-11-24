@@ -7195,12 +7195,26 @@ mod tests {
                 seed(&exec, &format!("t/s/r{i:03}"), "alice", &[("k", &k)]);
             }
             for order in [None, Some("k")] {
-                let (page, next) = exec
-                    .ctx
-                    .query_objects_until(TokenPlane::Query, "t/s/", order, false, None, 10, None, &bob(), 10_000, 3, None)
-                    .expect("page");
-                assert!(page.is_empty(), "{name} order={order:?}: the anchor denies bob");
-                assert!(next.is_some(), "{name} order={order:?}: the ancestor-read cap ends the page with a token");
+                // 100 rows: a page ends at the 65th (the second batch's first row spends the 3rd read), the
+                // next holds the last 35 and has no token. A memo cleared at any other interval changes the count.
+                let mut token: Option<String> = None;
+                let mut pages = 0usize;
+                loop {
+                    let (page, next) = exec
+                        .ctx
+                        .query_objects_until(
+                            TokenPlane::Query, "t/s/", order, false, None, 10, token.as_deref(), &bob(), 10_000, 3, None,
+                        )
+                        .expect("page");
+                    assert!(page.is_empty(), "{name} order={order:?}: the anchor denies bob");
+                    pages += 1;
+                    assert!(pages <= 10, "{name} order={order:?}: pagination does not terminate");
+                    match next {
+                        Some(t) => token = Some(t),
+                        None => break,
+                    }
+                }
+                assert_eq!(pages, 2, "{name} order={order:?}: the ancestor-read cap ends one page, the rest fits the next");
             }
         }
     }
