@@ -179,7 +179,9 @@ root and capture every bare data-plane request, running as the caller.
   reaches this gate as its canonical form (`{id}/:get` is `{id}:get`, `403` to a non-operator). A leading `:verb`
   or one after an empty segment is never joined, so `/:get`, `//:get` and `a//:x` stay refused.
 - **Operator clean-up.** The operator may `DELETE :code` of any root-scope verb on an auth-on host
-  (find one with `GET /v1/:onCreate/meta` or discovery).
+  (find one with `GET /v1/:onCreate/meta` or discovery). The core draft's "Verbs at Root Scope" section permits
+  this (a MAY, restact#197): a server may let an operator subject remove a verb at root scope without that verb's
+  `write` authority, because removal introduces no code.
 - **Root `:props`.** `PUT :verb/props` at root scope is operator-only (`403` otherwise): a declared
   property ACL resolves registry-wide, so a root declaration can still narrow, hide a member, make it
   `final` or inject a default across every object.

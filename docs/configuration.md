@@ -756,8 +756,9 @@ leading `:verb` or one after an empty segment (`/:get`, `//:get`) is never joine
 declaration on a root-scope verb would reshape every object's reads and writes: a property ACL only narrows an object's own policy, but it can still hide a member, wedge it `final` or inject a default everywhere.
 (3) **The operator may remove any root-scope verb**: on an auth-on host `DELETE /v1/:get/code` (and
 likewise any other root-scope route) by a `sub:` operator of `RESTACT_ADMIN_RESET` succeeds even when the
-operator does not own the verb; everyone else is unchanged. This is the clean-up for a registration
-planted earlier; `/admin/reset` wipes the whole host and is not the remedy. **A delegated request is never the operator**, even when its grant's subject is a root-scope operator: it is an ordinary caller at the four operator paths (deploy via `POST /v1/modules`, `PUT :verb/code` and rollback, root `PUT :verb/props`, and the operator root `DELETE`). To find a planted root-scope verb,
+operator does not own the verb; everyone else is unchanged. The specification permits this: a server may
+let an operator subject remove a verb at root scope without that verb's `write` authority, since removal
+introduces no code. This is the clean-up for a registration planted earlier; `/admin/reset` wipes the whole host and is not the remedy. **A delegated request is never the operator**, even when its grant's subject is a root-scope operator: it is an ordinary caller at the four operator paths (deploy via `POST /v1/modules`, `PUT :verb/code` and rollback, root `PUT :verb/props`, and the operator root `DELETE`). To find a planted root-scope verb,
 read the verbs listed in discovery (`GET …/meta` answers `403` to the operator on a verb it does not
 own, so it cannot be used for this). Deployments are stored under their canonical route (an empty segment
 is dropped and every `{name}` is spelled `{id}`). A server that finds a record stored under a non-canonical spelling, with or without a row already under the canonical
