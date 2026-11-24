@@ -623,10 +623,8 @@ impl ExecCtx {
         }
     }
 
-    /// Whether the code `dv` runs can be trusted to be there, in an isolation worker (restactd#1816): the
-    /// restore did not read it, so the first use of each distinct blob does, and a fault answers like a
-    /// fenced record (ADR-0016) and is logged as the restore logs one. `None` in any other role, for a native
-    /// entry and for healthy code.
+    /// The fault of the code `dv` runs, read on its first use in an isolation worker, whose restore skips the
+    /// read (ADR-0016 amendment). `None` in any other role, for a native entry and for healthy code.
     fn unchecked_code_fault(&self, route: &str, dv: &DeployedVerb) -> Option<CodeFault> {
         let memo = self.code_checks.as_ref()?;
         if dv.native.is_some() {

@@ -119,7 +119,7 @@ fn an_invoke_after_a_worker_restore_reads_only_the_blob_it_runs() {
     }
 }
 
-/// A record in today's stored JSON shape (no kind field of any new design) restores in the worker and runs.
+/// A record in today's stored JSON shape, with no `component` field, restores in the worker and runs.
 #[test]
 fn a_record_written_before_any_new_field_restores_in_a_worker_and_runs() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -352,6 +352,14 @@ fn a_composed_child_with_its_blob_gone_is_refused_and_the_root_is_not_marked() {
                 "{label} {fault_kind:?}: the root's own outcome is answered, not the child's store fault: {res:?}"
             );
             assert_eq!(ctx.store_fault(), None, "{label} {fault_kind:?}: only a root's fault is marked for the parent");
+            // The child is refused by the code check, not by a raw store error surfacing as a trap.
+            match &res {
+                Err(crate::wasm_exec::InvokeError::Guest { code, message }) => {
+                    assert_eq!(code, "unavailable", "{label} {fault_kind:?}: the child's refusal is the fenced answer: {res:?}");
+                    assert!(!message.contains(&leaf_sha), "{label} {fault_kind:?}: no blob digest reaches the caller: {res:?}");
+                }
+                other => panic!("{label} {fault_kind:?}: expected the root to fail with the child's refusal: {other:?}"),
+            }
         }
     }
 }
