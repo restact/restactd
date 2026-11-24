@@ -6,7 +6,7 @@
 #   2. The ADR-0116 `Adoption: YYYY-MM-DD` line must hold a real calendar date.
 #   3. The byte freeze: scripts/wit-freeze.lock holds the raw sha256 of wit/world.wit, host/wit/world.wit
 #      and sdk/rust/wit/world.wit; any byte change in any copy fails, comments and whitespace included.
-# The flip step fills in the adoption date and runs `scripts/check-wit-contract.sh --freeze` to write the
+# The flip step fills in the adoption date (the date of the first tag without `-rc`) and runs `scripts/check-wit-contract.sh --freeze` to write the
 # lock. Until then checks 2 and 3 fail on purpose, which is the merge guard for the freeze change.
 # Overrides: WIT_DIR, WIT_BASELINE, WIT_ADR (the ADR file), WIT_FREEZE_LOCK, WIT_FREEZE_ROOT (the root the
 # lock's repo-relative paths resolve against, default the repo root).

@@ -87,7 +87,7 @@ The runner prints the target and the advertised features to stderr, then one lin
 
 | Result | Meaning |
 |---|---|
-| `PASS` | The behavior matched. |
+| `PASS` | The behavior matched. A check may add a note in parentheses: which of several allowed outcomes the server gave, or a leg it did not run. |
 | `FAIL` | A must-level or advertised-feature check did not match. The line gives the status and a body excerpt. |
 | `WARN` | A should-level check did not match. |
 | `SKIP` | The server does not advertise the feature, or a token or fixture was not supplied. |
@@ -103,11 +103,47 @@ For a harness, `--format json` prints one JSON object per line for each check in
 {"id":"OPT/ASYNC-02","result":"SKIP","detail":"feature 'async-operations' not advertised"}
 ```
 
-`result` is `PASS`, `FAIL`, `WARN` or `SKIP`, and `detail` is the reason, or `null` for a `PASS`. The exit status and stderr are the same as for the table. Treat exit 2 as an error: the list may be empty or the run may be unusable.
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`, and `detail` is the reason, or `null` for a `PASS`, unless the check adds a note: which of several allowed outcomes the server gave, or a leg it did not run. The exit status and stderr are the same as for the table. Treat exit 2 as an error: the list may be empty or the run may be unusable.
 
 The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `DISCOVERY/`, `IDENT/`, `OPENAPI/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
 
 When the base URL carries a path prefix, four more core checks run: `CORE/BASE-01` to `CORE/BASE-04` (discovery at the base, the async `Location`, `service.openapi`, `$links` and `$verbs` references resolving to the base's origin and prefix, no route carrying the prefix, a strict Content-Security-Policy on verb output: `default-src` and `form-action` exactly `'none'`, and any script, worker, object or frame directive `'none'`). `CORE/BASE-03` reads discovery after setup and cannot tell a route that carries the prefix from an object that happens to be named like it. At a root base URL they are not recorded.
+
+## What the suite covers
+
+Every check id maps to one document of the specification, except the few `restactd` rows, which cover reference-host behavior no draft defines. The Notes column lists the main sections, not every one. `--profile core` runs only the checks the core draft defines, requires the core tokens a core server advertises (`query-input`), and fails rather than skips a check gated on one.
+
+| Document | Checks | Notes |
+|---|---|---|
+| Core (`draft-byrd-restact-protocol-00`) | Yes | Addressing, verb resolution, HTTP method semantics, errors, resource limits, composition, consistency, caller and execution identity, native representation, verb declaration (deployment profile), verb properties, ownership, grammar, the capability model, base URL, the object-data noun, discovery, asynchronous operations and authorization policy. This is the `--profile core` set. |
+| Objects | Yes | Declared data properties, object binding, accessor verbs, object listing, object data access, conditional verb management and binary values. |
+| Events | Yes | Publishing events, verb subscriptions, triggers and schedules, registration resources and delivery over server-sent events. |
+| Delegation | Yes | Delegated tokens, client actors, grants, operator ownership recovery, path-scoped sub-tokens and the provenance facet. They need the per-subject tokens above, so they skip without them. |
+| HTTP Verbs | Yes | Verb HTTP handlers: request access, status, headers, content type, the commit predicate, and webhook verification schemes. The webhook checks need a secrets mount and run only in their own leg. |
+| restactd's own behavior | A few | Four checks of reference-host behavior that no draft defines yet: admin reset, operations listing, and two event-subscription rules. |
+| Connectors | None | No check is defined by this draft. |
+| Presentation | None | No check is defined by this draft. |
+| MCP | None | The `restact mcp` bridge has its own black-box suites, which are not part of this runner. |
+
+The per-check table is `CHECK_DOCS` in [`conformance/src/checkdocs.rs`](../../conformance/src/checkdocs.rs); the runner prints each check's document and section next to its id.
+
+`./scripts/conformance-test.sh` runs the suite against restactd in these legs, each with its own host:
+
+| Leg | What runs |
+|---|---|
+| In-process executor and process-isolation worker | Every check, with HS256 tokens for the subjects above, then `--profile core` again, then `--profile core` on a host with eventing and delegation switched off. |
+| Strict binding (in-process) and auto-create binding (process isolation) | Only the object-binding, fresh-key, cascade and ancestor-claim checks. |
+| Webhook verification, both backends | Only the webhook checks and the discovery check that lists the schemes. |
+| HTTP verbs switched off, both backends | Only the check that the `verb-http-handler` token is absent. |
+| Disclosing host, both backends | Only the identity checks, on a host that discloses the real subject. |
+
+Not covered by any leg or check:
+
+- A server other than restactd. The suite is written to run against any server, but only restactd is run against it in this repository.
+- PostgreSQL storage, OIDC, a trusted identity header, TLS and connector egress. The legs use the filesystem or in-memory store and HS256 tokens.
+- A check that needs a fixture or token that is not supplied is skipped. Without the JavaScript runner's counter fixture the script checks skip, and without the tokens every authorization check skips.
+- `OPT/ADMIN-CKPT-01`. No leg advertises `admin-checkpoint`, because none sets `RESTACT_ADMIN_CHECKPOINT` or `RESTACT_CHECKPOINT_INTERVAL_SECS`, so it always skips here.
+- A requirement with no observable HTTP behavior, and the validity of OpenAPI documents (see Limits).
 
 ## Limits
 

@@ -264,6 +264,7 @@ impl Store for ParkStore {
     fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
         let rows = self.inner.registrations();
         if let Some(tx) = self.read_parked.lock().unwrap().take() {

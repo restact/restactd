@@ -195,6 +195,10 @@ smoke_bad "a missing py-runner token is reported"       'py-runner|py runner' sl
 smoke_bad "a slim image that reports postgres features is reported" 'features' slim "$FULL_V" "${REL_SLIM[@]}"
 smoke_bad "a full image that reports no features is reported"       'features' full "$SLIM_V" "${REL_FULL[@]}"
 
+# -- the published run line: no secret, only the flag that lets the host bind --------------------------------
+smoke_bad "a published run line the host refuses (no secret, no auth) is reported" 'published' slim "$SLIM_V" "${REL_SLIM[@]}" FAKE_REFUSE_UNAUTH=1
+smoke_bad "a published run line whose JavaScript tier is off is reported" 'published' slim "$SLIM_V" "${REL_SLIM[@]}" FAKE_TIERS=py
+
 # -- release mode: layout and tiers -------------------------------------------------------------------
 smoke_bad "a checkout-layout boot is reported (the image must run in installed mode)" 'layout' slim "$SLIM_V" FAKE_LAYOUT=checkout FAKE_DOCS=0 FAKE_DB=refuse
 smoke_bad "a missing JavaScript tier is reported" 'java|js' slim "$SLIM_V" "${REL_SLIM[@]}" FAKE_TIERS=py

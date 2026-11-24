@@ -93,8 +93,9 @@ profile or flag exits 2 before any request. Two core checks assert the reserved 
 The table is coloured only when stdout is a terminal and `NO_COLOR` is unset or empty.
 `--format json` prints one JSON object per line for each check instead of the table, and nothing
 else on stdout: `{"id":"CORE/DISC-03","result":"PASS","detail":null}`. `result` is
-`PASS`/`FAIL`/`WARN`/`SKIP`; `detail` is the reason, `null` on a PASS. The exit code and stderr do
-not change; an unknown format exits 2 like an unknown profile.
+`PASS`/`FAIL`/`WARN`/`SKIP`; `detail` is the reason, `null` on a PASS unless the check adds a note:
+which of several allowed outcomes the server gave, or a leg it did not run. The exit code and
+stderr do not change; an unknown format exits 2 like an unknown profile.
 
 ## Coverage (what it asserts)
 

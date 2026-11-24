@@ -16,7 +16,7 @@
 #   SKIP_SMOKE=1  skip the smoke;  RESTACT_TEST_PORT  the smoke's port (default 9351)
 # Steps: the binaries (Linux: build-linux.sh in the pinned manylinux_2_28 container, which also checks the glibc
 # floor; macOS: build-binaries.sh natively), then package.sh (with the committed release/notices) for restactd, restactd-full, restact and
-# restact-conformance, then smoke.sh on the slim tarball (with the conformance tarball) and on the full one.
+# restact-conformance, then smoke.sh on the slim tarball (with the restact and conformance tarballs) and on the full one.
 # The runners tarball is not per target: it is packed once, by the verify stage.
 # Failure: non-zero, `build-target: <reason>` on stderr. Usage: exit 2. Bash 3.2 clean (macOS).
 set -euo pipefail
@@ -82,8 +82,8 @@ pk --product restact-conformance --bin "$BIN/restact-conformance" --fixtures "$F
 
 if [ -z "${SKIP_SMOKE:-}" ]; then
   export RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-9351}"
-  step "smoke: restactd (slim, with the conformance tarball)"
-  bash scripts/release/smoke.sh "$OUT/restactd-v$V-$T.tar.gz" --flavour slim --commit "$commit" "$OUT/restact-conformance-v$V-$T.tar.gz"
+  step "smoke: restactd (slim, with the restact and conformance tarballs)"
+  bash scripts/release/smoke.sh "$OUT/restactd-v$V-$T.tar.gz" --flavour slim --commit "$commit" --client "$OUT/restact-v$V-$T.tar.gz" "$OUT/restact-conformance-v$V-$T.tar.gz"
   step "smoke: restactd-full"
   bash scripts/release/smoke.sh "$OUT/restactd-full-v$V-$T.tar.gz" --flavour full --commit "$commit"
 fi

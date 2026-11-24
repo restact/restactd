@@ -2,16 +2,17 @@
 status: accepted
 amends: [23]
 summary: >-
-  The WIT package rest-act:plugin@0.1.0 is not frozen until outside adoption: the first public
-  release of restactd, or earlier if a maintainer declares it. Until then each change needs
-  maintainer approval and a breaking one lands as one coordinated change set. After adoption,
-  additions stay in 0.1.0 behind feature tokens, a breaking change needs a new package version, and
-  world.wit is not edited.
+  The WIT package rest-act:plugin@0.1.0 is not frozen until outside adoption: the first restactd
+  release without an -rc suffix, or earlier if a maintainer declares it. Until then each change needs
+  maintainer approval and a breaking one lands as one change set. After adoption, additions stay in
+  0.1.0 behind feature tokens, a breaking change needs a new package version, and world.wit is not
+  edited.
 ---
 # ADR-0116 — The WIT package freezes at outside adoption
 
 Decided 2026-10-17 (restactd #351).
 Revised 2026-10-23 (restactd #621).
+Revised 2026-11-24 (restactd #1795).
 
 Adoption: <flip date>
 
@@ -36,8 +37,8 @@ freeze already protects someone.
 ### D1. Adoption starts the freeze
 
 The package is every file under `wit/`. It is not frozen until outside adoption, which starts at the
-first public release of restactd, or earlier on the day a maintainer declares it. The adoption
-date is recorded in the line under this ADR's header when it happens.
+first release of restactd without an `-rc` suffix, or earlier on the day a maintainer declares it.
+The adoption date is recorded in the line under this ADR's header when it happens.
 
 ### D2. Before adoption: discouraged, and approved one change at a time
 
@@ -127,7 +128,7 @@ This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Ot
 - **Freeze when an outside party is known to depend on the package.** Rejected: once restactd is
   public, anyone may build against the package without telling us. That signal might never be
   observed, so the freeze would start late or never, after a break had already reached someone. The
-  first public release is an event we control and can see.
+  first release without `-rc` is an event we control and can see.
 - **No approval step before adoption.** Rejected: every change moves eight places at once, and the
   package is what the draft and the conformance suite describe. Requiring approval keeps changes
   rare and deliberate.
@@ -179,6 +180,14 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
    other component and script verb call on the host.
 3. The draft's same-version rule and D3 disagree until #627 confirms the rule binds from adoption.
 4. How a host serves two package versions after adoption is not designed.
+
+## Amendment (2026-11-24): a release candidate does not trigger adoption
+
+Chris ruled on restactd #1795 that a public release candidate does not start the freeze. D1 and the
+alternatives above name the first tag with no `-rc` suffix as the start. A
+candidate's release notes say the package may still change, every release's notes record the
+protocol revision, the package name, a digest of the `wit/*.wit` files and the conformance version
+(`docs/project/releasing.md`), and the maintainer's earlier-declaration option is unchanged.
 
 ## References
 

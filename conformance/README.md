@@ -69,9 +69,10 @@ stdout is a terminal and `NO_COLOR` is unset or empty.
 {"id":"OPT/VND-01","result":"SKIP","detail":"feature 'verb-not-deployed' not advertised"}
 ```
 
-`result` is `PASS`, `FAIL`, `WARN` or `SKIP`; `detail` is the reason, or `null` for a `PASS`. The
-exit code and stderr are the same in both formats. `RESTACT_CONFORMANCE_TIMING` applies only to the
-table.
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`; `detail` is the reason, or `null` for a `PASS`,
+unless the check adds a note: which of several allowed outcomes the server gave, or a leg it did
+not run. The exit code and stderr are the same in both formats. `RESTACT_CONFORMANCE_TIMING`
+applies only to the table.
 
 ## Coverage
 

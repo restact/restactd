@@ -19,7 +19,7 @@ An optional behaviour is advertised as a token in `service.features`, and a new 
 - The Rust embedding API that [Embed restactd in a Rust app](../building-applications.md) describes.
 - Environment variable names and defaults in [Configuration](../configuration.md).
 
-The core (the addressing grammar, the function and action methods, the data plane, problem documents and discovery) follows the draft specification and is checked by the [conformance suite](../reference/conformance.md). The draft itself is not an adopted standard and can change.
+The core (the addressing grammar, the function and action methods, the data plane, problem documents and discovery) follows the draft specification and is checked by the [conformance suite](../reference/conformance.md), which lists [what it covers and what it does not](../reference/conformance.md#what-the-suite-covers). Each release's notes record the [protocol revision, WIT digest and conformance version](releasing.md#the-compatibility-baseline) it ships. The draft itself is not an adopted standard and can change.
 
 ## Stored data and upgrades
 
