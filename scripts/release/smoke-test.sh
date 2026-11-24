@@ -235,27 +235,49 @@ grep -Eq '^(ok  |FAIL) +- restact ' "$tmp/out" && bad "a run without --client me
 tcv="$(mkclient devclient 0.1.0-dev)"
 [ "$(rc "$serve_t" --flavour slim --client "$tcv")" = 2 ] && ok "a -dev restact archive beside a 0.1.0 restactd exits 2" || bad "mismatched client and server versions must exit 2"
 
-# The walkthrough page and the smoke print the same function and the same answers; a drift in either is a red row here.
-# drift PAGE: 0 when PAGE's summary.js heredoc equals smoke.sh's and every {"books":...} answer on PAGE is asserted in smoke.sh.
+# The walkthrough page and the smoke run the same function, seed bodies and commands and print the same lines; a drift in
+# either is a red row here. drift PAGE [SMOKE]: 0 when PAGE's summary.js equals SMOKE's, and every seed body, answer, printed
+# line (restact errors, deployed, ls rows, /policy) and command on PAGE is also in SMOKE (default: smoke.sh).
 drift() {
-  python3 -I - "$1" "$SMOKE" <<'PY'
+  python3 -I - "$1" "${2:-$SMOKE}" <<'PY'
 import re, sys
 page, smoke = (open(a).read() for a in sys.argv[1:3])
+smoke = smoke.replace("\\$", "$")
 a = re.search(r"cat > summary\.js <<'EOF'\n(.*?)\nEOF\n", page, re.S)
 b = re.search(r"summary\.js\" <<'JS'\n(.*?)\nJS\n", smoke, re.S)
 if not a or not b or a.group(1) != b.group(1):
     sys.exit(1)
 answers = set(re.findall(r'^\{"books":.*\}$', page, re.M))
-sys.exit(0 if answers and all(x in smoke for x in answers) else 1)
+bodies = re.findall(r"^echo '(.*)' \| RESTACT_TOKEN=\$\w+ restact put ", page, re.M)
+cmds = re.findall(r"^(?:RESTACT_TOKEN=\$\w+ )?(restact (?:deploy|call|get|ls) [^|\n]*)$", page, re.M)
+outs = re.findall(r"^(restact: .*|deployed .*|library/book/\d+  \d+|\{\"execute\".*)$", page, re.M)
+need = list(answers) + ["'%s'" % x for x in bodies] + outs
+missing = [x for x in need if x not in smoke] + [c for c in cmds if not re.search(re.escape(c) + r"(?:\)| 2>&1)", smoke)]
+sys.exit(0 if answers and bodies and not missing else 1)
 PY
 }
 page="$here/../../docs/guides/caller-walkthrough.md"
 if [ -f "$page" ]; then
-  drift "$page" && ok "the walkthrough's summary.js and answers match the smoke's" || bad "docs/guides/caller-walkthrough.md and smoke.sh disagree on summary.js or an expected answer"
+  drift "$page" && ok "the walkthrough's summary.js and answers match the smoke's" || bad "docs/guides/caller-walkthrough.md and smoke.sh disagree on summary.js, a seed body, a command or an expected line"
   sed 's/page.objects.map/page.objects.filter(Boolean).map/' "$page" >"$tmp/page-js-drift.md"
   drift "$tmp/page-js-drift.md" && bad "a changed summary.js on the page is not caught" || ok "a changed summary.js on the page is caught"
   sed 's/"pages":667/"pages":666/' "$page" >"$tmp/page-answer-drift.md"
   drift "$tmp/page-answer-drift.md" && bad "a changed expected answer on the page is not caught" || ok "a changed expected answer on the page is caught"
+  # each perturbation is a one-line edit of a copy, on the page side and on the smoke side
+  pd() { sed "$1" "$page" >"$tmp/page-drift.md"; drift "$tmp/page-drift.md" && bad "page drift not caught: $2" || ok "page drift caught: $2"; }
+  sd() { sed "$1" "$SMOKE" >"$tmp/smoke-drift.sh"; drift "$page" "$tmp/smoke-drift.sh" && bad "smoke drift not caught: $2" || ok "smoke drift caught: $2"; }
+  pd 's/"pages":"412"/"pages":"413"/' "a seed body"
+  pd 's/ --deny event//' "the deploy flags"
+  pd 's/no object data at/no data at/' "the 404 line"
+  pd 's/requires its owner$/requires an owner/' "the 403 line"
+  pd 's/^library\/book\/9  4$/library\/book\/9  5/' "an ls row"
+  pd 's/"read":"owner","write"/"read":"public","write"/' "the policy output"
+  pd 's/restact get library:summary\/policy/restact get library:summary\/policyx/' "a command"
+  sd 's/Number(r.properties.pages)/Number(r.properties.pagez)/' "summary.js"
+  sd 's/no object data at/no data at/' "the 404 line"
+  sd 's/"pages":"412"/"pages":"413"/' "a seed body"
+  sd 's/requires its owner"; chk/requires an owner"; chk/' "the 403 line"
+  sd 's/library:summary\/policy)/library:summary\/policyx)/' "the /policy command"
 else bad "docs/guides/caller-walkthrough.md exists"; fi
 
 [ "$fail" = 0 ] && echo "smoke-test: PASS" || { echo "smoke-test: FAIL"; exit 1; }

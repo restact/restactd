@@ -348,16 +348,17 @@ PY
   stop_host
 
   # docs/guides/caller-walkthrough.md: one function, two callers. The first client host stays unauthenticated (the README and the
-  # agent walkthrough deploy anonymously, which an authenticated host refuses); this one signs tokens with a secret.
+  # agent walkthrough deploy anonymously, which an authenticated host refuses); this one checks tokens against a secret.
+  # It runs on the fs store, as every host here does; the page's in-memory server answers the same.
   secret="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')"
   start_host client-auth "$prefix" RESTACT_JWT_SECRET="$secret"
   if wait_ready; then
     grep -q '^auth: HS256 bearer tokens' "$curlog"; chk $? "the authenticated client host logs auth: HS256 bearer tokens"
-    mint() { client_run env RESTACT_JWT_SECRET="$secret" restactd token mint "$@" 2>&1; }
+    mint() { RESTACT_JWT_SECRET="$secret" client_run restactd token mint "$@"; }
     ALICE="$(mint --sub alice --role staff)"; BOB="$(mint --sub bob)"
     distinct=1; if [ -n "$ALICE" ] && [ -n "$BOB" ] && [ "$ALICE" != "$BOB" ]; then distinct=0; fi
     chk "$distinct" "restactd token mint gives alice and bob distinct tokens"
-    as() { local t="$1"; shift; client_run env RESTACT_TOKEN="$t" "$@" 2>&1; }
+    as() { local t="$1"; shift; RESTACT_TOKEN="$t" client_run "$@" 2>&1; }
     cat >"$work/cwd/summary.js" <<'JS'
 function invoke(input) {
   const page = obj.query({ prefix: "library/book/" });
@@ -382,7 +383,7 @@ JS
     out="$(as "$BOB" restact ls objects --prefix library/book/)"
     is "$out" "$(printf 'library/book/1  4\nlibrary/book/9  4')"; chk $? "restact ls objects --prefix library/book/ as bob lists only books 1 and 9"
     out="$(printf '%s\n' '{"$policy":{"read":["role:staff"]}}' | as "$BOB" restact put library/book/1 --content-type application/json)"; rcode=$?
-    [ "$rcode" = 4 ] && case "$out" in *"requires its owner"*) true ;; *) false ;; esac; chk $? "restact put of a policy on library/book/1 as bob is refused with requires its owner, exit 4 (got $rcode: $out)"
+    is "$rcode:$out" "4:restact: forbidden (HTTP 403): writing '\$policy' on 'library/book/1' requires its owner"; chk $? "restact put of a policy on library/book/1 as bob is refused with requires its owner, exit 4 (got $rcode: $out)"
     printf '%s\n' '{"$policy":null}' | as "$ALICE" restact put library/book/3 --content-type application/json >/dev/null; chk $? "restact put library/book/3 with a null policy as alice exits 0"
     is "$(as "$BOB" restact call library:summary)" '{"books":3,"pages":1111,"titles":["Dune","Children of Dune","Foundation"]}'; chk $? "restact call library:summary as bob includes book 3 once its policy is removed"
     as "$BOB" restact discover --raw | python3 -I -c '
@@ -393,6 +394,7 @@ c = v["capabilities"]
 ok = c["interfaces"] == ["rest-act:plugin/host", "rest-act:plugin/object", "rest-act:plugin/identity"] and c["world"] == "plugin-object" and "runsAs" not in v
 sys.exit(0 if ok else 1)'
     chk $? "restact discover --raw as bob shows library:summary with host, object, identity, world plugin-object and no runsAs"
+    is "$(as "$ALICE" restact get library:summary/policy)" '{"execute":"public","owner":"alice","read":"owner","write":"owner"}'; chk $? "restact get library:summary/policy as alice shows execute public, owner alice"
     out="$(as "$ALICE" restact get library:summary/meta)"
     case "$out" in *'"interfaces":["rest-act:plugin/host","rest-act:plugin/object","rest-act:plugin/identity"]'*) true ;; *) false ;; esac; chk $? "restact get library:summary/meta as alice shows the same interfaces"
   else
