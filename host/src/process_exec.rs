@@ -1070,9 +1070,11 @@ impl ProcessExecutor {
         let answer = self.answer_artifact_inner(id, body, principal, asked, deadline_at, &loaded);
         // `miss` read the blob to compile; `hit` answered an entry without reading it (a cached one, or another
         // request's compile); `error` answered a failure or an absent blob.
-        let entry = matches!(&answer, crate::frames::Answer::Ok { fields, .. } if fields["outcome"] == "entry");
-        let cache = if loaded.get() { "miss" } else if entry { "hit" } else { "error" };
-        phase.note(format_args!("cache={cache}"));
+        if phase.is_on() {
+            let entry = matches!(&answer, crate::frames::Answer::Ok { fields, .. } if fields["outcome"] == "entry");
+            let cache = if loaded.get() { "miss" } else if entry { "hit" } else { "error" };
+            phase.note(format_args!("cache={cache}"));
+        }
         answer
     }
 
