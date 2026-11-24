@@ -674,7 +674,7 @@ pub(crate) async fn serve(
             // Only `sub:` entries hold host-wide (root-scope) authority; any other matcher
             // admits /admin/reset alone.
             if let Some(line) = crate::management::root_scope_operator_line(subs, auth_configured) {
-                println!("{line}");
+                tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
             }
         }
         None => println!("admin reset: off (RESTACT_ADMIN_RESET unset or refused)"),

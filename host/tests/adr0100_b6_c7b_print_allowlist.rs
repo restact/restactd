@@ -329,11 +329,6 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/server/serve.rs", r#"println!("admin reset: off (RESTACT_ADMIN_RESET unset or refused)")"#, "D3 residual: admin-reset posture (off)"),
     (
         "src/server/serve.rs",
-        r#"println!("{line}")"#,
-        "D3 residual: root-scope operator count",
-    ),
-    (
-        "src/server/serve.rs",
         r#"println!(
                     "admin reown: on for [{}] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates)",
                     policy::render_subjects(&subs).join(", ")
@@ -931,7 +926,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 56, "the D3 residual is 40 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 55, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────
