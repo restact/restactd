@@ -122,7 +122,7 @@ tokens `401`).
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max SSE stream lifetime; client reconnects with `Last-Event-ID`. |
 | `RESTACT_DISABLE_SCHEDULES` | *(on)* | Kill the schedule timer (registration → `501`). |
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Registration floor for `intervalSeconds`. |
-| `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` | `32` each | Per-tenant live-registration caps; past one, `429` `quota`. |
+| `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` | `32` each | Per-tenant live-registration caps, shared by nodes on one PostgreSQL database; past one, `429` `quota`. |
 | `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` | `4` | Schedule/subscription creates and deletes one authenticated caller may have running at once; past it, `429` `quota` + `Retry-After: 1`. `0`/`off` disables. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Min gap between two firings of one subscription. |
 | `RESTACT_LIFECYCLE_HOOKS` | on | `off`/`0`/`false` makes deployed onCreate/onChange/onDelete hooks inert. A JSON or binary PUT fires onCreate (new) or onChange (existing). |

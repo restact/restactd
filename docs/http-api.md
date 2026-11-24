@@ -979,7 +979,8 @@ A registration body is strict. `POST /v1/schedules` takes `target` and `interval
 `id`, `createdAt`, `lastFiredAt` and `lastOutcome` included) or one of the wrong type is `400 invalid-input`, and
 nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and
 `DELETE` and neither `PUT` nor `PATCH`. The per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`)
-answers `429` `quota` without a `Retry-After`, since the cap does not reset with time. An authenticated caller who already has
+answers `429` `quota` without a `Retry-After`, since the cap does not reset with time. Nodes that share one
+PostgreSQL database count against the same cap. An authenticated caller who already has
 `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (4) creates or deletes running is refused at once with `429` `quota` and
 `Retry-After: 1`; a refused `DELETE` removes nothing.
 
