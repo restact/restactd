@@ -194,6 +194,8 @@ pub(crate) mod fault_store_tests;
 #[cfg(test)]
 pub(crate) mod fenced_record_tests;
 #[cfg(test)]
+pub(crate) mod registry_restore_work_tests;
+#[cfg(test)]
 pub(crate) mod blocking_offload_tests;
 #[cfg(test)]
 pub(crate) mod idem_runtime_thread_tests;
