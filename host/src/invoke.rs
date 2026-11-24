@@ -1238,8 +1238,9 @@ async fn webhook_pipeline(
         .await
     };
     let claimed = claimed.map_err(|join| {
+        // A panic is not claim capacity, so it answers as a failed check, not a retry-in-a-second refusal.
         eprintln!("webhook claim task failed: {join}");
-        refuse(v::claim_not_admitted(false))
+        refuse(v::unavailable("secret-unavailable"))
     })?;
     let guard = match claimed {
         Ok(g) => g,

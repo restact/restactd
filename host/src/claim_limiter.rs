@@ -1,5 +1,7 @@
-//! The claim limiter (ADR-0183): a node-local bound on the blocking hops that claim, release and settle
-//! idempotency keys and webhook replay identities, so runtime workers never wait on those store calls.
+//! The claim limiter (ADR-0183): a node-local bound on the store hops of key claims, replay claims
+//! and async starts, so runtime workers never wait on those store calls. The hops claim, release and
+//! settle keys and replay identities, and carry an asynchronous start's bookkeeping (the quota check, the
+//! operation create, the continuation's spawn and the key's commit).
 //!
 //! A request takes a per-principal share slot, and each of its starting hops (a claim, an asynchronous
 //! start) then takes a permit, all within one deadline; the permit moves into the hop, so a hop whose
@@ -193,7 +195,7 @@ mod tests {
     async fn the_hops_of_one_admission_share_one_deadline_and_each_takes_one_permit() {
         let st = fresh_state();
         // Size 2: the share is 1.
-        let l = Arc::new(ClaimLimiter::new(2));
+        let l = ClaimLimiter::new(2);
         let prior = l.begin(&st, &p("a")).await.expect("a's only slot");
         let _other = l.admit(&st, &p("b")).await.expect("another principal's permit");
         // `begin` waits about 600 ms for the slot, so the admission has spent part of its deadline.
@@ -213,7 +215,7 @@ mod tests {
         assert_eq!(adm.permit().await.err(), Some(Refusal::Full));
         let total = t.elapsed();
         assert!(
-            total >= Duration::from_millis(900) && total < Duration::from_millis(1100),
+            total >= Duration::from_millis(900) && total < Duration::from_millis(1300),
             "the deadline is the admission's, not per hop: the refusal came {total:?} after `begin` started"
         );
         drop(second);

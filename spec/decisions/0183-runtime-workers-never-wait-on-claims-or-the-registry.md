@@ -227,12 +227,15 @@ its dropped request is capacity an attacker can pile up by connecting and discon
 
 - Code:
   - `host/src/invoke.rs`: the idempotency gate and guard, the webhook replay guard, the asynchronous start.
+  - `host/src/claim_limiter.rs`: the limiter, the share and the admission.
   - `host/src/principal_inflight.rs`.
   - `host/src/shared_state.rs`.
   - `host/src/pg/shared.rs`: the claim statement and `op_create`.
   - `host/src/pg/mod.rs`: `run_blocking` and the prune.
   - `host/src/registrations.rs`: `RegState`, `fire_due_schedules`, `deliver_event`, `create_registration`.
-- Tests: `host/src/tests/idem_claim_tests.rs`, `host/src/tests/principal_inflight_http_tests.rs`,
+- Tests: `host/src/tests/idem_claim_tests.rs`, `host/src/tests/idem_runtime_thread_tests.rs`,
+  `host/src/pg/rt_claim_tests.rs`, `host/src/registrations/pg_cap_tests.rs` (`pg_reg_snapshot_`),
+  `host/src/tests/principal_inflight_http_tests.rs`,
   `host/src/tests/registration_read_blocking_tests.rs`, `host/src/tests/schedule_delete_tests.rs`.
 - Docs: `docs/http-api.md` (Idempotency, Async operations).
 - ADRs: ADR-0022 decision 6, ADR-0050 (the idempotency row of its seams table), ADR-0144 decision 5, ADR-0161 D20

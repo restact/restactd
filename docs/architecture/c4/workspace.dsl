@@ -18,7 +18,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" "Component"
                     boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" "Component"
-                    claim_limiter = component "claim_limiter" "The claim limiter: a node-local bound on the blocking hops that claim, release and settle idempotency keys…" "Rust module" "Component"
+                    claim_limiter = component "claim_limiter" "The claim limiter: a node-local bound on the store hops of key claims, replay claims and async starts, so…" "Rust module" "Component"
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"

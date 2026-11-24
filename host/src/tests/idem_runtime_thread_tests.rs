@@ -419,11 +419,12 @@ async fn a_keyed_call_refused_at_the_principal_cap_releases_off_the_runtime_thre
         let held = fx.st.principal_inflight.try_acquire(&fx.st, &alice(), ROUTE).expect("first slot").expect("alice is capped");
         let (s, b) = keyed_post(&fx.st, "k-cap", false).await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "[{leg}] the cap is live, so the refusal is real: {b}");
-        wait_for("the refused call's claim to be released", || fx.rec.has("idem_release")).await;
+        // The release is awaited before the answer, so it is already recorded and an immediate retry meets no stale claim.
+        assert!(fx.rec.has("idem_release"), "[{leg}] the 429 came before the claim was released");
         drop(held);
 
-        let (s, b) = retry_settled(&fx.st, "k-cap").await;
-        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "[{leg}] the released key runs: {b}");
+        let (s, b) = keyed_post(&fx.st, "k-cap", false).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "[{leg}] the released key runs at once: {b}");
         assert_off_runtime(&fx.rec, rt, &format!("[{leg}] refused at the cap"), &["idem_claim", "idem_release", "idem_commit"]);
     }
 }
