@@ -305,6 +305,43 @@ if [ "$r1" = "$r2" ] && printf '%s' "$c" | grep -q '"1"'; then
   ok "Idempotency-Key claimed on A replays on B; side effect ran once ($r1 == $r2, count=$c)"
 else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
 
+# 3a. Concurrent idempotency across nodes: each key goes to both nodes at once, several times. The verb must
+# run exactly once per key, and every answer must be the one result (200) or an in-flight refusal (409).
+irdir="$RUN_DIR/idemrace"; mkdir -p "$irdir"
+ir_pids=""
+for k in $(seq 1 12); do
+  for n in A B; do
+    base="$A"; [ "$n" = B ] && base="$B"
+    for j in 1 2 3; do
+      curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: idemrace-$k" \
+        -w '\n%{http_code}' "$base/v1/counters/idemrace-$k:increment" >"$irdir/$k.$n.$j" 2>/dev/null &
+      ir_pids="$ir_pids $!"
+    done
+  done
+done
+# shellcheck disable=SC2086
+wait $ir_pids
+ir_bad=""
+for k in $(seq 1 12); do
+  c=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/idemrace-$k")
+  ok200=0; other=0; bodies=""
+  for f in "$irdir/$k."*; do
+    code=$(tail -n1 "$f"); body=$(sed '$d' "$f")
+    case "$code" in
+      200) ok200=$((ok200+1)); bodies="$bodies
+$body";;
+      409) ;;
+      *) other=$((other+1));;
+    esac
+  done
+  nb=$(printf '%s\n' "$bodies" | sed '/^$/d' | sort -u | wc -l)
+  printf '%s' "$c" | grep -q '"1"' && [ "$other" = 0 ] && [ "$nb" -le 1 ] \
+    || ir_bad="$ir_bad idemrace-$k(count=$c,non200/409=$other,distinct-bodies=$nb,200s=$ok200)"
+done
+[ -z "$ir_bad" ] \
+  && ok "6 concurrent keyed POSTs across both nodes x 12 keys: every verb ran once, answers 200-same-body or 409" \
+  || bad "concurrent cross-node idempotency ran a keyed action more than once or answered oddly:$ir_bad"
+
 # 3b. An over-long Idempotency-Key (the cap is 255 bytes) is refused 400 before the shared claim
 # table is touched, on either node; the 255-byte key is the positive control.
 ik255=$(printf 'k%.0s' $(seq 1 255)); ik256="${ik255}k"

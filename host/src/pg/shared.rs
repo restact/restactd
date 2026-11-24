@@ -1420,4 +1420,147 @@ mod tests {
         })
         .await;
     }
+
+    // ---- an idempotency claim that waits on another node's uncommitted row ----------------------------
+
+    /// How the other node's transaction ends while this node's claim waits on its row.
+    #[derive(Clone, Copy)]
+    enum OtherNode {
+        CommitPending,
+        CommitDone,
+        Rollback,
+    }
+
+    fn idem_shape(o: &IdemOutcome) -> String {
+        match o {
+            IdemOutcome::Claimed => "Claimed".into(),
+            IdemOutcome::Replay(b) => format!("Replay({})", String::from_utf8_lossy(b)),
+            IdemOutcome::InProgress => "InProgress".into(),
+            IdemOutcome::Saturated => "Saturated".into(),
+            IdemOutcome::PrincipalSaturated => "PrincipalSaturated".into(),
+        }
+    }
+
+    /// Another node inserts the key and holds its transaction open; this node's claim blocks on that tuple (seen
+    /// as a `Lock` wait in `pg_stat_activity`, not a sleep); the other node then ends its transaction as `how`.
+    /// Returns the claim's outcome and the state of the stored row afterwards.
+    async fn claim_against_open_row(url: &str, ck: &str, how: OtherNode) -> (String, Option<String>) {
+        // Connecting the backend first migrates the scratch database; the claim runs on it too.
+        let claimer = PgSharedState::new(op_backend(url));
+        let mut other = crate::pg::test_support::raw_connect(url).await.expect("other node connection");
+        let key = ck_key(ck);
+        sqlx::query("BEGIN").execute(&mut other).await.expect("begin");
+        let (state, result): (&str, Option<&[u8]>) = match how {
+            OtherNode::CommitDone => ("done", Some(b"first-result")),
+            _ => ("pending", None),
+        };
+        sqlx::query("INSERT INTO idempotency (ck, state, result, owner, created_at) VALUES ($1, $2, $3, 'alice', $4)")
+            .bind(&key)
+            .bind(state)
+            .bind(result)
+            .bind(crate::store::now_unix() as i64)
+            .execute(&mut other)
+            .await
+            .expect("other node insert");
+
+        let ck_owned = ck.to_string();
+        let handle = std::thread::spawn(move || claimer.idem_claim(&ck_owned));
+
+        // The claim's INSERT is waiting on the other node's tuple once a backend in this database waits on a lock.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()",
+            )
+            .fetch_one(&mut other)
+            .await
+            .expect("pg_stat_activity");
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline && !handle.is_finished(),
+                "the claim never waited on the other node's row (finished early: {})",
+                handle.is_finished()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let end = if matches!(how, OtherNode::Rollback) { "ROLLBACK" } else { "COMMIT" };
+        sqlx::query(end).execute(&mut other).await.expect("end other transaction");
+        let outcome = tokio::task::spawn_blocking(move || handle.join().expect("claim thread"))
+            .await
+            .expect("join");
+        let stored: Option<String> = sqlx::query_scalar("SELECT state FROM idempotency WHERE ck = $1")
+            .bind(&key)
+            .fetch_optional(&mut other)
+            .await
+            .expect("read row");
+        (idem_shape(&outcome), stored)
+    }
+
+    /// Another node committed `pending` for the key while this claim waited on it: the key is in flight
+    /// elsewhere, so this claim must refuse (the HTTP layer answers 409), never grant a second execution.
+    /// Kills: reading the conflicting row with the statement's old snapshot and mapping "no row" to a claim.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_waiting_on_a_committed_pending_row_is_in_progress() {
+        with_scratch("pg_idem_claim_waiting_on_a_committed_pending_row_is_in_progress", None, |url| async move {
+            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-pending", OtherNode::CommitPending).await;
+            assert_eq!(got, "InProgress", "a second node must not be granted the claim");
+            assert_eq!(stored.as_deref(), Some("pending"));
+        })
+        .await;
+    }
+
+    /// Another node committed `done` with its result while this claim waited: replay that result.
+    /// Kills: the same stale read, which would re-run the action instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_waiting_on_a_committed_done_row_replays_its_result() {
+        with_scratch("pg_idem_claim_waiting_on_a_committed_done_row_replays_its_result", None, |url| async move {
+            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-done", OtherNode::CommitDone).await;
+            assert_eq!(got, "Replay(first-result)");
+            assert_eq!(stored.as_deref(), Some("done"));
+        })
+        .await;
+    }
+
+    /// Positive control: the other node rolled back, so this claim's own insert proceeds and wins.
+    /// Kills: a fix that refuses whenever it had to wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_waiting_on_a_rolled_back_row_is_claimed() {
+        with_scratch("pg_idem_claim_waiting_on_a_rolled_back_row_is_claimed", None, |url| async move {
+            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-rollback", OtherNode::Rollback).await;
+            assert_eq!(got, "Claimed");
+            assert_eq!(stored.as_deref(), Some("pending"), "the claim's own row exists");
+        })
+        .await;
+    }
+
+    /// The ordinary path over two nodes sharing one database: claim, refuse while pending, replay once done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_two_nodes_claim_refuse_then_replay() {
+        with_scratch("pg_idem_claim_two_nodes_claim_refuse_then_replay", None, |url| async move {
+            // Two states over one backend: the scratch scope reserves one backend's connections.
+            let backend = op_backend(&url);
+            let (a, b) = (PgSharedState::new(backend.clone()), PgSharedState::new(backend));
+            let ck = "alice\0POST /v1/c/x:inc\0k-seq";
+            let first = tokio::task::spawn_blocking({
+                let a = Arc::new(a);
+                let b = Arc::new(b);
+                let (a2, b2) = (a.clone(), b.clone());
+                move || {
+                    let r1 = idem_shape(&a2.idem_claim(ck));
+                    let r2 = idem_shape(&b2.idem_claim(ck));
+                    a2.idem_commit(ck, b"result-1".to_vec());
+                    let r3 = idem_shape(&b2.idem_claim(ck));
+                    (r1, r2, r3)
+                }
+            })
+            .await
+            .expect("join");
+            assert_eq!(first, ("Claimed".into(), "InProgress".into(), "Replay(result-1)".into()));
+        })
+        .await;
+    }
 }
