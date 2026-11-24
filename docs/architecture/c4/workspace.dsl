@@ -380,7 +380,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_registrations_coordinator = restactd.host.registrations -> restactd.host.coordinator "uses" "" "Minor"
         r_registrations_http_util = restactd.host.registrations -> restactd.host.http_util "uses" "" "Minor"
         r_registrations_invoke = restactd.host.registrations -> restactd.host.invoke "uses" "" "Minor"
-        r_registrations_policy = restactd.host.registrations -> restactd.host.policy "uses" "" "Minor"
+        r_registrations_policy = restactd.host.registrations -> restactd.host.policy "uses"
         r_registrations_store = restactd.host.registrations -> restactd.host.store "uses"
         r_registrations_sync = restactd.host.registrations -> restactd.host.sync "uses" "" "Minor"
         r_registrations_telemetry = restactd.host.registrations -> restactd.host.telemetry "uses" "" "Minor"
@@ -617,6 +617,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.lib
             include restactd.host.management
             include restactd.host.object_list
+            include restactd.host.policy
             include restactd.host.principal_inflight
             include restactd.host.read_limiter
             include restactd.host.registrations
@@ -629,8 +630,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.wasm_exec
             exclude r_compile_cache_wasm_exec
             exclude r_lib_app_state
+            exclude r_lib_policy
             exclude r_lib_store
             exclude r_lib_wasm_exec
+            exclude r_management_policy
             exclude r_principal_inflight_app_state
             exclude r_replay_floor_store
             exclude r_site_app_state
@@ -688,7 +691,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_registrations_auth
-            exclude r_registrations_policy
             exclude r_registrations_telemetry
             exclude r_registry_policy
             exclude r_telemetry_auth
@@ -713,7 +715,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_grants_auth
             exclude r_pg_auth
             exclude r_registrations_auth
-            exclude r_registrations_policy
             autoLayout lr
         }
         component restactd.host "HostExecutorBackends1" {
