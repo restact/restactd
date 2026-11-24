@@ -257,7 +257,7 @@ The options, all optional:
 | `limit` | Page size. The host clamps it to its per-call maximum. |
 | `cursor` | The `cursor` of the previous page. |
 
-Ordering by a property reads the whole prefix on the filesystem and memory stores; see [Query cost](../operate/storage.md#query-cost-on-the-filesystem-and-memory-stores).
+Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).
 
 A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`) when you order by them; stored numbers order after strings, then booleans, arrays and objects. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
 
