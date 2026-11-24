@@ -56,6 +56,8 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- The conformance suite runs against a server with no per-verb compute limit: a `501` to its compute-limit declaration on the `conf:slow` fixture no longer stops setup, and the runner deploys the fixture again without the limit.
+- The conformance suite reads a discovery document with no `objectBinding` as `implicit`, the draft's default, so such a server runs the implicit-mode checks (`OPT/OBJBIND-IMPLICIT-DELETE` and the two redeploy checks) instead of skipping them.
 - A boot whose JavaScript or Python runner fails to compile no longer crashes the host. It starts, and an example that needs that runner is either deployed or skipped with a warning.
 - A property-ordered query page on the filesystem or memory store reads the prefix once, where it read it once per access-control batch when filtering left the page short. One page examines at most 10,000 candidate rows; past that it comes back short with a continuation token.
 - `restact-conformance` reads an early final response (such as a `413`) when its write of the request body fails, and accepts `200` or `201` for a deploy that replaces a verb.
