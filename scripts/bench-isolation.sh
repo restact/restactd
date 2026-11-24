@@ -40,6 +40,9 @@
 #         BENCH_WASM=<component>  the verb every route runs (default examples/word-count-sdk, build it first)
 #         BENCH_KEEP=1          keep each point's data dir and host log
 # Output: RESULTS_DIR/points.jsonl (one JSON line per point), summary.txt, env.json.
+# One axis alone, for example the distinct-digest axis, on the filesystem store and then on both stores:
+#   BENCH_AXES=digests ./scripts/bench-isolation.sh target/bench-digests
+#   BENCH_AXES=digests BENCH_BACKENDS="fs pg" BENCH_PG_BIN=target/pg/release/restactd ./scripts/bench-isolation.sh target/bench-digests
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -47,7 +50,7 @@ cd "$ROOT" || exit 2
 HELPER="$ROOT/scripts/lib/bench_isolation.py"
 PY() { python3 -I "$HELPER" "$@"; }
 
-[ $# -eq 1 ] || { sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -eq 1 ] || { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 2; }
 RESULTS="$1"
 mkdir -p "$RESULTS" || exit 2
 RESULTS="$(cd "$RESULTS" && pwd)"
