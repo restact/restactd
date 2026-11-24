@@ -1,0 +1,114 @@
+//! The object capability's read tier: `object-data-read` covers `get`, `get-at` and `path`, and
+//! `object-data-access` (read and write) implies it (Objects draft, object data access). This host
+//! always implements writes, so it advertises the two together or neither.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use serde_json::Value;
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::tests::grants_tests::{token, uniq};
+use crate::tests::sec_principal_tests::{build, Cfg};
+
+const READ: &str = "object-data-read";
+const ACCESS: &str = "object-data-access";
+
+async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, body: Vec<u8>) -> (StatusCode, Value, String) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::from(body))
+        .expect("request");
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null), text)
+}
+
+fn state() -> Arc<AppState> {
+    let st = build(Arc::new(crate::store::MemStore::new()), Cfg::default());
+    crate::discovery::refresh_advertised_features(&st);
+    st
+}
+
+async fn features(st: &Arc<AppState>, tok: &str) -> Vec<String> {
+    let (s, v, text) = send(st, "GET", "/.well-known/restact", tok, "application/json", Vec::new()).await;
+    assert_eq!(s, StatusCode::OK, "{text}");
+    v["service"]["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .map(|f| f.as_str().expect("token").to_string())
+        .collect()
+}
+
+/// Neither token appears without the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_and_access_are_advertised_together_or_not_at_all() {
+    let st = state();
+    let f = features(&st, &token("alice")).await;
+    assert!(f.iter().any(|t| t == ACCESS), "control: this host advertises {ACCESS}");
+    assert!(f.iter().any(|t| t == READ), "{ACCESS} implies {READ}: {f:?}");
+    for (a, b) in [(ACCESS, READ), (READ, ACCESS)] {
+        if f.iter().any(|t| t == a) {
+            assert!(f.iter().any(|t| t == b), "{a} advertised without {b}: {f:?}");
+        }
+    }
+}
+
+/// A verb that requires the read tier deploys and runs; it is not answered `501`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verb_requiring_the_read_tier_deploys_and_runs() {
+    let st = state();
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("rtier"));
+    let (s, _, text) = send(
+        &st,
+        "POST",
+        &format!("/v1/modules?verb={route}&kind=function&requires={READ}"),
+        &alice,
+        "application/wasm",
+        crate::tests::link_at_deploy_tests::verb_component(""),
+    )
+    .await;
+    assert_ne!(s, StatusCode::NOT_IMPLEMENTED, "{READ} is advertised, so the deploy is not refused: {text}");
+    assert_eq!(s, StatusCode::CREATED, "{text}");
+    let (s, _, text) = send(&st, "GET", &format!("/v1/{route}"), &alice, "application/json", Vec::new()).await;
+    assert_ne!(s, StatusCode::NOT_IMPLEMENTED, "the verb runs: {text}");
+    assert_eq!(s, StatusCode::OK, "{text}");
+}
+
+/// Control for the test above: a token the host does not advertise is still `501`, so the deploy
+/// test cannot pass by `requires` ceasing to be checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unadvertised_token_still_refuses_the_deploy() {
+    let st = state();
+    let route = format!("{}:probe", uniq("rtier"));
+    let (s, v, text) = send(
+        &st,
+        "POST",
+        &format!("/v1/modules?verb={route}&kind=function&requires=object-data-read-nope"),
+        &token("alice"),
+        "application/wasm",
+        crate::tests::link_at_deploy_tests::verb_component(""),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{text}");
+    assert_eq!(v["restact_code"], "unsupported-feature", "{text}");
+}
+
+/// The x-restact schema lists the token, so a discovery document carrying it validates.
+#[test]
+fn the_x_restact_schema_lists_the_read_token() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema parses");
+    let toks = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
+    assert!(toks.iter().any(|t| t == READ), "featureToken enum lacks {READ}");
+    assert!(toks.iter().any(|t| t == ACCESS), "control: {ACCESS} is listed");
+}

@@ -401,6 +401,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
     "OPT/JS-OBJECT-DENY" Core "Capability Model";
     "OPT/LIM-03" Core "Resource Limits";
+    "OBJ/READ-TIER-IMPLIED" Objects "Object Data Access";
+    "OBJ/READ-TIER-GET" Objects "Object Data Access";
+    "OBJ/READ-TIER-WRITE-REFUSED" Objects "Object Data Access";
     "OPT/OBJBIND-01" Objects "Object Binding";
     "OPT/OBJBIND-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-GATE" Objects "Object Binding";

@@ -2918,6 +2918,64 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // The read tier of the object capability: `object-data-access` (read and write) implies
+    // `object-data-read` (`get`, `get-at`, `path`), so a server advertising the first advertises both.
+    if gate(r, "OBJ/READ-TIER-IMPLIED", "object-data-access") {
+        let f = r.features.clone();
+        r.run("OBJ/READ-TIER-IMPLIED", Must, move |_| {
+            if f.contains("object-data-read") {
+                Ok(())
+            } else {
+                Err("object-data-access is advertised without object-data-read".to_string())
+            }
+        });
+    }
+    // Gated on the read token, not on `object-data-access`: a read-only server runs this too.
+    if js_gate(r, disc.body.contains("text/javascript"), "OBJ/READ-TIER-GET", "object-data-read") {
+        r.run("OBJ/READ-TIER-GET", Optional("object-data-read"), |c| {
+            let route = "conf-rtier/%7Bid%7D:read";
+            dp_deploy(c, route, br#"function invoke(i){ return "got:" + obj.get("hue"); }"#)?;
+            props_exposed(c, route)?;
+            dp_props(c, route, r#"[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]"#)?;
+            stored(&c.send("PUT", "/v1/conf-rtier/1", &[("content-type", "application/json")], Some(br#"{"hue":"teal"}"#))?)?;
+            let got = c.send("POST", "/v1/conf-rtier/1:read", &[], None)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "got:teal"))
+        });
+    }
+    // Only a server that advertises the read tier without the write tier can show this: a component
+    // importing `set` is refused at upload and a script's write is denied. Skips in any other state.
+    if !r.features.contains("object-data-read") || r.features.contains("object-data-access") {
+        r.skip("OBJ/READ-TIER-WRITE-REFUSED", "needs a server that advertises object-data-read without object-data-access");
+    } else {
+        let has_js = disc.body.contains("text/javascript");
+        r.run_cond("OBJ/READ-TIER-WRITE-REFUSED", |c| {
+            if let Some(comp) = fixture_opt("RESTACT_FIX_OBJSET") {
+                let up = c.send("POST", "/v1/modules?verb=conf-rtierw:set", &[("content-type", "application/wasm")], Some(&comp))?;
+                vnd_problem(&up, 403, "disallowed-import")?;
+            }
+            if !has_js {
+                return Ok(None);
+            }
+            let hs = [("content-type", "text/javascript")];
+            let dep = c.send(
+                "POST",
+                "/v1/modules?verb=conf-rtierw:go&kind=action&lang=text/javascript&wall_ms=30000",
+                &hs,
+                Some(br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#),
+            )?;
+            // A refusal at deploy or at invoke both deny the write.
+            if dep.status == 201 {
+                let inv = c.send("POST", "/v1/conf-rtierw:go", &[], Some(b"x"))?;
+                if inv.status < 400 {
+                    return Err(format!("a script write on a read-only object capability must be denied, got {}", inv.status));
+                }
+            } else if dep.status < 400 {
+                return Err(format!("unexpected deploy status {}", dep.status));
+            }
+            Ok(None)
+        });
+    }
+
     // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
     // authored in the JS tier. Gated on object-remove and the JS tier.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVE-01", "object-remove") {
