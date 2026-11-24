@@ -367,6 +367,18 @@ async fn root_scope_operator_is_never_conferred_by_a_role_group_scope_or_claim_m
             }
         }
     }
+    // Control: the same caller named by `sub:` clears the gate, so each refusal above is the matcher kind.
+    let st = seeded(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(&["sub:dana"]))).await;
+    let named = token("dana");
+    for (route, enc) in &ROUTES[..2] {
+        for op in OPS {
+            let want = operator_want(ObjectBinding::Implicit, route, op);
+            let got = run(&st, op, enc, Some(&named)).await;
+            if !check(got.clone(), want) {
+                fails.push(format!("RESTACT_ADMIN_RESET=sub:dana {route} {op:?} as dana: got {got:?}, want {want:?}"));
+            }
+        }
+    }
     assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
 }
 
@@ -379,9 +391,8 @@ async fn root_scope_operator_is_never_conferred_by_the_public_or_owner_matcher()
     }
     let mut fails = Vec::new();
     for raw in ["public", "owner"] {
-        let key = format!("RESTACT_TEST_ROOT_SCOPE_OPERATOR_{}", raw.to_uppercase());
-        std::env::set_var(&key, raw);
-        let parsed = crate::policy::parse_admin_matchers(&key);
+        // `owner` and `prop:` switch the feature off, so `parse_admin_value` yields no list.
+        let parsed = crate::policy::parse_admin_value("RESTACT_ADMIN_RESET", raw);
         let st = seeded(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(None)).await;
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.reset_policy = parsed;
@@ -399,6 +410,10 @@ async fn root_scope_operator_is_never_conferred_by_the_public_or_owner_matcher()
 }
 
 fn seed_owned(st: &Arc<AppState>, route: &str, owner: &str, src: &str) {
+    seed_with_policy(st, route, owner, src, crate::policy::Policy::owner_only(owner));
+}
+
+fn seed_with_policy(st: &Arc<AppState>, route: &str, owner: &str, src: &str, policy: crate::policy::Policy) {
     st.exec
         .deploy_source(
             route,
@@ -409,7 +424,7 @@ fn seed_owned(st: &Arc<AppState>, route: &str, owner: &str, src: &str) {
                 limits: crate::wasm_exec::Limits::default(),
                 allowed_calls: Default::default(),
                 source_media_type: "text/javascript".to_string(),
-                policy: crate::policy::Policy::owner_only(owner),
+                policy,
                 grant_compose: false,
                 grant_data: true,
                 grant_event: true,
@@ -449,6 +464,36 @@ async fn root_scope_operator_still_needs_write_on_a_verb_another_principal_owns(
             if !check(got.clone(), want) {
                 fails.push(format!("{bname} {route} operator replace of carol's verb: got {got:?}, want {want:?}"));
             }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// Control for the cell above: an operator whom the verb's policy grants `write` replaces a root
+/// verb another principal owns, so the `403` there is the policy and the root-scope gate cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_operator_who_holds_write_replaces_a_root_verb_another_principal_owns() {
+    if !have_runner() {
+        return;
+    }
+    let mut fails = Vec::new();
+    for (route, enc) in &ROUTES[..2] {
+        let st = build(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(&["sub:ops"])));
+        let mut policy = crate::policy::Policy::owner_only("carol");
+        policy.write = vec![crate::policy::Subject::Sub("ops".to_string())];
+        seed_with_policy(&st, route, "carol", SRC, policy);
+        let got = run(&st, Op::Replace, enc, Some(&token("ops"))).await;
+        if got.0 != 204 {
+            fails.push(format!("{route}: operator holding write replaces carol's verb: got {got:?}, want 204"));
+        }
+        // Not the operator, though granted write by the same policy: the root-scope gate refuses.
+        let st = build(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(&["sub:ops"])));
+        let mut policy = crate::policy::Policy::owner_only("carol");
+        policy.write = vec![crate::policy::Subject::Sub("dana".to_string())];
+        seed_with_policy(&st, route, "carol", SRC, policy);
+        let got = run(&st, Op::Replace, enc, Some(&token("dana"))).await;
+        if got != (403, "forbidden".to_string()) {
+            fails.push(format!("{route}: write-grantee non-operator replaces carol's verb: got {got:?}, want 403"));
         }
     }
     assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
@@ -547,6 +592,46 @@ async fn root_scope_upload_refusal_comes_before_the_replacement_checks() {
         .await;
         if (got.status.as_u16(), got.json["restact_code"].as_str().unwrap_or("")) != (403, "forbidden") {
             fails.push(format!("{route}: write-grantee non-operator re-deploy with exec: got {} {}", got.status, got.text));
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// The operator's DELETE bypass is the operator's alone: a holder of a role, group, scope, claim
+/// or `public` entry of the list, the operator's path-scoped sub-token and the operator's
+/// delegated request cannot use it, and the verb is still registered afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_operator_delete_is_refused_for_everyone_else() {
+    if !have_runner() {
+        return;
+    }
+    let mut fails = Vec::new();
+    let lists: [(&str, &'static [&'static str]); 5] = [
+        ("role:admin", &["role:admin", "sub:ops"]),
+        ("group:ops", &["group:ops", "sub:ops"]),
+        ("scope:root:deploy", &["scope:root:deploy", "sub:ops"]),
+        ("claim:team=ops", &["claim:team=ops", "sub:ops"]),
+        ("public", &["public", "sub:ops"]),
+    ];
+    for (route, enc) in ROUTES {
+        for (matcher, list) in lists {
+            let st = build(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(list)));
+            seed_owned(&st, route, "carol", SRC);
+            let (_, claim, val) = MATCHER_CASES.iter().find(|c| c.0 == matcher).copied().unwrap_or(("public", "", "null"));
+            let holder = if claim.is_empty() { token("dana") } else { token_with("dana", json!({ claim: serde_json::from_str::<serde_json::Value>(val).expect("json") })) };
+            let got = rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&holder), &[], None, "").await;
+            if got.status.as_u16() == 204 || st.exec.verb_policy(route).is_none() {
+                fails.push(format!("{route}: a holder of '{matcher}' deleted carol's verb: got {} {}", got.status, got.text));
+            }
+        }
+        let st = build(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(&["sub:ops"])));
+        seed_owned(&st, route, "carol", SRC);
+        let deleg = delegated_ops(&st).await;
+        for (who, tok) in [("operator sub-token", subtoken_ops()), ("operator delegated", deleg)] {
+            let got = rq(crate::grants::test_router(&st), "DELETE", &format!("/v1/{enc}/code"), Some(&tok), &[], None, "").await;
+            if got.status.as_u16() == 204 || st.exec.verb_policy(route).is_none() {
+                fails.push(format!("{route}: {who} deleted carol's verb: got {} {}", got.status, got.text));
+            }
         }
     }
     assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));

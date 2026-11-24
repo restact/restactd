@@ -552,6 +552,22 @@ pub(crate) fn root_scope_operator_subjects(reset: &[Subject]) -> impl Iterator<I
     })
 }
 
+/// The boot line that says how many root-scope operators the reset list yields, or `None` on
+/// a host with no authentication, where the rule does not apply. Counts only, never subjects.
+pub(crate) fn root_scope_operator_line(reset: &[Subject], auth_configured: bool) -> Option<String> {
+    if !auth_configured {
+        return None;
+    }
+    let operators = root_scope_operator_subjects(reset).count();
+    let other = crate::policy::render_subjects(reset).len() - operators;
+    let note = match other {
+        0 => String::new(),
+        1 => "; 1 other entry admits /admin/reset only".to_string(),
+        n => format!("; {n} other entries admit /admin/reset only"),
+    };
+    Some(format!("root-scope operators: {operators} (the sub: entries of RESTACT_ADMIN_RESET){note}"))
+}
+
 /// The operator: a named root-scope operator subject, never a path-scoped sub-token and
 /// never a DELEGATED request (restact#285, ADR-0109 D7): a delegated principal carries
 /// the grant subject's identity, but host administration is not delegable, so a grant
@@ -1522,6 +1538,13 @@ async fn upload_module_inner(
         // the existing policy verbatim rather than the fresh default this closure
         // was built with).
         let mut opts = opts;
+        // The root-scope refusal depends on the route and the credential alone, so it comes
+        // before every check that reads the stored verb.
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, deleg.is_some(), &verb)
+        {
+            return Err(GateOrDeploy::Gate { status, code, detail });
+        }
         // ADR-0060 D1: a route already registered at this EXACT key (uploaded or a
         // native default) is a REPLACEMENT — the same operation `PUT :verb/code`
         // performs through a different interface — and must satisfy that
@@ -1631,11 +1654,6 @@ async fn upload_module_inner(
                     opts.policy.execute = vec![s.clone()];
                 }
             }
-        }
-        if let Some(GateDecision::Reject { status, code, detail }) =
-            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, deleg.is_some(), &verb)
-        {
-            return Err(GateOrDeploy::Gate { status, code, detail });
         }
         let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
             GateDecision::Reject { status, code, detail } => {
@@ -2379,10 +2397,19 @@ fn property_op_locked(
     // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a
     // root deploy: operator-only on an auth host. Decided before the existence
     // lookup so a not-yet-deployed root verb is refused, not 404. DELETE and
-    // policy/props writes are not code introduction and stay as they were.
+    // policy writes are not code introduction and stay as they were.
     if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
         if let Some(GateDecision::Reject { status, code, detail }) =
             root_scope_gate(state, principal, deleg.is_some(), route)
+        {
+            return problem(status, code, detail, route);
+        }
+    }
+    // Declaring data properties at root scope reshapes every object's reads and writes, so
+    // it is refused the same way, before the existence lookup.
+    if matches!((prop, method), ("props", &Method::PUT)) {
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_props_decision(state, principal, deleg.is_some(), route)
         {
             return problem(status, code, detail, route);
         }
@@ -2435,14 +2462,6 @@ fn property_op_locked(
             | ("props", &Method::PUT)
             | ("rollback", &Method::POST)
     );
-    // restact#279 review N1 (root vector): declaring data properties at root scope.
-    if matches!((prop, method), ("props", &Method::PUT)) {
-        if let Some(GateDecision::Reject { status, code, detail }) =
-            root_props_decision(state, principal, deleg.is_some(), route)
-        {
-            return problem(status, code, detail, route);
-        }
-    }
     // restact#279 review I1: on an auth-on host the operator may remove ANY verb
     // at root scope (a planted accessor, hook or other) -- removal introduces no
     // code, and it is the only clean-up. Such a delete skips the verb's own
@@ -3762,6 +3781,28 @@ mod root_scope_predicate_tests {
         }
         assert!(!is_operator(Some(&op), &plain, true));
         assert!(is_operator(Some(&op), &plain, false));
+    }
+
+    /// The boot line counts the `sub:` entries (never `sub:anonymous`), notes the rest, names no
+    /// subject, and is absent on a host with no authentication.
+    #[test]
+    fn the_boot_line_counts_operators_only_where_authentication_applies() {
+        let list = |toks: &[&str]| crate::policy::parse_subjects(&toks.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        let line = root_scope_operator_line(&list(&["sub:ops", "sub:anonymous", "role:admin", "public"]), true).expect("line");
+        assert_eq!(
+            line,
+            "root-scope operators: 1 (the sub: entries of RESTACT_ADMIN_RESET); 3 other entries admit /admin/reset only"
+        );
+        assert!(!line.contains("sub:ops") && !line.contains("role:admin"), "{line}");
+        assert_eq!(
+            root_scope_operator_line(&list(&["sub:a", "sub:b"]), true).as_deref(),
+            Some("root-scope operators: 2 (the sub: entries of RESTACT_ADMIN_RESET)")
+        );
+        assert_eq!(
+            root_scope_operator_line(&list(&["role:admin"]), true).as_deref(),
+            Some("root-scope operators: 0 (the sub: entries of RESTACT_ADMIN_RESET); 1 other entry admits /admin/reset only")
+        );
+        assert_eq!(root_scope_operator_line(&list(&["sub:ops"]), false), None);
     }
 }
 

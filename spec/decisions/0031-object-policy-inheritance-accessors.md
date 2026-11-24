@@ -166,6 +166,11 @@ root and capture every bare data-plane request, running as the caller.
   Creating or replacing one (deploy, `PUT :verb/code`, rollback) is `403` unless auth is off or the
   caller matches the `RESTACT_ADMIN_RESET` operator matcher (never a path-scoped sub-token or a delegated request: ADR-0109 D7, restact#285). It applies in every binding mode; with
   no operator configured nobody may. Verbs and hooks bound to an owned object (`obj:onCreate`) are unaffected.
+  **Amendment (2026-11-24, restact#197):** the root-scope operator is a subject named by a `sub:<id>` entry of
+  `RESTACT_ADMIN_RESET`, compared as the `sub:` matcher compares it, never `sub:anonymous` or an empty id. A `role:`,
+  `group:`, `scope:`, `claim:` or `public` entry of that list admits `/admin/reset` and nothing at root scope. The
+  same subject list decides every root-scope operator act below (deploy, `PUT :code`, rollback, `:props`, the
+  operator's `DELETE`), and the refusal never depends on stored state: it is decided before the verb is looked up.
 - **Non-canonical paths.** An object path with an empty segment, or a leading or trailing `/` (also
   after percent-decoding), is `400 invalid-input` at deploy and on every `:verb/<prop>` route for
   every caller: the registry drops empty segments, so `/:get`, `//:get`, `/{id}:get` would otherwise

@@ -5676,11 +5676,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         for route in [":confrootd", "%7Bid%7D:confrootd", "%7Bid%7D/x:confrootd"] {
             let refused = c.send("POST", &format!("/v1/modules?verb={route}&kind=action"), &aw, Some(&demo))?;
-            status(&refused, 403).map_err(|e| format!("an ordinary credential defining '{route}': {e}"))?;
+            status(&refused, 403).and_then(|_| contains(&refused.body, "forbidden")).map_err(|e| format!("an ordinary credential defining '{route}': {e}"))?;
         }
         // Nothing was defined: the route does not resolve for anyone.
         status(&c.send("GET", "/v1/:confrootd/meta", &[("authorization", ah.as_str())], None)?, 404)
     });
+    let code_mgmt = r.features.contains("code-management");
+    let history = r.features.contains("verb-history");
     match std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|s| !s.is_empty()) {
         None => r.skip("AUTHZ/ROOT-SCOPE-REPLACE-403", "RESTACT_TOKEN_OPERATOR not set: no existing root verb to replace"),
         Some(op) => {
@@ -5698,11 +5700,19 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     return Err(format!("{UNAVAILABLE}the operator credential could not define ':confrootr' (got {})", dep.status));
                 }
                 status(&c.send("PUT", "/v1/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?, 204)?;
-                let put = c.send("PUT", "/v1/:confrootr/code", &aw, Some(&demo))?;
-                status(&put, 403).map_err(|e| format!("an ordinary credential replacing the code of a root verb: {e}"))?;
-                let target = br#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
-                let back = c.send("POST", "/v1/:confrootr/rollback", &aj, Some(target))?;
-                status(&back, 403).map_err(|e| format!("an ordinary credential rolling back a root verb: {e}"))?;
+                // Core: an ordinary caller's re-deploy through the deployment profile. The `PUT :code` and
+                // rollback legs run only where those optional features are advertised.
+                let redeploy = c.send("POST", "/v1/modules?verb=:confrootr&kind=action", &aw, Some(&demo))?;
+                status(&redeploy, 403).and_then(|_| contains(&redeploy.body, "forbidden")).map_err(|e| format!("an ordinary credential re-deploying a root verb: {e}"))?;
+                if code_mgmt {
+                    let put = c.send("PUT", "/v1/:confrootr/code", &aw, Some(&demo))?;
+                    status(&put, 403).and_then(|_| contains(&put.body, "forbidden")).map_err(|e| format!("an ordinary credential replacing the code of a root verb: {e}"))?;
+                }
+                if history {
+                    let target = br#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+                    let back = c.send("POST", "/v1/:confrootr/rollback", &aj, Some(target))?;
+                    status(&back, 403).and_then(|_| contains(&back.body, "forbidden")).map_err(|e| format!("an ordinary credential rolling back a root verb: {e}"))?;
+                }
                 let run = c.send("POST", "/v1/:confrootr", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
                 status(&run, 200).and_then(|_| contains(&run.body, "mine"))
             });

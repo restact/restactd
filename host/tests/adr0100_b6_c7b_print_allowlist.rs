@@ -329,7 +329,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/server/serve.rs", r#"println!("admin reset: off (RESTACT_ADMIN_RESET unset)")"#, "D3 residual: admin-reset posture (off)"),
     (
         "src/server/serve.rs",
-        r#"println!("root-scope operators: {operators} (the sub: entries of RESTACT_ADMIN_RESET){note}")"#,
+        r#"println!("{line}")"#,
         "D3 residual: root-scope operator count",
     ),
     (
