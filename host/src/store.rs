@@ -1993,15 +1993,15 @@ pub trait Store: Send + Sync {
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
 
-    /// Persist a SET of object writes as ONE unit where the backend can (ADR-0050 /
-    /// review C1): the whole set commits together or not at all, and a concurrent
-    /// reader on ANOTHER node never observes a torn subset (key 1 new, key 2 old). Used
-    /// for the `atomic-invocation` commit (ADR-0046), whose caller holds all the keys'
-    /// write locks across this call. The default writes each key in turn — the
-    /// `MemStore`/`FsStore` per-key best-effort, the same crash semantics as before (no
-    /// multi-key journal); both override it only to check the owners' caps over the whole set
-    /// before any row is written. The PostgreSQL backend overrides it with a single transaction,
-    /// so on PG the multi-key commit is genuinely atomic + isolated.
+    /// Persist a SET of object writes as ONE unit (ADR-0050, ADR-0184): the set is all or nothing
+    /// on any error the call returns, and a concurrent reader on ANOTHER node never observes a torn
+    /// subset (key 1 new, key 2 old). It is atomic across a crash only where the backend says so
+    /// (PostgreSQL; `MemStore` has no crash). Used for the `atomic-invocation` commit (ADR-0046),
+    /// whose caller holds all the keys' write locks across this call. `MemStore` and `FsStore`
+    /// check the owners' caps over the whole set before any row is written; `FsStore` rolls its
+    /// rows back on a write error (ADR-0184) and PostgreSQL is one transaction. This default is the
+    /// exception: it writes each key in turn, best-effort, so a store that keeps it can leave part
+    /// of the set written when a key fails.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         let mut result = Ok(());
         for (key, attrs) in writes {
@@ -3395,6 +3395,17 @@ pub struct FsStore {
     /// test can reach "counts moved, state file did not".
     #[cfg(test)]
     fail_state_write: std::sync::atomic::AtomicBool,
+    /// Test fault flag: when set, putting a row back from its shadow fails, so a test can reach "the batch
+    /// failed and its rollback did too".
+    #[cfg(test)]
+    fail_undo: std::sync::atomic::AtomicBool,
+    /// Test fault flag: when set, removing the shadow of a row the refused batch never wrote fails.
+    #[cfg(test)]
+    fail_shadow_unlink: std::sync::atomic::AtomicBool,
+    /// Test fault: the object path whose state-file write fails inside `put_attrs_batch`, after the
+    /// keys before it have landed (#1793). `RESTACT_TEST_FS_BATCH_FAIL_AT` sets it at open, in debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    batch_fail_at: Mutex<Option<String>>,
     /// The reclaim race hooks (test-only).
     #[cfg(test)]
     blob_gc_hooks: BlobGcHooks,
@@ -3504,6 +3515,43 @@ fn object_index_error(kind: io::ErrorKind, message: String) -> io::Error {
 /// Whether `e` is the object-index fault.
 pub fn is_object_index_fault(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<ObjectIndexFault>())
+}
+
+/// A filesystem batch the store refused after writing some rows and then put every row back
+/// (ADR-0184): nothing of it is in place, so the caller knows the outcome.
+#[derive(Debug)]
+pub struct BatchRolledBack(String);
+
+impl std::fmt::Display for BatchRolledBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BatchRolledBack {}
+
+/// Whether `e` is a batch the filesystem store refused and fully rolled back.
+pub fn is_batch_rolled_back(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<BatchRolledBack>())
+}
+
+/// A filesystem batch that failed and whose rollback also failed (ADR-0184): some rows may be in
+/// place, so the outcome is unknown.
+#[derive(Debug)]
+pub struct BatchTorn(String);
+
+impl std::fmt::Display for BatchTorn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BatchTorn {}
+
+/// Whether `e` is a batch the filesystem store could not roll back.
+#[cfg(test)]
+pub fn is_batch_torn(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<BatchTorn>())
 }
 
 /// A stored blob whose bytes do not hash to their content address (on-disk or in-database
@@ -3756,6 +3804,7 @@ impl FsStore {
         // at the dir exactly as `FsStore::open` first found it — creating
         // those side effects before the refusal would falsify that premise. A
         // missing manifest file is unchanged by this move: still "no records".
+        let mut manifests_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_manifests"));
         let manifest: HashMap<String, DeploymentRecord> =
             read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
                 .into_iter()
@@ -3771,6 +3820,10 @@ impl FsStore {
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
+        if let Some(p) = manifests_phase.as_mut() {
+            p.note(format_args!("deployments={}", manifest.len()));
+        }
+        drop(manifests_phase);
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
         if !stamp.is_file() {
@@ -3788,8 +3841,14 @@ impl FsStore {
                     .as_bytes(),
             )?;
         }
+        let mut index_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_index"));
         let objects = match read_object_index(&objects_path) {
-            Ok(v) => v,
+            Ok(v) => {
+                if let Some(p) = index_phase.as_mut() {
+                    p.note(format_args!("objects={}", v.len()));
+                }
+                v
+            }
             Err(e) if tolerate_damaged_index => {
                 // A tracing event on stderr: a worker's stdout carries nothing but its response.
                 tracing::warn!(
@@ -3805,6 +3864,7 @@ impl FsStore {
                 ));
             }
         };
+        drop(index_phase);
         Ok(Self {
             blobs_dir,
             manifest_path,
@@ -3836,6 +3896,14 @@ impl FsStore {
             fail_index_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_undo: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_shadow_unlink: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            batch_fail_at: Mutex::new(std::env::var("RESTACT_TEST_FS_BATCH_FAIL_AT").ok().filter(|v| !v.is_empty())),
+            #[cfg(all(test, not(debug_assertions)))]
+            batch_fail_at: Mutex::new(None),
             #[cfg(test)]
             blob_gc_hooks: BlobGcHooks::default(),
             #[cfg(test)]
@@ -3869,6 +3937,34 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn set_fail_state_write(&self, on: bool) {
         self.fail_state_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the rollback of a refused `put_attrs_batch` fail (or work again): the shadow is not put back.
+    #[cfg(test)]
+    pub(crate) fn set_fail_undo(&self, on: bool) {
+        self.fail_undo.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the removal of an unwritten row's shadow fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_shadow_unlink(&self, on: bool) {
+        self.fail_shadow_unlink.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the state-file write of `object_path` fail inside `put_attrs_batch` (`None` heals it): the
+    /// keys before it have landed, the key itself does not.
+    #[cfg(test)]
+    pub(crate) fn set_fail_state_write_for(&self, object_path: Option<String>) {
+        *self.batch_fail_at.lock_safe() = object_path;
+    }
+
+    /// The state-file write of one key of `put_attrs_batch` (a seam for the batch fault).
+    fn batch_write_state(&self, object_path: &str, data: &[u8]) -> io::Result<()> {
+        #[cfg(any(test, debug_assertions))]
+        if self.batch_fail_at.lock_safe().as_deref() == Some(object_path) {
+            return Err(io::Error::other("injected batch state write failure"));
+        }
+        write_atomic(&self.state_path(object_path), data)
     }
 
     /// The reclaim race hooks (test-only).
@@ -4336,27 +4432,52 @@ impl FsStore {
     /// passes `idx`, the index it read fresh under that lock (so the file is parsed once per
     /// write). On return `idx` matches what is on disk.
     fn index_add_with(&self, object_path: &str, idx: &mut BTreeSet<String>) -> io::Result<()> {
+        self.index_add_all([object_path], idx)
+    }
+
+    /// [`Self::index_add_with`] for several paths: one write of `objects.json` however many are new, so a
+    /// batch has one index commit point. On an error the file is untouched and `idx` is as it was.
+    fn index_add_all<'a>(&self, paths: impl IntoIterator<Item = &'a str>, idx: &mut BTreeSet<String>) -> io::Result<()> {
         let mut cached = self.objects.lock_safe();
         // Decide on the fresh set, never on the per-process hint: another handle may have
-        // deleted the path since the hint was filled.
-        let hinted = cached.contains(object_path);
-        if !idx.insert(object_path.to_string()) {
+        // deleted a path since the hint was filled.
+        let mut added: Vec<&str> = Vec::new();
+        let mut stale_hint = false;
+        for p in paths {
+            if idx.insert(p.to_string()) {
+                added.push(p);
+            } else if !cached.contains(p) {
+                stale_hint = true;
+            }
+        }
+        if added.is_empty() {
             // Already indexed on disk: nothing to write or republish. Only a stale hint is mended.
-            if !hinted {
+            if stale_hint {
                 *cached = idx.clone();
             }
             return Ok(());
         }
         {
+            let undo = |idx: &mut BTreeSet<String>| {
+                for p in &added {
+                    idx.remove(*p);
+                }
+            };
             // A BTreeSet serializes in sorted order — no explicit sort needed.
-            let json = serde_json::to_vec(&*idx).map_err(io::Error::other)?;
+            let json = match serde_json::to_vec(&*idx) {
+                Ok(j) => j,
+                Err(e) => {
+                    undo(idx);
+                    return Err(io::Error::other(e));
+                }
+            };
             #[cfg(test)]
             if self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed) {
-                idx.remove(object_path);
+                undo(idx);
                 return Err(io::Error::other("injected index write failure"));
             }
             if let Err(e) = write_atomic(&self.objects_path, &json) {
-                idx.remove(object_path);
+                undo(idx);
                 return Err(e);
             }
         }
@@ -4460,6 +4581,118 @@ impl FsStore {
             return Err(io::Error::other("injected state write failure"));
         }
         write_atomic(&self.state_path(object_path), data)
+    }
+
+    /// Write the final row of each key of a batch, then run `publish` (the index write, the commit point when
+    /// a path is new); on any failure put every row back (ADR-0184). Each existing row is first hard-linked
+    /// to a shadow in `state/` (a temp-shaped name, so the boot sweep removes one a crash leaves): the write
+    /// renames a new file over the target, so the shadow keeps the old bytes, and putting it back is a rename,
+    /// which needs no free blocks. The caller holds the index lock and every key's write lock.
+    fn write_batch_rows(&self, rows: &[(&str, &Attrs)], publish: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let rolled_back = |e: io::Error| io::Error::new(e.kind(), BatchRolledBack(format!("the filesystem batch was refused and nothing of it was kept: {e}")));
+        let mut data = Vec::with_capacity(rows.len());
+        for (_, attrs) in rows {
+            data.push(serde_json::to_vec(attrs).map_err(|e| rolled_back(io::Error::other(e)))?);
+        }
+        let mut shadows: Vec<Option<PathBuf>> = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            match link_shadow(&self.state_path(key)) {
+                Ok(shadow) => shadows.push(shadow),
+                Err(e) => {
+                    for shadow in shadows.iter().flatten() {
+                        let _ = fs::remove_file(shadow);
+                    }
+                    return Err(rolled_back(e));
+                }
+            }
+        }
+        let mut written = 0;
+        let mut failure = None;
+        for ((key, _), bytes) in rows.iter().zip(&data) {
+            if let Err(e) = self.batch_write_state(key, bytes) {
+                failure = Some(e);
+                break;
+            }
+            written += 1;
+        }
+        if failure.is_none() {
+            failure = publish().err();
+        }
+        let Some(cause) = failure else {
+            for shadow in shadows.iter().flatten() {
+                let _ = fs::remove_file(shadow);
+            }
+            return Ok(());
+        };
+        // A key still holding its old file leaks at most its shadow; a written key that cannot be put back
+        // is torn, and the shadow that holds its old row is the only copy.
+        let mut stuck: Vec<(&str, Option<&Path>)> = Vec::new();
+        for (i, ((key, _), shadow)) in rows.iter().zip(&shadows).enumerate() {
+            let target = self.state_path(key);
+            let undone = match shadow {
+                Some(shadow) if i >= written => {
+                    if let Err(e) = self.remove_unwritten_shadow(shadow) {
+                        let name = shadow.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_STORE,
+                            "warning: a refused filesystem batch left the temp file {} in state/ ({e}); the boot sweep removes it",
+                            crate::egress::escape_field(name)
+                        );
+                    }
+                    Ok(())
+                }
+                Some(shadow) => self.restore_shadow(shadow, &target),
+                None if i >= written => Ok(()),
+                None => match fs::remove_file(&target) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                },
+            };
+            if undone.is_err() {
+                stuck.push((key, shadow.as_deref()));
+            }
+        }
+        if let Ok(d) = fs::File::open(&self.state_dir) {
+            let _ = d.sync_all();
+        }
+        if stuck.is_empty() {
+            return Err(rolled_back(cause));
+        }
+        let names: Vec<_> = stuck.iter().map(|(k, _)| crate::egress::escape_field(k).into_owned()).collect();
+        let kept: Vec<_> = stuck
+            .iter()
+            .filter_map(|(_, s)| s.and_then(|s| s.file_name()).and_then(|n| n.to_str()))
+            .map(|n| crate::egress::escape_field(n).into_owned())
+            .collect();
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_STORE,
+            "error: a refused filesystem batch could not be rolled back; these objects may hold the batch's values: {}; \
+             the old row of each is kept in state/ as: {}; recover it from there before a restart, which removes these temp files ({cause})",
+            names.join(", "),
+            kept.join(", ")
+        );
+        Err(io::Error::new(
+            cause.kind(),
+            BatchTorn(format!("the filesystem batch failed and {} object(s) could not be put back: {cause}", stuck.len())),
+        ))
+    }
+
+    /// Remove the shadow of a row the refused batch never wrote.
+    fn remove_unwritten_shadow(&self, shadow: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_shadow_unlink.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected shadow unlink failure"));
+        }
+        fs::remove_file(shadow)
+    }
+
+    /// Rename `shadow` back over `target` (the rollback of one written row).
+    fn restore_shadow(&self, shadow: &Path, target: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_undo.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected rollback failure"));
+        }
+        fs::rename(shadow, target)
     }
 
     /// The (old, new) row key of every write of a batch, applied in order (a path may repeat).
@@ -4975,42 +5208,36 @@ impl Store for FsStore {
         self.put_row(object_path, attrs, false)
     }
     /// The whole batch is checked against the cap, and every blob it gains against the stored bytes,
-    /// under the index lock, before any row is written; per-key writes then proceed best-effort, as the
-    /// trait default does. The batch's references net out across its rows.
+    /// under the index lock, before any row is written. The rows are then written with a rollback
+    /// (ADR-0184): an error leaves every row, the listing and the owner counts as they were, or returns
+    /// [`BatchTorn`] when the rollback itself failed. The batch's references net out across its rows.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         if writes.is_empty() {
             return Ok(());
         }
+        let rows = final_rows(writes);
         // A batch that moves no count, no blob and no charge, and adds no index entry, needs no index
         // lock (as `put_row`).
         {
-            let _shared = self.index_lock_shared()?;
+            let _shared = self.index_lock_shared().map_err(refused_before_write)?;
             let prelim = self.batch_moves(writes);
             if prelim.iter().all(|(o, n)| o == n) && {
                 let cached = self.objects.lock_safe();
                 writes.iter().all(|(k, _)| cached.contains(k.as_str()))
             } {
-                let mut result = Ok(());
-                for (key, attrs) in writes {
-                    let one = serde_json::to_vec(attrs)
-                        .map_err(io::Error::other)
-                        .and_then(|data| write_atomic(&self.state_path(key), &data));
-                    if let Err(e) = one {
-                        result = Err(e);
-                    }
-                }
-                return result;
+                return self.write_batch_rows(&rows, || Ok(()));
             }
         }
-        let _guard = self.index_lock()?;
+        let _guard = self.index_lock().map_err(refused_before_write)?;
         // A damaged index refuses the whole batch before any count or state file is written.
         let mut idx = read_object_index(&self.objects_path)?;
         let moves = self.batch_moves(writes);
         let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.charged(), n.charged())));
         let net = blob_deltas(moves.iter().map(|(o, n)| (o.blob.as_deref(), n.blob.as_deref())));
+        // A fault before any row is written leaves nothing in place: the batch is refused as one that was put back.
         let mut before = None;
         if !deltas.is_empty() {
-            let counts = self.counts_locked()?;
+            let counts = self.counts_locked().map_err(refused_before_write)?;
             check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.tally(o))?;
             before = Some(counts);
         }
@@ -5021,12 +5248,12 @@ impl Store for FsStore {
             first.entry(key.as_str()).or_insert(old.blob.as_deref());
             last.insert(key.as_str(), new.blob.as_deref());
         }
-        self.require_blob_bytes(last.iter().filter_map(|(k, fin)| fin.filter(|f| first[k] != Some(*f))))?;
+        self.require_blob_bytes(last.iter().filter_map(|(k, fin)| fin.filter(|f| first[k] != Some(*f)))).map_err(refused_before_write)?;
         let (rises, falls) = split_rises_falls(deltas);
         if let (Some(snapshot), false) = (before.as_ref(), rises.is_empty()) {
             let mut counts = snapshot.clone();
             apply_owner_deltas(&mut counts, &rises);
-            self.write_counts(&counts)?;
+            self.write_counts(&counts).map_err(refused_before_write)?;
         }
         let prior = match self.add_refs_locked(&net) {
             Ok(p) => p,
@@ -5034,35 +5261,47 @@ impl Store for FsStore {
                 if let (Some(b), false) = (before.as_ref(), rises.is_empty()) {
                     let _ = self.write_counts(b);
                 }
-                return Err(e);
+                return Err(refused_before_write(e));
             }
         };
-        let mut result = Ok(());
-        for (key, attrs) in writes {
-            let one = serde_json::to_vec(attrs)
-                .map_err(io::Error::other)
-                .and_then(|data| write_atomic(&self.state_path(key), &data))
-                .and_then(|_| self.index_add_with(key, &mut idx));
-            if let Err(e) = one {
-                result = Err(e); // attempt all keys (per-key best-effort), surface an error
+        // The one write of `objects.json` is the commit point when the batch creates a path.
+        let result = self.write_batch_rows(&rows, || self.index_add_all(rows.iter().map(|(k, _)| *k), &mut idx));
+        if let Err(e) = result {
+            // A batch put back whole gives back the references it raised; one in doubt leaves them high,
+            // never low, until the next rebuild.
+            if is_batch_rolled_back(&e) {
+                self.put_back_refs(prior);
             }
+            if let Some(b) = &before {
+                // A batch that put its rows back restores the counts it read; one that could not may have
+                // left any row, so the counts are rebuilt from what is there.
+                let restored = if is_batch_rolled_back(&e) { self.write_counts(b) } else { Err(io::Error::other("rows in doubt")) };
+                if restored.is_err() {
+                    if let Err(re) = self.recount_locked() {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_STORE,
+                            "warning: the owner counts could not be restored after a refused batch: {re}"
+                        );
+                    }
+                }
+            }
+            return Err(e);
         }
         drop(prior);
-        if result.is_err() {
-            // Which rows landed is not tracked: the owner counts are rebuilt from the rows, and the
-            // reference counts stay as raised (high, never low) until the next rebuild.
-            if before.is_some() {
-                let _ = self.recount_locked();
-            }
-            return result;
-        }
+        // The rows have landed: a fault past this point leaves a count too high, which the boot rebuild
+        // repairs, and answering an error would report a write that is in place.
         self.drop_refs_locked(&net);
         if let Some(mut counts) = before {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
-            self.write_counts(&counts)?;
+            if let Err(e) = self.write_counts(&counts) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: the owner counts could not be written after a committed batch: {e}"
+                );
+            }
         }
-        result
+        Ok(())
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let _guard = self.index_lock()?;
@@ -5827,6 +6066,47 @@ static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// leftover by this shape, so the one format lives here.
 pub(crate) fn temp_file_name(stem: &str, pid: u32, seq: u64) -> String {
     format!("{stem}.{pid}.{seq}.tmp")
+}
+
+/// A hard link to `target` under a temp-shaped sibling name: the old row, kept while a batch replaces it.
+/// `None` when `target` does not exist.
+fn link_shadow(target: &Path) -> io::Result<Option<PathBuf>> {
+    let stem = target.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
+    let name = temp_file_name(stem, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let shadow = match target.parent() {
+        Some(dir) => dir.join(name),
+        None => PathBuf::from(name),
+    };
+    match fs::hard_link(target, &shadow) {
+        Ok(()) => Ok(Some(shadow)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A fault raised before a batch wrote any row. The refusals that already name their cause (an absent blob, a
+/// damaged index, a quota) keep their type; any other fault answers as a batch that was put back.
+fn refused_before_write(e: io::Error) -> io::Error {
+    if is_blob_gone_fault(&e) || is_object_index_fault(&e) || is_batch_rolled_back(&e) || object_quota_refusal(&e).is_some() {
+        return e;
+    }
+    io::Error::new(e.kind(), BatchRolledBack(format!("the filesystem batch was refused before any row was written: {e}")))
+}
+
+/// The last attributes written to each path of a batch, in the order the paths first appear.
+fn final_rows(writes: &[(String, Attrs)]) -> Vec<(&str, &Attrs)> {
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    let mut rows: Vec<(&str, &Attrs)> = Vec::with_capacity(writes.len());
+    for (key, attrs) in writes {
+        match at.get(key.as_str()) {
+            Some(i) => rows[*i].1 = attrs,
+            None => {
+                at.insert(key.as_str(), rows.len());
+                rows.push((key.as_str(), attrs));
+            }
+        }
+    }
+    rows
 }
 
 /// The target name and writer pid of a name [`temp_file_name`] produced; `None` for any other name.

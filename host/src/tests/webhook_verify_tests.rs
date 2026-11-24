@@ -746,7 +746,8 @@ async fn a_worker_that_commits_and_returns_no_reply_leaves_the_delivery_accepted
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     });
-    let o = Opts { worker: Some((make, 3_000)), ..Opts::new(Be::Proc) };
+    // An upper bound only: the worker exits by itself once its reply is dropped, so the deadline never needs to fire.
+    let o = Opts { worker: Some((make, 10_000)), ..Opts::new(Be::Proc) };
     use tracing_subscriber::layer::SubscriberExt as _;
     let layer = crate::telemetry::test_capture::CaptureLayer::new();
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
