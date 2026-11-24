@@ -289,7 +289,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // with no way to load anything.
         match (&req.artifact_key_b64, req.artifact_answer_cap) {
             (None, 0) => {
-                // Nothing to ask, but the commit request (ADR-0183) and the reply still go through the channel.
+                // Nothing to ask, but the commit request (ADR-0185) and the reply still go through the channel.
                 frames::open_stdio_channel(0);
             }
             (Some(k), cap) if cap > 0 => {

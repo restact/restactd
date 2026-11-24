@@ -1213,7 +1213,7 @@ fn an_answer_exactly_at_the_cap_is_taken() {
     assert!(matches!(ch.ask(QueryKind::Artifact, &sha_body(1)), Err(FrameError::TooLarge { .. })), "one byte over is refused");
 }
 
-// ---- the commit request (ADR-0183) ----
+// ---- the commit request (ADR-0185) ----
 
 use crate::frames::{ExchangeDeadline, COMMIT_GRACE, COMMIT_GRACE_CAP, COMMIT_REQUEST_CAP};
 

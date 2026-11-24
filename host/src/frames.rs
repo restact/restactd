@@ -28,7 +28,7 @@ pub(crate) const ARTIFACT_QUERY_CAP: usize = 256;
 /// A frame's payload is read in steps of this size, so the buffer tracks the bytes that arrived.
 const READ_CHUNK: usize = 64 * 1024;
 
-/// How far a granted `commit` request moves the kill deadline past its arrival (ADR-0183): long enough for a slow disk to
+/// How far a granted `commit` request moves the kill deadline past its arrival (ADR-0185): long enough for a slow disk to
 /// finish a batch, short enough that a worker which never finishes is still killed. Not configurable.
 pub(crate) const COMMIT_GRACE: Duration = Duration::from_secs(5);
 /// The kill deadline never moves past the original plus this, however many requests arrive, so a compromised
@@ -51,7 +51,7 @@ pub(crate) enum FrameType {
     Answer,
     Reply,
     /// Worker to parent, empty: the worker asks leave to write its atomic write set; the parent answers with a
-    /// one-byte `answer` (ADR-0183).
+    /// one-byte `answer` (ADR-0185).
     Commit,
 }
 
@@ -405,7 +405,7 @@ impl ExchangeLimits {
 }
 
 /// The one deadline that covers an exchange and the worker's kill. A granted `commit` request moves it later,
-/// within a cap fixed at construction (ADR-0183); the caller reads the final value after the exchange to time the kill.
+/// within a cap fixed at construction (ADR-0185); the caller reads the final value after the exchange to time the kill.
 #[derive(Debug, Clone)]
 pub(crate) struct ExchangeDeadline {
     state: Arc<Mutex<DeadlineState>>,
@@ -730,7 +730,7 @@ impl<R: Read, W: Write> AskChannel<R, W> {
         Ok(answer)
     }
 
-    /// Asks the parent's leave to write a batch (ADR-0183) and waits for its one-byte answer. `ready(wait)` says
+    /// Asks the parent's leave to write a batch (ADR-0185) and waits for its one-byte answer. `ready(wait)` says
     /// whether an answer arrived within `wait`, so a parent that never answers cannot hold the worker. Anything but
     /// a grant (too late, a wrong frame, EOF, no answer in time) is an error and the caller writes nothing.
     pub(crate) fn commit_request(&self, wait: Duration, ready: &dyn Fn(Duration) -> io::Result<bool>) -> Result<(), FrameError> {
@@ -794,7 +794,7 @@ pub(crate) fn write_reply(payload: &[u8]) -> Result<(), FrameError> {
     }
 }
 
-/// A worker's `commit` request, just before its atomic batch is written (ADR-0183): the parent moves its kill
+/// A worker's `commit` request, just before its atomic batch is written (ADR-0185): the parent moves its kill
 /// deadline and grants, or refuses as too late, so the batch is never cut half written within the cap. Only host
 /// code calls it, and only in a worker (the channel is open only there). An error means write nothing.
 pub(crate) fn request_commit() -> Result<(), FrameError> {

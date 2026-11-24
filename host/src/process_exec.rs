@@ -469,7 +469,7 @@ fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
     (timeout_ms / 20).clamp(100, 1_000).min(timeout_ms / 2)
 }
 
-/// A worker killed within its commit grace of a grant: the batch may be torn on a filesystem store (ADR-0183), so the
+/// A worker killed within its commit grace of a grant: the batch may be torn on a filesystem store (ADR-0185), so the
 /// operator hears of it. Silent when no grant was given or the kill came well after it.
 fn log_commit_overrun(kill_at: &crate::frames::ExchangeDeadline) {
     if kill_at.commit_in_flight(Instant::now()) {
@@ -1301,7 +1301,7 @@ impl ProcessExecutor {
         };
         // The shas this exchange has asked for: a repeat is a reload, whatever the worker says.
         let mut asked = std::collections::HashSet::new();
-        // A granted `commit` request moves the kill later, within a cap (ADR-0183); every kill below reads it.
+        // A granted `commit` request moves the kill later, within a cap (ADR-0185); every kill below reads it.
         let kill_at = crate::frames::ExchangeDeadline::with_commit_grace(deadline_at, crate::frames::COMMIT_GRACE, crate::frames::COMMIT_GRACE_CAP);
         let exchange = crate::frames::serve_exchange(stdout, stdin, kill_at.clone(), &limits, |q| match q.kind {
             crate::frames::QueryKind::Artifact => self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at),
