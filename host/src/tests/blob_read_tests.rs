@@ -22,22 +22,22 @@ use crate::policy::Policy;
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
 /// Wraps a store and counts `get_blob` calls per sha256.
-struct CountingStore {
+pub(crate) struct CountingStore {
     inner: Arc<dyn Store>,
     reads: Mutex<HashMap<String, usize>>,
 }
 
 impl CountingStore {
-    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self { inner, reads: Mutex::new(HashMap::new()) })
     }
-    fn reads_of(&self, sha: &str) -> usize {
+    pub(crate) fn reads_of(&self, sha: &str) -> usize {
         self.reads.lock().unwrap().get(sha).copied().unwrap_or(0)
     }
     fn snapshot(&self) -> HashMap<String, usize> {
         self.reads.lock().unwrap().clone()
     }
-    fn reset(&self) {
+    pub(crate) fn reset(&self) {
         self.reads.lock().unwrap().clear();
     }
 }

@@ -340,6 +340,9 @@ pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
+/// restactd#1816: a worker's restore reads no deployed code it does not run; every writer records the kind.
+#[cfg(test)]
+pub(crate) mod restore_blob_read_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 pub(crate) mod blob_write_tests;
