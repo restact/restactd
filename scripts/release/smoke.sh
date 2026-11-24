@@ -256,17 +256,18 @@ JS
     chk $? "restact discover --raw is the discovery document"
     # docs/guides/agent-walkthrough.md: the bridge over stdio.
     is "$(client_run restact deploy bump.js --verb 'counters/{id}:bump' --kind action 2>&1)" "deployed counters/{id}:bump"; chk $? "restact deploy bump.js prints deployed counters/{id}:bump"
-    tools="$(printf '%s\n' \
-      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}' \
-      '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-      '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
-      client_run restact mcp 2>/dev/null | grep -o '"name":"counters[^"]*"')"
-    is "$tools" '"name":"counters_-id-__bump"'; chk $? "restact mcp tools/list shows counters_-id-__bump (got: $tools)"
-    # The bridge runs piped requests at once, so the calls that depend on each other go one at a time.
+    # The bridge runs piped requests at once, so the calls that depend on each other go one at a time, under a deadline.
     cat >"$work/bridge.py" <<'PY'
-import json, subprocess, sys
+import json, signal, subprocess, sys
 p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def expired(*_):
+    p.kill()
+    print("deadline\tthe bridge did not answer in 120 s", flush=True)
+    sys.exit(3)
+signal.signal(signal.SIGALRM, expired)
+signal.alarm(120)
 n = [0]
+changed = [0]
 def send(msg):
     p.stdin.write(json.dumps(msg) + "\n"); p.stdin.flush()
 def rpc(method, params=None):
@@ -280,6 +281,8 @@ def rpc(method, params=None):
         if not line:
             return {"error": "bridge closed"}
         r = json.loads(line)
+        if r.get("method") == "notifications/tools/list_changed":
+            changed[0] += 1
         if r.get("id") == n[0]:
             return r
 def call(name, args):
@@ -287,13 +290,26 @@ def call(name, args):
     if r.get("isError"):
         return "isError: " + json.dumps(r.get("content"))
     return json.dumps(r.get("structuredContent"), separators=(",", ":"))
+def tools():
+    return " ".join(sorted(t["name"] for t in rpc("tools/list").get("result", {}).get("tools", []) if t["name"].startswith("counters")))
+def out(label, value):
+    print(label + "\t" + value, flush=True)
 rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "0"}})
 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-for label, name, args in (("bump1", "counters_-id-__bump", {"__path": "counters/a"}),
-                          ("bump2", "counters_-id-__bump", {"__path": "counters/a"}),
-                          ("get_object", "get_object", {"path": "counters/a"}),
-                          ("invoke_verb", "invoke_verb", {"route": "counters/a:bump"})):
-    print(label + "\t" + call(name, args))
+out("tools", tools())
+out("bump1", call("counters_-id-__bump", {"__path": "counters/a"}))
+out("bump2", call("counters_-id-__bump", {"__path": "counters/a"}))
+out("get_object", call("get_object", {"path": "counters/a"}))
+out("invoke_verb", call("invoke_verb", {"route": "counters/a:bump"}))
+out("cli_get", subprocess.run([sys.argv[1], "get", "counters/a"], stdout=subprocess.PIPE, universal_newlines=True, timeout=60).stdout.strip())
+# Walkthrough step 5: the agent deploys a verb; the tool list changes and the verb answers at once.
+before = changed[0]
+deployed = call("deploy_verb", {"object": "counters/{id}", "verb": "reset", "kind": "action", "language": "text/javascript",
+                                "source": "function invoke(input) { obj.set(\"n\", 0); return { n: 0 }; }"})
+out("deploy_verb", "ok" if not deployed.startswith("isError") else deployed)
+out("tools_after", tools())
+out("list_changed", "yes" if changed[0] > before else "no")
+out("reset", call("invoke_verb", {"route": "counters/a:reset"}))
 p.stdin.close()
 try:
     p.wait(timeout=10)
@@ -302,11 +318,22 @@ except subprocess.TimeoutExpired:
 PY
     bridge="$(client_run python3 -I "$work/bridge.py" "$cprefix/bin/restact" 2>&1)"
     bget() { printf '%s\n' "$bridge" | sed -n "s/^$1	//p"; }
+    is "$(bget tools)" "counters_-id-__bump"; chk $? "restact mcp tools/list shows counters_-id-__bump (got: $(bget tools))"
     is "$(bget bump1)" '{"n":1}'; chk $? "tools/call counters_-id-__bump on counters/a is {\"n\":1}"
     is "$(bget bump2)" '{"n":2}'; chk $? "the second tools/call is {\"n\":2}"
     is "$(bget get_object)" '{"n":2}'; chk $? "get_object counters/a is {\"n\":2}"
     is "$(bget invoke_verb)" '{"n":3}'; chk $? "invoke_verb counters/a:bump is {\"n\":3}"
-    is "$(client_run restact get counters/a 2>&1)" '{"n":3}'; chk $? "restact get counters/a is {\"n\":3}"
+    is "$(bget cli_get)" '{"n":3}'; chk $? "restact get counters/a is {\"n\":3} after the bridge calls"
+    is "$(bget deploy_verb)" ok; chk $? "deploy_verb counters/{id}:reset succeeds ($(bget deploy_verb))"
+    is "$(bget tools_after)" "counters_-id-__bump counters_-id-__reset"; chk $? "tools/list gains counters_-id-__reset (got: $(bget tools_after))"
+    is "$(bget list_changed)" yes; chk $? "the bridge sent notifications/tools/list_changed after deploy_verb"
+    is "$(bget reset)" '{"n":0}'; chk $? "invoke_verb counters/a:reset is {\"n\":0}"
+    is "$(client_run restact get counters/a 2>&1)" '{"n":0}'; chk $? "restact get counters/a sees the reset: {\"n\":0}"
+    # README: a verb that never returns is cut off, and the objects listing.
+    echo 'function invoke(input) { while (true) {} }' >"$work/cwd/spin.js"
+    client_run restact deploy spin.js --verb greeter:spin --kind function >/dev/null 2>&1
+    is "$(client_run restact call greeter:spin 2>&1)" "restact: cpu-budget (HTTP 429): CPU budget exhausted"; chk $? "restact call greeter:spin is refused with the cpu-budget text"
+    client_run restact ls objects 2>&1 | grep -q '^pages/home'; chk $? "restact ls objects lists pages/home"
     if [ "$fails" != 0 ]; then echo "---- bridge output ----"; printf '%s\n' "$bridge" | head -10; fi
   else
     bad "the client host did not become ready"; dump_log "$curlog"

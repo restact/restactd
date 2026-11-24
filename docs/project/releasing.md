@@ -64,7 +64,9 @@ make release-images VERSION=0.1.0-dev   # build the slim and -full images from t
 
 `release-local` builds the Linux tarballs for the machine's own architecture (x86_64 or aarch64) in a manylinux_2_28 Docker container (macOS builds natively) with the same scripts the workflow calls. `release-images` needs Docker and the tarballs `release-local` left in `dist/`, and builds `linux/amd64` only.
 
-The smoke also unpacks the `restact` archive beside `restactd` on one `PATH` and runs the commands the README, the quickstart and the agent walkthrough print against a fresh host: deploy and call, an object-bound action, `restact get`, `restact discover` and the `restact mcp` bridge over stdio. The `checksums.txt` check on the downloaded archives belongs to the `verify` job.
+The smoke also unpacks the `restact` archive beside `restactd` on one `PATH` and runs, against a fresh host: `restact --version`; the README's `restact deploy` and `restact call` for the hello function, the `pages/{id}:visit` action called twice and `restact get`, the `greeter:spin` refusal (`cpu-budget`), `restact ls objects` and `restact discover` (also `--raw`); and the agent walkthrough's `restact mcp` bridge over stdio: `tools/list`, the bound verb's tool called twice, `get_object`, `invoke_verb`, `deploy_verb` of a second verb with its `list_changed` notification, and `invoke_verb` on it. The `checksums.txt` check on the downloaded archives belongs to the `verify` job.
+
+The image boot smoke also runs the published `docker run` line, with no JWT secret and only `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1`, deploys a JavaScript function and calls it with curl.
 
 The smoke boots one host under process isolation, which refuses to start without Landlock. On a Linux kernel or container that lacks it, run `release-local` with `RESTACT_WORKER_CONFINEMENT=best-effort` set; macOS needs nothing, since the smoke passes `off` there.
 
