@@ -288,6 +288,27 @@ fn identity_consistency(f: &HashSet<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Each pair is (advertised token, token it implies) in the Objects draft's read tier.
+const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
+    ("object-data-access", "object-data-read"),
+    ("object-self-path", "object-data-read"),
+    ("object-binary", "object-data-read"),
+    ("verb-object-query", "object-data-read"),
+    ("object-cas", "object-data-access"),
+    ("object-remove", "object-data-access"),
+    ("object-set-subject", "object-data-access"),
+    ("object-binary-write", "object-data-access"),
+];
+
+fn read_tier_implications(features: &HashSet<String>) -> Result<(), String> {
+    for (token, implied) in READ_TIER_IMPLICATIONS {
+        if features.contains(*token) && !features.contains(*implied) {
+            return Err(format!("{token} is advertised without {implied}"));
+        }
+    }
+    Ok(())
+}
+
 /// Whether verbs read real names: a server advertising `identity-real`, or one that does not advertise
 /// `identity-subject-kind` at all (the draft: such a server gives real identity).
 fn reads_real(features: &HashSet<String>) -> bool {
@@ -2918,17 +2939,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
-    // The read tier of the object capability: `object-data-access` (read and write) implies
-    // `object-data-read` (`get`, `get-at`, `path`), so a server advertising the first advertises both.
-    if gate(r, "OBJ/READ-TIER-IMPLIED", "object-data-access") {
+    // The read tier of the object capability: the tokens that imply `object-data-read` (reads) or
+    // `object-data-access` (writes) are never advertised without it. A server advertising none of them skips.
+    if READ_TIER_IMPLICATIONS.iter().any(|(t, _)| r.features.contains(*t)) {
         let f = r.features.clone();
-        r.run("OBJ/READ-TIER-IMPLIED", Must, move |_| {
-            if f.contains("object-data-read") {
-                Ok(())
-            } else {
-                Err("object-data-access is advertised without object-data-read".to_string())
-            }
-        });
+        r.run("OBJ/READ-TIER-IMPLIED", Must, move |_| read_tier_implications(&f));
+    } else {
+        r.skip("OBJ/READ-TIER-IMPLIED", "the server advertises no object token that implies another");
     }
     // Gated on the read token, not on `object-data-access`: a read-only server runs this too.
     if js_gate(r, disc.body.contains("text/javascript"), "OBJ/READ-TIER-GET", "object-data-read") {
@@ -10443,6 +10460,26 @@ mod tests {
         let mut real = pw.to_vec();
         real.push("identity-real");
         assert!(super::identity_consistency(&set(&real)).is_ok());
+    }
+
+    #[test]
+    fn read_tier_implications_fail_on_the_first_broken_pair() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
+        assert!(super::read_tier_implications(&set(&[])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-read", "object-self-path"])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-access", "object-data-read", "object-cas"])).is_ok());
+        for broken in [
+            &["object-data-access"][..],
+            &["object-self-path"],
+            &["object-binary"],
+            &["verb-object-query"],
+            &["object-data-read", "object-cas"],
+            &["object-data-read", "object-remove"],
+            &["object-data-read", "object-set-subject"],
+            &["object-data-read", "object-binary-write"],
+        ] {
+            assert!(super::read_tier_implications(&set(broken)).is_err(), "{broken:?}");
+        }
     }
 
     #[test]

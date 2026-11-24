@@ -92,6 +92,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Active Properties (Accessor Verbs)",
         "Declared Data Properties",
         "Binary values",
+        "The read tier",
         "Security Considerations",
         "IANA Considerations",
     ]),

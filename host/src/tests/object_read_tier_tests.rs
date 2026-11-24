@@ -112,3 +112,38 @@ fn the_x_restact_schema_lists_the_read_token() {
     assert!(toks.iter().any(|t| t == READ), "featureToken enum lacks {READ}");
     assert!(toks.iter().any(|t| t == ACCESS), "control: {ACCESS} is listed");
 }
+
+/// Every token that implies another is advertised only with it, under each configuration that
+/// changes the advertised set (the Objects draft's read tier).
+#[tokio::test(flavor = "multi_thread")]
+async fn every_implied_token_is_advertised_with_the_token_that_implies_it() {
+    const IMPLIES: &[(&str, &str)] = &[
+        ("object-data-access", READ),
+        ("object-self-path", READ),
+        ("object-binary", READ),
+        ("verb-object-query", READ),
+        ("object-cas", ACCESS),
+        ("object-remove", ACCESS),
+        ("object-set-subject", ACCESS),
+        ("object-binary-write", ACCESS),
+    ];
+    let cfgs = [
+        Cfg::default(),
+        Cfg { atomic: true, ..Cfg::default() },
+        Cfg { off: true, ..Cfg::default() },
+        Cfg { no_secret: true, ..Cfg::default() },
+        Cfg { mcp: true, ..Cfg::default() },
+    ];
+    for (i, cfg) in cfgs.into_iter().enumerate() {
+        let st = build(Arc::new(crate::store::MemStore::new()), cfg);
+        let f = crate::discovery::advertised_features(&st);
+        let mut seen = 0;
+        for (token, implied) in IMPLIES {
+            if f.contains(*token) {
+                seen += 1;
+                assert!(f.contains(*implied), "config {i}: {token} is advertised without {implied}: {f:?}");
+            }
+        }
+        assert!(seen > 0, "config {i}: control: some implying token is advertised");
+    }
+}
