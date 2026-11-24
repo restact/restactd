@@ -74,7 +74,9 @@ CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020
 # - ab_resize/2047 and /2049 (+2.17%): on top of 0017's +1.6%, 0027 adds no units here (8 bytes move, and ceil(2047/800) is 3
 #   units with or without it) but 14 fuel a resize call, 1,400 over the row's 100 calls: the instructions of the moved test and
 #   of the fold.
-EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=3.4 map_has_short_keys/2049=3.4 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.2 ab_resize/2049=2.2"
+# - ta_set_same_type/2047 and /2049 (+2.17%): the series before 0033 is +0.9% here; 0033 touches no typed array or copy and
+#   moves the row by 2,288 fuel (data layout, as 0018's step).
+EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=3.4 map_has_short_keys/2049=3.4 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.2 ab_resize/2049=2.2 ta_set_same_type/2047=2.2 ta_set_same_type/2049=2.2"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   NR == FNR { base[$1] = $2; next }
