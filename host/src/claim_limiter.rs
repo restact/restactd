@@ -113,7 +113,7 @@ impl ClaimLimiter {
     }
 
     /// [`Self::begin`] for a verified delivery, under the owner's webhook account.
-    pub(crate) async fn begin_account(&self, account: &crate::http_verb::webhook::account::CostAccount) -> Result<Admission, Refusal> {
+    async fn begin_account(&self, account: &crate::http_verb::webhook::account::CostAccount) -> Result<Admission, Refusal> {
         let deadline = tokio::time::Instant::now() + CLAIM_WAIT;
         let slot = self.share.acquire_account_until(account, deadline).await.map_err(|()| Refusal::Share)?;
         Ok(Admission { slot, deadline, permits: self.permits.clone() })
@@ -192,18 +192,30 @@ mod tests {
     #[tokio::test]
     async fn the_hops_of_one_admission_share_one_deadline_and_each_takes_one_permit() {
         let st = fresh_state();
-        let l = ClaimLimiter::new(2);
-        let adm = l.begin(&st, &p("a")).await.expect("admitted");
-        let first = adm.permit().await.expect("first hop");
-        assert_eq!(l.available(), 1, "a hop holds one permit");
-        drop(first);
-        assert_eq!(l.available(), 2);
-        let second = adm.permit().await.expect("second hop");
-        // The limiter is now full for others: the next hop waits out the same admission's deadline.
-        let _other = l.admit(&st, &p("b")).await.expect("another principal");
+        // Size 2: the share is 1.
+        let l = Arc::new(ClaimLimiter::new(2));
+        let prior = l.begin(&st, &p("a")).await.expect("a's only slot");
+        let _other = l.admit(&st, &p("b")).await.expect("another principal's permit");
+        // `begin` waits about 600 ms for the slot, so the admission has spent part of its deadline.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(prior);
+        });
         let t = std::time::Instant::now();
+        let adm = l.begin(&st, &p("a")).await.expect("admitted once the slot drops");
+        assert!(t.elapsed() >= Duration::from_millis(500), "begin waited for the slot: {:?}", t.elapsed());
+        let first = adm.permit().await.expect("first hop");
+        assert_eq!(l.available(), 0, "a hop holds one permit");
+        drop(first);
+        assert_eq!(l.available(), 1);
+        let second = adm.permit().await.expect("second hop");
+        // The limiter is full again: the next hop waits out what is left of the admission's one deadline.
         assert_eq!(adm.permit().await.err(), Some(Refusal::Full));
-        assert!(t.elapsed() < Duration::from_millis(1100), "the deadline is the admission's, not per hop: {:?}", t.elapsed());
+        let total = t.elapsed();
+        assert!(
+            total >= Duration::from_millis(900) && total < Duration::from_millis(1100),
+            "the deadline is the admission's, not per hop: the refusal came {total:?} after `begin` started"
+        );
         drop(second);
     }
 

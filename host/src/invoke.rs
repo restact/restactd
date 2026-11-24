@@ -1187,7 +1187,11 @@ async fn webhook_pipeline(
     };
     let (allowed, read_permit) = match allowed {
         Ok(r) => r,
-        Err(j) => return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("execute check failed: {j}"), route))),
+        Err(j) => {
+            // The panic text can carry internal detail, so the client gets a fixed one.
+            eprintln!("execute check failed: {j}");
+            return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execute check could not be completed".to_string(), route)));
+        }
     };
     if !allowed {
         let e = if principal.is_anonymous() {
@@ -1273,8 +1277,6 @@ struct AsyncStart {
     claim: Option<IdemClaim>,
     /// ADR-0165 D4: the input stays charged to the body budget until the operation ends.
     charge: Option<Arc<crate::body_budget::Charge>>,
-    /// The continuation's own root trace (ADR-0100 C.8 pin 10).
-    root: tracing::Span,
     /// The request's runtime, so the hop spawns the continuation itself.
     rt: tokio::runtime::Handle,
 }
@@ -1284,7 +1286,7 @@ impl AsyncStart {
     /// spawned and the key committed in this same closure, so a request dropped mid-hop strands neither the
     /// operation nor the key. A refusal after a keyed claim releases it directly before the answer (D5).
     fn register(self) -> Response {
-        let Self { state, route, principal, actor, input, mut claim, charge, root, rt } = self;
+        let Self { state, route, principal, actor, input, mut claim, charge, rt } = self;
         let refuse = |claim: &mut Option<IdemClaim>, resp: Response| {
             if let Some(c) = claim.as_mut() {
                 c.release_inline();
@@ -1302,7 +1304,7 @@ impl AsyncStart {
             Err(r) => return refuse(&mut claim, r),
         };
         // Register the operation behind the `SharedState` seam: id generation (an unguessable counter+suffix
-        // id, M3), the MOD-C5 evict-only-settled bound, and the saturation refusal (503 once the table is
+        // id), the evict-only-settled bound, and the saturation refusal (503 once the table is
         // full of in-flight ops, keeping it bounded — the client retries) all live in the impl.
         let id = match state.shared.op_create(principal.label()) {
             OpCreate::Created(id) => id,
@@ -1319,7 +1321,10 @@ impl AsyncStart {
         // The continuation gets its OWN root trace, linked (never parented) to the kickoff's context: a
         // `tracing` registry closes a parent only after its children close, so a continuation under the
         // kickoff's span would hold its `http.server` open for the whole run.
+        // Built here, so a refused start exports no root trace; the hop carries the kickoff's span, so this
+        // links to it.
         use tracing::Instrument as _;
+        let root = crate::telemetry::new_async_root_linked_to_kickoff();
         rt.spawn(continue_operation(state, id.clone(), route, principal, actor, input, slot, charge).instrument(root));
 
         let status_url = format!("/operations/{id}");
@@ -1365,7 +1370,7 @@ async fn continue_operation(
             Ok(bytes) => Ok(bytes),
             Err(e) => {
                 let (s, c, d) = invoke_error_parts(e);
-                // #863: the recorded error is persisted (jsonb on PostgreSQL, which cannot hold U+0000) and
+                // The recorded error is persisted (jsonb on PostgreSQL, which cannot hold U+0000) and
                 // the caller already has its 202, so it cannot be refused: replace.
                 Err(problem_value(s, &c.replace('\0', "\u{FFFD}"), d.replace('\0', "\u{FFFD}"), &r))
             }
@@ -1413,7 +1418,11 @@ pub(crate) async fn start_async(
     // A refusal here is after the claim, so the claim is released and awaited before the answer.
     let permit = match adm.permit().await {
         Ok(p) => p,
-        Err(r) => return refuse_after_claim(claim, r.response(route)).await,
+        Err(r) => {
+            // The slot is for the starting hops, so it goes before the release wait, which can be long on a full node.
+            drop(adm);
+            return refuse_after_claim(claim, r.response(route)).await;
+        }
     };
     let start = AsyncStart {
         state: state.clone(),
@@ -1423,7 +1432,6 @@ pub(crate) async fn start_async(
         input: body.to_vec(),
         claim,
         charge: crate::body_budget::current_charge(),
-        root: crate::telemetry::new_async_root_linked_to_kickoff(),
         rt: tokio::runtime::Handle::current(),
     };
     // The admission rides through the hop so a dropped request leaves its slot with the running hop.

@@ -745,6 +745,39 @@ async fn a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are
     }
 }
 
+/// A keyed start refused at its start hop's permit, after its claim hop succeeded, releases its key and waits for
+/// that release before it answers 503, so a retry never meets the caller's own stale claim (ADR-0183 D5).
+#[tokio::test(flavor = "current_thread")]
+async fn a_keyed_start_refused_at_its_start_permit_releases_its_key_before_the_503() {
+    let mut fx = host("mem", None, 256);
+    let _free = ReleaseOnDrop(fx.rec.clone());
+    // One permit: the claim hop holds it at the gate, and a finishing waiter queued behind it takes it next
+    // and keeps it past the starting deadline, so the start hop's permit never comes.
+    Arc::get_mut(&mut fx.st).expect("sole owner").claim_limiter = Arc::new(crate::claim_limiter::ClaimLimiter::new(1));
+    fx.rec.arm();
+    let post = tokio::spawn(async_post(&fx.st, "alice", Some("k-m6")));
+    wait_for("the claim to reach the gate", || fx.rec.entered() >= 1).await;
+    let taker = {
+        let st = fx.st.clone();
+        tokio::spawn(async move {
+            let permit = st.claim_limiter.finish().await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            drop(permit);
+        })
+    };
+    // Let the waiter queue before the gate opens.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fx.rec.release();
+
+    let r = tokio::time::timeout(WAIT, post).await.expect("the start never answered").unwrap();
+    assert_refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", "a start with no permit for its start hop");
+    assert!(fx.rec.has("idem_release"), "the 503 came before the key was released");
+    assert!(!fx.rec.has("op_create"), "nothing was created");
+    let (s, _, b) = async_post(&fx.st, "alice", Some("k-m6")).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "an immediate retry meets no stale claim: {b}");
+    taker.await.unwrap();
+}
+
 // ---- the webhook claim path (ADR-0183 D2 to D5, D7) ----
 
 use crate::http_verb::webhook::account::CostAccount;

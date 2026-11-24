@@ -485,7 +485,9 @@ mod tests {
             let (pi, st) = (pi.clone(), st.clone());
             tokio::spawn(async move { pi.acquire_until(&st, &p("alice"), soon(5000)).await })
         };
+        let queued = std::time::Instant::now();
         while pi.map.lock_safe().get("alice").is_none_or(|e| e.waiters.len() < 2) {
+            assert!(queued.elapsed() < std::time::Duration::from_secs(5), "the live waiter never queued");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         drop(held);
