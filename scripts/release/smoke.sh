@@ -258,7 +258,7 @@ JS
     is "$(client_run restact deploy bump.js --verb 'counters/{id}:bump' --kind action 2>&1)" "deployed counters/{id}:bump"; chk $? "restact deploy bump.js prints deployed counters/{id}:bump"
     # The bridge runs piped requests at once, so the calls that depend on each other go one at a time, under a deadline.
     cat >"$work/bridge.py" <<'PY'
-import json, signal, subprocess, sys
+import json, re, signal, subprocess, sys
 p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 def expired(*_):
     p.kill()
@@ -294,6 +294,12 @@ def tools():
     return " ".join(sorted(t["name"] for t in rpc("tools/list").get("result", {}).get("tools", []) if t["name"].startswith("counters")))
 def out(label, value):
     print(label + "\t" + value, flush=True)
+# Walkthrough step 2: the three lines piped in at once, then stdin closes; the bridge must still answer tools/list.
+doc = "\n".join(['{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}',
+                 '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+                 '{"jsonrpc":"2.0","id":2,"method":"tools/list"}']) + "\n"
+r = subprocess.run([sys.argv[1], "mcp"], input=doc, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+out("pipe", " ".join(re.findall(r'"name":"counters[^"]*"', r.stdout)))
 rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "0"}})
 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 out("tools", tools())
@@ -318,6 +324,7 @@ except subprocess.TimeoutExpired:
 PY
     bridge="$(client_run python3 -I "$work/bridge.py" "$cprefix/bin/restact" 2>&1)"
     bget() { printf '%s\n' "$bridge" | sed -n "s/^$1	//p"; }
+    is "$(bget pipe)" '"name":"counters_-id-__bump"'; chk $? "the walkthrough's piped tools/list prints \"name\":\"counters_-id-__bump\" (got: $(bget pipe))"
     is "$(bget tools)" "counters_-id-__bump"; chk $? "restact mcp tools/list shows counters_-id-__bump (got: $(bget tools))"
     is "$(bget bump1)" '{"n":1}'; chk $? "tools/call counters_-id-__bump on counters/a is {\"n\":1}"
     is "$(bget bump2)" '{"n":2}'; chk $? "the second tools/call is {\"n\":2}"
