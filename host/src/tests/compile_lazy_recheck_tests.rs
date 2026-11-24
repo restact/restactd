@@ -90,3 +90,95 @@ fn a_parent_compile_that_waited_and_finds_no_entry_compiles() {
     assert_eq!(r.policy.compiles.load(Ordering::SeqCst), 1, "no entry appeared, so the compile began");
     assert!(!opened);
 }
+
+/// What a lazy compile did when its caller sat on a runtime thread.
+#[derive(Debug, PartialEq)]
+enum OnRuntime {
+    Built,
+    Refused,
+    Panicked,
+    Hung,
+}
+
+/// Run `call` as a task on a runtime of the given shape (its thread is a runtime thread, as the boot path's is).
+/// A thread that never returns is reported, not waited on.
+fn on_runtime(multi: bool, call: impl FnOnce() -> bool + Send + 'static) -> OnRuntime {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = if multi {
+            let mut b = tokio::runtime::Builder::new_multi_thread();
+            b.worker_threads(2);
+            b
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+        };
+        let rt = b.enable_all().build().unwrap();
+        let joined = rt.block_on(rt.spawn(async move { call() }));
+        let _ = tx.send(match joined {
+            Ok(true) => OnRuntime::Built,
+            Ok(false) => OnRuntime::Refused,
+            Err(_) => OnRuntime::Panicked,
+        });
+        // A hung runtime's drop would block, so a timed-out thread is left behind and never reaches here.
+    });
+    rx.recv_timeout(Duration::from_secs(30)).unwrap_or(OnRuntime::Hung)
+}
+
+/// Boot runs the bootstrap deploys on a runtime worker; a cold miss there must refuse or build, never panic.
+#[test]
+fn a_cold_lazy_compile_on_a_multi_thread_runtime_worker_does_not_panic() {
+    let r = rig();
+    let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
+    let got = on_runtime(true, move || lazy.compile(&wasm, None).is_ok());
+    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy compile on a worker thread gave {got:?}");
+    assert_eq!(r.policy.compiles.load(Ordering::SeqCst), 1, "the cold miss reached the compile, so the cell exercised the blocking wait");
+}
+
+/// A current-thread runtime cannot park its only thread on itself: an `Err` is fine, a panic or hang is not.
+#[test]
+fn a_cold_lazy_compile_on_a_current_thread_runtime_neither_panics_nor_hangs() {
+    let r = rig();
+    let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
+    let got = on_runtime(false, move || lazy.compile(&wasm, None).is_ok());
+    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy compile on a current-thread runtime gave {got:?}");
+}
+
+/// The reload path waits on the scheduler the same way.
+#[test]
+fn a_cold_lazy_reload_on_a_multi_thread_runtime_worker_does_not_panic() {
+    let r = rig();
+    let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
+    let got = on_runtime(true, move || {
+        let (out, run) = lazy.compile_reload(&wasm, None, "sha-under-test", "key-under-test", &|| false);
+        let built = matches!(out, crate::compile_cache::lazy::Reloaded::Built(_));
+        if let Some(run) = run {
+            run.finish(None);
+        }
+        built
+    });
+    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy reload on a worker thread gave {got:?}");
+}
+
+/// The same reload on a current-thread runtime.
+#[test]
+fn a_cold_lazy_reload_on_a_current_thread_runtime_neither_panics_nor_hangs() {
+    let r = rig();
+    let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
+    let got = on_runtime(false, move || {
+        let (out, run) = lazy.compile_reload(&wasm, None, "sha-under-test", "key-under-test", &|| false);
+        let built = matches!(out, crate::compile_cache::lazy::Reloaded::Built(_));
+        if let Some(run) = run {
+            run.finish(None);
+        }
+        built
+    });
+    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy reload on a current-thread runtime gave {got:?}");
+}
+
+/// Off any runtime the same compile still refuses cleanly, so the cells above fail only for the runtime.
+#[test]
+fn a_cold_lazy_compile_off_any_runtime_refuses_cleanly() {
+    let r = rig();
+    assert!(r.lazy.compile(&r.wasm, None).is_err(), "the missing child binary refuses");
+    assert_eq!(r.policy.compiles.load(Ordering::SeqCst), 1);
+}
