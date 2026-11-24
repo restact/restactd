@@ -942,9 +942,9 @@ pub(crate) fn page_from_sorted(mut rows: Vec<QueryRow>, q: &Query) -> (Vec<Query
 // Property-ordered (`order_by: Some(_)`) queries are NOT covered: Fs/Mem hold no
 // index over property values, so an ordered page genuinely requires visiting every
 // candidate in the prefix to sort them — this is the "hard case" ADR-0077 explicitly
-// declines to fix for this pin (see `Store::query`'s doc comment) and it keeps using
-// `query_full_prefix_scan` below, byte-identical to this module's pre-ADR-0077
-// behavior.
+// declines to fix for this pin (see `Store::query`'s doc comment). It uses
+// `query_full_prefix_scan` below, which reads every row of the prefix on each call but
+// keeps only the rows the page needs.
 
 /// True when `cursor` (if any) is self-consistent with `prefix` — its path falls
 /// at-or-after the prefix's own lexicographic start, so a range beginning at the
@@ -1054,11 +1054,11 @@ fn query_path_ordered_resume(
 }
 
 /// Full prefix-slice scan: every index entry within the prefix's contiguous sorted
-/// block, visited in ascending index order — byte-identical to this module's
-/// pre-ADR-0077 behavior. Used for the property-ordered (`order_by: Some`) case (the
-/// documented O(collection) divergence — see `Store::query`) and for a cursor
-/// [`cursor_in_scope`] rejects (any cursor value stays correct here; `finish_query`'s
-/// post-hoc filter is what actually enforces the cursor).
+/// block is read, in ascending index order. Used for the property-ordered
+/// (`order_by: Some`) case (the documented O(collection) read cost — see
+/// `Store::query`), a descending first page, and a cursor [`cursor_in_scope`] rejects
+/// (any cursor value stays correct here). With a `limit`, `PageSelector::offer` enforces
+/// the cursor and keeps only the page's rows; with none, `finish_query` does both.
 fn query_full_prefix_scan(
     index: &BTreeSet<String>,
     q: &Query,
@@ -1093,7 +1093,8 @@ fn query_full_prefix_scan(
 }
 
 /// The first `limit + 1` rows strictly after the cursor in the query's order, kept as the scan goes so a
-/// property-ordered page holds O(limit) rows, not the whole prefix. The sort key ends in the unique
+/// page holds O(limit) rows, not the whole prefix. It serves every query `query_full_prefix_scan` runs:
+/// property order, a descending first page and an out-of-scope cursor. The sort key ends in the unique
 /// path, so the selection is exactly what `finish_query` sorts, filters and truncates to.
 struct PageSelector<'a> {
     q: &'a Query,
@@ -1151,7 +1152,8 @@ impl<'a> PageSelector<'a> {
         let key = Cursor::key_of(self.q.order_by.as_deref(), &row.path, &row.attrs);
         if let Some(cur) = &self.cursor_key {
             let o = cmp_keys(&key, cur);
-            if if self.q.descending { o.is_ge() } else { o.is_le() } {
+            let not_after_cursor = if self.q.descending { o.is_ge() } else { o.is_le() };
+            if not_after_cursor {
                 return;
             }
         }
@@ -2072,22 +2074,21 @@ pub trait Store: Send + Sync {
     /// applied above, in `Executor::query_objects`). The default is a full scan via
     /// `list_objects` + `get_attrs` (used only when a backend doesn't override this);
     /// `MemStore` and `FsStore` both override it with a range scan over a sorted
-    /// path index, and PostgreSQL with an indexed SQL query. Every backend returns
+    /// path index, and PostgreSQL with a SQL query. Every backend returns
     /// identical rows/ordering (`finish_query`/`page_from_sorted` are shared); the
     /// over-fetch above is bounded by `query_objects`'s scan cap.
     ///
     /// **Cost parity is backend-dependent (ADR-0077).** PostgreSQL pushes the keyset
-    /// predicate into SQL, so every page — including a resumed one — costs O(window),
-    /// never O(collection). `MemStore` and `FsStore` match that ONLY for a
-    /// path-ordered query (`order_by: None`, the majority of traffic): ranging their
-    /// sorted path index directly from the cursor makes a resumed page O(window)
-    /// there too (`query_path_ordered_resume`). A **property-ordered** query
-    /// (`order_by: Some(_)`) on `MemStore`/`FsStore` remains **O(collection) per
-    /// page** — neither backend holds an index over property values, so producing a
-    /// correctly ordered page genuinely requires visiting (and sorting) every
-    /// candidate in the prefix (`query_full_prefix_scan`); ADR-0077 examined and
-    /// explicitly declined to build one for this pin. A consumer ordering a large
-    /// collection by a property on a non-PostgreSQL backend should expect page cost
+    /// predicate into SQL. `MemStore` and `FsStore` match that for a path-ordered
+    /// query (`order_by: None`, the majority of traffic): ranging their sorted path
+    /// index directly from the cursor makes a resumed page O(window)
+    /// (`query_path_ordered_resume`). A **property-ordered** query (`order_by:
+    /// Some(_)`) is **O(collection) per page** on every store: none holds an index
+    /// over property values. `MemStore` and `FsStore` read every candidate in the
+    /// prefix and keep only the `limit + 1` rows the page needs
+    /// (`query_full_prefix_scan`); PostgreSQL sorts the matching prefix in SQL.
+    /// ADR-0077 examined and explicitly declined to build such an index for this pin.
+    /// A consumer ordering a large collection by a property should expect page cost
     /// to scale with the collection's size, not the page's.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let mut rows: Vec<QueryRow> = Vec::new();
