@@ -84,18 +84,14 @@ For a client that supports remote MCP servers over HTTP, point it at `http://loc
 
 The bridge sends `tools/list_changed` after each deploy, so a verb the agent just wrote appears in its tool list. This is the forge loop: the agent finds that no tool answers a question, writes a small function verb, deploys it and calls it once instead of making many calls and carrying the intermediate results.
 
-Build it from source. It is part of the `restact` binary in the same Cargo workspace:
-
-```sh
-cargo build -p restact              # produces target/debug/restact
-```
+It is part of the `restact` client, which each release ships as an archive ([Install](../start/install.md#unpack-and-run)); [Walkthrough: an agent calls a verb on an object](agent-walkthrough.md) uses it end to end. To build it from a checkout instead, run `cargo build -p restact`, which produces `target/debug/restact`.
 
 By default it serves MCP over standard input and output and talks to `http://127.0.0.1:8080`. Configure it with environment variables:
 
 ```sh
 RESTACT_MCP_HOST_URL=http://127.0.0.1:8080 \
 RESTACT_MCP_BEARER="$TOKEN" \
-./target/debug/restact mcp
+restact mcp
 ```
 
 To register it with Claude Code, add it to a project `.mcp.json`:
