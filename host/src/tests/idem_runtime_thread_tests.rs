@@ -42,6 +42,8 @@ struct Rec {
     inner: InProcessSharedState,
     calls: Mutex<Vec<(&'static str, ThreadId)>>,
     armed: AtomicBool,
+    /// Hold the next webhook replay claim at the gate, as `armed` does for an idempotency claim.
+    wh_armed: AtomicBool,
     /// Claims whose ck starts with this prefix are held until released (`HOLD` at most, once one has timed out).
     hold: Mutex<Option<String>>,
     in_claim: AtomicUsize,
@@ -55,10 +57,15 @@ struct Rec {
 
 impl Rec {
     fn new() -> Arc<Self> {
+        Self::over(InProcessSharedState::new())
+    }
+
+    fn over(inner: InProcessSharedState) -> Arc<Self> {
         Arc::new(Rec {
-            inner: InProcessSharedState::new(),
+            inner,
             calls: Mutex::new(Vec::new()),
             armed: AtomicBool::new(false),
+            wh_armed: AtomicBool::new(false),
             hold: Mutex::new(None),
             in_claim: AtomicUsize::new(0),
             max_in_claim: AtomicUsize::new(0),
@@ -83,6 +90,23 @@ impl Rec {
     fn hold(&self, prefix: &str) {
         *self.released.lock().unwrap() = false;
         *self.hold.lock().unwrap() = Some(prefix.to_string());
+    }
+
+    /// Hold the next webhook replay claim until `release` (or `HOLD`).
+    fn arm_webhook(&self) {
+        self.wh_armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Park the calling thread at the gate until released or `HOLD`; after one stall the rest pass.
+    fn park(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        if !self.timed_out() {
+            let g = self.released.lock().unwrap();
+            let (_g, res) = self.cv.wait_timeout_while(g, HOLD, |released| !*released).unwrap();
+            if res.timed_out() {
+                self.timed_out.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     fn max_in_claim(&self) -> usize {
@@ -129,15 +153,8 @@ impl SharedState for RecShared {
         r.max_in_claim.fetch_max(now_in, Ordering::SeqCst);
         let held = r.hold.lock().unwrap().as_deref().is_some_and(|p| ck.starts_with(p));
         if r.armed.swap(false, Ordering::SeqCst) || held {
-            r.entered.fetch_add(1, Ordering::SeqCst);
             // After one stall the rest pass, so a red run ends in one HOLD, not one per claim.
-            if !r.timed_out() {
-                let g = r.released.lock().unwrap();
-                let (_g, res) = r.cv.wait_timeout_while(g, HOLD, |released| !*released).unwrap();
-                if res.timed_out() {
-                    r.timed_out.store(true, Ordering::SeqCst);
-                }
-            }
+            r.park();
         }
         let out = r.inner.idem_claim(ck);
         r.in_claim.fetch_sub(1, Ordering::SeqCst);
@@ -178,19 +195,29 @@ impl SharedState for RecShared {
         owner: &crate::webhook_replay::OwnerTag,
         retention: crate::webhook_replay::Retention,
     ) -> crate::webhook_replay::WebhookClaim {
-        self.0.inner.webhook_claim(id, owner, retention)
+        let r = &self.0;
+        r.note("webhook_claim");
+        if r.wh_armed.swap(false, Ordering::SeqCst) {
+            r.park();
+        }
+        let out = r.inner.webhook_claim(id, owner, retention);
+        r.claims_done.fetch_add(1, Ordering::SeqCst);
+        out
     }
     fn webhook_start(
         &self,
         id: &crate::webhook_replay::ReplayId,
         token: &crate::webhook_replay::HolderToken,
     ) -> crate::webhook_replay::WebhookStart {
+        self.0.note("webhook_start");
         self.0.inner.webhook_start(id, token)
     }
     fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.note("webhook_accept");
         self.0.inner.webhook_accept(id, token)
     }
     fn webhook_release(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.note("webhook_release");
         self.0.inner.webhook_release(id, token)
     }
     fn webhook_replay_fill(&self, owner: &crate::webhook_replay::OwnerTag) -> crate::webhook_replay::ReplayFill {
@@ -538,5 +565,166 @@ async fn a_principal_past_its_claim_share_gets_429_and_others_are_unaffected() {
     for (i, h) in burst.into_iter().enumerate() {
         let (s, _, b) = tokio::time::timeout(WAIT, h).await.expect("a burst call must answer").unwrap();
         assert_eq!(s, StatusCode::OK, "burst call {i} must wait for its share, not be refused: {b}");
+    }
+}
+
+// ---- the webhook claim path (ADR-0183 D2 to D5, D7) ----
+
+use crate::http_verb::webhook::account::CostAccount;
+use crate::tests::webhook_verify_tests::{deliver, gated, github, runner, Be, Gated, Opts, Rig, KEY, R, RUN};
+use crate::webhook_replay::{ReplayCaps, ReplayConfig, SystemClock};
+
+const OWNER: &str = "alice";
+
+/// A verified-delivery host over the recording shared state (its replay guard on a real log), with `slot_cap` as the
+/// per-account in-flight cap. `None` when the JS runner is not built.
+async fn wh_host(be: Be, slot_cap: Option<u32>) -> Option<(Rig, Arc<Rec>, Gated)> {
+    let js = runner()?;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
+    let inner = InProcessSharedState::with_replay_fs(
+        dir.path(),
+        ReplayConfig { caps: ReplayCaps { host: 10_000, per_owner: None }, lease_secs: 95, count_refresh_secs: 0 },
+        Arc::new(SystemClock),
+    )
+    .expect("the replay log opens");
+    let rec = Rec::over(inner);
+    let mut rig = Rig::assemble(Opts::new(be), js, dir, store, Arc::new(RecShared(rec.clone())), Vec::new());
+    if slot_cap.is_some() {
+        let s = Arc::get_mut(&mut rig.st).expect("sole owner");
+        s.principal_inflight = Arc::new(PrincipalInflight::new(slot_cap, None));
+    }
+    let g = gated(&rig.st, OWNER, "github", RUN, "&runs_as=owner").await;
+    Some((rig, rec, g))
+}
+
+fn body_of(tag: &str) -> Vec<u8> {
+    format!(r#"{{"d":"{tag}"}}"#).into_bytes()
+}
+
+async fn wh_deliver(st: &Arc<AppState>, g: &Gated, tag: &str) -> R {
+    wh_deliver_to(st, &g.route, tag).await
+}
+
+async fn wh_deliver_to(st: &Arc<AppState>, route: &str, tag: &str) -> R {
+    let body = body_of(tag);
+    deliver(st, route, &body, &github(KEY, &body)).await
+}
+
+/// A resend of one delivery until it stops answering 409, so a release still in flight is waited for.
+async fn wh_resend_settled(st: &Arc<AppState>, g: &Gated, tag: &str) -> R {
+    let t = Instant::now();
+    loop {
+        let r = wh_deliver(st, g, tag).await;
+        if r.status != StatusCode::CONFLICT {
+            return r;
+        }
+        assert!(t.elapsed() < Duration::from_secs(3), "the delivery stayed claimed 3 s after its request ended: {}", r.text);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn assert_wh_refused(r: &R, status: StatusCode, code: &str, what: &str) {
+    assert_eq!(r.status, status, "{what}: {}", r.text);
+    assert_eq!(r.code(), code, "{what}: {}", r.text);
+    assert_eq!(r.header("retry-after"), Some("1"), "{what}: Retry-After: {:?}", r.headers);
+}
+
+/// A verified delivery's replay claim, start and accept make no store call on the runtime thread.
+#[tokio::test(flavor = "current_thread")]
+async fn a_verified_delivery_makes_no_webhook_store_call_on_the_runtime_thread() {
+    let rt = std::thread::current().id();
+    for be in [Be::InProc, Be::Proc] {
+        let Some((rig, rec, g)) = wh_host(be, None).await else { return };
+        let r = wh_deliver(&rig.st, &g, "a").await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] {}", r.text);
+        assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
+        assert_off_runtime(&rec, rt, &format!("[{be:?}] a verified delivery"), &["webhook_claim", "webhook_start", "webhook_accept"]);
+    }
+}
+
+/// A delivery dropped while its claim hop is parked leaves the identity claimable: the guard built in the hop
+/// releases when its result is dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delivery_aborted_mid_claim_leaves_its_identity_claimable() {
+    let rt = std::thread::current().id();
+    for be in [Be::InProc, Be::Proc] {
+        let Some((rig, rec, g)) = wh_host(be, None).await else { return };
+        let _free = ReleaseOnDrop(rec.clone());
+        rec.arm_webhook();
+        let post = {
+            let (st, route) = (rig.st.clone(), g.route.clone());
+            tokio::spawn(async move { wh_deliver_to(&st, &route, "b").await })
+        };
+        wait_for("the webhook claim to reach the gate", || rec.entered() >= 1).await;
+        post.abort();
+        let _ = post.await;
+        rec.release();
+        assert!(!rec.timed_out(), "[{be:?}] the claim parked the runtime thread until the {HOLD:?} fallback released it");
+        wait_for("the abandoned claim to complete", || rec.claims_done.load(Ordering::SeqCst) >= 1).await;
+
+        let r = wh_resend_settled(&rig.st, &g, "b").await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] a resend after an abort mid-claim must run, not answer 409: {}", r.text);
+        assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
+        assert!(rec.has("webhook_release"), "[{be:?}] the abandoned claim was released: {:?}", rec.calls.lock().unwrap());
+        assert_off_runtime(&rec, rt, &format!("[{be:?}] aborted mid-claim"), &["webhook_claim", "webhook_release", "webhook_accept"]);
+    }
+}
+
+/// A delivery past its owner account's claim share is refused 429 `quota`, and one that holds its share but finds
+/// the limiter full 503 `unavailable`, each with `Retry-After: 1` and nothing claimed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing() {
+    for be in [Be::InProc, Be::Proc] {
+        let Some((rig, rec, g)) = wh_host(be, None).await else { return };
+        let st = &rig.st;
+
+        // The owner's account holds its whole share of the limiter.
+        let mut held = Vec::new();
+        for _ in 0..SHARE {
+            held.push(st.claim_limiter.admit_account(&CostAccount::webhook(OWNER)).await.unwrap_or_else(|_| panic!("[{be:?}] setup: a free share slot")));
+        }
+        let t = Instant::now();
+        let r = tokio::time::timeout(Duration::from_millis(2500), wh_deliver(st, &g, "c1")).await.expect("a delivery past its share is refused within 2.5 s");
+        assert_wh_refused(&r, StatusCode::TOO_MANY_REQUESTS, "quota", &format!("[{be:?}] past the account's share"));
+        assert!(t.elapsed() >= Duration::from_millis(900), "[{be:?}] the share waits for the account's own slots, got {:?}", t.elapsed());
+        assert!(!rec.has("webhook_claim"), "[{be:?}] a refused delivery claimed nothing");
+        drop(held);
+
+        // Other principals hold every permit; the owner's account slots are free.
+        let mut full = Vec::new();
+        for p in 0..LIMITER / SHARE {
+            for _ in 0..SHARE {
+                full.push(st.claim_limiter.admit(st, &Principal { subject: Some(format!("filler{p}")), ..Principal::default() }).await.unwrap_or_else(|_| panic!("[{be:?}] setup: a free permit")));
+            }
+        }
+        let t = Instant::now();
+        let r = tokio::time::timeout(Duration::from_millis(2500), wh_deliver(st, &g, "c2")).await.expect("a delivery finding the limiter full is refused within 2.5 s");
+        assert_wh_refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", &format!("[{be:?}] with the limiter full"));
+        assert!(t.elapsed() >= Duration::from_millis(900), "[{be:?}] the claim waits for a permit before refusing, got {:?}", t.elapsed());
+        assert!(!rec.has("webhook_claim"), "[{be:?}] a refused delivery claimed nothing");
+        drop(full);
+
+        let r = wh_resend_settled(st, &g, "c2").await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] the delivery runs once the limiter has room: {}", r.text);
+    }
+}
+
+/// A refusal at step 8, after the claim, releases before it answers, so an immediate resend is not 409.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delivery_refused_after_its_claim_has_released_it_before_it_answers() {
+    for be in [Be::InProc, Be::Proc] {
+        let Some((rig, rec, g)) = wh_host(be, Some(1)).await else { return };
+        let busy = rig.st.principal_inflight.try_slot_account(&CostAccount::webhook(OWNER)).expect("the owner's account has a free slot").expect("the account is capped");
+        let r = wh_deliver(&rig.st, &g, "d").await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{be:?}] the account is at its cap, so the refusal is real: {}", r.text);
+        assert!(rec.has("webhook_claim"), "[{be:?}] the refusal came after the claim: {:?}", rec.calls.lock().unwrap());
+        assert!(rec.has("webhook_release"), "[{be:?}] the claim was released before the refusal was answered: {:?}", rec.calls.lock().unwrap());
+        drop(busy);
+
+        // No retry loop: the release already happened.
+        let r = wh_deliver(&rig.st, &g, "d").await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] an immediate resend must run, not answer 409: {}", r.text);
+        assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
     }
 }
