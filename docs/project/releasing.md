@@ -55,6 +55,37 @@ Some texts are tied to a version rather than to a fingerprint. `texts.toml` hold
 
 The fingerprint cannot see a bump that adds or changes a licence-bearing file the fingerprint does not already list. `make notices-verify` finds that at tag time, before anything is published, so a release that would ship a stale notices file fails closed. If it fails there, run `make notices` on a branch, merge it and tag again.
 
+## The compatibility baseline
+
+Every release names what it implements, in a `## Compatibility baseline` section of its release notes, between the downloads and the verification lines:
+
+```
+## Compatibility baseline
+
+- Protocol revision: stackumi/restact@<40-hex commit>
+- WIT package: rest-act:plugin@0.1.0
+- WIT digest: sha256:<64-hex>
+- Conformance: restact-conformance X.Y.Z
+- WIT status: <see below>
+```
+
+- The protocol revision is the commit of the [specification repository](https://github.com/stackumi/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that restactd implements the drafts at that commit. Before merging the bump pull request, compare the file with `git -C ../restact fetch -q origin && git -C ../restact rev-parse origin/main`, where `../restact` is the specification checkout beside this one. If they differ, update the file in the bump pull request or say in it why not.
+- The WIT package is the `package` line of `wit/world.wit`.
+- The WIT digest is the SHA-256 of this listing: one line `<sha256 of the file>  <file name>` for each `wit/*.wit` file, sorted by file name in the C locale, exactly as `sha256sum` prints it. It covers the files byte for byte, comments included, so two releases with the same digest ship the same package. Compute it by hand with `(cd wit && export LC_ALL=C && sha256sum *.wit) | sha256sum`.
+- The conformance version is the workspace version, the same as the tag. The runner is the `restact-conformance-vX.Y.Z-<target>.tar.gz` archive in the release, and its fixtures travel with it under `share/restact-conformance/fixtures/`. What the suite covers, and what it does not, is on the [Conformance suite](../reference/conformance.md#what-the-suite-covers) page.
+- The status line is `- WIT status: frozen.` for a final tag, and `- WIT status: not frozen; it may still change before the final release.` for a prerelease tag, until the freeze steps below change it.
+
+## Release candidates and the freeze
+
+A public release candidate does not freeze the WIT package. The package `rest-act:plugin@0.1.0` freezes at the first tag that has no `-rc` suffix, or earlier if a maintainer declares it. Until then a change to anything under `wit/` still needs a maintainer's approval, and a candidate's release notes say the package may still change. A verb compiled against a candidate has no promise of linking on the final release unless the two notes carry the same WIT digest.
+
+At that first final tag, and not at a candidate, do the freeze steps. The same steps run when a maintainer declares an earlier freeze.
+
+1. Fill in the adoption date and add the byte gate on `world.wit` and its `sdk/rust/wit/` copy, as the freeze list in the Consequences of the WIT freeze decision (`spec/decisions/0116-wit-freeze-scope.md`) describes.
+2. Switch the docs to the post-adoption wording.
+3. Change the prerelease `WIT_STATUS` in `scripts/release/notes.sh` to `frozen.`, and update its test in `scripts/release/notes-test.sh` in the same change. After the freeze, a later release candidate such as `v0.1.1-rc.1` would otherwise say the package is not frozen.
+4. Record the WIT digest from the freezing tag's notes next to the adoption date. For an earlier declared freeze, record the digest the recipe above gives at the declared commit.
+
 ## Local dry runs
 
 ```sh
@@ -63,6 +94,10 @@ make release-images VERSION=0.1.0-dev   # build the slim and -full images from t
 ```
 
 `release-local` builds the Linux tarballs for the machine's own architecture (x86_64 or aarch64) in a manylinux_2_28 Docker container (macOS builds natively) with the same scripts the workflow calls. `release-images` needs Docker and the tarballs `release-local` left in `dist/`, and builds `linux/amd64` only.
+
+The smoke also unpacks the `restact` archive beside `restactd` on one `PATH` and runs, against a fresh host: `restact --version`; the README's `restact deploy` and `restact call` for the hello function, the `pages/{id}:visit` action called twice and `restact get`, the `greeter:spin` refusal (`cpu-budget`), `restact ls objects` and `restact discover` (also `--raw`); and the agent walkthrough's `restact mcp` bridge over stdio: `tools/list`, the bound verb's tool called twice, `get_object`, `invoke_verb`, `deploy_verb` of a second verb with its `list_changed` notification, and `invoke_verb` on it. It then boots a second host with `RESTACT_JWT_SECRET` set and runs the caller walkthrough (`docs/guides/caller-walkthrough.md`): two tokens from `restactd token mint`, the library seed, `library:summary` called as each user and anonymously, the `404` and `403` refusals, the policy change, and the grant in discovery and `/meta`. The `checksums.txt` check on the downloaded archives belongs to the `verify` job.
+
+The image boot smoke also runs the published `docker run` line, with no JWT secret and only `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1`, deploys a JavaScript function and calls it with curl.
 
 The smoke boots one host under process isolation, which refuses to start without Landlock. On a Linux kernel or container that lacks it, run `release-local` with `RESTACT_WORKER_CONFINEMENT=best-effort` set; macOS needs nothing, since the smoke passes `off` there.
 
@@ -83,7 +118,7 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 ## Release steps
 
 1. Run the bump script on a branch and review `git diff`.
-2. Run `scripts/release/bump-version.sh --check`, commit, and open the pull request.
+2. Set `release/protocol-revision` to the specification commit the release ships against (see [the compatibility baseline](#the-compatibility-baseline)), run `scripts/release/bump-version.sh --check`, commit, and open the pull request.
 3. Merge it when CI is green.
 4. Before the first release, set the repository variable `PUBLISH_APPROVED` to `true`; without it `publish` creates the release but pushes no images.
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
@@ -111,7 +146,7 @@ node examples/wasm-runner/calibration/assemble.mjs --fold-anchors examples/wasm-
 
 The fold refuses a release pair whose sha256s differ from `pair_sha256`, and a result with a peak or time that disagrees with the full run's needs the full re-run. A full re-run produces the raw runs in `examples/wasm-runner/calibration/runs/`, which git ignores; `assemble.mjs` regenerates `results.json` from them, and only from them. Take the sha256s from the release build (`make release-runners`, `dist/runners/wasm-runner/SHA256SUMS`): a local `make build-wasm-runner` embeds the checkout path, so its bytes differ. A Wasmtime bump from Dependabot never passes on its own: it may arrive split, and it never edits `examples/wasm-runner/wasm-runner.json`. Consolidate it by hand: the Wasmtime pins (`wasmtime`, plus `wasmtime-environ` and `wasmtime-wasi` where a manifest has them) in `host/Cargo.toml`, `examples/wasm-runner/Cargo.toml` and `examples/wasm-runner/harness/Cargo.toml`, the three `Cargo.lock` files and `wasm-runner.json`, which `scripts/release/wasm-runner-test.sh` checks agree. Our own `wasmparser` pins in the same three manifests move with wasmtime's copy, to the version the new Wasmtime uses, and are not bumped on their own.
 
-Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
+Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version. A candidate does not freeze the WIT package; see [Release candidates and the freeze](#release-candidates-and-the-freeze).
 
 ## If `Cargo.lock` moved too far
 

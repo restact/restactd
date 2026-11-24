@@ -942,9 +942,9 @@ pub(crate) fn page_from_sorted(mut rows: Vec<QueryRow>, q: &Query) -> (Vec<Query
 // Property-ordered (`order_by: Some(_)`) queries are NOT covered: Fs/Mem hold no
 // index over property values, so an ordered page genuinely requires visiting every
 // candidate in the prefix to sort them — this is the "hard case" ADR-0077 explicitly
-// declines to fix for this pin (see `Store::query`'s doc comment) and it keeps using
-// `query_full_prefix_scan` below, byte-identical to this module's pre-ADR-0077
-// behavior.
+// declines to fix for this pin (see `Store::query`'s doc comment). It uses
+// `query_full_prefix_scan` below, which reads every row of the prefix on each call but
+// keeps only the rows the page needs.
 
 /// True when `cursor` (if any) is self-consistent with `prefix` — its path falls
 /// at-or-after the prefix's own lexicographic start, so a range beginning at the
@@ -1054,11 +1054,11 @@ fn query_path_ordered_resume(
 }
 
 /// Full prefix-slice scan: every index entry within the prefix's contiguous sorted
-/// block, visited in ascending index order — byte-identical to this module's
-/// pre-ADR-0077 behavior. Used for the property-ordered (`order_by: Some`) case (the
-/// documented O(collection) divergence — see `Store::query`) and for a cursor
-/// [`cursor_in_scope`] rejects (any cursor value stays correct here; `finish_query`'s
-/// post-hoc filter is what actually enforces the cursor).
+/// block is read, in ascending index order. Used for the property-ordered
+/// (`order_by: Some`) case (the documented O(collection) read cost — see
+/// `Store::query`), a descending first page, and a cursor [`cursor_in_scope`] rejects
+/// (any cursor value stays correct here). With a `limit`, `PageSelector::offer` enforces
+/// the cursor and keeps only the page's rows; with none, `finish_query` does both.
 fn query_full_prefix_scan(
     index: &BTreeSet<String>,
     q: &Query,
@@ -1067,6 +1067,7 @@ fn query_full_prefix_scan(
     use std::ops::Bound;
     let prefix = q.prefix.as_str();
     let mut rows: Vec<QueryRow> = Vec::new();
+    let mut page = (q.limit > 0).then(|| PageSelector::new(q));
     let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
     for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
         if !path.starts_with(prefix) {
@@ -1079,9 +1080,92 @@ fn query_full_prefix_scan(
                 continue;
             }
         }
-        rows.push(QueryRow { path: path.clone(), attrs });
+        let row = QueryRow { path: path.clone(), attrs };
+        match page.as_mut() {
+            Some(sel) => sel.offer(row),
+            None => rows.push(row),
+        }
     }
-    Ok(finish_query(rows, q))
+    match page {
+        Some(sel) => Ok(page_from_sorted(sel.into_sorted(), q)),
+        None => Ok(finish_query(rows, q)),
+    }
+}
+
+/// The first `limit + 1` rows strictly after the cursor in the query's order, kept as the scan goes so a
+/// page holds O(limit) rows, not the whole prefix. It serves every limited query `query_full_prefix_scan` runs:
+/// property order, a descending first page and an out-of-scope cursor. The sort key ends in the unique
+/// path, so the selection is exactly what `finish_query` sorts, filters and truncates to.
+struct PageSelector<'a> {
+    q: &'a Query,
+    cursor_key: Option<(u8, String, String)>,
+    keep: usize,
+    heap: std::collections::BinaryHeap<SelectedRow>,
+}
+
+struct SelectedRow {
+    key: (u8, String, String),
+    descending: bool,
+    row: QueryRow,
+}
+
+impl SelectedRow {
+    /// Ascending in the query's output order, so the heap's top is the row to drop first.
+    fn output_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let o = cmp_keys(&self.key, &other.key);
+        if self.descending {
+            o.reverse()
+        } else {
+            o
+        }
+    }
+}
+
+impl PartialEq for SelectedRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.output_cmp(other).is_eq()
+    }
+}
+impl Eq for SelectedRow {}
+impl PartialOrd for SelectedRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SelectedRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.output_cmp(other)
+    }
+}
+
+impl<'a> PageSelector<'a> {
+    fn new(q: &'a Query) -> Self {
+        PageSelector {
+            q,
+            cursor_key: q.cursor.as_ref().map(|c| (c.rank, c.order_value.clone(), c.path.clone())),
+            keep: q.limit.saturating_add(1),
+            heap: std::collections::BinaryHeap::new(),
+        }
+    }
+
+    fn offer(&mut self, row: QueryRow) {
+        let key = Cursor::key_of(self.q.order_by.as_deref(), &row.path, &row.attrs);
+        if let Some(cur) = &self.cursor_key {
+            let o = cmp_keys(&key, cur);
+            let not_after_cursor = if self.q.descending { o.is_ge() } else { o.is_le() };
+            if not_after_cursor {
+                return;
+            }
+        }
+        self.heap.push(SelectedRow { key, descending: self.q.descending, row });
+        if self.heap.len() > self.keep {
+            self.heap.pop();
+        }
+    }
+
+    fn into_sorted(self) -> Vec<QueryRow> {
+        self.heap.into_sorted_vec().into_iter().map(|s| s.row).collect()
+    }
 }
 
 /// Dispatch a prefix-scoped query over a sorted path `index` to the resuming fast
@@ -1990,22 +2074,21 @@ pub trait Store: Send + Sync {
     /// applied above, in `Executor::query_objects`). The default is a full scan via
     /// `list_objects` + `get_attrs` (used only when a backend doesn't override this);
     /// `MemStore` and `FsStore` both override it with a range scan over a sorted
-    /// path index, and PostgreSQL with an indexed SQL query. Every backend returns
+    /// path index, and PostgreSQL with a SQL query. Every backend returns
     /// identical rows/ordering (`finish_query`/`page_from_sorted` are shared); the
     /// over-fetch above is bounded by `query_objects`'s scan cap.
     ///
     /// **Cost parity is backend-dependent (ADR-0077).** PostgreSQL pushes the keyset
-    /// predicate into SQL, so every page — including a resumed one — costs O(window),
-    /// never O(collection). `MemStore` and `FsStore` match that ONLY for a
-    /// path-ordered query (`order_by: None`, the majority of traffic): ranging their
-    /// sorted path index directly from the cursor makes a resumed page O(window)
-    /// there too (`query_path_ordered_resume`). A **property-ordered** query
-    /// (`order_by: Some(_)`) on `MemStore`/`FsStore` remains **O(collection) per
-    /// page** — neither backend holds an index over property values, so producing a
-    /// correctly ordered page genuinely requires visiting (and sorting) every
-    /// candidate in the prefix (`query_full_prefix_scan`); ADR-0077 examined and
-    /// explicitly declined to build one for this pin. A consumer ordering a large
-    /// collection by a property on a non-PostgreSQL backend should expect page cost
+    /// predicate into SQL. `MemStore` and `FsStore` match that for a path-ordered
+    /// query (`order_by: None`, the majority of traffic): ranging their sorted path
+    /// index directly from the cursor makes a resumed page O(window)
+    /// (`query_path_ordered_resume`). A **property-ordered** query (`order_by:
+    /// Some(_)`) is **O(collection) per page** on every store: none holds an index
+    /// over property values. `MemStore` and `FsStore` read every candidate in the
+    /// prefix and keep only the `limit + 1` rows the page needs
+    /// (`query_full_prefix_scan`); PostgreSQL sorts the matching prefix in SQL.
+    /// ADR-0077 examined and explicitly declined to build such an index for this pin.
+    /// A consumer ordering a large collection by a property should expect page cost
     /// to scale with the collection's size, not the page's.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let mut rows: Vec<QueryRow> = Vec::new();
@@ -2024,6 +2107,14 @@ pub trait Store: Send + Sync {
             rows.push(QueryRow { path, attrs });
         }
         Ok(finish_query(rows, q))
+    }
+
+    /// True when a property-ordered `query` reads the whole prefix on every call whatever its `limit`
+    /// (`MemStore`, `FsStore`: no index over property values; ADR-0077). A caller that re-asks for more
+    /// rows after filtering then asks once for all it can use, since a smaller batch costs the same scan.
+    /// A store whose ordered query is `LIMIT`-bounded keeps the default.
+    fn ordered_query_scans_prefix(&self) -> bool {
+        false
     }
 
     /// The foreign-descendant probe: is any object strictly below `prefix` (no trailing slash) not
@@ -2071,6 +2162,13 @@ pub trait Store: Send + Sync {
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
     /// keyed by id. Backed by `registrations.json` on the durable store.
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()>;
+    /// Record a NEW registration only while its owner holds fewer than `cap` registrations of
+    /// `rec.kind`; `Ok(false)` means the cap is reached and nothing was written. A store shared by
+    /// several nodes decides the count itself in the write's transaction. A single-node store writes
+    /// unconditionally, because the caller's live-registry write lock already serializes creates
+    /// (one server per data directory). No default body: a wrapper that forgot to forward this
+    /// would silently skip the database's check.
+    fn create_registration(&self, rec: &RegistrationRecord, cap: usize) -> io::Result<bool>;
     /// Whether this store, shared by several nodes, decides each outcome itself (see
     /// [`Store::record_registration_outcome`]), because a node's copy of a record can be stale.
     fn decides_outcomes(&self) -> bool {
@@ -2886,6 +2984,9 @@ impl Store for MemStore {
         self.registrations.lock_safe().insert(rec.id.clone(), rec.clone());
         Ok(())
     }
+    fn create_registration(&self, rec: &RegistrationRecord, _cap: usize) -> io::Result<bool> {
+        self.put_registration(rec).map(|()| true)
+    }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let mut v: Vec<RegistrationRecord> =
             self.registrations.lock_safe().values().cloned().collect();
@@ -3096,6 +3197,9 @@ impl Store for MemStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        true
     }
     fn object_children(
         &self,
@@ -4652,6 +4756,9 @@ impl Store for FsStore {
         *map = next;
         Ok(())
     }
+    fn create_registration(&self, rec: &RegistrationRecord, _cap: usize) -> io::Result<bool> {
+        self.put_registration(rec).map(|()| true)
+    }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let mut v: Vec<RegistrationRecord> = self.regs.lock_safe().values().cloned().collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
@@ -5035,6 +5142,9 @@ impl Store for FsStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        true
     }
     /// Serves the generation-stamped index, as `query` does; the helper runs on that snapshot with no
     /// lock held, and an unreadable index is an error, not an empty listing.
@@ -6118,6 +6228,93 @@ mod tests {
             qpaths(&mrows),
             vec!["feed/alice/2", "feed/alice/3", "feed/alice/1", "feed/bob/1"]
         );
+    }
+
+    /// Property-ordered paging across every rank (absent and strings, numbers, booleans, arrays,
+    /// objects), ties broken by path, both directions, with rows inserted between pages: a row past the
+    /// cursor appears, a row before it does not.
+    fn property_order_walk(s: &dyn Store) {
+        use serde_json::json;
+        let put = |path: &str, v: Option<serde_json::Value>| {
+            let mut a = BTreeMap::new();
+            if let Some(v) = v {
+                a.insert("k".to_string(), v);
+            }
+            s.put_attrs(path, &a).unwrap();
+        };
+        let seed = [
+            ("m/a1", None),
+            ("m/a2", None),
+            ("m/s1", Some(json!("b"))),
+            ("m/s2", Some(json!("b"))),
+            ("m/s3", Some(json!("a"))),
+            ("m/n1", Some(json!(2))),
+            ("m/n2", Some(json!(10))),
+            ("m/n3", Some(json!(10))),
+            ("m/b1", Some(json!(true))),
+            ("m/b2", Some(json!(false))),
+            ("m/arr1", Some(json!([3]))),
+            ("m/arr2", Some(json!([1]))),
+            ("m/o1", Some(json!({}))),
+        ];
+        for (p, v) in seed {
+            put(p, v);
+        }
+        let page = |descending: bool, cursor: Option<Cursor>| {
+            let q = Query {
+                prefix: "m/".to_string(),
+                order_by: Some("k".to_string()),
+                descending,
+                limit: 4,
+                cursor,
+                ..Default::default()
+            };
+            let (rows, next) = s.query(&q).unwrap();
+            (qpaths(&rows), next)
+        };
+
+        let (p1, c) = page(false, None);
+        assert_eq!(p1, vec!["m/a1", "m/a2", "m/s3", "m/s1"]);
+        put("m/s15", Some(json!("b")));
+        put("m/a0", None);
+        let mut rest = Vec::new();
+        let mut cur = c;
+        while cur.is_some() {
+            let (p, n) = page(false, cur);
+            rest.extend(p);
+            cur = n;
+        }
+        assert_eq!(
+            rest,
+            vec!["m/s15", "m/s2", "m/n1", "m/n2", "m/n3", "m/b2", "m/b1", "m/arr1", "m/arr2", "m/o1"]
+        );
+
+        let (d1, c) = page(true, None);
+        assert_eq!(d1, vec!["m/o1", "m/arr2", "m/arr1", "m/b1"]);
+        put("m/b3", Some(json!(true)));
+        put("m/n25", Some(json!(10)));
+        let mut rest = Vec::new();
+        let mut cur = c;
+        while cur.is_some() {
+            let (p, n) = page(true, cur);
+            rest.extend(p);
+            cur = n;
+        }
+        assert_eq!(
+            rest,
+            vec!["m/b2", "m/n3", "m/n25", "m/n2", "m/n1", "m/s2", "m/s15", "m/s1", "m/s3", "m/a2", "m/a1", "m/a0"]
+        );
+    }
+
+    #[test]
+    fn memstore_property_ordered_paging_across_ranks_ties_and_inserts() {
+        property_order_walk(&MemStore::new());
+    }
+
+    #[test]
+    fn fsstore_property_ordered_paging_across_ranks_ties_and_inserts() {
+        let dir = tempfile::tempdir().unwrap();
+        property_order_walk(&FsStore::open(dir.path()).unwrap());
     }
 
     // ---- ADR-0077: the path-ordered resuming range cursor (cost tests) --------

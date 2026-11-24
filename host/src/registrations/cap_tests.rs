@@ -99,3 +99,22 @@ async fn subscription_cap_is_quota_without_retry_after_fs() {
     let (store, _dir) = fs_store();
     assert_cap(state(store), "subscriptions", subscription_body()).await;
 }
+
+/// A store error in the create is never room: the caller gets the store-error problem and neither the
+/// live registry nor the store holds the registration.
+#[tokio::test]
+async fn a_failed_store_create_fails_closed() {
+    use crate::tests::fault_store_tests::FaultStore;
+    for (noun, body) in [("schedules", schedule_body()), ("subscriptions", subscription_body())] {
+        let inner: Arc<dyn Store> = Arc::new(MemStore::new());
+        let faulty = FaultStore::new(inner.clone());
+        faulty.fail_create_registration();
+        let st = state(faulty.clone());
+        let (s, h, v) = post(&st, noun, &body).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{noun}: {v}");
+        assert!(h.get(header::LOCATION).is_none(), "{noun}: no registration was created");
+        assert_eq!(faulty.injected(), 1, "{noun}: the create reached the failing store");
+        assert!(st.regs.live.read().unwrap().is_empty(), "{noun}: the live registry holds nothing");
+        assert!(inner.registrations().unwrap().is_empty(), "{noun}: the store holds nothing");
+    }
+}

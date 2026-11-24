@@ -23,11 +23,12 @@ LOG="$RUN_DIR/host.log"
 PASS=0
 FAIL=0
 HOST=
+OUTER_DATA=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA" ${OUTER_DATA:+"$OUTER_DATA"}; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -99,6 +100,41 @@ case "$PAGE2" in *"\"path\":\"$P1\""*) bad "the resumed page repeats $P1";; *'"p
 c3=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H "If-Match: $EJ0" --data '{"k":"v2"}' "$B/v1/etag/json")
 [ "$c3" = 204 ] && ok "a pre-restart If-Match is honoured after the restart" || bad "pre-restart If-Match refused after restart (HTTP $c3)"
 stop_host
+
+# The restart must also hold when the registry is restored by an isolation worker, so the cell runs in
+# both roles; the second pass uses its own data dir so it restores only what it deployed.
+registry_restart_cell() {
+  local label="$1"
+  OUTER_DATA="$DATA"
+  say "Several deployments restart as they were ($label): replace at one key, a wildcard beside a literal, discovery order"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-persist-reg.XXXXXX")"
+  # One registry key is deployed twice (the later upload wins), a wildcard route sits beside a literal one,
+  # and discovery lists routes sorted. The restart must resolve and list them exactly as before it.
+  start_host || { echo "host did not restart; see $LOG"; exit 2; }
+  for spec in "reg:a&description=first" "reg:a&description=second" "reg/{id}:b&description=wild" "reg/7:b&description=lit" "reg:c&description=third"; do
+    code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=$spec&$WALL")
+    [ "$code" = "201" ] && ok "deployed $spec (201)" || bad "deploy $spec -> HTTP $code"
+  done
+  reg_state() {
+    local r
+    curl -gs "$B/.well-known/restact" | python3 -c 'import json,sys; print(" ".join(v["route"] for v in json.load(sys.stdin)["verbs"] if v["route"].startswith("reg")))'
+    for r in reg:a reg/7:b reg/8:b reg:c; do
+      printf '%s=%s ' "$r" "$(curl -gs "$B/v1/$r/meta" | python3 -c 'import json,sys; v=json.load(sys.stdin); print(v["route"], v["verb"].get("description"))')"
+    done
+    printf 'invoke=%s' "$(curl -gs -X POST --data-binary 'echo hi' "$B/v1/reg/8:b")"
+  }
+  WANT_REG='reg/7:b reg/{id}:b reg:a reg:c reg:a=reg:a second reg/7:b=reg/7:b lit reg/8:b=reg/{id}:b wild reg:c=reg:c third invoke=hi'
+  BEFORE_REG="$(reg_state | tr '\n' ' ')"; BEFORE_REG="${BEFORE_REG% }"
+  [ "$BEFORE_REG" = "$WANT_REG" ] && ok "before the restart: later upload wins, literal beats wildcard, discovery sorted" || bad "before the restart: '$BEFORE_REG'"
+  stop_host
+  start_host || { echo "host did not restart; see $LOG"; exit 2; }
+  AFTER_REG="$(reg_state | tr '\n' ' ')"; AFTER_REG="${AFTER_REG% }"
+  [ "$AFTER_REG" = "$BEFORE_REG" ] && ok "after the restart every route resolves and lists as it did" || bad "after the restart: '$AFTER_REG' (before: '$BEFORE_REG')"
+  stop_host
+  rm -rf "$DATA"; DATA="$OUTER_DATA"; OUTER_DATA=
+}
+registry_restart_cell "in process"
+RESTACT_ISOLATION=process registry_restart_cell "process isolation"
 
 say "Backward-compat: a pre-PERF-C2 manifest (no \"imports\") recovers by compiling"
 # Lazy loading reads imports from the record; strip them to simulate an older

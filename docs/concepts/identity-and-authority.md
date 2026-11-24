@@ -20,6 +20,8 @@ A verb therefore cannot do anything the caller could not do directly, unless it 
 
 A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, individual token claims, `actor` (`delegated` when a delegation bounds the call) and `subject-kind`. By default `subject` is a pairwise identifier (opaque, stable for one user towards one verb owner, different between owners) and `claim` returns nothing except operator-listed names; `subject-kind` says whether the host gives `pairwise` or `real` values. That lets it key data per user or record an audit line. To store the real subject (for a `prop:` matcher), a verb with `object` calls `set-subject`, which on a pairwise host needs the caller's token to carry the `identity:disclose` scope: the caller agrees to it. It cannot change the identity itself.
 
+[Walkthrough: one verb, two callers](../guides/caller-walkthrough.md) shows this on a running server.
+
 ### Running as the owner
 
 A verb deployed with `?runs_as=owner` is the exception. It runs with its owner's subject-only authority, like a setuid program. Inside it `subject` is the owner; `invoker`, available only to a verb deployed with `?invoker=1`, returns the subject that started the call tree. The execute check still runs against the real caller, and the bill still goes to the caller. Use it for a privileged operation the platform deliberately exposes, such as a write that only the owner could otherwise perform. Lifecycle hooks work the same way: they run as the principal who deployed the hook, not as the user who triggered it.
