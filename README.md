@@ -16,7 +16,7 @@ GET  /v1/pages/home                 # the data stored on the object pages/home, 
 ```
 
 restactd is pre-1.0 and the HTTP surface may change. The
-`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release, or earlier if the maintainer declares it. The motivation
+`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first release that is not a release candidate, or earlier if the maintainer declares it. The motivation
 is in [The problem](https://github.com/stackumi/restact#the-problem) and
 [Compared with other approaches](https://github.com/stackumi/restact#compared-with-other-approaches)
 in the specification repository.

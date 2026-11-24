@@ -52,7 +52,7 @@ Both the smoke suite and the conformance suite must pass on both executor backen
 
 ## Rules that protect compatibility
 
-- The WIT package `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first public release, or earlier if the maintainer declares it), but a change to anything under `wit/` needs the maintainer's approval first. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. A change to an existing declaration touches every component built against the package and lands as one change set. After the freeze, existing declarations are never edited. See [WIT interfaces](../reference/wit.md#stability).
+- The WIT package `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first release that is not a release candidate, or earlier if the maintainer declares it), but a change to anything under `wit/` needs the maintainer's approval first. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. A change to an existing declaration touches every component built against the package and lands as one change set. After the freeze, existing declarations are never edited. See [WIT interfaces](../reference/wit.md#stability).
 - Every optional feature is advertised in discovery and works only when advertised. A new feature gets its own token, and the host answers `501` for a verb that requires an unsupported feature. See [Feature flags in discovery](../reference/features.md).
 - The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.

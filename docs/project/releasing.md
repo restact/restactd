@@ -55,6 +55,32 @@ Some texts are tied to a version rather than to a fingerprint. `texts.toml` hold
 
 The fingerprint cannot see a bump that adds or changes a licence-bearing file the fingerprint does not already list. `make notices-verify` finds that at tag time, before anything is published, so a release that would ship a stale notices file fails closed. If it fails there, run `make notices` on a branch, merge it and tag again.
 
+## The compatibility baseline
+
+Every release names what it implements, in a `## Compatibility baseline` section of its release notes, between the downloads and the verification lines:
+
+```
+## Compatibility baseline
+
+Protocol revision: stackumi/restact@<40-hex commit>
+WIT package: rest-act:plugin@0.1.0
+WIT digest: sha256:<64-hex>
+Conformance: restact-conformance X.Y.Z
+WIT status: <see below>
+```
+
+- The protocol revision is the commit of the [specification repository](https://github.com/stackumi/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that the conformance suite passes against it.
+- The WIT package is the `package` line of the files under `wit/`.
+- The WIT digest is the SHA-256 of this listing: one line `<sha256 of the file>  <file name>` for each `wit/*.wit` file, sorted by file name in the C locale, exactly as `sha256sum` prints it. It covers the files byte for byte, comments included, so two releases with the same digest ship the same package. Compute it by hand with `(cd wit && LC_ALL=C sha256sum *.wit) | sha256sum`.
+- The conformance version is the workspace version, the same as the tag. The runner is the `restact-conformance-vX.Y.Z-<target>.tar.gz` archive in the release, and its fixtures travel with it under `share/restact-conformance/fixtures/`. What the suite covers, and what it does not, is on the [Conformance suite](../reference/conformance.md#what-the-suite-covers) page.
+- The WIT status line is `frozen from this release` for a tag with no `-rc`, and `not frozen; this release candidate may still change it` for a candidate.
+
+## Release candidates and the freeze
+
+A public release candidate does not freeze the WIT package. The package `rest-act:plugin@0.1.0` freezes at the first tag that has no `-rc` suffix, or earlier if a maintainer declares it. Until then a change to anything under `wit/` still needs a maintainer's approval, and a candidate's release notes say the package may still change. A verb compiled against a candidate has no promise of linking on the final release unless the two notes carry the same WIT digest.
+
+At that first final tag, and not at a candidate, record the adoption date with the other freeze steps (the byte gate on `world.wit` and the post-adoption wording), and check that the digest in its notes is the one the freeze recorded.
+
 ## Local dry runs
 
 ```sh
@@ -83,7 +109,7 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 ## Release steps
 
 1. Run the bump script on a branch and review `git diff`.
-2. Run `scripts/release/bump-version.sh --check`, commit, and open the pull request.
+2. Set `release/protocol-revision` to the specification commit the release ships against (see [the compatibility baseline](#the-compatibility-baseline)), run `scripts/release/bump-version.sh --check`, commit, and open the pull request.
 3. Merge it when CI is green.
 4. Before the first release, set the repository variable `PUBLISH_APPROVED` to `true`; without it `publish` creates the release but pushes no images.
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
@@ -111,7 +137,7 @@ node examples/wasm-runner/calibration/assemble.mjs --fold-anchors examples/wasm-
 
 The fold refuses a release pair whose sha256s differ from `pair_sha256`, and a result with a peak or time that disagrees with the full run's needs the full re-run. A full re-run produces the raw runs in `examples/wasm-runner/calibration/runs/`, which git ignores; `assemble.mjs` regenerates `results.json` from them, and only from them. Take the sha256s from the release build (`make release-runners`, `dist/runners/wasm-runner/SHA256SUMS`): a local `make build-wasm-runner` embeds the checkout path, so its bytes differ. A Wasmtime bump from Dependabot never passes on its own: it may arrive split, and it never edits `examples/wasm-runner/wasm-runner.json`. Consolidate it by hand: the Wasmtime pins (`wasmtime`, plus `wasmtime-environ` and `wasmtime-wasi` where a manifest has them) in `host/Cargo.toml`, `examples/wasm-runner/Cargo.toml` and `examples/wasm-runner/harness/Cargo.toml`, the three `Cargo.lock` files and `wasm-runner.json`, which `scripts/release/wasm-runner-test.sh` checks agree. Our own `wasmparser` pins in the same three manifests move with wasmtime's copy, to the version the new Wasmtime uses, and are not bumped on their own.
 
-Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
+Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version. A candidate does not freeze the WIT package; see [Release candidates and the freeze](#release-candidates-and-the-freeze).
 
 ## If `Cargo.lock` moved too far
 
