@@ -5702,7 +5702,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 if dep.status != 201 {
                     return Err(format!("{UNAVAILABLE}the operator credential could not define ':confrootr' (got {})", dep.status));
                 }
-                status(&c.send("PUT", "/v1/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?, 204)?;
+                policy_written(&c.send("PUT", "/v1/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?)
+                    .map_err(|e| format!("{UNAVAILABLE}the operator could not open ':confrootr' for writing: {e}"))?;
                 // An ordinary caller's re-deploy through the deployment profile, then `PUT :code`; the rollback
                 // leg runs only where `verb-history` is advertised.
                 let redeploy = c.send("POST", "/v1/modules?verb=:confrootr&kind=action", &aw, Some(&demo))?;
