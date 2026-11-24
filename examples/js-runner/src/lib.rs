@@ -172,11 +172,8 @@ const _: () = assert!(MAX_INTERRUPT_TICKS as u64 * MIN_FUEL_PER_TICK >= 100_000_
 /// Handler calls allowed after a trip before the instance is stopped. After a trip each further
 /// call means the script ran about 10,000 more poll points, so a legitimate unwind never gets here.
 const BACKSTOP_CALLS: u32 = 8;
-/// The same after a stack overflow, which is not a trip: a swallowing builtin polls once or twice at each
-/// level of the recursion it unwinds (about 80 calls for 340 levels of the Promise constructor), so the
-/// allowance covers the deepest stack the limit admits several times over. A script that nothing stops
-/// would need far more, and the engine stops every call and loop after the first. Past 4096 overflow
-/// polls the call ends in a wasm trap, not `memory-limit`; 4096 is empirical (ADR-0186).
+/// The same after a stack overflow, sized so a swallowing builtin's unwind never reaches it. Past 4096
+/// overflow polls the call ends in a wasm trap, not `memory-limit`; 4096 is empirical (ADR-0186).
 const OVERFLOW_BACKSTOP_CALLS: u32 = 4096;
 /// Exit code of the native backstop (tests only; on wasm the instance traps).
 #[cfg(not(target_arch = "wasm32"))]

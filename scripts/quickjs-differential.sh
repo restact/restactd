@@ -69,13 +69,14 @@ CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020
 # - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
 # - map_has_short_keys/2047 and /2049 (+4.06%): 0024's check, 3 fuel a call as at /16, 64 from 0005 to 0008 and 0020, and a
 #   step of 1,831 that arrives with 0018 and that its code does not explain (it touches no Map, hash or string
-#   comparison): data layout.
+#   comparison); the rest of the figure is runner-source layout (ADR-0186 D8).
 # - map_has_string/16 (+2.89%): 0024's check, 3 fuel a call, plus 0018's layout step of 2,248.
 # - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
 # - string_trim_both_run/16 (+3.05%): 0018's 94 fuel a call (the per-character count in the trim scan and one combined
 #   charge for 32 spaces); 0023 to 0025 add nothing.
 # - ab_resize/2047 and /2049 (+2.36%): 0017's +1.6%, plus 14 fuel a resize call from 0027 (the instructions of the moved
-#   test and of the fold; ceil(2047/800) is 3 units with or without it).
+#   test and of the fold; ceil(2047/800) is 3 units with or without it); the rest of the figure is runner-source layout
+#   (ADR-0186 D8).
 # - ta_copywithin/2047 and /2049 (+2.28%): data layout. Rows that touch no stack, typed-array copy or Map code of the
 #   series move by about 2% in either direction with the runner build, while every interpreter-only control stays within
 #   0.001%. Patch 0033 moves none of the ten rows (the series without it, with the same runner source, measures the same fuel).

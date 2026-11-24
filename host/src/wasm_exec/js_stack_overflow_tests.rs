@@ -1,6 +1,6 @@
-//! A stack overflow in a JavaScript verb answers `memory-limit` from the RUNNER, on every embedder: the
-//! runner keeps its own stack limit and makes the overflow uncatchable, so the answer never depends on how
-//! large the embedder's native wasm stack is (the host's 1 MiB `max_wasm_stack` turns an unchecked overflow
+//! A stack overflow in a JavaScript verb answers `memory-limit` from the RUNNER, on restactd: the
+//! runner keeps its own stack limit and makes the overflow uncatchable, so the answer does not depend on the
+//! host's native wasm stack size (the host's 1 MiB `max_wasm_stack` turns an unchecked overflow
 //! into a `Trap::StackOverflow`; a larger native stack lets the shadow stack run below address 0 and trap).
 //!
 //! Needs the built runner (`scripts/build-js-runner.sh`); `RESTACT_REQUIRE_JS=1` makes a missing one fail.

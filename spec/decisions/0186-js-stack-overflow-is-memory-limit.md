@@ -2,7 +2,7 @@
 status: accepted
 amends: [24, 179, 182]
 summary: >-
-  A guest stack overflow in a JS verb is uncatchable and ends the call with 507 memory-limit on every embedder.
+  A guest stack overflow in a JS verb is uncatchable and ends the call with 507 memory-limit on restactd.
   The vendored QuickJS keeps its stack check on wasm32 with a 192 KiB limit, raises the overflow uncatchable
   before its backtrace, and sets a sticky runtime flag the runner reads, so a builtin that swallows the error
   cannot let the call return. The Python tier is unchanged.
