@@ -40,6 +40,9 @@ cp -R examples/js-runner/src examples/js-runner/Cargo.toml examples/js-runner/Ca
 { cat examples/js-runner/quickjs/SOURCE; echo ALLOW_EMPTY_SERIES=1; } >"$P/examples/js-runner/quickjs/SOURCE"
 QUICKJS_VENDOR_DIR="$P/examples/js-runner/quickjs" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
   >"$W/pristine-vendor.log" 2>&1 || { tail -n 30 "$W/pristine-vendor.log" >&2; echo "quickjs-differential: the pristine crate could not be vendored" >&2; exit 1; }
+# The runner reads the overflow flag patch 0033 adds; the unpatched engine never overflows (no stack limit on wasm32),
+# so a stub that says so lets the same runner source link against it.
+printf '\nbool JS_HasStackOverflowed(JSRuntime *rt) { return false; }\n' >>"$P/examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.c"
 ( cd "$P" && env -u CARGO_TARGET_DIR ./scripts/build-js-runner.sh ) >"$W/pristine.log" 2>&1 \
   || { tail -n 30 "$W/pristine.log" >&2; echo "quickjs-differential: the pristine build failed" >&2; exit 1; }
 pristine="$P/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
@@ -64,19 +67,20 @@ done
 CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
 # Named exceptions, each the measured figure rounded up:
 # - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
-# - map_has_short_keys/2047 and /2049 (+3.32%): 0024's check, 3 fuel a call as at /16, and 64 from 0005 to 0008 and 0020, plus a
+# - map_has_short_keys/2047 and /2049 (+4.06%; +3.32% before the overflow check): 0024's check, 3 fuel a call as at /16, and 64 from 0005 to 0008 and 0020, plus a
 #   step of 1,831 that arrives with 0018 and that 0018's code does not explain (it touches no Map, hash or string comparison:
 #   data layout).
 # - map_has_string/16 (+2.89%): 0024's check, 3 fuel a call, plus 0018's layout step of 2,248 (the row is +0.35% without it).
 # - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
 # - string_trim_both_run/16 (+3.05%): work in the base series, 0018's 94 fuel a call (the per-character count in the trim
 #   scan and one combined charge for 32 spaces); 0023 to 0025 add nothing.
-# - ab_resize/2047 and /2049 (+2.17%): on top of 0017's +1.6%, 0027 adds no units here (8 bytes move, and ceil(2047/800) is 3
+# - ab_resize/2047 and /2049 (+2.36%; +2.17% before the overflow check): on top of 0017's +1.6%, 0027 adds no units here (8 bytes move, and ceil(2047/800) is 3
 #   units with or without it) but 14 fuel a resize call, 1,400 over the row's 100 calls: the instructions of the moved test and
 #   of the fold.
-# - ta_set_same_type/2047 and /2049 (+2.17%): the series before 0033 is +0.9% here; 0033 touches no typed array or copy and
-#   moves the row by 2,288 fuel (data layout, as 0018's step).
-EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=3.4 map_has_short_keys/2049=3.4 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.2 ab_resize/2049=2.2 ta_set_same_type/2047=2.2 ta_set_same_type/2049=2.2"
+# - ta_copywithin/2047 and /2049 (+2.28%), and the +4.06% and +2.36% above: 0033 and the runner's overflow check move rows that
+#   touch no stack, typed-array copy or Map code of theirs by about 2% in either direction (ta_set_same_type read +2.2% with
+#   one build of the runner and -0.5% with the next), while every interpreter-only control stays within 0.001%: data layout.
+EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=4.1 map_has_short_keys/2049=4.1 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.4 ab_resize/2049=2.4 ta_copywithin/2047=2.3 ta_copywithin/2049=2.3"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   NR == FNR { base[$1] = $2; next }

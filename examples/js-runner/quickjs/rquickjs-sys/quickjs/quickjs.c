@@ -372,6 +372,7 @@ struct JSRuntime {
     JSValue current_exception;
     /* true if inside an out of memory error, to avoid recursing */
     bool in_out_of_memory;
+    bool stack_overflowed; /* set by JS_ThrowStackOverflow, never cleared */
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
     /* true if inside JS_FreeRuntime */
@@ -8816,7 +8817,10 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
     /* A script that caught this error would keep running with a nearly full
        stack, and a native call from there can run off it. The error is
        uncatchable, marked before its backtrace is built so that building it
-       runs no script (see JS_ThrowInterrupted). */
+       runs no script (see JS_ThrowInterrupted). A few builtins (the Promise
+       constructor, a thenable lookup) catch any exception whatever its mark,
+       so the runtime also remembers the overflow for an embedder to read. */
+    rt->stack_overflowed = true;
     obj = JS_MakeError2(ctx, JS_RANGE_ERROR, false,
                         "Maximum call stack size exceeded");
     if (unlikely(JS_IsException(obj))) {
@@ -8829,6 +8833,13 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
             build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
     }
     return JS_Throw(ctx, obj);
+}
+
+/* Not declared in quickjs.h: the embedder declares it itself. Set only by
+   JS_ThrowStackOverflow, so no script can set it. */
+bool JS_HasStackOverflowed(JSRuntime *rt)
+{
+    return rt->stack_overflowed;
 }
 
 static JSValue JS_ThrowTypeErrorNotAConstructor(JSContext *ctx,
