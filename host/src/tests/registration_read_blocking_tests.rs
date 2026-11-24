@@ -138,6 +138,7 @@ struct ReadStore {
 
 impl Store for ReadStore {
     fn put_registration(&self, r: &RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> std::io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
     fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }

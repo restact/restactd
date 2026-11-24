@@ -56,6 +56,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A property-ordered query page on the filesystem or memory store reads the prefix once, where it read it once per access-control batch when filtering left the page short. One page examines at most 10,000 candidate rows; past that it comes back short with a continuation token.
 - `restact-conformance` reads an early final response (such as a `413`) when its write of the request body fails, and accepts `200` or `201` for a deploy that replaces a verb.
 - Registration reads no longer park the host's request threads. A schedule or subscription create's execute and topic checks, the schedule and subscription list and item reads, a subscription delivery's read gate and a firing's grant and quota reads run on the blocking pool, so a slow store (a database round trip, an fsync behind a registration write) cannot stall unrelated requests. Under `RESTACT_MAX_BLOCKING_READS`, a create's checks and the list and item reads answer `503` with `Retry-After: 1` when no permit frees, and a delivery waits for its permit as an open stream's per-event gate does.
 - A schedule or subscription create or delete is capped per principal (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, 4 in flight): one caller's churn can no longer queue other callers or the firing path behind more than four of its writes, and a request over the cap is refused at once with `429` `quota` and `Retry-After: 1`.
@@ -78,6 +79,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - A lifecycle hook fired by a verb's write ends by the triggering request's wall-clock deadline when that comes before the hook's own (#1217). A hook fired by a data-plane write keeps its own wall.
 - On PostgreSQL, verb management writes (deploys including create-only `If-None-Match: *`, policy and other verb property writes, reown) are serialized cluster-wide, so concurrent create-only deploys on different nodes can no longer both succeed (#204). Each such write holds one `RESTACT_PG_LOCK_POOL_SIZE` connection, and a failed re-read of the route answers `503` and writes nothing.
 - On PostgreSQL, a verb-management write refreshes the route it holds without waiting for a resync (#1177), an instance-path write is authorized against the definition the store holds (`503` if its key was deleted while it waited; an authenticated caller can trigger a bounded route scan before authorization) (#1167), and `PUT …/props` declarations are checked against the store under a per-object lock on every backend, so two nodes declaring one name get one `204` and one `409` (#1168). A reown under a coupled object binding takes the anchor object's lock and serializes with its delete (#1169).
+- On PostgreSQL, two requests with one `Idempotency-Key` sent to different nodes at the same moment can no longer both run the action; the later one answers `409` or replays the first result (#1792).
 - A lifecycle hook runs the definition its owner, pause state, delegation, read check, quota and fuel were checked against, and an invocation runs the definition whose kind and fuel limit were checked. A definition deployed after that lookup takes effect on the next call or write (a hook then runs under its own owner).
 - Replay on an event stream never includes events from before the object was last deleted, and no `gap` event reports them, on the filesystem and PostgreSQL backends alike (ADR-0156). PostgreSQL keeps the deletion across log trimming through migrations applied at startup.
 - A live event stream, exact or `?scope=subtree`, and a verb subscription no longer receive an event published before the object's last deletion: a stream that had not yet read such an event when the delete reached its node loses it, whether or not the path was re-created, and gets the `onDelete` if it was open and authorized to read the object when the delete committed. A subscription skips such an event with `reason=pre-delete` in the operator log. On PostgreSQL a live stream also drops events its own replay already covered, which removes replay and live duplicates, and a lag before that point sends a `gap` (ADR-0156, #1020).
@@ -87,6 +89,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - An `llm` completion made by a verb deployed to run as its owner is gated by, and counted against, the egress quota of the real caller rather than the owner.
 - `restact mcp` returns a successful host body byte-exact, chosen by its media type: JSON is structured content with the body unchanged as text, other UTF-8 text stays text, and anything else is base64 of the exact bytes (an image or audio block, or an embedded blob; `resources/read` returns blob contents). A binary body no longer loses its invalid bytes to U+FFFD inside a `{"$raw": ...}` wrapper, and JSON that repeats a member name is returned as text only.
 - A verb that traps after growing its memory past a maximum its own module declares answers `507` `memory-limit`, not `500` `trap`, and the refused growth no longer counts against the verb's `mem_mb`.
+- On PostgreSQL, the per-owner schedule and subscription caps hold across nodes: the database counts and reserves the slot in the create's transaction, so concurrent creates on different nodes can no longer pass the cap together (#1797).
 
 ### Security
 
@@ -108,7 +111,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Compatibility
 
-- The `rest-act:plugin@0.1.0` WIT package is frozen from this release. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.
+- The `rest-act:plugin@0.1.0` WIT package is frozen from the first release that is not a release candidate; a release candidate's notes say it may still change. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.
 
 ### Known limits
 
