@@ -184,7 +184,7 @@ impl WasmtimeExecutor {
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
-        let engine_init = (role == StoreRole::Worker).then(|| crate::phase_timing::worker("engine_init"));
+        let engine_init = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("engine_init"));
         let mut config = engine_config();
         // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
         // never configured, so no per-user wasmtime configuration file can feed this engine
@@ -419,7 +419,7 @@ impl WasmtimeExecutor {
     /// through [`index_one`](Self::index_one) (blob → index → source-runtime register), the
     /// same per-record path the cross-node reload uses (review M-B).
     fn load_from_store(&self, role: StoreRole) -> Result<()> {
-        let mut list = (role == StoreRole::Worker).then(|| crate::phase_timing::worker("registry_list"));
+        let mut list = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("registry_list"));
         let recs = match self.store.deployments() {
             Ok(r) => r,
             // An empty registry would apply no declaration, so no role serves from it (ADR-0016). A server
