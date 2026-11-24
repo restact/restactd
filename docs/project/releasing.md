@@ -64,6 +64,8 @@ make release-images VERSION=0.1.0-dev   # build the slim and -full images from t
 
 `release-local` builds the Linux tarballs for the machine's own architecture (x86_64 or aarch64) in a manylinux_2_28 Docker container (macOS builds natively) with the same scripts the workflow calls. `release-images` needs Docker and the tarballs `release-local` left in `dist/`, and builds `linux/amd64` only.
 
+The smoke also unpacks the `restact` archive beside `restactd` on one `PATH` and runs the commands the README, the quickstart and the agent walkthrough print against a fresh host: deploy and call, an object-bound action, `restact get`, `restact discover` and the `restact mcp` bridge over stdio. The `checksums.txt` check on the downloaded archives belongs to the `verify` job.
+
 The smoke boots one host under process isolation, which refuses to start without Landlock. On a Linux kernel or container that lacks it, run `release-local` with `RESTACT_WORKER_CONFINEMENT=best-effort` set; macOS needs nothing, since the smoke passes `off` there.
 
 ## The release workflow

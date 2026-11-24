@@ -2,7 +2,7 @@
 # T6 contract test for scripts/release/smoke.sh (red until it exists): argument handling and failure
 # propagation against a fake extracted-tarball whose bin/restactd is a stub. The real smoke against a
 # real build is the implementer's local R1 gate. Contract:
-#   smoke.sh <restactd tarball> --flavour slim|full [<conformance tarball>]
+#   smoke.sh <restactd tarball> --flavour slim|full [--client <restact tarball>] [<conformance tarball>]
 #   exit 2 on a usage error (no args, unknown flavour, missing tarball); non-zero on any failed check;
 #   extracts to a temp prefix, runs bin/restactd from a cwd that is neither the repo nor the prefix, with
 #   Portable to macOS: no GNU-only flags, no hard sha256sum dependency (shasum -a 256 fallback).
@@ -179,5 +179,43 @@ iso_row "darwin shim" off "$tmp/shim"
 iso_row "linux, explicit best-effort" best-effort "" RESTACT_WORKER_CONFINEMENT=best-effort
 iso_row "darwin shim, explicit required" required "$tmp/shim" RESTACT_WORKER_CONFINEMENT=required
 iso_row "darwin shim, explicit empty" off "$tmp/shim" RESTACT_WORKER_CONFINEMENT=
+
+serve_t="$tmp/serve.tar.gz"
+
+# --client: the restact archive. A missing file and an archive of another version are usage errors; with a stub
+# restact the smoke must drive every published command (the log is the intercept) from the neutral cwd, aimed at its own port.
+[ "$(rc "$t" --flavour slim --client "$tmp/missing-client.tar.gz")" = 2 ] && ok "a missing --client tarball exits 2" || bad "a missing --client tarball must exit 2"
+[ "$(rc "$t" --flavour slim --client)" = 2 ] && ok "--client without a value exits 2" || bad "--client without a value must exit 2"
+mkclient() { # name version -> tarball path; a restact stub that logs argv, cwd, RESTACT_URL and RESTACT_MCP_HOST_URL
+  local n="$1" v="$2" top="restact-v$2-x86_64-unknown-linux-gnu"
+  mkdir -p "$tmp/$n/$top/bin"
+  cat >"$tmp/$n/$top/bin/restact" <<S
+#!/bin/sh
+{ echo "argv=\$*"; echo "cwd=\$PWD"; echo "url=\${RESTACT_URL:-}"; echo "mcpurl=\${RESTACT_MCP_HOST_URL:-}"; } >>"$tmp/$n.log"
+case "\$1" in --version) echo "restact $v commit=abc123f target=x86_64-unknown-linux-gnu profile=release features=cli,mcp"; exit 0 ;; esac
+echo "stub: no host" >&2; exit 1
+S
+  chmod 0755 "$tmp/$n/$top/bin/restact"
+  tar -czf "$tmp/$n.tar.gz" -C "$tmp/$n" "$top"; echo "$tmp/$n.tar.gz"
+}
+tcw="$(mkclient wrongclient 9.9.9)"
+[ "$(rc "$t" --flavour slim --client "$tcw")" = 2 ] && ok "a restact archive of another version exits 2" || bad "a restact archive of another version must exit 2"
+tcl="$(mkclient goodclient 0.1.0)"
+c="$(rc "$serve_t" --flavour slim --commit abc123f --client "$tcl")"
+[ "$c" = 1 ] && ok "a client whose commands print nothing fails the smoke (exit 1)" || bad "stub restact commands must fail the smoke with 1, got $c"
+for want in 'argv=--version' 'argv=deploy hello.js --verb greeter:hello --kind function' 'argv=call greeter:hello --query input=Ada' \
+            "argv=deploy visit.js --verb pages/{id}:visit --kind action" 'argv=call pages/home:visit' 'argv=get pages/home' \
+            'argv=discover' 'argv=discover --raw' 'argv=deploy bump.js --verb counters/{id}:bump --kind action' 'argv=mcp' 'argv=get counters/a'; do
+  grep -qxF -- "$want" "$tmp/goodclient.log" 2>/dev/null && ok "the smoke ran restact: $want" || bad "the smoke never ran restact: $want"
+done
+grep -qxF "url=http://127.0.0.1:$RESTACT_TEST_PORT" "$tmp/goodclient.log" 2>/dev/null && ok "restact is aimed at the smoke's host through RESTACT_URL" || bad "RESTACT_URL is not http://127.0.0.1:$RESTACT_TEST_PORT: $(grep '^url=' "$tmp/goodclient.log" 2>/dev/null | sort -u | tr '\n' ' ')"
+grep -qxF "mcpurl=http://127.0.0.1:$RESTACT_TEST_PORT" "$tmp/goodclient.log" 2>/dev/null && ok "the bridge is aimed at the smoke's host through RESTACT_MCP_HOST_URL" || bad "RESTACT_MCP_HOST_URL is not http://127.0.0.1:$RESTACT_TEST_PORT"
+bad_ccwd="$(grep '^cwd=' "$tmp/goodclient.log" 2>/dev/null | grep -E "restact(/|$)|restact-v0.1.0|restactd-v0.1.0|/goodclient|/serve" || true)"
+[ -z "$bad_ccwd" ] && ok "restact runs from an unrelated cwd" || bad "restact ran from the repo or a prefix: $bad_ccwd"
+grep -q '^FAIL - restact call greeter:hello prints Hello, Ada!' "$tmp/out" && ok "the failure names the restact call cell" || bad "no 'FAIL - restact call greeter:hello' line: $(grep '^FAIL' "$tmp/out" | head -3)"
+c="$(rc "$serve_t" --flavour slim --commit abc123f)"
+grep -Eq '^(ok  |FAIL) +- restact ' "$tmp/out" && bad "a run without --client mentions restact: $(grep -E "^(ok  |FAIL) +- restact " "$tmp/out" | head -2)" || ok "a run without --client skips every client cell"
+tcv="$(mkclient devclient 0.1.0-dev)"
+[ "$(rc "$serve_t" --flavour slim --client "$tcv")" = 2 ] && ok "a -dev restact archive beside a 0.1.0 restactd exits 2" || bad "mismatched client and server versions must exit 2"
 
 [ "$fail" = 0 ] && echo "smoke-test: PASS" || { echo "smoke-test: FAIL"; exit 1; }
