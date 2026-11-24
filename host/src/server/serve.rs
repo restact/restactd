@@ -677,7 +677,7 @@ pub(crate) async fn serve(
                 println!("{line}");
             }
         }
-        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset)"),
+        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset or refused)"),
     }
     // Operator reown (ADR-0111 D3): OFF unless RESTACT_ADMIN_REOWN names `sub:` matchers only
     // (no `public`/`role:`/..., no `sub:anonymous`) AND authentication is configured. A

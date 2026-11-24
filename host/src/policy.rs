@@ -471,7 +471,7 @@ pub(crate) fn parse_admin_value(env_key: &str, raw: &str) -> Option<Vec<Subject>
         // time as the equivalent single-line literal.
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF"
+            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/an empty sub: id/unknown); the feature stays OFF"
         );
         None
     } else {

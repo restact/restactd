@@ -5685,6 +5685,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     let history = r.features.contains("verb-history");
     match std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|s| !s.is_empty()) {
         None => r.skip("AUTHZ/ROOT-SCOPE-REPLACE-403", "RESTACT_TOKEN_OPERATOR not set: no existing root verb to replace"),
+        // Opening the verb's write policy needs `code-management`; without it a `403` could be the verb's own
+        // write policy and not the root-scope rule.
+        Some(_) if !code_mgmt => r.skip("AUTHZ/ROOT-SCOPE-REPLACE-403", "needs code-management to open the verb's write policy, so a 403 is the root-scope rule and not the verb's own policy"),
         Some(op) => {
             let oh = format!("Bearer {op}");
             r.run("AUTHZ/ROOT-SCOPE-REPLACE-403", Must, |c| {
@@ -5700,14 +5703,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     return Err(format!("{UNAVAILABLE}the operator credential could not define ':confrootr' (got {})", dep.status));
                 }
                 status(&c.send("PUT", "/v1/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?, 204)?;
-                // Core: an ordinary caller's re-deploy through the deployment profile. The `PUT :code` and
-                // rollback legs run only where those optional features are advertised.
+                // An ordinary caller's re-deploy through the deployment profile, then `PUT :code`; the rollback
+                // leg runs only where `verb-history` is advertised.
                 let redeploy = c.send("POST", "/v1/modules?verb=:confrootr&kind=action", &aw, Some(&demo))?;
                 status(&redeploy, 403).and_then(|_| contains(&redeploy.body, "forbidden")).map_err(|e| format!("an ordinary credential re-deploying a root verb: {e}"))?;
-                if code_mgmt {
-                    let put = c.send("PUT", "/v1/:confrootr/code", &aw, Some(&demo))?;
-                    status(&put, 403).and_then(|_| contains(&put.body, "forbidden")).map_err(|e| format!("an ordinary credential replacing the code of a root verb: {e}"))?;
-                }
+                let put = c.send("PUT", "/v1/:confrootr/code", &aw, Some(&demo))?;
+                status(&put, 403).and_then(|_| contains(&put.body, "forbidden")).map_err(|e| format!("an ordinary credential replacing the code of a root verb: {e}"))?;
                 if history {
                     let target = br#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
                     let back = c.send("POST", "/v1/:confrootr/rollback", &aj, Some(target))?;

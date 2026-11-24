@@ -542,12 +542,12 @@ fn is_root_scope(route: &str) -> bool {
 }
 
 /// The root-scope operator subjects: the `sub:<id>` entries of the `RESTACT_ADMIN_RESET` list,
-/// never the reserved `anonymous`. Host-wide authority is held only by a subject named in
+/// never the reserved `anonymous` or an empty id. Host-wide authority is held only by a subject named in
 /// configuration, so a role, group, scope, claim or `public` entry (which admit
 /// `/admin/reset` and nothing else) cannot confer it.
 pub(crate) fn root_scope_operator_subjects(reset: &[Subject]) -> impl Iterator<Item = &str> {
     reset.iter().filter_map(|s| match s {
-        Subject::Sub(id) if id != "anonymous" => Some(id.as_str()),
+        Subject::Sub(id) if !id.is_empty() && id != "anonymous" => Some(id.as_str()),
         _ => None,
     })
 }
@@ -3781,6 +3781,18 @@ mod root_scope_predicate_tests {
         }
         assert!(!is_operator(Some(&op), &plain, true));
         assert!(is_operator(Some(&op), &plain, false));
+    }
+
+    /// An empty or `anonymous` id is no operator even when a list is built without the boot
+    /// parser (an embedder, a test).
+    #[test]
+    fn an_empty_or_anonymous_sub_id_names_no_operator() {
+        let list = vec![Subject::Sub(String::new()), Subject::Sub("anonymous".into()), Subject::Sub("ops".into())];
+        assert_eq!(root_scope_operator_subjects(&list).collect::<Vec<_>>(), ["ops"]);
+        let only_empty = vec![Subject::Sub(String::new())];
+        assert_eq!(root_scope_operator_subjects(&only_empty).count(), 0);
+        assert!(!is_operator(Some(&only_empty), &principal("", None), false));
+        assert!(!is_operator(Some(&only_empty), &principal("ops", None), false));
     }
 
     /// The boot line counts the `sub:` entries (never `sub:anonymous`), notes the rest, names no

@@ -326,7 +326,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         )"#,
         "D3 residual: admin-reset posture (on)",
     ),
-    ("src/server/serve.rs", r#"println!("admin reset: off (RESTACT_ADMIN_RESET unset)")"#, "D3 residual: admin-reset posture (off)"),
+    ("src/server/serve.rs", r#"println!("admin reset: off (RESTACT_ADMIN_RESET unset or refused)")"#, "D3 residual: admin-reset posture (off)"),
     (
         "src/server/serve.rs",
         r#"println!("{line}")"#,
