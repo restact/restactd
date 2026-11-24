@@ -120,7 +120,9 @@ taken) fails the call with `503` `unavailable`; the caller never sees success fo
 happen. No lifecycle hook, change event or provenance stamp follows the failed write.
 
 - `atomic-invocation`: a reload or lock failure stores nothing. The write set commits in one transaction
-  on PostgreSQL; on the filesystem store a batch that fails part-way can leave earlier keys written.
+  on PostgreSQL. On the filesystem store a write error rolls the whole batch back, so a refused commit
+  leaves none of the writes. A `503` can still mean an unknown outcome when the store could not put rows
+  back, and after a crash mid-commit some of the writes can be in place.
 - `conditional`: the bound object commits first (with its hook, event and stamp), then the verb's shared
   scope, so a shared-scope failure answers `503` after the bound write landed; each `set-at` has already
   committed at its call. A retry can therefore re-apply writes that already landed.

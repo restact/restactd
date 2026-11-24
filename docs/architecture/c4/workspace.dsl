@@ -58,6 +58,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     executors = component "executors" "The Executor seam." "Rust module" "Component"
                     frames = component "frames" "The framed query/answer channel between an isolation parent and its worker" "Rust module" "Component"
                     pg = component "pg" "Optional PostgreSQL backend: durable, cross-node shared state for active-active horizontal scaling." "Rust module" "Component"
+                    phase_timing = component "phase_timing" "Per-phase timing of one isolated invocation, for scripts/bench-isolation.sh." "Rust module" "Component"
                     process_exec = component "process_exec" "Process-isolation Executor backend." "Rust module" "Component"
                     shared_state = component "shared_state" "The SharedState seam: idempotency single-flight + async operations behind a trait." "Rust module" "Component"
                     webhook_replay = component "webhook_replay" "The webhook replay guard's types and pure rules." "Rust module" "Component"
@@ -372,6 +373,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_process_exec_executors = restactd.host.process_exec -> restactd.host.executors "uses" "" "Minor"
         r_process_exec_frames = restactd.host.process_exec -> restactd.host.frames "uses" "" "Minor"
         r_process_exec_http_verb = restactd.host.process_exec -> restactd.host.http_verb "uses" "" "Minor"
+        r_process_exec_phase_timing = restactd.host.process_exec -> restactd.host.phase_timing "uses" "" "Minor"
         r_process_exec_policy = restactd.host.process_exec -> restactd.host.policy "uses" "" "Minor"
         r_process_exec_registry = restactd.host.process_exec -> restactd.host.registry "uses" "" "Minor"
         r_process_exec_telemetry = restactd.host.process_exec -> restactd.host.telemetry "uses"
@@ -722,7 +724,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_auth
             autoLayout lr
         }
-        component restactd.host "HostExecutorBackends" {
+        component restactd.host "HostExecutorBackends1" {
             include restactd.host.boot
             include restactd.host.compile_cache
             include restactd.host.compile_child
@@ -733,14 +735,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.identity
             include restactd.host.management
             include restactd.host.pg
-            include restactd.host.process_exec
-            include restactd.host.shared_state
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
             include restactd.host.webhook_replay
-            include restactd.host.webhook_replay_fs
-            include restactd.host.worker
             exclude r_compile_cache_telemetry
             exclude r_compile_cache_wasm_exec
             exclude r_coordinator_store
@@ -752,8 +750,21 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_wasm_exec_coordinator
             exclude r_wasm_exec_frames
             exclude r_wasm_exec_management
+            autoLayout tb
+        }
+        component restactd.host "HostExecutorBackends2" {
+            include restactd.host.pg
+            include restactd.host.phase_timing
+            include restactd.host.process_exec
+            include restactd.host.shared_state
+            include restactd.host.telemetry
+            include restactd.host.wasm_exec
+            include restactd.host.webhook_replay
+            include restactd.host.webhook_replay_fs
+            include restactd.host.worker
+            exclude r_pg_shared_state
+            exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
-            exclude r_webhook_replay_fs_store
             autoLayout tb
         }
         component restactd.host "HostDiscovery" {
