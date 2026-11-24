@@ -23,12 +23,52 @@ pub struct VerbSchemas {
 }
 
 /// One segment of a verb's definition path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
+#[cfg_attr(not(test), derive(PartialEq))]
 pub enum Seg {
     /// A literal object-name segment.
     Lit(String),
     /// A `{id}` wildcard matching any single concrete segment.
     Wild,
+}
+
+/// Test-only work counters: how many `Seg` equality checks and `pattern_matches` calls the current thread made.
+/// They count comparisons, never time, so a test pins a cost shape without a clock.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static SEG_EQ: Cell<u64> = const { Cell::new(0) };
+        pub(super) static PATTERN_MATCH: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        SEG_EQ.with(|c| c.set(0));
+        PATTERN_MATCH.with(|c| c.set(0));
+    }
+
+    /// `Seg` equality checks since the last reset: the entry comparisons of an exact-key scan.
+    pub(crate) fn seg_eq() -> u64 {
+        SEG_EQ.with(Cell::get)
+    }
+
+    /// `pattern_matches` calls since the last reset: the per-entry cost of a resolve walk.
+    pub(crate) fn pattern_match() -> u64 {
+        PATTERN_MATCH.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for Seg {
+    fn eq(&self, other: &Self) -> bool {
+        work::SEG_EQ.with(|c| c.set(c.get() + 1));
+        match (self, other) {
+            (Seg::Lit(a), Seg::Lit(b)) => a == b,
+            (Seg::Wild, Seg::Wild) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Why a restored record carries no runnable code (ADR-0016): its blob read failed, or the blob is absent.
@@ -936,6 +976,8 @@ fn pattern_could_resolve(pattern: &[Seg], concrete: &[&str]) -> bool {
 }
 
 fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
+    #[cfg(test)]
+    work::PATTERN_MATCH.with(|c| c.set(c.get() + 1));
     pattern.len() == concrete.len()
         && pattern.iter().zip(concrete).all(|(p, c)| match p {
             Seg::Lit(l) => l == c,
@@ -1688,5 +1730,191 @@ mod tests {
             }
             assert_eq!(who(r.resolve("ws/1/p", "x")), "native-left", "native_first={native_first}");
         }
+    }
+
+    // ---- exact-key work: independent of how many other entries are deployed ----
+    //
+    // These count `Seg` comparisons, never time (see `work`). Every entry shares one verb name, so a
+    // scan that tests the verb first still has to compare the path of each entry it passes.
+
+    /// Entries per fill: well past any constant bound, small enough that a quadratic fill stays quick.
+    const MANY: usize = 3000;
+    /// Comparisons one exact-key operation may make however many entries exist: a hash lookup or a
+    /// few probes, never a walk over the entries.
+    const EXACT_KEY_BOUND: u64 = 16;
+
+    fn dv_sha(kind: VerbKind, sha: &str) -> DeployedVerb {
+        DeployedVerb { sha256: sha.into(), ..dv(kind) }
+    }
+
+    fn filled(n: usize) -> Registry {
+        let r = Registry::new();
+        for i in 0..n {
+            r.insert(&format!("items/i{i:05}"), "run", dv_sha(VerbKind::Action, &format!("sha{i:05}")));
+        }
+        r
+    }
+
+    fn work_of(f: impl FnOnce()) -> u64 {
+        work::reset();
+        f();
+        work::seg_eq()
+    }
+
+    #[test]
+    fn insert_replacing_a_key_makes_work_independent_of_entry_count() {
+        let r = filled(MANY);
+        let w = work_of(|| {
+            r.insert("items/i01500", "run", dv_sha(VerbKind::Function, "replacement"));
+        });
+        assert!(w <= EXACT_KEY_BOUND, "replacing one key among {MANY} entries made {w} comparisons");
+        assert_eq!(r.resolve_exact("items/i01500", "run").unwrap().kind, VerbKind::Function, "control: the replace happened");
+    }
+
+    #[test]
+    fn insert_of_a_new_key_makes_work_independent_of_entry_count() {
+        let r = filled(MANY);
+        let w = work_of(|| {
+            r.insert("items/fresh", "run", dv_sha(VerbKind::Action, "fresh"));
+        });
+        assert!(w <= EXACT_KEY_BOUND, "adding one key among {MANY} entries made {w} comparisons");
+        assert!(r.resolve_exact("items/fresh", "run").is_some(), "control: the insert happened");
+    }
+
+    #[test]
+    fn insert_under_a_reconcile_floor_makes_work_independent_of_entry_count() {
+        let r = filled(MANY);
+        let floor = r.mark();
+        let w = work_of(|| {
+            r.with_floor(floor, || {
+                r.insert("items/i01500", "run", dv_sha(VerbKind::Function, "replacement"));
+            });
+        });
+        assert!(w <= EXACT_KEY_BOUND, "a reconcile-floor insert among {MANY} entries made {w} comparisons");
+    }
+
+    #[test]
+    fn uploaded_sha_makes_work_independent_of_entry_count() {
+        let r = filled(MANY);
+        let mut got = None;
+        let w = work_of(|| got = r.uploaded_sha("items/i01500", "run"));
+        assert_eq!(got.as_deref(), Some("sha01500"), "control: the lookup found the entry");
+        assert!(w <= EXACT_KEY_BOUND, "uploaded_sha among {MANY} entries made {w} comparisons");
+    }
+
+    #[test]
+    fn is_fenced_at_makes_work_independent_of_entry_count() {
+        let r = filled(MANY);
+        let mut fenced = false;
+        let w = work_of(|| fenced = r.is_fenced_at("items/i01500", "run", "sha01500"));
+        assert!(!fenced, "control: a runnable entry is not fenced");
+        assert!(w <= EXACT_KEY_BOUND, "is_fenced_at among {MANY} entries made {w} comparisons");
+    }
+
+    #[test]
+    fn resolve_exact_makes_work_independent_of_entry_count() {
+        let r = filled(MANY);
+        let mut got = None;
+        let w = work_of(|| got = r.resolve_exact("items/i01500", "run"));
+        assert_eq!(got.unwrap().sha256, "sha01500", "control: the lookup found the entry");
+        assert!(w <= EXACT_KEY_BOUND, "resolve_exact among {MANY} entries made {w} comparisons");
+    }
+
+    /// Documents the cost that remains: `resolve` tests every entry once per path level. Not asserted by
+    /// the default run; a change that indexes the walk drops `#[ignore]`.
+    #[test]
+    #[ignore = "documents the resolve walk's remaining per-entry cost (restactd#1787)"]
+    fn resolve_work_is_independent_of_entry_count() {
+        let r = filled(MANY);
+        work::reset();
+        assert!(r.resolve("items/i01500", "run").is_some());
+        let w = work::pattern_match();
+        assert!(w <= EXACT_KEY_BOUND, "resolve among {MANY} entries made {w} pattern matches");
+    }
+
+    // ---- behaviour the index must keep ------------------------------------
+
+    #[test]
+    fn the_later_insert_at_a_key_wins_and_returns_the_shas_it_left_without_a_route() {
+        let r = Registry::new();
+        assert!(r.insert("docs", "ping", dv_sha(VerbKind::Function, "A")).is_empty(), "nothing replaced");
+        assert_eq!(r.insert("docs", "ping", dv_sha(VerbKind::Action, "B")), vec!["A".to_string()]);
+        assert_eq!(r.resolve_exact("docs", "ping").unwrap().sha256, "B");
+        assert_eq!(r.uploaded_sha("docs", "ping").as_deref(), Some("B"));
+        assert_eq!(r.descriptors().len(), 1, "a replace leaves one entry");
+        // A sha another route still runs is not left without one.
+        r.insert("other", "ping", dv_sha(VerbKind::Action, "B"));
+        assert!(r.insert("docs", "ping", dv_sha(VerbKind::Action, "C")).is_empty(), "B still has the other route");
+        assert_eq!(r.insert("other", "ping", dv_sha(VerbKind::Action, "C")), vec!["B".to_string()]);
+    }
+
+    #[test]
+    fn a_replace_leaves_other_verbs_at_the_same_path_and_the_same_verb_at_other_paths() {
+        let r = Registry::new();
+        r.insert("docs", "a", dv_sha(VerbKind::Action, "a1"));
+        r.insert("docs", "b", dv_sha(VerbKind::Action, "b1"));
+        r.insert("docs/{id}", "a", dv_sha(VerbKind::Action, "w1"));
+        r.insert("docs", "a", dv_sha(VerbKind::Function, "a2"));
+        assert_eq!(r.uploaded_sha("docs", "a").as_deref(), Some("a2"));
+        assert_eq!(r.uploaded_sha("docs", "b").as_deref(), Some("b1"));
+        assert_eq!(r.uploaded_sha("docs/{id}", "a").as_deref(), Some("w1"));
+        assert_eq!(r.descriptors().len(), 3);
+    }
+
+    #[test]
+    fn an_upload_and_a_native_default_replace_only_their_own_kind() {
+        for native_first in [true, false] {
+            let r = Registry::new();
+            let native = |name: &str| DeployedVerb { description: Some(name.into()), ..dv_native(VerbKind::Function) };
+            if native_first {
+                r.insert("n", "v", native("native-1"));
+                r.insert("n", "v", dv_named(VerbKind::Action, "upload-1"));
+            } else {
+                r.insert("n", "v", dv_named(VerbKind::Action, "upload-1"));
+                r.insert("n", "v", native("native-1"));
+            }
+            assert_eq!(who(r.resolve_exact("n", "v")), "upload-1", "the upload shadows the native");
+            r.insert("n", "v", native("native-2"));
+            assert_eq!(who(r.resolve_exact("n", "v")), "upload-1", "a new native default replaces the old native only");
+            assert!(r.remove_exact("n", "v"), "removing the upload");
+            assert_eq!(who(r.resolve_exact("n", "v")), "native-2", "the replaced native default is what the removal re-exposes");
+            assert_eq!(r.descriptors().len(), 1);
+        }
+    }
+
+    #[test]
+    fn descriptors_list_routes_in_sorted_order_whatever_the_insert_order() {
+        let routes = [("zeta", "v"), ("alpha/{id}", "v"), ("alpha", "w"), ("alpha", "v"), ("", "root"), ("mid/1", "v")];
+        let mut orders: Vec<Vec<usize>> = vec![(0..6).collect(), (0..6).rev().collect(), vec![3, 0, 5, 1, 4, 2]];
+        orders.push(vec![2, 4, 1, 3, 5, 0]);
+        let mut first: Option<Vec<String>> = None;
+        for order in orders {
+            let r = Registry::new();
+            for i in order {
+                r.insert(routes[i].0, routes[i].1, dv(VerbKind::Action));
+            }
+            let got: Vec<String> = r.descriptors().into_iter().map(|d| d.route).collect();
+            assert!(got.windows(2).all(|w| w[0] <= w[1]), "not sorted: {got:?}");
+            assert_eq!(got.len(), routes.len());
+            if let Some(f) = &first {
+                assert_eq!(&got, f, "listing order depends on insert order");
+            }
+            first = Some(got);
+        }
+    }
+
+    #[test]
+    fn resolution_among_many_entries_keeps_most_specific_and_literal_over_wildcard() {
+        let r = filled(500);
+        r.insert("items", "run", dv_named(VerbKind::Action, "collection"));
+        r.insert("items/{id}", "run", dv_named(VerbKind::Action, "wild"));
+        r.insert("items/i00042", "run", dv_named(VerbKind::Action, "literal"));
+        assert_eq!(who(r.resolve("items/i00042", "run")), "literal");
+        assert_eq!(who(r.resolve("items/zz", "run")), "wild");
+        assert_eq!(who(r.resolve("items/zz/child", "run")), "wild", "ancestor walk reaches the wildcard");
+        assert_eq!(who(r.resolve("items", "run")), "collection");
+        let (_, def) = r.resolve_def("items/zz", "run").unwrap();
+        assert_eq!(def, "items/{id}", "resolve_def reports the definition pattern");
+        assert!(r.resolve("elsewhere", "run").is_none());
     }
 }
