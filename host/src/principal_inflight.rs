@@ -12,6 +12,9 @@
 //! A second instance, owned by the registration state, caps one principal's schedule and subscription
 //! creates and deletes (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`); its slot moves into the
 //! blocking store write the same way.
+//!
+//! A third, owned by the claim limiter, is a share of that limiter and waits for the principal's own
+//! slots up to a deadline ([`PrincipalInflight::acquire_until`], ADR-0183 D3); the other two never wait.
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::sync::LockExt;
@@ -28,6 +31,8 @@ pub(crate) struct PrincipalInflight {
     cap: Option<u32>,
     anon_cap: Option<u32>,
     map: Mutex<HashMap<String, u32>>,
+    /// Woken when any slot drops, for [`Self::acquire_until`]'s waiters.
+    freed: tokio::sync::Notify,
 }
 
 /// RAII slot: decrements on drop and removes the entry at zero.
@@ -38,13 +43,16 @@ pub(crate) struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut m = self.owner.map.lock_safe();
-        if let Some(n) = m.get_mut(&self.key) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                m.remove(&self.key);
+        {
+            let mut m = self.owner.map.lock_safe();
+            if let Some(n) = m.get_mut(&self.key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&self.key);
+                }
             }
         }
+        self.owner.freed.notify_waiters();
     }
 }
 
@@ -53,7 +61,7 @@ impl PrincipalInflight {
     /// `anon_cap`: the shared anonymous bucket, applied only when auth is configured
     /// (`RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS`).
     pub(crate) fn new(cap: Option<u32>, anon_cap: Option<u32>) -> Self {
-        Self { cap, anon_cap, map: Mutex::new(HashMap::new()) }
+        Self { cap, anon_cap, map: Mutex::new(HashMap::new()), freed: tokio::sync::Notify::new() }
     }
 
     /// Synchronous try-acquire. `Ok(None)` = exempt or disabled. `Err` = the 429 `quota`
@@ -70,21 +78,63 @@ impl PrincipalInflight {
         })
     }
 
+    /// The cap that applies to `principal`, or `None` when it is exempt or the bucket is off.
+    fn cap_for(&self, state: &AppState, principal: &Principal) -> Option<u32> {
+        if principal.is_anonymous() {
+            if !state.is_anonymous_under_auth(principal) {
+                return None;
+            }
+            self.anon_cap
+        } else {
+            self.cap
+        }
+    }
+
     /// The slot decision without the HTTP response: `Err(())` = the principal is at its cap.
     pub(crate) fn try_slot(
         self: &Arc<Self>,
         state: &AppState,
         principal: &Principal,
     ) -> Result<Option<Slot>, ()> {
-        let cap = if principal.is_anonymous() {
-            if !state.is_anonymous_under_auth(principal) {
-                return Ok(None);
+        self.take(self.cap_for(state, principal), principal.label().to_string())
+    }
+
+    /// [`Self::try_slot`] that waits for one of the principal's own slots until `deadline`. `Err(())` = still
+    /// at its cap then. It holds nothing while it waits, and dropping the future leaves nothing held.
+    pub(crate) async fn acquire_until(
+        self: &Arc<Self>,
+        state: &AppState,
+        principal: &Principal,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Slot>, ()> {
+        self.wait_for(self.cap_for(state, principal), principal.label().to_string(), deadline).await
+    }
+
+    /// [`Self::acquire_until`] under a verified delivery's account (see [`Self::try_slot_account`]).
+    pub(crate) async fn acquire_account_until(
+        self: &Arc<Self>,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Slot>, ()> {
+        use crate::http_verb::webhook::account::CostAccount;
+        match account {
+            CostAccount::Webhook(_) => self.wait_for(self.cap, account.quota_key(), deadline).await,
+            CostAccount::Principal(_) => Ok(None),
+        }
+    }
+
+    async fn wait_for(self: &Arc<Self>, cap: Option<u32>, key: String, deadline: tokio::time::Instant) -> Result<Option<Slot>, ()> {
+        loop {
+            // Registered before the attempt, so a slot that drops in between still wakes this wait.
+            let mut freed = std::pin::pin!(self.freed.notified());
+            freed.as_mut().enable();
+            if let Ok(slot) = self.take(cap, key.clone()) {
+                return Ok(slot);
             }
-            self.anon_cap
-        } else {
-            self.cap
-        };
-        self.take(cap, principal.label().to_string())
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return self.take(cap, key);
+            }
+        }
     }
 
     fn take(self: &Arc<Self>, cap: Option<u32>, key: String) -> Result<Option<Slot>, ()> {
@@ -116,6 +166,11 @@ impl PrincipalInflight {
             CostAccount::Webhook(_) => self.take(self.cap, account.quota_key()),
             CostAccount::Principal(_) => Ok(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn caps(&self) -> (Option<u32>, Option<u32>) {
+        (self.cap, self.anon_cap)
     }
 
     #[cfg(test)]
@@ -321,6 +376,40 @@ mod tests {
             );
         }
         assert_eq!(pi.live_keys(), 0);
+    }
+
+    // ---- the waiting acquire ----
+
+    fn soon(ms: u64) -> tokio::time::Instant {
+        tokio::time::Instant::now() + std::time::Duration::from_millis(ms)
+    }
+
+    #[tokio::test]
+    async fn a_waiting_acquire_takes_the_slot_that_drops_and_refuses_at_its_deadline() {
+        let st = authed();
+        let pi = pi(Some(1), Some(1));
+        let held = take(&pi, &st, &p("alice"));
+        let t = std::time::Instant::now();
+        assert!(pi.acquire_until(&st, &p("alice"), soon(150)).await.is_err(), "still at the cap at the deadline");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(140), "it waited for the deadline");
+        let waiter = {
+            let (pi, st) = (pi.clone(), st.clone());
+            tokio::spawn(async move { pi.acquire_until(&st, &p("alice"), soon(5000)).await.map(|s| s.is_some()) })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(held);
+        assert_eq!(waiter.await.unwrap(), Ok(true), "a dropped slot wakes the waiter");
+        assert_eq!(pi.live_keys(), 0, "a dropped waiter leaves nothing behind");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_acquire_never_waits_on_another_principal_and_exempt_callers_pass() {
+        let st = authed();
+        let pi = pi(Some(1), Some(1));
+        let _a = take(&pi, &st, &p("alice"));
+        assert!(pi.acquire_until(&st, &p("bob"), soon(50)).await.expect("bob has his own slots").is_some());
+        let open = fresh_state();
+        assert!(pi.acquire_until(&open, &Principal::anonymous(), soon(50)).await.expect("exempt").is_none());
     }
 
     // ---- config parsing ----

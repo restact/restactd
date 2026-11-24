@@ -45,6 +45,10 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
 - `503` `unavailable` while the whole server's table of in-flight keys is full;
   `429` `quota` (`Retry-After: 1`) while one caller holds its share of it.
   Retry with backoff.
+- A node bounds how many keyed calls it starts at once: past a caller's own
+  share (a quarter of the node's claim capacity) a call waits up to 1 s, then
+  `429` `quota` + `Retry-After: 1`; with the whole node full for 1 s, `503`
+  `unavailable` + `Retry-After: 1`. Nothing was claimed, so retry with the same key.
 - Keys are honored **only for authenticated callers** (all anonymous callers
   share one identity, so their valid keys are ignored).
 - The key is shared by sync and `Prefer: respond-async` requests. A repeat of an

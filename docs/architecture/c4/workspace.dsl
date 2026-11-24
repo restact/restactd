@@ -18,6 +18,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" "Component"
                     boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" "Component"
+                    claim_limiter = component "claim_limiter" "The claim limiter: a node-local bound on the blocking hops that claim, release and settle idempotency keys…" "Rust module" "Component"
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
@@ -216,6 +217,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_checkpoint_http_util = restactd.host.checkpoint -> restactd.host.http_util "uses" "" "Minor"
         r_checkpoint_lib = restactd.host.checkpoint -> restactd.host.lib "uses" "" "Minor"
         r_checkpoint_store = restactd.host.checkpoint -> restactd.host.store "uses" "" "Minor"
+        r_claim_limiter_app_state = restactd.host.claim_limiter -> restactd.host.app_state "uses" "" "Minor"
+        r_claim_limiter_auth = restactd.host.claim_limiter -> restactd.host.auth "uses" "" "Minor"
+        r_claim_limiter_principal_inflight = restactd.host.claim_limiter -> restactd.host.principal_inflight "uses" "" "Minor"
         r_cli_checkpoint = restactd.host.cli -> restactd.host.checkpoint "uses" "" "Minor"
         r_cli_coordinator = restactd.host.cli -> restactd.host.coordinator "uses" "" "Minor"
         r_cli_datadir_lock = restactd.host.cli -> restactd.host.datadir_lock "uses"
@@ -343,6 +347,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_origin_guard_http_util = restactd.host.origin_guard -> restactd.host.http_util "uses" "" "Minor"
         r_origin_guard_sync = restactd.host.origin_guard -> restactd.host.sync "uses" "" "Minor"
         r_page_token_store = restactd.host.page_token -> restactd.host.store "uses" "" "Minor"
+        r_pg_app_state = restactd.host.pg -> restactd.host.app_state "uses" "" "Minor"
         r_pg_auth = restactd.host.pg -> restactd.host.auth "uses" "" "Minor"
         r_pg_coordinator = restactd.host.pg -> restactd.host.coordinator "uses" "" "Minor"
         r_pg_events = restactd.host.pg -> restactd.host.events "uses" "" "Minor"
@@ -586,6 +591,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.app_state
             include restactd.host.body_budget
             include restactd.host.boot_error
+            include restactd.host.claim_limiter
             include restactd.host.cron
             include restactd.host.custom_routes
             include restactd.host.data_plane

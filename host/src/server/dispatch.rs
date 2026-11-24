@@ -722,7 +722,7 @@ async fn handle_v1_inner(
                     // carrying the RESPONSE the caller received (202, or a
                     // quota/saturation refusal), same as a synchronous call.
                     let who = principal.label().to_string();
-                    let resp = start_async(&state, &route, principal, body, deleg.as_ref().map(|d| d.actor.clone()), idem);
+                    let resp = start_async(&state, &route, principal, body, deleg.as_ref().map(|d| d.actor.clone()), idem).await;
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }

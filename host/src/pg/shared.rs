@@ -196,6 +196,10 @@ fn ck_key(ck: &str) -> String {
 }
 
 impl SharedState for PgSharedState {
+    fn claim_capacity(&self) -> usize {
+        self.backend.pool().options().get_max_connections().max(1) as usize
+    }
+
     fn idem_claim(&self, ck: &str) -> IdemOutcome {
         let pool = self.backend.pool();
         let ck_s = ck_key(ck);

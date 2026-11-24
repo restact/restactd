@@ -345,22 +345,76 @@ struct IdemClaim {
     committed: bool,
 }
 
+/// Run a release (`f`) as a finishing hop: it waits for a claim-limiter permit with no deadline, so it is
+/// never refused, then runs on the blocking pool. A release is a store call, so it never runs on a runtime
+/// worker (ADR-0183 D5).
+async fn release_hop<F>(state: Arc<AppState>, f: F)
+where
+    F: FnOnce(&AppState) + Send + 'static,
+{
+    let permit = state.claim_limiter.finish().await;
+    // A panicking release has nothing left to settle.
+    let _ = hop_holding(permit, move || f(&state)).await;
+}
+
+/// Run `f` as a detached finishing hop when a runtime is reachable, else inline: only a guard dropped
+/// outside any runtime (shutdown) reaches the inline path.
+fn release_detached<F>(state: Arc<AppState>, f: F)
+where
+    F: FnOnce(&AppState) + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => {
+            rt.spawn(release_hop(state, f));
+        }
+        Err(_) => f(&state),
+    }
+}
+
 impl IdemClaim {
     fn disarm(&mut self) {
         self.committed = true;
+    }
+
+    /// Give the claim up from inside a blocking closure: a direct call, since the wasm permit already
+    /// bounds that thread. A `Done` result a racing path already committed under this key is left in place;
+    /// that distinction lives inside the `SharedState` impl.
+    fn release_inline(&mut self) {
+        if !std::mem::replace(&mut self.committed, true) {
+            self.state.shared.idem_release(&self.ck);
+        }
+    }
+
+    /// Give the claim up from async code and wait for it, so a retry right after a refusal never meets this
+    /// request's own stale claim. The release is a spawned task, so it finishes even if the request is
+    /// dropped while it waits.
+    async fn release(mut self) {
+        if std::mem::replace(&mut self.committed, true) {
+            return;
+        }
+        let (state, ck) = (self.state.clone(), self.ck.clone());
+        let task = tokio::spawn(release_hop(state, move |s| s.shared.idem_release(&ck)));
+        let _ = task.await;
     }
 }
 
 impl Drop for IdemClaim {
     fn drop(&mut self) {
-        if self.committed {
+        if std::mem::replace(&mut self.committed, true) {
             return;
         }
-        // Release a still-`Pending` claim so a retry can run. A `Done` result a
-        // racing path already committed under this key is left in place — that
-        // distinction lives inside the `SharedState` impl.
-        self.state.shared.idem_release(&self.ck);
+        // Cancelled, or a closure panicked: release without waiting, on whatever thread this is.
+        let ck = std::mem::take(&mut self.ck);
+        release_detached(self.state.clone(), move |s| s.shared.idem_release(&ck));
     }
+}
+
+/// Answer a refusal made after the claim: the claim is released and the release awaited first.
+async fn refuse_after_claim(claim: Option<IdemClaim>, resp: Response) -> Response {
+    if let Some(c) = claim {
+        c.release().await;
+    }
+    resp
 }
 
 /// Longest accepted Idempotency-Key value, in bytes: the key is stored and keyed per request, so an
@@ -390,34 +444,52 @@ pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option
 }
 
 /// Claim (principal, route, key) for single-flight: `Ok` is the held claim, `Err` the response for a
-/// replayed result, an in-flight repeat or a full claim table. The entry is scoped to the route so a
-/// key reused against another verb re-executes (ADR-0022). The claim is atomic inside the
-/// `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on PostgreSQL), so two
-/// concurrent requests with one key cannot both execute the side effect.
-fn idem_gate(state: &Arc<AppState>, route: &str, principal: &Principal, key: &str, http: bool) -> Result<IdemClaim, Box<Response>> {
+/// replayed result, an in-flight repeat, a full claim table or a node that cannot take the claim now. The
+/// entry is scoped to the route so a key reused against another verb re-executes (ADR-0022). The claim is
+/// atomic inside the `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on
+/// PostgreSQL), so two concurrent requests with one key cannot both execute the side effect.
+///
+/// The store call runs in a blocking hop that holds a claim-limiter permit, and the guard is built in the
+/// hop, so a claim the store grants has an owner even if the request is dropped mid-hop (ADR-0183).
+async fn idem_gate(state: &Arc<AppState>, route: &str, principal: &Principal, key: &str, http: bool) -> Result<IdemClaim, Box<Response>> {
     let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
-    match state.shared.idem_claim(&ck) {
-        IdemOutcome::Replay(stored) => Err(Box::new(replay_response(state, route, stored, http))),
-        IdemOutcome::InProgress => Err(Box::new(problem(
+    let ticket = state.claim_limiter.admit(state, principal).await.map_err(|r| Box::new(r.response(route)))?;
+    let (st, ck2) = (state.clone(), ck);
+    let hop = hop_holding(ticket, move || match st.shared.idem_claim(&ck2) {
+        IdemOutcome::Claimed => Ok(IdemClaim { state: st, ck: ck2, committed: false }),
+        other => Err(other),
+    })
+    .await;
+    let outcome = match hop {
+        Ok(Ok(claim)) => return Ok(claim),
+        Ok(Err(outcome)) => outcome,
+        Err(join) => {
+            return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("claim task failed: {join}"), route)));
+        }
+    };
+    Err(Box::new(match outcome {
+        IdemOutcome::Replay(stored) => replay_response(state, route, stored, http),
+        IdemOutcome::InProgress => problem(
             StatusCode::CONFLICT,
             "conflict",
             format!("a request with Idempotency-Key '{key}' is already in progress"),
             route,
-        ))),
-        IdemOutcome::Saturated => Err(Box::new(problem(
+        ),
+        IdemOutcome::Saturated => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             "too many in-flight idempotent requests; retry later".to_string(),
             route,
-        ))),
-        IdemOutcome::PrincipalSaturated => Err(Box::new(problem(
+        ),
+        IdemOutcome::PrincipalSaturated => problem(
             StatusCode::TOO_MANY_REQUESTS,
             "quota",
             "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
             route,
-        ))),
-        IdemOutcome::Claimed => Ok(IdemClaim { state: state.clone(), ck, committed: false }),
-    }
+        ),
+        // The hop returns a guard for `Claimed`, so this arm is not reached.
+        IdemOutcome::Claimed => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "claim outcome lost".to_string(), route),
+    }))
 }
 
 /// The response for a stored idempotent result: the original synchronous output, the original `202` of
@@ -482,7 +554,7 @@ pub(crate) async fn invoke_action(
     };
     // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
     // verb runs.
-    let mut claim = match idem_gate(state, route, &principal, &key, false) {
+    let mut claim = match idem_gate(state, route, &principal, &key, false).await {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
@@ -495,7 +567,7 @@ pub(crate) async fn invoke_action(
     let requesting_principal = principal.clone();
     let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
         Ok(s) => s,
-        Err(r) => return r,
+        Err(r) => return refuse_after_claim(Some(claim), r).await,
     };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
@@ -508,8 +580,7 @@ pub(crate) async fn invoke_action(
                 })
             })
         });
-        // A failed run leaves `committed` false, so the drop releases the key and a
-        // retry can run (no result was recorded).
+        // A failed run records no result, so the key is released and a retry can run.
         match &res {
             Ok(bytes) => {
                 claim.state.shared.idem_commit(&claim.ck, encode_replay(response_media_type(&reqctx2).as_deref(), bytes));
@@ -520,7 +591,7 @@ pub(crate) async fn invoke_action(
                 claim.state.shared.idem_commit(&claim.ck, vec![ENVELOPE_UNKNOWN]);
                 claim.disarm();
             }
-            Err(_) => {}
+            Err(_) => claim.release_inline(),
         }
         res
     })
@@ -762,7 +833,10 @@ async fn run_http_verb(
     // A verified delivery holds its owner's webhook-account slot, taken before the claim's cost step.
     let slot = match webhook.as_mut() {
         Some(w) => w.slot.take(),
-        None => state.principal_inflight.try_acquire(state, &principal, route).map_err(Box::new)?,
+        None => match state.principal_inflight.try_acquire(state, &principal, route) {
+            Ok(slot) => slot,
+            Err(r) => return Err(Box::new(refuse_after_claim(claim, r).await)),
+        },
     };
     let (st, route2, input) = (state.clone(), route.to_string(), body.to_vec());
     let scheme = webhook.as_ref().map(|w| w.scheme.clone()).unwrap_or_default();
@@ -821,7 +895,7 @@ async fn run_http_verb(
         }
         if let Some(claim) = claim.as_mut() {
             match &res {
-                // Stored only below 400; a refusal or an error leaves the claim to the drop's release.
+                // Stored only below 400; a refusal or an error releases the claim.
                 Ok(o) if o.status < 400 => {
                     let ct = o.content_type.clone().or_else(|| reqctx2.ran_produces());
                     claim.state.shared.idem_commit(&claim.ck, encode_http_replay(o, ct.as_deref()));
@@ -831,7 +905,7 @@ async fn run_http_verb(
                     claim.state.shared.idem_commit(&claim.ck, vec![ENVELOPE_UNKNOWN]);
                     claim.disarm();
                 }
-                _ => {}
+                _ => claim.release_inline(),
             }
         }
         res
@@ -932,7 +1006,7 @@ pub(crate) async fn invoke_http_action(
     }
     let claim = match idem.filter(|_| !principal.is_anonymous()) {
         Some(key) => {
-            match idem_gate(state, route, &principal, &key, true) {
+            match idem_gate(state, route, &principal, &key, true).await {
                 Ok(c) => Some(c),
                 Err(resp) => return *resp,
             }
@@ -960,17 +1034,34 @@ impl ReplayGuard {
         self.settled = true;
         self.state.shared.webhook_accept(&self.id, &self.token);
     }
+    /// Release from inside the run's blocking closure: a direct call.
     fn release(&mut self) {
         self.settled = true;
         self.state.shared.webhook_release(&self.id, &self.token);
+    }
+
+    /// Release from async code and wait for it, as [`IdemClaim::release`] does.
+    async fn release_awaited(mut self) {
+        if std::mem::replace(&mut self.settled, true) {
+            return;
+        }
+        let (state, id, token) = (self.state.clone(), self.id, self.token.clone());
+        let task = tokio::spawn(release_hop(state, move |s| {
+            s.shared.webhook_release(&id, &token);
+        }));
+        let _ = task.await;
     }
 }
 
 impl Drop for ReplayGuard {
     fn drop(&mut self) {
-        if !self.settled {
-            self.state.shared.webhook_release(&self.id, &self.token);
+        if std::mem::replace(&mut self.settled, true) {
+            return;
         }
+        let (id, token) = (self.id, self.token.clone());
+        release_detached(self.state.clone(), move |s| {
+            s.shared.webhook_release(&id, &token);
+        });
     }
 }
 
@@ -1087,11 +1178,18 @@ async fn webhook_pipeline(
     let mac = v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
     // Step 7: the identity is the verb's defining route, never the request's spelling.
     let id = v::replay_identity(defining.as_deref().unwrap_or(route), &decl.secret, &mac);
-    // On PostgreSQL the claim is a round trip, so it runs off the reactor too. The guard is built on the
-    // blocking thread, so a request dropped during the hop still releases the claim (ADR-0161 D21).
+    // On PostgreSQL the claim is a round trip, so it runs in a blocking hop holding a claim-limiter permit under
+    // the owner's account share. The guard is built in the hop, so a request dropped during it still releases
+    // the claim (ADR-0161 D21, ADR-0183).
+    let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
+    let ticket = state.claim_limiter.admit_account(&account).await.map_err(|r| {
+        let share = r == crate::claim_limiter::Refusal::Share;
+        audit(if share { "quota" } else { "guard-full" }, None);
+        Box::new(refusal_response(route, &v::claim_not_admitted(share)))
+    })?;
     let claimed = {
         let (state, retention) = (state.clone(), v::retention(&parsed));
-        run_with_permit(InflightPermit(None), move || match state.shared.webhook_claim(&id, &tag, retention) {
+        hop_holding(ticket, move || match state.shared.webhook_claim(&id, &tag, retention) {
             WebhookClaim::Claimed(token) => Ok(ReplayGuard { state, id, token, settled: false }),
             other => Err(other),
         })
@@ -1111,18 +1209,21 @@ async fn webhook_pipeline(
         Err(WebhookClaim::Full(scope)) => return Err(refuse(v::guard_full(scope))),
         Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable("secret-unavailable"))),
     };
-    // Step 8: the owner's webhook account; a refusal drops the guard, which releases the claim.
-    let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
-    let slot = state.principal_inflight.try_slot_account(&account).map_err(|()| {
-        audit("quota", None);
-        Box::new(problem(StatusCode::TOO_MANY_REQUESTS, "quota", "the owner's webhook account has too many deliveries in flight".to_string(), route))
-    })?;
+    // Step 8: the owner's webhook account; a refusal releases the claim and waits for it.
+    let slot = match state.principal_inflight.try_slot_account(&account) {
+        Ok(slot) => slot,
+        Err(()) => {
+            audit("quota", None);
+            guard.release_awaited().await;
+            return Err(Box::new(problem(StatusCode::TOO_MANY_REQUESTS, "quota", "the owner's webhook account has too many deliveries in flight".to_string(), route)));
+        }
+    };
     Ok(WebhookRun { guard, scheme: decl.scheme.clone(), slot, account })
 }
 
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the
 /// verb in the background, and respond 202 + Location + the accepted body.
-pub(crate) fn start_async(
+pub(crate) async fn start_async(
     state: &Arc<AppState>,
     route: &str,
     principal: Principal,
@@ -1134,7 +1235,7 @@ pub(crate) fn start_async(
     // The key is claimed before anything is registered, and the guard releases it on every refusal
     // below, so a retry after a quota or saturation refusal is not stuck behind a pending claim.
     let mut claim = match idem.filter(|_| !principal.is_anonymous()) {
-        Some(key) => match idem_gate(state, route, &principal, &key, false) {
+        Some(key) => match idem_gate(state, route, &principal, &key, false).await {
             Ok(c) => Some(c),
             Err(resp) => return *resp,
         },
@@ -1144,11 +1245,11 @@ pub(crate) fn start_async(
     // operation a tenant has no budget to run, rather than accepting it and only
     // surfacing the refusal on poll. The actual fuel is debited by the executor.
     if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
-        return invoke_error_to_problem(route, InvokeError::Quota(hit));
+        return refuse_after_claim(claim, invoke_error_to_problem(route, InvokeError::Quota(hit))).await;
     }
     let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
         Ok(s) => s,
-        Err(r) => return r,
+        Err(r) => return refuse_after_claim(claim, r).await,
     };
     // Register the operation behind the `SharedState` seam: id generation (an
     // unguessable counter+suffix id, M3), the MOD-C5 evict-only-settled bound, and
@@ -1157,12 +1258,13 @@ pub(crate) fn start_async(
     let id = match state.shared.op_create(principal.label()) {
         OpCreate::Created(id) => id,
         OpCreate::Saturated => {
-            return problem(
+            let resp = problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "too many in-flight asynchronous operations; retry later".to_string(),
                 route,
-            )
+            );
+            return refuse_after_claim(claim, resp).await;
         }
     };
 
