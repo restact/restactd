@@ -34,6 +34,12 @@ fatal: data directory /data is in use (restactd server, pid 812, since 179251200
 
 The text in that file only names the holder; the lock decides. Process-isolation workers hold no handle on the lock; on Linux each one is killed when the host dies, so a killed host frees the directory at once and its workers die with it. If the filesystem cannot lock (some network filesystems), the host logs one warning and serves without the lock, except under `RESTACT_ISOLATION=process`, where the host refuses to start. Use PostgreSQL to run more than one node.
 
+#### Multi-key commits
+
+A verb that writes several objects at `atomic-invocation`, or any HTTP verb, commits them as one batch. The filesystem store hard-links each row it is about to replace into `store/state/`, writes the rows, and writes the object index once. If a write fails, it puts the old rows back and answers `503`; nothing of the batch is stored. The data directory must support hard links, as it must for the page-token key.
+
+If the rows cannot be put back, the log carries an error that lists each leftover shadow file in `store/state/`. The call's outcome is then unknown. Recover the old row from the shadow before you restart the host, because boot removes temp files from `store/state/`. A host that crashes in the middle of a batch can leave some of its rows written; the filesystem store has no journal. A worker killed mid-batch leaves its shadow files until the next boot removes them.
+
 #### Binary values and reclamation
 
 A binary value is deleted from `blobs/` when no object references it any more: after an overwrite or a delete of the object that held it, at the end of an invocation that wrote bytes it then did not commit (a trap, a refused or discarded write), and for leftovers at boot. Code blobs are kept: a blob is code while a deployment (or an entry in a deployment's history) names it, or while it is a runner. The two backends differ once a component is no longer named. On the file store the code mark lasts until the next start, and the boot pass then deletes the bytes of an undeployed component or of one that fell out of the history ring. On PostgreSQL the mark is never cleared and nothing deletes a code blob, so those bytes stay. Disk is freed; quota meters do not credit it back.

@@ -2370,7 +2370,7 @@ fn log_ancestry_discard(path: &str) {
 /// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
 /// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
 /// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
-/// transaction, and FsStore puts the rows back when a write fails (ADR-0183); a crash mid-batch
+/// transaction, and FsStore puts the rows back when a write fails (ADR-0184); a crash mid-batch
 /// can still leave part of the set on FsStore (no journal; recorded in ADR-0046). Lifecycle
 /// reactions fire per changed OBJECT after all locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
@@ -2613,7 +2613,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             staged.push((merged, created, true));
         }
-        // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0183): the store
+        // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
         // puts every row back on any error the call returns, and a cross-node reader never
         // sees a torn subset. Only PostgreSQL (one transaction) is also atomic across a crash.
         // The keys' write locks are held for the whole body, so no other writer interleaves.
@@ -2658,7 +2658,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            // A fault raised before any write, or a batch the store put back whole (ADR-0183), is a known
+            // A fault raised before any write, or a batch the store put back whole (ADR-0184), is a known
             // failure. Any other fault (a rollback that failed, a PostgreSQL commit whose answer was lost)
             // leaves the outcome unknown, so an edge keeps its claim (ADR-0161 D21).
             if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) && !crate::store::is_batch_rolled_back(&e) {

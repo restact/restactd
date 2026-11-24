@@ -1909,13 +1909,13 @@ pub trait Store: Send + Sync {
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
 
-    /// Persist a SET of object writes as ONE unit (ADR-0050, ADR-0183): the set is all or nothing
+    /// Persist a SET of object writes as ONE unit (ADR-0050, ADR-0184): the set is all or nothing
     /// on any error the call returns, and a concurrent reader on ANOTHER node never observes a torn
     /// subset (key 1 new, key 2 old). It is atomic across a crash only where the backend says so
     /// (PostgreSQL; `MemStore` has no crash). Used for the `atomic-invocation` commit (ADR-0046),
     /// whose caller holds all the keys' write locks across this call. `MemStore` and `FsStore`
     /// check the owners' caps over the whole set before any row is written; `FsStore` rolls its
-    /// rows back on a write error (ADR-0183) and PostgreSQL is one transaction. This default is the
+    /// rows back on a write error (ADR-0184) and PostgreSQL is one transaction. This default is the
     /// exception: it writes each key in turn, best-effort, so a store that keeps it can leave part
     /// of the set written when a key fails.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
@@ -3414,7 +3414,7 @@ pub fn is_object_index_fault(e: &io::Error) -> bool {
 }
 
 /// A filesystem batch the store refused after writing some rows and then put every row back
-/// (ADR-0183): nothing of it is in place, so the caller knows the outcome.
+/// (ADR-0184): nothing of it is in place, so the caller knows the outcome.
 #[derive(Debug)]
 pub struct BatchRolledBack(String);
 
@@ -3431,7 +3431,7 @@ pub fn is_batch_rolled_back(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<BatchRolledBack>())
 }
 
-/// A filesystem batch that failed and whose rollback also failed (ADR-0183): some rows may be in
+/// A filesystem batch that failed and whose rollback also failed (ADR-0184): some rows may be in
 /// place, so the outcome is unknown.
 #[derive(Debug)]
 pub struct BatchTorn(String);
@@ -4468,7 +4468,7 @@ impl FsStore {
     }
 
     /// Write the final row of each key of a batch, then run `publish` (the index write, the commit point when
-    /// a path is new); on any failure put every row back (ADR-0183). Each existing row is first hard-linked
+    /// a path is new); on any failure put every row back (ADR-0184). Each existing row is first hard-linked
     /// to a shadow in `state/` (a temp-shaped name, so the boot sweep removes one a crash leaves): the write
     /// renames a new file over the target, so the shadow keeps the old bytes, and putting it back is a rename,
     /// which needs no free blocks. The caller holds the index lock and every key's write lock.
@@ -5090,7 +5090,7 @@ impl Store for FsStore {
     }
     /// The whole batch is checked against the cap, and every blob it gains against the stored bytes,
     /// under the index lock, before any row is written. The rows are then written with a rollback
-    /// (ADR-0183): an error leaves every row, the listing and the owner counts as they were, or returns
+    /// (ADR-0184): an error leaves every row, the listing and the owner counts as they were, or returns
     /// [`BatchTorn`] when the rollback itself failed. The batch's references net out across its rows.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         if writes.is_empty() {
