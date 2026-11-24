@@ -199,7 +199,7 @@ impl ConfinePlan {
         // process's `cmdline` or `status`. Only the debug-build probe and a worker with `RESTACT_WORKER_PHASE_TIMING` on
         // (its peak RSS) read it after the domain is applied; release keeps the grant so the plan that ships is the plan
         // the tests pin.
-        fs.push(grant("/proc/self", true, false, false, true, "the worker's own procfs (the debug probe)"));
+        fs.push(grant("/proc/self", true, false, false, true, "the worker's own procfs (the debug probe and the phase-timing peak RSS)"));
 
         let mut tcp_connect_ports = Vec::new();
         match &i.store {

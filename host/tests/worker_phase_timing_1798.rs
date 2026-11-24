@@ -240,7 +240,9 @@ fn a_component_verb_reports_the_artifact_phases_on_both_sides() {
     let (lines, bad) = parse(&err);
     assert!(bad.is_empty(), "{bad:?}");
     // The first call may compile or find the deploy's entry; either way every worker asked and the parent answered.
-    for pid in lines.iter().filter(|l| l.side == "worker" && l.phase == "total").map(|l| l.worker) {
+    let workers: Vec<_> = lines.iter().filter(|l| l.side == "worker" && l.phase == "total").map(|l| l.worker).collect();
+    assert!(workers.len() >= 2, "a total line for each of the two calls:\n{err}");
+    for pid in workers {
         let mine: Vec<&Line> = lines.iter().filter(|l| l.worker == pid).collect();
         for (side, phase) in [("worker", "artifact_ask"), ("worker", "artifact_open"), ("parent", "artifact_answer")] {
             let n = mine.iter().filter(|l| l.side == side && l.phase == phase).count();
