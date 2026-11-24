@@ -28,7 +28,7 @@ written as Internet-Drafts and not yet submitted to the IETF.
 [object data](guides/object-data.md), [composition](guides/composition.md),
 [authentication](guides/authentication.md), [lifecycle hooks](guides/lifecycle-hooks.md),
 [schedules and subscriptions](guides/schedules.md), [external calls](guides/egress.md), [signed webhooks](guides/webhooks.md),
-[AI agents](guides/ai-agents.md), and [embedding the host](building-applications.md). Writing verbs
+[AI agents](guides/ai-agents.md) with a [walkthrough](guides/agent-walkthrough.md), and [embedding the host](building-applications.md). Writing verbs
 across all languages is covered in [authoring verbs](authoring-verbs.md).
 
 ## Operate
