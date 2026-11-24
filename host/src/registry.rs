@@ -32,7 +32,8 @@ pub enum Seg {
     Wild,
 }
 
-/// Test-only work counters: how many `Seg` equality checks and `pattern_matches` calls the current thread made.
+/// Test-only work counters: how many `Seg` equality checks, `pattern_matches` calls and whole-entry walk
+/// steps (`Entries::iter`) the current thread made.
 /// They count comparisons, never time, so a test pins a cost shape without a clock.
 #[cfg(test)]
 pub(crate) mod work {
@@ -41,11 +42,13 @@ pub(crate) mod work {
     thread_local! {
         pub(super) static SEG_EQ: Cell<u64> = const { Cell::new(0) };
         pub(super) static PATTERN_MATCH: Cell<u64> = const { Cell::new(0) };
+        pub(super) static ENTRY_VISIT: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset() {
         SEG_EQ.with(|c| c.set(0));
         PATTERN_MATCH.with(|c| c.set(0));
+        ENTRY_VISIT.with(|c| c.set(0));
     }
 
     /// `Seg` equality checks since the last reset: the entry comparisons of an exact-key scan.
@@ -56,6 +59,12 @@ pub(crate) mod work {
     /// `pattern_matches` calls since the last reset: the per-entry cost of a resolve walk.
     pub(crate) fn pattern_match() -> u64 {
         PATTERN_MATCH.with(Cell::get)
+    }
+
+    /// Entries visited by a walk over all of them since the last reset: the per-entry cost of a scan
+    /// that selects by something other than `(verb, path)`, such as a sha.
+    pub(crate) fn entry_visit() -> u64 {
+        ENTRY_VISIT.with(Cell::get)
     }
 }
 
@@ -352,8 +361,12 @@ struct Entries {
 }
 
 impl Entries {
-    fn iter(&self) -> impl DoubleEndedIterator<Item = &Entry> {
-        self.by_stamp.values()
+    /// Every entry in write order. Each step is counted in tests, so an index regressing to a scan shows.
+    fn iter(&self) -> impl Iterator<Item = &Entry> {
+        let it = self.by_stamp.values();
+        #[cfg(test)]
+        let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
+        it
     }
 
     /// The entry of the given kind at exactly `(path, verb)`.
@@ -388,7 +401,9 @@ impl Entries {
 
     /// Add `e`; its key's slot of that kind must be empty (`take` first).
     fn put(&mut self, e: Entry) {
-        self.roots.entry(e.verb.clone()).or_default().at_or_insert(&e.path).slots[usize::from(e.is_native)] = Some(e.stamp);
+        let slot = &mut self.roots.entry(e.verb.clone()).or_default().at_or_insert(&e.path).slots[usize::from(e.is_native)];
+        debug_assert!(slot.is_none(), "put over an occupied slot: take it first");
+        *slot = Some(e.stamp);
         if !e.is_native {
             *self.uploaded_refs.entry(e.dv.sha256.clone()).or_default() += 1;
         }
@@ -619,10 +634,10 @@ impl Registry {
     /// Like `resolve_def`, but ALSO returns the full deployed **route**
     /// (`{def_path}:{verb}`) rendered by [`render_route`] from the registry
     /// entry's OWN `verb` field, never re-spliced from the caller's verb
-    /// token. `resolve_def`'s `e.verb == verb` filter
-    /// guarantees the two strings are byte-identical today, but a
+    /// token. The lookup reads `roots[verb]`, which holds only entries of that
+    /// verb, so the two strings are byte-identical today, but a
     /// hand-spliced `format!("{def_path}:{verb}")` at the call site is sound
-    /// only BECAUSE of that filter — this method sources the verb component
+    /// only BECAUSE of that — this method sources the verb component
     /// from the entry itself, the same way `Registry::info` already does,
     /// so a call site building `restact.verb.route` (ADR-0100 D4) never
     /// depends on that coincidence. Every field this method returns comes
@@ -1954,6 +1969,51 @@ mod tests {
         assert!(r.resolve("items/i01500", "run").is_some());
         let w = work::pattern_match();
         assert!(w <= EXACT_KEY_BOUND, "resolve among {MANY} entries made {w} pattern matches");
+    }
+
+    /// Half the entries share ten shas, half run one sha each: the shape where a per-sha scan and a
+    /// refcount differ most.
+    fn mixed_sha(i: usize) -> String {
+        if i.is_multiple_of(2) { format!("shared{:02}", i % 20) } else { format!("own{i:05}") }
+    }
+
+    fn mixed(n: usize) -> Registry {
+        let r = Registry::new();
+        for i in 0..n {
+            r.insert(&format!("items/i{i:05}"), "run", dv_sha(VerbKind::Action, &mixed_sha(i)));
+        }
+        r
+    }
+
+    /// "No route runs this sha" is a refcount lookup: a mass remove or a reload that changes many shas
+    /// walks no entries (a scan per sha would visit about MANY^2 / 2).
+    #[test]
+    fn removing_many_entries_walks_no_entries() {
+        let r = mixed(MANY);
+        work::reset();
+        let mut gone: Vec<String> = Vec::new();
+        for i in 0..MANY {
+            let (removed, g) = r.remove_exact_gone(&format!("items/i{i:05}"), "run");
+            assert!(removed);
+            gone.extend(g);
+        }
+        let w = work::entry_visit();
+        assert!(w <= MANY as u64, "removing {MANY} entries visited {w} entries");
+        gone.sort();
+        assert_eq!(gone.len(), 10 + MANY / 2, "control: each shared sha is reported once, at its last route");
+    }
+
+    #[test]
+    fn replacing_many_shas_walks_no_entries() {
+        let r = mixed(MANY);
+        work::reset();
+        let mut gone: Vec<String> = Vec::new();
+        for i in 0..MANY {
+            gone.extend(r.insert(&format!("items/i{i:05}"), "run", dv_sha(VerbKind::Action, &format!("new{i:05}"))));
+        }
+        let w = work::entry_visit();
+        assert!(w <= MANY as u64, "re-pointing {MANY} entries at new shas visited {w} entries");
+        assert_eq!(gone.len(), 10 + MANY / 2, "control: every old sha is reported gone once");
     }
 
     // ---- behaviour the index must keep ------------------------------------

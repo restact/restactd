@@ -123,9 +123,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
   `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data` grants. A
   `native` handle (ADR-0052) marks a host-implemented verb — a DEFAULT an uploaded verb at the same key
-  shadows (`most_specific` ranks `(rank, is_uploaded)`, `rank` the per-segment literal flags compared from the left; un-deploying re-exposes the native).
+  shadows (`Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]`; un-deploying re-exposes the native).
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
-  data plane and `object.get-at`).
+  data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_uploaded)`), which verb resolution no longer uses.
 - **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
   reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
