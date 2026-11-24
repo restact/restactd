@@ -11,6 +11,7 @@ use crate::sync::LockExt as _;
 use axum::http::HeaderName;
 
 use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
+use crate::claim_limiter::Admission;
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
 /// async-operation id (M3). `getrandom` reads the OS CSPRNG; on the (practically
@@ -325,12 +326,11 @@ pub(crate) async fn invoke_op(
             )
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
-        Err(join) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("execution task failed: {join}"),
-            route,
-        ),
+        Err(join) => {
+            // The panic text can carry store detail, so the client gets a fixed one.
+            eprintln!("execution task failed: {join}");
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
+        }
     }
 }
 
@@ -417,6 +417,26 @@ async fn refuse_after_claim(claim: Option<IdemClaim>, resp: Response) -> Respons
     resp
 }
 
+/// Why a starting hop did not return a result.
+enum StartingHopError {
+    /// No permit by the request's deadline: nothing ran.
+    Refused(crate::claim_limiter::Refusal),
+    /// The closure panicked.
+    Join(tokio::task::JoinError),
+}
+
+/// One starting hop: wait for a permit within the admission's deadline, then run `f` on the blocking pool
+/// holding it. The admission rides through the closure and comes back with the result, so the share slot
+/// stays held for the next hop, and for the rest of this one if the request is dropped.
+async fn starting_hop<F, R>(adm: Admission, f: F) -> Result<(R, Admission), StartingHopError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = adm.permit().await.map_err(StartingHopError::Refused)?;
+    hop_holding(permit, move || (f(), adm)).await.map_err(StartingHopError::Join)
+}
+
 /// Longest accepted Idempotency-Key value, in bytes: the key is stored and keyed per request, so an
 /// unbounded one would let a caller grow the claim table and its storage keys without limit.
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
@@ -452,18 +472,32 @@ pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option
 /// The store call runs in a blocking hop that holds a claim-limiter permit, and the guard is built in the
 /// hop, so a claim the store grants has an owner even if the request is dropped mid-hop (ADR-0183).
 async fn idem_gate(state: &Arc<AppState>, route: &str, principal: &Principal, key: &str, http: bool) -> Result<IdemClaim, Box<Response>> {
+    let adm = state.claim_limiter.begin(state, principal).await.map_err(|r| Box::new(r.response(route)))?;
+    idem_gate_in(state, route, principal, adm, key, http).await.map(|(claim, _adm)| claim)
+}
+
+/// [`idem_gate`] inside an admission the caller keeps: the claim hop takes one permit, and the admission
+/// comes back with the claim so a start's second hop runs under the same slot and deadline.
+async fn idem_gate_in(
+    state: &Arc<AppState>,
+    route: &str,
+    principal: &Principal,
+    adm: Admission,
+    key: &str,
+    http: bool,
+) -> Result<(IdemClaim, Admission), Box<Response>> {
     let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
-    let ticket = state.claim_limiter.admit(state, principal).await.map_err(|r| Box::new(r.response(route)))?;
     let (st, ck2) = (state.clone(), ck);
-    let hop = hop_holding(ticket, move || match st.shared.idem_claim(&ck2) {
+    let hop = starting_hop(adm, move || match st.shared.idem_claim(&ck2) {
         IdemOutcome::Claimed => Ok(IdemClaim { state: st, ck: ck2, committed: false }),
         other => Err(other),
     })
     .await;
     let outcome = match hop {
-        Ok(Ok(claim)) => return Ok(claim),
-        Ok(Err(outcome)) => outcome,
-        Err(join) => {
+        Ok((Ok(claim), adm)) => return Ok((claim, adm)),
+        Ok((Err(outcome), _adm)) => outcome,
+        Err(StartingHopError::Refused(r)) => return Err(Box::new(r.response(route))),
+        Err(StartingHopError::Join(join)) => {
             // The panic text can carry store detail, so the client gets a fixed one.
             eprintln!("idempotency claim task failed: {join}");
             return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the idempotency claim could not be completed".to_string(), route)));
@@ -611,12 +645,11 @@ pub(crate) async fn invoke_action(
             )
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
-        Err(join) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("execution task failed: {join}"),
-            route,
-        ),
+        Err(join) => {
+            // The panic text can carry store detail, so the client gets a fixed one.
+            eprintln!("execution task failed: {join}");
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
+        }
     }
 }
 
@@ -1229,6 +1262,128 @@ async fn webhook_pipeline(
     Ok(WebhookRun { guard, scheme: decl.scheme.clone(), slot, account })
 }
 
+/// What an asynchronous start's one starting hop needs: the quota check, the per-principal wasm slot, the
+/// operation create, the continuation's spawn and the key's commit (ADR-0183 D6).
+struct AsyncStart {
+    state: Arc<AppState>,
+    route: String,
+    principal: Principal,
+    actor: Option<String>,
+    input: Vec<u8>,
+    claim: Option<IdemClaim>,
+    /// ADR-0165 D4: the input stays charged to the body budget until the operation ends.
+    charge: Option<Arc<crate::body_budget::Charge>>,
+    /// The continuation's own root trace (ADR-0100 C.8 pin 10).
+    root: tracing::Span,
+    /// The request's runtime, so the hop spawns the continuation itself.
+    rt: tokio::runtime::Handle,
+}
+
+impl AsyncStart {
+    /// Runs on the blocking pool holding a limiter permit. Once the create returns, the continuation is
+    /// spawned and the key committed in this same closure, so a request dropped mid-hop strands neither the
+    /// operation nor the key. A refusal after a keyed claim releases it directly before the answer (D5).
+    fn register(self) -> Response {
+        let Self { state, route, principal, actor, input, mut claim, charge, root, rt } = self;
+        let refuse = |claim: &mut Option<IdemClaim>, resp: Response| {
+            if let Some(c) = claim.as_mut() {
+                c.release_inline();
+            }
+            resp
+        };
+        // Quota pre-check (mirrors the data-plane write path): refuse to register an operation a tenant has
+        // no budget to run, rather than accepting it and only surfacing the refusal on poll. The actual fuel
+        // is debited by the executor.
+        if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+            return refuse(&mut claim, invoke_error_to_problem(&route, InvokeError::Quota(hit)));
+        }
+        let slot = match state.principal_inflight.try_acquire(&state, &principal, &route) {
+            Ok(s) => s,
+            Err(r) => return refuse(&mut claim, r),
+        };
+        // Register the operation behind the `SharedState` seam: id generation (an unguessable counter+suffix
+        // id, M3), the MOD-C5 evict-only-settled bound, and the saturation refusal (503 once the table is
+        // full of in-flight ops, keeping it bounded — the client retries) all live in the impl.
+        let id = match state.shared.op_create(principal.label()) {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => {
+                let resp = problem(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "too many in-flight asynchronous operations; retry later".to_string(),
+                    &route,
+                );
+                return refuse(&mut claim, resp);
+            }
+        };
+        // The continuation gets its OWN root trace, linked (never parented) to the kickoff's context: a
+        // `tracing` registry closes a parent only after its children close, so a continuation under the
+        // kickoff's span would hold its `http.server` open for the whole run.
+        use tracing::Instrument as _;
+        rt.spawn(continue_operation(state, id.clone(), route, principal, actor, input, slot, charge).instrument(root));
+
+        let status_url = format!("/operations/{id}");
+        // One serialization feeds the response and the stored record, so a replay is identical.
+        let body = serde_json::to_vec(&operation_json(&id, &OperationView::default())).unwrap_or_default();
+        let mut resp = Response::new(Body::from(body.clone()));
+        *resp.status_mut() = StatusCode::ACCEPTED;
+        resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Ok(v) = HeaderValue::from_str(&status_url) {
+            resp.headers_mut().insert(LOCATION, v);
+        }
+        if let Some(mut c) = claim.take() {
+            c.state.shared.idem_commit(&c.ck, encode_async_replay(&status_url, &body));
+            c.disarm();
+        }
+        resp
+    }
+}
+
+/// The operation's run. The outcome is mapped and settled on the run's blocking thread; where it arrives
+/// otherwise (a panicked closure) the settle is a finishing hop, so the operation always settles.
+#[allow(clippy::too_many_arguments)]
+async fn continue_operation(
+    st: Arc<AppState>,
+    id: String,
+    route: String,
+    principal: Principal,
+    actor: Option<String>,
+    input: Vec<u8>,
+    slot: Option<crate::principal_inflight::Slot>,
+    charge: Option<Arc<crate::body_budget::Charge>>,
+) {
+    let _charge = charge;
+    let (st_inner, r, id2) = (st.clone(), route.clone(), id.clone());
+    let result = run_wasm_blocking(&st.wasm_limiter, move || {
+        let _slot = slot;
+        // The actor is captured at start and moves into the continuation (D6 a): the operation completes
+        // under the bounds it started with and carries the same actor, whatever the grant does later.
+        let res = crate::delegation::with_invoke_delegated(actor.is_some(), || {
+            crate::delegation::with_invoke_actor(actor, || st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input))
+        });
+        let outcome = match res {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => {
+                let (s, c, d) = invoke_error_parts(e);
+                // #863: the recorded error is persisted (jsonb on PostgreSQL, which cannot hold U+0000) and
+                // the caller already has its 202, so it cannot be refused: replace.
+                Err(problem_value(s, &c.replace('\0', "\u{FFFD}"), d.replace('\0', "\u{FFFD}"), &r))
+            }
+        };
+        // A no-op if the op was cancelled while running (the result is discarded) or already evicted: the
+        // `SharedState` impl enforces both.
+        st_inner.shared.op_settle(&id2, outcome);
+    })
+    .await;
+    if let Err(join) = result {
+        // The panic text can carry store detail, and the operation record is readable by the caller.
+        eprintln!("asynchronous operation task failed: {join}");
+        let outcome = Err(problem_value(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), &route));
+        let permit = st.claim_limiter.finish().await;
+        let _ = hop_holding(permit, move || st.shared.op_settle(&id, outcome)).await;
+    }
+}
+
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the
 /// verb in the background, and respond 202 + Location + the accepted body.
 pub(crate) async fn start_async(
@@ -1240,112 +1395,46 @@ pub(crate) async fn start_async(
     actor: Option<String>,
     idem: Option<String>,
 ) -> Response {
+    // The share slot and one deadline cover every starting hop; the slot drops when they return, before the
+    // run (ADR-0183 D3, D7).
+    let adm = match state.claim_limiter.begin(state, &principal).await {
+        Ok(a) => a,
+        Err(r) => return r.response(route),
+    };
     // The key is claimed before anything is registered, and the guard releases it on every refusal
     // below, so a retry after a quota or saturation refusal is not stuck behind a pending claim.
-    let mut claim = match idem.filter(|_| !principal.is_anonymous()) {
-        Some(key) => match idem_gate(state, route, &principal, &key, false).await {
-            Ok(c) => Some(c),
+    let (claim, adm) = match idem.filter(|_| !principal.is_anonymous()) {
+        Some(key) => match idem_gate_in(state, route, &principal, adm, &key, false).await {
+            Ok((c, adm)) => (Some(c), adm),
             Err(resp) => return *resp,
         },
-        None => None,
+        None => (None, adm),
     };
-    // Quota pre-check (mirrors the data-plane write path): refuse to register an
-    // operation a tenant has no budget to run, rather than accepting it and only
-    // surfacing the refusal on poll. The actual fuel is debited by the executor.
-    if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
-        return refuse_after_claim(claim, invoke_error_to_problem(route, InvokeError::Quota(hit))).await;
-    }
-    let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
-        Ok(s) => s,
-        Err(r) => return refuse_after_claim(claim, r).await,
+    // A refusal here is after the claim, so the claim is released and awaited before the answer.
+    let permit = match adm.permit().await {
+        Ok(p) => p,
+        Err(r) => return refuse_after_claim(claim, r.response(route)).await,
     };
-    // Register the operation behind the `SharedState` seam: id generation (an
-    // unguessable counter+suffix id, M3), the MOD-C5 evict-only-settled bound, and
-    // the saturation refusal (503 once the table is full of in-flight ops, keeping
-    // it bounded — the client retries) all live in the impl.
-    let id = match state.shared.op_create(principal.label()) {
-        OpCreate::Created(id) => id,
-        OpCreate::Saturated => {
-            let resp = problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "too many in-flight asynchronous operations; retry later".to_string(),
-                route,
-            );
-            return refuse_after_claim(claim, resp).await;
+    let start = AsyncStart {
+        state: state.clone(),
+        route: route.to_string(),
+        principal,
+        actor,
+        input: body.to_vec(),
+        claim,
+        charge: crate::body_budget::current_charge(),
+        root: crate::telemetry::new_async_root_linked_to_kickoff(),
+        rt: tokio::runtime::Handle::current(),
+    };
+    // The admission rides through the hop so a dropped request leaves its slot with the running hop.
+    match hop_holding(permit, move || (start.register(), adm)).await {
+        Ok((resp, _adm)) => resp,
+        Err(join) => {
+            // The claim's guard went down with the closure and released itself.
+            eprintln!("asynchronous start task failed: {join}");
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the asynchronous start could not be completed".to_string(), route)
         }
-    };
-
-    let st = state.clone();
-    let route_s = route.to_string();
-    let id2 = id.clone();
-    let input = body.to_vec();
-    // ADR-0165 D4: the input stays charged to the body budget until the operation ends.
-    let charge = crate::body_budget::current_charge();
-    // ADR-0100 C.8 pin 10 (supersedes the pre-C.8 "carry the kickoff span
-    // forward" shape): a `tracing` registry closes a parent only after its
-    // children close, so instrumenting the continuation under the KICKOFF's
-    // own span held its `http.server` open for the continuation's whole
-    // duration (C.8a c1) — a 202 must end at the response instead. The
-    // continuation gets its OWN root trace, linked (never parented) to the
-    // kickoff's current context.
-    use tracing::Instrument as _;
-    let continuation_root = crate::telemetry::new_async_root_linked_to_kickoff();
-    tokio::spawn(
-        async move {
-            let _charge = charge;
-            let st_inner = st.clone();
-            let r = route_s.clone();
-            let result = run_wasm_blocking(&st.wasm_limiter, move || {
-                let _slot = slot;
-                // The actor is captured at start and moves into the continuation
-                // (D6 a): the operation completes under the bounds it started
-                // with and carries the same actor, whatever the grant does later.
-                crate::delegation::with_invoke_delegated(actor.is_some(), || {
-                    crate::delegation::with_invoke_actor(actor, || {
-                        st_inner
-                            .exec
-                            .invoke(&r, Some(VerbKind::Action), &principal, input)
-                    })
-                })
-            })
-            .await;
-            let outcome = match result {
-                Ok(Ok(bytes)) => Ok(bytes),
-                Ok(Err(e)) => {
-                    let (s, c, d) = invoke_error_parts(e);
-                    // #863: the recorded error is persisted (jsonb on PostgreSQL, which cannot hold
-                    // U+0000) and the caller already has its 202, so it cannot be refused: replace.
-                    Err(problem_value(s, &c.replace('\0', "\u{FFFD}"), d.replace('\0', "\u{FFFD}"), &route_s))
-                }
-                Err(join) => Err(problem_value(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    format!("execution task failed: {join}"),
-                    &route_s,
-                )),
-            };
-            // A no-op if the op was cancelled while running (the result is discarded) or
-            // already evicted — the `SharedState` impl enforces both.
-            st.shared.op_settle(&id2, outcome);
-        }
-        .instrument(continuation_root),
-    );
-
-    let status_url = format!("/operations/{id}");
-    // One serialization feeds the response and the stored record, so a replay is identical.
-    let body = serde_json::to_vec(&operation_json(&id, &OperationView::default())).unwrap_or_default();
-    let mut resp = Response::new(Body::from(body.clone()));
-    *resp.status_mut() = StatusCode::ACCEPTED;
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if let Ok(v) = HeaderValue::from_str(&status_url) {
-        resp.headers_mut().insert(LOCATION, v);
     }
-    if let Some(mut c) = claim.take() {
-        c.state.shared.idem_commit(&c.ck, encode_async_replay(&status_url, &body));
-        c.disarm();
-    }
-    resp
 }
 
 pub(crate) fn operation_json(id: &str, op: &OperationView) -> serde_json::Value {

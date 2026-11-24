@@ -39,6 +39,10 @@ pub(crate) struct PrincipalInflight {
     /// Polls of a waiting acquire's receiver, for the test that a drop wakes only its own key's waiters.
     #[cfg(test)]
     polls: std::sync::atomic::AtomicUsize,
+    /// Runs once at a waiting acquire's deadline, before it closes its receiver, so a test can hand a slot
+    /// over in that window.
+    #[cfg(test)]
+    at_deadline: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// One key's live count and its queue of [`PrincipalInflight::acquire_until`] waiters, oldest first.
@@ -76,6 +80,8 @@ impl PrincipalInflight {
             next_waiter: AtomicU64::new(0),
             #[cfg(test)]
             polls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            at_deadline: Mutex::new(None),
         }
     }
 
@@ -188,6 +194,10 @@ impl PrincipalInflight {
         });
         if let Ok(Ok(slot)) = tokio::time::timeout_at(deadline, polled).await {
             return Ok(Some(slot));
+        }
+        #[cfg(test)]
+        if let Some(f) = self.at_deadline.lock_safe().take() {
+            f();
         }
         // A slot handed over as the deadline fired is still taken.
         rx.close();
@@ -458,6 +468,46 @@ mod tests {
 
     fn soon(ms: u64) -> tokio::time::Instant {
         tokio::time::Instant::now() + std::time::Duration::from_millis(ms)
+    }
+
+    /// A waiter that gave up between the pop and the send hands the count back unclaimed; the next waiter
+    /// must get it with the count intact, not see the entry freed under it.
+    #[tokio::test]
+    async fn a_slot_offered_to_a_gone_waiter_passes_to_the_next_with_its_count_intact() {
+        let st = authed();
+        let pi = pi(Some(1), Some(1));
+        let held = take(&pi, &st, &p("alice"));
+        // A dead waiter at the front of the queue: its receiver is already gone.
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        pi.map.lock_safe().get_mut("alice").expect("alice's entry").waiters.push_back((u64::MAX, tx));
+        let waiter = {
+            let (pi, st) = (pi.clone(), st.clone());
+            tokio::spawn(async move { pi.acquire_until(&st, &p("alice"), soon(5000)).await })
+        };
+        while pi.map.lock_safe().get("alice").is_none_or(|e| e.waiters.len() < 2) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(held);
+        let slot = waiter.await.unwrap().expect("the live waiter is served").expect("a capped principal gets a slot");
+        assert!(pi.try_acquire(&st, &p("alice"), "").is_err(), "the count moved to the waiter's slot, so alice is still at her cap");
+        drop(slot);
+        assert_eq!(pi.live_keys(), 0, "the entry goes with the last slot");
+    }
+
+    /// A slot handed over as the deadline fires is the waiter's, not lost to the refusal.
+    #[tokio::test]
+    async fn a_slot_handed_over_as_the_deadline_fires_is_taken() {
+        let st = authed();
+        let pi = pi(Some(1), Some(1));
+        let held = take(&pi, &st, &p("alice"));
+        *pi.at_deadline.lock_safe() = Some(Box::new(move || drop(held)));
+        // The deadline is already past, so the wait ends at its first poll, and the hook then releases the
+        // holder before the receiver closes.
+        let past = tokio::time::Instant::now() - std::time::Duration::from_millis(1);
+        let slot = pi.acquire_until(&st, &p("alice"), past).await.expect("the handed-over slot is taken");
+        assert!(slot.is_some());
+        assert!(pi.try_acquire(&st, &p("alice"), "").is_err(), "the slot it took holds alice's count");
     }
 
     #[tokio::test]
