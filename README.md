@@ -45,9 +45,13 @@ restactd                                 # serves http://127.0.0.1:8080
 ```
 
 `restactd` stays in the foreground and the first start takes a few seconds, so open a second terminal in
-the same directory, repeat the `export PATH=` line there, and check that the server answers:
+the same directory. A new terminal has none of those variables, so set them again with the `PATH` line and
+check that the server answers:
 
 ```sh
+VERSION=0.1.0                            # the same release
+TARGET=x86_64-unknown-linux-gnu          # the same target
+export PATH="$PWD/restactd-v$VERSION-$TARGET/bin:$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
 curl localhost:8080/healthz              # ok
 ```
 
@@ -103,6 +107,7 @@ The image holds the server only; `restact` is not in it. In a second terminal, g
 release archive and put it on your `PATH`:
 
 ```sh
+VERSION=0.1.0                            # the release you started
 TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 base=https://github.com/stackumi/restactd/releases/download/v$VERSION
 curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz

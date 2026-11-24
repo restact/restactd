@@ -2,7 +2,7 @@
 
 This walkthrough deploys a verb, shows it to an AI agent as an MCP tool, calls it against an object and reads the object back. It uses only the release archives: no Rust toolchain and no checkout. [Use restactd from AI agents](ai-agents.md) has the reference for each piece.
 
-You need `restactd` running and `restact` on your `PATH`, as set up in [Install](../start/install.md#unpack-and-run). The server is at `http://127.0.0.1:8080`. If yours is elsewhere, set `RESTACT_URL` for the `restact` commands below and `RESTACT_MCP_HOST_URL` for the bridge. Run the commands in a second terminal, because `restactd` holds the first.
+You need `restactd` running and `restact` on your `PATH`, as set up in [Install](../start/install.md#unpack-and-run). The server is at `http://127.0.0.1:8080`. If yours is elsewhere, set `RESTACT_URL` for the `restact` commands below and `RESTACT_MCP_HOST_URL` for the bridge. Run the commands in a second terminal, because `restactd` holds the first; set `VERSION`, `TARGET` and the `export PATH=` line from Install there too, since a new terminal does not have them.
 
 ## 1. Deploy a verb bound to objects
 

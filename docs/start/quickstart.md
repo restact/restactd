@@ -2,7 +2,7 @@
 
 In about five minutes you will deploy a JavaScript function and an action, call both, read the server's discovery document and watch the sandbox stop a runaway verb. You need a running restactd with the JavaScript runner and the `restact` command line; see [Install](install.md). `curl` appears where the raw HTTP is the point.
 
-The commands assume `restactd` and `restact` are on your `PATH`, as set up in [Unpack and run](install.md#unpack-and-run). Run the host in one terminal and everything else in a second.
+The commands assume `restactd` and `restact` are on your `PATH`, as set up in [Unpack and run](install.md#unpack-and-run). Run the host in one terminal and everything else in a second; a new terminal has to set `VERSION`, `TARGET` and the `PATH` line again.
 
 The examples assume the host at `localhost:8080`. The default configuration has no authentication, so every call below works without credentials. Data lives in memory and is gone when you stop the server.
 

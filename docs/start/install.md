@@ -60,6 +60,8 @@ restactd --version
 restactd                                 # serves http://127.0.0.1:8080
 ```
 
+`restactd` stays in the foreground. In a second terminal, set `VERSION` and `TARGET` and run the `export PATH=` line again before you use `restact`.
+
 Data stays in memory until you set `RESTACT_DATA_DIR`, for example `RESTACT_DATA_DIR=$PWD/data restactd`.
 
 Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md`, `LICENSE` and `THIRD-PARTY-LICENSES.txt`. The last lists the third-party crates that archive contains with their licences and licence texts. The host archives hold:
