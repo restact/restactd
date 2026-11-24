@@ -235,4 +235,27 @@ grep -Eq '^(ok  |FAIL) +- restact ' "$tmp/out" && bad "a run without --client me
 tcv="$(mkclient devclient 0.1.0-dev)"
 [ "$(rc "$serve_t" --flavour slim --client "$tcv")" = 2 ] && ok "a -dev restact archive beside a 0.1.0 restactd exits 2" || bad "mismatched client and server versions must exit 2"
 
+# The walkthrough page and the smoke print the same function and the same answers; a drift in either is a red row here.
+# drift PAGE: 0 when PAGE's summary.js heredoc equals smoke.sh's and every {"books":...} answer on PAGE is asserted in smoke.sh.
+drift() {
+  python3 -I - "$1" "$SMOKE" <<'PY'
+import re, sys
+page, smoke = (open(a).read() for a in sys.argv[1:3])
+a = re.search(r"cat > summary\.js <<'EOF'\n(.*?)\nEOF\n", page, re.S)
+b = re.search(r"summary\.js\" <<'JS'\n(.*?)\nJS\n", smoke, re.S)
+if not a or not b or a.group(1) != b.group(1):
+    sys.exit(1)
+answers = set(re.findall(r'^\{"books":.*\}$', page, re.M))
+sys.exit(0 if answers and all(x in smoke for x in answers) else 1)
+PY
+}
+page="$here/../../docs/guides/caller-walkthrough.md"
+if [ -f "$page" ]; then
+  drift "$page" && ok "the walkthrough's summary.js and answers match the smoke's" || bad "docs/guides/caller-walkthrough.md and smoke.sh disagree on summary.js or an expected answer"
+  sed 's/page.objects.map/page.objects.filter(Boolean).map/' "$page" >"$tmp/page-js-drift.md"
+  drift "$tmp/page-js-drift.md" && bad "a changed summary.js on the page is not caught" || ok "a changed summary.js on the page is caught"
+  sed 's/"pages":667/"pages":666/' "$page" >"$tmp/page-answer-drift.md"
+  drift "$tmp/page-answer-drift.md" && bad "a changed expected answer on the page is not caught" || ok "a changed expected answer on the page is caught"
+else bad "docs/guides/caller-walkthrough.md exists"; fi
+
 [ "$fail" = 0 ] && echo "smoke-test: PASS" || { echo "smoke-test: FAIL"; exit 1; }
