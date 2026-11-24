@@ -111,6 +111,10 @@ struct Inner {
     clock: Arc<dyn QuotaClock>,
     permits: Arc<Semaphore>,
     st: std::sync::Mutex<State>,
+    /// Test seam: called just before a verdict is sent, with the free permit count and whether the
+    /// owner's slot is still held, so a cell can see what a woken waiter would see.
+    #[cfg(test)]
+    verdict_probe: std::sync::Mutex<Option<Arc<dyn Fn(usize, bool) + Send + Sync>>>,
 }
 
 pub(crate) struct KeyCache {
@@ -155,6 +159,10 @@ impl Inner {
                 resolved.map_or(Verdict::Failed, Verdict::Key)
             }
         };
+        #[cfg(test)]
+        if let Some(probe) = self.verdict_probe.lock_safe().clone() {
+            probe(self.permits.available_permits(), self.st.lock_safe().owners.contains(&owner));
+        }
         let _ = tx.send(Some(verdict));
     }
 }
@@ -205,7 +213,7 @@ async fn wait(mut rx: FlightRx) -> Verdict {
 
 impl KeyCache {
     pub(crate) fn new(backend: Arc<dyn SecretsBackend>, clock: Arc<dyn QuotaClock>) -> Arc<KeyCache> {
-        Arc::new(KeyCache { inner: Arc::new(Inner { backend, clock, permits: Arc::new(Semaphore::new(RESOLVE_PERMITS)), st: Default::default() }) })
+        Arc::new(KeyCache { inner: Arc::new(Inner { backend, clock, permits: Arc::new(Semaphore::new(RESOLVE_PERMITS)), st: Default::default(), #[cfg(test)] verdict_probe: Default::default() }) })
     }
 
     /// The key for `reference`, from the cache or one single-flight resolve. A miss from an owner that
@@ -297,6 +305,11 @@ impl KeyCache {
         if let Some(f) = st.flights.get_mut(reference) {
             f.poisoned = true;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_verdicts(&self, probe: Arc<dyn Fn(usize, bool) + Send + Sync>) {
+        *self.inner.verdict_probe.lock_safe() = Some(probe);
     }
 
     #[cfg(test)]
