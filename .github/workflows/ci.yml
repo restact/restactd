@@ -170,7 +170,7 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     needs: classify
     if: ${{ !cancelled() }}
-    timeout-minutes: 10
+    timeout-minutes: 20  # about 8 min on the light runner, plus headroom
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing

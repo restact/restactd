@@ -110,7 +110,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Compatibility
 
-- The `rest-act:plugin@0.1.0` WIT package is frozen from this release. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.
+- The `rest-act:plugin@0.1.0` WIT package is frozen from the first release that is not a release candidate; a release candidate's notes say it may still change. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.
 
 ### Known limits
 
