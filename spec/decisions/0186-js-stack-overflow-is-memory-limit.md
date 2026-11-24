@@ -23,8 +23,7 @@ covering the overflow). **Feature token:** none. **Driven by:** restactd#1812.
 The runner set a stack size on its QuickJS runtime, but the vendored engine compiled its stack check out on WASI
 (`update_stack_limit` took a "no limit" branch under `__wasi__`), so the setting did nothing. Runaway recursion
 reached the embedder's native stack instead. Under Wasmtime that is a stack-exhaustion trap on the 1 MiB native
-stack, which the host maps to `507`. Elsewhere the answer differs: Node's own stack, a different trap, or a
-crash. The runner's "best-effort stack cap" comment described a check that was not running.
+stack, which the host maps to `507`. Elsewhere the answer depends on the embedder's own native stack, which has not been measured. The runner's "best-effort stack cap" comment described a check that was not running.
 
 Two engine behaviours shape the fix. A QuickJS overflow is an ordinary `RangeError`, so a script's `catch` runs
 and the script continues on a nearly full stack. And, as ADR-0182 found for the interrupt, building the error's
@@ -66,7 +65,8 @@ resuming the script.
   caught a heap refusal, because the overflow is what ended the call. The fixed detail carries no script text
   (ADR-0147).
 - **D5 — The limit is 192 KiB of the runner's shadow stack.** It must fire before Wasmtime's 1 MiB native stack
-  and before Node's default stack, so the answer does not depend on the embedder. Measured on the real runner,
+  so the answer does not depend on the host's native stack; embedders with a smaller native stack have not been
+  measured. Measured on the real runner,
   with the limit at 192 KiB under both 1 MiB and 8 MiB of native stack, the maximum depth that returns normally is
   identical: 681 plain frames, 612 through a getter and 207 through `Array.prototype.map`. A 512 KiB limit does
   not work: Wasmtime's native stack traps first (per-frame shadow stack is about 288 bytes, native about 3 to 3.8
@@ -93,7 +93,7 @@ resuming the script.
   row has identical fuel with and without 0033: the patch alone moves none of them, and the moved figures come from
   the runner source's layout. They are named
   exceptions with the measured figures, the precedent of `ab_resize`. For the unpatched engine the script appends a
-  stub for `JS_HasStackOverflowed` that returns false. Three limit changes await a maintainer's approval, which ADR-0182's Approval section will record:
+  stub for `JS_HasStackOverflowed` that returns false. Christopher Byrd approved three limit changes on 2026-11-24, recorded in ADR-0182's Approval section:
   `map_has_short_keys/2047` and `/2049` from 3.4 to 4.1, `ab_resize/2047` and `/2049` from 2.2 to 2.4, and
   `ta_copywithin/2047` and `/2049`, new at 2.3.
 
@@ -101,7 +101,7 @@ resuming the script.
 
 - **A catchable overflow.** Rejected: the script resumes on a nearly full stack, `prepareStackTrace` runs script at
   the overflow, and the interrupt already set the rule that an engine error that ends the call runs no script.
-- **Raising the native stack** (a larger Wasmtime stack, a bigger Node stack). Rejected: it varies by embedder, so
+- **Raising the native stack** (a larger Wasmtime stack, a bigger stack in another embedder). Rejected: it varies by embedder, so
   the answer would too, and it makes a runaway script cost more memory per call.
 - **A per-runtime switch** between catchable and uncatchable. Rejected: an exported function and bindings for a
   behaviour only the upstream test suite wants, and two answers for the same script.
@@ -111,7 +111,8 @@ resuming the script.
 ## Consequences
 
 - A runaway recursion in a JavaScript verb answers `507` `memory-limit` with `script stack limit exceeded` on
-  restactd, a Node or Deno embedder, and anywhere else the runner runs. The runner's hash changes, and a stored
+  restactd, where the limit fires below the host's 1 MiB native stack. Embedders with a smaller native stack have
+  not been measured. The runner's hash changes, and a stored
   verb runs on the runner recorded at its deploy (ADR-0172 D5), so existing verbs get it when redeployed.
 - The depth a verb can count on went down: plain recursion from about 1,200 frames (which ended in the host's trap)
   to about 680, `[1].map` recursion from about 340 to about 200. A verb that recursed 1,000 deep before now ends
@@ -131,6 +132,8 @@ The Python tier is unchanged: monty bounds its own recursion and ADR-0179 D7 sti
 - The margin in D5 is about 1.4x for getter recursion and depends on the compiler's frame sizes.
 - `JSON.parse` nesting between about 5,000 and 12,000 levels is answered by the host's trap rather than the
   runner on a 1 MiB native stack (D6); the code is the same.
+- Past 4096 overflow polls the call ends in a wasm trap (`500` `trap`), not `memory-limit`; 4096 is an empirical
+  allowance.
 - The cost exceptions in D8 are layout noise measured on one machine and one compiler.
 
 ## References
