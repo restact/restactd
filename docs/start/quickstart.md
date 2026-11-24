@@ -242,3 +242,4 @@ Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. 
 - Every route, header and status code: [HTTP API](../http-api.md).
 - Call a verb from an AI agent over MCP: [Walkthrough: an agent calls a verb on an object](../guides/agent-walkthrough.md).
 - Turn on authentication: [Add authentication](../guides/authentication.md).
+- See a verb run with its caller's permissions: [Walkthrough: one verb, two callers](../guides/caller-walkthrough.md).

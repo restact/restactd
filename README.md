@@ -202,6 +202,8 @@ restact ls objects                        # the objects you can read
 
 More in the [Quickstart](docs/start/quickstart.md) and the [HTTP API](docs/http-api.md).
 
+To see one verb give two users different answers, follow [Walkthrough: one verb, two callers](docs/guides/caller-walkthrough.md). It turns on authentication, seeds a few library records with different read policies and calls the same URL as each user.
+
 ## Verb languages
 
 | Language | Upload with | Needs |
@@ -305,6 +307,8 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 
 ## Demos
 
+- [Walkthrough: one verb, two callers](docs/guides/caller-walkthrough.md) deploys one function and calls it as two
+  users who read different records.
 - [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
   library.
 - The built-in site has a demo page at `/demos.html` when the server runs with
