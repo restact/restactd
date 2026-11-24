@@ -157,9 +157,9 @@ rmcp = { version = "3.7", default-features = false, features = [
     "transport-streamable-http-server",
 ] }
 
-# `flock` for cross-process write locks (ADR-0072) through a safe wrapper; unix only, else the coordinator fails closed.
+# `flock` for cross-process write locks (ADR-0072) and `poll` for a worker's bounded wait on its parent (ADR-0183), through a safe wrapper; unix only, else the coordinator fails closed.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 
 # Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -415,7 +415,7 @@ fn a_reply_as_the_only_frame_is_returned() {
     let (_stdin_r, stdin_w) = pipe();
     write_frame(&mut w, FrameType::Reply, b"the-reply").unwrap();
     let out = bounded(move || {
-        serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!("no query sent"))
+        serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!("no query sent"))
     });
     assert_eq!(out.unwrap(), b"the-reply");
 }
@@ -440,7 +440,7 @@ fn queries_are_answered_in_order_then_the_reply_ends_the_exchange() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s2 = seen.clone();
     let out = bounded(move || {
-        serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), move |q: Query| {
+        serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), move |q: Query| {
             s2.lock().unwrap().push((q.id, q.kind));
             ok_answer(&q, vec![q.id as u8; 3])
         })
@@ -459,7 +459,7 @@ fn a_worker_that_queries_then_stalls_ends_at_the_deadline() {
     let deadline = t0 + Duration::from_millis(400);
     // `w` stays open and silent: the worker is alive but never sends its reply.
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, deadline, &limits(), |q| ok_answer(&q, vec![]));
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(deadline), &limits(), |q| ok_answer(&q, vec![]));
         drop(w);
         res
     });
@@ -480,7 +480,7 @@ fn a_query_arriving_after_the_deadline_is_not_answered() {
     let calls = Arc::new(Mutex::new(0));
     let c2 = calls.clone();
     let out = bounded(move || {
-        serve_exchange(r, stdin_w, deadline, &limits(), move |q| {
+        serve_exchange(r, stdin_w, ExchangeDeadline::from(deadline), &limits(), move |q| {
             *c2.lock().unwrap() += 1;
             ok_answer(&q, vec![])
         })
@@ -517,7 +517,7 @@ fn a_deadline_already_past_ends_the_exchange_without_answering() {
     write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
     let past = Instant::now() - Duration::from_millis(1);
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, past, &limits(), |_| panic!("answered after the deadline"));
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(past), &limits(), |_| panic!("answered after the deadline"));
         drop(w);
         res
     });
@@ -531,7 +531,7 @@ fn an_answer_finished_after_the_deadline_is_not_written() {
     write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
     let deadline = Instant::now() + Duration::from_millis(100);
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, deadline, &limits(), |q| {
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(deadline), &limits(), |q| {
             std::thread::sleep(Duration::from_millis(300));
             ok_answer(&q, vec![1; 16])
         });
@@ -553,7 +553,7 @@ fn a_worker_that_dies_without_a_reply_is_an_error_not_an_empty_reply() {
     write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
     drop(w);
     let out = bounded(move || {
-        serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |q| ok_answer(&q, vec![]))
+        serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |q| ok_answer(&q, vec![]))
     });
     assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Io(ref e))) if e.kind() == io::ErrorKind::UnexpectedEof), "{out:?}");
 }
@@ -586,7 +586,7 @@ fn a_worker_that_stops_reading_answers_is_an_error_not_a_panic() {
     drop(stdin_r);
     write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |q| {
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |q| {
             ok_answer(&q, vec![1])
         });
         drop(w);
@@ -602,7 +602,7 @@ fn a_query_of_an_unknown_kind_is_refused_and_never_reaches_the_answerer() {
     let raw = serde_json::to_vec(&json!({"id": 1, "kind": "shell", "cmd": "id"})).unwrap();
     write_frame(&mut w, FrameType::Query, &raw).unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| {
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| {
             panic!("an unknown kind reached the answerer")
         });
         drop(w);
@@ -617,7 +617,7 @@ fn an_unknown_frame_type_from_the_worker_ends_the_exchange() {
     let (_stdin_r, stdin_w) = pipe();
     w.write_all(&header(1, 9)).unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!());
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!());
         drop(w);
         res
     });
@@ -632,7 +632,7 @@ fn a_worker_may_not_send_a_request_or_answer_frame_to_the_parent() {
         let (_stdin_r, stdin_w) = pipe();
         write_frame(&mut w, ty, b"{}").unwrap();
         let out = bounded(move || {
-            let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!());
+            let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!());
             drop(w);
             res
         });
@@ -649,7 +649,7 @@ fn an_empty_parent_only_frame_from_the_worker_is_a_violation() {
         let (_stdin_r, stdin_w) = pipe();
         write_frame(&mut w, ty, b"").unwrap();
         let out = bounded(move || {
-            let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!());
+            let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!());
             drop(w);
             res
         });
@@ -663,7 +663,7 @@ fn an_oversize_query_or_reply_from_the_worker_is_refused_without_reading_the_bod
     let (_stdin_r, stdin_w) = pipe();
     w.write_all(&header(5000, FrameType::Query.byte())).unwrap(); // > 4 KiB, no body
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!());
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!());
         drop(w);
         res
     });
@@ -673,7 +673,7 @@ fn an_oversize_query_or_reply_from_the_worker_is_refused_without_reading_the_bod
     let (_stdin_r, stdin_w) = pipe();
     w.write_all(&header(64 * 1024 + 2, FrameType::Reply.byte())).unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!());
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!());
         drop(w);
         res
     });
@@ -688,7 +688,7 @@ fn an_answer_over_the_artifact_cap_is_never_delivered() {
     lim.artifact_answer_cap = 1024;
     write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &lim, |q| {
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &lim, |q| {
             ok_answer(&q, vec![0u8; 4096])
         });
         drop(w);
@@ -718,7 +718,7 @@ fn the_query_past_the_artifact_count_ends_the_exchange_and_is_not_answered() {
     let calls = Arc::new(Mutex::new(0usize));
     let c2 = calls.clone();
     let out = bounded(move || {
-        serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), move |q| {
+        serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), move |q| {
             *c2.lock().unwrap() += 1;
             ok_answer(&q, vec![])
         })
@@ -740,7 +740,7 @@ fn an_ok_false_answer_is_forwarded_so_the_worker_can_trap_the_asking_frame() {
         a
     });
     let out = bounded(move || {
-        serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |q| Answer::Err {
+        serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |q| Answer::Err {
             id: q.id,
             code: "not-deployed".into(),
         })
@@ -768,7 +768,7 @@ fn an_answer_is_checked_against_the_cap_by_its_encoded_size() {
             w
         });
         let out = bounded(move || {
-            serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &lim, |q| ok_answer(&q, vec![0; 100]))
+            serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &lim, |q| ok_answer(&q, vec![0; 100]))
         });
         let _w = worker.join().unwrap();
         if want_ok {
@@ -788,7 +788,7 @@ fn each_kinds_answer_cap_is_its_own() {
     lim.artifact_answer_cap = 1 << 20;
     write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Pairwise, &json!({})).unwrap()).unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &lim, |q| ok_answer(&q, vec![0; 64]));
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &lim, |q| ok_answer(&q, vec![0; 64]));
         drop(w);
         res
     });
@@ -801,7 +801,7 @@ fn an_answer_for_a_different_id_is_refused_and_not_sent() {
     let (mut stdin_r, stdin_w) = pipe();
     write_frame(&mut w, FrameType::Query, &encode_query(7, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |q| {
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |q| {
             Answer::Ok { id: q.id + 1, fields: json!({}), tail: Vec::new().into() }
         });
         drop(w);
@@ -819,7 +819,7 @@ fn an_answer_whose_fields_are_not_an_object_is_refused_and_not_sent() {
     let (mut stdin_r, stdin_w) = pipe();
     write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |q| {
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |q| {
             Answer::Ok { id: q.id, fields: json!([1, 2]), tail: Vec::new().into() }
         });
         drop(w);
@@ -845,7 +845,7 @@ fn a_worker_that_stops_reading_stdin_while_holding_it_open_ends_at_the_deadline(
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(400);
     let out = bounded(move || {
-        let res = serve_exchange(out_r, in_w, deadline, &lim, |q| ok_answer(&q, vec![7u8; 1 << 20]));
+        let res = serve_exchange(out_r, in_w, ExchangeDeadline::from(deadline), &lim, |q| ok_answer(&q, vec![7u8; 1 << 20]));
         // Both ends stay open past the return, as a live worker's would.
         (res, out_w, in_r, t0.elapsed())
     });
@@ -870,7 +870,7 @@ fn the_reader_runs_a_bounded_number_of_frames_ahead() {
     let seen = Arc::new(Mutex::new(None));
     let s2 = seen.clone();
     let out = bounded(move || {
-        let res = serve_exchange(reader, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), move |q| {
+        let res = serve_exchange(reader, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), move |q| {
             if s2.lock().unwrap().is_none() {
                 // While the first answer is pending, let the reader run as far ahead as it can.
                 std::thread::sleep(Duration::from_millis(300));
@@ -968,7 +968,7 @@ fn a_worker_that_stalls_before_replying_ends_at_the_deadline() {
     let deadline = t0 + Duration::from_millis(300);
     // `w` stays open and silent: the worker is alive but sends neither a query nor a reply.
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, deadline, &closed_limits(), |_| unreachable!("no query was sent"));
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(deadline), &closed_limits(), |_| unreachable!("no query was sent"));
         drop(w);
         res
     });
@@ -986,7 +986,7 @@ fn a_worker_that_dies_mid_reply_is_an_error_not_a_short_reply() {
     w.write_all(reply).unwrap();
     drop(w);
     let out = bounded(move || {
-        serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &closed_limits(), |_| unreachable!("no query was sent"))
+        serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &closed_limits(), |_| unreachable!("no query was sent"))
     });
     assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Io(ref e))) if e.kind() == io::ErrorKind::UnexpectedEof), "{out:?}");
 }
@@ -999,7 +999,7 @@ fn a_query_while_the_answer_caps_are_zero_is_refused_and_nothing_reaches_the_wor
         write_frame(&mut w, FrameType::Query, &encode_query(1, kind, &json!({})).unwrap()).unwrap();
         // The worker waits for its answer, as a real one does.
         let out = bounded(move || {
-            let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &closed_limits(), |q| Answer::Err {
+            let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &closed_limits(), |q| Answer::Err {
                 id: q.id,
                 code: "internal".into(),
             });
@@ -1180,7 +1180,7 @@ fn an_answer_for_another_id_is_an_error() {
 
 #[test]
 fn a_frame_that_is_not_an_answer_is_an_error() {
-    for ty in [FrameType::Reply, FrameType::Request, FrameType::Query] {
+    for ty in [FrameType::Reply, FrameType::Request, FrameType::Query, FrameType::Commit] {
         let (ch, _) = channel(Parent::Frame(ty), b"", 1 << 20);
         assert!(ch.ask(QueryKind::Artifact, &sha_body(1)).is_err(), "a {ty:?} frame where an answer belongs");
     }
@@ -1213,67 +1213,204 @@ fn an_answer_exactly_at_the_cap_is_taken() {
     assert!(matches!(ch.ask(QueryKind::Artifact, &sha_body(1)), Err(FrameError::TooLarge { .. })), "one byte over is refused");
 }
 
-// ---- the commit notice (ADR-0183) ----
+// ---- the commit request (ADR-0183) ----
 
-use crate::frames::{ExchangeDeadline, COMMIT_GRACE, COMMIT_GRACE_CAP};
+use crate::frames::{ExchangeDeadline, COMMIT_GRACE, COMMIT_GRACE_CAP, COMMIT_REQUEST_CAP};
+
+/// A worker's end over two in-memory pipes, and the parent's matching ends.
+fn worker_ends() -> (AskChannel<PipeR, PipeW>, PipeR, PipeW) {
+    let (parent_r, worker_w) = pipe();
+    let (worker_r, parent_w) = pipe();
+    (AskChannel::new(worker_r, worker_w, 0), parent_r, parent_w)
+}
+
+fn ready_now(_: Duration) -> io::Result<bool> {
+    Ok(true)
+}
 
 #[test]
-fn a_commit_notice_moves_the_deadline_to_now_plus_the_grace_and_no_further_than_the_cap() {
+fn a_grant_moves_the_deadline_to_now_plus_the_grace_and_refuses_when_less_than_the_grace_remains() {
     let start = Instant::now();
     let at = start + Duration::from_secs(1);
     let d = ExchangeDeadline::with_commit_grace(at, COMMIT_GRACE, COMMIT_GRACE_CAP);
-    assert!(!d.commit_noticed());
-    d.commit_notice(start);
-    assert!(d.commit_noticed());
+    assert!(!d.commit_in_flight(start));
+    assert!(d.grant_commit(start));
     assert_eq!(d.at(), start + COMMIT_GRACE, "now + grace is later than the original, so it wins");
-    // A late notice reaches only the cap; a repeat of an earlier one never moves it back.
-    d.commit_notice(start + Duration::from_secs(4));
+    assert!(d.grant_commit(start + Duration::from_secs(4)));
     assert_eq!(d.at(), start + Duration::from_secs(4) + COMMIT_GRACE);
-    d.commit_notice(start + Duration::from_secs(8));
+    // Past the cap there is less than the grace left: no grant, so the worker never starts a write it would be cut from.
+    assert!(!d.grant_commit(start + Duration::from_secs(8)));
     assert_eq!(d.at(), at + COMMIT_GRACE_CAP, "capped at the original plus the cap");
-    d.commit_notice(start + Duration::from_secs(9));
+    assert!(!d.grant_commit(at + COMMIT_GRACE_CAP), "at the deadline: late");
     assert_eq!(d.at(), at + COMMIT_GRACE_CAP);
-    // At or past the deadline a notice moves nothing.
-    let d = ExchangeDeadline::with_commit_grace(at, COMMIT_GRACE, COMMIT_GRACE_CAP);
-    d.commit_notice(at);
-    assert_eq!(d.at(), at);
 }
 
 #[test]
-fn a_plain_deadline_takes_a_commit_notice_without_moving() {
+fn a_plain_deadline_grants_while_it_has_not_passed_and_moves_nothing() {
     let at = Instant::now() + Duration::from_secs(1);
     let d = ExchangeDeadline::from(at);
-    d.commit_notice(Instant::now());
+    assert!(d.grant_commit(Instant::now()));
     assert_eq!(d.at(), at);
+    assert!(!d.grant_commit(at));
 }
 
 #[test]
-fn a_commit_notice_keeps_the_exchange_open_past_the_original_deadline() {
-    let (r, mut w) = pipe();
-    let (_stdin_r, stdin_w) = pipe();
+fn a_kill_counts_as_cutting_a_commit_only_near_its_grant() {
+    let start = Instant::now();
+    // The original deadline is far off, so the grant moves nothing and a kill at it is not a cut commit.
+    let d = ExchangeDeadline::with_commit_grace(start + Duration::from_secs(60), COMMIT_GRACE, COMMIT_GRACE_CAP);
+    assert!(!d.commit_in_flight(start + Duration::from_secs(60)), "no grant yet");
+    assert!(d.grant_commit(start));
+    assert!(d.commit_in_flight(start + Duration::from_secs(3)));
+    assert!(!d.commit_in_flight(start + Duration::from_secs(30)));
+    // A grant that moved the deadline makes the kill at it count.
+    let d = ExchangeDeadline::with_commit_grace(start + Duration::from_secs(1), COMMIT_GRACE, COMMIT_GRACE_CAP);
+    assert!(d.grant_commit(start));
+    assert!(d.commit_in_flight(d.at()));
+}
+
+#[test]
+fn a_grant_keeps_the_exchange_open_past_the_original_deadline() {
+    let (ch, r, stdin_w) = worker_ends();
     let d = ExchangeDeadline::with_commit_grace(Instant::now() + Duration::from_millis(300), COMMIT_GRACE, COMMIT_GRACE_CAP);
     let seen = d.clone();
-    let reply = std::thread::spawn(move || {
-        write_frame(&mut w, FrameType::Commit, b"").unwrap();
+    let worker = std::thread::spawn(move || {
+        ch.commit_request(Duration::from_secs(5), &ready_now).expect("granted");
         std::thread::sleep(Duration::from_millis(700));
-        write_frame(&mut w, FrameType::Reply, b"late").unwrap();
-        w
+        ch.reply(b"late").unwrap();
+        ch
     });
     let out = bounded(move || serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent")));
     assert_eq!(out.unwrap(), b"late", "the reply after the original deadline is read");
-    assert!(seen.commit_noticed());
-    drop(reply.join().unwrap());
+    assert!(seen.commit_in_flight(seen.at()));
+    drop(worker.join().unwrap());
 }
 
 #[test]
-fn a_commit_notice_with_a_payload_is_refused_from_its_header() {
+fn a_request_arriving_after_the_deadline_gets_no_grant() {
+    // The parent's deadline passes while the worker is still in phase A; its request finds the pipe closed.
+    let (ch, r, stdin_w) = worker_ends();
+    let d = ExchangeDeadline::with_commit_grace(Instant::now() + Duration::from_millis(100), COMMIT_GRACE, COMMIT_GRACE_CAP);
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        ch.commit_request(Duration::from_secs(5), &ready_now)
+    });
+    let out = bounded(move || serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent")));
+    assert!(matches!(out, Err(ExchangeError::Deadline)), "{out:?}");
+    let got = worker.join().unwrap();
+    assert!(got.is_err(), "no grant: the worker writes nothing ({got:?})");
+}
+
+#[test]
+fn a_request_the_parent_refuses_as_late_is_answered_so_the_worker_discards() {
+    // Grace 1 s with no room above the original: the request meets less than the grace left, the parent's call
+    // on the exchange thread, and says so before it ends the exchange.
+    let (ch, r, stdin_w) = worker_ends();
+    let at = Instant::now() + Duration::from_millis(500);
+    let d = ExchangeDeadline::with_commit_grace(at, Duration::from_secs(1), Duration::ZERO);
+    let worker = std::thread::spawn(move || ch.commit_request(Duration::from_secs(5), &ready_now));
+    let out = bounded(move || serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent")));
+    assert!(matches!(out, Err(ExchangeError::Deadline)), "{out:?}");
+    let got = worker.join().unwrap();
+    assert!(matches!(&got, Err(FrameError::Malformed(m)) if m.contains("refused")), "the worker sees the refusal, not a grant: {got:?}");
+}
+
+#[test]
+fn a_run_of_requests_never_keeps_the_exchange_past_the_cap() {
+    // Grace 200 ms, cap 400 ms over a 200 ms deadline, a request every 100 ms: the deadline walks to the cap and
+    // the first request that finds less than the grace left is refused, so the exchange ends well inside it.
+    let (ch, r, stdin_w) = worker_ends();
+    let started = Instant::now();
+    let d = ExchangeDeadline::with_commit_grace(started + Duration::from_millis(200), Duration::from_millis(200), Duration::from_millis(400));
+    let worker = std::thread::spawn(move || {
+        let mut granted = 0;
+        while ch.commit_request(Duration::from_secs(5), &ready_now).is_ok() {
+            granted += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        granted
+    });
+    let out = bounded(move || serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent")));
+    let took = started.elapsed();
+    assert!(matches!(out, Err(ExchangeError::Deadline)), "{out:?}");
+    assert!(took < Duration::from_millis(200 + 400 + 500), "ended after {took:?}, past the original plus the cap");
+    assert!(worker.join().unwrap() >= 2, "the early requests were granted");
+}
+
+#[test]
+fn a_silent_worker_after_a_grant_is_still_cut_at_the_moved_deadline() {
+    let (ch, r, stdin_w) = worker_ends();
+    let started = Instant::now();
+    let d = ExchangeDeadline::with_commit_grace(started + Duration::from_millis(100), Duration::from_millis(300), Duration::from_millis(800));
+    let worker = std::thread::spawn(move || {
+        ch.commit_request(Duration::from_secs(5), &ready_now).expect("granted");
+        ch
+    });
+    let out = bounded(move || serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent")));
+    let took = started.elapsed();
+    assert!(matches!(out, Err(ExchangeError::Deadline)), "{out:?}");
+    assert!(took >= Duration::from_millis(250) && took < Duration::from_millis(1500), "cut at the moved deadline, not before or long after: {took:?}");
+    drop(worker.join().unwrap());
+}
+
+#[test]
+fn a_request_past_the_per_exchange_count_is_a_violation() {
+    let (ch, r, stdin_w) = worker_ends();
+    let d = ExchangeDeadline::from(Instant::now() + Duration::from_secs(60));
+    let worker = std::thread::spawn(move || {
+        let mut granted = 0usize;
+        while ch.commit_request(Duration::from_secs(5), &ready_now).is_ok() {
+            granted += 1;
+        }
+        granted
+    });
+    let out = bounded(move || serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent")));
+    assert!(matches!(out, Err(ExchangeError::Violation(_))), "{out:?}");
+    assert_eq!(worker.join().unwrap(), COMMIT_REQUEST_CAP, "exactly the cap was granted");
+}
+
+#[test]
+fn a_commit_request_with_a_payload_is_refused_from_its_header() {
     let (r, mut w) = pipe();
     let (_stdin_r, stdin_w) = pipe();
     write_frame(&mut w, FrameType::Commit, b"x").unwrap();
     let out = bounded(move || {
-        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!());
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!());
         drop(w);
         res
     });
     assert!(matches!(out, Err(ExchangeError::Frame(FrameError::TooLarge { ty: FrameType::Commit, .. }))), "{out:?}");
+}
+
+/// The worker's half over a scripted parent: what it writes and how it reads each kind of answer.
+fn answer_wire(ty: FrameType, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    write_frame(&mut v, ty, payload).unwrap();
+    v
+}
+
+#[test]
+fn the_worker_writes_one_empty_commit_frame_and_proceeds_only_on_a_grant() {
+    let wire = Wire::default();
+    let ch = AskChannel::new(Cursor::new(answer_wire(FrameType::Answer, &[1])), wire.clone(), 0);
+    ch.commit_request(Duration::from_secs(1), &ready_now).expect("a grant");
+    assert_eq!(wire.0.lock().unwrap().clone(), answer_wire(FrameType::Commit, b""), "one empty commit frame");
+    for (what, reply) in [
+        ("late", answer_wire(FrameType::Answer, &[0])),
+        ("an unknown byte", answer_wire(FrameType::Answer, &[7])),
+        ("two bytes", answer_wire(FrameType::Answer, &[1, 1])),
+        ("no byte", answer_wire(FrameType::Answer, &[])),
+        ("not an answer", answer_wire(FrameType::Reply, &[1])),
+        ("eof", Vec::new()),
+    ] {
+        let ch = AskChannel::new(Cursor::new(reply), Wire::default(), 0);
+        assert!(ch.commit_request(Duration::from_secs(1), &ready_now).is_err(), "{what}: the worker must not write");
+    }
+}
+
+#[test]
+fn a_parent_that_never_answers_is_given_up_on() {
+    let ch = AskChannel::new(Cursor::new(answer_wire(FrameType::Answer, &[1])), Wire::default(), 0);
+    let r = ch.commit_request(Duration::from_millis(10), &|_| Ok(false));
+    assert!(r.is_err(), "no answer within the wait: nothing is written ({r:?})");
 }

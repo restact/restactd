@@ -469,10 +469,10 @@ fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
     (timeout_ms / 20).clamp(100, 1_000).min(timeout_ms / 2)
 }
 
-/// A worker killed at its capped deadline after it announced a write: the batch may be torn on a filesystem
-/// store (ADR-0183), so the operator hears of it. Silent when no notice arrived.
+/// A worker killed within its commit grace of a grant: the batch may be torn on a filesystem store (ADR-0183), so the
+/// operator hears of it. Silent when no grant was given or the kill came well after it.
 fn log_commit_overrun(kill_at: &crate::frames::ExchangeDeadline) {
-    if kill_at.commit_noticed() {
+    if kill_at.commit_in_flight(Instant::now()) {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_WORKER,
             "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown"
@@ -1301,7 +1301,7 @@ impl ProcessExecutor {
         };
         // The shas this exchange has asked for: a repeat is a reload, whatever the worker says.
         let mut asked = std::collections::HashSet::new();
-        // A `commit` notice from the worker moves the kill later, within a cap (ADR-0183); every kill below reads it.
+        // A granted `commit` request moves the kill later, within a cap (ADR-0183); every kill below reads it.
         let kill_at = crate::frames::ExchangeDeadline::with_commit_grace(deadline_at, crate::frames::COMMIT_GRACE, crate::frames::COMMIT_GRACE_CAP);
         let exchange = crate::frames::serve_exchange(stdout, stdin, kill_at.clone(), &limits, |q| match q.kind {
             crate::frames::QueryKind::Artifact => self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at),
@@ -1408,7 +1408,6 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
-            log_commit_overrun(&kill_at);
             crate::request::mark_unknown_outcome();
             return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }

@@ -19,7 +19,9 @@ use crate::process_exec::ProcessExecutor;
 use crate::store::{Attrs, FsStore, Store};
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
-const KILL_MS: u64 = 2_000;
+/// Longer than the release delay below, shorter than the parent's grant (the notice moves the kill to now + grace),
+/// so the cell proves the grant and not a lucky original deadline.
+const KILL_MS: u64 = 4_000;
 
 fn js_opts() -> DeployOptions {
     DeployOptions {
@@ -122,12 +124,46 @@ fn fsg_a_worker_parked_inside_its_commit_past_the_kill_deadline_never_leaves_a_t
         assert!(Instant::now() < give_up, "the worker never parked inside its batch: the seam did not fire");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(
+        Duration::from_millis(KILL_MS + 200) < crate::frames::COMMIT_GRACE,
+        "the release must land inside the grant, past the original kill time"
+    );
     let release_at = started + Duration::from_millis(KILL_MS + 200);
     std::thread::sleep(release_at.saturating_duration_since(Instant::now()));
     std::fs::write(pause.join("release"), b"").unwrap();
     let outcome = runner.join().unwrap();
 
     let got = values(&store);
-    let new = got.iter().filter(|v| v.as_deref() == Some("new")).count();
-    assert!(new == 0 || new == 3, "the write set is torn ({new} of 3 landed): {got:?}; the call answered {outcome:?}");
+    // The batch started, so none of it landing is unreachable once `reached` fired: the grant made it whole.
+    assert!(outcome.is_ok(), "the call must succeed after the release: {outcome:?}");
+    assert_eq!(got, vec![Some("new".to_string()); 3], "the write set landed whole: {got:?}");
+}
+
+#[test]
+fn fsg_a_commit_request_the_parent_does_not_grant_discards_the_set_as_a_known_failure() {
+    // The same refusal serves a late answer, an unreadable one and a dead channel: the worker writes nothing.
+    let js = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let Ok(js_runner) = std::fs::read(js) else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+    store.page_token_key(&[7u8; 32]).unwrap();
+    seed(&store);
+    let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
+    inner.set_atomic_invocation(true);
+    inner.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+    let src = format!(r#"function invoke(i){{ obj.setAt("{A1}","k","new"); obj.setAt("{MID}","k","new"); obj.setAt("{Z1}","k","new"); return "ok"; }}"#);
+    inner.deploy_source("fsgrace:go", src.as_bytes(), js_opts()).expect("deploy");
+
+    crate::frames::tests_refusal::refuse_next(crate::frames::FrameError::Malformed("the parent refused the commit as past its deadline"));
+    let (out, unknown) = crate::worker::run_in_request_context(|| inner.invoke("fsgrace:go", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()));
+    assert!(out.is_err(), "the refused commit fails the call: {out:?}");
+    assert_eq!(values(&store), vec![Some("v0".to_string()); 3], "nothing was written");
+    assert!(!unknown, "a refusal before any write is a known failure");
+
+    // Control: the next call has no refusal queued and lands whole.
+    inner.invoke("fsgrace:go", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).expect("control");
+    assert_eq!(values(&store), vec![Some("new".to_string()); 3]);
 }
