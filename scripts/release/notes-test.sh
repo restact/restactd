@@ -223,7 +223,7 @@ want "the baseline names the protocol revision" "- Protocol revision: stackumi/r
 want "the baseline names the WIT package" "- WIT package: rest-act:plugin@0.1.0"
 want "the baseline carries the WIT digest, computed independently from the fixture's wit/" "- WIT digest: sha256:$(digest_of "$R")"
 want "the baseline names the conformance version" "- Conformance: restact-conformance 0.1.0"
-want "a final tag's WIT is frozen from the release" "- WIT status: frozen."
+want "a final tag's WIT status is frozen" "- WIT status: frozen."
 wantnot "a final tag never says not frozen" "not frozen"
 if printf '%s\n' "$OUT" | awk '/^## /{h=$0; if (h == "## Compatibility baseline") n=NR} /^## Downloads/{d=NR} /^## Verify/{v=NR} END{exit !(d && n > d && v > n)}'; then ok "the baseline sits between Downloads and Verify"; else bad "the baseline sits between Downloads and Verify"; fi
 if printf '%s\n' "$OUT" | grep -A1 -x '## Compatibility baseline' | tail -1 | grep -qx ''; then ok "a blank line follows the baseline heading"; else bad "a blank line follows the baseline heading"; fi
@@ -261,7 +261,7 @@ else
 fi
 R="$(fx_repo "$TMP" base-nested 0.1.0 final)"
 mkdir "$R/wit/sub"; printf '// n\n' > "$R/wit/sub/nested.wit"
-refused "a nested .wit file is refused" "$R" 'wit' --tag v0.1.0 "${A[@]}"
+refused "a nested .wit file is refused" "$R" 'below the top level' --tag v0.1.0 "${A[@]}"
 R="$(fx_repo "$TMP" base-nopkg 0.1.0 final)"
 printf '// no package here\n\nworld verb {}\n' > "$R/wit/world.wit"
 refused "a world.wit without a package line is refused" "$R" 'package' --tag v0.1.0 "${A[@]}"
@@ -269,9 +269,14 @@ printf 'package not a package;\n' > "$R/wit/world.wit"
 refused "a malformed package line is refused" "$R" 'package' --tag v0.1.0 "${A[@]}"
 rm "$R/wit/world.wit"
 refused "a missing world.wit is refused" "$R" 'package' --tag v0.1.0 "${A[@]}"
-R="$(fx_repo "$TMP" base-nowit 0.1.0 final)"
-rm "$R"/wit/*.wit
-refused "a wit/ with no .wit files is refused" "$R" 'wit' --tag v0.1.0 "${A[@]}"
+if [ "$(id -u)" != 0 ]; then
+  R="$(fx_repo "$TMP" base-unreadable 0.1.0 final)"
+  chmod 000 "$R/wit/types.wit"
+  refused "an unreadable .wit file is refused, not digested" "$R" 'over wit/\*\.wit' --tag v0.1.0 "${A[@]}"
+  chmod 644 "$R/wit/types.wit"
+else
+  printf 'skip the unreadable .wit case: running as root\n'
+fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
