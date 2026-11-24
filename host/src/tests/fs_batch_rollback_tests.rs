@@ -239,10 +239,13 @@ fn fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault() {
         let e = fx.s.put_attrs_batch(&batch(&rows)).expect_err("the armed key refuses the batch");
         assert!(is_batch_torn(&e), "{case}: a rollback that failed is the torn fault, got {e}");
         assert!(!is_batch_rolled_back(&e), "{case}: and not the rolled-back one");
+        // The keys before the armed one are in place, the armed one still holds its row.
+        assert_eq!((fx.s.get_attrs(A).unwrap(), fx.s.get_attrs(B).unwrap()), (rows[0].1.clone(), rows[1].1.clone()), "{case}: the written rows stay");
+        assert_eq!(fx.s.get_attrs(C).unwrap(), if case == "fast" { row("old") } else { owned("alice", "old") }, "{case}: the armed row is as it was");
         if case == "slow" {
-            // The counts follow the rows that are in place, whichever they are.
+            // The counts follow the rows that are in place.
             let (alice, bob) = (fx.s.owner_object_count("alice").unwrap(), fx.s.owner_object_count("bob").unwrap());
-            assert_eq!(alice + bob, 3, "{case}: every row is counted once");
+            assert_eq!((alice, bob), (1, 2), "{case}: two rows moved to bob, one is still alice's");
         }
         // With the fault healed the same batch lands whole: a torn answer does not wedge the store.
         fx.s.set_fail_undo(false);
@@ -260,6 +263,69 @@ fn fsb_a_refused_batch_that_was_put_back_answers_the_rolled_back_fault() {
     fx.arm(B);
     let e = fx.s.put_attrs_batch(&batch(&[(A, row("new")), (B, row("new"))])).expect_err("refused");
     assert!(is_batch_rolled_back(&e) && !is_batch_torn(&e), "got {e}");
+    for k in [A, B, C] {
+        assert_eq!(fx.s.get_attrs(k).unwrap(), row("old"), "{k} holds its row from before the batch");
+    }
+}
+
+/// A shadow that cannot be removed for a row the batch never wrote is a leaked temp file, not a torn batch.
+#[test]
+fn fsb_a_shadow_that_cannot_be_removed_for_an_unwritten_row_does_not_tear_the_batch() {
+    let fx = Fx::new(None);
+    seed_plain(&fx);
+    let before = fx.snap(&[A, B, C], &[]);
+    fx.arm(A);
+    fx.s.set_fail_shadow_unlink(true);
+    let r = fx.s.put_attrs_batch(&batch(&[(A, row("new")), (B, row("new")), (C, row("new"))]));
+    fx.s.set_fail_shadow_unlink(false);
+    let e = r.expect_err("refused");
+    assert!(is_batch_rolled_back(&e) && !is_batch_torn(&e), "an unwritten row's leaked shadow keeps the batch rolled back, got {e}");
+    let after = fx.snap(&[A, B, C], &[]);
+    assert_eq!((after.rows, after.listed), (before.rows, before.listed), "every row is as it was");
+    let temps = fx.state_names().into_iter().filter(|n| n.ends_with(".tmp")).count();
+    assert_eq!(temps, 3, "the three shadows stay for the boot sweep");
+}
+
+/// A batch put back whole gives back the blob references it raised.
+#[test]
+fn fsb_a_rolled_back_batch_gives_back_the_blob_references_it_raised() {
+    let fx = Fx::new(None);
+    let bytes = b"fsb refs";
+    let sha = sha256_hex(bytes);
+    fx.s.put_data_blob(&sha, bytes, &BlobPin { scope: "fsb".into(), tree: "t".into() }).unwrap();
+    fx.s.put_attrs(A, &owned("alice", "old")).unwrap();
+    fx.s.put_attrs(B, &owned("alice", "old")).unwrap();
+    fx.s.put_attrs(C, &blob_row("alice", &sha, bytes.len())).unwrap();
+    let refs_before = fx.refs(&sha);
+    run_fail_at(&fx, "refs", &[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))], B, &[A, B, C], &["alice"]);
+    assert_eq!(fx.refs(&sha), refs_before, "the references are back to their value before the batch");
+}
+
+/// A fault before any row is written (the counts, the blob references) answers as a batch that was put back,
+/// and the counts it had raised go back.
+#[test]
+fn fsb_a_fault_before_any_row_is_written_is_a_rolled_back_refusal_with_the_counts_restored() {
+    let fx = Fx::new(None);
+    let bytes = b"fsb early";
+    let sha = sha256_hex(bytes);
+    fx.s.put_data_blob(&sha, bytes, &BlobPin { scope: "fsb".into(), tree: "t".into() }).unwrap();
+    seed_owned(&fx);
+    let before = fx.snap(&[A, B, C], &["alice", "bob"]);
+    // The blob's reference file is unreadable: raising a reference fails after the counts were raised.
+    let meta = fx.dir.path().join("blob-refs").join(format!("{sha}.json"));
+    std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
+    std::fs::write(&meta, b"not json").unwrap();
+    let e = fx.s.put_attrs_batch(&batch(&[(A, blob_row("bob", &sha, bytes.len()))])).expect_err("refused");
+    assert!(is_batch_rolled_back(&e), "a fault before the first row is the rolled-back refusal, got {e}");
+    assert_eq!(fx.snap(&[A, B, C], &["alice", "bob"]), before, "rows, listing and counts are as they were");
+    std::fs::remove_file(&meta).unwrap();
+    // The counts file cannot be read or rebuilt: the same refusal, with nothing written.
+    let counts = fx.dir.path().join("object-counts.json");
+    let _ = std::fs::remove_file(&counts);
+    std::fs::create_dir(&counts).unwrap();
+    let e = fx.s.put_attrs_batch(&batch(&[(A, owned("bob", "new"))])).expect_err("refused");
+    assert!(is_batch_rolled_back(&e), "an unreadable counts file refuses as rolled back, got {e}");
+    assert_eq!(fx.s.get_attrs(A).unwrap(), owned("alice", "old"));
 }
 
 #[test]

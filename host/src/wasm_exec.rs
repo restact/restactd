@@ -2613,11 +2613,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             staged.push((merged, created, true));
         }
-        // Phase B — commit the WHOLE write set as one unit (ADR-0050 / review C1): on
-        // PostgreSQL this is a single transaction, so the multi-key commit is atomic
-        // (all-or-nothing on a crash) and isolated (a cross-node reader never sees a
-        // torn subset); on FsStore/MemStore it is the prior per-key best-effort. The
-        // keys' write locks are held for the whole body, so no other writer interleaves.
+        // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0183): the store
+        // puts every row back on any error the call returns, and a cross-node reader never
+        // sees a torn subset. Only PostgreSQL (one transaction) is also atomic across a crash.
+        // The keys' write locks are held for the whole body, so no other writer interleaves.
         let batch: Vec<(String, crate::store::Attrs)> = pending
             .iter()
             .zip(&staged)
