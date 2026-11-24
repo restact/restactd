@@ -176,10 +176,15 @@ const BACKSTOP_CALLS: u32 = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const BACKSTOP_EXIT: i32 = 97;
 
+/// Bytes of shadow stack a script may use before the engine raises its uncatchable overflow.
+const STACK_LIMIT_BYTES: usize = 192 * 1024;
+/// The fixed detail of a stack overflow's `memory-limit`: no script or engine text rides on it.
+const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
+
 /// Create a QuickJS runtime with engine-level limits set BELOW the wasm sandbox
-/// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
-/// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
-/// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
+/// ceilings, so a runaway script is stopped by the engine (interrupt, stack overflow, heap cap)
+/// before tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
+/// fuel/epoch/memory limits, and a cleaner error than a raw wasm trap.
 /// The interrupt handler bounds CPU for hosts with no fuel: after `max_ticks` calls it aborts the
 /// script and keeps doing so. Script code cannot catch the abort, and the returned flag lets the
 /// caller report `cpu-budget` whatever error the abort surfaced as. A few QuickJS builtins (the
@@ -197,14 +202,11 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     let (refused, cap) = (heap_alloc.record(), heap_alloc.cap());
     let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
     cap.set(heap);
-    // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
-    // in the wasm build QuickJS's own overflow check does NOT reliably fire before
-    // the wasm guard page (its per-frame C-stack accounting under-counts), so deep
-    // recursion ultimately surfaces as a wasm StackOverflow trap rather than a
-    // catchable RangeError. That trap is still fully CONTAINED by the wasm sandbox
-    // (the request fails; the host is unaffected) — the recursion-DoS bound holds;
-    // only the error shape is coarser (`memory-limit`/507, not `script-error`).
-    rt.set_max_stack_size(512 * 1024);
+    // Stack cap, measured in the shadow stack, which the vendored QuickJS checks on wasm32
+    // (ADR-0182). It must fire before the smallest native stack an embedder gives the
+    // component (Wasmtime's 1 MiB `max_wasm_stack`, Node's default V8 stack), so every
+    // embedder sees the same uncatchable overflow (`run_mode`) and none the engine's trap.
+    rt.set_max_stack_size(STACK_LIMIT_BYTES);
     let tripped = Rc::new(Cell::new(false));
     let flag = tripped.clone();
     let mut ticks: u32 = 0;
@@ -237,6 +239,24 @@ fn backstop() -> ! {
     core::arch::wasm32::unreachable();
     #[cfg(not(target_arch = "wasm32"))]
     std::process::exit(BACKSTOP_EXIT);
+}
+
+/// Whether `caught` is the engine's stack overflow. The engine raises it uncatchable, the flag
+/// is set natively and a script cannot set it, so a script's own `RangeError` with the same words
+/// is an ordinary error. The interrupt is the only other uncatchable error, and a tripped call is
+/// reported as `cpu-budget` before this answer is looked at (`run_mode`).
+fn is_stack_overflow(caught: &CaughtError) -> bool {
+    match caught {
+        CaughtError::Exception(e) => e.as_object().as_value().is_uncatchable_error(),
+        CaughtError::Value(v) => v.is_uncatchable_error(),
+        CaughtError::Error(_) => false,
+    }
+}
+
+/// The error an overflowed stack reports, the way an exhausted heap does (ADR-0179): the code the
+/// host already maps to 507, with a fixed detail.
+fn stack_limit() -> InvocationError {
+    err("memory-limit", STACK_LIMIT_DETAIL)
 }
 
 /// The error a tripped interrupt bound reports; the code the host already maps to 429.
@@ -1077,7 +1097,9 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     let result = ctx.with(|ctx| {
         install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
         // Defining the entry point does not execute it; only the script's top level runs.
-        ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
+        ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| {
+            if is_stack_overflow(&e) { stack_limit() } else { err("script-error", e.to_string()) }
+        })?;
         // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
         let handle: Option<Function> = if http {
             match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
@@ -1104,18 +1126,22 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
             // An UNCAUGHT host-capability error surfaces with its original code
             // (property-final → 409, forbidden → 403); a script-level throw — incl.
             // a host error the script caught and replaced — is a generic script-error.
+            Err(caught) if is_stack_overflow(&caught) => Err(stack_limit()),
             Err(caught) => match host_error_from(&caught) {
                 Some((code, message)) => Err(InvocationError { code, message }),
                 None => Err(err("script-error", caught.to_string())),
             },
         }
     });
-    // One check for every path above: a trip wins over whatever the aborted script produced.
+    // One check for every path above: a trip wins over whatever the aborted script produced,
+    // a stack overflow included (a script that overflowed after the trip was cut off for CPU).
     if tripped.get() {
         return Err(cpu_budget());
     }
     // A refused allocation makes the engine throw an error it words itself; once the heap refused
-    // anything, a `script-error` is exhaustion and carries a fixed text, never the script's.
+    // anything, a `script-error` is exhaustion and carries a fixed text, never the script's. A
+    // stack overflow is already a `memory-limit`, so a heap refusal the script caught earlier does
+    // not change its detail: the overflow is what ended the call.
     match (refused.get(), result) {
         (Some(cause), Err(e)) if e.code == "script-error" => Err(err(
             "memory-limit",

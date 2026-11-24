@@ -3208,15 +3208,15 @@ JSRuntime *JS_GetRuntime(JSContext *ctx)
 
 static void update_stack_limit(JSRuntime *rt)
 {
-#if defined(__wasi__)
-    rt->stack_limit = 0; /* no limit */
-#else
-    if (rt->stack_size == 0) {
+    /* On wasm32 the frame address is an address in the shadow stack, which
+       grows down like a native one. The shadow stack sits at the bottom of
+       linear memory, so a top below the size must not wrap to a huge limit
+       that every check would exceed. */
+    if (rt->stack_size == 0 || rt->stack_top <= rt->stack_size) {
         rt->stack_limit = 0; /* no limit */
     } else {
         rt->stack_limit = rt->stack_top - rt->stack_size;
     }
-#endif
 }
 
 void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size)
@@ -8809,7 +8809,26 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 
 static JSValue JS_ThrowStackOverflow(JSContext *ctx)
 {
-    return JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = rt->current_stack_frame;
+    JSValue obj;
+
+    /* A script that caught this error would keep running with a nearly full
+       stack, and a native call from there can run off it. The error is
+       uncatchable, marked before its backtrace is built so that building it
+       runs no script (see JS_ThrowInterrupted). */
+    obj = JS_MakeError2(ctx, JS_RANGE_ERROR, false,
+                        "Maximum call stack size exceeded");
+    if (unlikely(JS_IsException(obj))) {
+        /* out of memory: throw JS_NULL to avoid recursing */
+        obj = JS_NULL;
+    } else {
+        JS_SetUncatchableError(ctx, obj);
+        if (!rt->in_out_of_memory &&
+            (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
+            build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+    }
+    return JS_Throw(ctx, obj);
 }
 
 static JSValue JS_ThrowTypeErrorNotAConstructor(JSContext *ctx,
