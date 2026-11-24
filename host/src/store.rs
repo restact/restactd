@@ -4884,12 +4884,15 @@ impl Store for FsStore {
                 writes.iter().all(|(k, _)| cached.contains(k.as_str()))
             } {
                 let mut result = Ok(());
-                for (key, attrs) in writes {
+                for (i, (key, attrs)) in writes.iter().enumerate() {
                     let one = serde_json::to_vec(attrs)
                         .map_err(io::Error::other)
                         .and_then(|data| write_atomic(&self.state_path(key), &data));
                     if let Err(e) = one {
                         result = Err(e);
+                    }
+                    if i == 0 {
+                        test_pause("RESTACT_TEST_FS_BATCH_PAUSE_DIR");
                     }
                 }
                 return result;
@@ -4931,13 +4934,16 @@ impl Store for FsStore {
             }
         };
         let mut result = Ok(());
-        for (key, attrs) in writes {
+        for (i, (key, attrs)) in writes.iter().enumerate() {
             let one = serde_json::to_vec(attrs)
                 .map_err(io::Error::other)
                 .and_then(|data| write_atomic(&self.state_path(key), &data))
                 .and_then(|_| self.index_add_with(key, &mut idx));
             if let Err(e) = one {
                 result = Err(e); // attempt all keys (per-key best-effort), surface an error
+            }
+            if i == 0 {
+                test_pause("RESTACT_TEST_FS_BATCH_PAUSE_DIR");
             }
         }
         drop(prior);

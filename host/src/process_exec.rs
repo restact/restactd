@@ -537,6 +537,9 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_TEST_CONFINEMENT_UNAVAILABLE",
     #[cfg(debug_assertions)]
     "RESTACT_TEST_WORKER_PROBE",
+    // Debug builds only: parks a worker's atomic batch after its first key, so a test can outlast the kill deadline.
+    #[cfg(debug_assertions)]
+    "RESTACT_TEST_FS_BATCH_PAUSE_DIR",
 ];
 
 /// A PostgreSQL parent's worker opens its own connection, so it also takes the URL, the pool and timeout

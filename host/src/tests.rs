@@ -207,6 +207,9 @@ pub(crate) mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 pub(crate) mod dropped_write_tests;
+// restactd#1793: an isolated worker is never killed part-way through its commit.
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_grace_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
