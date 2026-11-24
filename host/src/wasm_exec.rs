@@ -8230,6 +8230,9 @@ mod js_tick_env_tests;
 mod js_heap_cap_tests;
 
 #[cfg(test)]
+mod js_stack_overflow_tests;
+
+#[cfg(test)]
 mod pre_cache_tests;
 
 #[cfg(test)]

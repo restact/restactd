@@ -48,6 +48,8 @@ mod heap_alloc_tests;
 mod heap_cap_tests;
 #[cfg(test)]
 mod heap_code_tests;
+#[cfg(test)]
+mod stack_overflow_tests;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
