@@ -8,8 +8,7 @@ summary: >-
 ---
 # ADR-0183 — Runtime workers never wait on idempotency claims or the registration registry
 
-**Status.** Accepted 2026-11-24. The release coordinator chose this design and ruled the shape of the per-principal
-share (D3) · **Date:** 2026-11-24 · **Amends:** none · **Feature token:** none; this is host scheduling and capacity,
+**Status.** Accepted 2026-11-24. **Date:** 2026-11-24 · **Amends:** none · **Feature token:** none; this is host scheduling and capacity,
 like `RESTACT_MAX_BLOCKING_READS` · **Driven by:** restactd#1796 · **Relates to:** ADR-0022, ADR-0045, ADR-0050,
 ADR-0144 (the per-principal share it mirrors), ADR-0161 (D20, D21), ADR-0170, ADR-0175. No draft, `wit/`, x-restact
 schema, registry or discovery change. `unavailable` and `quota` are registered codes with these meanings.
