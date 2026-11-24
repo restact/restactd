@@ -122,7 +122,9 @@ its dropped request is capacity an attacker can pile up by connecting and discon
     the snapshot lock, swaps it in, and publishes before it answers.
   - **Store I/O** runs under the writer mutex and never under the snapshot lock. That includes the cap's advisory
     lock and the schedule claim's compare-and-swap.
-  - **The create's count** for the in-process cap is taken under the writer mutex.
+  - **The create's count** for the in-process cap is taken under the writer mutex. A create already at its cap is
+    refused from the snapshot before it takes the mutex, so a flood of refusals never queues behind a writer; the
+    count under the mutex still decides every create that passes.
   - **Both locks are poison-free** (ADR-0022).
 - **D9. What the registry keeps.**
   - **Writer-against-writer rules keep their spans:** a delete and a claim never resurrect a schedule, a reload
@@ -183,7 +185,9 @@ its dropped request is capacity an attacker can pile up by connecting and discon
   retry in that window answers `409`, which the idempotency rules already allow.
 - Each registry write copies the live map, so the cost is linear in the node's registrations.
 - A create waiting for another node's cap lock holds the writer mutex for up to the statement timeout. Other
-  registry writers on the node wait, so schedule claims fire late. Readers and both loops do not wait.
+  registry writers on the node wait, so schedule claims fire late. A finished firing waits for the mutex to record
+  its outcome and keeps its firing lane meanwhile, so the lanes can fill and subscription deliveries on that node
+  are delayed or skipped as queue-full. Readers and both loops' snapshot reads do not wait.
 - Docs: the `429` and `503` rows and the Idempotency section of the HTTP API guide; the claim limiter and its share
   in the configuration guide, beside the blocking-read limit, as a separate bound; the postures list in `CLAUDE.md`;
   and the plugin cheat-sheets that list these answers.
@@ -210,8 +214,8 @@ its dropped request is capacity an attacker can pile up by connecting and discon
 
   Once they move, a debug-build check in the PostgreSQL bridge can refuse any call made from a runtime worker.
 - **Cap-lock holds.** A create waiting for another node's cap lock holds the writer mutex for up to the statement
-  timeout. On PostgreSQL, where the store enforces the cap, the create could commit outside the writer mutex and
-  only publish under it.
+  timeout, and firings waiting to record outcomes fill the firing lanes behind it. On PostgreSQL, where the store
+  enforces the cap, the create could commit outside the writer mutex and only publish under it.
 - **Lost fallback releases.** A fallback release lost at shutdown leaves a PostgreSQL key answering `409` until the
   prune removes it.
 - **Write cost.** The registry's copy on write is linear per write. Measure it with the filesystem store's
