@@ -50,7 +50,12 @@ resuming the script.
   stops the script at every poll once the flag is set, counting toward the backstop without setting `tripped`.
   After the call, `run_mode` answers `memory-limit` with the fixed detail `script stack limit exceeded` when the
   flag is set, even if the call returned `Ok`. The decision is the engine's flag, which a script cannot set, so
-  a script's own `RangeError` with the same words stays an ordinary, catchable `script-error`. The handler reaches
+  a script's own `RangeError` with the same words stays an ordinary, catchable `script-error`. After a swallowing
+  builtin catches the overflow, the engine fires the uncatchable interrupt at the very next call or backward
+  branch (the poll counter is held at zero), so no call, host capability calls included, runs after an overflow. A
+  script that keeps swallowing through builtins is stopped by the runner's backstop, as in the interrupt case. A
+  runner bridge never turns the pending overflow into a catchable error: it passes the engine's exception through,
+  as `js_to_pv` does. The handler reaches
   the runtime through a thread-local set once the one real context exists; a second context made only to read the
   pointer moved a cost row by 0.23% through heap layout.
 - **D4 — Precedence.** `cpu-budget` (the tick cap tripped) wins over everything, then `memory-limit` from the
@@ -83,7 +88,9 @@ resuming the script.
   budget changed again between runs as the patch changed (`ta_set_same_type` +2.17% then -0.47%; `ta_copywithin`
   +2.28%, `ab_resize` +2.36%, `map_has_short_keys` +4.06%). The controls stay within 0.001%. They are named
   exceptions with the measured figures, the precedent of `ab_resize`. For the unpatched engine the script appends a
-  stub for `JS_HasStackOverflowed` that returns false.
+  stub for `JS_HasStackOverflowed` that returns false. ADR-0182's Approval section records a maintainer's approval
+  of these exceptions: [[COST-APPROVAL]] (rows: `ta_set_same_type`, `ta_copywithin`, `ab_resize`,
+  `map_has_short_keys`).
 
 ## Alternatives considered
 
@@ -101,7 +108,8 @@ resuming the script.
 - A runaway recursion in a JavaScript verb answers `507` `memory-limit` with `script stack limit exceeded` on
   restactd, a Node or Deno embedder, and anywhere else the runner runs. The runner's hash changes, and a stored
   verb runs on the runner recorded at its deploy (ADR-0172 D5), so existing verbs get it when redeployed.
-- Recursion of a few hundred frames works; deeper recursion that used to work on a roomy native stack now fails
+- The depth a verb can count on went down: plain recursion from about 1,200 frames (which ended in the host's trap)
+  to about 680, `[1].map` recursion from about 340 to about 200. A verb that recursed 1,000 deep before now ends
   with `507`. Ordinary scripts are unaffected.
 - A Wasmtime or compiler change that makes frames larger can erode the margin in D5; the pinned cells catch it.
 - Upstream quickjs-ng tests that assert a catchable overflow stay overridden for as long as the patch lives.
