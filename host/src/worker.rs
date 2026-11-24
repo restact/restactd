@@ -50,7 +50,7 @@ fn open_worker_executor(
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits, loaded_bound);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::IsolationWorker, None, key, identity, wasi_limits, loaded_bound);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -64,7 +64,7 @@ fn open_worker_executor(
     )?;
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits, loaded_bound)
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::IsolationWorker, None, key, identity, wasi_limits, loaded_bound)
 }
 
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the

@@ -24,6 +24,8 @@ use super::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTI
 pub enum StoreRole {
     Server,
     Worker,
+    /// The process-isolation re-exec's role (`worker.rs` alone); behaves as `Worker` until the restore skips code reads.
+    IsolationWorker,
 }
 
 /// The unit tests' shared ADR-0119 disk cache, resolved once per test process under the checkout's
