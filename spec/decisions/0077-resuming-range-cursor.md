@@ -60,7 +60,7 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
 3. **Property-`order_by` on Fs/Mem stays O(collection) per page** (What is NOT asked for) — neither backend holds an index
    over property values, and building one (real cost, real invalidation surface) is out of scope.
    `Store::query`'s doc comment states the divergence plainly; PostgreSQL gets it from SQL.
-   Amended 2026-11-24: a page costs one pass over the prefix, holding at most 10,001 rows in
+   Amended 2026-11-24: a page costs one pass over the prefix, holding about 10,000 rows in
    memory (not the whole prefix), and `query_objects_bounded` does not repeat the pass per ACL batch when filtering leaves
    the page short; `MAX_QUERY_SCAN` and `MAX_QUERY_ANCESTOR_READS` still end a page short with a cursor.
 
@@ -86,7 +86,7 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
   One page is one pass over the prefix (2026-11-24), not one per ACL batch. Correction
   (2026-11-24): PostgreSQL has no index over property values either (the order key is dynamic, the
   path index only narrows the rows the sort runs over), so its property-ordered call scans and
-  sorts the matching prefix in SQL, and a sparse page takes one such call per 64-row batch.
+  sorts the matching prefix in SQL, and a sparse page takes one such call per batch (64 rows, or twice the page size when larger).
 - A read is served the index as of the last bump, so a write completing in parallel with an
   in-flight read may not appear in it — ordinary concurrent-write linearization, never a lost
   *completed* write. Inside a worker the same rule gives an invocation a consistent snapshot of
