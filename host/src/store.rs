@@ -6120,6 +6120,93 @@ mod tests {
         );
     }
 
+    /// Property-ordered paging across every rank (absent and strings, numbers, booleans, arrays,
+    /// objects), ties broken by path, both directions, with rows inserted between pages: a row past the
+    /// cursor appears, a row before it does not.
+    fn property_order_walk(s: &dyn Store) {
+        use serde_json::json;
+        let put = |path: &str, v: Option<serde_json::Value>| {
+            let mut a = BTreeMap::new();
+            if let Some(v) = v {
+                a.insert("k".to_string(), v);
+            }
+            s.put_attrs(path, &a).unwrap();
+        };
+        let seed = [
+            ("m/a1", None),
+            ("m/a2", None),
+            ("m/s1", Some(json!("b"))),
+            ("m/s2", Some(json!("b"))),
+            ("m/s3", Some(json!("a"))),
+            ("m/n1", Some(json!(2))),
+            ("m/n2", Some(json!(10))),
+            ("m/n3", Some(json!(10))),
+            ("m/b1", Some(json!(true))),
+            ("m/b2", Some(json!(false))),
+            ("m/arr1", Some(json!([3]))),
+            ("m/arr2", Some(json!([1]))),
+            ("m/o1", Some(json!({}))),
+        ];
+        for (p, v) in seed {
+            put(p, v);
+        }
+        let page = |descending: bool, cursor: Option<Cursor>| {
+            let q = Query {
+                prefix: "m/".to_string(),
+                order_by: Some("k".to_string()),
+                descending,
+                limit: 4,
+                cursor,
+                ..Default::default()
+            };
+            let (rows, next) = s.query(&q).unwrap();
+            (qpaths(&rows), next)
+        };
+
+        let (p1, c) = page(false, None);
+        assert_eq!(p1, vec!["m/a1", "m/a2", "m/s3", "m/s1"]);
+        put("m/s15", Some(json!("b")));
+        put("m/a0", None);
+        let mut rest = Vec::new();
+        let mut cur = c;
+        while cur.is_some() {
+            let (p, n) = page(false, cur);
+            rest.extend(p);
+            cur = n;
+        }
+        assert_eq!(
+            rest,
+            vec!["m/s15", "m/s2", "m/n1", "m/n2", "m/n3", "m/b2", "m/b1", "m/arr1", "m/arr2", "m/o1"]
+        );
+
+        let (d1, c) = page(true, None);
+        assert_eq!(d1, vec!["m/o1", "m/arr2", "m/arr1", "m/b1"]);
+        put("m/b3", Some(json!(true)));
+        put("m/n25", Some(json!(10)));
+        let mut rest = Vec::new();
+        let mut cur = c;
+        while cur.is_some() {
+            let (p, n) = page(true, cur);
+            rest.extend(p);
+            cur = n;
+        }
+        assert_eq!(
+            rest,
+            vec!["m/b2", "m/n3", "m/n25", "m/n2", "m/n1", "m/s2", "m/s15", "m/s1", "m/s3", "m/a2", "m/a1", "m/a0"]
+        );
+    }
+
+    #[test]
+    fn memstore_property_ordered_paging_across_ranks_ties_and_inserts() {
+        property_order_walk(&MemStore::new());
+    }
+
+    #[test]
+    fn fsstore_property_ordered_paging_across_ranks_ties_and_inserts() {
+        let dir = tempfile::tempdir().unwrap();
+        property_order_walk(&FsStore::open(dir.path()).unwrap());
+    }
+
     // ---- ADR-0077: the path-ordered resuming range cursor (cost tests) --------
 
     /// Seed `n` path-ordered rows `"<prefix><i:04>"` under `prefix`, each carrying
