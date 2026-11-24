@@ -522,11 +522,11 @@ pub(crate) enum GateDecision {
 /// creation's path and creator. The root is exempt from the object-binding ownership gate
 /// (there is no object to own), so without this check any authenticated principal
 /// could plant one and capture every read and write on the host. Whenever auth is
-/// configured, in every binding mode, only the operator (the `RESTACT_ADMIN_RESET`
-/// matcher, never a path-scoped sub-token) may create or replace a verb there; with no
-/// operator configured nobody may. An anonymous-open host (no auth) is unchanged:
+/// configured, in every binding mode, only an operator subject (a `sub:` entry of
+/// `RESTACT_ADMIN_RESET`, never a path-scoped sub-token) may create or replace a verb there;
+/// with none configured nobody may. An anonymous-open host (no auth) is unchanged:
 /// every caller is the same anonymous principal, so there is no one to protect.
-/// The detail names the reason without revealing the operator matcher.
+/// The detail names the reason without revealing the operator list.
 pub(crate) fn root_scope_gate(state: &AppState, principal: &Principal, delegated: bool, route: &str) -> Option<GateDecision> {
     root_scope_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, delegated, route)
 }
@@ -541,14 +541,28 @@ fn is_root_scope(route: &str) -> bool {
     crate::registry::concrete_ancestor(route).is_none()
 }
 
-/// The operator: the `RESTACT_ADMIN_RESET` matcher, never a path-scoped sub-token and
+/// The root-scope operator subjects: the `sub:<id>` entries of the `RESTACT_ADMIN_RESET` list,
+/// never the reserved `anonymous`. Host-wide authority is held only by a subject named in
+/// configuration, so a role, group, scope, claim or `public` entry (which admit
+/// `/admin/reset` and nothing else) cannot confer it.
+pub(crate) fn root_scope_operator_subjects(reset: &[Subject]) -> impl Iterator<Item = &str> {
+    reset.iter().filter_map(|s| match s {
+        Subject::Sub(id) if id != "anonymous" => Some(id.as_str()),
+        _ => None,
+    })
+}
+
+/// The operator: a named root-scope operator subject, never a path-scoped sub-token and
 /// never a DELEGATED request (restact#285, ADR-0109 D7): a delegated principal carries
 /// the grant subject's identity, but host administration is not delegable, so a grant
-/// whose subject matches the operator matcher confers no operator privilege on its actor.
+/// whose subject is the operator confers no operator privilege on its actor.
 fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: bool) -> bool {
     !delegated
         && principal.sub_scope.is_none()
-        && operator.is_some_and(|subs| subs.iter().any(|s| s.matches(principal, "")))
+        && principal
+            .subject
+            .as_deref()
+            .is_some_and(|me| operator.is_some_and(|subs| root_scope_operator_subjects(subs).any(|id| id == me)))
 }
 
 /// restact#279 review C1: a route's object path must be canonical. The registry
@@ -604,10 +618,9 @@ fn root_scope_decision(
     Some(GateDecision::Reject { status: StatusCode::FORBIDDEN, code: "forbidden", detail })
 }
 
-/// restact#279 review N1 (root vector): a declared data property's ACL is
-/// resolved registry-wide, so declaring one on ANY verb at root scope would
-/// reshape every object's reads and writes. On an auth-on host only the operator
-/// may declare properties there.
+/// A declared data property's ACL is resolved registry-wide, so declaring one on ANY
+/// verb at root scope would reshape every object's reads and writes. On an auth-on
+/// host only a root-scope operator subject may declare properties there.
 fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool, route: &str) -> Option<GateDecision> {
     if !state.auth_configured()
         || !is_root_scope(route)

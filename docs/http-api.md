@@ -1063,6 +1063,8 @@ one that is used for nothing else. The gate matches the caller's subject, so any
 under that subject carries the same power, for example a user bearer that a plugin minted for it.
 Only delegated and path-scoped tokens are refused.
 
+Only a `sub:<id>` entry of the list makes a caller a root-scope operator (the one who may deploy a verb at the service root or on a leading-wildcard route, [Configuration](configuration.md)). A `role:`, `group:`, `scope:`, `claim:` or `public` entry admits `POST /admin/reset` and nothing at root scope.
+
 **On PostgreSQL the reset is not atomic across the cluster.** It clears the local registry, then wipes
 the shared store, while the other nodes keep serving and writing. A management write on ANY node
 (including the resetting one, through the held refresh) can land between the two steps, and the next
