@@ -498,3 +498,56 @@ async fn root_scope_operator_can_delete_a_root_verb_another_principal_owns() {
     }
     assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
 }
+
+/// A root `PUT :verb/props` is refused for a non-operator whether or not a verb is defined at
+/// the route: the refusal depends on the route and the credential, never on stored state. The
+/// operator, who clears the gate, gets the host's own `404` for the absent verb.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_props_refusal_does_not_depend_on_a_verb_being_defined() {
+    if !have_runner() {
+        return;
+    }
+    let mut fails = Vec::new();
+    for (binding, bname) in BINDINGS {
+        let st = build(fresh_stores().remove(0).1, binding, Auth::On(Some(&["sub:ops"])));
+        for enc in [":nosuch", "%7Bid%7D:nosuch"] {
+            let carol = run(&st, Op::Props, enc, Some(&token("carol"))).await;
+            if carol != (403, "forbidden".to_string()) {
+                fails.push(format!("{bname} {enc}: non-operator props on an undefined route: got {carol:?}"));
+            }
+            let ops = run(&st, Op::Props, enc, Some(&token("ops"))).await;
+            if ops.0 != 404 {
+                fails.push(format!("{bname} {enc}: operator props on an undefined route: got {ops:?}"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// The upload's root-scope refusal comes before any check that reads the stored verb: a
+/// non-operator granted `write` on a root verb who also sends `exec=` is `403 forbidden`, not
+/// the replacement's `400 invalid-input`.
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_upload_refusal_comes_before_the_replacement_checks() {
+    if !have_runner() {
+        return;
+    }
+    let mut fails = Vec::new();
+    for (route, enc) in &ROUTES[..2] {
+        let st = seeded(fresh_stores().remove(0).1, ObjectBinding::Implicit, Auth::On(Some(&["sub:ops"]))).await;
+        let got = rq(
+            crate::grants::test_router(&st),
+            "POST",
+            &format!("/v1/modules?verb={enc}&kind=function&lang=text/javascript&exec=public"),
+            Some(&token("carol")),
+            &[],
+            Some("text/javascript"),
+            SRC,
+        )
+        .await;
+        if (got.status.as_u16(), got.json["restact_code"].as_str().unwrap_or("")) != (403, "forbidden") {
+            fails.push(format!("{route}: write-grantee non-operator re-deploy with exec: got {} {}", got.status, got.text));
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
