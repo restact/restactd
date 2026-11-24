@@ -91,7 +91,7 @@ Restore indexes each record from its persisted metadata, but reads the code blob
 
 ## Amendment (2026-11-24, restactd#1816): an isolation worker fences a record's code at invoke, not at restore
 
-Proposed amendment (awaiting maintainer approval).
+Accepted by Christopher Byrd, 2026-11-24.
 
 Under process isolation every call runs in a fresh worker that restores the registry first. Reading each deployed blob there, to learn whether it is a component, made every call's cost follow the number of distinct deployed components, and one tenant's deploys slowed every other tenant's calls. At 10,000 distinct components on PostgreSQL a call spent about 4 s on those reads. The worker needs one bit per record, not the bytes.
 
