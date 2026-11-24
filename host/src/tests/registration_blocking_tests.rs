@@ -163,6 +163,11 @@ impl Store for BlockStore {
         self.gate.note(Some(&r.owner));
         self.inner.put_registration(r)
     }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.gate.hit();
+        self.gate.note(Some(&r.owner));
+        self.inner.create_registration(r, cap)
+    }
     fn registrations(&self) -> std::io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> {
         self.gate.hit();

@@ -75,7 +75,7 @@ fatal: cannot connect to RESTACT_DATABASE_URL: RESTACT_DATABASE_URL permits a pl
 
 For a database that is reached over an untrusted network use `sslmode=verify-full` with a CA file. Set `RESTACT_PG_ALLOW_PLAINTEXT=1` only for a loopback or throwaway database such as the one in [`docker-compose.postgres.yml`](docker.md#docker-composepostgresyml). A bad URL is fatal at startup. A transient connect failure (a database that is still starting) is retried up to `RESTACT_PG_CONNECT_ATTEMPTS` times (default 5) within `RESTACT_PG_CONNECT_TIMEOUT_SECS` (default 180) so a node does not crash-loop.
 
-Every connection the host opens runs at READ COMMITTED, whatever the database's `default_transaction_isolation` says, because the advisory-lock bounds (the async-operation cap and eviction, the grants paths) rely on a transaction that waited on a lock seeing what committed meanwhile.
+Every connection the host opens runs at READ COMMITTED, whatever the database's `default_transaction_isolation` says, because the advisory-lock bounds (the async-operation cap and eviction, the schedule and subscription caps, the grants paths) rely on a transaction that waited on a lock seeing what committed meanwhile.
 
 Tuning variables, with defaults:
 
@@ -105,7 +105,7 @@ With `RESTACT_DATABASE_URL` set, you can run any number of identical nodes behin
 
 Every node needs the same `RESTACT_OBJECT_BINDING`. The verb critical section, the held refresh and `reown`'s anchor lock assume it, and a mixed cluster takes different locks for one write. Every node must also register the same native verbs (this matters to embedders that add their own). `POST /admin/reset` is not atomic across nodes, and a management write on any node (the resetting one included) can land between its clear and its wipe: stop the other nodes, make sure no management write is in flight, reset on one, then restart ([details](../http-api.md#operator-clean-reset-post-adminreset)).
 
-Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel, call, object-count and storage quotas are shared through the database. Only the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
+Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel, call, object-count and storage quotas and the schedule and subscription caps are shared through the database. Only the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
 
 Behavior when the database misbehaves:
 

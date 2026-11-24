@@ -19,7 +19,7 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   validated against the live registry and your execute rights
   (`400 invalid-input` if it doesn't resolve).
 - `intervalSeconds`: positive integer; servers enforce a floor (`400` below it) and per-tenant
-  caps on live registrations (`429 quota`, no `Retry-After`: delete one to free a slot). A `429 quota`
+  caps on live registrations, shared by nodes on one PostgreSQL database (`429 quota`, no `Retry-After`: delete one to free a slot). A `429 quota`
   **with** `Retry-After: 1` on a create or delete is a different refusal: too many of your own
   registration writes are running at once. Nothing was done; retry after a second. A busy host can
   answer a create `503` + `Retry-After: 1`; nothing was registered, so retry.

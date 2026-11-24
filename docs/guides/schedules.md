@@ -149,8 +149,8 @@ Delete any anonymous registrations, such as the ones made earlier in this guide,
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Smallest accepted `intervalSeconds`. |
-| `RESTACT_MAX_SCHEDULES` | `32` | Live schedules per tenant. A registration past it answers `429` `quota`. |
-| `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. A registration past it answers `429` `quota`. |
+| `RESTACT_MAX_SCHEDULES` | `32` | Live schedules per tenant. A registration past it answers `429` `quota`; nodes sharing one PostgreSQL database share it. |
+| `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. A registration past it answers `429` `quota`; nodes sharing one PostgreSQL database share it. |
 | `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` | `4` | Creates and deletes of schedules and subscriptions one authenticated caller may have running at once. Past it, `429` `quota` with `Retry-After: 1`; retry. `0` or `off` disables. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Minimum gap between two firings of one subscription. This bounds a loop where a subscribed action writes the object it subscribes to. |
 | `RESTACT_DISABLE_SCHEDULES` | off | `1` turns the schedule timer off. Registration answers `501` and discovery omits the `schedules` feature. |
