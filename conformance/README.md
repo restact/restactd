@@ -86,7 +86,7 @@ applies only to the table.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
   (or refuses the changed payload with `422`); one that re-executes is skipped, since honouring it is optional.
 - **`SHOULD`:** a compute limit in a deterministic
-  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no compute
+  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
   limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture
   again without it.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),

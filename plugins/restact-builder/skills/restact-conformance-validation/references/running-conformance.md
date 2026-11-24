@@ -107,7 +107,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
   refuses the changed payload with `422`); a server that re-executes is a SKIP.
 - **`SHOULD`:** a compute limit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`); a WARN
-  if not. A server with no compute limit may answer the setup's `fuel` declaration with `501`; the
+  if not. A server with no per-verb compute limit answers the setup's `fuel` declaration with `501`; the
   setup then deploys that fixture again without it.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).

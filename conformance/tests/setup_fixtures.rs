@@ -110,6 +110,7 @@ fn a_refused_retry_without_fuel_is_fatal() {
     let (srv, log) = setup_server(|d| if d.verb == "conf:slow" { Some(if d.fuel.is_some() { 501 } else { 400 }) } else { None });
     let rep = run(&srv.base);
     assert!(slow_deploys(&log).iter().any(|d| d.fuel.is_some()), "the fuel deploy must have been sent");
+    assert_eq!(slow_deploys(&log).len(), 2, "the retry without fuel must have run: {:?}", slow_deploys(&log));
     assert_eq!(rep.code, Some(2), "{}", rep.dump());
 }
 
@@ -118,5 +119,6 @@ fn a_501_to_any_other_fixture_deploy_stays_fatal() {
     let (srv, log) = setup_server(|d| (d.verb == "conf:fan").then_some(501));
     let rep = run(&srv.base);
     assert!(log.lock().unwrap().iter().any(|d| d.verb == "conf:fan"), "conf:fan must have been deployed");
+    assert_eq!(log.lock().unwrap().iter().filter(|d| d.verb == "conf:fan").count(), 1, "no retry on another deploy's 501");
     assert_eq!(rep.code, Some(2), "{}", rep.dump());
 }
