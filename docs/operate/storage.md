@@ -129,7 +129,7 @@ The store decides where state lives. The executor decides where verb code runs. 
 | Costs | Lowest latency | A process spawn and engine start per request, no worker pool |
 | Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host refuses to start (exit 1) and names `RESTACT_ISOLATION`, `RESTACT_DATA_DIR` and `RESTACT_DATABASE_URL`. On macOS, or a Linux kernel or container without Landlock, it also refuses to start until `RESTACT_WORKER_CONFINEMENT` is `best-effort` or `off` (workers then run unconfined); see [what process isolation buys](../project/limits.md#what-process-isolation-buys) |
 
-Choose process isolation when untrusted tenants share the host. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
+Choose process isolation when untrusted tenants share the host; [how its cost grows](performance.md#process-isolation-envelope) with deployed components and stored objects is measured. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
 
 Details of process isolation:
 

@@ -29,7 +29,80 @@ Concurrency 8, one verb at a time. Latency is measured by the client, from reque
 
 In process, a call costs well under a millisecond for every tier. The JavaScript verb is slower than the Python one in this test; both run inside a shared runner component, and the measurement does not say why. A verb that does real work, calls objects or composes other verbs costs more than this trivial one.
 
-Process isolation starts a worker process for every request, and the worker loads its components before it runs. That start-up dominates the figures above. Python is likely the slowest because its runner component is the largest, 5.9 MB against 1 MB for JavaScript. This is the price of the isolation boundary; see [Storage and scaling](storage.md) for when to pay it.
+Process isolation starts a worker process for every request, and the worker loads its components before it runs. For this one-verb deployment, the start-up and the wait for the worker to exit make up most of the figures above. Python is likely the slowest because its runner component is the largest, 5.9 MB against 1 MB for JavaScript. This is the price of the isolation boundary; see [Storage and scaling](storage.md) for when to pay it. How the cost grows with the deployment is in the [envelope](#process-isolation-envelope) below.
+
+### Process-isolation envelope
+
+The figures above are for one deployed verb and an empty store. An isolated call also does work that grows with what is deployed and stored, so the cost of a call depends on the size of the deployment. These numbers come from `make bench-isolation` (see [Reproduce](#isolation-start-up-against-deployment-and-object-counts)). They are medians of three runs from one machine: a 16-thread desktop with 32 GB of RAM and an NVMe SSD (btrfs), a release build, 4 concurrent clients, and 200 requests per point after 8 warm-up requests. The page cache was warm, since seeding leaves the store in it. PostgreSQL ran in a local container. The one-minute load was under 2 when each window began and rose to between 3.5 and 6 while the benchmark ran, from its own process churn. Treat them as a guide to how cost grows, not as figures for your hardware.
+
+Every route runs the same small Rust verb. "Routes" is the number of deployed verbs, "components" is the number of distinct deployed component digests, and "objects" is the number of stored objects.
+
+**Filesystem store**
+
+| Routes | Components | Objects | p50 | p99 | Calls/s | Parent RSS | Worker peak RSS |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | 0 | 12.4 ms | 14.6 ms | 323 | 31 MB | 22 MB |
+| 100 | 1 | 0 | 13.4 ms | 14.3 ms | 296 | 31 MB | 23 MB |
+| 1,000 | 1 | 0 | 24.3 ms | 31.1 ms | 155 | 41 MB | 30 MB |
+| 10,000 | 1 | 0 | 170 ms | 184 ms | 23 | 115 MB | 101 MB |
+| 100 | 100 | 0 | 18.4 ms | 19.1 ms | 217 | 32 MB | 23 MB |
+| 1,000 | 1,000 | 0 | 73.9 ms | 76.4 ms | 55 | 42 MB | 30 MB |
+| 10,000 | 10,000 | 0 | 630 ms | 642 ms | 6.3 | 119 MB | 104 MB |
+| 1 | 1 | 10,000 | 14.5 ms | 15.6 ms | 275 | 33 MB | 23 MB |
+| 1 | 1 | 100,000 | 38.1 ms | 44.0 ms | 100 | 49 MB | 30 MB |
+| 1 | 1 | 1,000,000 | 319 ms | 328 ms | 12.5 | 209 MB | 106 MB |
+| 10,000 | 10,000 | 1,000,000 | 903 ms | 917 ms | 4.4 | 292 MB | 182 MB |
+
+**PostgreSQL**
+
+| Routes | Components | Objects | p50 | p99 | Calls/s | Parent RSS | Worker peak RSS |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | 0 | 18.6 ms | 27.7 ms | 211 | 39 MB | 27 MB |
+| 100 | 1 | 0 | 20.5 ms | 29.2 ms | 191 | 40 MB | 28 MB |
+| 1,000 | 1 | 0 | 36.8 ms | 47.4 ms | 107 | 55 MB | 35 MB |
+| 10,000 | 1 | 0 | 199 ms | 214 ms | 20 | 204 MB | 109 MB |
+| 100 | 100 | 0 | 61.1 ms | 69.2 ms | 65 | 40 MB | 28 MB |
+| 1,000 | 1,000 | 0 | 409 ms | 421 ms | 9.8 | 56 MB | 35 MB |
+| 10,000 | 10,000 | 0 | 4.0 s | 4.3 s | 1.0 | 262 MB | 112 MB |
+| 1 | 1 | 10,000 | 19.5 ms | 20.5 ms | 205 | 39 MB | 27 MB |
+| 1 | 1 | 100,000 | 19.6 ms | 20.4 ms | 205 | 39 MB | 27 MB |
+| 1 | 1 | 1,000,000 | 19.6 ms | 24.8 ms | 203 | 39 MB | 27 MB |
+| 10,000 | 10,000 | 1,000,000 | 4.1 s | 4.5 s | 0.9 | 261 MB | 112 MB |
+
+#### Where one call spends its time
+
+This is the smallest point on the filesystem store (one route, no objects): 12.4 ms at p50, 323 calls a second. The phases nest, so the rows do not add up to the total. Indented rows sit inside the row above them.
+
+| Phase | p50 | Depends on |
+|---|---|---|
+| Spawn the worker (parent side) | 0.11 ms | Nothing |
+| Worker start-up, to its first instruction | 1.23 ms | Nothing |
+| Read the request | 0.06 ms | The request |
+| Confinement | 0.12 ms | Nothing; the plan is fixed for the server's life |
+| Build the executor | 3.31 ms | Partly, as below |
+| &nbsp;&nbsp;Open the store (manifests, object index, page-token key) | 0.27 ms | The store's contents |
+| &nbsp;&nbsp;Wasmtime engine and instance pool set-up | 2.86 ms | Nothing |
+| &nbsp;&nbsp;Registry restore (list deployments, read their blobs) | 0.11 ms | The deployment set |
+| Invoke | 1.57 ms | The request |
+| &nbsp;&nbsp;Ask the server for the compiled component | 0.64 ms | The verb called |
+| &nbsp;&nbsp;Open it | 0.36 ms | The verb called |
+| Worker total, request read to reply | 6.83 ms | About 1.7 ms falls between the marked phases |
+| Parent waits for the worker to exit, after the reply | 5.07 ms | Nothing |
+
+#### What grows with what
+
+- **Deployed routes.** The worker rebuilds the verb registry on every call, so the cost follows the number of deployed routes even when they share one component. With 10,000 routes a call takes about 170 ms on the filesystem store and about 200 ms on PostgreSQL, against 12 and 19 ms with one route.
+- **Distinct deployed components.** The worker reads every distinct deployed component on every call, so the cost follows the number of distinct components, not the number of routes. With 10,000 distinct components a call takes about 630 ms on the filesystem store and about 4 s on PostgreSQL, where each read is a round trip to the database. With 1,000 it is about 74 ms and 410 ms.
+- **Stored objects.** The filesystem store loads its object path index on every isolated call: about 26 ms of the call at 100,000 objects and about 280 ms at 1,000,000. PostgreSQL does not. Its figures stay flat from 0 to 1,000,000 objects, at about 19.6 ms.
+- **The exit wait.** After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the large points the wait measured between 10 and 61 ms.
+
+Memory grows the same way. At 10,000 routes the parent held 115 MB (filesystem) or 204 MB (PostgreSQL) and a worker peaked near 100 to 110 MB, against about 30 to 40 MB and 22 to 27 MB for one route. Size memory for the concurrency you allow times the worker peak, plus the parent.
+
+#### Sizing with process isolation
+
+- Count the distinct deployed components, not only the routes. Many routes on one component cost far less than the same number of different components, and the gap is widest on PostgreSQL.
+- On the filesystem store, a large object count adds to every isolated call. Past about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
+- With 100 routes or 100 components a call stayed under about 65 ms on either store. A deployment of thousands calls for running the benchmark against your own verbs first.
 
 ### Cold start
 
@@ -76,7 +149,7 @@ The arguments are the request count, the concurrency and the number of runs. The
 
 ### Isolation start-up against deployment and object counts
 
-`./scripts/bench-isolation.sh RESULTS_DIR` (or `make bench-isolation`) measures an isolating host as the number of deployed routes, distinct component digests and stored objects grows, on the filesystem store and, with a PostgreSQL-enabled build, on PostgreSQL. Each point reports boot time, isolated p50 and p99 latency, throughput at a fixed concurrency, the parent's RSS, the peak RSS of a worker and the p50 and p99 of every phase of a worker's start (`RESTACT_WORKER_PHASE_TIMING`). The script header lists its knobs; its results are one JSON line per point plus a summary table. The table adds a `startup` column, the time from the parent's `spawn` returning to the worker's first stamp (loader, `main`, telemetry set-up), derived from the two sides' lines, and a `lines_dropped` count of phase lines that reached the log damaged. Every point runs warm, because seeding leaves the store in the page cache, so the filesystem figures are not a cold start after a reboot. It reads `/proc` and `/sys`, so it is Linux only. Run it on an idle machine and from a release build.
+`./scripts/bench-isolation.sh RESULTS_DIR` (or `make bench-isolation`) measures an isolating host as the number of deployed routes, distinct component digests and stored objects grows, on the filesystem store and, with a PostgreSQL-enabled build, on PostgreSQL. Each point reports boot time, isolated p50 and p99 latency, throughput at a fixed concurrency, the parent's RSS, the peak RSS of a worker and the p50 and p99 of every phase of a worker's start (`RESTACT_WORKER_PHASE_TIMING`). The script header lists its knobs; its results are one JSON line per point plus a summary table. The table adds a `startup` column, the time from the parent's `spawn` returning to the worker's first stamp (loader, `main`, telemetry set-up), derived from the two sides' lines, and a `lines_dropped` count of phase lines that reached the log damaged. Every point runs warm, because seeding leaves the store in the page cache, so the filesystem figures are not a cold start after a reboot. It reads `/proc` and `/sys`, so it is Linux only. Run it on an idle machine and from a release build. One axis can run alone, for example `BENCH_AXES=digests ./scripts/bench-isolation.sh RESULTS_DIR`; the script header lists the axes and the other knobs. The PostgreSQL leg needs `BENCH_BACKENDS="fs pg"` and `BENCH_PG_BIN`, the path of a host built with `--features postgres`. The [envelope](#process-isolation-envelope) above comes from this script.
 
 ## Sizing
 
