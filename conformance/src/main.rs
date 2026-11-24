@@ -1034,7 +1034,15 @@ fn setup(c: &Client) -> Option<String> {
         // Keeps `client::SETUP_ROUTES` (what a skipped setup blocks) in step with this list.
         let route = q.split('&').next().unwrap_or(q);
         debug_assert!(client::is_setup_route(&format!("/v1/{route}")), "{route} missing from SETUP_ROUTES");
-        let r = c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let send = |q: &str| c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let mut q = q.to_string();
+        let mut r = send(&q);
+        // A compute limit is optional, so a server that enforces none refuses the declaration with 501;
+        // the fixture then goes up without it and keeps its wall-clock deadline.
+        if matches!(&r, Ok(resp) if resp.status == 501) && q.contains("&fuel=") {
+            q = q.split('&').filter(|p| !p.starts_with("fuel=")).collect::<Vec<_>>().join("&");
+            r = send(&q);
+        }
         match r {
             Ok(resp) if resp.status == 201 => {}
             Ok(resp) => {
@@ -1109,7 +1117,7 @@ fn setup(c: &Client) -> Option<String> {
         }
     }
     // A short wall-clock + huge fuel verb, so the wall-clock limit (504) fires
-    // before the compute budget (429).
+    // before the compute budget (429). A server with no compute limit gets it without the fuel.
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
     // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
