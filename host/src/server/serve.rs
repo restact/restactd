@@ -823,6 +823,7 @@ pub(crate) async fn serve(
     let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
     let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
     let probe_send_buffer = conn_limits.send_buffer;
+    let claim_capacity = shared.claim_capacity();
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -898,6 +899,7 @@ pub(crate) async fn serve(
         secrets_backend: secrets_backend.clone(),
         webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
+        claim_limiter: Arc::new(claim_limiter::ClaimLimiter::new(claim_capacity)),
         read_limiter: Arc::new(read_limiter::ReadLimiter::new(read_limit, read_share, read_limiter::READ_WAIT)),
         body_budget,
         response_budget,

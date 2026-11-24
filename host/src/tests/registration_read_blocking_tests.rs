@@ -435,7 +435,7 @@ async fn a_firing_grant_read_does_not_park_the_runtime() {
         deploy_tick(&f.st, &f.tok, &root).await;
         let id = create_schedule(&f.st, &f.tok, &root).await;
         // Follows a grant (a missing one reads as dead, which still reads the store).
-        f.st.regs.live.write().unwrap().get_mut(&id).expect("live").grant = Some(format!("gr{}", uniq()));
+        f.st.regs.test_update(&id, |r| r.grant = Some(format!("gr{}", uniq())));
         let t0 = crate::store::now_unix() + 30;
         f.gate.arm_grants();
         let st = f.st.clone();
@@ -474,7 +474,7 @@ async fn a_firing_quota_read_does_not_park_the_runtime() {
 /// shorter than the write's own hold, so a read parked behind the write on the runtime thread fails.
 const READ_BOUND: Duration = Duration::from_secs(3);
 
-/// D: with a registration write held (it holds the live table's write lock), a read of the live
+/// D: with a registration write held (it holds the writer mutex), a read of the live
 /// table must leave the runtime free for a task that releases the write.
 async fn read_behind_a_held_write(item: bool) {
     let Some(runner) = have_runner() else { return };
@@ -604,5 +604,112 @@ async fn a_schedule_create_with_the_read_limiter_full_is_refused_before_any_read
         let (s, _, b) = post_schedule(&f.st, &f.tok, &root).await;
         assert_eq!(s, StatusCode::CREATED, "[{leg}] with a permit free the create succeeds: {b}");
         assert!(f.gate.entered() >= 1, "[{leg}] the create read the `readers:` object (the intercept fired)");
+    }
+}
+
+/// How long a sweep, a delivery or an unrelated request may take while a registry writer is parked.
+/// Under the writer's own hold (`HOLD`) so a reader parked behind it fails instead of passing late.
+const PROBE_LIMIT: Duration = Duration::from_secs(3);
+
+/// Runs `fut` on the test's runtime and asserts it finished inside [`PROBE_LIMIT`]. The clock is read
+/// after the fact too: a reader that parks the runtime's only thread stops the timeout from firing.
+async fn within<T>(what: &str, fut: impl Future<Output = T>) -> T {
+    let t = Instant::now();
+    let out = tokio::time::timeout(PROBE_LIMIT, fut).await.unwrap_or_else(|_| panic!("{what}: no answer within {PROBE_LIMIT:?} while a registry writer was parked"));
+    assert!(
+        t.elapsed() < PROBE_LIMIT,
+        "{what}: took {:?} while a registry writer was parked (the reader waited for the writer's store write)",
+        t.elapsed()
+    );
+    out
+}
+
+/// Waits until the gate holds a write, so the probes run while the registry writer is parked.
+async fn until_held(gate: &Arc<crate::tests::registration_blocking_tests::Gate>, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gate.entered() == 0 {
+        assert!(Instant::now() < deadline, "{what}: no registration write reached the hold (the intercept did not fire)");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// One schedule (not yet due), one subscription on a topic, and the topic, all written before any gate is armed.
+async fn registry_with_both(f: &crate::tests::registration_blocking_tests::Fx) -> (String, String, String) {
+    let n = uniq();
+    let (root, topic) = (format!("snap{n}"), format!("bellsnap{n}/1"));
+    deploy_tick(&f.st, &f.tok, &root).await;
+    let (s, b) = raw(&f.st, "PUT", &format!("/v1/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+    assert!(s.is_success(), "PUT {topic}: {b}");
+    let (s, _, b) = raw_h(&f.st, "POST", "/v1/subscriptions", &f.tok, Some("application/json"),
+        &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#)).await;
+    assert_eq!(s, StatusCode::CREATED, "subscription create: {b}");
+    let sched = create_schedule(&f.st, &f.tok, &root).await;
+    (root, topic, sched)
+}
+
+fn snapshot_event(topic: &str) -> crate::events::Event {
+    crate::events::Event { seq: (uniq() % 1_000_000_000) as u64 + 1, topic: topic.into(), name: "onChange".into(), data: "{}".into(), ..Default::default() }
+}
+
+/// W1: a schedule create parked in its store write. The schedule loop's sweep, the subscription loop's
+/// delivery and an unrelated request must all run meanwhile, and the create must still land once released.
+#[tokio::test]
+async fn registry_readers_run_while_a_create_is_parked_in_its_store_write() {
+    let Some(runner) = have_runner() else { return };
+    for leg in LEGS {
+        let f = fx(leg, &runner, 32);
+        let (root, topic, _sched) = registry_with_both(&f).await;
+        f.gate.arm(0, 1);
+        let release = ReleaseOnDrop(f.gate.clone());
+        let (st, tok, r2) = (f.st.clone(), f.tok.clone(), root.clone());
+        let create = tokio::spawn(async move { post_schedule(&st, &tok, &r2).await });
+        until_held(&f.gate, &format!("[{leg}] create")).await;
+
+        // Nothing is due at `now = 0`, so the sweep only reads the registry (a due schedule's claim is itself
+        // a registry writer and queues behind the create under any fix).
+        let swept = within(&format!("[{leg}] schedule sweep"), crate::registrations::fire_due_schedules(&f.st, 0)).await;
+        assert_eq!(swept, 0, "[{leg}] nothing was due");
+        let delivered = within(&format!("[{leg}] subscription delivery"), crate::registrations::deliver_event(&f.st, &snapshot_event(&topic))).await;
+        assert_eq!(delivered, 1, "[{leg}] the delivery saw the stored subscription");
+        let (s, _) = within(&format!("[{leg}] GET /healthz"), raw(&f.st, "GET", "/healthz", &f.tok, None, "")).await;
+        assert_eq!(s, StatusCode::OK, "[{leg}] /healthz");
+        assert!(!create.is_finished(), "[{leg}] the create answered while its store write was held (the hold ended early)");
+
+        release.0.release();
+        let (s, _, b) = tokio::time::timeout(Duration::from_secs(30), create).await.unwrap_or_else(|_| panic!("[{leg}] the create never answered")).expect("create task");
+        assert_eq!(s, StatusCode::CREATED, "[{leg}] the parked create lands once released: {b}");
+        let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+        assert!(f.stored(&id).is_some(), "[{leg}] the created schedule is stored");
+        f.st.regs.firings_idle().await;
+    }
+}
+
+/// W3: a schedule claim parked in the coordinator's write. A subscription delivery must run meanwhile, and
+/// the claim must still persist once released.
+#[tokio::test]
+async fn a_subscription_delivery_runs_while_a_schedule_claim_is_parked() {
+    let Some(runner) = have_runner() else { return };
+    for leg in LEGS {
+        let f = fx(leg, &runner, 32);
+        let (_root, topic, sched) = registry_with_both(&f).await;
+        let t0 = crate::store::now_unix() + 30;
+        f.gate.arm(0, 1);
+        let release = ReleaseOnDrop(f.gate.clone());
+        let st = f.st.clone();
+        let sweep = tokio::spawn(async move {
+            let n = crate::registrations::fire_due_schedules(&st, t0 + 10).await;
+            st.regs.firings_idle().await;
+            n
+        });
+        until_held(&f.gate, &format!("[{leg}] claim")).await;
+
+        let delivered = within(&format!("[{leg}] subscription delivery"), crate::registrations::deliver_event(&f.st, &snapshot_event(&topic))).await;
+        assert_eq!(delivered, 1, "[{leg}] the delivery saw the stored subscription");
+        assert!(!sweep.is_finished(), "[{leg}] the sweep finished while its claim was held (the hold ended early)");
+
+        release.0.release();
+        let fired = tokio::time::timeout(Duration::from_secs(30), sweep).await.unwrap_or_else(|_| panic!("[{leg}] the sweep never finished")).expect("sweep task");
+        assert_eq!(fired, 1, "[{leg}] the due schedule was claimed and fired once released");
+        assert_eq!(f.stored(&sched).expect("the schedule is stored").last_fired_unix, t0 + 10, "[{leg}] the claim persisted");
     }
 }
