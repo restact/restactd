@@ -356,8 +356,9 @@ xs_stop() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 [ -n "$HOST" ] && xs_stop
 [ -f "$PYRUNNER" ] && ok "fixture: the Python runner is built" || bad "fixture: $PYRUNNER is missing (scripts/build-py-runner.sh), so the section cannot seed a stored runner"
 
-xs_start "$XSBASE/cc-seed"
-[ "$XS_UP" = 1 ] && ok "seeding boot is healthy at the default compile limits" || bad "seeding boot is not healthy (log: $XSLOG)"
+# A raised limit, so a loaded node cannot fail the seeding boot the way the next boot is made to fail.
+xs_start "$XSBASE/cc-seed" 120
+[ "$XS_UP" = 1 ] && ok "seeding boot is healthy at a raised compile limit" || bad "seeding boot is not healthy (log: $XSLOG)"
 grep -q '^bootstrapped Python examples: ' "$XSLOG" && ok "seeding boot: the Python examples are deployed" || bad "seeding boot: no 'bootstrapped Python examples' line"
 xs_stop
 cp "$XSLOG" "$RUN_DIR/boot-lazy-seed.log"
@@ -367,7 +368,9 @@ xs_start "$XSBASE/cc-empty" 1
 [ "$XS_UP" = 1 ] && ok "the host starts with an empty compile cache and a 1 s compile CPU limit" || bad "the host did not become healthy (log: $XSLOG)"
 ! grep -q 'panicked' "$XSLOG" && ok "the boot log has no panic" || { bad "the boot panicked: $(grep -m1 -A1 panicked "$XSLOG" | tr '\n' ' ')"; }
 # Without these the cells below pass on a host that never reached the lazy compile.
-grep -q 'hit the compile CPU limit' "$XSLOG" && ok "fixture: a runner's registration hit the 1 s limit" || bad "fixture: no runner hit the compile CPU limit, so the lazy path was not reached"
+# Under load the wall-clock backstop can stop the child before the CPU limit does; either leaves the runner unregistered.
+grep -qE 'hit the compile CPU limit|stopped at the compile wall-clock limit' "$XSLOG" && ok "fixture: a runner's registration hit the 1 s compile limit" || bad "fixture: no runner hit a compile limit, so the lazy path was not reached"
+grep -q 'origin=lazy' "$XSLOG" && ok "fixture: a lazy compile was attempted and refused" || bad "fixture: no 'origin=lazy' refusal, so the lazy path was not reached"
 grep -q 'stored runner kept' "$XSLOG" && ok "fixture: a stored runner was kept" || bad "fixture: no 'stored runner kept' line"
 xs_seeded() { # TIER_LABEL WARN_NAME ROUTE: deployed (its line) or named in a warning
   grep "^bootstrapped $1 examples: " "$XSLOG" | grep -qF "$3" || grep -qF "could not bootstrap $2 example '$3'" "$XSLOG"

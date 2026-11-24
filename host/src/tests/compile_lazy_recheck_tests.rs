@@ -124,13 +124,33 @@ fn on_runtime(multi: bool, call: impl FnOnce() -> bool + Send + 'static) -> OnRu
     rx.recv_timeout(Duration::from_secs(30)).unwrap_or(OnRuntime::Hung)
 }
 
-/// Boot runs the bootstrap deploys on a runtime worker; a cold miss there must refuse or build, never panic.
+/// A deploy on a runtime worker thread; a cold miss there must refuse or build, never panic.
 #[test]
 fn a_cold_lazy_compile_on_a_multi_thread_runtime_worker_does_not_panic() {
     let r = rig();
     let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
     let got = on_runtime(true, move || lazy.compile(&wasm, None).is_ok());
     assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy compile on a worker thread gave {got:?}");
+    assert_eq!(r.policy.compiles.load(Ordering::SeqCst), 1, "the cold miss reached the compile, so the cell exercised the blocking wait");
+}
+
+/// Boot runs the bootstrap deploys on the thread inside `Runtime::block_on`, not on a worker.
+#[test]
+fn a_cold_lazy_compile_inside_runtime_block_on_does_not_panic() {
+    let r = rig();
+    let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(async { lazy.compile(&wasm, None).is_ok() })));
+        let _ = tx.send(match got {
+            Ok(true) => OnRuntime::Built,
+            Ok(false) => OnRuntime::Refused,
+            Err(_) => OnRuntime::Panicked,
+        });
+    });
+    let got = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(OnRuntime::Hung);
+    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy compile inside Runtime::block_on gave {got:?}");
     assert_eq!(r.policy.compiles.load(Ordering::SeqCst), 1, "the cold miss reached the compile, so the cell exercised the blocking wait");
 }
 

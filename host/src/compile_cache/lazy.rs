@@ -143,15 +143,15 @@ pub(crate) struct LazyCompiler {
     pub(crate) seams: Option<Arc<super::TestSeams>>,
 }
 
-/// Runs `fut` from a blocking thread, whatever thread that is. A thread with no runtime gets a private one; a
-/// multi-thread runtime's thread (a worker, or the one inside `Runtime::block_on`) waits under `block_in_place`
-/// (tokio 1.54 allows it in both). A current-thread runtime has no other thread to drive `fut`, so it gets `None`,
-/// as does a runtime that cannot be built.
+/// Runs `fut` from a blocking thread. A thread with no runtime gets a private one; a multi-thread runtime's thread
+/// (a worker, or the one inside `Runtime::block_on`) waits under `block_in_place` (tokio 1.54 allows it in both).
+/// Any other runtime has no thread to spare for `fut`, so it gets `None`, as does a runtime that cannot be built.
+/// That refuses a `spawn_blocking` thread of a current-thread runtime too; nothing calls it from one.
 fn block_on<F: std::future::Future>(fut: F) -> Option<F::Output> {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == RuntimeFlavor::CurrentThread => None,
-        Ok(h) => Some(tokio::task::block_in_place(|| h.block_on(fut))),
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => Some(tokio::task::block_in_place(|| h.block_on(fut))),
+        Ok(_) => None,
         Err(_) => tokio::runtime::Builder::new_current_thread().enable_time().build().ok().map(|rt| rt.block_on(fut)),
     }
 }
