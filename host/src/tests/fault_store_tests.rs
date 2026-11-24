@@ -454,6 +454,7 @@ impl Store for FaultStore {
         self.inner.probe_foreign_descendant(prefix, owner, bound)
     }
     fn note_foreign_write(&self) { self.inner.note_foreign_write() }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         self.query_calls.fetch_add(1, Ordering::SeqCst);
         self.note_read("query", "");

@@ -1436,6 +1436,10 @@ impl ExecCtx {
         };
         let want = if limit == 0 { usize::MAX } else { limit + 1 };
         let batch = if limit == 0 { 0 } else { want.saturating_mul(2).max(64) };
+        // A store whose ordered scan reads the whole prefix per call spends the same reads on any batch, so
+        // one call asks for every row the scan cap can still use (+1 to see the cap row) instead of
+        // repeating that scan per ACL batch (ADR-0077).
+        let one_ordered_batch = limit > 0 && order_by.is_some() && self.store.ordered_query_scans_prefix();
         let mut out: Vec<crate::store::QueryObject> = Vec::new();
         let mut cur = cursor;
         let mut scanned = 0usize;
@@ -1452,7 +1456,7 @@ impl ExecCtx {
                 order_by: order_by.map(str::to_string),
                 descending,
                 predicate: None, // applied below on READABLE attrs (ACL-safe)
-                limit: batch,
+                limit: if one_ordered_batch { max_scan.saturating_sub(scanned).saturating_add(1) } else { batch },
                 cursor: cur.clone(),
                 deadline,
             };
@@ -7076,11 +7080,13 @@ mod tests {
         assert_eq!(seen, expect, "{label}: the pages concatenate to the full ordered readable result");
     }
 
+    type SparseCase = (&'static str, Arc<dyn VerbStore>, Box<dyn Fn() -> usize>);
+
     fn sparse_workload(acl_sparse: bool) {
         let dir = tempfile::tempdir().expect("tempdir");
         let mem = Arc::new(MemStore::new());
         let fs = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
-        let cases: Vec<(&str, Arc<dyn VerbStore>, Box<dyn Fn() -> usize>)> = vec![
+        let cases: Vec<SparseCase> = vec![
             ("mem", mem.clone(), Box::new({
                 let m = mem.clone();
                 move || m.read_calls()

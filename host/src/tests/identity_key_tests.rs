@@ -470,6 +470,7 @@ impl Store for RacedStore {
         self.tick();
         r
     }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let r = self.inner.query(q);
         self.tick();

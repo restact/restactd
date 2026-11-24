@@ -1067,6 +1067,7 @@ fn query_full_prefix_scan(
     use std::ops::Bound;
     let prefix = q.prefix.as_str();
     let mut rows: Vec<QueryRow> = Vec::new();
+    let mut page = (q.limit > 0).then(|| PageSelector::new(q));
     let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
     for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
         if !path.starts_with(prefix) {
@@ -1079,9 +1080,90 @@ fn query_full_prefix_scan(
                 continue;
             }
         }
-        rows.push(QueryRow { path: path.clone(), attrs });
+        let row = QueryRow { path: path.clone(), attrs };
+        match page.as_mut() {
+            Some(sel) => sel.offer(row),
+            None => rows.push(row),
+        }
     }
-    Ok(finish_query(rows, q))
+    match page {
+        Some(sel) => Ok(page_from_sorted(sel.into_sorted(), q)),
+        None => Ok(finish_query(rows, q)),
+    }
+}
+
+/// The first `limit + 1` rows strictly after the cursor in the query's order, kept as the scan goes so a
+/// property-ordered page holds O(limit) rows, not the whole prefix. The sort key ends in the unique
+/// path, so the selection is exactly what `finish_query` sorts, filters and truncates to.
+struct PageSelector<'a> {
+    q: &'a Query,
+    cursor_key: Option<(u8, String, String)>,
+    keep: usize,
+    heap: std::collections::BinaryHeap<SelectedRow>,
+}
+
+struct SelectedRow {
+    key: (u8, String, String),
+    descending: bool,
+    row: QueryRow,
+}
+
+impl SelectedRow {
+    /// Ascending in the query's output order, so the heap's top is the row to drop first.
+    fn output_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let o = cmp_keys(&self.key, &other.key);
+        if self.descending {
+            o.reverse()
+        } else {
+            o
+        }
+    }
+}
+
+impl PartialEq for SelectedRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.output_cmp(other).is_eq()
+    }
+}
+impl Eq for SelectedRow {}
+impl PartialOrd for SelectedRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SelectedRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.output_cmp(other)
+    }
+}
+
+impl<'a> PageSelector<'a> {
+    fn new(q: &'a Query) -> Self {
+        PageSelector {
+            q,
+            cursor_key: q.cursor.as_ref().map(|c| (c.rank, c.order_value.clone(), c.path.clone())),
+            keep: q.limit.saturating_add(1),
+            heap: std::collections::BinaryHeap::new(),
+        }
+    }
+
+    fn offer(&mut self, row: QueryRow) {
+        let key = Cursor::key_of(self.q.order_by.as_deref(), &row.path, &row.attrs);
+        if let Some(cur) = &self.cursor_key {
+            let o = cmp_keys(&key, cur);
+            if if self.q.descending { o.is_ge() } else { o.is_le() } {
+                return;
+            }
+        }
+        self.heap.push(SelectedRow { key, descending: self.q.descending, row });
+        if self.heap.len() > self.keep {
+            self.heap.pop();
+        }
+    }
+
+    fn into_sorted(self) -> Vec<QueryRow> {
+        self.heap.into_sorted_vec().into_iter().map(|s| s.row).collect()
+    }
 }
 
 /// Dispatch a prefix-scoped query over a sorted path `index` to the resuming fast
@@ -2024,6 +2106,14 @@ pub trait Store: Send + Sync {
             rows.push(QueryRow { path, attrs });
         }
         Ok(finish_query(rows, q))
+    }
+
+    /// True when a property-ordered `query` reads the whole prefix on every call whatever its `limit`
+    /// (`MemStore`, `FsStore`: no index over property values; ADR-0077). A caller that re-asks for more
+    /// rows after filtering then asks once for all it can use, since a smaller batch costs the same scan.
+    /// A store whose ordered query is `LIMIT`-bounded keeps the default.
+    fn ordered_query_scans_prefix(&self) -> bool {
+        false
     }
 
     /// The foreign-descendant probe: is any object strictly below `prefix` (no trailing slash) not
@@ -3096,6 +3186,9 @@ impl Store for MemStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        true
     }
     fn object_children(
         &self,
@@ -5035,6 +5128,9 @@ impl Store for FsStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        true
     }
     /// Serves the generation-stamped index, as `query` does; the helper runs on that snapshot with no
     /// lock held, and an unreadable index is an error, not an empty listing.
