@@ -8,7 +8,7 @@
 //! whole when nothing fails, so the seam and the snapshot are known to see a write.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use crate::store::{sha256_hex, Attrs, BlobPin, FsStore, Store};
+use crate::store::{is_batch_rolled_back, is_batch_torn, sha256_hex, Attrs, BlobPin, FsStore, Store};
 
 fn row(v: &str) -> Attrs {
     Attrs::from([("v".to_string(), v.into())])
@@ -220,6 +220,46 @@ fn fsb_a_refused_batch_that_raised_blob_refs_never_leaves_them_lower() {
     let refs_before = fx.s.put_attrs(C, &blob_row("alice", &sha, bytes.len())).map(|()| fx.refs(&sha)).unwrap();
     run_fail_at(&fx, "blob", &[(A, blob_row("alice", &sha, bytes.len())), (B, owned("alice", "new"))], B, &[A, B, C], &["alice"]);
     assert!(fx.refs(&sha) >= refs_before, "the blob's reference count stays at or above its value before the batch");
+}
+
+/// A refused batch whose rollback also fails is a different answer from a rolled-back one: the host cannot
+/// say what is stored, so the fault is typed apart (the engine keeps the unknown-outcome mark for it) and the
+/// owner counts are rebuilt from the rows that are there.
+#[test]
+fn fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault() {
+    for (case, rows) in [("fast", [(A, row("new")), (B, row("new")), (C, row("new"))]), ("slow", [(A, owned("bob", "new")), (B, owned("bob", "new")), (C, owned("bob", "new"))])] {
+        let fx = Fx::new(None);
+        if case == "fast" {
+            seed_plain(&fx);
+        } else {
+            seed_owned(&fx);
+        }
+        fx.arm(C);
+        fx.s.set_fail_undo(true);
+        let e = fx.s.put_attrs_batch(&batch(&rows)).expect_err("the armed key refuses the batch");
+        assert!(is_batch_torn(&e), "{case}: a rollback that failed is the torn fault, got {e}");
+        assert!(!is_batch_rolled_back(&e), "{case}: and not the rolled-back one");
+        if case == "slow" {
+            // The counts follow the rows that are in place, whichever they are.
+            let (alice, bob) = (fx.s.owner_object_count("alice").unwrap(), fx.s.owner_object_count("bob").unwrap());
+            assert_eq!(alice + bob, 3, "{case}: every row is counted once");
+        }
+        // With the fault healed the same batch lands whole: a torn answer does not wedge the store.
+        fx.s.set_fail_undo(false);
+        fx.s.set_fail_state_write_for(None);
+        fx.s.put_attrs_batch(&batch(&rows)).unwrap();
+        assert_eq!(fx.s.get_attrs(C).unwrap(), rows[2].1, "{case}: the retry lands");
+    }
+}
+
+/// The rolled-back fault is what a plain refusal answers, and a batch that lands answers neither.
+#[test]
+fn fsb_a_refused_batch_that_was_put_back_answers_the_rolled_back_fault() {
+    let fx = Fx::new(None);
+    seed_plain(&fx);
+    fx.arm(B);
+    let e = fx.s.put_attrs_batch(&batch(&[(A, row("new")), (B, row("new"))])).expect_err("refused");
+    assert!(is_batch_rolled_back(&e) && !is_batch_torn(&e), "got {e}");
 }
 
 #[test]

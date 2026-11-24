@@ -260,3 +260,35 @@ fn fsb_a_native_verb_with_two_set_at_calls_leaves_both_targets_unchanged_on_a_re
     assert!(matches!(r, Err(InvokeError::Unavailable(_))), "a refused commit fails the native verb with `unavailable`, observed {r:?}");
     assert_eq!((k("natfb/a").as_deref(), k("natfb/z").as_deref()), (Some("v0"), Some("v0")), "neither target moved");
 }
+
+/// What the edge learns from a refused commit (ADR-0161 D21): a batch the store put back whole is a known
+/// failure, so the request is not flagged; one whose rollback also failed may have left rows, so it is.
+#[test]
+fn fsb_a_rolled_back_commit_is_a_known_failure_and_a_failed_rollback_is_not() {
+    use crate::wasm_exec::{InvokeError, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Arc::new(FsStore::open(dir.path()).unwrap());
+    let store: Arc<dyn Store> = fs.clone();
+    for p in ["natfc/a", "natfc/z"] {
+        store.put_attrs(p, &crate::store::Attrs::from([("k".to_string(), "v0".into())])).unwrap();
+    }
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_atomic_invocation(true);
+    let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+        ctx.set_at("natfc/a", "k", "v1")?;
+        ctx.set_at("natfc/z", "k", "v1")?;
+        Ok(b"ok".to_vec())
+    });
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+    spec.granted_data = true;
+    exec.register_native_verb("natfc/{id}:go", spec, handler);
+    let call = || exec.invoke("natfc/{id}:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    fs.set_fail_state_write_for(Some("natfc/z".into()));
+    let (r, unknown) = crate::worker::run_in_request_context(call);
+    assert!(matches!(r, Err(InvokeError::Unavailable(_))), "a refused commit is `unavailable`, observed {r:?}");
+    assert!(!unknown, "the store put the batch back, so the outcome is known");
+    fs.set_fail_undo(true);
+    let (r, unknown) = crate::worker::run_in_request_context(call);
+    assert!(matches!(r, Err(InvokeError::Unavailable(_))), "observed {r:?}");
+    assert!(unknown, "the rollback failed, so the outcome is unknown");
+}

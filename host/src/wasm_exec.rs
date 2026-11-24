@@ -1892,7 +1892,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // write-back erase every other key on the object (review M-int1). Bail instead.
     // A reload, `put_attrs` or lock failure is logged (stderr; worker-stdout is sacred;
     // conditional on `RESTACT_LOG`, which can silence the `TARGET_WASM` line) and returned
-    // as `Unavailable`, so the call never reports success for a write that did not happen.
+    // as `Unavailable`, so the call never reports success for a write that is not known to be in place.
     let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
         let mut failure: Option<InvokeError> = None;
         let locked = commit_locked(ctx, &[key], &mut || {
@@ -2302,8 +2302,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     claim.map_or(Ok(()), Err)
 }
 
-/// The failure a store fault at commit answers (restact#947): the write did not happen, so the
-/// call must not report success. The one place the status is chosen (`unavailable`, 503).
+/// The failure a store fault at commit answers (restact#947): the call must not report success, whether
+/// the write did not happen or its outcome is unknown. The one place the status is chosen (`unavailable`, 503).
 fn commit_store_failure() -> InvokeError {
     InvokeError::Unavailable("the object store failed while committing the invocation's writes".into())
 }
@@ -2370,9 +2370,9 @@ fn log_ancestry_discard(path: &str) {
 /// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
 /// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
 /// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
-/// transaction, but on FsStore a batch that fails part-way can leave earlier keys written
-/// (no journal; recorded in ADR-0046). Lifecycle reactions fire per changed OBJECT after all
-/// locks are released.
+/// transaction, and FsStore puts the rows back when a write fails (ADR-0183); a crash mid-batch
+/// can still leave part of the set on FsStore (no journal; recorded in ADR-0046). Lifecycle
+/// reactions fire per changed OBJECT after all locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
 fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
@@ -2659,9 +2659,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            // The host can't tell what a faulted batch committed, so the outcome is unknown and an edge keeps its
-            // claim (ADR-0161 D21); only a fault raised before any write is a known failure.
-            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) {
+            // A fault raised before any write, or a batch the store put back whole (ADR-0183), is a known
+            // failure. Any other fault (a rollback that failed, a PostgreSQL commit whose answer was lost)
+            // leaves the outcome unknown, so an edge keeps its claim (ADR-0161 D21).
+            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) && !crate::store::is_batch_rolled_back(&e) {
                 crate::request::mark_unknown_outcome();
             }
             return Err(commit_fault("write", &e));
