@@ -106,10 +106,12 @@ WIT_PKG="$(awk '/^package [^ ]+;[ \t]*$/ { sub(/^package /, ""); sub(/;[ \t]*$/,
 # The digest is the sha256 of the `sha256sum *.wit` listing, in C-locale name order, so two releases that share it ship the same package.
 [ -z "$(find "$ROOT/wit" -mindepth 2 -name '*.wit' -print -quit)" ] || die "wit/ has a .wit file below the top level, which the digest does not cover"
 if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi
-WIT_LISTING="$(cd "$ROOT/wit" && "${SHA[@]}" -- *.wit 2>/dev/null)" && [ -n "$WIT_LISTING" ] || die "wit/ has no .wit files to digest"
+# The glob expands under C collation whatever the caller's locale, so the file order is byte order.
+WIT_LISTING="$(cd "$ROOT/wit" && export LC_ALL=C && "${SHA[@]}" -- *.wit 2>/dev/null)" && [ -n "$WIT_LISTING" ] || die "wit/ has no .wit files to digest"
 WIT_DIGEST="$(printf '%s\n' "$WIT_LISTING" | "${SHA[@]}")"
 WIT_DIGEST="${WIT_DIGEST%% *}"
-if [ "$PRE" = 1 ]; then WIT_STATUS="not frozen; this release candidate may still change it."; else WIT_STATUS="frozen from this release."; fi
+[[ "$WIT_DIGEST" =~ ^[0-9a-f]{64}$ ]] || die "the WIT digest could not be computed"
+if [ "$PRE" = 1 ]; then WIT_STATUS="not frozen; it may still change before the final release."; else WIT_STATUS="frozen."; fi
 
 TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin"
 {
