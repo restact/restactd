@@ -12,7 +12,7 @@
 # Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
 # the cases; it defaults to none) and for a global regexp replace with an empty replacement (below).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
-# Eight rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
+# Ten rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
 # Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels;
 # the baseline below holds the layout equal.
 set -euo pipefail
