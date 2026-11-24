@@ -2071,6 +2071,13 @@ pub trait Store: Send + Sync {
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
     /// keyed by id. Backed by `registrations.json` on the durable store.
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()>;
+    /// Record a NEW registration only while its owner holds fewer than `cap` registrations of
+    /// `rec.kind`; `Ok(false)` means the cap is reached and nothing was written. A store shared by
+    /// several nodes decides the count itself in the write's transaction. A single-node store writes
+    /// unconditionally, because the caller's live-registry write lock already serializes creates
+    /// (one server per data directory). No default body: a wrapper that forgot to forward this
+    /// would silently skip the database's check.
+    fn create_registration(&self, rec: &RegistrationRecord, cap: usize) -> io::Result<bool>;
     /// Whether this store, shared by several nodes, decides each outcome itself (see
     /// [`Store::record_registration_outcome`]), because a node's copy of a record can be stale.
     fn decides_outcomes(&self) -> bool {
@@ -2885,6 +2892,9 @@ impl Store for MemStore {
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
         self.registrations.lock_safe().insert(rec.id.clone(), rec.clone());
         Ok(())
+    }
+    fn create_registration(&self, rec: &RegistrationRecord, _cap: usize) -> io::Result<bool> {
+        self.put_registration(rec).map(|()| true)
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let mut v: Vec<RegistrationRecord> =
@@ -4651,6 +4661,9 @@ impl Store for FsStore {
         self.write_regs(&next)?;
         *map = next;
         Ok(())
+    }
+    fn create_registration(&self, rec: &RegistrationRecord, _cap: usize) -> io::Result<bool> {
+        self.put_registration(rec).map(|()| true)
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let mut v: Vec<RegistrationRecord> = self.regs.lock_safe().values().cloned().collect();

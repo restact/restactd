@@ -670,6 +670,10 @@ impl Store for CountingStore {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put_registration(r)
     }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.inner.create_registration(r, cap)
+    }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {
         if self.present_err.load(Ordering::SeqCst) {
