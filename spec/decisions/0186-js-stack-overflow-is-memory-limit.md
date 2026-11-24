@@ -78,6 +78,8 @@ resuming the script.
   about 200 bytes of native stack, so under Wasmtime's 1 MiB the host's trap fires first at about 5,000 levels. The
   answer is still `507` `memory-limit` (the host's out-of-memory mapping), through the runner on larger native
   stacks. Flipping it needs a limit under 80 KiB, which would break ordinary recursion.
+  The source parser behaves the same way at deploy: a 100,000-level nesting reaches the host's trap during
+  validation, which the host answers `422` `invalid-source`, the same as the engine's own `syntax-error`.
 - **D7 — Two upstream tests are restated, not skipped.** quickjs-ng's `api-test` (`async_call_stack_overflow`)
   and `tests/bug904.js` assert a catchable overflow. `examples/js-runner/quickjs/tests/upstream-overrides/` holds
   a patch, applied by `scripts/quickjs-upstream-test.sh` after the series, that asserts the new rule instead (the
