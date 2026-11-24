@@ -1,4 +1,4 @@
-//! The object capability's read tier: `object-data-read` covers `get`, `get-at` and `path`, and
+//! The object capability's read tier: `object-data-read` covers `get` and `get-at`, and
 //! `object-data-access` (read and write) implies it (Objects draft, object data access). This host
 //! always implements writes, so it advertises the two together or neither.
 
@@ -48,18 +48,13 @@ async fn features(st: &Arc<AppState>, tok: &str) -> Vec<String> {
         .collect()
 }
 
-/// Neither token appears without the other.
+/// This host always writes, so it advertises the read token with the access token.
 #[tokio::test(flavor = "multi_thread")]
 async fn read_and_access_are_advertised_together_or_not_at_all() {
     let st = state();
     let f = features(&st, &token("alice")).await;
     assert!(f.iter().any(|t| t == ACCESS), "control: this host advertises {ACCESS}");
     assert!(f.iter().any(|t| t == READ), "{ACCESS} implies {READ}: {f:?}");
-    for (a, b) in [(ACCESS, READ), (READ, ACCESS)] {
-        if f.iter().any(|t| t == a) {
-            assert!(f.iter().any(|t| t == b), "{a} advertised without {b}: {f:?}");
-        }
-    }
 }
 
 /// A verb that requires the read tier deploys and runs; it is not answered `501`.

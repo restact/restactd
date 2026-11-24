@@ -185,7 +185,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "async-operations",
         "data-properties",
         "object-data-access",
-        // The read subset of the object capability (`get`/`get-at`/`path`). The host can always
+        // The read subset of the object capability (`get`/`get-at`). The host can always
         // write, so it advertises this beside `object-data-access`, never alone.
         "object-data-read",
         "object-listing",

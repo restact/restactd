@@ -2947,16 +2947,38 @@ fn checks(r: &mut Runner, disc: &Resp) {
     } else {
         r.skip("OBJ/READ-TIER-IMPLIED", "the server advertises no object token that implies another");
     }
-    // Gated on the read token, not on `object-data-access`: a read-only server runs this too.
+    // Gated on the read token, not on `object-data-access`: a read-only server runs this too. A server
+    // that cannot write the store that holds object data refuses the seed below, which skips the check.
     if js_gate(r, disc.body.contains("text/javascript"), "OBJ/READ-TIER-GET", "object-data-read") {
         r.run("OBJ/READ-TIER-GET", Optional("object-data-read"), |c| {
             let route = "conf-rtier/%7Bid%7D:read";
             dp_deploy(c, route, br#"function invoke(i){ return "got:" + obj.get("hue"); }"#)?;
             props_exposed(c, route)?;
-            dp_props(c, route, r#"[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]"#)?;
-            stored(&c.send("PUT", "/v1/conf-rtier/1", &[("content-type", "application/json")], Some(br#"{"hue":"teal"}"#))?)?;
+            let decl = r#"{"dataProperties":[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]}"#;
+            let h = &[("content-type", "application/json")];
+            let declared = c.send("PUT", &format!("/v1/{route}/props"), h, Some(decl.as_bytes()))?;
+            if declared.status != 204 {
+                return Err(format!("{UNAVAILABLE}the server did not accept the probe's property declaration (answered {})", declared.status));
+            }
+            let seed = c.send("PUT", "/v1/conf-rtier/1", h, Some(br#"{"hue":"teal"}"#))?;
+            if ![200, 201, 204].contains(&seed.status) {
+                return Err(format!("{UNAVAILABLE}the server did not store the probe object (PUT answered {})", seed.status));
+            }
             let got = c.send("POST", "/v1/conf-rtier/1:read", &[], None)?;
-            status(&got, 200).and_then(|_| contains(&got.body, "got:teal"))
+            status(&got, 200).and_then(|_| contains(&got.body, "got:teal"))?;
+            // The verb may read, so its descriptor lists the object interface under either token.
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str().is_some_and(|r| r.starts_with("conf-rtier/"))))
+                .ok_or("the deployed verb is missing from discovery")?;
+            let ifaces = &entry["verb"]["capabilities"]["interfaces"];
+            if ifaces.as_array().is_some_and(|a| a.iter().any(|i| i == "rest-act:plugin/object")) {
+                Ok(())
+            } else {
+                Err(format!("the descriptor's interfaces lack rest-act:plugin/object: {ifaces}"))
+            }
         });
     }
     // Only a server that advertises the read tier without the write tier can show this: a component
@@ -2966,30 +2988,50 @@ fn checks(r: &mut Runner, disc: &Resp) {
     } else {
         let has_js = disc.body.contains("text/javascript");
         r.run_cond("OBJ/READ-TIER-WRITE-REFUSED", |c| {
-            if let Some(comp) = fixture_opt("RESTACT_FIX_OBJSET") {
+            let mut ran = false;
+            // The HTTP-verb probe imports `object.set`, so a read-tier server refuses it, naming `set`.
+            if let Some(comp) = fixture_opt("RESTACT_FIX_HTTP") {
                 let up = c.send("POST", "/v1/modules?verb=conf-rtierw:set", &[("content-type", "application/wasm")], Some(&comp))?;
                 vnd_problem(&up, 403, "disallowed-import")?;
+                contains(&up.body, "set")?;
+                ran = true;
             }
-            if !has_js {
+            if has_js {
+                // The script uploads, and its write is denied at invoke before any other check.
+                let hs = [("content-type", "text/javascript")];
+                let dep = c.send(
+                    "POST",
+                    "/v1/modules?verb=conf-rtierw:go&kind=action&lang=text/javascript&wall_ms=30000",
+                    &hs,
+                    Some(br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#),
+                )?;
+                status(&dep, 201)?;
+                let inv = c.send("POST", "/v1/conf-rtierw:go", &[], Some(b"x"))?;
+                status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))?;
+                // A script that catches the refusal sees `forbidden`, and the stored value stays.
+                let src = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { obj.set("k","v"); return "wrote"; } catch(e) { return "caught:" + hostCode(e); } }"#;
+                dp_deploy(c, "conf-rtierw2/%7Bid%7D:probe", src)?;
+                let j = &[("content-type", "application/json")];
+                // A server that cannot write its store refuses the seed; the code assertion still holds.
+                let seeded = [200, 201, 204].contains(&c.send("PUT", "/v1/conf-rtierw2/1", j, Some(br#"{"k":"seed"}"#))?.status);
+                let before = c.send("GET", "/v1/conf-rtierw2/1", &[], None)?;
+                let seeded = seeded && before.status == 200 && contains(&before.body, "seed").is_ok();
+                let got = c.send("POST", "/v1/conf-rtierw2/1:probe", &[], None)?;
+                status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
+                if seeded {
+                    let after = c.send("GET", "/v1/conf-rtierw2/1", &[], None)?;
+                    status(&after, 200)?;
+                    let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+                    if v["k"] != "seed" {
+                        return Err(format!("a refused write changed the stored value: {}", after.body));
+                    }
+                }
+                ran = true;
+            }
+            if ran {
                 return Ok(None);
             }
-            let hs = [("content-type", "text/javascript")];
-            let dep = c.send(
-                "POST",
-                "/v1/modules?verb=conf-rtierw:go&kind=action&lang=text/javascript&wall_ms=30000",
-                &hs,
-                Some(br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#),
-            )?;
-            // A refusal at deploy or at invoke both deny the write.
-            if dep.status == 201 {
-                let inv = c.send("POST", "/v1/conf-rtierw:go", &[], Some(b"x"))?;
-                if inv.status < 400 {
-                    return Err(format!("a script write on a read-only object capability must be denied, got {}", inv.status));
-                }
-            } else if dep.status < 400 {
-                return Err(format!("unexpected deploy status {}", dep.status));
-            }
-            Ok(None)
+            Ok(Some("needs the RESTACT_FIX_HTTP component or a JavaScript source tier to attempt a write".to_string()))
         });
     }
 

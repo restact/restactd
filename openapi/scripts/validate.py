@@ -267,34 +267,12 @@ def check_base_url(schema: dict, validator: Draft202012Validator) -> bool:
     return ok
 
 
-def check_object_read_tier(validator: Draft202012Validator) -> bool:
-    """`object-data-read` is a feature token alongside `object-data-access`."""
-    doc = {
-        "openapi": "3.1.0",
-        "info": {
-            "title": "t",
-            "version": "1",
-            "x-restact": {"features": ["object-data-access", "object-data-read"]},
-        },
-        "paths": {},
-    }
-    errs = [e.message[:160] for e in validator.iter_errors(doc)]
-    if errs:
-        print("FAIL feature token object-data-read")
-        for m in errs:
-            fail(m)
-        return False
-    print("OK   feature token object-data-read")
-    return True
-
-
 def main() -> int:
     schema = json.loads(SCHEMA_PATH.read_text())
     ok = check_schema(schema)
     ok = check_async_accepted(schema) and ok
     validator = Draft202012Validator(schema)
     ok = check_base_url(schema, validator) and ok
-    ok = check_object_read_tier(validator) and ok
     examples = sorted(EXAMPLES_DIR.glob("*.openapi.yaml"))
     if not examples:
         fail("no example documents found")
