@@ -247,3 +247,68 @@ async fn pg_reg_cap_a_delete_frees_capacity() {
         assert_eq!(held, CAP, "{kind}: the database total is the cap, never more");
     }
 }
+
+/// The create takes the owner's advisory lock before it counts: while a peer holds it, the create waits, and
+/// once the peer commits the row that fills the cap, the create is refused. Without the lock the create would
+/// count at once, see room, and insert beside the peer's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_reg_cap_a_create_waits_on_a_held_owner_lock_and_counts_after_it() {
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        return;
+    };
+    let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let _scope = crate::pg::test_support::scope_for(2, 1);
+    let (a, b) = (node(&url), node(&url));
+    let mut holder = crate::pg::test_support::raw_connect(&url).await.expect("holder connection");
+    for kind in KINDS {
+        let owner = unique(kind);
+        seed(&[&a, &b], &owner, kind, "0");
+        sqlx::query("BEGIN").execute(&mut holder).await.expect("begin");
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || ':' || $3))")
+            .bind(0x7265_6763_i32)
+            .bind(kind)
+            .bind(&owner)
+            .execute(&mut holder)
+            .await
+            .expect("hold the owner's create lock");
+
+        let (sb, ob) = (b.st.clone(), owner.clone());
+        let create_b = tokio::spawn(async move { create(&sb, &ob, kind).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'advisory' AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut holder)
+            .await
+            .expect("probe");
+            if waiting > 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{kind}: the create never waited on the owner's lock");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!create_b.is_finished(), "{kind}: the create answered while the owner's lock was held");
+
+        // The holder's row fills the cap, as a peer's create that committed first would.
+        let rec = json!({
+            "id": format!("t1797-held-{owner}"), "kind": kind, "owner": owner, "target": TARGET,
+            "created_at_unix": 1, "last_fired_unix": 1,
+        });
+        sqlx::query("INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) VALUES ($1, $2, $3, NULL, 1)")
+            .bind(format!("t1797-held-{owner}"))
+            .bind(&rec)
+            .bind(kind)
+            .execute(&mut holder)
+            .await
+            .expect("the peer's row");
+        sqlx::query("COMMIT").execute(&mut holder).await.expect("commit");
+
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(30), create_b).await.expect("the create finishes").expect("task");
+        let held = rows(&a, &owner, kind);
+        cleanup(&a, &owner);
+        assert_quota_refusal(&refused, kind);
+        assert_eq!(held, CAP, "{kind}: the database holds exactly the cap");
+    }
+}
