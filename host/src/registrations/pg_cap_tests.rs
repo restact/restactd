@@ -310,3 +310,106 @@ async fn pg_reg_cap_a_create_waits_on_a_held_owner_lock_and_counts_after_it() {
         assert_eq!(held, CAP, "{kind}: the database holds exactly the cap");
     }
 }
+
+/// Another node's create holds the owner's advisory lock, so this node's create waits inside the store.
+/// The schedule loop and unrelated requests must not wait with it, and the create must still land and
+/// leave the cap intact once the lock frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn pg_reg_snapshot_loops_and_requests_run_while_a_create_waits_on_the_owner_lock() {
+    use sqlx::Connection;
+    const PROBE: std::time::Duration = std::time::Duration::from_secs(3);
+    const FALLBACK: std::time::Duration = std::time::Duration::from_secs(4);
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        return;
+    };
+    let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let _scope = crate::pg::test_support::scope_for(1, 1);
+    let a = node(&url);
+    let mut holder = crate::pg::test_support::raw_connect(&url).await.expect("holder connection");
+    let owner = unique("snap");
+
+    // One schedule first, so the parked create is the one that reaches the cap.
+    let first = create(&a.st, &owner, "schedule").await;
+    assert_eq!(first.0, StatusCode::CREATED, "setup: the first schedule fits: {}", first.2);
+
+    // The holder stands in for another node's create: the same lock class and key expression as
+    // `create_registration` in pg/store.rs (REG_CREATE_LOCK_CLASS), held in an open transaction.
+    sqlx::query("BEGIN").execute(&mut holder).await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || ':' || $3))")
+        .bind(0x7265_6763_i32)
+        .bind("schedule")
+        .bind(&owner)
+        .execute(&mut holder)
+        .await
+        .expect("hold the owner's create lock");
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut holder).await.expect("holder pid");
+
+    let (sa, oa) = (a.st.clone(), owner.clone());
+    let create_a = tokio::spawn(async move { create(&sa, &oa, "schedule").await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'advisory' AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+        .fetch_one(&mut holder)
+        .await
+        .expect("probe");
+        if waiting > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the create never waited on the owner's lock (the intercept did not fire)");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // A reader parked behind the waiting create stops the one runtime worker, and with it every timer, so
+    // a thread ends the hold after FALLBACK instead of letting a red run hang. It uses its own connection
+    // (the failure path only) and kills the holder's backend, which frees the lock.
+    let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
+    let fallback = {
+        let url = url.clone();
+        std::thread::spawn(move || {
+            if cancelled.recv_timeout(FALLBACK) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return false;
+            }
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("fallback runtime");
+            rt.block_on(async {
+                let mut c = sqlx::PgConnection::connect(&url).await.expect("fallback connection");
+                sqlx::query("SELECT pg_terminate_backend($1)").bind(holder_pid).execute(&mut c).await.expect("terminate the holder");
+            });
+            true
+        })
+    };
+
+    let sa = a.st.clone();
+    let (swept, sweep_took) = timed(async move { super::fire_due_schedules(&sa, 0).await as i64 }).await;
+    let (sa, ow) = (a.st.clone(), owner.clone());
+    let (health, health_took) = timed(async move { send(&sa, Method::GET, "/healthz", &ow, "").await.0.as_u16() as i64 }).await;
+    let still_waiting = !create_a.is_finished();
+
+    let _ = cancel.send(());
+    let fell_back = fallback.join().expect("fallback thread");
+    if !fell_back {
+        sqlx::query("ROLLBACK").execute(&mut holder).await.expect("release the owner's lock");
+    }
+    let created = tokio::time::timeout(std::time::Duration::from_secs(30), create_a).await.expect("the create finishes after the lock frees").expect("task");
+    let over = create(&a.st, &owner, "schedule").await;
+    let held = rows(&a, &owner, "schedule");
+    cleanup(&a, &owner);
+
+    assert!(sweep_took < PROBE, "the schedule sweep took {sweep_took:?} while a create waited on the owner's advisory lock (it waited for the create's store write)");
+    assert!(health_took < PROBE, "GET /healthz took {health_took:?} while a create waited on the owner's advisory lock");
+    assert!(!fell_back && still_waiting, "the create was not waiting when the probes finished (fell back: {fell_back})");
+    assert_eq!(swept, 0, "nothing was due");
+    assert_eq!(health, 200, "/healthz answers 200");
+    assert_eq!(created.0, StatusCode::CREATED, "the create lands once the lock frees: {}", created.2);
+    assert_quota_refusal(&over, "schedule");
+    assert_eq!(held, CAP, "the database holds exactly the cap");
+}
+
+/// Runs `fut` as its own task and reports how long it took.
+async fn timed<T: Send + 'static>(fut: impl std::future::Future<Output = T> + Send + 'static) -> (T, std::time::Duration) {
+    let t = std::time::Instant::now();
+    let out = tokio::spawn(fut).await.expect("probe task");
+    (out, t.elapsed())
+}
