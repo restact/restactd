@@ -80,7 +80,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.
   `RESTACT_WORKER_PHASE_TIMING` (`phase_timing.rs`) makes the parent and each worker write one `restact-phase` line to
-  stderr per start-up phase, for `scripts/bench-isolation.sh`; it is off by default and never writes to stdout.
+  stderr per phase of an isolated call, for `scripts/bench-isolation.sh`; it is off by default and never writes to stdout.
 
   **A worker's confinement** (ADR-0177, `confine.rs`, `confine/socket_filter.rs`) is decided once at boot and handed
   to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
