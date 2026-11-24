@@ -518,6 +518,7 @@ impl Store for RacedStore {
     fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(rec) }
+    fn create_registration(&self, rec: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(rec, cap) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }

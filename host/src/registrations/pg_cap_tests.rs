@@ -123,7 +123,8 @@ fn rows(n: &Node, owner: &str, kind: &str) -> usize {
 
 /// Writes a record behind both nodes' backs and loads it into each live registry, as a reload would.
 fn seed(nodes: &[&Node], owner: &str, kind: &str, tag: &str) -> String {
-    let id = format!("t1797-{kind}-{tag}");
+    // Per owner, so cells running at once on one database never overwrite each other's seeded rows.
+    let id = format!("t1797-{owner}-{tag}");
     let rec = RegistrationRecord {
         id: id.clone(),
         kind: kind.to_string(),

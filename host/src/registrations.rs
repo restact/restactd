@@ -719,6 +719,8 @@ async fn create_registration(
     // count and the insert atomic, so concurrent creates cannot both pass at cap minus one. A create already
     // at its cap is refused under the read lock, so a flood of refusals never queues a writer ahead of
     // other tenants' readers. The lock order is the delete's and the claim's (live, then the store's own).
+    // The live count only covers this node: on a store shared by several nodes the database decides the
+    // cap in the write's own transaction, so a peer this node has not heard from cannot be exceeded.
     let (st, r, noun_s) = (state.clone(), rec.clone(), noun.to_string());
     let done = crate::invoke::run_store_blocking(move || -> Result<bool, std::io::Error> {
         let _slot = write_slot;
@@ -732,7 +734,9 @@ async fn create_registration(
         if owned(&live) >= cap {
             return Ok(false);
         }
-        st.regs.store.put_registration(&r)?;
+        if !st.regs.store.create_registration(&r, cap)? {
+            return Ok(false);
+        }
         live.insert(r.id.clone(), r.clone());
         drop(live);
         // Tell peer nodes to reload their live registry (ADR-0050); no-op single-node, so the
