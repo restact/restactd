@@ -288,7 +288,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // broken request: refusing it here ends the worker without a reply, where skipping it would run the verb
         // with no way to load anything.
         match (&req.artifact_key_b64, req.artifact_answer_cap) {
-            (None, 0) => {}
+            (None, 0) => {
+                // Nothing to ask, but the commit notice (ADR-0183) and the reply still go through the channel.
+                frames::open_stdio_channel(0);
+            }
             (Some(k), cap) if cap > 0 => {
                 let raw = zeroize::Zeroizing::new(process_exec::unb64(k.as_str()));
                 if raw.len() != 32 {

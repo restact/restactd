@@ -469,6 +469,17 @@ fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
     (timeout_ms / 20).clamp(100, 1_000).min(timeout_ms / 2)
 }
 
+/// A worker killed at its capped deadline after it announced a write: the batch may be torn on a filesystem
+/// store (ADR-0183), so the operator hears of it. Silent when no notice arrived.
+fn log_commit_overrun(kill_at: &crate::frames::ExchangeDeadline) {
+    if kill_at.commit_noticed() {
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_WORKER,
+            "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown"
+        );
+    }
+}
+
 /// The worker's wasm deadline as unix-epoch milliseconds, measured from now.
 fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
     let now = std::time::SystemTime::now()
@@ -1290,7 +1301,9 @@ impl ProcessExecutor {
         };
         // The shas this exchange has asked for: a repeat is a reload, whatever the worker says.
         let mut asked = std::collections::HashSet::new();
-        let exchange = crate::frames::serve_exchange(stdout, stdin, deadline_at, &limits, |q| match q.kind {
+        // A `commit` notice from the worker moves the kill later, within a cap (ADR-0183); every kill below reads it.
+        let kill_at = crate::frames::ExchangeDeadline::with_commit_grace(deadline_at, crate::frames::COMMIT_GRACE, crate::frames::COMMIT_GRACE_CAP);
+        let exchange = crate::frames::serve_exchange(stdout, stdin, kill_at.clone(), &limits, |q| match q.kind {
             crate::frames::QueryKind::Artifact => self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at),
             crate::frames::QueryKind::Pairwise => crate::frames::Answer::Err { id: q.id, code: "internal".to_string() },
         });
@@ -1309,7 +1322,7 @@ impl ProcessExecutor {
                             exit_status = Some(status);
                             break;
                         }
-                        Ok(None) if Instant::now() >= deadline_at => {
+                        Ok(None) if Instant::now() >= kill_at.at() => {
                             let _ = child.kill();
                             let _ = child.wait();
                             timed_out = true;
@@ -1339,10 +1352,13 @@ impl ProcessExecutor {
                             exit_status = Some(status);
                             break;
                         }
-                        Ok(None) if !eof || Instant::now() >= deadline_at => {
+                        Ok(None) if !eof || Instant::now() >= kill_at.at() => {
                             cut_at_deadline = eof;
                             let _ = child.kill();
                             let _ = child.wait();
+                            if eof {
+                                log_commit_overrun(&kill_at);
+                            }
                             break;
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
@@ -1357,6 +1373,9 @@ impl ProcessExecutor {
                 // could observe depends on it.
                 reap.fire();
                 crate::request::mark_unknown_outcome();
+                if matches!(e, ExchangeError::Deadline) {
+                    log_commit_overrun(&kill_at);
+                }
                 return match e {
                     ExchangeError::Deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
                     _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
@@ -1389,6 +1408,7 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
+            log_commit_overrun(&kill_at);
             crate::request::mark_unknown_outcome();
             return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }

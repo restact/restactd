@@ -16,7 +16,7 @@ use crate::frames::{
     QueryBudget, QueryKind, ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
 };
 
-const ALL_TYPES: [FrameType; 4] = [FrameType::Request, FrameType::Query, FrameType::Answer, FrameType::Reply];
+const ALL_TYPES: [FrameType; 5] = [FrameType::Request, FrameType::Query, FrameType::Answer, FrameType::Reply, FrameType::Commit];
 
 fn cap(n: usize) -> impl Fn(FrameType) -> usize {
     move |_| n
@@ -140,10 +140,10 @@ fn frame_round_trips_every_type() {
 fn type_bytes_are_the_agreed_wire_values() {
     assert_eq!(
         ALL_TYPES.map(|t| t.byte()),
-        [0, 1, 2, 3],
-        "request 0, query 1, answer 2, reply 3"
+        [0, 1, 2, 3, 4],
+        "request 0, query 1, answer 2, reply 3, commit 4"
     );
-    assert_eq!(FrameType::from_byte(4), None);
+    assert_eq!(FrameType::from_byte(5), None);
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn the_cap_is_chosen_per_frame_type() {
 
 #[test]
 fn unknown_type_byte_is_an_error() {
-    for b in [4u8, 5, 0x7f, 0xff] {
+    for b in [5u8, 6, 0x7f, 0xff] {
         let mut wire = header(1, b);
         wire.truncate(5);
         let err = read_frame(&mut Cursor::new(wire), cap(1024)).unwrap_err();
@@ -1211,4 +1211,69 @@ fn an_answer_exactly_at_the_cap_is_taken() {
     assert!(ch.ask(QueryKind::Artifact, &sha_body(1)).is_ok(), "an answer of exactly {exact} bytes fits a cap of {exact}");
     let (ch, _) = channel(Parent::Echo, &[7u8; 1000], exact - 1);
     assert!(matches!(ch.ask(QueryKind::Artifact, &sha_body(1)), Err(FrameError::TooLarge { .. })), "one byte over is refused");
+}
+
+// ---- the commit notice (ADR-0183) ----
+
+use crate::frames::{ExchangeDeadline, COMMIT_GRACE, COMMIT_GRACE_CAP};
+
+#[test]
+fn a_commit_notice_moves_the_deadline_to_now_plus_the_grace_and_no_further_than_the_cap() {
+    let start = Instant::now();
+    let at = start + Duration::from_secs(1);
+    let d = ExchangeDeadline::with_commit_grace(at, COMMIT_GRACE, COMMIT_GRACE_CAP);
+    assert!(!d.commit_noticed());
+    d.commit_notice(start);
+    assert!(d.commit_noticed());
+    assert_eq!(d.at(), start + COMMIT_GRACE, "now + grace is later than the original, so it wins");
+    // A late notice reaches only the cap; a repeat of an earlier one never moves it back.
+    d.commit_notice(start + Duration::from_secs(4));
+    assert_eq!(d.at(), start + Duration::from_secs(4) + COMMIT_GRACE);
+    d.commit_notice(start + Duration::from_secs(8));
+    assert_eq!(d.at(), at + COMMIT_GRACE_CAP, "capped at the original plus the cap");
+    d.commit_notice(start + Duration::from_secs(9));
+    assert_eq!(d.at(), at + COMMIT_GRACE_CAP);
+    // At or past the deadline a notice moves nothing.
+    let d = ExchangeDeadline::with_commit_grace(at, COMMIT_GRACE, COMMIT_GRACE_CAP);
+    d.commit_notice(at);
+    assert_eq!(d.at(), at);
+}
+
+#[test]
+fn a_plain_deadline_takes_a_commit_notice_without_moving() {
+    let at = Instant::now() + Duration::from_secs(1);
+    let d = ExchangeDeadline::from(at);
+    d.commit_notice(Instant::now());
+    assert_eq!(d.at(), at);
+}
+
+#[test]
+fn a_commit_notice_keeps_the_exchange_open_past_the_original_deadline() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    let d = ExchangeDeadline::with_commit_grace(Instant::now() + Duration::from_millis(300), COMMIT_GRACE, COMMIT_GRACE_CAP);
+    let seen = d.clone();
+    let reply = std::thread::spawn(move || {
+        write_frame(&mut w, FrameType::Commit, b"").unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        write_frame(&mut w, FrameType::Reply, b"late").unwrap();
+        w
+    });
+    let out = bounded(move || serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent")));
+    assert_eq!(out.unwrap(), b"late", "the reply after the original deadline is read");
+    assert!(seen.commit_noticed());
+    drop(reply.join().unwrap());
+}
+
+#[test]
+fn a_commit_notice_with_a_payload_is_refused_from_its_header() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    write_frame(&mut w, FrameType::Commit, b"x").unwrap();
+    let out = bounded(move || {
+        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!());
+        drop(w);
+        res
+    });
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::TooLarge { ty: FrameType::Commit, .. }))), "{out:?}");
 }

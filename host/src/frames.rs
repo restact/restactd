@@ -5,13 +5,13 @@
 //! Both directions are bounded before anything is allocated, and one deadline covers the whole exchange.
 //!
 //! Wire: `u32` big-endian length (counting the type byte and the payload), a type byte, the payload.
-//! Worker to parent carries `query` and `reply`; parent to worker carries `request` and `answer`.
+//! Worker to parent carries `query`, `commit` and `reply`; parent to worker carries `request` and `answer`.
 
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -28,12 +28,21 @@ pub(crate) const ARTIFACT_QUERY_CAP: usize = 256;
 /// A frame's payload is read in steps of this size, so the buffer tracks the bytes that arrived.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// How far a `commit` notice moves the kill deadline past its arrival (ADR-0183): long enough for a slow disk to
+/// finish a batch, short enough that a worker which never finishes is still killed. Not configurable.
+pub(crate) const COMMIT_GRACE: Duration = Duration::from_secs(5);
+/// The kill deadline never moves past the original plus this, however many notices arrive, so a compromised
+/// worker gains at most this much wall clock.
+pub(crate) const COMMIT_GRACE_CAP: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameType {
     Request,
     Query,
     Answer,
     Reply,
+    /// Worker to parent, empty: the worker is about to write its atomic write set (ADR-0183).
+    Commit,
 }
 
 impl FrameType {
@@ -43,6 +52,7 @@ impl FrameType {
             FrameType::Query => 1,
             FrameType::Answer => 2,
             FrameType::Reply => 3,
+            FrameType::Commit => 4,
         }
     }
 
@@ -52,6 +62,7 @@ impl FrameType {
             1 => Some(FrameType::Query),
             2 => Some(FrameType::Answer),
             3 => Some(FrameType::Reply),
+            4 => Some(FrameType::Commit),
             _ => None,
         }
     }
@@ -383,6 +394,59 @@ impl ExchangeLimits {
     }
 }
 
+/// The one deadline that covers an exchange and the worker's kill. A `commit` notice moves it later, within a
+/// cap fixed at construction (ADR-0183); the caller reads the final value after the exchange to time the kill.
+#[derive(Debug, Clone)]
+pub(crate) struct ExchangeDeadline {
+    state: Arc<Mutex<DeadlineState>>,
+}
+
+#[derive(Debug)]
+struct DeadlineState {
+    at: Instant,
+    /// The latest `at` a notice may reach; equal to `at` when the exchange takes no notice.
+    cap: Instant,
+    grace: Duration,
+    notified: bool,
+}
+
+impl ExchangeDeadline {
+    /// A deadline a `commit` notice moves to now plus `grace`, never past `at` plus `max_extra`.
+    pub(crate) fn with_commit_grace(at: Instant, grace: Duration, max_extra: Duration) -> Self {
+        ExchangeDeadline { state: Arc::new(Mutex::new(DeadlineState { at, cap: at + max_extra, grace, notified: false })) }
+    }
+
+    pub(crate) fn at(&self) -> Instant {
+        self.state.lock_safe().at
+    }
+
+    /// Whether a `commit` notice arrived, so a kill at the deadline may have cut a write in progress.
+    pub(crate) fn commit_noticed(&self) -> bool {
+        self.state.lock_safe().notified
+    }
+
+    /// Moves the deadline to `now + grace` when that is later, and no later than the cap. A notice after the
+    /// deadline moves nothing: the exchange has ended by then.
+    pub(crate) fn commit_notice(&self, now: Instant) {
+        let mut st = self.state.lock_safe();
+        st.notified = true;
+        if now >= st.at {
+            return;
+        }
+        let want = (now + st.grace).min(st.cap);
+        if want > st.at {
+            st.at = want;
+        }
+    }
+}
+
+/// A plain deadline: `commit` notices are accepted and move nothing.
+impl From<Instant> for ExchangeDeadline {
+    fn from(at: Instant) -> Self {
+        ExchangeDeadline::with_commit_grace(at, Duration::ZERO, Duration::ZERO)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ExchangeError {
     /// The request deadline passed before the reply, or before a query could be answered or its
@@ -510,7 +574,7 @@ pub(crate) fn answer_query(
 pub(crate) fn serve_exchange<R, W>(
     child_stdout: R,
     child_stdin: W,
-    deadline: Instant,
+    deadline: impl Into<ExchangeDeadline>,
     limits: &ExchangeLimits,
     mut answer: impl FnMut(Query) -> Answer,
 ) -> Result<Vec<u8>, ExchangeError>
@@ -518,13 +582,14 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
+    let deadline: ExchangeDeadline = deadline.into();
     let reply_cap = limits.reply_cap;
-    // Only `query` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the others
-    // from the header, and an empty one is rejected below.
+    // Only `query`, `commit` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the others
+    // from the header (a `commit` carries none), and an empty one is rejected below.
     let worker_cap = move |ty: FrameType| match ty {
         FrameType::Query => QUERY_JSON_CAP,
         FrameType::Reply => reply_cap,
-        FrameType::Request | FrameType::Answer => 0,
+        FrameType::Request | FrameType::Answer | FrameType::Commit => 0,
     };
     let (tx, rx) = sync_channel::<Result<Frame, FrameError>>(1);
     thread::Builder::new()
@@ -533,7 +598,7 @@ where
             let mut out = child_stdout;
             loop {
                 let res = read_frame(&mut out, worker_cap);
-                let more = matches!(&res, Ok(f) if f.ty == FrameType::Query);
+                let more = matches!(&res, Ok(f) if matches!(f.ty, FrameType::Query | FrameType::Commit));
                 if tx.send(res).is_err() || !more {
                     break;
                 }
@@ -544,7 +609,8 @@ where
     let mut budget = QueryBudget::new();
     let mut writer = LazyWriter { idle: Some(child_stdin), running: None };
     loop {
-        let frame = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let at = deadline.at();
+        let frame = match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
             Ok(Ok(f)) => f,
             Ok(Err(e)) => return Err(ExchangeError::Frame(e)),
             Err(RecvTimeoutError::Timeout) => return Err(ExchangeError::Deadline),
@@ -555,10 +621,15 @@ where
             FrameType::Request | FrameType::Answer => {
                 return Err(ExchangeError::Violation("worker sent a parent-only frame type"));
             }
+            FrameType::Commit => {
+                deadline.commit_notice(Instant::now());
+                continue;
+            }
             FrameType::Query => {}
         }
-        let encoded = answer_query(&frame.payload, &mut budget, deadline, limits, &mut answer)?;
-        writer.send(encoded, deadline)?;
+        let at = deadline.at();
+        let encoded = answer_query(&frame.payload, &mut budget, at, limits, &mut answer)?;
+        writer.send(encoded, at)?;
     }
 }
 
@@ -604,6 +675,11 @@ impl<R: Read, W: Write> AskChannel<R, W> {
         Ok(answer)
     }
 
+    /// Tells the parent a write set is about to be written (ADR-0183), through the handle the queries use.
+    pub(crate) fn commit_notice(&self) -> Result<(), FrameError> {
+        write_frame(&mut self.io.lock_safe().writer, FrameType::Commit, &[])
+    }
+
     /// Writes the one reply through the same handle the queries use.
     pub(crate) fn reply(&self, payload: &[u8]) -> Result<(), FrameError> {
         write_frame(&mut self.io.lock_safe().writer, FrameType::Reply, payload)
@@ -614,7 +690,8 @@ type StdioChannel = AskChannel<io::Stdin, io::Stdout>;
 
 static STDIO_CHANNEL: OnceLock<StdioChannel> = OnceLock::new();
 
-/// Opens the worker's channel over its stdin and stdout, once; called after the request frame is read.
+/// Opens the worker's channel over its stdin and stdout, once; called after the request frame is read. A zero cap
+/// means no answer is expected (nothing asks), but the channel still carries the worker's notices and its reply.
 pub(crate) fn open_stdio_channel(answer_cap: usize) -> &'static StdioChannel {
     STDIO_CHANNEL.get_or_init(|| AskChannel::new(io::stdin(), io::stdout(), answer_cap))
 }
@@ -629,5 +706,15 @@ pub(crate) fn write_reply(payload: &[u8]) -> Result<(), FrameError> {
     match STDIO_CHANNEL.get() {
         Some(ch) => ch.reply(payload),
         None => write_frame(&mut io::stdout(), FrameType::Reply, payload),
+    }
+}
+
+/// A worker's `commit` notice, just before its atomic batch is written (ADR-0183): it moves the parent's kill
+/// deadline so the batch is not cut half written. Only host code calls it, and only in a worker (the channel is
+/// open only there); a notice that cannot be sent is an error the caller answers before it writes.
+pub(crate) fn notify_commit() -> Result<(), FrameError> {
+    match STDIO_CHANNEL.get() {
+        Some(ch) => ch.commit_notice(),
+        None => Ok(()),
     }
 }
