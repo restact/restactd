@@ -154,6 +154,13 @@
     "label": "Use restactd from AI agents"
   },
   {
+    "src": "docs/guides/agent-walkthrough.md",
+    "slug": "guides/agent-walkthrough",
+    "group": "Guides",
+    "order": 115,
+    "label": "Walkthrough: an agent and an object"
+  },
+  {
     "src": "docs/building-applications.md",
     "slug": "guides/embedding",
     "group": "Guides",
