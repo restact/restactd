@@ -161,6 +161,13 @@
     "label": "Walkthrough: an agent and an object"
   },
   {
+    "src": "docs/guides/caller-walkthrough.md",
+    "slug": "guides/caller-walkthrough",
+    "group": "Guides",
+    "order": 116,
+    "label": "Walkthrough: one verb, two callers"
+  },
+  {
     "src": "docs/building-applications.md",
     "slug": "guides/embedding",
     "group": "Guides",

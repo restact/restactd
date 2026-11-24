@@ -194,7 +194,11 @@ pub(crate) mod fault_store_tests;
 #[cfg(test)]
 pub(crate) mod fenced_record_tests;
 #[cfg(test)]
+pub(crate) mod registry_restore_work_tests;
+#[cfg(test)]
 pub(crate) mod blocking_offload_tests;
+#[cfg(test)]
+pub(crate) mod idem_runtime_thread_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -207,6 +211,13 @@ pub(crate) mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 pub(crate) mod dropped_write_tests;
+// restactd#1793: a refused batch on the filesystem store leaves none of its rows behind.
+#[cfg(test)]
+pub(crate) mod fs_batch_rollback_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_isolation_tests;
 // restactd#1793: an isolated worker is never killed part-way through its commit.
 #[cfg(test)]
 pub(crate) mod fs_batch_commit_grace_tests;
