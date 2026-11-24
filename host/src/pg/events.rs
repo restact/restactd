@@ -2282,7 +2282,7 @@ mod tests {
         let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
         let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
         let regs = Arc::new(crate::registrations::RegState::new(store, true, 1, 1000, 1000, 0));
-        regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
+        regs.test_insert(rec.clone());
         crate::tests::http_tests::with_regs(st, regs)
     }
 
@@ -2312,7 +2312,7 @@ mod tests {
             let row = outcome_row(&mut c, "s1002c").await;
             assert_eq!((row.0.as_deref(), row.2), (Some("ok"), 0), "the ok after the peer's error was lost: {row:?}");
             assert_eq!(row.1.as_deref(), Some("trap"), "an ok keeps the last error");
-            let live = sb.regs.live.read().unwrap().get("s1002c").cloned().expect("live");
+            let live = sb.regs.snapshot().get("s1002c").cloned().expect("live");
             assert_eq!(live.outcome.last.as_deref(), Some("ok"), "the node's copy caught up with the row");
             // Write on change still holds across nodes: an ok over a stored ok is not written.
             let before: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'").fetch_one(&mut c).await.expect("at");
@@ -3013,7 +3013,7 @@ mod tests {
             let rec = sub_rec(id, topic);
             pg.store.put_registration(&rec).expect("put");
             let regs = Arc::new(crate::registrations::RegState::new(pg.store.clone(), true, 1, 1000, 1000, 0));
-            regs.live.write().unwrap().insert(rec.id.clone(), rec);
+            regs.test_insert(rec);
             st = crate::tests::http_tests::with_regs(st, regs);
         }
         assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
