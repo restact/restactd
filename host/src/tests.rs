@@ -195,6 +195,8 @@ pub(crate) mod fault_store_tests;
 pub(crate) mod fenced_record_tests;
 #[cfg(test)]
 pub(crate) mod blocking_offload_tests;
+#[cfg(test)]
+pub(crate) mod idem_runtime_thread_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;

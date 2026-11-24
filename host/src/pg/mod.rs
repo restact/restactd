@@ -34,6 +34,8 @@ macro_rules! log_head_sql {
 #[cfg(test)]
 mod blob_gc_tests;
 #[cfg(test)]
+mod rt_claim_tests;
+#[cfg(test)]
 mod blob_bounded_tests;
 mod coordinator;
 mod events;
