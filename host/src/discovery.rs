@@ -185,6 +185,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "async-operations",
         "data-properties",
         "object-data-access",
+        // The read subset of the object capability (`get`/`get-at`). The host can always
+        // write, so it advertises this beside `object-data-access`, never alone.
+        "object-data-read",
         "object-listing",
         // Object-collection query: `filter=`/`read_mask=` on `GET /v1` (ADR-0038).
         "object-query",
