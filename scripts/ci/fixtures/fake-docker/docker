@@ -14,6 +14,9 @@
 #                       (what RESTACT_DATABASE_URL does; default ignore; refuse-nohint is the refusal
 #                       without the pointer to the -full image or the restactd-full tarball)
 #   FAKE_NO_IMAGE       1 : `image inspect` fails
+#   FAKE_REFUSE_UNAUTH  1 : a container with no RESTACT_JWT_SECRET exits even with RESTACT_ALLOW_UNAUTHENTICATED_BIND=1
+# A container with no RESTACT_JWT_SECRET models an open host: it refuses to start without
+# RESTACT_ALLOW_UNAUTHENTICATED_BIND=1, and once running it takes anonymous writes.
 S="${FAKE_DOCKER_STATE:?FAKE_DOCKER_STATE is not set}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$S/vol" "$S/c"
@@ -30,6 +33,7 @@ boot_log() { # boot_log ISOLATION(0|1)
     echo "restactd starting"
     [ "${FAKE_LAYOUT:-checkout}" = installed ] && echo "layout: installed (/usr/local)"
     [ "$1" = 1 ] && echo "isolation: per-request worker process"
+    [ "$1" = 1 ] && echo "worker confinement: landlock abi 6, seccomp socket filter (RESTACT_WORKER_CONFINEMENT=required)"
     echo "compile cache: /home/nonroot/.cache/restactd"
     [ "${FAKE_DOCS:-1}" = 1 ] && echo "bootstrapped docs (docs:renderHTML)"
     echo "listening on 0.0.0.0:8080"
@@ -68,9 +72,11 @@ case "$sub" in
     [ $# -ge 1 ] || unsupported run "no image"
     shift   # the image
     if [ "${1:-}" = --version ]; then echo "${FAKE_VERSION_LINE:-restactd 0.0.0 commit=dev}"; exit 0; fi
-    iso=0; db=0
+    iso=0; db=0; secret=0; allow=0
     for e in "${envs[@]:-}"; do
       [ "$e" = RESTACT_ISOLATION=process ] && iso=1
+      [ "$e" = RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ] && allow=1
+      case "$e" in RESTACT_JWT_SECRET=*) secret=1 ;; esac
       case "$e" in RESTACT_DATABASE_URL=*) db=1 ;; esac
     done
     mode="${FAKE_DB:-ignore}"
@@ -85,9 +91,13 @@ case "$sub" in
     [ "$detach" = 1 ] || unsupported run "foreground without --version or a database url"
     [ -n "$name" ] && [ -n "$port" ] && [ -n "$vol" ] || unsupported run "needs --name, -p and -v"
     mkdir -p "$S/c/$name" "$S/vol/$vol"
+    if [ "$secret" = 0 ] && { [ "$allow" = 0 ] || [ "${FAKE_REFUSE_UNAUTH:-}" = 1 ]; }; then
+      echo 'fatal: refusing to bind 0.0.0.0:8080 with no authentication configured' > "$S/c/$name/log"
+      echo exited > "$S/c/$name/state"; echo 1 > "$S/c/$name/exit"; echo "fakeid-$name"; exit 0
+    fi
     boot_log "$iso" > "$S/c/$name/log"
     echo running > "$S/c/$name/state"
-    nohup python3 -I "$HERE/fake-restactd.py" "$port" "$S/vol/$vol" "${FAKE_TIERS:-both}" >/dev/null 2>&1 &
+    nohup python3 -I "$HERE/fake-restactd.py" "$port" "$S/vol/$vol" "${FAKE_TIERS:-both}" "$([ "$secret" = 0 ] && echo open || echo auth)" >/dev/null 2>&1 &
     echo $! > "$S/c/$name/pid"
     for _ in $(seq 1 60); do curl -s -o /dev/null "http://127.0.0.1:$port/healthz" && break; sleep 0.1; done
     echo "fakeid-$name" ;;

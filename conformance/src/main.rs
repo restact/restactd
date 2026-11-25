@@ -41,6 +41,24 @@ enum Outcome {
     Warn(String),
 }
 
+/// What a passing check closure returns: nothing, or a note (the outcome the server gave, or a leg that did not run).
+trait Passed {
+    fn note(self) -> Option<String>;
+}
+impl Passed for () {
+    fn note(self) -> Option<String> {
+        None
+    }
+}
+/// A pass with a note. A newtype, so a `run_cond` closure (whose `Some` is a skip) cannot
+/// be passed to `run` and turn into a pass.
+struct Note(String);
+impl Passed for Note {
+    fn note(self) -> Option<String> {
+        Some(self.0)
+    }
+}
+
 struct Record {
     id: String,
     /// `<document> §<section>`, from the check-to-document table.
@@ -48,11 +66,13 @@ struct Record {
     outcome: Outcome,
     /// Wall time of the check closure, in milliseconds (0 for a check that did not run).
     ms: u128,
+    /// A passing check's note: which of several allowed outcomes the server gave, or a leg it did not run; shown on the PASS line.
+    note: Option<String>,
 }
 
 impl Record {
     fn new(id: &str, outcome: Outcome) -> Record {
-        Record { id: id.to_string(), label: check_label(id), outcome, ms: 0 }
+        Record { id: id.to_string(), label: check_label(id), outcome, ms: 0, note: None }
     }
 }
 
@@ -107,14 +127,17 @@ impl Runner {
         self.records.push(rec);
     }
 
-    fn run(&mut self, id: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<(), String>) {
+    /// A check returns `Ok(Note(..))` to pass with a note: which allowed outcome the server gave, or a leg that did not run.
+    fn run<T: Passed>(&mut self, id: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<T, String>) {
         if !self.selected(id) {
             return;
         }
         let started = std::time::Instant::now();
+        let mut note = None;
+        let mut pass = |r: Result<T, String>| -> Result<(), String> { r.map(|n| note = n.note()) };
         let outcome = match level {
             Level::Optional(tok) if skips_for_token(self.profile, tok, &self.features) => {
-                // T6: `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
+                // `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
                 // harness REQUIRES is not advertised" from a SKIP into a FAIL, so a
                 // case written ahead of its implementation cannot pass by skipping.
                 if require_features().iter().any(|t| t == tok) {
@@ -123,17 +146,18 @@ impl Runner {
                     Outcome::Skip(format!("feature '{tok}' not advertised"))
                 }
             }
-            Level::Should => match f(&self.c) {
+            Level::Should => match pass(f(&self.c)) {
                 Ok(()) => Outcome::Pass,
                 Err(e) => Self::unavailable(&e).map_or(Outcome::Warn(e), Outcome::Skip),
             },
-            _ => match f(&self.c) {
+            _ => match pass(f(&self.c)) {
                 Ok(()) => Outcome::Pass,
                 Err(e) => Self::failed(e),
             },
         };
         let mut rec = Record::new(id, outcome);
         rec.ms = started.elapsed().as_millis();
+        rec.note = note;
         self.records.push(rec);
     }
 
@@ -260,6 +284,27 @@ fn identity_consistency(f: &HashSet<String>) -> Result<(), String> {
     }
     if f.contains("prop-matchers") && f.contains("object-data-access") && !f.contains("identity-real") && !f.contains("object-set-subject") {
         return Err("a pairwise server with prop-matchers and object-data-access needs object-set-subject".into());
+    }
+    Ok(())
+}
+
+/// Each pair is (advertised token, token it implies) in the Objects draft's read tier.
+const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
+    ("object-data-access", "object-data-read"),
+    ("object-self-path", "object-data-read"),
+    ("object-binary", "object-data-read"),
+    ("verb-object-query", "object-data-read"),
+    ("object-cas", "object-data-access"),
+    ("object-remove", "object-data-access"),
+    ("object-set-subject", "object-data-access"),
+    ("object-binary-write", "object-data-access"),
+];
+
+fn read_tier_implications(features: &HashSet<String>) -> Result<(), String> {
+    for (token, implied) in READ_TIER_IMPLICATIONS {
+        if features.contains(*token) && !features.contains(*implied) {
+            return Err(format!("{token} is advertised without {implied}"));
+        }
     }
     Ok(())
 }
@@ -1010,7 +1055,15 @@ fn setup(c: &Client) -> Option<String> {
         // Keeps `client::SETUP_ROUTES` (what a skipped setup blocks) in step with this list.
         let route = q.split('&').next().unwrap_or(q);
         debug_assert!(client::is_setup_route(&format!("/v1/{route}")), "{route} missing from SETUP_ROUTES");
-        let r = c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let send = |q: &str| c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let mut q = q.to_string();
+        let mut r = send(&q);
+        // A compute limit is optional, so a server that enforces none refuses the declaration with 501;
+        // the fixture then goes up without it and keeps its wall-clock deadline.
+        if matches!(&r, Ok(resp) if resp.status == 501) && q.contains("&fuel=") {
+            q = q.split('&').filter(|p| !p.starts_with("fuel=")).collect::<Vec<_>>().join("&");
+            r = send(&q);
+        }
         match r {
             Ok(resp) if resp.status == 201 => {}
             Ok(resp) => {
@@ -1085,7 +1138,7 @@ fn setup(c: &Client) -> Option<String> {
         }
     }
     // A short wall-clock + huge fuel verb, so the wall-clock limit (504) fires
-    // before the compute budget (429).
+    // before the compute budget (429). A server with no compute limit gets it without the fuel.
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
     // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
@@ -1144,6 +1197,7 @@ fn main() {
             label: "core §Conformance and Feature Discovery".to_string(),
             outcome: Outcome::Fail(format!("the core requires the feature token '{tok}' and discovery does not advertise it")),
             ms: 0,
+            note: None,
         });
     }
     checks(&mut r, &disc);
@@ -2885,6 +2939,92 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // The read tier of the object capability: the tokens that imply `object-data-read` (reads) or
+    // `object-data-access` (writes) are never advertised without it. A server advertising none of them skips.
+    if READ_TIER_IMPLICATIONS.iter().any(|(t, _)| r.features.contains(*t)) {
+        let f = r.features.clone();
+        r.run("OBJ/READ-TIER-IMPLIED", Must, move |_| read_tier_implications(&f));
+    } else {
+        r.skip("OBJ/READ-TIER-IMPLIED", "the server advertises no object token that implies another");
+    }
+    // Gated on the read token, not on `object-data-access`: a read-only server runs this too. A server
+    // that cannot write the store that holds object data refuses the seed below, which skips the check.
+    if js_gate(r, disc.body.contains("text/javascript"), "OBJ/READ-TIER-GET", "object-data-read") {
+        r.run("OBJ/READ-TIER-GET", Optional("object-data-read"), |c| {
+            let route = "conf-rtier/%7Bid%7D:read";
+            dp_deploy(c, route, br#"function invoke(i){ return "got:" + obj.get("hue"); }"#)?;
+            props_exposed(c, route)?;
+            let decl = r#"{"dataProperties":[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]}"#;
+            let h = &[("content-type", "application/json")];
+            let declared = c.send("PUT", &format!("/v1/{route}/props"), h, Some(decl.as_bytes()))?;
+            if declared.status != 204 {
+                return Err(format!("{UNAVAILABLE}the server did not accept the probe's property declaration (answered {})", declared.status));
+            }
+            let seed = c.send("PUT", "/v1/conf-rtier/1", h, Some(br#"{"hue":"teal"}"#))?;
+            if ![200, 201, 204].contains(&seed.status) {
+                return Err(format!("{UNAVAILABLE}the server did not store the probe object (PUT answered {})", seed.status));
+            }
+            let got = c.send("POST", "/v1/conf-rtier/1:read", &[], None)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "got:teal"))?;
+            // The verb may read, so its descriptor lists the object interface under either token.
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str().is_some_and(|r| r.starts_with("conf-rtier/"))))
+                .ok_or("the deployed verb is missing from discovery")?;
+            let ifaces = &entry["verb"]["capabilities"]["interfaces"];
+            if ifaces.as_array().is_some_and(|a| a.iter().any(|i| i == "rest-act:plugin/object")) {
+                Ok(())
+            } else {
+                Err(format!("the descriptor's interfaces lack rest-act:plugin/object: {ifaces}"))
+            }
+        });
+    }
+    // Only a server that advertises the read tier without the write tier can show this: a script's write
+    // is denied. The upload refusal of a component importing `set` is not checked: it needs a fixture
+    // whose only out-of-tier import is `set`, and none ships.
+    const NO_COMPONENT_FIXTURE: &str = "the upload refusal for a component needs a fixture whose only out-of-tier import is `set`; none ships";
+    if !r.features.contains("object-data-read") || r.features.contains("object-data-access") {
+        r.skip("OBJ/READ-TIER-WRITE-REFUSED", "needs a server that advertises object-data-read without object-data-access");
+    } else if !disc.body.contains("text/javascript") {
+        r.skip("OBJ/READ-TIER-WRITE-REFUSED", &format!("needs a JavaScript source tier to attempt a write; {NO_COMPONENT_FIXTURE}"));
+    } else {
+        r.run("OBJ/READ-TIER-WRITE-REFUSED", Optional("object-data-read"), |c| {
+            // The script uploads, and its write is denied at invoke before any other check.
+            let hs = [("content-type", "text/javascript")];
+            let dep = c.send(
+                "POST",
+                "/v1/modules?verb=conf-rtierw:go&kind=action&lang=text/javascript&wall_ms=30000",
+                &hs,
+                Some(br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#),
+            )?;
+            status(&dep, 201)?;
+            let inv = c.send("POST", "/v1/conf-rtierw:go", &[], Some(b"x"))?;
+            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))?;
+            let mut unchecked = vec![NO_COMPONENT_FIXTURE.to_string()];
+            // A script that catches the refusal sees `forbidden`, and the stored value stays. A server that
+            // cannot write its store refuses the seed, and the probe then has no object to run against.
+            let j = &[("content-type", "application/json")];
+            let seeded = [200, 201, 204].contains(&c.send("PUT", "/v1/conf-rtierw2/1", j, Some(br#"{"k":"seed"}"#))?.status);
+            let src = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { obj.set("k","v"); return "wrote"; } catch(e) { return "caught:" + hostCode(e); } }"#;
+            if seeded {
+                dp_deploy(c, "conf-rtierw2/%7Bid%7D:probe", src)?;
+                let got = c.send("POST", "/v1/conf-rtierw2/1:probe", &[], None)?;
+                status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
+                let after = c.send("GET", "/v1/conf-rtierw2/1", &[], None)?;
+                status(&after, 200)?;
+                let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+                if v["k"] != "seed" {
+                    return Err(format!("a refused write changed the stored value: {}", after.body));
+                }
+            } else {
+                unchecked.push("the caught-error and unchanged-value probe, because the server refused its seed write".to_string());
+            }
+            Ok(Note(format!("not checked: {}", unchecked.join("; "))))
+        });
+    }
+
     // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
     // authored in the JS tier. Gated on object-remove and the JS tier.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVE-01", "object-remove") {
@@ -3150,10 +3290,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Object-binding mode advert. Draft §Object binding. The `object-binding` token names a
     // COUPLED mode (`auto-create` / `strict`): a server in a coupled mode MUST advertise it, an
     // `implicit` server MUST NOT, and the advertised mode MUST be one of the three.
+    // An absent `objectBinding` means `implicit` (the draft's default), so such a server runs the implicit checks.
     let binding_mode = serde_json::from_str::<serde_json::Value>(&disc.body)
         .ok()
         .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(String::from))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "implicit".to_string());
     let binding_token = r.features.contains("object-binding");
     {
         let mode = binding_mode.clone();
@@ -4052,7 +4193,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
                 r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -4332,6 +4473,18 @@ fn httpv_refused(r: &Resp, what: &str) -> Result<(), String> {
     vnd_problem(r, 500, "invalid-verb-response").map_err(|e| format!("{what}: {e}"))
 }
 
+/// A single-value field sent on two field lines: refused with `400` `invalid-input`, or passed on combined as
+/// `one, two` (a Fetch-fronted server cannot see the lines). Returns which outcome the server gave.
+fn repeated_field_outcome(status: u16, code: &str, body: &str) -> Result<&'static str, String> {
+    match status {
+        400 if code == "invalid-input" => Ok("refused 400 invalid-input"),
+        400 => Err(format!("status 400 with restact_code {code:?}, wanted invalid-input")),
+        200..=299 if body == "one, two" => Ok("passed combined as `one, two`"),
+        200..=299 => Err(format!("status {status} read {:?}, wanted the combined `one, two`", truncate(body))),
+        _ => Err(format!("status {status}, wanted 400 invalid-input or a 2xx reading `one, two`; body={}", truncate(body))),
+    }
+}
+
 fn httpv_status(r: &Resp, want: u16, what: &str) -> Result<(), String> {
     status(r, want).map_err(|e| format!("{what}: {e}"))
 }
@@ -4356,10 +4509,10 @@ fn httpv_ceiling(disc: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A ceiling name that is a known single-value field, so a repeated field line is an error (Request access).
-/// A field whose definition admits a list is combined by the server instead, so none is chosen by elimination.
+/// The ceiling's content-type, the one field RFC 9110 fixes as single-value: a repeated line is refused 400, or read
+/// as `one, two` where the platform combined the lines. A scheme-named field is never chosen: verification step 4 refuses it on two lines, not Request access.
 fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
-    const SINGLE: [&str; 5] = ["content-type", "x-hub-signature-256", "stripe-signature", "x-slack-signature", "webhook-signature"];
+    const SINGLE: [&str; 1] = ["content-type"];
     SINGLE.iter().find(|n| ceiling.iter().any(|c| c == *n)).map(|n| n.to_string())
 }
 
@@ -5260,7 +5413,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     });
 
     // Request access: a declared field is read, trimmed, case-insensitively; an undeclared name is an error naming
-    // `request_headers`; a repeated line of a single-value field is a 400.
+    // `request_headers`; a repeated line of a single-value field is refused 400, or read as `one, two` where the platform combined the lines.
     {
         let single = httpv_single_value_name(&ceiling);
         let name = httpv_readable_name(&ceiling, single.as_deref());
@@ -5295,13 +5448,14 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             if m.body != "POST" {
                 return Err(format!("an action's method() is {:?}", m.body));
             }
-            // A single-value field on two lines is refused, never read as one of them. Only a field the ceiling
-            // makes single-value can show it; any other name has said all the rest above.
+            // A single-value field on two lines is refused, or, where the platform combined the lines before the
+            // server saw them, read joined by ", " (Request access, Values). Only a field the ceiling makes
+            // single-value can show it; any other name has said all the rest above.
             if single.as_deref() != Some(n.as_str()) {
-                return Ok(());
+                return Ok(Note("the ceiling holds no single-value field; the two-line leg did not run".to_string()));
             }
-            let twice = httpv_fn(c, "httpv-rq:fn", &read, &[(n.as_str(), "one"), (n.as_str(), "two")])?;
-            vnd_problem(&twice, 400, "invalid-input").map_err(|e| format!("{n} on two field lines: {e}"))
+            let twice = httpv_fn(c, "httpv-rq:fn", &serde_json::json!([{"op": "header", "name": n}]), &[(n.as_str(), "one"), (n.as_str(), "two")])?;
+            repeated_field_outcome(twice.status, &problem_code(&twice), &twice.body).map(|o| Note(format!("{n} on two field lines: {o}")))
         });
     }
 
@@ -5618,6 +5772,59 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     } else {
         for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
             r.skip(id, "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
+        }
+    }
+    // Core "Verbs at Root Scope": with authentication configured, only an operator may define, replace or
+    // roll back a verb at the unbound root or a leading-wildcard route. The caller is alice, an ordinary
+    // credential. A refusal is `403` ahead of any object-binding answer, so a non-operator learns nothing
+    // of the binding mode, and it registers nothing.
+    r.run("AUTHZ/ROOT-SCOPE-DEFINE-403", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        for route in [":confrootd", "%7Bid%7D:confrootd", "%7Bid%7D/x:confrootd"] {
+            let refused = c.send("POST", &format!("/v1/modules?verb={route}&kind=action"), &aw, Some(&demo))?;
+            status(&refused, 403).and_then(|_| contains(&refused.body, "forbidden")).map_err(|e| format!("an ordinary credential defining '{route}': {e}"))?;
+        }
+        // Nothing was defined: the route does not resolve for anyone.
+        status(&c.send("GET", "/v1/:confrootd/meta", &[("authorization", ah.as_str())], None)?, 404)
+    });
+    let code_mgmt = r.features.contains("code-management");
+    let history = r.features.contains("verb-history");
+    match std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|s| !s.is_empty()) {
+        None => r.skip("AUTHZ/ROOT-SCOPE-REPLACE-403", "RESTACT_TOKEN_OPERATOR not set: no existing root verb to replace"),
+        // Opening the verb's write policy needs `code-management`; without it a `403` could be the verb's own
+        // write policy and not the root-scope rule.
+        Some(_) if !code_mgmt => r.skip("AUTHZ/ROOT-SCOPE-REPLACE-403", "needs code-management to open the verb's write policy, so a 403 is the root-scope rule and not the verb's own policy"),
+        Some(op) => {
+            let oh = format!("Bearer {op}");
+            r.run("AUTHZ/ROOT-SCOPE-REPLACE-403", Must, |c| {
+                let demo = fixture("RESTACT_FIX_DEMO")?;
+                let ow = [("authorization", oh.as_str()), ("content-type", "application/wasm")];
+                let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
+                let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+                let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+                // The operator's verb is writable by everyone, so a refusal below is the root-scope rule
+                // and not the verb's own write policy.
+                let dep = c.send("POST", "/v1/modules?verb=:confrootr&kind=action", &ow, Some(&demo))?;
+                if dep.status != 201 {
+                    return Err(format!("{UNAVAILABLE}the operator credential could not define ':confrootr' (got {})", dep.status));
+                }
+                policy_written(&c.send("PUT", "/v1/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?)
+                    .map_err(|e| format!("{UNAVAILABLE}the operator could not open ':confrootr' for writing: {e}"))?;
+                // An ordinary caller's re-deploy through the deployment profile, then `PUT :code`; the rollback
+                // leg runs only where `verb-history` is advertised.
+                let redeploy = c.send("POST", "/v1/modules?verb=:confrootr&kind=action", &aw, Some(&demo))?;
+                status(&redeploy, 403).and_then(|_| contains(&redeploy.body, "forbidden")).map_err(|e| format!("an ordinary credential re-deploying a root verb: {e}"))?;
+                let put = c.send("PUT", "/v1/:confrootr/code", &aw, Some(&demo))?;
+                status(&put, 403).and_then(|_| contains(&put.body, "forbidden")).map_err(|e| format!("an ordinary credential replacing the code of a root verb: {e}"))?;
+                if history {
+                    let target = br#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+                    let back = c.send("POST", "/v1/:confrootr/rollback", &aj, Some(target))?;
+                    status(&back, 403).and_then(|_| contains(&back.body, "forbidden")).map_err(|e| format!("an ordinary credential rolling back a root verb: {e}"))?;
+                }
+                let run = c.send("POST", "/v1/:confrootr", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
+                status(&run, 200).and_then(|_| contains(&run.body, "mine"))
+            });
         }
     }
     // Coupled binding modes: a stranger may not define a verb on an object another principal owns,
@@ -8494,7 +8701,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&get(ah, &format!("/v1/{obj}-by-client"))?, 404)
             });
         }
-        // m-3: mirror `Runner::run`'s T6 rule. A harness that REQUIRES the feature must not
+        // mirror the required-feature rule. A harness that REQUIRES the feature must not
         // let a missing token hide a regression of the reservation behind a SKIP.
         None if require_features().iter().any(|t| t == "delegated-client-actors") => r.fail(
             "AUTHZ/DELEG-CLIENT-SUBJECT", "feature 'delegated-client-actors' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but RESTACT_TOKEN_CLIENT is not set",
@@ -9813,6 +10020,23 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 
 // ---- reporting ------------------------------------------------------------
 
+/// One check's output line: the table row, or the JSON object under `--format json`.
+fn record_line(rec: &Record, text: bool, color: bool, timing: bool) -> String {
+    // (result, SGR colour, reason, the table's decoration of the reason)
+    let (name, sgr, detail, shown) = match &rec.outcome {
+        Outcome::Pass => ("PASS", "32", rec.note.as_ref(), rec.note.as_ref().map_or(String::new(), |n| format!(" ({n})"))),
+        Outcome::Fail(m) => ("FAIL", "31", Some(m), format!(" — {m}")),
+        Outcome::Skip(m) => ("SKIP", "90", Some(m), format!(" ({m})")),
+        Outcome::Warn(m) => ("WARN", "33", Some(m), format!(" — {m}")),
+    };
+    if !text {
+        return serde_json::json!({"id": rec.id, "result": name, "detail": detail}).to_string();
+    }
+    let tag = if color { format!("\x1b[{sgr}m{name}\x1b[0m") } else { name.to_string() };
+    let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
+    format!("  {tag} {:<13} {:<22}{shown}{took}", rec.id, rec.label)
+}
+
 fn report_and_exit(records: &[Record], format: Format) {
     use std::io::IsTerminal as _;
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
@@ -9823,32 +10047,13 @@ fn report_and_exit(records: &[Record], format: Format) {
         println!();
     }
     for rec in records {
-        // (result, SGR colour, reason, the table's decoration of the reason)
-        let (name, sgr, detail, shown) = match &rec.outcome {
-            Outcome::Pass => {
-                pass += 1;
-                ("PASS", "32", None, String::new())
-            }
-            Outcome::Fail(m) => {
-                fail += 1;
-                ("FAIL", "31", Some(m), format!(" — {m}"))
-            }
-            Outcome::Skip(m) => {
-                skip += 1;
-                ("SKIP", "90", Some(m), format!(" ({m})"))
-            }
-            Outcome::Warn(m) => {
-                warn += 1;
-                ("WARN", "33", Some(m), format!(" — {m}"))
-            }
-        };
-        if !text {
-            println!("{}", serde_json::json!({"id": rec.id, "result": name, "detail": detail}));
-            continue;
+        match rec.outcome {
+            Outcome::Pass => pass += 1,
+            Outcome::Fail(_) => fail += 1,
+            Outcome::Skip(_) => skip += 1,
+            Outcome::Warn(_) => warn += 1,
         }
-        let tag = if color { format!("\x1b[{sgr}m{name}\x1b[0m") } else { name.to_string() };
-        let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
-        println!("  {tag} {:<13} {:<22}{shown}{took}", rec.id, rec.label);
+        println!("{}", record_line(rec, text, color, timing));
     }
     if text {
         println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
@@ -10199,7 +10404,30 @@ mod profile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, Resp};
+    use super::{record_line, Outcome, Record, detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, repeated_field_outcome, Resp};
+
+    #[test]
+    fn a_pass_note_shows_in_the_table_and_in_json_detail_and_a_bare_pass_keeps_detail_null() {
+        let mut rec = Record::new("OPT/X-01", Outcome::Pass);
+        rec.label = "doc §s".to_string();
+        assert!(!record_line(&rec, true, false, false).contains('('), "a bare PASS has no suffix");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&record_line(&rec, false, false, false)).unwrap()["detail"], serde_json::Value::Null);
+        rec.note = Some("refused 400".to_string());
+        assert!(record_line(&rec, true, false, false).ends_with(" (refused 400)"));
+        let j: serde_json::Value = serde_json::from_str(&record_line(&rec, false, false, false)).unwrap();
+        assert_eq!((j["result"].as_str(), j["detail"].as_str()), (Some("PASS"), Some("refused 400")));
+    }
+
+    #[test]
+    fn a_field_on_two_lines_is_refused_or_read_combined_and_nothing_else_passes() {
+        let ok = |s, c, b| repeated_field_outcome(s, c, b).map_or_else(|e| format!("ERR {e}"), String::from);
+        assert!(ok(400, "invalid-input", "").starts_with("refused"));
+        assert!(ok(200, "", "one, two").starts_with("passed combined"));
+        assert!(ok(204, "", "one, two").starts_with("passed combined"));
+        for (s, c, b) in [(200, "", "one"), (200, "", "two"), (422, "invalid-input", ""), (200, "", "two, one"), (200, "", " one, two "), (200, "", "one,two"), (200, "", ""), (403, "forbidden", ""), (500, "", "one, two"), (400, "forbidden", ""), (400, "", "")] {
+            assert!(ok(s, c, b).starts_with("ERR"), "{s} {c:?} {b:?}");
+        }
+    }
 
     #[test]
     fn a_leak_scan_passes_over_whole_tokens_only() {
@@ -10317,6 +10545,26 @@ mod tests {
         let mut real = pw.to_vec();
         real.push("identity-real");
         assert!(super::identity_consistency(&set(&real)).is_ok());
+    }
+
+    #[test]
+    fn read_tier_implications_fail_on_the_first_broken_pair() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
+        assert!(super::read_tier_implications(&set(&[])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-read", "object-self-path"])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-access", "object-data-read", "object-cas"])).is_ok());
+        for broken in [
+            &["object-data-access"][..],
+            &["object-self-path"],
+            &["object-binary"],
+            &["verb-object-query"],
+            &["object-data-read", "object-cas"],
+            &["object-data-read", "object-remove"],
+            &["object-data-read", "object-set-subject"],
+            &["object-data-read", "object-binary-write"],
+        ] {
+            assert!(super::read_tier_implications(&set(broken)).is_err(), "{broken:?}");
+        }
     }
 
     #[test]

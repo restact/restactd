@@ -337,12 +337,95 @@ nt --generate
 wantok "generate succeeds when cargo-about reports a licence file from another crate and the crate holds the same text in a nested file"
 grep -E "^host@$T	sharedcrate	" "$R/release/notices/fingerprint.txt" | grep -qE "	$SP=[0-9a-f]{64}$" \
   && ok "the crate's own nested file with the same text is the recorded source" || bad "the crate's own nested file with the same text is the recorded source"
+fresh sl; python3 "$MUT" "$FXD" "$REG" add slicecrate 0.1.0 MIT --text 'SLICE-FIXTURE permission is hereby granted'
+printf 'WHOLE-FILE-FIXTURE preamble\nSLICE-FIXTURE permission is hereby granted\nepilogue\n' > "$REG/slicecrate-0.1.0/LICENSE"
+nt --generate
+wantok "generate succeeds when the text is a slice of a root licence file cargo-about names"
+fresh ps; python3 "$MUT" "$FXD" "$REG" add partcrate 0.1.0 MIT --srcpath src/README.md --text 'PART-FIXTURE permission is hereby granted'
+printf 'PART-FIXTURE readme preamble\nPART-FIXTURE permission is hereby granted\nmore readme\n' > "$REG/partcrate-0.1.0/src/README.md"
+nt --generate
+wantok "generate succeeds when the text is a slice of an uncovered in-crate file cargo-about names"
+grep -E "^host@$T	partcrate	" "$R/release/notices/fingerprint.txt" | grep -qE "	src/README.md=[0-9a-f]{64}$" \
+  && ok "an uncovered in-crate file holding the text as part of it is the recorded source" || bad "an uncovered in-crate file holding the text as part of it is the recorded source"
+fresh dg; python3 "$MUT" "$FXD" "$REG" add dangcrate 0.1.0 MIT --srcpath "$SP" --text 'HEADER-FIXTURE permission is hereby granted'
+ln -s nowhere-at-all "$REG/dangcrate-0.1.0/src/dangling"
+nt --generate
+wantok "generate skips a dangling symlink in a crate while looking for a licence text"
 fresh so; python3 "$MUT" "$FXD" "$REG" add outcrate 0.1.0 MIT --srcpath ../outside/LICENSE --text 'OUTSIDE-FIXTURE'
 nt --generate
 wantfail "generate refuses a crate whose licence text cannot be traced to one of its own files" 'outcrate.*cannot tell'
 fresh ao; python3 "$MUT" "$FXD" "$REG" add ghostcrate 0.1.0 MIT --about-only
 nt --generate
 wantfail "generate refuses a crate the notices would ship but the fingerprint graph lacks" 'ghostcrate.*fingerprint'
+
+# ---- a licence text a crate holds in more than one file ------------------------------------------------------------------
+# cargo-about names one file per distinct text, and which one depends on the directory walk order of the file system, so the
+# fingerprint row must be a function of the crate's files and the text, never of the file cargo-about named.
+DT='DUPTEXT-FIXTURE permission is hereby granted'
+N1=src/lic/a/HEADER.txt
+N2=src/lic/b/HEADER.txt
+named() { # named REGPATH : cargo-about names that registry file as the source of dupcrate's text
+  python3 - "$FXD/about/host.json" "$1" <<'PY'
+import json, sys
+p, rel = sys.argv[1:]
+d = json.load(open(p))
+n = 0
+for lic in d["licenses"]:
+    if any(u["crate"]["name"] == "dupcrate" for u in lic["used_by"]):
+        lic["source_path"] = "@REG@/" + rel
+        n += 1
+assert n == 1, "dupcrate has %d licence items" % n
+open(p, "w").write(json.dumps(d, indent=1, sort_keys=True) + "\n")
+PY
+}
+duprow() { grep -E "^host@$T	dupcrate	" "$R/release/notices/fingerprint.txt" | cut -f5; }
+dupgen() { # dupgen NAME ROOT(yes|no) NAMED : dupcrate holds the text in N1 and (yes) its root LICENSE or (no) N2; then generate
+  fresh "$1"
+  if [ "$2" = yes ]; then
+    python3 "$MUT" "$FXD" "$REG" add dupcrate 0.1.0 MIT --text "$DT"
+    mkdir -p "$REG/dupcrate-0.1.0/$(dirname "$N1")"; printf '%s' "$DT" > "$REG/dupcrate-0.1.0/$N1"
+  else
+    python3 "$MUT" "$FXD" "$REG" add dupcrate 0.1.0 MIT --srcpath "$N1" --text "$DT"
+    mkdir -p "$REG/dupcrate-0.1.0/$(dirname "$N2")"; printf '%s' "$DT" > "$REG/dupcrate-0.1.0/$N2"
+  fi
+  named "$3"
+  nt --generate
+}
+dupgen dr1 yes dupcrate-0.1.0/LICENSE;  wantok "generate succeeds when cargo-about names the root licence file of a crate that repeats the text in a nested file"; RA="$(duprow)"
+dupgen dr2 yes "dupcrate-0.1.0/$N1";    wantok "generate succeeds when cargo-about names the nested copy of a text the root licence file also holds"; RB="$(duprow)"
+dupgen dr3 yes tokio-1.40.0/LICENSE;    wantok "generate succeeds when cargo-about names another crate's file for a text the crate holds at its root and nested"; RC3="$(duprow)"
+[ "$RA" = "-" ] && ok "a text a root licence file holds records no path, however the crate repeats it" || bad "a text a root licence file holds records no path" "row=[$RA]"
+[ "$RB" = "$RA" ] && ok "naming the nested copy of a root-held text gives the same row as naming the root file" || bad "naming the nested copy of a root-held text gives the same row as naming the root file" "root=[$RA] nested=[$RB]"
+[ "$RC3" = "$RA" ] && ok "naming another crate's file for a root-held text gives the same row as naming the root file" || bad "naming another crate's file for a root-held text gives the same row as naming the root file" "root=[$RA] other=[$RC3]"
+dupgen db1 no "dupcrate-0.1.0/$N1";     wantok "generate succeeds when cargo-about names the first of two nested copies"; RD1="$(duprow)"
+dupgen db2 no "dupcrate-0.1.0/$N2";     wantok "generate succeeds when cargo-about names the second of two nested copies"; RD2="$(duprow)"
+dupgen db3 no tokio-1.40.0/LICENSE;     wantok "generate succeeds when cargo-about names another crate's file for a text held in two nested files"; RD3="$(duprow)"
+[ "$RD1" = "$RD2" ] && ok "two nested copies of a text give the same row whichever one cargo-about names" || bad "two nested copies of a text give the same row whichever one cargo-about names" "first=[$RD1] second=[$RD2]"
+[ "$RD1" = "$RD3" ] && ok "two nested copies of a text give the same row when another crate's file is named" || bad "two nested copies of a text give the same row when another crate's file is named" "first=[$RD1] other=[$RD3]"
+case "$RD1" in *"$N1="*"$N2="*|*"$N2="*"$N1="*) ok "two nested copies of a text with no root copy are both recorded, path=sha256 each";;
+  *) bad "two nested copies of a text with no root copy are both recorded" "row=[$RD1]";; esac
+
+# On a mismatch the diffs of the differing files go to stderr before the `notices:` line, capped at VCAP lines in all.
+# On a mismatch the diff of each differing file goes to stderr before the `notices:` line, capped at VCAP lines.
+VCAP=200
+clone vd1; printf 'CHANGED-LINE-FIXTURE\n' >> "$R/release/notices/restactd-runners.txt"; nt --verify
+printf '%s\n' "$ERR" | grep -qE '^--- .*restactd-runners' && printf '%s\n' "$ERR" | grep -qE '^\+\+\+ .*restactd-runners' \
+  && ok "--verify prints unified diff headers naming the differing file" || bad "--verify prints unified diff headers naming the differing file" "stderr=[$(printf '%s' "$ERR" | head -n 3 | tr '\n' '|')]"
+printf '%s\n' "$ERR" | grep -qE '^[-+]CHANGED-LINE-FIXTURE$' && ok "--verify's diff shows the changed line" || bad "--verify's diff shows the changed line"
+dl="$(printf '%s\n' "$ERR" | grep -nE '^\+\+\+ ' | head -n 1 | cut -d: -f1)"; nl="$(printf '%s\n' "$ERR" | grep -nE '^notices: .*differs from a fresh regeneration' | head -n 1 | cut -d: -f1)"
+[ -n "$dl" ] && [ -n "$nl" ] && [ "$dl" -lt "$nl" ] && ok "--verify prints the diff before the 'differs from a fresh regeneration' line" || bad "--verify prints the diff before the 'differs from a fresh regeneration' line" "diff line=[$dl] notices line=[$nl]"
+[ "$RC" -eq 1 ] && ok "--verify still exits 1 on a mismatch" || bad "--verify still exits 1 on a mismatch" "rc=$RC"
+clone vd2; seq 1 5000 | sed 's/^/DIFFERENT-LINE-FIXTURE /' > "$R/release/notices/restactd-runners.txt"; nt --verify
+n="$(printf '%s\n' "$ERR" | wc -l)"
+[ "$n" -le $((VCAP + 20)) ] && ok "--verify caps a long diff (at about $VCAP lines)" || bad "--verify caps a long diff (at about $VCAP lines)" "stderr has $n lines"
+printf '%s\n' "$ERR" | grep -qE '^--- .*restactd-runners' && printf '%s\n' "$ERR" | grep -qiE 'truncat|capped|more lines|omitted' \
+  && ok "--verify marks a capped diff as truncated" || bad "--verify marks a capped diff as truncated" "stderr head=[$(printf '%s' "$ERR" | head -n 2 | tr '\n' '|')]"
+clone vd3; for f in restactd-runners.txt restactd-x86_64-unknown-linux-gnu.txt; do seq 1 5000 | sed 's/^/DIFFERENT-LINE-FIXTURE /' > "$R/release/notices/$f"; done; nt --verify
+n="$(printf '%s\n' "$ERR" | wc -l)"
+[ "$n" -le $((VCAP + 20)) ] && ok "--verify spends one line budget across several differing files" || bad "--verify spends one line budget across several differing files" "stderr has $n lines"
+clone vd4; printf '%s' "$(cat "$R/release/notices/restactd-runners.txt")" > "$R/release/notices/restactd-runners.txt"; nt --verify
+printf '%s\n' "$ERR" | grep -qE 'only in line endings or the final newline' && printf '%s\n' "$ERR" | grep -q 'restactd-runners' \
+  && ok "--verify says so when a file differs only in line endings or the final newline" || bad "--verify says so when a file differs only in line endings or the final newline" "stderr=[$(printf '%s' "$ERR" | head -n 3 | tr '\n' '|')]"
 
 # ---- the LLVM exception is appended once -------------------------------------------------------------------------------------
 M='LLVM Exceptions to the Apache 2.0 License'

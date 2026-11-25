@@ -45,7 +45,9 @@ enum Fault {
 }
 
 const FAULTS: [Fault; 2] = [Fault::Missing, Fault::ReadError];
-const ROLES: [StoreRole; 2] = [StoreRole::Worker, StoreRole::Server];
+const ROLES: [StoreRole; 3] = [StoreRole::Worker, StoreRole::Server, StoreRole::IsolationWorker];
+/// The management cells: an isolation worker fences at invoke, so its restore holds no fence to heal.
+const ROLES_MGMT: [StoreRole; 2] = [StoreRole::Worker, StoreRole::Server];
 
 fn art(rel: &str, what: &str, kind: crate::tests::require_artifact::Artifact) -> Option<Vec<u8>> {
     let b = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)).ok();
@@ -419,7 +421,7 @@ async fn fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
         for fault in FAULTS {
-            for role in ROLES {
+            for role in ROLES_MGMT {
                 let w = World::seed(backend.store.clone(), &b).await;
                 w.arm(&format!("{}/{{id}}:open", w.root), fault);
                 let (_e, st) = w.fresh_spanning(role);
@@ -454,7 +456,7 @@ async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
         for fault in FAULTS {
-            for role in ROLES {
+            for role in ROLES_MGMT {
                 let w = World::seed(backend.store.clone(), &b).await;
                 w.arm(&format!("{}/{{id}}:open", w.root), fault);
                 let (exec, st) = w.fresh(role);

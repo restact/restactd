@@ -6,6 +6,7 @@ sources:
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
+  - path: host/src/phase_timing.rs
   - path: host/src/frames.rs
   - path: host/src/compile_cache/artifact.rs
   - path: host/src/compile_cache/instance.rs
@@ -67,7 +68,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
 
-  **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route is a fenced verb whose code cannot be read (see `restact-execution-engine`), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing`). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases the webhook replay guard, so the sender's retry is accepted.
+  **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route's code cannot be read (a fenced record, or, in a worker, the check at invoke that replaces fencing at restore; see `restact-execution-engine`), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing`). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases the webhook replay guard, so the sender's retry is accepted.
 
   **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
   allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
@@ -78,6 +79,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.
+  `RESTACT_WORKER_PHASE_TIMING` (`phase_timing.rs`) makes the parent and each worker log one `restact-phase` line per
+  phase of an isolated call, an `INFO` event on the `restact.phase` target, for `scripts/bench-isolation.sh`; it is
+  off by default and never writes to stdout.
 
   **A worker's confinement** (ADR-0177, `confine.rs`, `confine/socket_filter.rs`) is decided once at boot and handed
   to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
@@ -101,12 +105,15 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
   **A worker's components** come from the parent, never from the cache or a compile (ADR-0180, `frames.rs`,
   `compile_cache/artifact.rs`). The parent writes one `Request` frame and keeps stdin open; the worker, once confined,
-  sends `Query` frames on stdout, one outstanding at a time, and ends with a `Reply` frame. The parent serves the
-  exchange on the request's thread, with a deadline of the spawn time plus the worker timeout, and answers each query
-  with an `Answer` frame. Frame lengths are checked against a per-type cap from the five-byte header before anything is
+  sends `Query` frames on stdout, one outstanding at a time, and ends with a `Reply` frame. Before it writes an atomic
+  batch it also sends a `Commit` frame and waits for a one-byte `Answer`. The parent serves the exchange on the
+  request's thread, with a deadline of the spawn time plus the worker timeout, and answers each query with an `Answer`
+  frame. It grants a commit only before that deadline and with a full 5 s grace left, and a grant moves the deadline
+  to the request plus the grace, never past the original plus 10 s. A refusal, or any fault on the channel, makes the
+  worker discard the batch before writing; a worker killed at the moved deadline is logged as a commit overrun. Frame lengths are checked against a per-type cap from the five-byte header before anything is
   allocated. The only query kind served is `artifact`, `{sha, fp}`: the parent returns the component's cache entry
   re-tagged under K_b, or a compile outcome the worker maps to the error the in-process path would give; a bad sha or a
-  different engine fingerprint is refused. A worker may ask at most 256 times per request. The request carries K_b
+  different engine fingerprint is refused. A worker may ask at most 256 times per request, and request a commit at most 1024 times. The request carries K_b
   (`artifact_key_b64`, generated once per boot and held in memory) and `artifact_answer_cap`, the largest answer the
   worker accepts. It carries no cache key, no cache root, no compile limits, no pool size and no instance id, and
   `worker_command` starts from an empty environment, so no `RESTACT_COMPILE_*` variable reaches the worker. A broken exchange
@@ -219,6 +226,9 @@ own cap is tested before the host's, and an identity already present answers bef
   a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
   finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
+- **Claim capacity:** `SharedState::claim_capacity()` sizes the node's claim limiter, which bounds the blocking hops that claim
+  and release idempotency keys and replay identities, and that start an asynchronous operation. Mem and Fs take the trait default (16); PostgreSQL returns its query pool's
+  size (`RESTACT_PG_POOL_SIZE`), since a claim hop holds one query connection.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
 

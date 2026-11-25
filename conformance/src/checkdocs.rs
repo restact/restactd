@@ -218,6 +218,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/REDEPLOY-GRANTEE" Core "Verb declaration (deployment profile)";
     "AUTHZ/REDEPLOY-MANAGE-403" Core "Verb declaration (deployment profile)";
     "AUTHZ/REDEPLOY-NONGRANTEE-403" Core "Verb declaration (deployment profile)";
+    "AUTHZ/ROOT-SCOPE-DEFINE-403" Core "Verbs at Root Scope";
+    "AUTHZ/ROOT-SCOPE-REPLACE-403" Core "Verbs at Root Scope";
     "AUTHZ/RUNS-AS-OWNER" Core "Execution identity";
     "AUTHZ/SUBDELIVER-DELETE" Events "Verb subscriptions";
     "AUTHZ/SUBDELIVER-REVOKE" Events "Verb subscriptions";
@@ -292,6 +294,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "IDENT/REQUIRES-REAL-PY" Core "Caller Identity";
     "IDENT/SUBJECT-KIND" Core "Caller Identity";
     "IDENT/SUBJECT-KIND-PY" Core "Caller Identity";
+    "OBJ/READ-TIER-GET" Objects "The read tier";
+    "OBJ/READ-TIER-IMPLIED" Objects "The read tier";
+    "OBJ/READ-TIER-WRITE-REFUSED" Objects "The read tier";
     "OBJ/SET-SUBJECT" Objects "Object Data Access";
     "OBJ/SET-SUBJECT-PY" Objects "Object Data Access";
     "OPENAPI/FILTERED" Core "Discovery";

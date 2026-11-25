@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
+use crate::phase_timing::{self, Side};
 use crate::policy::{Action, Policy};
 use crate::registry::VerbInfo;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
@@ -469,6 +470,17 @@ fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
     (timeout_ms / 20).clamp(100, 1_000).min(timeout_ms / 2)
 }
 
+/// A worker killed within its commit grace of a grant: the batch may be torn on a filesystem store (ADR-0185), so the
+/// operator hears of it. Silent when no grant was given or the kill came well after it.
+fn log_commit_overrun(kill_at: &crate::frames::ExchangeDeadline) {
+    if kill_at.commit_in_flight(Instant::now()) {
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_WORKER,
+            "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown"
+        );
+    }
+}
+
 /// The worker's wasm deadline as unix-epoch milliseconds, measured from now.
 fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
     let now = std::time::SystemTime::now()
@@ -532,11 +544,19 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_EVENT_MAX_DATA_BYTES",
     "RESTACT_EVENT_RING_MAX_BYTES",
     "RESTACT_EVENT_TOTAL_MAX_BYTES",
+    // The benchmark's per-phase timing lines on stderr (`phase_timing.rs`); a worker writes its own.
+    "RESTACT_WORKER_PHASE_TIMING",
     // Debug builds only: the confinement suites make a worker's plan unavailable, and read its self-description.
     #[cfg(debug_assertions)]
     "RESTACT_TEST_CONFINEMENT_UNAVAILABLE",
     #[cfg(debug_assertions)]
     "RESTACT_TEST_WORKER_PROBE",
+    // Debug builds only: parks a worker's atomic batch after its first key, so a test can outlast the kill deadline.
+    #[cfg(debug_assertions)]
+    "RESTACT_TEST_FS_BATCH_PAUSE_DIR",
+    // Debug builds only: the object path whose state write fails inside a worker's atomic batch (#1793).
+    #[cfg(debug_assertions)]
+    "RESTACT_TEST_FS_BATCH_FAIL_AT",
 ];
 
 /// A PostgreSQL parent's worker opens its own connection, so it also takes the URL, the pool and timeout
@@ -1060,6 +1080,29 @@ impl ProcessExecutor {
         principal: &Principal,
         asked: &mut std::collections::HashSet<String>,
         deadline_at: Instant,
+        worker_pid: u32,
+    ) -> crate::frames::Answer {
+        let mut phase = phase_timing::parent(worker_pid, "artifact_answer");
+        let loaded = std::cell::Cell::new(false);
+        let answer = self.answer_artifact_inner(id, body, principal, asked, deadline_at, &loaded);
+        // `miss` read the blob to compile; `hit` answered an entry without reading it (a cached one, or another
+        // request's compile); `error` answered a failure or an absent blob.
+        if phase.is_on() {
+            let entry = matches!(&answer, crate::frames::Answer::Ok { fields, .. } if fields["outcome"] == "entry");
+            let cache = if loaded.get() { "miss" } else if entry { "hit" } else { "error" };
+            phase.note(format_args!("cache={cache}"));
+        }
+        answer
+    }
+
+    fn answer_artifact_inner(
+        &self,
+        id: u64,
+        body: &serde_json::Value,
+        principal: &Principal,
+        asked: &mut std::collections::HashSet<String>,
+        deadline_at: Instant,
+        loaded: &std::cell::Cell<bool>,
     ) -> crate::frames::Answer {
         use crate::compile_cache::artifact::{Answer as Got, AskClass};
         use crate::frames::Answer;
@@ -1103,15 +1146,18 @@ impl ProcessExecutor {
         // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
         // operator's only sight of it.
         let too_big = std::cell::Cell::new(false);
-        let load = |s: &str| match crate::store::read_blob(&**store, s, crate::store::BlobClass::Component) {
-            Ok(b) => b,
-            Err(e) if crate::store::blob_oversize_len(&e).is_some() => {
-                too_big.set(true);
-                None
-            }
-            Err(e) => {
-                tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
-                None
+        let load = |s: &str| {
+            loaded.set(true);
+            match crate::store::read_blob(&**store, s, crate::store::BlobClass::Component) {
+                Ok(b) => b,
+                Err(e) if crate::store::blob_oversize_len(&e).is_some() => {
+                    too_big.set(true);
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
+                    None
+                }
             }
         };
         let got = server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load);
@@ -1155,6 +1201,7 @@ impl ProcessExecutor {
         Option<crate::telemetry::facade::InvokeOutcome>,
     ) {
         use crate::telemetry::facade::WorkerExit;
+        let prepare = phase_timing::stamp();
         static WORKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let blob_scope = format!(
             "{}/w{}",
@@ -1203,7 +1250,11 @@ impl ProcessExecutor {
         // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
         let spawn_mark = self.inner.event_bus().deletion_mark();
         let s0 = self.inner.event_bus().dispatch_mark();
+        let prepared = prepare.map(|s| s.stop());
+        let command_phase = phase_timing::stamp();
         let mut cmd = self.worker_command();
+        let command_built = command_phase.map(|s| s.stop());
+        let spawn_phase = phase_timing::stamp();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1215,6 +1266,14 @@ impl ProcessExecutor {
                 )
             }
         };
+        let spawned = spawn_phase.map(|s| s.stop());
+        let worker_pid = child.id();
+        if let (Some(p), Some(c), Some(s)) = (&prepared, &command_built, &spawned) {
+            p.emit(Side::Parent, worker_pid, "prepare", "");
+            c.emit(Side::Parent, worker_pid, "command", "");
+            s.emit(Side::Parent, worker_pid, "spawn", "");
+        }
+        let write_phase = phase_timing::stamp();
         #[cfg(test)]
         self.spawned_pids.lock().unwrap().push(child.id());
         // From here on a worker process EXISTS and may write the shared store, so
@@ -1265,6 +1324,9 @@ impl ProcessExecutor {
                         "write worker request: {e} (worker spawned; classifying from its exit)"
                     );
                 }
+                if let Some(s) = &write_phase {
+                    s.emit(Side::Parent, worker_pid, "request_write", "");
+                }
                 stdin
             }
             Err(_) => {
@@ -1287,10 +1349,16 @@ impl ProcessExecutor {
         };
         // The shas this exchange has asked for: a repeat is a reload, whatever the worker says.
         let mut asked = std::collections::HashSet::new();
-        let exchange = crate::frames::serve_exchange(stdout, stdin, deadline_at, &limits, |q| match q.kind {
-            crate::frames::QueryKind::Artifact => self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at),
+        let exchange_phase = phase_timing::stamp();
+        // A granted `commit` request moves the kill later, within a cap (ADR-0185); every kill below reads it.
+        let kill_at = crate::frames::ExchangeDeadline::with_commit_grace(deadline_at, crate::frames::COMMIT_GRACE, crate::frames::COMMIT_GRACE_CAP);
+        let exchange = crate::frames::serve_exchange(stdout, stdin, kill_at.clone(), &limits, |q| match q.kind {
+            crate::frames::QueryKind::Artifact => self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at, worker_pid),
             crate::frames::QueryKind::Pairwise => crate::frames::Answer::Err { id: q.id, code: "internal".to_string() },
         });
+        if let Some(s) = &exchange_phase {
+            s.emit(Side::Parent, worker_pid, "exchange", "");
+        }
 
         // How the worker left, for the exit class: a signal-killed child (`WorkerExit::Killed`) is told apart
         // from a clean exit with a bad reply (`WorkerExit::DecodeFailed`) only by the OS exit status.
@@ -1300,13 +1368,14 @@ impl ProcessExecutor {
             Ok(payload) => {
                 // The reply is complete. The worker may still be tearing down, so wait for it to exit within the
                 // deadline: a kill that lands now still finds the whole reply, which is used.
+                let exit_wait = phase_timing::parent(worker_pid, "exit_wait");
                 loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
                             exit_status = Some(status);
                             break;
                         }
-                        Ok(None) if Instant::now() >= deadline_at => {
+                        Ok(None) if Instant::now() >= kill_at.at() => {
                             let _ = child.kill();
                             let _ = child.wait();
                             timed_out = true;
@@ -1321,6 +1390,7 @@ impl ProcessExecutor {
                         }
                     }
                 }
+                drop(exit_wait);
                 payload
             }
             Err(e) => {
@@ -1336,10 +1406,13 @@ impl ProcessExecutor {
                             exit_status = Some(status);
                             break;
                         }
-                        Ok(None) if !eof || Instant::now() >= deadline_at => {
+                        Ok(None) if !eof || Instant::now() >= kill_at.at() => {
                             cut_at_deadline = eof;
                             let _ = child.kill();
                             let _ = child.wait();
+                            if eof {
+                                log_commit_overrun(&kill_at);
+                            }
                             break;
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
@@ -1354,6 +1427,9 @@ impl ProcessExecutor {
                 // could observe depends on it.
                 reap.fire();
                 crate::request::mark_unknown_outcome();
+                if matches!(e, ExchangeError::Deadline) {
+                    log_commit_overrun(&kill_at);
+                }
                 return match e {
                     ExchangeError::Deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
                     _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
@@ -1380,7 +1456,11 @@ impl ProcessExecutor {
         // anything a client could observe (the events republished below, the
         // response returned after) can depend on it.
         reap.clean_exit = !timed_out && exit_status.is_some_and(|s| s.success());
-        reap.fire();
+        {
+            let _reap = phase_timing::parent(worker_pid, "reap");
+            reap.fire();
+        }
+        let _settle = phase_timing::parent(worker_pid, "settle");
 
         // A worker killed at the deadline may already have written its whole response; that
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
@@ -6732,6 +6812,7 @@ mod tests {
         ("management.rs", "the serving parent's management handlers"),
         ("mcp_facet.rs", "the serving parent's router"),
         ("origin_guard.rs", "the serving parent's transport guard"),
+        ("claim_limiter.rs", "the serving parent's claim limiter: permits are taken only in its HTTP handlers, never in a worker"),
         ("principal_inflight.rs", "the serving parent's per-principal slots"),
         ("registrations.rs", "the serving parent's schedule and subscription timers"),
         ("response_budget.rs", "the serving parent's response-byte budget"),

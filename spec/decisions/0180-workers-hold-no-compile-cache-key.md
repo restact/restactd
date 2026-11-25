@@ -162,3 +162,7 @@ client, the `restact mcp` bridge, the SDK and the plugins see no change. The one
 - ADR-0168 D6 (reload classes) carries a note that in a worker the server derives a reload's class per exchange, and that the
   worker's loaded-component census is read from the entry it was sent.
 - `host/src/frames.rs`, `host/cwasm/src/lib.rs`, `host/src/process_exec.rs`, `host/src/confine.rs`.
+
+## Amendment 2026-11-24 (ADR-0185)
+
+[ADR-0185](0185-commit-grant-before-a-worker-batch.md) adds one worker-to-parent frame type, `commit` (byte 4, empty payload), sent by host code before an atomic batch write. The parent answers it with a one-byte `answer`. D4's "any other frame type exits the worker" and the forged-frame consequences above read with that type accepted; every other type still ends the worker, and a forged `commit` can move the kill deadline at most 10 s past the original.
