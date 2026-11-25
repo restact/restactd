@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Keeps examples/js-runner/quickjs/rquickjs-sys/ equal to "the pristine rquickjs-sys crate named by SOURCE, minus
-# EXCLUDE, plus patches/*.patch" (ADR-0182), so the series is the whole diff against upstream a reviewer reads.
+# EXCLUDE, plus patches/*.patch (C, under quickjs/) and crate-patches/*.patch (build.rs only)" (ADR-0182),
+# so the series is the whole diff against upstream a reviewer reads.
 #
 #   --check     (default) exit 0 good; 1 the tree or the manifest is wrong (stderr names the offender); 2 the
 #               pristine crate is unavailable, does not match SHA256, or SOURCE is malformed (fail closed). Writes nothing.
@@ -102,6 +103,30 @@ comm -12 "$W/p0" "$W/p1" | while IFS= read -r f; do cmp -s "$W/pristine/$f" "$EX
   case " $ALLOWED " in *" $f "*) ;; *) echo "quickjs-vendor: the patch series changes $f, which is not in the allowlist ($ALLOWED)" >&2; echo "$f" >> "$W/offlimits" ;; esac
 done
 [ ! -s "$W/offlimits" ] || rc=1
+
+# The crate-level series (crate-patches/*.patch, applied at the crate root) exists so build.rs can tell cargo which
+# files the build compiles, which the C series cannot reach. It may change cargo's rebuild bookkeeping and nothing
+# the build compiles, so build.rs is its only allowed file. It is judged on its own change set, never on the
+# combined result, so neither series can borrow the other's allowlist.
+CRATE_ALLOWED="build.rs"
+cp -R "$EXP" "$W/afterc" || die2 "cannot copy the patched crate"
+for p in "$VDIR"/crate-patches/*.patch; do
+  [ -f "$p" ] || continue
+  n="$(basename "$p")"
+  grep -Eq '^(GIT binary patch|Binary files |(old|new|new file|deleted file) mode )' "$p" \
+    && bad "crate patch $n has a binary hunk or a mode change: only text edits to existing files are allowed"
+  ( cd "$EXP" && GIT_CEILING_DIRECTORIES="$W" git apply "$OLDPWD/$p" ) 2>"$W/apply.err" || { bad "crate patch $n does not apply: $(head -n3 "$W/apply.err" | tr '\n' ' ')"; }
+done
+( cd "$W/afterc" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/c0"
+( cd "$EXP" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/c1"
+{ comm -23 "$W/c0" "$W/c1"; comm -13 "$W/c0" "$W/c1"; } > "$W/caddrm"
+if [ -s "$W/caddrm" ]; then
+  sed 's|^|quickjs-vendor: the crate patch series adds or removes a file (only edits to existing files are allowed): |' "$W/caddrm" >&2; rc=1
+fi
+comm -12 "$W/c0" "$W/c1" | while IFS= read -r f; do cmp -s "$W/afterc/$f" "$EXP/$f" || echo "$f"; done | while IFS= read -r f; do
+  case " $CRATE_ALLOWED " in *" $f "*) ;; *) echo "quickjs-vendor: the crate patch series changes $f, which is not in the crate allowlist ($CRATE_ALLOWED)" >&2; echo "$f" >> "$W/coffl" ;; esac
+done
+[ ! -s "$W/coffl" ] || rc=1
 # ALLOW_EMPTY_SERIES is allowed only while the series is empty, so it is deleted with the first patch.
 allow_empty="$(src ALLOW_EMPTY_SERIES)"
 if [ "$nseries" -eq 0 ] && [ "$allow_empty" != 1 ]; then
