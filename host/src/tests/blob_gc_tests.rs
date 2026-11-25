@@ -639,36 +639,16 @@ macro_rules! on_both {
     };
 }
 
-on_both!(u1_overwrite_reclaims_the_old_blob_mem, u1_overwrite_reclaims_the_old_blob_fs, |open| {
-    sc::u1_overwrite_reclaims(open, "u1")
-});
-on_both!(u2_delete_reclaims_the_blob_mem, u2_delete_reclaims_the_blob_fs, |open| {
-    sc::u2_delete_reclaims(open, "u2")
-});
-on_both!(u3_dedup_keeps_a_shared_blob_until_its_last_reference_mem, u3_dedup_keeps_a_shared_blob_until_its_last_reference_fs, |open| {
-    sc::u3_dedup(open, "u3")
-});
-on_both!(u4_code_blobs_are_never_reclaimed_mem, u4_code_blobs_are_never_reclaimed_fs, |open| {
-    sc::u4_code_is_never_reclaimed(open, "u4")
-});
-on_both!(u5_a_pin_protects_an_unreferenced_blob_until_released_mem, u5_a_pin_protects_an_unreferenced_blob_until_released_fs, |open| {
-    sc::u5_a_pin_protects(open, "u5")
-});
-on_both!(u6_a_row_naming_an_absent_blob_is_refused_and_counts_nothing_mem, u6_a_row_naming_an_absent_blob_is_refused_and_counts_nothing_fs, |open| {
-    sc::u6_rule_c_refuses_an_absent_blob(open, "u6")
-});
-on_both!(u7_noop_diffs_move_no_reference_and_a_strip_reclaims_mem, u7_noop_diffs_move_no_reference_and_a_strip_reclaims_fs, |open| {
-    sc::u7_noop_diffs_and_strip(open, "u7")
-});
-on_both!(u8_batches_net_their_references_and_a_refused_batch_changes_none_mem, u8_batches_net_their_references_and_a_refused_batch_changes_none_fs, |open| {
-    sc::u8_batch(open, "u8")
-});
-on_both!(u9_release_is_idempotent_and_a_scope_release_clears_every_tree_mem, u9_release_is_idempotent_and_a_scope_release_clears_every_tree_fs, |open| {
-    sc::u9_release_is_idempotent_and_scope_wide(open, "u9")
-});
-on_both!(u14_wipe_all_clears_reference_counts_and_pins_mem, u14_wipe_all_clears_reference_counts_and_pins_fs, |open| {
-    sc::u14_wipe_clears_meta_and_pins(open, "u14")
-});
+on_both!(u1_overwrite_reclaims_the_old_blob_mem, u1_overwrite_reclaims_the_old_blob_fs, |open| sc::u1_overwrite_reclaims(open, "u1"));
+on_both!(u2_delete_reclaims_the_blob_mem, u2_delete_reclaims_the_blob_fs, |open| sc::u2_delete_reclaims(open, "u2"));
+on_both!(u3_dedup_keeps_a_shared_blob_until_its_last_reference_mem, u3_dedup_keeps_a_shared_blob_until_its_last_reference_fs, |open| sc::u3_dedup(open, "u3"));
+on_both!(u4_code_blobs_are_never_reclaimed_mem, u4_code_blobs_are_never_reclaimed_fs, |open| sc::u4_code_is_never_reclaimed(open, "u4"));
+on_both!(u5_a_pin_protects_an_unreferenced_blob_until_released_mem, u5_a_pin_protects_an_unreferenced_blob_until_released_fs, |open| sc::u5_a_pin_protects(open, "u5"));
+on_both!(u6_a_row_naming_an_absent_blob_is_refused_and_counts_nothing_mem, u6_a_row_naming_an_absent_blob_is_refused_and_counts_nothing_fs, |open| sc::u6_rule_c_refuses_an_absent_blob(open, "u6"));
+on_both!(u7_noop_diffs_move_no_reference_and_a_strip_reclaims_mem, u7_noop_diffs_move_no_reference_and_a_strip_reclaims_fs, |open| sc::u7_noop_diffs_and_strip(open, "u7"));
+on_both!(u8_batches_net_their_references_and_a_refused_batch_changes_none_mem, u8_batches_net_their_references_and_a_refused_batch_changes_none_fs, |open| sc::u8_batch(open, "u8"));
+on_both!(u9_release_is_idempotent_and_a_scope_release_clears_every_tree_mem, u9_release_is_idempotent_and_a_scope_release_clears_every_tree_fs, |open| sc::u9_release_is_idempotent_and_scope_wide(open, "u9"));
+on_both!(u14_wipe_all_clears_reference_counts_and_pins_mem, u14_wipe_all_clears_reference_counts_and_pins_fs, |open| sc::u14_wipe_clears_meta_and_pins(open, "u14"));
 
 // ---- U10: Fs failure orderings ------------------------------------------------------------
 
