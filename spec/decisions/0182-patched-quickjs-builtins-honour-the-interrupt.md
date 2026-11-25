@@ -161,13 +161,15 @@ Facts the decision rests on:
 
 ## Amendment, 2026-11-24: a crate-level series for `build.rs`
 
-Approved by Christopher Byrd, 2026-11-24 (Approval). D1 and D2 cover patches under `quickjs/`. A second series, `examples/js-runner/quickjs/crate-patches/NNNN-*.patch`
-(paths relative to the crate root, `Upstream:` and `License: MIT` trailers), changes three things in the rules:
+D1 and D2 cover patches under `quickjs/`. A second series, `examples/js-runner/quickjs/crate-patches/NNNN-*.patch`
+(paths relative to the crate root, `Upstream:` and `License: MIT` trailers), changes three things in the rules. Christopher Byrd
+approved it on 2026-11-24 (see Approval).
 
 - **`build.rs` only.** The crate-level series may touch `build.rs` and no other file, by text edit only.
 - **Cargo's bookkeeping only.** It may not change what is compiled or how: no source file, define, flag, compiler or
-  link change. Its one use so far names every vendored C and header file in `cargo:rerun-if-changed`, because a build
-  script that names any input is rerun only for those, so an edit to the C otherwise left a stale `libquickjs.a`.
+  link change. It exists because any `rerun-if-*` line in a build script, `rerun-if-env-changed` included, turns off
+  cargo's scan of the whole package, so an edit to the vendored C reran nothing; the series names every input.
+  Review holds this point, since `--check` enforces only the file allowlists.
 - **Both allowlists are enforced, each on its own series.** `--check` holds the C series to the C allowlist and the
   crate series to `build.rs`, judging each series' own change set, never the combined result, and `--write` applies both.
 

@@ -219,8 +219,10 @@ fn main() {
         bindgen_cflags.push(flag);
     }
 
-    // Once a script names any input, cargo reruns it only for those, so every file compiled below is named, for
-    // every target.
+    // Any rerun-if line, rerun-if-env-changed included, turns off cargo's scan of the package, so every input of
+    // the compile is named: the files copied below and the variables that pick the wasi compiler.
+    println!("cargo:rerun-if-env-changed=WASI_SDK");
+    println!("cargo:rerun-if-env-changed=RQUICKJS_SYS_NO_WASI_SDK");
     for file in source_files.iter().chain(header_files.iter()) {
         println!("cargo:rerun-if-changed={}", src_dir.join(file).display());
         fs::copy(src_dir.join(file), out_dir.join(file))

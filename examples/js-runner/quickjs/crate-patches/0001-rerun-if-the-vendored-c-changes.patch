@@ -2,26 +2,29 @@ From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 24 Nov 2026 18:00:00 -0600
 Subject: [PATCH] Rerun the build script when the vendored C changes
 
-The build script named only its wasm32-unknown-unknown files in
-cargo:rerun-if-changed. Once a script emits any such line, cargo reruns it only
-when one of them changes, so on every other target an edit to quickjs/*.c or
-*.h left the old libquickjs.a in place and the runner linked a stale engine.
-Every file the script copies and compiles is now named, for every target.
-Only cargo's rebuild bookkeeping changes, not what is compiled or how.
+The build script emitted only rerun-if-env-changed lines on wasm32-wasip2 and
+the native target. Any rerun-if line, rerun-if-env-changed included, turns off
+cargo's scan of the whole package, so an edit to quickjs/*.c or *.h reran
+nothing and the old libquickjs.a was linked. Every file the script copies and
+compiles is now named, for every target, and so are the two variables that pick
+the wasi compiler. Only cargo's rebuild bookkeeping changes, not what is
+compiled or how.
 
 Upstream: none yet
 License: MIT
 ---
 diff --git a/build.rs b/build.rs
-index a6150ef..947a717 100644
+index a6150ef..83ab047 100644
 --- a/build.rs
 +++ b/build.rs
-@@ -219,10 +219,14 @@ fn main() {
+@@ -219,10 +219,16 @@ fn main() {
          bindgen_cflags.push(flag);
      }
  
-+    // Once a script names any input, cargo reruns it only for those, so every file compiled below is named, for
-+    // every target.
++    // Any rerun-if line, rerun-if-env-changed included, turns off cargo's scan of the package, so every input of
++    // the compile is named: the files copied below and the variables that pick the wasi compiler.
++    println!("cargo:rerun-if-env-changed=WASI_SDK");
++    println!("cargo:rerun-if-env-changed=RQUICKJS_SYS_NO_WASI_SDK");
      for file in source_files.iter().chain(header_files.iter()) {
 +        println!("cargo:rerun-if-changed={}", src_dir.join(file).display());
          fs::copy(src_dir.join(file), out_dir.join(file))

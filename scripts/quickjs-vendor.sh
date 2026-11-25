@@ -104,10 +104,8 @@ comm -12 "$W/p0" "$W/p1" | while IFS= read -r f; do cmp -s "$W/pristine/$f" "$EX
 done
 [ ! -s "$W/offlimits" ] || rc=1
 
-# The crate-level series (crate-patches/*.patch, applied at the crate root) exists so build.rs can tell cargo which
-# files the build compiles, which the C series cannot reach. It may change cargo's rebuild bookkeeping and nothing
-# the build compiles, so build.rs is its only allowed file. It is judged on its own change set, never on the
-# combined result, so neither series can borrow the other's allowlist.
+# The crate-level series (crate-patches/, applied at the crate root) may edit build.rs only, judged on its own change
+# set so neither series borrows the other's allowlist (ADR-0182).
 CRATE_ALLOWED="build.rs"
 cp -R "$EXP" "$W/afterc" || die2 "cannot copy the patched crate"
 for p in "$VDIR"/crate-patches/*.patch; do

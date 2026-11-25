@@ -23,7 +23,7 @@ change what git tracks or ignores.
 
 `make check-quickjs-vendor` (in CI's static job) runs `scripts/quickjs-vendor.sh --check`: it fetches the pristine
 `.crate` (cargo cache, else crates.io, whose URL is derived from the crate and version, never read from SOURCE; verified against `SHA256`, any mismatch fails closed), removes `EXCLUDE`,
-applies the series with `git apply`, and requires the result to equal the tracked, untracked and ignored files under
+applies the series with `git apply`, then the crate-level series (`crate-patches/`, at the crate root; it may change `build.rs` only, judged on its own change set), and requires the result to equal the tracked, untracked and ignored files under
 `rquickjs-sys/`, byte for byte. It also checks the wiring: the `[patch]` entry, the workspace `exclude`, an `=`-pinned
 `rquickjs`, and a lock entry for `rquickjs-sys` that is the path crate at `VERSION`. The last two catch the silent
 fallback: after an `rquickjs` bump, a mismatched version makes cargo warn "patch was not used" and build the
@@ -51,6 +51,10 @@ reruns it, and rebuilds `libquickjs.a`, whenever one of them changes, for every 
    and `QUICKJS_NG_COMMIT` (the `sys/quickjs` submodule at the rquickjs release tag) in `SOURCE`.
 2. In a quickjs-ng clone, `git am` the series onto the new commit, drop patches upstream has merged, resolve the rest,
    and regenerate with `git format-patch`.
+   Re-read upstream's `build.rs` for compile inputs outside `source_files` and `header_files` (a new file, a new
+   variable that picks the compiler or its flags) and name them in the crate patch. A crate patch is a plain diff at the
+   crate root (`git diff --no-index` against a copy of the new pristine `build.rs`), not `git format-patch` in a
+   quickjs-ng clone; give it the same `Upstream:` and `License: MIT` trailers.
 3. `scripts/quickjs-vendor.sh --write`, then `--check`. Refresh `Cargo.lock` so `rquickjs-sys` is the path crate at the
    new version.
    Regenerate the T5a goldens from the pristine build (`UPDATE=1 make quickjs-differential`, which records them
