@@ -704,13 +704,14 @@ if [ -f "$RUNNER" ]; then
   # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (504).
   check_code "deploy jb:loop (while(true))"          201 -X POST -H "$JS" --data-binary 'function invoke(i){ while(true){} }' "$M?verb=jb:loop&kind=function&lang=text/javascript"
   check_code_any "js infinite loop bounded -> 504|429" "504|429" --max-time 10 "$B/v1/jb:loop?input=x"
-  # Unbounded recursion is bounded by the stack ceiling and CONTAINED: it fails the
-  # request (a wasm StackOverflow trap -> 507 memory-limit, since QuickJS's own stack check does
-  # not reliably pre-empt the wasm guard in the wasm build; see new_runtime) without
-  # taking down the host. The security property is "bounded + host survives", which
-  # the follow-up liveness check asserts.
+  # Unbounded recursion is the verb's memory limit: the runner keeps its own stack limit, and the overflow
+  # is uncatchable, so a guest try/catch around it catches nothing and answers the same 507. The
+  # follow-up liveness check asserts the host survives.
   check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
   check_code_any "js deep recursion bounded -> 507" "507" --max-time 10 "$B/v1/jr:rec?input=x"
+  check_code "deploy jr:reccatch (recursion inside try/catch)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return "caught"; } }' "$M?verb=jr:reccatch&kind=function&lang=text/javascript&$WALL"
+  check_code_any "js recursion in try/catch is not caught -> 507" "507" --max-time 10 "$B/v1/jr:reccatch?input=x"
+  check_body "js recursion in try/catch is memory-limit" "memory-limit" --max-time 10 "$B/v1/jr:reccatch?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS heap bomb is contained and the host survives it: exhausting the engine's own 24 MiB heap is the
   # verb's memory limit, 507 `memory-limit` (ADR-0171), at the default memory, mem_mb=128 and mem_mb=16.

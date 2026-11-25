@@ -218,6 +218,9 @@ pub(crate) mod fs_batch_rollback_tests;
 pub(crate) mod fs_batch_commit_tests;
 #[cfg(test)]
 pub(crate) mod fs_batch_isolation_tests;
+// restactd#1793: an isolated worker is never killed part-way through its commit.
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_grace_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.

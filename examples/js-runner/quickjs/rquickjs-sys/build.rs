@@ -219,10 +219,16 @@ fn main() {
         bindgen_cflags.push(flag);
     }
 
+    // Any rerun-if line, rerun-if-env-changed included, turns off cargo's scan of the package, so every input of
+    // the compile is named: the files copied below and the variables that pick the wasi compiler.
+    println!("cargo:rerun-if-env-changed=WASI_SDK");
+    println!("cargo:rerun-if-env-changed=RQUICKJS_SYS_NO_WASI_SDK");
     for file in source_files.iter().chain(header_files.iter()) {
+        println!("cargo:rerun-if-changed={}", src_dir.join(file).display());
         fs::copy(src_dir.join(file), out_dir.join(file))
             .expect("Unable to copy source; try 'git submodule update --init'");
     }
+    println!("cargo:rerun-if-changed=quickjs.bind.h");
     fs::copy("quickjs.bind.h", out_dir.join("quickjs.bind.h")).expect("Unable to copy source");
 
     if target_os == "wasi" && !matches!(env::var("RQUICKJS_SYS_NO_WASI_SDK").as_deref(), Ok("1")) {
