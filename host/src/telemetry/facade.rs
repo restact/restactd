@@ -1504,6 +1504,9 @@ pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// raw `eprintln!`, so it is subject to the SAME export-filter admission
 /// rule as every other diagnostic this crate emits (D1).
 pub(crate) const TARGET_WORKER: &str = "restact.worker";
+/// `phase_timing.rs`'s per-phase lines of an isolated call, written only under
+/// `RESTACT_WORKER_PHASE_TIMING`; every field is host-made.
+pub(crate) const TARGET_PHASE: &str = "restact.phase";
 /// ADR-0100 B.6 cluster 1: `registrations.rs`'s schedule/subscription
 /// diagnostics (a quota skip, a firing-task/claim-persist failure,
 /// a min-gap drop, a lagged subscription-delivery skip, and the `postgres`-

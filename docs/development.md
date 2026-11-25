@@ -129,6 +129,7 @@ running instance first.
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`, whose database the suite empties between phases: point it only at a disposable one). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
+| `./scripts/bench-isolation.sh RESULTS_DIR` | Informational benchmark of isolated invocation against deployed verb, distinct digest and object counts, with per-phase worker timing (see [Performance](operate/performance.md)). **Not** pass/fail, never in CI. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
 The conformance suite is the executable definition of "compliant"; the others target the reference

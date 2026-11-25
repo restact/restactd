@@ -687,6 +687,10 @@ postgres-test: ## PostgreSQL active-active backend: two-node + isolation + propa
 bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
 
+.PHONY: bench-isolation
+bench-isolation: ## Informational isolation-startup envelope vs verb, digest and object counts, per phase (RESULTS=dir; not pass/fail)
+	./scripts/bench-isolation.sh $(or $(RESULTS),target/bench-isolation-results)
+
 .PHONY: suites
 suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
