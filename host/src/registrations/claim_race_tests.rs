@@ -56,7 +56,7 @@ fn node(url: &str) -> Node {
     st.coordinator = pg.coordinator.clone();
     st.event_bus = bus;
     st.regs = Arc::new(RegState::new(pg.store.clone(), true, 10, 32, 32, 0));
-    st.regs.live.write().unwrap().clear();
+    st.regs.test_clear();
     Node { st: Arc::new(st), inputs, pg }
 }
 
@@ -176,8 +176,8 @@ async fn a_pre_delete_skip_is_logged_once_across_two_nodes() {
     let (s, body) = http(&a.st, Method::POST, "/v1/subscriptions", &json!({"target": TARGET, "topic": topic, "event": "onChange"}).to_string()).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let id = body["id"].as_str().unwrap().to_string();
-    let rec = a.st.regs.live.read().unwrap().get(&id).cloned().expect("node A holds the registration");
-    b.st.regs.live.write().unwrap().insert(id.clone(), rec);
+    let rec = a.st.regs.snapshot().get(&id).cloned().expect("node A holds the registration");
+    b.st.regs.test_insert((*rec).clone());
 
     let earlier = crate::events::EventTransport::publish(&*a.pg.event_transport, &topic, "onChange", "{}", None);
     let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connection");

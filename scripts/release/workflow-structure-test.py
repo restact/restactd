@@ -286,6 +286,8 @@ def check_build_target(text):
             out.append(f'A04-SMOKE build-target.sh must package --product {prod}')
     if not sm or not pk or min(sm) < max(pk):
         out.append('A04-SMOKE build-target.sh must run smoke.sh on the packaged tarballs, after every package.sh call')
+    if not re.search(r'smoke\.sh[^\n]*--client\b[^\n]*restact-v', text):
+        out.append('A04-SMOKE build-target.sh must pass the restact tarball to smoke.sh with --client, so the published client commands are smoked')
     if 'build-linux.sh' not in text or 'build-binaries.sh' not in text:
         out.append('A06-BUILD build-target.sh must build through build-linux.sh (Linux) and build-binaries.sh (macOS)')
     return out
@@ -1958,6 +1960,7 @@ def main():
     for name, f, rule in (
             ('smoke removed', lambda x: re.sub(r'smoke\.sh', 'true', x), 'A04-SMOKE'),
             ('smoke before package', lambda x: x.replace('package.sh', 'XX').replace('smoke.sh', 'package.sh').replace('XX', 'smoke.sh'), 'A04-SMOKE'),
+            ('client tarball not smoked', lambda x: x.replace('--client', '--other'), 'A04-SMOKE'),
             ('conformance not packaged', lambda x: x.replace('--product restact-conformance', '--product nothing'), 'A04-SMOKE'),
             ('no docker build', lambda x: x.replace('build-linux.sh', 'nothing.sh'), 'A06-BUILD')):
         mv = check_build_target(f(btx)) if btx else []

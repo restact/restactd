@@ -179,6 +179,7 @@ pub(crate) fn mk_state_bound(
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
@@ -629,6 +630,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
@@ -676,6 +678,7 @@ async fn discovery_advertises_features_and_default_caps() {
         "composition",
         "code-management",
         "object-data-access",
+        "object-data-read",
         "object-listing",
         "object-listing-prefix",
         "caller-identity",
@@ -13030,6 +13033,7 @@ fn oidc_state() -> Arc<AppState> {
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
@@ -15349,7 +15353,6 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
     // production process-isolation split could): the reset must clear the
     // registrations through RegState's own handle, not assume the executor's
     // wipe covered them.
-    use crate::sync::RwLockExt;
     let st = with_reset_policy(fresh_state(), &["public"]);
     let rec = crate::store::RegistrationRecord {
         id: "sch-1".into(),
@@ -15365,10 +15368,10 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
         outcome: Default::default(),
     };
     st.regs.store.put_registration(&rec).unwrap();
-    st.regs.live.write_safe().insert(rec.id.clone(), rec);
+    st.regs.test_insert(rec);
     let (s, _) = post(&st, "/admin/reset", b"").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(st.regs.live.read_safe().is_empty(), "live registry cleared");
+    assert!(st.regs.snapshot().is_empty(), "live registry cleared");
     assert!(
         st.regs.store.registrations().unwrap().is_empty(),
         "registration records deleted"
@@ -16027,7 +16030,6 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
     // #980 (registrations): rows owned by "anonymous" (written before auth was
     // enabled) are not listable or readable by an anonymous caller on an auth host;
     // DELETE is the M3 401. A no-auth host keeps serving them.
-    use crate::sync::RwLockExt;
     fn seed(st: &Arc<AppState>, id: &str, kind: &str) {
         let rec = crate::store::RegistrationRecord {
             id: id.into(),
@@ -16043,7 +16045,7 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
             outcome: Default::default(),
         };
         st.regs.store.put_registration(&rec).unwrap();
-        st.regs.live.write_safe().insert(rec.id.clone(), rec);
+        st.regs.test_insert(rec);
     }
     let st = auth_state();
     seed(&st, "sch-anon", "schedule");
@@ -16064,7 +16066,7 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
         let (s, body) = op_request(&st, "DELETE", &format!("/v1/{noun}/{id}"), None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{noun} DELETE: {body}");
     }
-    assert!(st.regs.live.read_safe().contains_key("sch-anon"), "the refused DELETE removed nothing");
+    assert!(st.regs.snapshot().contains_key("sch-anon"), "the refused DELETE removed nothing");
 
     // Control: an open host still serves them.
     let open = fresh_state();
@@ -19647,7 +19649,7 @@ fn rg_dated(st: &Arc<AppState>, topic: &str, n: u64) -> u64 {
 }
 
 fn rg_live_len(st: &Arc<AppState>) -> usize {
-    st.regs.live.read().unwrap().len()
+    st.regs.snapshot().len()
 }
 
 fn rg_problem(body: &str) -> serde_json::Value {
@@ -19677,7 +19679,7 @@ fn rg_insert_pre_gate(
         grant: None,
         outcome: Default::default(),
     };
-    st.regs.live.write().unwrap().insert(id.into(), rec);
+    st.regs.test_insert(rec);
 }
 
 const RG_OWNER_ONLY: &str = r#"{"read":["owner"]}"#;
@@ -19908,7 +19910,7 @@ async fn pre_gate_subscription_on_unreadable_topic_is_skipped_not_deleted() {
     st.regs.firings_idle().await;
     assert_eq!(n, 0, "the read gate skips the delivery");
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
-    assert!(st.regs.live.read().unwrap().contains_key("sub-pre-1"), "skipped, not deleted");
+    assert!(st.regs.snapshot().contains_key("sub-pre-1"), "skipped, not deleted");
     let (s, after) = get_as(&st, "/v1/subscriptions/sub-pre-1", &bob).await;
     assert_eq!(s, StatusCode::OK, "{after}");
     assert_eq!(keys(&after), keys_before, "a skip leaves no registrant-visible field");
@@ -32079,7 +32081,7 @@ mod live_floor_tests {
         let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
         assert_eq!(delete_as(st, "/v1/alice/shared", alice).await, StatusCode::NO_CONTENT);
         rg_put(st, "alice/shared", alice, "2", Some(RG_OWNER_BOB)).await;
-        assert!(st.regs.live.read().unwrap().contains_key(&id), "setup: the subscription outlives the object's deletion");
+        assert!(st.regs.snapshot().contains_key(&id), "setup: the subscription outlives the object's deletion");
         let floor = st.event_bus.deletion_floor("alice/shared");
         assert!(floor > 1, "setup: the delete recorded a boundary (floor {floor})");
         (id, floor)

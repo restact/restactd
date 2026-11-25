@@ -49,6 +49,8 @@ mod heap_alloc_tests;
 mod heap_cap_tests;
 #[cfg(test)]
 mod heap_code_tests;
+#[cfg(test)]
+mod stack_overflow_tests;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
@@ -171,14 +173,23 @@ const _: () = assert!(MAX_INTERRUPT_TICKS as u64 * MIN_FUEL_PER_TICK >= 100_000_
 /// Handler calls allowed after a trip before the instance is stopped. After a trip each further
 /// call means the script ran about 10,000 more poll points, so a legitimate unwind never gets here.
 const BACKSTOP_CALLS: u32 = 8;
+/// The same after a stack overflow, sized so a swallowing builtin's unwind never reaches it. Past 4096
+/// overflow polls the call ends in a wasm trap, not `memory-limit`; 4096 is empirical (ADR-0186).
+const OVERFLOW_BACKSTOP_CALLS: u32 = 4096;
 /// Exit code of the native backstop (tests only; on wasm the instance traps).
 #[cfg(not(target_arch = "wasm32"))]
 const BACKSTOP_EXIT: i32 = 97;
 
+/// Bytes of shadow stack a script may use before the engine's uncatchable overflow. It binds before the host's
+/// 1 MiB native stack for interpreted recursion; the measurements and the `JSON.parse` exception are in ADR-0186.
+const STACK_LIMIT_BYTES: usize = 192 * 1024;
+/// The fixed detail of a stack overflow's `memory-limit`: no script or engine text rides on it.
+const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
+
 /// Create a QuickJS runtime with engine-level limits set BELOW the wasm sandbox
-/// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
-/// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
-/// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
+/// ceilings, so a runaway script is stopped by the engine (interrupt, stack overflow, heap cap)
+/// before tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
+/// fuel/epoch/memory limits, and a cleaner error than a raw wasm trap.
 /// The interrupt handler bounds CPU for hosts with no fuel: after `max_ticks` calls it aborts the
 /// script and keeps doing so. Script code cannot catch the abort, and the returned flag lets the
 /// caller report `cpu-budget` whatever error the abort surfaced as. A few QuickJS builtins (the
@@ -189,26 +200,38 @@ const BACKSTOP_EXIT: i32 = 97;
 /// charge (a realloc's copy of a heap-sized block, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
+/// A stack overflow is handled the same way without a trip: the engine remembers it
+/// (`stack_overflowed`) and polls at every call and backward branch from then on, the handler stops the
+/// script at each and counts those calls toward the backstop, and `run_mode` reports `memory-limit`
+/// instead of `cpu-budget`.
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
     let heap_alloc = heap::CountingAlloc::deferred();
     let (refused, cap) = (heap_alloc.record(), heap_alloc.cap());
     let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
+    ENGINE.with(|e| e.set(std::ptr::null_mut()));
     cap.set(heap);
-    // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
-    // in the wasm build QuickJS's own overflow check does NOT reliably fire before
-    // the wasm guard page (its per-frame C-stack accounting under-counts), so deep
-    // recursion ultimately surfaces as a wasm StackOverflow trap rather than a
-    // catchable RangeError. That trap is still fully CONTAINED by the wasm sandbox
-    // (the request fails; the host is unaffected) — the recursion-DoS bound holds;
-    // only the error shape is coarser (`memory-limit`/507, not `script-error`).
-    rt.set_max_stack_size(512 * 1024);
+    // Stack cap, measured in the shadow stack, which the vendored QuickJS checks on wasm32 (ADR-0182).
+    // Interpreted recursion reaches it before Wasmtime's 1 MiB native stack (see `STACK_LIMIT_BYTES`), so
+    // the overflow is uncatchable and `run_mode` reports it, not the engine's trap.
+    rt.set_max_stack_size(STACK_LIMIT_BYTES);
     let tripped = Rc::new(Cell::new(false));
     let flag = tripped.clone();
     let mut ticks: u32 = 0;
     let mut after_trip: u32 = 0;
+    let mut after_overflow: u32 = 0;
     rt.set_interrupt_handler(Some(Box::new(move || {
+        // After an overflow the engine polls at every call and backward branch, and this stops the script
+        // first, before a tick is counted: the overflow is not a trip, so a swallow on a host with a small
+        // cap still ends `memory-limit` (`run_mode`). The calls count toward the backstop, with its own allowance.
+        if stack_overflowed_in_engine() {
+            after_overflow += 1;
+            if after_overflow > OVERFLOW_BACKSTOP_CALLS {
+                backstop();
+            }
+            return true;
+        }
         ticks = ticks.saturating_add(1);
         // Read the monotonic clock and discard it, so a host with no fuel or epochs can end a
         // runaway script by trapping in its clock import at its deadline. On the costliest simple
@@ -236,6 +259,60 @@ fn backstop() -> ! {
     core::arch::wasm32::unreachable();
     #[cfg(not(target_arch = "wasm32"))]
     std::process::exit(BACKSTOP_EXIT);
+}
+
+extern "C" {
+    /// Defined by the vendored QuickJS (ADR-0182), declared in no header: whether this runtime ever raised its
+    /// stack overflow. Only the engine sets it, so a script cannot, and a swallowing builtin cannot clear it.
+    fn JS_HasStackOverflowed(rt: *mut rquickjs::qjs::JSRuntime) -> bool;
+}
+
+thread_local! {
+    /// The live runtime's pointer, for the interrupt handler, which runs with no context in hand and
+    /// whose runtime rquickjs does not expose. `run_mode` sets it once its context exists and clears it
+    /// before the runtime is dropped; `new_runtime` clears it, so a runtime nobody registered reads false.
+    static ENGINE: Cell<*mut rquickjs::qjs::JSRuntime> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+fn stack_overflowed_in_engine() -> bool {
+    let rt = ENGINE.with(|e| e.get());
+    // SAFETY: a non-null pointer is the runtime that owns the calling handler, alive until `EngineGuard` clears it.
+    !rt.is_null() && unsafe { JS_HasStackOverflowed(rt) }
+}
+
+/// Registers `ctx`'s runtime for the handler; clears it again on drop.
+struct EngineGuard;
+
+impl EngineGuard {
+    fn new(ctx: &Context) -> EngineGuard {
+        ctx.with(|ctx| {
+            // SAFETY: `ctx` is a live context of the runtime.
+            let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+            ENGINE.with(|e| e.set(rt));
+        });
+        EngineGuard
+    }
+}
+
+impl Drop for EngineGuard {
+    fn drop(&mut self) {
+        ENGINE.with(|e| e.set(std::ptr::null_mut()));
+    }
+}
+
+/// Whether the engine raised its stack overflow in this runtime during the call. The overflow error
+/// is uncatchable, but a few builtins catch every exception, so this flag, not the error the call
+/// ended with, is what the answer rests on. The interrupt is the only other thing that stops a script
+/// the same way, and a tripped call is reported as `cpu-budget` before this is looked at (`run_mode`).
+fn stack_overflowed(ctx: &Ctx) -> bool {
+    // SAFETY: `ctx` is a live context of the runtime.
+    unsafe { JS_HasStackOverflowed(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
+}
+
+/// The error an overflowed stack reports, the way an exhausted heap does (ADR-0179): the code the
+/// host already maps to 507, with a fixed detail.
+fn stack_limit() -> InvocationError {
+    err("memory-limit", STACK_LIMIT_DETAIL)
 }
 
 /// The error a tripped interrupt bound reports; the code the host already maps to 429.
@@ -435,38 +512,42 @@ fn read_completion_request<'js>(
     req: &Object<'js>,
 ) -> rquickjs::Result<llm::CompletionRequest> {
     let invalid = |detail: String| throw(ctx, "invalid-input", &detail);
+    // A read that failed with a pending exception ran guest code (a getter, a `toString`), and the exception may be
+    // the uncatchable overflow or interrupt: it stays as raised. Only a value of the wrong type is `invalid-input`
+    // (the rule `js_to_pv` follows, ADR-0182).
+    let field = |e: rquickjs::Error, detail: String| if matches!(e, rquickjs::Error::Exception) { e } else { invalid(detail) };
 
     let connector: String = req
         .get::<_, Option<String>>("connector")
-        .map_err(|_| invalid("`connector` must be a string".to_string()))?
+        .map_err(|e| field(e, "`connector` must be a string".to_string()))?
         .ok_or_else(|| invalid("`connector` is required".to_string()))?;
     let system: Option<String> = req
         .get::<_, Option<String>>("system")
-        .map_err(|_| invalid("`system` must be a string when present".to_string()))?;
+        .map_err(|e| field(e, "`system` must be a string when present".to_string()))?;
     let model: Option<String> = req
         .get::<_, Option<String>>("model")
-        .map_err(|_| invalid("`model` must be a string when present".to_string()))?;
+        .map_err(|e| field(e, "`model` must be a string when present".to_string()))?;
     let max_output_tokens: Option<u32> =
-        req.get::<_, Option<u32>>("maxOutputTokens").map_err(|_| {
-            invalid("`maxOutputTokens` must be a non-negative integer when present".to_string())
+        req.get::<_, Option<u32>>("maxOutputTokens").map_err(|e| {
+            field(e, "`maxOutputTokens` must be a non-negative integer when present".to_string())
         })?;
     let temperature: Option<f32> = req
         .get::<_, Option<f32>>("temperature")
-        .map_err(|_| invalid("`temperature` must be a number when present".to_string()))?;
+        .map_err(|e| field(e, "`temperature` must be a number when present".to_string()))?;
     let raw_messages: Array = req
         .get::<_, Option<Array>>("messages")
-        .map_err(|_| invalid("`messages` must be an array".to_string()))?
+        .map_err(|e| field(e, "`messages` must be an array".to_string()))?
         .ok_or_else(|| invalid("`messages` is required".to_string()))?;
     let mut messages = Vec::with_capacity(raw_messages.len());
     for (i, item) in raw_messages.iter::<Object>().enumerate() {
-        let m = item.map_err(|_| invalid(format!("`messages[{i}]` must be an object")))?;
+        let m = item.map_err(|e| field(e, format!("`messages[{i}]` must be an object")))?;
         let role: String = m
             .get::<_, Option<String>>("role")
-            .map_err(|_| invalid(format!("`messages[{i}].role` must be a string")))?
+            .map_err(|e| field(e, format!("`messages[{i}].role` must be a string")))?
             .ok_or_else(|| invalid(format!("`messages[{i}].role` is required")))?;
         let content: String = m
             .get::<_, Option<String>>("content")
-            .map_err(|_| invalid(format!("`messages[{i}].content` must be a string")))?
+            .map_err(|e| field(e, format!("`messages[{i}].content` must be a string")))?
             .ok_or_else(|| invalid(format!("`messages[{i}].content` is required")))?;
         messages.push(llm::Message { role, content });
     }
@@ -1070,48 +1151,59 @@ fn run_with_limits(script: &[u8], input: &[u8], max_ticks: u32, heap: usize) -> 
 fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool) -> Result<Vec<u8>, InvocationError> {
     let (rt, tripped, refused) = new_runtime(max_ticks, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
+    let _engine = EngineGuard::new(&ctx);
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
 
-    let result = ctx.with(|ctx| {
-        install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
-        // Defining the entry point does not execute it; only the script's top level runs.
-        ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
-        // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
-        let handle: Option<Function> = if http {
-            match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
-                v if v.is_undefined() => None,
-                v => Some(v.into_function().ok_or_else(|| err("invalid-input", "handle is not a function"))?),
+    let (result, overflowed) = ctx.with(|ctx| {
+        let result = (|| -> Result<Vec<u8>, InvocationError> {
+            install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
+            // Defining the entry point does not execute it; only the script's top level runs.
+            ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
+            // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
+            let handle: Option<Function> = if http {
+                match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
+                    v if v.is_undefined() => None,
+                    v => Some(v.into_function().ok_or_else(|| err("invalid-input", "handle is not a function"))?),
+                }
+            } else {
+                None
+            };
+            let entry: Function = match &handle {
+                Some(h) => h.clone(),
+                None => {
+                    let missing = if http {
+                        "script must define a function `handle(input)` or `invoke(input)`"
+                    } else {
+                        "script must define a function `invoke(input)`"
+                    };
+                    ctx.globals().get("invoke").map_err(|_| err("invalid-input", missing))?
+                }
+            };
+            match entry.call::<_, Value>((input,)).catch(&ctx) {
+                Ok(ret) if handle.is_some() => apply_handle_return(&ctx, ret),
+                Ok(ret) => value_to_bytes(&ctx, ret),
+                // An UNCAUGHT host-capability error surfaces with its original code
+                // (property-final → 409, forbidden → 403); a script-level throw — incl.
+                // a host error the script caught and replaced — is a generic script-error.
+                Err(caught) => match host_error_from(&caught) {
+                    Some((code, message)) => Err(InvocationError { code, message }),
+                    None => Err(err("script-error", caught.to_string())),
+                },
             }
-        } else {
-            None
-        };
-        let entry: Function = match &handle {
-            Some(h) => h.clone(),
-            None => {
-                let missing = if http {
-                    "script must define a function `handle(input)` or `invoke(input)`"
-                } else {
-                    "script must define a function `invoke(input)`"
-                };
-                ctx.globals().get("invoke").map_err(|_| err("invalid-input", missing))?
-            }
-        };
-        match entry.call::<_, Value>((input,)).catch(&ctx) {
-            Ok(ret) if handle.is_some() => apply_handle_return(&ctx, ret),
-            Ok(ret) => value_to_bytes(&ctx, ret),
-            // An UNCAUGHT host-capability error surfaces with its original code
-            // (property-final → 409, forbidden → 403); a script-level throw — incl.
-            // a host error the script caught and replaced — is a generic script-error.
-            Err(caught) => match host_error_from(&caught) {
-                Some((code, message)) => Err(InvocationError { code, message }),
-                None => Err(err("script-error", caught.to_string())),
-            },
-        }
+        })();
+        (result, stack_overflowed(&ctx))
     });
-    // One check for every path above: a trip wins over whatever the aborted script produced.
+    // One check for every path above: a trip wins over whatever the aborted script produced,
+    // a stack overflow included (a script that overflowed after the trip was cut off for CPU).
     if tripped.get() {
         return Err(cpu_budget());
+    }
+    // An overflow ends the call whatever the script returned or threw afterwards: it is the
+    // engine's flag, never the error's text or class, that decides, so a guest's own `RangeError`
+    // with the same words stays ordinary. It also wins over a heap refusal the script caught earlier.
+    if overflowed {
+        return Err(stack_limit());
     }
     // A refused allocation makes the engine throw an error it words itself; once the heap refused
     // anything, a `script-error` is exhaustion and carries a fixed text, never the script's.

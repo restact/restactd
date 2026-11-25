@@ -60,6 +60,8 @@ restactd --version
 restactd                                 # serves http://127.0.0.1:8080
 ```
 
+`restactd` stays in the foreground. In a second terminal, set `VERSION` and `TARGET` and run the `export PATH=` line again before you use `restact`.
+
 Data stays in memory until you set `RESTACT_DATA_DIR`, for example `RESTACT_DATA_DIR=$PWD/data restactd`.
 
 Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md`, `LICENSE` and `THIRD-PARTY-LICENSES.txt`. The last lists the third-party crates that archive contains with their licences and licence texts. The host archives hold:
@@ -118,6 +120,8 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UN
 ```
 
 The container listens on `0.0.0.0` inside it, so with no authentication configured it refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` is set. That is fine for trying it on your own machine. Anywhere else, set `RESTACT_JWT_SECRET` instead (see [Configuration](../configuration.md)).
+
+The image holds the server only. To deploy and call verbs against it, unpack the `restact` archive as in [Unpack and run](#unpack-and-run) and put its `bin/` on your `PATH`; `restact` talks to `http://127.0.0.1:8080`, which is where the command above publishes the container. The [Quickstart](quickstart.md) is the first call to try.
 
 For production, pin the image by digest rather than by tag. The digests are listed in each release's notes, and you can read one from the registry:
 

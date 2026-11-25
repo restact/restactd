@@ -106,11 +106,18 @@ struct State {
     refresh_failed: HashMap<String, Instant>,
 }
 
+#[cfg(test)]
+type VerdictProbe = Arc<dyn Fn(usize, bool) + Send + Sync>;
+
 struct Inner {
     backend: Arc<dyn SecretsBackend>,
     clock: Arc<dyn QuotaClock>,
     permits: Arc<Semaphore>,
     st: std::sync::Mutex<State>,
+    /// Test seam: called just before a verdict is sent, with the free permit count and whether the
+    /// owner's slot is still held, so a cell can see what a woken waiter would see.
+    #[cfg(test)]
+    verdict_probe: std::sync::Mutex<Option<VerdictProbe>>,
 }
 
 pub(crate) struct KeyCache {
@@ -128,9 +135,11 @@ fn age(now: Instant, then: Instant) -> Duration {
 }
 
 impl Inner {
-    /// Records a finished resolve and wakes its waiters. Runs on the blocking thread before the permit
-    /// is released, so the permit count and the owner slot free together.
-    fn finish(&self, reference: &str, owner: OwnerTag, kind: Kind, key: Option<Arc<SecretValue>>, tx: &watch::Sender<Option<Verdict>>) {
+    /// Records a finished resolve, frees its owner slot and the permit it is handed (None when the
+    /// closure already dropped it, or none was taken), then wakes the waiters.
+    fn finish(&self, reference: &str, owner: OwnerTag, kind: Kind, key: Option<Arc<SecretValue>>, permit: Option<OwnedSemaphorePermit>, tx: &watch::Sender<Option<Verdict>>) {
+        // First, so whoever can see the outcome also sees the permit back.
+        drop(permit);
         let verdict = {
             let mut st = self.st.lock_safe();
             let now = self.clock.now();
@@ -155,6 +164,10 @@ impl Inner {
                 resolved.map_or(Verdict::Failed, Verdict::Key)
             }
         };
+        #[cfg(test)]
+        if let Some(probe) = self.verdict_probe.lock_safe().clone() {
+            probe(self.permits.available_permits(), self.st.lock_safe().owners.contains(&owner));
+        }
         let _ = tx.send(Some(verdict));
     }
 }
@@ -172,7 +185,7 @@ fn start_flight(inner: &Arc<Inner>, st: &mut State, owner: OwnerTag, reference: 
             None => match inner.permits.clone().acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
-                    inner.finish(&reference, owner, kind, None, &tx);
+                    inner.finish(&reference, owner, kind, None, None, &tx);
                     return;
                 }
             },
@@ -185,12 +198,12 @@ fn start_flight(inner: &Arc<Inner>, st: &mut State, owner: OwnerTag, reference: 
                 Ok(Ok(Some(v))) if !v.is_empty() => Some(Arc::new(SecretValue::new(v))),
                 _ => None,
             };
-            worker.finish(&r, owner, kind, key, &t);
-            drop(permit);
+            worker.finish(&r, owner, kind, key, Some(permit), &t);
         })
         .await;
         if joined.is_err() {
-            inner.finish(&reference, owner, kind, None, &tx);
+            // A panicked or cancelled closure has already dropped the permit.
+            inner.finish(&reference, owner, kind, None, None, &tx);
         }
     });
     rx
@@ -205,7 +218,7 @@ async fn wait(mut rx: FlightRx) -> Verdict {
 
 impl KeyCache {
     pub(crate) fn new(backend: Arc<dyn SecretsBackend>, clock: Arc<dyn QuotaClock>) -> Arc<KeyCache> {
-        Arc::new(KeyCache { inner: Arc::new(Inner { backend, clock, permits: Arc::new(Semaphore::new(RESOLVE_PERMITS)), st: Default::default() }) })
+        Arc::new(KeyCache { inner: Arc::new(Inner { backend, clock, permits: Arc::new(Semaphore::new(RESOLVE_PERMITS)), st: Default::default(), #[cfg(test)] verdict_probe: Default::default() }) })
     }
 
     /// The key for `reference`, from the cache or one single-flight resolve. A miss from an owner that
@@ -297,6 +310,11 @@ impl KeyCache {
         if let Some(f) = st.flights.get_mut(reference) {
             f.poisoned = true;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_verdicts(&self, probe: VerdictProbe) {
+        *self.inner.verdict_probe.lock_safe() = Some(probe);
     }
 
     #[cfg(test)]

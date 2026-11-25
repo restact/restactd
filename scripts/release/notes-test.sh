@@ -9,6 +9,9 @@
 #   `## [Unreleased]` section for a candidate. FILE is the runners' SHA256SUMS (`sha256sum` format).
 #   --wasm-runner-sums FILE is also required: the WebAssembly runner pair's SHA256SUMS. Both wasm hashes and the
 #   sha256 of that file itself (the single pin a JavaScript host uses) print under "Runner hashes".
+#   The notes also carry a `## Compatibility baseline` section between Downloads and Verify: the specification revision from
+#   <root>/release/protocol-revision (required: one line, 40 lowercase hex), the WIT package from <root>/wit/world.wit and a
+#   digest of <root>/wit/*.wit, the conformance version and the WIT status (`frozen.` for a final tag, `not frozen; ...` for a prerelease).
 #   Failure: exit 1, `notes: <reason>` on stderr, nothing on stdout; usage: exit 2.
 # r1 review: `--dispatch` (a boolean flag, no value) marks a workflow_dispatch rehearsal: the notes then
 # come from `## [X.Y.Z]` when it exists and else from `## [Unreleased]`; without it a tag stays strict.
@@ -190,7 +193,7 @@ refused "a tag run (no --dispatch) with only [Unreleased] is refused" "$(fx_repo
 R="$(fx_repo "$TMP" noimg 0.1.0 final)"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS"
 [ "$RC" -eq 0 ] && ok "notes without image digests still render" || bad "notes without image digests still render" "rc=$RC stderr=[$ERR]"
-wantnot "notes without image digests print no digest" "sha256:"
+if [ "$RC" -eq 0 ] && ! printf '%s\n' "$OUT" | grep 'sha256:' | grep -qv '^- WIT digest: '; then ok "notes without image digests print no image digest"; else bad "notes without image digests print no image digest"; fi
 want    "notes without image digests still print the runner hashes" "$JS"
 
 # ---- --no-images: PUBLISH_APPROVED off, nothing was pushed, so no image is named -------------------
@@ -206,6 +209,74 @@ want    "--no-images keeps the archive verify line" "gh attestation verify <arch
 want    "--no-images keeps the runner hashes" "$JS"
 notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
 want    "without --no-images the image section is unchanged" "ghcr.io/stackumi/restactd:0.1.0-full"
+
+# ---- the compatibility baseline ---------------------------------------------------------------------
+REV=e4d8db703deddfa01042eb0fbcce2fdedbb1bd81
+digest_of() { # the documented recipe, computed independently of notes.sh
+  local sum=(sha256sum)
+  command -v sha256sum >/dev/null 2>&1 || sum=(shasum -a 256)
+  (cd "$1/wit" && export LC_ALL=C && "${sum[@]}" -- *.wit) | "${sum[@]}" | cut -d' ' -f1
+}
+R="$(fx_repo "$TMP" base 0.1.0 final)"
+notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+want "the baseline names the protocol revision" "- Protocol revision: stackumi/restact@$REV"
+want "the baseline names the WIT package" "- WIT package: rest-act:plugin@0.1.0"
+want "the baseline carries the WIT digest, computed independently from the fixture's wit/" "- WIT digest: sha256:$(digest_of "$R")"
+want "the baseline names the conformance version" "- Conformance: restact-conformance 0.1.0"
+want "a final tag's WIT status is frozen" "- WIT status: frozen."
+wantnot "a final tag never says not frozen" "not frozen"
+if printf '%s\n' "$OUT" | awk '/^## /{h=$0; if (h == "## Compatibility baseline") n=NR} /^## Downloads/{d=NR} /^## Verify/{v=NR} END{exit !(d && n > d && v > n)}'; then ok "the baseline sits between Downloads and Verify"; else bad "the baseline sits between Downloads and Verify"; fi
+if printf '%s\n' "$OUT" | grep -A1 -x '## Compatibility baseline' | tail -1 | grep -qx ''; then ok "a blank line follows the baseline heading"; else bad "a blank line follows the baseline heading"; fi
+D1="$(digest_of "$R")"
+printf '// fixture types, edited\n\ninterface types {}\n' > "$R/wit/types.wit"
+notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+if [ "$(digest_of "$R")" != "$D1" ] && has "- WIT digest: sha256:$(digest_of "$R")" && ! has "$D1"; then ok "a one-comment change to a .wit file changes the digest"; else bad "a one-comment change to a .wit file changes the digest"; fi
+printf 'changed\n' > "$R/wit/README.md"; printf 'x\n' > "$R/wit/notes.txt"
+notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+if has "- WIT digest: sha256:$(digest_of "$R")"; then ok "files that are not .wit are outside the digest"; else bad "files that are not .wit are outside the digest"; fi
+R="$(fx_repo "$TMP" base-rc 0.1.0-rc.1 rc)"
+notes "$R" --tag v0.1.0-rc.1 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+want    "a candidate's WIT is not frozen" "- WIT status: not frozen; it may still change before the final release."
+wantnot "a candidate never says frozen" "WIT status: frozen"
+want    "a candidate's conformance version is the tag version" "- Conformance: restact-conformance 0.1.0-rc.1"
+R="$(fx_repo "$TMP" base-nopin 0.1.0 final)"
+rm "$R/release/protocol-revision"
+refused "a missing protocol-revision file is refused" "$R" 'protocol' --tag v0.1.0 "${A[@]}"
+for bad_rev in 'E4D8DB703DEDFA01042EB0FBCE2FDEDBB1BD81AA' 'e4d8db7' 'main' 'e4d8db703deddfa01042eb0fbcce2fdedbb1bd81 extra' ''; do
+  printf '%s\n' "$bad_rev" > "$R/release/protocol-revision"
+  refused "a malformed protocol-revision [$bad_rev] is refused" "$R" 'protocol' --tag v0.1.0 "${A[@]}"
+done
+printf 'e4d8db703deddfa01042eb0fbcce2fdedbb1bd81\ne4d8db703deddfa01042eb0fbcce2fdedbb1bd81\n' > "$R/release/protocol-revision"
+refused "a protocol-revision of two lines is refused" "$R" 'protocol' --tag v0.1.0 "${A[@]}"
+
+# The digest follows C byte order whatever the caller's locale: object.wit < object_query.wit < Zeta.wit only under C.
+if locale -a 2>/dev/null | grep -qix 'en_US\.utf-\?8'; then
+  R="$(fx_repo "$TMP" base-locale 0.1.0 final)"
+  printf '// a\n' > "$R/wit/object.wit"; printf '// b\n' > "$R/wit/object_query.wit"; printf '// c\n' > "$R/wit/Zeta.wit"
+  LOC="$(locale -a | grep -ix 'en_US\.utf-\?8' | head -n 1)"
+  OUT="$( cd "$R" && LC_ALL="$LOC" ./scripts/release/notes.sh --tag v0.1.0 "${A[@]}" --wasm-runner-sums "$TMP/wasm-SHA256SUMS" 2>"$TMP/err" )"; RC=$?
+  if [ "$RC" -eq 0 ] && has "- WIT digest: sha256:$(digest_of "$R")"; then ok "the digest is the C-locale recipe's under an en_US.UTF-8 caller"; else bad "the digest is the C-locale recipe's under an en_US.UTF-8 caller" "rc=$RC"; fi
+else
+  printf 'skip the en_US.UTF-8 digest case: the locale is not installed\n'
+fi
+R="$(fx_repo "$TMP" base-nested 0.1.0 final)"
+mkdir "$R/wit/sub"; printf '// n\n' > "$R/wit/sub/nested.wit"
+refused "a nested .wit file is refused" "$R" 'below the top level' --tag v0.1.0 "${A[@]}"
+R="$(fx_repo "$TMP" base-nopkg 0.1.0 final)"
+printf '// no package here\n\nworld verb {}\n' > "$R/wit/world.wit"
+refused "a world.wit without a package line is refused" "$R" 'package' --tag v0.1.0 "${A[@]}"
+printf 'package not a package;\n' > "$R/wit/world.wit"
+refused "a malformed package line is refused" "$R" 'package' --tag v0.1.0 "${A[@]}"
+rm "$R/wit/world.wit"
+refused "a missing world.wit is refused" "$R" 'package' --tag v0.1.0 "${A[@]}"
+if [ "$(id -u)" != 0 ]; then
+  R="$(fx_repo "$TMP" base-unreadable 0.1.0 final)"
+  chmod 000 "$R/wit/types.wit"
+  refused "an unreadable .wit file is refused, not digested" "$R" 'over wit/\*\.wit' --tag v0.1.0 "${A[@]}"
+  chmod 644 "$R/wit/types.wit"
+else
+  printf 'skip the unreadable .wit case: running as root\n'
+fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

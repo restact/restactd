@@ -34,6 +34,12 @@ fatal: data directory /data is in use (restactd server, pid 812, since 179251200
 
 The text in that file only names the holder; the lock decides. Process-isolation workers hold no handle on the lock; on Linux each one is killed when the host dies, so a killed host frees the directory at once and its workers die with it. If the filesystem cannot lock (some network filesystems), the host logs one warning and serves without the lock, except under `RESTACT_ISOLATION=process`, where the host refuses to start. Use PostgreSQL to run more than one node.
 
+#### Multi-key commits
+
+A verb that writes several objects at `atomic-invocation`, or any HTTP verb, commits them as one batch. The filesystem store hard-links each row it is about to replace into `store/state/`, writes the rows, and writes the object index once. If a write fails, it puts the old rows back and answers `503`; nothing of the batch is stored. The data directory must support hard links, as it must for the page-token key.
+
+If the rows cannot be put back, the log carries an error that lists each leftover shadow file in `store/state/`. The call's outcome is then unknown. Recover the old row from the shadow before you restart the host, because boot removes temp files from `store/state/`. A host that crashes in the middle of a batch can leave some of its rows written; the filesystem store has no journal. A worker killed mid-batch leaves its shadow files until the next boot removes them.
+
 #### Binary values and reclamation
 
 A binary value is deleted from `blobs/` when no object references it any more: after an overwrite or a delete of the object that held it, at the end of an invocation that wrote bytes it then did not commit (a trap, a refused or discarded write), and for leftovers at boot. Code blobs are kept: a blob is code while a deployment (or an entry in a deployment's history) names it, or while it is a runner. The two backends differ once a component is no longer named. On the file store the code mark lasts until the next start, and the boot pass then deletes the bytes of an undeployed component or of one that fell out of the history ring. On PostgreSQL the mark is never cleared and nothing deletes a code blob, so those bytes stay. Disk is freed; quota meters do not credit it back.
@@ -75,7 +81,7 @@ fatal: cannot connect to RESTACT_DATABASE_URL: RESTACT_DATABASE_URL permits a pl
 
 For a database that is reached over an untrusted network use `sslmode=verify-full` with a CA file. Set `RESTACT_PG_ALLOW_PLAINTEXT=1` only for a loopback or throwaway database such as the one in [`docker-compose.postgres.yml`](docker.md#docker-composepostgresyml). A bad URL is fatal at startup. A transient connect failure (a database that is still starting) is retried up to `RESTACT_PG_CONNECT_ATTEMPTS` times (default 5) within `RESTACT_PG_CONNECT_TIMEOUT_SECS` (default 180) so a node does not crash-loop.
 
-Every connection the host opens runs at READ COMMITTED, whatever the database's `default_transaction_isolation` says, because the advisory-lock bounds (the async-operation cap and eviction, the grants paths) rely on a transaction that waited on a lock seeing what committed meanwhile.
+Every connection the host opens runs at READ COMMITTED, whatever the database's `default_transaction_isolation` says, because the advisory-lock bounds (the async-operation cap and eviction, the schedule and subscription caps, the grants paths) rely on a transaction that waited on a lock seeing what committed meanwhile.
 
 Tuning variables, with defaults:
 
@@ -105,7 +111,7 @@ With `RESTACT_DATABASE_URL` set, you can run any number of identical nodes behin
 
 Every node needs the same `RESTACT_OBJECT_BINDING`. The verb critical section, the held refresh and `reown`'s anchor lock assume it, and a mixed cluster takes different locks for one write. Every node must also register the same native verbs (this matters to embedders that add their own). `POST /admin/reset` is not atomic across nodes, and a management write on any node (the resetting one included) can land between its clear and its wipe: stop the other nodes, make sure no management write is in flight, reset on one, then restart ([details](../http-api.md#operator-clean-reset-post-adminreset)).
 
-Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel, call, object-count and storage quotas are shared through the database. Only the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
+Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel, call, object-count and storage quotas and the schedule and subscription caps are shared through the database. Only the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
 
 Behavior when the database misbehaves:
 
@@ -126,14 +132,14 @@ The store decides where state lives. The executor decides where verb code runs. 
 | Select with | nothing | `RESTACT_ISOLATION=process` |
 | Where a verb runs | A Wasmtime instance inside the host process | A fresh worker process per request, the same binary re-executed |
 | Protects against | Everything the sandbox enforces: no ambient authority, capability confinement, fuel, wall-clock and memory limits | The above, plus a separate address space per request: one request cannot read another request's memory or the host process's |
-| Costs | Lowest latency | A process spawn and engine start per request, no worker pool |
+| Costs | Lowest latency | A process spawn and engine start per request, no worker pool, plus a reload of the deployed verbs, their components and, on the filesystem store, the object index, per request |
 | Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host refuses to start (exit 1) and names `RESTACT_ISOLATION`, `RESTACT_DATA_DIR` and `RESTACT_DATABASE_URL`. On macOS, or a Linux kernel or container without Landlock, it also refuses to start until `RESTACT_WORKER_CONFINEMENT` is `best-effort` or `off` (workers then run unconfined); see [what process isolation buys](../project/limits.md#what-process-isolation-buys) |
 
-Choose process isolation when untrusted tenants share the host. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
+Choose process isolation when untrusted tenants share the host. The [process-isolation envelope](performance.md#process-isolation-envelope) measures how its cost grows with deployed verbs, distinct components and stored objects. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
 
 Details of process isolation:
 
-- The worker re-opens the same store as the parent, so composition, shared budgets and capability attenuation all behave as they do in-process. The parent debits quota and fuel and kills a worker that passes `RESTACT_WORKER_TIMEOUT_MS` (default 30000).
+- The worker re-opens the same store as the parent, so composition, shared budgets and capability attenuation all behave as they do in-process. The parent debits quota and fuel and kills a worker that passes `RESTACT_WORKER_TIMEOUT_MS` (default 30000), except that a worker writing a granted batch of object writes gets up to 10 s more, so the batch is not cut off partway.
 - The host caches compiled components on disk, and serves them to workers, so nothing recompiles on every request. The cache lives in `RESTACT_COMPILE_CACHE_DIR` (default under `$XDG_CACHE_HOME/restactd` or `$HOME/.cache/restactd`), each entry is authenticated with an HMAC before loading, and `RESTACT_COMPILE_CACHE_MAX_BYTES` (default 2 GiB) caps it while the host runs, least recently used first, keeping the runners. In a container, mount a volume there or accept a cold cache after each restart. See [Isolation](../configuration.md#isolation).
 - Workers write diagnostics to stderr only; the parent captures the response from stdout.
 
@@ -159,6 +165,17 @@ Details of process isolation:
 | `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS` | 1e11, 512, 30000 | The ceiling a deployer's per-verb `fuel`, `mem_mb` and `wall_ms` requests are clamped to. |
 
 A verb that exceeds its own limit fails with `429` (fuel), `504` (wall clock) or `507` (memory); see [Troubleshooting](troubleshooting.md#budget-exhaustion).
+
+### Query cost
+
+A verb's `object.query`, the native `query` capability and the `GET /v1` listing page through a path prefix. The listing is always in path order; the other two can order by a property.
+
+- **Path order** (no `orderBy`): on the filesystem and memory stores a page after the first starts at its cursor in the sorted path index, so it reads about two pages of objects (at least 65) when most of them are readable. A page where few are readable examines up to 10,000 rows, and the first page of a descending query reads the whole prefix.
+- **Property order** (`orderBy` set): no store keeps an index over property values. The filesystem and memory stores read every object under the prefix once per page and hold about 10,000 rows in memory, not the whole prefix. They do not read the prefix again when access control or the predicate leaves the page short. PostgreSQL scans and sorts the matching prefix in SQL on each call, and a page that filtering leaves short can take several calls, one per batch (64 rows, or twice the page size when larger). Either way the cost of walking a collection grows with the prefix size times the pages walked.
+- **Scan cap**: one page examines at most 10,000 candidate rows and spends about 20,000 ancestor reads, the check running before each row. Past either, the page comes back short with a continuation token. Page off the token, never off a short page.
+- A verb's wall-clock deadline applies to its `object.query` scan, so a verb that outruns it ends with `504`. The listing and the native `query` capability pass no such deadline.
+
+For a collection ordered by a property, keep the prefixes narrow on every store.
 
 ### Recount the owner tally
 

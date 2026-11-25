@@ -55,6 +55,7 @@ mkgood() {
   rm -rf "$d"; mkdir -p "$c/src" "$c/quickjs/docs" "$c/quickjs/.github" "$c/vendor" "$d/repo/quickjs/patches" "$d/repo/manifest"
   printf '[package]\nname = "rquickjs-sys"\nversion = "0.0.1"\n' > "$c/Cargo.toml"
   printf 'pub fn f() {}\n' > "$c/src/lib.rs"
+  printf 'fn main() {\n    println!("cargo:rerun-if-env-changed=CC");\n}\n' > "$c/build.rs"
   printf 'line one\nline two\nline three\n' > "$c/quickjs/quickjs.c"
   printf 'MIT notice\n' > "$c/quickjs/LICENSE"
   printf 'a\n' > "$c/quickjs/quickjs.h"
@@ -69,6 +70,7 @@ mkgood() {
   mkdir -p "$d/repo/quickjs/rquickjs-sys/src" "$d/repo/quickjs/rquickjs-sys/quickjs"
   cp "$c/Cargo.toml" "$d/repo/quickjs/rquickjs-sys/Cargo.toml"
   cp "$c/src/lib.rs" "$d/repo/quickjs/rquickjs-sys/src/lib.rs"
+  cp "$c/build.rs" "$d/repo/quickjs/rquickjs-sys/build.rs"
   cp "$c/quickjs/LICENSE" "$d/repo/quickjs/rquickjs-sys/quickjs/LICENSE"
   cp "$c/quickjs/quickjs.h" "$d/repo/quickjs/rquickjs-sys/quickjs/quickjs.h"
   printf 'line one\nline two patched\nline three\n' > "$d/repo/quickjs/rquickjs-sys/quickjs/quickjs.c"
@@ -291,6 +293,87 @@ fresh; mkdir -p "$TMP/m/repo/manifest/.cargo"; printf '[patch.crates-io]\n"rquic
 refused "a cargo config spelling the crate with \\u escapes fails" 1 'config'
 fresh; printf '\n[[package]]\nname = "rquickjs-sys"\nversion = "0.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >> "$TMP/m/repo/manifest/Cargo.lock"; commit "$TMP/m"
 refused "a second rquickjs-sys lock entry fails" 1 'exactly one'
+
+# ---- the crate-level series: crate-patches/*.patch, relative to the crate root, build.rs only ----------------
+# The C series cannot carry a build.rs change (its patches apply under quickjs/ and are held to the C allowlist),
+# so a second series applies at the crate root and may edit build.rs and nothing else. The two allowlists stay apart.
+CP=quickjs/crate-patches
+CPN=0001-rerun-if-the-vendored-c-changes.patch
+CP_BUILD='diff --git a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -1,3 +1,4 @@
+ fn main() {
+     println!("cargo:rerun-if-env-changed=CC");
++    println!("cargo:rerun-if-changed=quickjs/quickjs.c");
+ }'
+# cpatch NAME BODY : write a crate-level patch into the fixture under test ($TMP/m) and commit it
+cpatch() {
+  mkdir -p "$TMP/m/repo/$CP"
+  printf 'From: selftest\n\nUpstream: none yet\nLicense: MIT\n---\n%s\n' "$2" > "$TMP/m/repo/$CP/$1"; commit "$TMP/m"
+}
+# the vendored tree as it stands once CP_BUILD is applied
+apply_build() { printf 'fn main() {\n    println!("cargo:rerun-if-env-changed=CC");\n    println!("cargo:rerun-if-changed=quickjs/quickjs.c");\n}\n' > "$TMP/m/repo/$V/build.rs"; commit "$TMP/m"; }
+
+fresh; cpatch "$CPN" "$CP_BUILD"; apply_build
+run "$TMP/m" --check
+if [ "$RC" -eq 0 ]; then ok "a crate patch editing build.rs, with the tree carrying the edit, passes --check"; else bad "a crate patch editing build.rs, with the tree carrying the edit, passes --check" "rc=$RC stderr=[$ERR]"; fi
+fresh; cpatch "$CPN" "$CP_BUILD"
+refused "a crate patch the tree does not carry fails --check naming build.rs" 1 'build\.rs'
+run "$TMP/m" --write
+if [ "$RC" -eq 0 ]; then ok "--write applies a crate patch (exit 0)"; else bad "--write applies a crate patch (exit 0)" "rc=$RC stderr=[$ERR]"; fi
+if grep -q 'rerun-if-changed=quickjs/quickjs.c' "$TMP/m/repo/$V/build.rs" 2>/dev/null; then ok "--write leaves the crate patch's edit in build.rs"; else bad "--write leaves the crate patch's edit in build.rs" "$(cat "$TMP/m/repo/$V/build.rs")"; fi
+( cd "$TMP/m/repo" && git add -A )
+run "$TMP/m" --check
+if [ "$RC" -eq 0 ]; then ok "--check passes after --write of a crate patch"; else bad "--check passes after --write of a crate patch" "rc=$RC stderr=[$ERR]"; fi
+
+fresh; cpatch "$CPN" "$(printf 'diff --git a/quickjs/quickjs.c b/quickjs/quickjs.c\n--- a/quickjs/quickjs.c\n+++ b/quickjs/quickjs.c\n@@ -1,3 +1,3 @@\n line one\n-line two patched\n+line two crate\n line three')"
+refused "a crate patch editing quickjs/quickjs.c (the C series' file) is refused" 1 'crate[ -]patch.*quickjs/quickjs\.c'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,3 @@\n [package]\n name = "rquickjs-sys"\n-version = "0.0.1"\n+version = "0.0.2"')"
+refused "a crate patch editing Cargo.toml is refused" 1 'crate[ -]patch.*Cargo\.toml'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn f() {}\n+pub fn f() { drop(1) }')"
+refused "a crate patch editing src/lib.rs is refused" 1 'crate[ -]patch.*src/lib\.rs'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\nold mode 100644\nnew mode 100755')"
+refused "a crate patch with a mode change is refused" 1 'crate[ -]patch.*mode change'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\nindex 7898192..6178079 100644\nGIT binary patch\nliteral 2\nJcmYdHdH?\n\nliteral 2\nJcmYdHdH?\n')"
+refused "a crate patch with a binary hunk is refused" 1 'crate[ -]patch.*binary hunk'
+fresh; cpatch "$CPN" "$(printf -- '--- /dev/null\n+++ b/extra.rs\n@@ -0,0 +1 @@\n+fn x() {}')"
+refused "a crate patch that adds a file is refused" 1 'crate[ -]patch.*adds or removes a file'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/moved.rs\nsimilarity index 100%%\nrename from build.rs\nrename to moved.rs')"
+refused "a crate patch that renames a file is refused" 1 'crate[ -]patch.*adds or removes a file'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/copied.rs\nsimilarity index 100%%\ncopy from build.rs\ncopy to copied.rs')"
+refused "a crate patch that copies a file is refused" 1 'crate[ -]patch.*adds or removes a file'
+# three levels up from the crate root inside the script's work dir is its TMPDIR ($TMP/t), which outlives the run
+fresh; rm -f "$TMP/t/outside.txt"; cpatch "$CPN" "$(printf -- '--- /dev/null\n+++ b/../../../outside.txt\n@@ -0,0 +1 @@\n+x')"
+refused "a crate patch with a ../ path is refused as an invalid path, naming the patch" 1 'crate[ -]patch 0001-rerun.*invalid path'
+if [ ! -e "$TMP/t/outside.txt" ]; then ok "a crate patch with a ../ path writes nothing outside the crate root"; else bad "a crate patch with a ../ path writes nothing outside the crate root" "$TMP/t/outside.txt exists"; fi
+fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-fn main() {\n-    println!("cargo:rerun-if-env-changed=CC");\n-}')"
+refused "a crate patch that deletes build.rs is refused" 1 'crate[ -]patch.*adds or removes a file'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ b/build.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    println!("cargo:rerun-if-env-changed=LD");\n+    println!("cargo:rerun-if-changed=quickjs/quickjs.c");\n }')"
+refused "a crate patch that does not apply fails closed, naming it" 1 '0001-rerun'
+# wcell NAME BODY PATTERN : with a crate patch that must be refused, --write on a dirtied tree exits 1, says PATTERN
+# and leaves the whole vendored tree byte for byte as it was (a write of the pristine tree would change it)
+wcell() {
+  fresh; cpatch "$CPN" "$2"
+  echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"; echo x > "$TMP/m/repo/$V/stray.c"
+  before="$(cd "$TMP/m/repo/$V" && find . -type f | sort | xargs cksum)"; run "$TMP/m" --write
+  if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -Eq "$3" && [ "$(cd "$TMP/m/repo/$V" && find . -type f | sort | xargs cksum)" = "$before" ]; then ok "$1"
+  else bad "$1" "rc=$RC stderr=[$ERR]"; fi
+}
+wcell "--write with a crate patch that does not apply exits 1, names it and leaves the tree untouched" \
+  "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ b/build.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    println!("cargo:rerun-if-env-changed=LD");\n+    println!("cargo:rerun-if-changed=quickjs/quickjs.c");\n }')" '0001-rerun'
+wcell "--write with a crate patch editing Cargo.toml exits 1, names it and leaves the tree untouched" \
+  "$(printf 'diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,3 @@\n [package]\n name = "rquickjs-sys"\n-version = "0.0.1"\n+version = "0.0.2"')" 'crate[ -]patch.*Cargo\.toml'
+
+# an empty or absent crate-patches/ stays valid (a directory git cannot track empty holds a placeholder)
+fresh; mkdir -p "$TMP/m/repo/$CP"; : > "$TMP/m/repo/$CP/.gitkeep"; commit "$TMP/m"
+run "$TMP/m" --check
+if [ "$RC" -eq 0 ]; then ok "an empty crate-patches/ passes --check"; else bad "an empty crate-patches/ passes --check" "rc=$RC stderr=[$ERR]"; fi
+run "$TMP/m" --write
+if [ "$RC" -eq 0 ]; then ok "an empty crate-patches/ passes --write"; else bad "an empty crate-patches/ passes --write" "rc=$RC stderr=[$ERR]"; fi
+fresh
+run "$TMP/m" --check
+if [ "$RC" -eq 0 ] && [ ! -e "$TMP/m/repo/$CP" ]; then ok "an absent crate-patches/ passes --check"; else bad "an absent crate-patches/ passes --check" "rc=$RC stderr=[$ERR]"; fi
 
 # ---- --write is the one sanctioned way to change the tree ------------------------------------------------
 fresh; echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"; echo x > "$TMP/m/repo/$V/stray.c"; ( cd "$TMP/m/repo" && git rm -q "$V/src/lib.rs" )

@@ -556,3 +556,29 @@ async fn a_caught_callee_trap_keeps_the_callers_writes() {
         }
     }
 }
+
+// ---- a stack overflow a builtin swallows still ends the call and runs no guest code ---------------------
+
+// The Promise constructor swallows the overflow; the script then writes through a call. The call ends 507
+// `memory-limit` and the write never happened, read back from the store.
+cell!(a_swallowed_stack_overflow_runs_no_write, |st, tok, be| {
+    let root = uniq("so").replace('-', "");
+    let src = format!(
+        "function invoke(i){{ function r(){{ new Promise(r); }} r(); obj.setAt('{root}/fin', 'fin', '1'); return 'resumed'; }}"
+    );
+    let route = deploy(&st, &tok, "action", "&object=allow&exec=public&wall_ms=30000", &src, "so").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::INSUFFICIENT_STORAGE, "[{be}] {}", o.text);
+    assert!(o.text.contains("memory-limit"), "[{be}] {}", o.text);
+    let l = send(&st, "GET", &format!("/v1/{root}/fin"), &tok, "application/json", Vec::new(), &[]).await;
+    assert_eq!(l.status, StatusCode::NOT_FOUND, "[{be}] the write after the swallowed overflow never happened: {}", l.text);
+});
+
+// A source nested deeper than the parser can follow is refused at deploy as `422` `invalid-source`.
+cell!(a_source_nested_deeper_than_the_parser_can_follow_is_422_invalid_source, |st, tok, be| {
+    let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
+    let route = format!("{}:run", uniq("deep").replace('-', ""));
+    let r = send(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript"), &tok, "text/javascript", src.into_bytes(), &[]).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", r.text);
+    assert!(r.text.contains("invalid-source"), "[{be}] {}", r.text);
+});
