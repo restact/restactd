@@ -161,7 +161,7 @@ Facts the decision rests on:
 
 ## Amendment, 2026-11-24: a crate-level series for `build.rs`
 
-D1 and D2 cover patches under `quickjs/`. A second series, `examples/js-runner/quickjs/crate-patches/NNNN-*.patch`
+Approved by Christopher Byrd, 2026-11-24 (Approval). D1 and D2 cover patches under `quickjs/`. A second series, `examples/js-runner/quickjs/crate-patches/NNNN-*.patch`
 (paths relative to the crate root, `Upstream:` and `License: MIT` trailers), changes three things in the rules:
 
 - **`build.rs` only.** The crate-level series may touch `build.rs` and no other file, by text edit only.
@@ -208,6 +208,9 @@ and the unaudited GC entry carries its measured figure.
 Approved by Christopher Byrd, 2026-11-24: three cost-row limits that the runner build carrying patch 0033 moves, each at its
 measured figure (ADR-0186 D8): `map_has_short_keys/2047` and `/2049` from 3.4% to 4.1%, `ab_resize/2047` and `/2049`
 from 2.2% to 2.4%, and `ta_copywithin/2047` and `/2049`, new, at 2.3%.
+Approved by Christopher Byrd, 2026-11-24: the crate-level series (Amendment, 2026-11-24), as scoped there: a second
+series that may touch the vendored crate's `build.rs` and nothing else, with its own check; the C series' allowlist
+stays as strict as it is; no change to what is compiled or how.
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
