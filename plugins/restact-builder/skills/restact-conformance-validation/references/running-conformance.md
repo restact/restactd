@@ -93,8 +93,9 @@ profile or flag exits 2 before any request. Two core checks assert the reserved 
 The table is coloured only when stdout is a terminal and `NO_COLOR` is unset or empty.
 `--format json` prints one JSON object per line for each check instead of the table, and nothing
 else on stdout: `{"id":"CORE/DISC-03","result":"PASS","detail":null}`. `result` is
-`PASS`/`FAIL`/`WARN`/`SKIP`; `detail` is the reason, `null` on a PASS. The exit code and stderr do
-not change; an unknown format exits 2 like an unknown profile.
+`PASS`/`FAIL`/`WARN`/`SKIP`; `detail` is the reason, `null` on a PASS unless the check adds a note:
+which of several allowed outcomes the server gave, or a leg it did not run. The exit code and
+stderr do not change; an unknown format exits 2 like an unknown profile.
 
 ## Coverage (what it asserts)
 
@@ -106,7 +107,8 @@ not change; an unknown format exits 2 like an unknown profile.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
   refuses the changed payload with `422`); a server that re-executes is a SKIP.
 - **`SHOULD`:** a compute limit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`); a WARN
-  if not.
+  if not. A server with no per-verb compute limit answers the setup's `fuel` declaration with `501`; the
+  setup then deploys that fixture again without it.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —

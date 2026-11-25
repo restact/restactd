@@ -612,8 +612,10 @@ impl Store for Spy {
         self.inner.probe_foreign_descendant(prefix, owner, bound)
     }
     fn note_foreign_write(&self) { self.inner.note_foreign_write() }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }

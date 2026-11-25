@@ -147,7 +147,8 @@ async fn a_worker_that_commits_and_returns_no_reply_leaves_the_key_accepted_and_
     let (Some(wasm), real) = (guest(OPS), real_worker()) else { return };
     // The real worker runs and commits; its reply is discarded, so the parent never sees one.
     // The proxy still answers the worker's component queries; only the final reply never reaches the parent.
-    let h = Host::isolated(3_000, |d| {
+    // An upper bound only: the worker exits by itself once its reply is dropped, so the deadline never needs to fire.
+    let h = Host::isolated(10_000, |d| {
         let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(d, &real);
         std::fs::write(out.join("mode"), "dropreply").unwrap();
         script(d, "commit-then-lost.sh", &format!("echo x >> '{{count}}'\nexec '{}' \"$@\"", proxy.display()))

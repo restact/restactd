@@ -84,3 +84,11 @@ test("the workerd section does not count a point stopped at the maximum as compl
   assert.equal(w.largest_completed_point.name, "small");
   assert.equal(w.completed_above_128_mib, false);
 });
+
+test('a third run settles a point whose item keeps its points under a key', () => {
+  const R = build({ rerun: true }).results.reruns.points.filter((p) => p.path === 'translation_cost/points/0/with_pool_parity/time_ms');
+  assert.equal(R.length, 1);
+  assert.equal(R[0].run3, 1050);
+  assert.equal(R[0].final, 1000);
+  assert.equal(R[0].agrees, true);
+});

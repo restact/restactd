@@ -69,14 +69,21 @@ fn write_cap_problem(noun: &str) -> Response {
     )
 }
 
+/// The published registry map. Records are shared, so a writer's copy clones the keys and bumps the record pointers.
+pub(crate) type LiveMap = HashMap<String, Arc<RegistrationRecord>>;
+
 /// Live registration state: the in-memory registry the firing loops consult,
 /// the persistence handle, and the env-configured bounds. One per host.
 pub(crate) struct RegState {
     /// Persistence (the SAME store the executor uses, so `registrations.json`
     /// lands beside `deployments.json`).
     pub(crate) store: Arc<dyn Store>,
-    /// The live registry, keyed by id; loaded from the store at startup.
-    pub(crate) live: RwLock<HashMap<String, RegistrationRecord>>,
+    /// The published registry, keyed by id; loaded from the store at startup. The lock is held only to clone or
+    /// swap the `Arc` (ADR-0183), never across store I/O; every change goes through [`RegState::writer`].
+    live: RwLock<Arc<LiveMap>>,
+    /// Held by every writer from before its store I/O until it publishes, so writers never interleave.
+    /// A runtime worker never takes it.
+    writer: Mutex<()>,
     counter: AtomicU64,
     /// Per-subscription last-firing instants (the min-gap rate limit, the
     /// publish→fire→publish loop bound).
@@ -163,15 +170,16 @@ impl RegState {
         max_subscriptions: usize,
         sub_min_gap_ms: u64,
     ) -> Self {
-        let live: HashMap<String, RegistrationRecord> = store
+        let live: LiveMap = store
             .registrations()
             .unwrap_or_default()
             .into_iter()
-            .map(|r| (r.id.clone(), r))
+            .map(|r| (r.id.clone(), Arc::new(r)))
             .collect();
         Self {
             store,
-            live: RwLock::new(live),
+            live: RwLock::new(Arc::new(live)),
+            writer: Mutex::new(()),
             counter: AtomicU64::new(0),
             sub_last_fired: Mutex::new(HashMap::new()),
             schedules_enabled,
@@ -184,6 +192,60 @@ impl RegState {
             #[cfg(test)]
             sweep_hook: Mutex::new(None),
         }
+    }
+
+    /// The registry as last published. A reader works on this copy without a lock and may see the map from
+    /// before a writer that is still running; every writer publishes before it answers.
+    pub(crate) fn snapshot(&self) -> Arc<LiveMap> {
+        self.live.read_safe().clone()
+    }
+
+    /// Take the writer mutex. Blocks the thread, so call it from a blocking closure, never a runtime worker. Private
+    /// so that rule can be audited in this file.
+    fn writer(&self) -> RegWriter<'_> {
+        RegWriter { regs: self, _guard: self.writer.lock_safe() }
+    }
+
+    /// Test seam: hold the writer mutex, as a writer parked in its store I/O does.
+    #[cfg(test)]
+    pub(crate) fn test_hold_writer(&self) -> impl Sized + '_ {
+        self.writer()
+    }
+
+    /// Test seam: insert or replace a registration as a writer would, with no store write.
+    #[cfg(test)]
+    pub(crate) fn test_insert(&self, rec: RegistrationRecord) {
+        self.writer().insert(rec);
+    }
+
+    /// Test seam: drop a registration from the published map only.
+    #[cfg(test)]
+    pub(crate) fn test_remove(&self, id: &str) {
+        self.writer().remove(id);
+    }
+
+    /// Test seam: empty the published map only.
+    #[cfg(test)]
+    pub(crate) fn test_clear(&self) {
+        self.writer().publish(LiveMap::new());
+    }
+
+    /// Test seam: keep the registrations `keep` names, in the published map only.
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn test_retain(&self, mut keep: impl FnMut(&str) -> bool) {
+        let w = self.writer();
+        let mut next = (*w.current()).clone();
+        next.retain(|id, _| keep(id));
+        w.publish(next);
+    }
+
+    /// Test seam: change one registration in the published map only.
+    #[cfg(test)]
+    pub(crate) fn test_update(&self, id: &str, change: impl FnOnce(&mut RegistrationRecord)) {
+        let w = self.writer();
+        let mut rec = (**w.current().get(id).expect("the registration is live")).clone();
+        change(&mut rec);
+        w.insert(rec);
     }
 
     /// Resolves once every enqueued firing has finished (test seam: the loops no longer
@@ -270,6 +332,41 @@ fn render_outcome(rec: &RegistrationRecord, v: &mut serde_json::Value) {
     }
 }
 
+/// The writer mutex held: the one place the published map changes. The map cannot move while this guard is
+/// alive, so a writer reads [`RegWriter::current`], does its store I/O, then publishes the next map (ADR-0183).
+struct RegWriter<'a> {
+    regs: &'a RegState,
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl RegWriter<'_> {
+    fn current(&self) -> Arc<LiveMap> {
+        self.regs.snapshot()
+    }
+
+    /// Swap in `next`. The snapshot lock is held for the pointer swap only: the previous map is freed after
+    /// the guard is released, so a reader never waits behind that free.
+    fn publish(&self, next: LiveMap) {
+        let next = Arc::new(next);
+        let old = std::mem::replace(&mut *self.regs.live.write_safe(), next);
+        drop(old);
+    }
+
+    /// Publish the current map with `rec` inserted or replaced.
+    fn insert(&self, rec: RegistrationRecord) {
+        let mut next = (*self.current()).clone();
+        next.insert(rec.id.clone(), Arc::new(rec));
+        self.publish(next);
+    }
+
+    /// Publish the current map without `id`.
+    fn remove(&self, id: &str) {
+        let mut next = (*self.current()).clone();
+        next.remove(id);
+        self.publish(next);
+    }
+}
+
 /// Record one firing's outcome on registration `id` (restact#1002): `outcome` is `ok`, `error` or
 /// `skipped`, `code` the reserved code of the latter two, and `started_at` the firing's start
 /// (claim) time, not its finish time. The pool can finish one owner's firings out of order, so an
@@ -277,7 +374,7 @@ fn render_outcome(rec: &RegistrationRecord, v: &mut serde_json::Value) {
 /// writes only when the persisted record changes (see [`crate::store::RegOutcome::apply`]). A
 /// store shared by several nodes (`decides_outcomes`) is sent every outcome and decides in one
 /// statement, because this node's copy of the record can be stale; the row it answers with
-/// replaces the copy. A missing id is a no-op, never an insert; the live write lock is held across
+/// replaces the copy. A missing id is a no-op, never an insert; the writer mutex is held across
 /// the store write, as DELETE holds it across its removal, so a deleted registration is never
 /// resurrected. A failed store write leaves the copy as it was, so the next firing tries again.
 pub(crate) fn record_outcome(
@@ -287,8 +384,9 @@ pub(crate) fn record_outcome(
     outcome: &str,
     code: Option<&str>,
 ) {
-    let mut live = state.regs.live.write_safe();
-    let Some(cur) = live.get_mut(id) else { return };
+    let w = state.regs.writer();
+    let map = w.current();
+    let Some(cur) = map.get(id) else { return };
     let store = &state.regs.store;
     let warn = |e: std::io::Error, rec: &RegistrationRecord| {
         tracing::warn!(
@@ -299,20 +397,24 @@ pub(crate) fn record_outcome(
     };
     if store.decides_outcomes() {
         match store.record_registration_outcome(cur, started_at, outcome, code) {
-            Ok(Some(row)) => cur.outcome = row,
+            Ok(Some(row)) => {
+                let mut next = (**cur).clone();
+                next.outcome = row;
+                w.insert(next);
+            }
             Ok(None) => {}
             Err(e) => warn(e, cur),
         }
         return;
     }
-    let mut next = cur.clone();
+    let mut next = (**cur).clone();
     if next.outcome.apply(started_at, outcome, code) {
         if let Err(e) = store.record_registration_outcome(&next, started_at, outcome, code) {
             warn(e, cur);
             return;
         }
     }
-    *cur = next;
+    w.insert(next);
 }
 
 /// The target must resolve to a deployed **action** (firings are side-effecting). Reads no store.
@@ -385,14 +487,14 @@ impl RegState {
     /// store, where this is idempotent with `Store::wipe_all`. The firing loops
     /// re-read `live` each sweep/delivery, so no loop restart is needed.
     pub(crate) fn clear(&self) {
-        // Rows and live entries go under one live write lock, as in DELETE, so a schedule
+        // Rows and live entries go under the writer mutex, as in DELETE, so a schedule
         // sweep's claim (which holds it too) cannot write a row back after the reset.
         {
-            let mut live = self.live.write_safe();
-            for id in live.keys() {
+            let w = self.writer();
+            for id in w.current().keys() {
                 let _ = self.store.delete_registration(id);
             }
-            live.clear();
+            w.publish(LiveMap::new());
         }
         self.sub_last_fired.lock_safe().clear();
     }
@@ -407,10 +509,10 @@ impl RegState {
     // Driven by the PostgreSQL registration listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn reload_from_store(&self) {
-        // The live table is held from before the store read through the swap (read-your-writes,
-        // as the verb registry applies it): a create or delete persists, then takes this lock to
-        // update the table, so a reload that read earlier cannot swap an older snapshot over it.
-        let mut live = self.live.write_safe();
+        // The writer mutex is held from before the store read through the swap (read-your-writes,
+        // as the verb registry applies it): a create or delete persists, then publishes under the
+        // same mutex, so a reload that read earlier cannot swap an older snapshot over it.
+        let w = self.writer();
         let recs = match self.store.registrations() {
             Ok(r) => r,
             Err(e) => {
@@ -422,12 +524,11 @@ impl RegState {
                 return;
             }
         };
-        let fresh: HashMap<String, RegistrationRecord> =
-            recs.into_iter().map(|r| (r.id.clone(), r)).collect();
+        let fresh: LiveMap = recs.into_iter().map(|r| (r.id.clone(), Arc::new(r))).collect();
         self.sub_last_fired
             .lock_safe()
             .retain(|id, _| fresh.contains_key(id));
-        *live = fresh;
+        w.publish(fresh);
     }
 }
 
@@ -714,27 +815,29 @@ async fn create_registration(
         grant,
         outcome: Default::default(),
     };
-    // The cap count, the store write, the live insert, the peer notify and the audit line are one step on
-    // the blocking pool, so a dropped request still completes and logs it once. The write lock makes the
-    // count and the insert atomic, so concurrent creates cannot both pass at cap minus one. A create already
-    // at its cap is refused under the read lock, so a flood of refusals never queues a writer ahead of
-    // other tenants' readers. The lock order is the delete's and the claim's (live, then the store's own).
+    // The cap count, the store write, the publish, the peer notify and the audit line are one step on
+    // the blocking pool, so a dropped request still completes and logs it once. The writer mutex makes the
+    // count and the publish atomic, so concurrent creates cannot both pass at cap minus one. A create already
+    // at its cap is refused from the snapshot before the mutex, so a flood of refusals never queues behind a
+    // writer. The lock order is the delete's and the claim's (writer mutex, then the store's own).
+    // The count only covers this node: on a store shared by several nodes the database decides the
+    // cap in the write's own transaction, so a peer this node has not heard from cannot be exceeded.
     let (st, r, noun_s) = (state.clone(), rec.clone(), noun.to_string());
     let done = crate::invoke::run_store_blocking(move || -> Result<bool, std::io::Error> {
         let _slot = write_slot;
-        let owned = |live: &HashMap<String, RegistrationRecord>| {
-            live.values().filter(|x| x.kind == r.kind && x.owner == r.owner).count()
-        };
-        if owned(&st.regs.live.read_safe()) >= cap {
+        let owned = |live: &LiveMap| live.values().filter(|x| x.kind == r.kind && x.owner == r.owner).count();
+        if owned(&st.regs.snapshot()) >= cap {
             return Ok(false);
         }
-        let mut live = st.regs.live.write_safe();
-        if owned(&live) >= cap {
+        let w = st.regs.writer();
+        if owned(&w.current()) >= cap {
             return Ok(false);
         }
-        st.regs.store.put_registration(&r)?;
-        live.insert(r.id.clone(), r.clone());
-        drop(live);
+        if !st.regs.store.create_registration(&r, cap)? {
+            return Ok(false);
+        }
+        w.insert(r.clone());
+        drop(w);
         // Tell peer nodes to reload their live registry (ADR-0050); no-op single-node, so the
         // schedule/subscription is known cluster-wide and can fail over.
         st.coordinator.notify_registration_change();
@@ -788,8 +891,8 @@ async fn list_registrations(
         return axum::Json(serde_json::json!({ noun: Vec::<serde_json::Value>::new() }))
             .into_response();
     }
-    // `live` is held across a registration write's store call, so waiting on it parks the thread: the read
-    // runs on the blocking pool under a read permit like the other listings (ADR-0175).
+    // The snapshot is a pointer clone under a lock held only for the clone, but the filter and sort walk every registration on the node, so the
+    // read runs on the blocking pool under a read permit like the other listings (ADR-0175).
     let permit = match state.acquire_read(&principal, noun).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -798,11 +901,10 @@ async fn list_registrations(
     let items = crate::invoke::run_blocking_read(permit, move || {
         let mut items: Vec<serde_json::Value> = st
             .regs
-            .live
-            .read_safe()
+            .snapshot()
             .values()
             .filter(|r| r.kind == kind && r.owner == owner)
-            .map(record_json)
+            .map(|r| record_json(r))
             .collect();
         items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         items
@@ -844,8 +946,8 @@ async fn registration_item(
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &method) {
         return resp;
     }
-    // A delete takes its slot before the registry lookup: a held write holds the registry lock, and a
-    // refusal must not queue behind it. The slot moves into the blocking closure below.
+    // A delete takes its slot before the registry lookup, so a refusal never waits on anything. The slot
+    // moves into the blocking closure below.
     let write_slot = if method == Method::DELETE {
         match state.regs.write_slots.try_slot(&state, &principal) {
             Ok(slot) => slot,
@@ -859,21 +961,20 @@ async fn registration_item(
     let owned = if state.is_anonymous_under_auth(&principal) {
         None
     } else {
-        // The lookup waits on `live`, which a registration write holds across its store call, so it runs on
-        // the blocking pool: a GET or HEAD under a read permit (ADR-0175), a DELETE without one.
+        // A snapshot lookup waits on no writer, so a DELETE needs no hop for it and a GET or HEAD keeps
+        // only its read permit (ADR-0175).
         let (st, rid, label) = (state.clone(), id.clone(), principal.label().to_string());
-        let lookup = move || st.regs.live.read_safe().get(&rid).filter(|r| r.kind == kind && r.owner == label).cloned();
-        let found = if method == Method::DELETE {
-            crate::invoke::run_store_blocking(lookup).await
+        let lookup = move || st.regs.snapshot().get(&rid).filter(|r| r.kind == kind && r.owner == label).map(|r| (**r).clone());
+        if method == Method::DELETE {
+            lookup()
         } else {
             match state.acquire_read(&principal, noun).await {
-                Ok(permit) => crate::invoke::run_blocking_read(permit, lookup).await,
+                Ok(permit) => match crate::invoke::run_blocking_read(permit, lookup).await {
+                    Ok(r) => r,
+                    Err(_) => return crate::data_plane::store_fault_problem(noun),
+                },
                 Err(resp) => return resp,
             }
-        };
-        match found {
-            Ok(r) => r,
-            Err(_) => return crate::data_plane::store_fault_problem(noun),
         }
     };
     let Some(rec) = owned else {
@@ -887,7 +988,7 @@ async fn registration_item(
     match method {
         Method::GET | Method::HEAD => axum::Json(record_json(&rec)).into_response(),
         Method::DELETE => {
-            // The store row and the live entry go under one live write lock, so a schedule
+            // The store row and the live entry go under the writer mutex, so a schedule
             // sweep's claim (which holds it too) cannot write the row back after this.
             // The whole block runs on the blocking pool: the delete writes, and the notify is a
             // database call on PostgreSQL. The audit line is inside it, so a dropped request still
@@ -901,9 +1002,9 @@ async fn registration_item(
             let done = crate::invoke::run_store_blocking(move || -> std::io::Result<()> {
                 let _slot = write_slot;
                 {
-                    let mut live = st.regs.live.write_safe();
+                    let w = st.regs.writer();
                     st.regs.store.delete_registration(&rid)?;
-                    live.remove(&rid);
+                    w.remove(&rid);
                 }
                 st.regs.sub_last_fired.lock_safe().remove(&rid);
                 // Propagate the removal to peer nodes (ADR-0050); no-op single-node.
@@ -1077,11 +1178,11 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
     let exec = state.exec.clone();
     let route = rec.target.clone();
     // A schedule or subscription removed while this firing waited for its permit must not start: re-check
-    // once the permit is held (a read lock, released before the invoke).
+    // once the permit is held (a snapshot read, so it never waits on a writer).
     let regs = state.regs.clone();
     let (kind, rec_id) = (rec.kind.clone(), rec.id.clone());
     let res = run_wasm_blocking(&state.wasm_limiter, move || {
-        if !regs.live.read_safe().contains_key(&rec_id) {
+        if !regs.snapshot().contains_key(&rec_id) {
             return Ran::Gone;
         }
         // On a store shared by several nodes the in-memory table can lag a peer's DELETE, so
@@ -1434,13 +1535,13 @@ fn warn_queue_full(rec: &RegistrationRecord) {
 /// of missed intervals). Returns how many it enqueued for firing (test seam — the loop is a thin
 /// wrapper, so tests drive sweeps deterministically without sleeping).
 pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize {
-    let due: Vec<RegistrationRecord> = {
-        let live = state.regs.live.read_safe();
-        live.values()
-            .filter(|r| due_at(r).is_some_and(|t| t <= now))
-            .cloned()
-            .collect()
-    };
+    let due: Vec<RegistrationRecord> = state
+        .regs
+        .snapshot()
+        .values()
+        .filter(|r| due_at(r).is_some_and(|t| t <= now))
+        .map(|r| (**r).clone())
+        .collect();
     let mut fired = 0;
     for mut rec in due {
         #[cfg(test)]
@@ -1459,21 +1560,21 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
         // `last_fired` — in-process this single node always wins; on PostgreSQL a
         // compare-and-swap on `prev` means exactly ONE node fires each due row, so a
         // schedule fires once cluster-wide rather than once per node.
-        // The live write lock spans the presence re-check, the claim and the insert (never
-        // the firing), and DELETE holds the same lock across its store removal. So a delete
+        // The writer mutex spans the presence re-check, the claim and the publish (never
+        // the firing), and DELETE holds the same mutex across its store removal. So a delete
         // either lands before this block, and the schedule is skipped with no row written, or
         // after it, and removes the row and the entry this block wrote.
         // The block runs on the blocking pool: the claim writes (an fsync, or a database round trip).
         let (st, sched_id) = (state.clone(), rec.id.clone());
         let step = crate::invoke::run_store_blocking(move || {
-            let mut live = st.regs.live.write_safe();
-            // The sweep's snapshot predates this lock; the outcome is host-written and may have
+            let w = st.regs.writer();
+            // The sweep's snapshot predates this mutex; the outcome is host-written and may have
             // moved since, and the claim persists the whole record, so carry the live one.
-            let cur = live.get(&rec.id)?;
+            let cur = w.current().get(&rec.id).cloned()?;
             rec.outcome = cur.outcome.clone();
             let r = st.coordinator.claim_schedule(&rec, prev);
             if matches!(r, Ok(Some(_))) {
-                live.insert(rec.id.clone(), rec.clone());
+                w.insert(rec.clone());
             }
             Some((rec, r))
         })
@@ -1603,17 +1704,17 @@ fn delivery_gate_refusal(
 /// registrant quota is the cumulative bound, per ADR-0014). Claims here, fires
 /// in the pool; returns how many it enqueued (test seam).
 pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Event) -> usize {
-    let matches: Vec<RegistrationRecord> = {
-        let live = state.regs.live.read_safe();
-        live.values()
-            .filter(|r| {
-                r.kind == "subscription"
-                    && r.topic.as_deref() == Some(ev.topic.as_str())
-                    && r.event.as_deref().map(|f| f == ev.name).unwrap_or(true)
-            })
-            .cloned()
-            .collect()
-    };
+    let matches: Vec<RegistrationRecord> = state
+        .regs
+        .snapshot()
+        .values()
+        .filter(|r| {
+            r.kind == "subscription"
+                && r.topic.as_deref() == Some(ev.topic.as_str())
+                && r.event.as_deref().map(|f| f == ev.name).unwrap_or(true)
+        })
+        .map(|r| (**r).clone())
+        .collect();
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
     // Decide every match first, then claim them in ONE coordinator call per round (restact#691):
     // a claim per subscription cost a database round trip each, so one tenant's many
@@ -1863,6 +1964,9 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
 #[cfg(all(test, feature = "postgres"))]
 mod claim_race_tests;
 
+#[cfg(all(test, feature = "postgres"))]
+mod pg_cap_tests;
+
 #[cfg(test)]
 mod cap_tests;
 
@@ -1990,8 +2094,7 @@ mod r3_i1_tests {
         let (state, manifest_path, _dir) = state_with_one_schedule().await;
         let id = state
             .regs
-            .live
-            .read_safe()
+            .snapshot()
             .keys()
             .next()
             .cloned()
@@ -2011,7 +2114,7 @@ mod r3_i1_tests {
         );
         // The refused delete must never desync the in-memory cache either.
         assert!(
-            state.regs.live.read_safe().contains_key(&id),
+            state.regs.snapshot().contains_key(&id),
             "a refused delete must leave the live registry entry in place"
         );
     }

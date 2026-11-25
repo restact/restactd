@@ -8,6 +8,8 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's frame is always atomic, whatever the consistency level.
 
+Amended by [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md) (2026-11-24): the filesystem store's batch rolls back on a write error, so a fault short of a crash no longer leaves earlier keys written; the Fs-write-order and 2026-11-05 amendment text below describes the older behaviour.
+
 ## Context
 
 [ADR-0013] defines the advertised consistency-level vocabulary. The default level is **`conditional`**: per-key last-writer-wins under per-key locks, with ETag/If-Match optimistic concurrency. One invocation's multi-key writes could therefore be observed, and on a mid-flight failure left, half-done: a two-party trade (give gold, take sword) had no home. Two mechanics fell short of the level's "commit on return, discard on trap" contract:
@@ -72,5 +74,6 @@ The draft's §consistency-txn and the `set-at-if` doc comment in `wit/object.wit
 - The factored `check_object_write`/`check_object_size` make the data plane, the buffered capability checks and the atomic commit the same decision core (the C1 posture).
 - Coverage: `scripts/atomic-test.sh` (default and atomic adverts, the discard/commit matrix, the `set-at-if` refusal and `object-cas` withdrawal, on both backends) and conformance `CONS/ATOMIC-DISCARD`, keyed on the ADVERTISED level (a service property, not a feature token).
 - Amendment (2026-11-05, restact#947, #1109): a store failure at commit (a reload, a batch write or a write lock that cannot be taken) fails the call with `503` `unavailable`. At this level a reload or lock failure stores nothing; the batch is one transaction on PostgreSQL only, and on FsStore a batch that fails part-way can leave earlier keys written. Composed frames commit per frame. Under `conditional`, the same failures of the bound-instance, shared-scope or lock step answer the same `503`; the bound object commits (with its hook, event and stamp) before the shared scope, so a shared-scope failure can answer `503` after the bound write landed, and each foreign `set-at` has already written through. Policy drops at commit (`final`, `$policy`, size caps) stay silent per-key drops under `conditional`.
+- Amendment (2026-11-24, restactd#1793, [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md)): on FsStore the batch is all or none on any error it returns (shadows, stop at the first error, undo, one index write as the commit point), so a `503` from a rolled-back batch is a known failure that stored nothing. Only a crash mid-batch, or a failed undo, can still leave earlier keys written (#229).
 
 [ADR-0013]: 0013-consistency-and-transactions.md

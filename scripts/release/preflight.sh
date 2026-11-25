@@ -17,7 +17,7 @@
 # nightly prerelease (a tag with no release, a draft or a non-prerelease never counts) already points at HEAD, prints
 # only `skip=true` and exits 0. A gh failure exits 1; a published tag missing from the checkout builds, with a note.
 # On failure exits 1 with `preflight: <reason>` on stderr and nothing on stdout. Usage errors exit 2.
-# Checks: the version is well formed; bump-version.sh --check passes; the CHANGELOG has a non-empty
+# Checks: the version is well formed; bump-version.sh --check passes; make check-notices passes (the committed third-party notices are current); the CHANGELOG has a non-empty
 # section; the checked-out commit is an ancestor of origin/main. A TAG run is strict: the version equals
 # the workspace version, and the section is `## [X.Y.Z]` for a final, `## [Unreleased]` for a candidate.
 # A TAG run also guards the restact-client plugin pins (plugins/restact-client/mcp/restact-pins.env). They name a
@@ -71,6 +71,11 @@ elif [ -n "$REF$SKIP_UNCHANGED$DATE_SET" ]; then
   usage
 fi
 
+# The committed third-party notices must match the release inputs (offline; `make notices-verify` regenerates them in the runners job).
+notices_check() {
+  NOTICES_OUT="$(make -s -C "$ROOT" check-notices 2>&1)" || die "make check-notices failed (run make notices and commit release/notices): $(printf '%s' "$NOTICES_OUT" | tr '\n' ' ')"
+}
+
 NUM='(0|[1-9][0-9]*)'
 PREID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
 VER_RE="^${NUM}\\.${NUM}\\.${NUM}(-${PREID}(\\.${PREID})*)?\$"
@@ -80,6 +85,7 @@ if [ "$MODE" = --nightly ]; then
   [ -n "$WS" ] || die "cannot read the workspace version from Cargo.toml"
   [[ "$WS" =~ ^${NUM}\.${NUM}\.${NUM}$ ]] || die "a nightly needs a plain X.Y.Z workspace version (got $WS)"
   CHECK_OUT="$("$ROOT/scripts/release/bump-version.sh" --check 2>&1)" || die "bump-version.sh --check failed: $(printf '%s' "$CHECK_OUT" | tr '\n' ' ')"
+  notices_check
   if [ "$REF" = refs/heads/main ]; then
     git -C "$ROOT" rev-parse --verify -q origin/main >/dev/null || die "origin/main is not fetched; cannot check that the commit is on main"
     git -C "$ROOT" merge-base --is-ancestor HEAD origin/main || die "the commit is not an ancestor of origin/main"
@@ -147,6 +153,7 @@ else
 fi
 
 CHECK_OUT="$("$ROOT/scripts/release/bump-version.sh" --check 2>&1)" || die "bump-version.sh --check failed: $(printf '%s' "$CHECK_OUT" | tr '\n' ' ')"
+notices_check
 
 case "$VERSION" in *-*) PRE=true; SECTION="Unreleased" ;; *) PRE=false; SECTION="$VERSION" ;; esac
 section_body() { # NAME -> the text under `## [NAME]` in CHANGELOG.md (empty when absent)

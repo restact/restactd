@@ -93,6 +93,7 @@ impl Fix {
                 invoker_grant: false,
                 elevated: None,
                 paused: false,
+                code_fault: None,
                 native: None,
             },
         );

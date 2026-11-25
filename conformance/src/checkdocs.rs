@@ -292,6 +292,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "IDENT/REQUIRES-REAL-PY" Core "Caller Identity";
     "IDENT/SUBJECT-KIND" Core "Caller Identity";
     "IDENT/SUBJECT-KIND-PY" Core "Caller Identity";
+    "OBJ/READ-TIER-GET" Objects "The read tier";
+    "OBJ/READ-TIER-IMPLIED" Objects "The read tier";
+    "OBJ/READ-TIER-WRITE-REFUSED" Objects "The read tier";
     "OBJ/SET-SUBJECT" Objects "Object Data Access";
     "OBJ/SET-SUBJECT-PY" Objects "Object Data Access";
     "OPENAPI/FILTERED" Core "Discovery";
@@ -349,6 +352,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
+    "OPT/DATAPROP-SHAPE-01" Objects "Declared Data Properties";
+    "OPT/DATAPROP-SHAPE-02" Objects "Declared Data Properties";
     "OPT/EVENT-BINARY" Objects "Binary values";
     "OPT/EVENT-GAP-FRAME" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-GAP-SIGNAL" Events "Delivering events to clients (SSE)";

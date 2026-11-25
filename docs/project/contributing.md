@@ -23,7 +23,7 @@ make run                   # serves http://127.0.0.1:8080
 
 `./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema). Without gitleaks, the first `git commit` fails in the secret-scan hook that bootstrap enables.
 
-Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the `rust:` tag and digest of the Dockerfile's builder and runners stages. `make check-toolchain-pin` fails if they disagree.
+Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the `rust:` tag and digest of the Dockerfile's builder and runners stages. `make check-toolchain-pin` fails if they disagree. A change to `Cargo.lock`, `deny.toml` or that pin can also need `make notices`; see [Third-party notices](releasing.md#third-party-notices).
 
 ## Formatting
 
@@ -52,7 +52,7 @@ Both the smoke suite and the conformance suite must pass on both executor backen
 
 ## Rules that protect compatibility
 
-- The WIT package `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first public release, or earlier if the maintainer declares it), but a change to anything under `wit/` needs the maintainer's approval first. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. A change to an existing declaration touches every component built against the package and lands as one change set. After the freeze, existing declarations are never edited. See [WIT interfaces](../reference/wit.md#stability).
+- The WIT package `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first release that is not a release candidate, or earlier if a maintainer declares it), but a change to anything under `wit/` needs a maintainer's approval first. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. A change to an existing declaration touches every component built against the package and lands as one change set. After the freeze, existing declarations are never edited. See [WIT interfaces](../reference/wit.md#stability).
 - Every optional feature is advertised in discovery and works only when advertised. A new feature gets its own token, and the host answers `501` for a verb that requires an unsupported feature. See [Feature flags in discovery](../reference/features.md).
 - The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.

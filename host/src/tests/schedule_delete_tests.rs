@@ -2,7 +2,7 @@
 //! memory, in the store, or after a restart.
 //!
 //! Two races. A schedule deleted while its firing is QUEUED: the sweep claims both due schedules
-//! before any firing runs, and the first firing's write lock (through the coordinator) is the hold
+//! before any firing runs, and the first firing's object write lock (the coordinator's `with_locks`) is the hold
 //! point where a wrapper DELETEs the other, already claimed, schedule over the real HTTP handler;
 //! the run-time presence re-check in `fire` must keep its target from running. And a schedule
 //! deleted (or reset away) BEFORE ITS CLAIM: a `#[cfg(test)]` hook in the sweep, awaited between
@@ -52,7 +52,7 @@ fn have_runner() -> Option<String> {
 }
 
 /// Delegates to a real coordinator. Remembers which schedule was claimed first (the one that fires first); once armed, the
-/// first write lock taken after a claim deletes the OTHER schedule over HTTP (the hold point).
+/// first object write lock (`with_locks`) taken after a claim deletes the OTHER schedule over HTTP (the hold point).
 struct HoldCoord {
     inner: Arc<dyn Coordinator>,
     state: OnceLock<Weak<AppState>>,
@@ -105,7 +105,7 @@ impl HoldCoord {
                 let st2 = st.clone();
                 *self.reset_thread.lock().unwrap() = Some(std::thread::spawn(move || st2.regs.clear()));
                 plan.parked.recv_timeout(Duration::from_secs(10)).expect("the reset reached its park after the last row delete");
-                // The sweep's claim now blocks on the live lock the parked reset holds; let the reset
+                // The sweep's claim now blocks on the writer mutex the parked reset holds; let the reset
                 // go once it has had time to get there.
                 let rel = self.release.lock().unwrap().take();
                 std::thread::spawn(move || {
@@ -166,7 +166,7 @@ impl Coordinator for HoldCoord {
         let won = self.inner.claim_schedule(rec, prev)?;
         if won.is_some() {
             // The FIRST claim: claims precede firings, and the first claimed is the one firing
-            // (and holding a write lock) when the hold point runs, so the victim is the other.
+            // (and holding its object write lock) when the hold point runs, so the victim is the other.
             self.last_claimed.lock().unwrap().get_or_insert_with(|| rec.id.clone());
             self.claims.lock().unwrap().push(rec.id.clone());
             if let Some(tx) = self.release.lock().unwrap().take() {
@@ -182,7 +182,7 @@ impl Coordinator for HoldCoord {
 
 /// A store handle for the registry that parks a caller after its Nth `delete_registration`
 /// (once armed), until released or a timeout passes. The timeout keeps a correct implementation,
-/// where the park holds the live lock the sweep needs, from deadlocking the test.
+/// where the park holds the writer mutex the sweep needs, from deadlocking the test.
 struct ParkStore {
     inner: Arc<dyn Store>,
     remaining: AtomicUsize,
@@ -264,6 +264,7 @@ impl Store for ParkStore {
     fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
         let rows = self.inner.registrations();
         if let Some(tx) = self.read_parked.lock().unwrap().take() {
@@ -446,7 +447,7 @@ fn fx_with(leg: &Leg, runner: &str, regs_store: Arc<dyn Store>) -> Fx {
     st.coordinator = coord.clone();
     st.regs = Arc::new(RegState::new(regs_store, true, 10, 32, 32, 1000));
     // A shared database may hold other suites' rows: leave them be, and fire only this test's.
-    st.regs.live.write().unwrap().clear();
+    st.regs.test_clear();
     crate::bootstrap::bootstrap_js_runner(&st, runner);
     let st = Arc::new(st);
     coord.state.set(Arc::downgrade(&st)).ok();
@@ -553,8 +554,8 @@ async fn a_schedule_deleted_mid_sweep_is_not_restored_to_the_live_table() {
             let f = fx(&leg, &runner);
             let t0 = base_time();
             let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
-            assert!(!f.st.regs.live.read().unwrap().contains_key(&victim), "[{}] the deleted schedule is back in the live table", leg.name);
-            assert!(f.st.regs.live.read().unwrap().contains_key(&survivor), "[{}] control: the other schedule stays live", leg.name);
+            assert!(!f.st.regs.snapshot().contains_key(&victim), "[{}] the deleted schedule is back in the live table", leg.name);
+            assert!(f.st.regs.snapshot().contains_key(&survivor), "[{}] control: the other schedule stays live", leg.name);
             let (s, _) = raw(&f.st, "GET", &format!("/v1/schedules/{victim}"), &f.tok, None, "").await;
             assert_eq!(s, StatusCode::NOT_FOUND, "[{}] GET of the deleted schedule", leg.name);
         }
@@ -609,7 +610,7 @@ async fn a_host_restarted_after_the_race_does_not_load_the_deleted_schedule() {
             let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
             // A restart rebuilds the registry from the store, exactly as `RegState::from_env` does.
             let reloaded = RegState::new(leg.store.clone(), true, 10, 32, 32, 1000);
-            let live = reloaded.live.read().unwrap();
+            let live = reloaded.snapshot();
             assert!(!live.contains_key(&victim), "[{}] a restarted host loaded the schedule that was deleted with 204", leg.name);
             assert!(live.contains_key(&survivor), "[{}] control: the other schedule survives a restart", leg.name);
         }
@@ -618,15 +619,15 @@ async fn a_host_restarted_after_the_race_does_not_load_the_deleted_schedule() {
 
 /// Two schedules due together. The first is claimed, queued and fired; before the second is
 /// claimed, a sweep hook runs the operator reset to its park point, after its last row delete and
-/// before it clears the live table, so the second claim lands in that gap (blocked on the live
-/// lock the parked reset holds). Returns both (id, root) pairs once the sweep and the reset have
+/// before it clears the live table, so the second claim lands in that gap (blocked on the writer
+/// mutex the parked reset holds). Returns both (id, root) pairs once the sweep and the reset have
 /// both finished.
 async fn reset_race(f: &Fx, regs_store: &Arc<ParkStore>, t0: u64) -> ((String, String), (String, String)) {
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let (ra, rb) = (format!("sra{n}"), format!("srb{n}"));
     let a = f.schedule(&ra).await;
     let b = f.schedule(&rb).await;
-    assert_eq!(f.st.regs.live.read().unwrap().len(), 2, "control: both schedules are live before the reset");
+    assert_eq!(f.st.regs.snapshot().len(), 2, "control: both schedules are live before the reset");
     let (parked, release) = regs_store.arm(2);
     *f.coord.sweep_action.lock().unwrap() = Some(SweepAction::Reset(ResetPlan { parked, release }));
     install_sweep_hook(f);
@@ -651,7 +652,7 @@ async fn a_schedule_claimed_while_a_reset_runs_does_not_come_back() {
         let (ca, cb) = (f.count(&ra).await, f.count(&rb).await);
         assert!(ca.is_some() || cb.is_some(), "[{}] control: a schedule fired before the reset returned", leg.name);
         // After the reset returned: nothing live, nothing stored, nothing that fires.
-        assert!(f.st.regs.live.read().unwrap().is_empty(), "[{}] the live table is not empty after the reset", leg.name);
+        assert!(f.st.regs.snapshot().is_empty(), "[{}] the live table is not empty after the reset", leg.name);
         let ids = f.stored_ids();
         assert!(!ids.contains(&a) && !ids.contains(&b), "[{}] a schedule row survived the reset: {ids:?}", leg.name);
         for k in [20, 30, 40] {
@@ -662,7 +663,7 @@ async fn a_schedule_claimed_while_a_reset_runs_does_not_come_back() {
         assert_eq!((f.count(&ra).await, f.count(&rb).await), (ca, cb), "[{}] a pre-reset target ran after the reset", leg.name);
         // A restart rebuilds the registry from the store.
         let reloaded = RegState::new(leg.store.clone(), true, 10, 32, 32, 1000);
-        let live = reloaded.live.read().unwrap();
+        let live = reloaded.snapshot();
         assert!(!live.contains_key(&a) && !live.contains_key(&b), "[{}] a restarted host loaded a schedule that was reset", leg.name);
     }
 }
@@ -688,7 +689,7 @@ async fn a_schedule_deleted_while_waiting_for_a_permit_does_not_fire() {
         // The claim is done once last_fired advanced; the task is then parked on the permit.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let claimed = f.st.regs.live.read().unwrap().get(&id).map(|r| r.last_fired_unix == t0 + 10).unwrap_or(false);
+            let claimed = f.st.regs.snapshot().get(&id).map(|r| r.last_fired_unix == t0 + 10).unwrap_or(false);
             if claimed {
                 break;
             }
@@ -745,7 +746,7 @@ async fn a_subscription_deleted_while_waiting_for_a_permit_does_not_fire() {
 }
 
 /// A reload that has read the store, then a create that completes, then the reload's swap: the new
-/// registration stays. The reload holds the live table from before its read through its swap.
+/// registration stays. The reload holds the writer mutex from before its read through its swap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reload_does_not_drop_a_registration_created_while_it_ran() {
     let Some(runner) = have_runner() else { return };
@@ -767,8 +768,8 @@ async fn a_reload_does_not_drop_a_registration_created_while_it_ran() {
             let body = format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#);
             async move { raw(&st, "POST", "/v1/schedules", &tok, Some("application/json"), &body).await }
         });
-        // Once the create has persisted, let the reload swap. A reload that holds the live table
-        // keeps the create's own insert waiting, so give the row a bounded time to appear.
+        // Once the create has persisted, let the reload swap. A reload that holds the writer mutex
+        // keeps the create's own publish waiting, so give the row a bounded time to appear.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while f.stored_ids().len() == before && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -779,7 +780,7 @@ async fn a_reload_does_not_drop_a_registration_created_while_it_ran() {
         assert_eq!(s, StatusCode::CREATED, "[{}] {b}", leg.name);
         let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
         f.coord.ids.lock().unwrap().push(id.clone());
-        assert!(f.st.regs.live.read().unwrap().contains_key(&id), "[{}] a reload dropped the registration created while it ran", leg.name);
+        assert!(f.st.regs.snapshot().contains_key(&id), "[{}] a reload dropped the registration created while it ran", leg.name);
     }
 }
 
@@ -803,7 +804,7 @@ fn second_node(leg: &Leg, runner: &str, keep: &str) -> Option<Fx> {
     b.st.exec.reload_all();
     b.st.regs.reload_from_store();
     // The database may hold other suites' registrations: B fires only this test's.
-    b.st.regs.live.write().unwrap().retain(|id, _| id == keep);
+    b.st.regs.test_retain(|id| id == keep);
     Some(b)
 }
 
@@ -824,7 +825,7 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
         let root = format!("sdn{n}");
         let id = a.schedule(&root).await;
         let b = second_node(&leg, &runner, &id).expect("node B");
-        assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: node B holds the schedule A registered");
+        assert!(b.st.regs.snapshot().contains_key(&id), "control: node B holds the schedule A registered");
         // Park B's firing after its claim, as the single-node test does.
         let held = b.st.wasm_limiter.clone().acquire_many_owned(b.st.wasm_limiter.available_permits() as u32).await.expect("take all of B's wasm permits");
         let sweep = tokio::spawn({
@@ -833,7 +834,7 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let claimed = b.st.regs.live.read().unwrap().get(&id).map(|r| r.last_fired_unix == t0 + 10).unwrap_or(false);
+            let claimed = b.st.regs.snapshot().get(&id).map(|r| r.last_fired_unix == t0 + 10).unwrap_or(false);
             if claimed {
                 break;
             }
@@ -843,7 +844,7 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
         assert!(b.st.regs.firings_pending(), "node B's firing was not parked on the permit");
         let (s, body) = raw(&a.st, "DELETE", &format!("/v1/schedules/{id}"), &a.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A while B's firing waits: {body}");
-        assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: B's table is still stale (no notice reached it)");
+        assert!(b.st.regs.snapshot().contains_key(&id), "control: B's table is still stale (no notice reached it)");
         drop(held);
         tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("B's sweep finishes once permits return").expect("sweep task");
         tokio::time::timeout(Duration::from_secs(30), b.st.regs.firings_idle()).await.expect("B's firing finishes once permits return");
@@ -875,10 +876,10 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         assert_eq!(s, StatusCode::CREATED, "{b_}");
         let id = serde_json::from_str::<serde_json::Value>(&b_).unwrap()["id"].as_str().unwrap().to_string();
         let b = second_node(&leg, &runner, &id).expect("node B");
-        assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: node B holds the subscription A registered");
+        assert!(b.st.regs.snapshot().contains_key(&id), "control: node B holds the subscription A registered");
         let (s, body) = raw(&a.st, "DELETE", &format!("/v1/subscriptions/{id}"), &a.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A: {body}");
-        assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: B's table is still stale (no notice reached it)");
+        assert!(b.st.regs.snapshot().contains_key(&id), "control: B's table is still stale (no notice reached it)");
         let ev = crate::events::Event { seq: (n % 1_000_000_000) as u64 + 1, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
         // The claim advances the cursor of a subscription that still exists, so a deleted one is refused
         // at the claim and node B never reaches the fire.
@@ -910,7 +911,7 @@ fn logged_node(url: &str, runner: &str) -> (Arc<AppState>, crate::pg::PgBackends
     st.coordinator = pg.coordinator.clone();
     st.event_bus = bus;
     st.regs = Arc::new(RegState::new(pg.store.clone(), true, 10, 32, 32, 0));
-    st.regs.live.write().unwrap().clear();
+    st.regs.test_clear();
     crate::bootstrap::bootstrap_js_runner(&st, runner);
     (Arc::new(st), pg)
 }
@@ -963,8 +964,8 @@ async fn a_subscription_event_from_before_a_delete_is_not_delivered_by_a_node_th
     let (b, _pg_b) = logged_node(&url, &runner);
     b.exec.reload_all();
     b.regs.reload_from_store();
-    b.regs.live.write().unwrap().retain(|rid, _| *rid == id);
-    assert!(b.regs.live.read().unwrap().contains_key(&id), "control: node B holds the subscription");
+    b.regs.test_retain(|rid| rid == id);
+    assert!(b.regs.snapshot().contains_key(&id), "control: node B holds the subscription");
     assert_eq!(b.event_bus.deletion_floor(&topic), 0, "setup: node B's bus has not heard of the delete");
     let count = |st: &Arc<AppState>| {
         let st = st.clone();

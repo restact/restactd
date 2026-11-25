@@ -6,6 +6,7 @@ sources:
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
+  - path: host/src/phase_timing.rs
   - path: host/src/frames.rs
   - path: host/src/compile_cache/artifact.rs
   - path: host/src/compile_cache/instance.rs
@@ -67,6 +68,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
 
+  **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route is a fenced verb whose code cannot be read (see `restact-execution-engine`), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing`). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases the webhook replay guard, so the sender's retry is accepted.
+
   **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
   allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
   itself (the data directory, delegation, the ancestry guard, the object and storage caps, the WASI caps) and the
@@ -76,6 +79,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.
+  `RESTACT_WORKER_PHASE_TIMING` (`phase_timing.rs`) makes the parent and each worker log one `restact-phase` line per
+  phase of an isolated call, an `INFO` event on the `restact.phase` target, for `scripts/bench-isolation.sh`; it is
+  off by default and never writes to stdout.
 
   **A worker's confinement** (ADR-0177, `confine.rs`, `confine/socket_filter.rs`) is decided once at boot and handed
   to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
@@ -217,6 +223,9 @@ own cap is tested before the host's, and an identity already present answers bef
   a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
   finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
+- **Claim capacity:** `SharedState::claim_capacity()` sizes the node's claim limiter, which bounds the blocking hops that claim
+  and release idempotency keys and replay identities, and that start an asynchronous operation. Mem and Fs take the trait default (16); PostgreSQL returns its query pool's
+  size (`RESTACT_PG_POOL_SIZE`), since a claim hop holds one query connection.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
 

@@ -77,12 +77,14 @@ t "false false true true"  cli/build.rs
 # Added triggers (review I2).
 for p in host/tests/support/otlp_stub.rs host/tests/support/c7a_host.rs host/tests/support/c8_support.rs host/tests/support/c9_d5.rs host/tests/support/c9_host.rs; do t "true false false false" "$p"; done
 t "false true false false" host/src/shared_state.rs
+t "false true false false" examples/http-probe-gated/src/lib.rs   # the pg HTTP-frame cells install it
+t "false true false false" examples/http-probe/src/ops.rs         # the gated probe includes it
 for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true true" "$p"; done
 t "false true true true" host/src/provenance.rs host/src/registrations.rs
 # wasm_runner: only its own paths, not the rest of the common set.
 for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/codes.rs wit/world.wit Makefile \
          scripts/build-wasm-runner.sh scripts/build-examples.sh rust-toolchain.toml \
-         host/src/wasm_exec/lifecycle.rs host/src/wasm_exec/component_count.rs host/src/wasi_limits.rs examples/demo/src/lib.rs examples/word-count/src/lib.rs examples/netizen/src/lib.rs examples/http-probe/src/lib.rs \
+         host/src/wasm_exec/lifecycle.rs host/src/wasm_exec/component_count.rs host/src/wasi_limits.rs examples/demo/src/lib.rs examples/word-count/src/lib.rs examples/netizen/src/lib.rs examples/http-probe/src/lib.rs examples/http-probe/src/ops.rs \
          .github/workflows/ci.yml; do tw true "$p"; done
 for p in host/Cargo.toml Cargo.lock scripts/check-unsafe.sh scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
          host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done

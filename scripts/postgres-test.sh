@@ -305,6 +305,54 @@ if [ "$r1" = "$r2" ] && printf '%s' "$c" | grep -q '"1"'; then
   ok "Idempotency-Key claimed on A replays on B; side effect ran once ($r1 == $r2, count=$c)"
 else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
 
+# 3a. Concurrent idempotency across nodes: each key goes to both nodes at once, several times. Each key's counter
+# must end at 1 and every answer must be the one result (200) or an in-flight refusal (409). A probabilistic smoke
+# check: two overlapping runs that both store 1 look the same, so the Rust claim tests carry the proof.
+# The burst is past one caller's share of a node's claim capacity, so a call may answer 429 + Retry-After: 1
+# (nothing was claimed); it is re-sent once after that second and its final answer is the one judged.
+irdir="$RUN_DIR/idemrace"; mkdir -p "$irdir"
+idemrace_send() { # <out file> <url> <key>
+  local out="$1" url="$2" key="$3"
+  for _ in 1 2; do
+    curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $key" \
+      -w '\n%{http_code}' "$url" >"$out" 2>/dev/null
+    [ "$(tail -n1 "$out")" = 429 ] || break
+    sleep 1
+  done
+}
+ir_pids=""
+for k in $(seq 1 12); do
+  for n in A B; do
+    base="$A"; [ "$n" = B ] && base="$B"
+    for j in 1 2 3; do
+      idemrace_send "$irdir/$k.$n.$j" "$base/v1/counters/idemrace-$k:increment" "idemrace-$k" &
+      ir_pids="$ir_pids $!"
+    done
+  done
+done
+# shellcheck disable=SC2086
+wait $ir_pids
+ir_bad=""
+for k in $(seq 1 12); do
+  c=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/idemrace-$k")
+  ok200=0; other=0; bodies=""
+  for f in "$irdir/$k."*; do
+    code=$(tail -n1 "$f"); body=$(sed '$d' "$f")
+    case "$code" in
+      200) ok200=$((ok200+1)); bodies="$bodies
+$body";;
+      409) ;;
+      *) other=$((other+1));;
+    esac
+  done
+  nb=$(printf '%s\n' "$bodies" | sed '/^$/d' | sort -u | wc -l)
+  printf '%s' "$c" | grep -q '"1"' && [ "$other" = 0 ] && [ "$nb" -le 1 ] \
+    || ir_bad="$ir_bad idemrace-$k(count=$c,non200/409=$other,distinct-bodies=$nb,200s=$ok200)"
+done
+[ -z "$ir_bad" ] \
+  && ok "6 concurrent keyed POSTs across both nodes x 12 keys: each counter ends at 1, every answer is the one result or 409" \
+  || bad "concurrent cross-node idempotency left a counter off 1 or answered oddly:$ir_bad"
+
 # 3b. An over-long Idempotency-Key (the cap is 255 bytes) is refused 400 before the shared claim
 # table is touched, on either node; the 255-byte key is the positive control.
 ik255=$(printf 'k%.0s' $(seq 1 255)); ik256="${ik255}k"
@@ -723,9 +771,9 @@ for i in $(seq 1 10); do
     poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/props$i:$v/code" || { bad "props$i:$v did not propagate to B"; props_bad=$((props_bad+1)); continue 2; }
   done
   ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-      -d '[{"name":"count"}]' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
+      -d '{"dataProperties":[{"name":"count"}]}' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
   ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-      -d '[{"name":"count"}]' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
+      -d '{"dataProperties":[{"name":"count"}]}' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
   wait
   pa=$(cat "$RACE_DIR/props-$i-A" 2>/dev/null); pb=$(cat "$RACE_DIR/props-$i-B" 2>/dev/null)
   case "$pa $pb" in "204 409"|"409 204") ;; *) props_bad=$((props_bad+1)); echo "    object props$i -> A(props$i:a)=$pa B(props$i:b)=$pb (want one 204 and one 409)";; esac

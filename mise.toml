@@ -42,6 +42,10 @@ cargo-deny = "0.20.2"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.148"
 actionlint = "1.7.12"
 zizmor = "1.31.1"
+# cargo-about (the third-party notices generator, `make notices`; scripts/release/notices.sh) from its GitHub release:
+# mise checks the asset's sha256 against the release's digest. CI installs it with taiki-e/install-action
+# (`tool: cargo-about@...`); test-bootstrap.sh fails if the two differ.
+"github:EmbarkStudios/cargo-about" = "0.9.3"
 
 # Workflow lint (`make workflow-lint`, CI's static job): actionlint runs shellcheck over every `run:`
 # block, zizmor audits the workflows for security issues. CI installs zizmor with taiki-e/install-action

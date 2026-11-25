@@ -90,6 +90,8 @@ pub(crate) mod compile_child_domain_tests;
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+#[cfg(test)]
+mod runner_compile_limit_tests;
 /// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
 #[cfg(test)]
 pub(crate) mod process_artifact_tests;
@@ -190,7 +192,13 @@ pub(crate) mod delegation_client_subject_tests;
 #[cfg(test)]
 pub(crate) mod fault_store_tests;
 #[cfg(test)]
+pub(crate) mod fenced_record_tests;
+#[cfg(test)]
+pub(crate) mod registry_restore_work_tests;
+#[cfg(test)]
 pub(crate) mod blocking_offload_tests;
+#[cfg(test)]
+pub(crate) mod idem_runtime_thread_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -203,6 +211,13 @@ pub(crate) mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 pub(crate) mod dropped_write_tests;
+// restactd#1793: a refused batch on the filesystem store leaves none of its rows behind.
+#[cfg(test)]
+pub(crate) mod fs_batch_rollback_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_isolation_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
@@ -321,6 +336,8 @@ pub(crate) mod webhook_verify_tests;
 pub(crate) mod requires_features_1159_tests;
 #[cfg(test)]
 pub(crate) mod requires_invoke_paths_tests;
+#[cfg(test)]
+pub(crate) mod object_read_tier_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]

@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Mon, 16 Nov 2026 13:12:49 -0600
+Subject: [PATCH] Charge and poll the work of GetSubstitution
+
+The expansion of a replacement pattern (`$<name>`, `$1`, `$&`, ...) ran to the
+end without reaching the handler. Each unterminated `$<` scanned the rest of
+the pattern for a `>`, so a pattern of 200,000 of them was quadratic in one
+call (18 seconds, no handler call); each match of a global replace expanded the
+pattern again, 200,000 tokens a match; and a pattern with no `$` for millions
+of characters was one scan.
+
+A token costs the pristine loop plus one decrement. Every 32 tokens the loop
+charges them (a unit each, a name lookup three), the pattern scanned and the
+output written since the last poll, and polls. The end of the call charges the
+rest and polls when the pattern is 256 characters or more or a token was read
+since the last poll, and copies a long tail a chunk at a time. A scan for `$` of up to 131,072
+characters runs unpolled and is charged after it; a longer pattern goes a
+window of 4,096 characters at a time, each charged and polled. A scan for a
+`>` that finds none, or one 256 characters or more away, is charged, and one
+over 131,072 characters goes a window at a time. A copied value (`$&`, the text
+before or after the match, a captured string) is charged once it is copied; one
+copy is at most the heap. A stop frees the buffer, as the failure exits do.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 94 ++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 90 insertions(+), 4 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index fb064d4..205ed2f 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8822,6 +8822,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
+ #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
+ #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
++#define JS_POLL_SUBST_TOKENS      32 /* tokens of a replacement pattern per poll, one unit each (150 to 1,700 fuel each) */
++#define JS_POLL_SUBST_SCAN    131072 /* characters of a replacement pattern scanned for a `>` in one go (about 2M fuel) */
+ 
+ /* A charge is at most one tick, so the int counter cannot overflow and a huge
+    operand cannot skip the handler. */
+@@ -48394,6 +48396,38 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
+     return js_buffer_append_big(ctx, b, p, from, to);
+ }
+ 
++/* The first position of c in p[from, to) like string_indexof_char_to, a window at a time when it is long: -1 if none,
++   -2 if interrupted. */
++static no_inline int js_find_char_big(JSContext *ctx, JSString *p, int c, int from, int to)
++{
++    int end, j;
++    while (from < to) {
++        end = to - from > JS_POLL_SCAN_WINDOW ? from + JS_POLL_SCAN_WINDOW : to;
++        j = string_indexof_char_to(p, c, from, end);
++        if (js_poll_interrupts_n(ctx, ((j >= 0 ? j : end) - from) >> JS_POLL_SCAN_SHIFT))
++            return -2;
++        if (j >= 0)
++            return j;
++        from = end;
++    }
++    return -1;
++}
++
++/* The first `$` of a replacement pattern at or after `from`, once a window had none: what was scanned since *mark_i is
++   charged first, then the rest goes a window at a time. -1 if none, -2 if stopped; *mark_i is where the next charge
++   starts. */
++static no_inline int js_subst_find_far(JSContext *ctx, JSString *p, int from, int mark_i)
++{
++    if (js_poll_interrupts_n(ctx, (from - mark_i) >> JS_POLL_SCAN_SHIFT))
++        return -2;
++    return js_find_char_big(ctx, p, '$', from, p->len);
++}
++
++/* A pattern of up to JS_POLL_SUBST_SCAN characters is scanned for `$` without a poll (about 2M fuel at most); a longer one
++   goes a window at a time. Every JS_POLL_SUBST_TOKENS tokens the pattern scanned and the output written since the last
++   poll are charged and the handler is polled, and the end of the call charges the rest when the pattern is 256
++   characters or more or a token was read since the last poll (n is kept below its start for either). A token costs the pristine loop plus one decrement; a copied value is charged once it is
++   copied, and one copy is at most the heap. */
+ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
+                                            int argc, JSValueConst *argv)
+ {
+@@ -48405,6 +48439,7 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+     int c, c1;
+     StringBuffer b_s, *b = &b_s;
+     JSString *sp, *rp;
++    int n = JS_POLL_SUBST_TOKENS, mark_i = 0, mark_len = 0, to;
+ 
+     matched = argv[0];
+     str = argv[1];
+@@ -48432,10 +48467,38 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+ 
+     len = rp->len;
+     i = 0;
++    to = len;
++    if (unlikely(len >= 256)) {
++        n = JS_POLL_SUBST_TOKENS - 1; /* so that the end of the call charges and polls */
++        if (len > JS_POLL_SUBST_SCAN)
++            to = JS_POLL_APPEND_CHUNK;
++    }
+     for(;;) {
+-        j = string_indexof_char(rp, '$', i);
+-        if (j < 0 || j + 1 >= len)
++        j = string_indexof_char_to(rp, '$', i, to);
++        if (unlikely(j < 0)) {
++            if (to == len)
++                break;
++            /* none before `to`: the rest of a long pattern, a window at a time */
++            j = js_subst_find_far(ctx, rp, to < i ? i : to, mark_i);
++            if (j < 0) {
++                if (j == -2)
++                    goto exception;
++                mark_i = len;
++                break;
++            }
++            mark_i = j;
++            to = len - j > JS_POLL_APPEND_CHUNK ? j + JS_POLL_APPEND_CHUNK : len;
++        }
++        if (j + 1 >= len)
+             break;
++        if (unlikely(--n == 0)) {
++            n = JS_POLL_SUBST_TOKENS - 1;
++            if (js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS + ((j - mark_i) >> JS_POLL_SCAN_SHIFT) +
++                                     ((b->len - mark_len) >> (JS_POLL_SCAN_SHIFT + (b->is_wide_char ? 0 : JS_POLL_COPY_SHIFT)))))
++                goto exception;
++            mark_i = j;
++            mark_len = b->len;
++        }
+         string_buffer_concat(b, rp, i, j);
+         j0 = j++;
+         c = string_get(rp, j++);
+@@ -48475,9 +48538,19 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+                 goto norep;
+             }
+         } else if (c == '<' && !JS_IsUndefined(namedCaptures)) {
+-            k = string_indexof_char(rp, '>', j);
++            /* each `$<` with no `>` after it scans to the end of the pattern */
++            if (len - j > JS_POLL_SUBST_SCAN) {
++                k = js_find_char_big(ctx, rp, '>', j, len);
++                if (k == -2)
++                    goto exception;
++            } else {
++                k = string_indexof_char(rp, '>', j);
++                if (unlikely(k < 0 || k - j >= 256) && js_poll_interrupts_n(ctx, ((k < 0 ? len : k) - j) >> JS_POLL_SCAN_SHIFT))
++                    goto exception;
++            }
+             if (k < 0)
+                 goto norep;
++            n = n > 2 ? n - 2 : 1; /* a name lookup is about 1,700 fuel: three tokens */
+             name = js_sub_string(ctx, rp, j, k);
+             if (JS_IsException(name))
+                 goto exception;
+@@ -48495,7 +48568,16 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+         }
+         i = j;
+     }
+-    string_buffer_concat(b, rp, i, rp->len);
++    if (unlikely(n != JS_POLL_SUBST_TOKENS)) {
++        /* a short pattern with no token is a few thousand fuel at most; the tail is charged by the append, so the output
++           charged here is what came before it */
++        if (js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS - n + ((len - mark_i) >> JS_POLL_SCAN_SHIFT) +
++                                 ((b->len - mark_len) >> (JS_POLL_SCAN_SHIFT + (b->is_wide_char ? 0 : JS_POLL_COPY_SHIFT)))) ||
++            js_buffer_append(ctx, b, rp, i, rp->len) || js_poll_debited(ctx))
++            goto exception;
++    } else {
++        string_buffer_concat(b, rp, i, rp->len);
++    }
+     return string_buffer_end(b);
+ exception:
+     string_buffer_free(b);
+@@ -51459,6 +51541,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+     nextSourcePosition = 0;
+     for(j = 0; j < results->len; j++) {
+         JSValue result;
++        /* the results are as many as the matches; a replacement with no token charges nothing of its own */
++        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
++            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_MATCH_UNITS))
++            goto exception;
+         result = results->arr[j];
+         if (js_get_length32(ctx, &nCaptures, result) < 0)
+             goto exception;

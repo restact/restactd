@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Thu, 19 Nov 2026 12:00:00 -0600
+Subject: [PATCH] Keep one empty arena in each size class
+
+js_arena_free released an arena the moment its last block was freed.
+When blocks of one size class are allocated and freed in a loop and
+the class's other arenas are full, each pass built a 4 KiB arena (a
+free-list pass over its blocks and a backing malloc) and released it
+again, about 2,300 fuel a pass. Whether a pass pays depends on how many
+blocks of the class are live, so the same loop costs differently in
+different heaps: eight global replaces over a 6,000-character string
+took 230M fuel with no other live objects and 362M with 46 empty
+arrays, and the iterator step over a wide string put 19M fuel between
+two reads of the clock at some counts of live one-character strings.
+
+An arena that empties now moves to the end of its class's free list and
+stays, and is freed when the class already has an empty one there, so at
+most one empty 4 KiB arena is held per class (31 classes) and the
+allocation path is unchanged. The teardown pass frees it. Which blocks
+are allocated, and their contents, do not change. A retained empty
+arena counts as live, so the collection trigger and the out-of-memory
+boundary move by at most the retained arenas (up to 31 x 4 KiB).
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 22 +++++++++++++++++-----
+ 1 file changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 1912f93..7a69c3a 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1873,9 +1873,21 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
+                      &rt->arena_state.free_arena_list[block_size_idx]);
+         ar->n_used_blocks--;
+         if (unlikely(ar->n_used_blocks == 0)) {
+-            list_del(&ar->link);
+-            list_del(&ar->free_link);
+-            rt->mf.js_free(rt->malloc_state.opaque, ar);
++            /* A class keeps one empty arena, the last of its free list (the last one used): a block allocated and
++               freed in a loop would otherwise build a 4 KiB arena and release it on every pass. A second empty
++               arena is released. */
++            struct list_head *head = &rt->arena_state.free_arena_list[block_size_idx];
++            JSArena *last = list_entry(head->prev, JSArena, free_link);
++            if (last == ar) {
++                /* already the last */
++            } else if (last->n_used_blocks == 0) {
++                list_del(&ar->link);
++                list_del(&ar->free_link);
++                rt->mf.js_free(rt->malloc_state.opaque, ar);
++            } else {
++                list_del(&ar->free_link);
++                list_add_tail(&ar->free_link, head);
++            }
+         }
+     }
+ }
+@@ -1966,8 +1978,8 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
+     return arena_calloc_large(rt, n);
+ }
+ 
+-/* free any arenas still mapped at runtime teardown (normally none: empty
+-   arenas are released eagerly as their last block is freed) */
++/* free any arenas still mapped at runtime teardown (normally each class's
++   empty one) */
+ static void js_arena_free_all(JSRuntime *rt)
+ {
+     JSArenaState *s = &rt->arena_state;
+-- 
+2.56.0
+
