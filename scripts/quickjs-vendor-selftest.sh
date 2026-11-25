@@ -337,16 +337,32 @@ fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\nold mode 10064
 refused "a crate patch with a mode change is refused" 1 'crate[ -]patch.*mode change'
 fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\nindex 7898192..6178079 100644\nGIT binary patch\nliteral 2\nJcmYdHdH?\n\nliteral 2\nJcmYdHdH?\n')"
 refused "a crate patch with a binary hunk is refused" 1 'crate[ -]patch.*binary hunk'
-fresh; cpatch "$CPN" "$(printf 'diff --git a/extra.rs b/extra.rs\nnew file mode 100644\n--- /dev/null\n+++ b/extra.rs\n@@ -0,0 +1 @@\n+fn x() {}')"
-refused "a crate patch that adds a file is refused" 1 'crate[ -]patch'
+fresh; cpatch "$CPN" "$(printf -- '--- /dev/null\n+++ b/extra.rs\n@@ -0,0 +1 @@\n+fn x() {}')"
+refused "a crate patch that adds a file is refused" 1 'crate[ -]patch.*adds or removes a file'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/moved.rs\nsimilarity index 100%%\nrename from build.rs\nrename to moved.rs')"
+refused "a crate patch that renames a file is refused" 1 'crate[ -]patch.*adds or removes a file'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/copied.rs\nsimilarity index 100%%\ncopy from build.rs\ncopy to copied.rs')"
+refused "a crate patch that copies a file is refused" 1 'crate[ -]patch.*adds or removes a file'
+fresh; cpatch "$CPN" "$(printf 'diff --git a/../outside.txt b/../outside.txt\n--- /dev/null\n+++ b/../outside.txt\n@@ -0,0 +1 @@\n+x')"
+refused "a crate patch with a ../ path is refused, naming it" 1 'crate[ -]patch 0001-rerun'
+if [ ! -e "$TMP/m/repo/outside.txt" ] && [ ! -e "$TMP/m/outside.txt" ]; then ok "a crate patch with a ../ path writes nothing outside the crate"; else bad "a crate patch with a ../ path writes nothing outside the crate"; fi
 fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-fn main() {\n-    println!("cargo:rerun-if-env-changed=CC");\n-}')"
 refused "a crate patch that deletes build.rs is refused" 1 'crate[ -]patch.*adds or removes a file'
 fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ b/build.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    println!("cargo:rerun-if-env-changed=LD");\n+    println!("cargo:rerun-if-changed=quickjs/quickjs.c");\n }')"
 refused "a crate patch that does not apply fails closed, naming it" 1 '0001-rerun'
-fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ b/build.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    println!("cargo:rerun-if-env-changed=LD");\n+    println!("cargo:rerun-if-changed=quickjs/quickjs.c");\n }')"
-before="$(cksum < "$TMP/m/repo/$V/build.rs")"; run "$TMP/m" --write
-if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -q '0001-rerun' && [ "$(cksum < "$TMP/m/repo/$V/build.rs")" = "$before" ]; then ok "--write with a crate patch that does not apply exits 1, names it and leaves the tree untouched"
-else bad "--write with a crate patch that does not apply exits 1, names it and leaves the tree untouched" "rc=$RC stderr=[$ERR]"; fi
+# wcell NAME BODY PATTERN : with a crate patch that must be refused, --write on a dirtied tree exits 1, says PATTERN
+# and leaves the whole vendored tree byte for byte as it was (a write of the pristine tree would change it)
+wcell() {
+  fresh; cpatch "$CPN" "$2"
+  echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"; echo x > "$TMP/m/repo/$V/stray.c"
+  before="$(cd "$TMP/m/repo/$V" && find . -type f | sort | xargs cksum)"; run "$TMP/m" --write
+  if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -Eq "$3" && [ "$(cd "$TMP/m/repo/$V" && find . -type f | sort | xargs cksum)" = "$before" ]; then ok "$1"
+  else bad "$1" "rc=$RC stderr=[$ERR]"; fi
+}
+wcell "--write with a crate patch that does not apply exits 1, names it and leaves the tree untouched" \
+  "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ b/build.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    println!("cargo:rerun-if-env-changed=LD");\n+    println!("cargo:rerun-if-changed=quickjs/quickjs.c");\n }')" '0001-rerun'
+wcell "--write with a crate patch editing Cargo.toml exits 1, names it and leaves the tree untouched" \
+  "$(printf 'diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,3 @@\n [package]\n name = "rquickjs-sys"\n-version = "0.0.1"\n+version = "0.0.2"')" 'crate[ -]patch.*Cargo\.toml'
 
 # an empty or absent crate-patches/ stays valid (a directory git cannot track empty holds a placeholder)
 fresh; mkdir -p "$TMP/m/repo/$CP"; : > "$TMP/m/repo/$CP/.gitkeep"; commit "$TMP/m"
