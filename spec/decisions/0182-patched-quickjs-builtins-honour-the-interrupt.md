@@ -193,6 +193,9 @@ scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 1
 Approved by Chris Byrd, 2026-11-21: three amendments that bring this text in line with the series. D4 names the
 interpreter's next poll point beside the enclosing loop, D7's list gains the argument lists and `exec`'s named groups,
 and the unaudited GC entry carries its measured figure.
+Approved by Christopher Byrd, 2026-11-24: three cost-row limits that the runner build carrying patch 0033 moves, each at its
+measured figure (ADR-0186 D8): `map_has_short_keys/2047` and `/2049` from 3.4% to 4.1%, `ab_resize/2047` and `/2049`
+from 2.2% to 2.4%, and `ta_copywithin/2047` and `/2049`, new, at 2.3%.
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
