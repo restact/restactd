@@ -33,7 +33,7 @@ Process isolation starts a worker process for every request, and the worker load
 
 ### Process-isolation envelope
 
-The figures above are for one deployed verb and an empty store. An isolated call also does work that grows with what is deployed and stored, so the cost of a call depends on the size of the deployment. These numbers come from `make bench-isolation` (see [Reproduce](#isolation-start-up-against-deployment-and-object-counts)). They are medians of three runs from one machine: a 16-thread desktop with 32 GB of RAM and an NVMe SSD (btrfs), a release build, 4 concurrent clients (the tables above use 8), and 200 requests per point after 8 warm-up requests. The data lived on the SSD, not on tmpfs as above, and the page cache was warm, since seeding leaves the store in it. PostgreSQL ran in a local container. The one-minute load was under 2 when each window began and rose to between 3.5 and 6 while the benchmark ran, from its own process churn, which is quieter than the load of 13 to 23 behind the process-isolation rows above. Treat these as a guide to how cost grows, not as figures for your hardware.
+The figures above are for one deployed verb and an empty store. An isolated call also does work that grows with what is deployed and stored, so the cost of a call depends on the size of the deployment. These numbers come from `make bench-isolation` (see [Reproduce](#isolation-start-up-against-deployment-and-object-counts)). They are medians of three runs from one machine: a 16-thread desktop with 32 GB of RAM and an NVMe SSD (btrfs), a release build, 4 concurrent clients (the tables above use 8), and 200 requests per point after 8 warm-up requests. The data lived on the SSD, not on tmpfs as above, and the page cache was warm, since seeding leaves the store in it. PostgreSQL ran in a local container. Each point's store was seeded before its window opened. The digests points were seeded again for each run, and the other points were seeded once and measured three times on the same store (`BENCH_STORE`). The one-minute load was under 2 when each window began and rose to between 3.5 and 7 while the benchmark ran, from its own process churn, which is quieter than the load of 13 to 23 behind the process-isolation rows above. Treat these as a guide to how cost grows, not as figures for your hardware.
 
 Every route runs the same small Rust verb (`word-count-sdk`, a component of about 72 KB). "Routes" is the number of deployed verbs, "components" is the number of distinct deployed component digests, and "objects" is the number of stored objects.
 
@@ -41,63 +41,62 @@ Every route runs the same small Rust verb (`word-count-sdk`, a component of abou
 
 | Routes | Components | Objects | p50 | p99 | Calls/s | Parent RSS | Worker peak RSS |
 |---|---|---|---|---|---|---|---|
-| 1 | 1 | 0 | 12.4 ms | 14.6 ms | 323 | 31 MB | 22 MB |
-| 100 | 1 | 0 | 13.4 ms | 14.3 ms | 296 | 31 MB | 23 MB |
-| 1,000 | 1 | 0 | 24.3 ms | 31.1 ms | 155 | 41 MB | 30 MB |
-| 10,000 | 1 | 0 | 170 ms | 184 ms | 23 | 115 MB | 101 MB |
+| 1 | 1 | 0 | 12.5 ms | 13.3 ms | 320 | 47 MB | 23 MB |
+| 100 | 1 | 0 | 13.5 ms | 14.3 ms | 296 | 48 MB | 23 MB |
+| 1,000 | 1 | 0 | 29.6 ms | 32.6 ms | 139 | 57 MB | 31 MB |
+| 10,000 | 1 | 0 | 179 ms | 194 ms | 22 | 143 MB | 102 MB |
 | 100 | 100 | 0 | 13.5 ms | 14.2 ms | 296 | 49 MB | 22 MB |
 | 1,000 | 1,000 | 0 | 30.0 ms | 32.6 ms | 138 | 59 MB | 29 MB |
 | 10,000 | 10,000 | 0 | 193 ms | 224 ms | 20.6 | 147 MB | 101 MB |
-| 1 | 1 | 10,000 | 14.5 ms | 15.6 ms | 275 | 33 MB | 23 MB |
-| 1 | 1 | 100,000 | 38.1 ms | 44.0 ms | 100 | 49 MB | 30 MB |
-| 1 | 1 | 1,000,000 | 319 ms | 328 ms | 12.5 | 209 MB | 106 MB |
+| 1 | 1 | 10,000 | 15.1 ms | 16.4 ms | 264 | 49 MB | 23 MB |
+| 1 | 1 | 100,000 | 40.9 ms | 42.7 ms | 98 | 66 MB | 31 MB |
+| 1 | 1 | 1,000,000 | 299 ms | 310 ms | 13.3 | 242 MB | 106 MB |
 | 10,000 | 10,000 | 1,000,000 | 475 ms | 514 ms | 8.4 | 319 MB | 181 MB |
 
 #### PostgreSQL
 
-The one-route, empty-store point was measured in two windows, at 18.6 and 19.6 ms p50; the table lists the first, and the object rows come from the second.
-
 | Routes | Components | Objects | p50 | p99 | Calls/s | Parent RSS | Worker peak RSS |
 |---|---|---|---|---|---|---|---|
-| 1 | 1 | 0 | 18.6 ms | 27.7 ms | 211 | 39 MB | 27 MB |
-| 100 | 1 | 0 | 20.5 ms | 29.2 ms | 191 | 40 MB | 28 MB |
-| 1,000 | 1 | 0 | 36.8 ms | 47.4 ms | 107 | 55 MB | 35 MB |
-| 10,000 | 1 | 0 | 199 ms | 214 ms | 20 | 204 MB | 109 MB |
+| 1 | 1 | 0 | 19.2 ms | 20.5 ms | 207 | 72 MB | 27 MB |
+| 100 | 1 | 0 | 21.1 ms | 22.2 ms | 189 | 71 MB | 26 MB |
+| 1,000 | 1 | 0 | 38.8 ms | 45.9 ms | 101 | 85 MB | 35 MB |
+| 10,000 | 1 | 0 | 210 ms | 223 ms | 19 | 230 MB | 110 MB |
 | 100 | 100 | 0 | 21.3 ms | 22.8 ms | 187 | 72 MB | 26 MB |
 | 1,000 | 1,000 | 0 | 38.9 ms | 46.9 ms | 101 | 81 MB | 33 MB |
 | 10,000 | 10,000 | 0 | 219 ms | 234 ms | 18.1 | 273 MB | 111 MB |
-| 1 | 1 | 10,000 | 19.5 ms | 20.5 ms | 205 | 39 MB | 27 MB |
-| 1 | 1 | 100,000 | 19.6 ms | 20.4 ms | 205 | 39 MB | 27 MB |
-| 1 | 1 | 1,000,000 | 19.6 ms | 24.8 ms | 203 | 39 MB | 27 MB |
+| 1 | 1 | 10,000 | 19.4 ms | 21.1 ms | 206 | 71 MB | 26 MB |
+| 1 | 1 | 100,000 | 19.4 ms | 20.5 ms | 205 | 71 MB | 25 MB |
+| 1 | 1 | 1,000,000 | 19.4 ms | 20.8 ms | 206 | 71 MB | 25 MB |
 | 10,000 | 10,000 | 1,000,000 | 237 ms | 262 ms | 16.8 | 226 MB | 111 MB |
 
 #### Where one call spends its time
 
-This is the smallest point on the filesystem store (one route, no objects): 12.4 ms at p50, 323 calls a second. The phases nest, so the rows do not add up to the total. Indented rows sit inside the row above them.
+This is the smallest point on the filesystem store (one route, no objects): 12.5 ms at p50, 320 calls a second. The phases nest, so the rows do not add up to the total. Indented rows sit inside the row above them.
 
 | Phase | p50 | Depends on |
 |---|---|---|
-| Spawn the worker (parent side) | 0.11 ms | Nothing |
-| Worker start-up (loader, `main`), to its first timed step | 1.23 ms | Nothing |
-| Read the request | 0.06 ms | The request |
+| Spawn the worker (parent side) | 0.12 ms | Nothing |
+| Worker start-up (loader, `main`), to its first timed step | 1.33 ms | Nothing |
+| Read the request | 0.07 ms | The request |
 | Confinement | 0.12 ms | Nothing; the plan is fixed for the server's life |
-| Build the executor | 3.31 ms | Partly, as below |
-| &nbsp;&nbsp;Open the store (manifests, object index, page-token key) | 0.27 ms | The store's contents |
-| &nbsp;&nbsp;Wasmtime engine and instance pool set-up | 2.86 ms | Nothing |
-| &nbsp;&nbsp;Registry restore (list deployments) | 0.11 ms | The deployment set |
-| Invoke | 1.57 ms | The request |
-| &nbsp;&nbsp;Ask the server for the compiled component | 0.65 ms | The verb called |
-| &nbsp;&nbsp;Open it | 0.35 ms | The verb called |
-| Worker total, from its first step until it exits, including clean-up after the reply | 6.83 ms | About 1.8 ms falls outside the marked phases, nearly all of it the clean-up after the reply, during the exit wait |
+| Build the executor | 3.29 ms | Partly, as below |
+| &nbsp;&nbsp;Open the store (manifests, object index, page-token key) | 0.28 ms | The store's contents |
+| &nbsp;&nbsp;Wasmtime engine and instance pool set-up, the rest of the executor build | 2.97 ms | Nothing |
+| &nbsp;&nbsp;Registry restore (list deployments) | 0.03 ms | The deployment set |
+| Invoke | 1.45 ms | The request |
+| &nbsp;&nbsp;Check that the verb's stored code is a component (one blob read, kept for the call) | 0.08 ms | The verb called |
+| &nbsp;&nbsp;Ask the server for the compiled component | 0.66 ms | The verb called |
+| &nbsp;&nbsp;Open it | 0.36 ms | The verb called |
+| Worker total, from its first step until it exits, including clean-up after the reply | 6.87 ms | About 1.9 ms falls outside the marked phases, nearly all of it the clean-up after the reply, during the exit wait |
 | Parent waits for the worker to exit, after the reply | 5.07 ms | How long the worker takes to exit, checked every 5 ms; longer at large deployments (below) |
 
-The work that depends on neither the request nor the deployment is spawn, start-up, confinement and the Wasmtime engine and pool set-up: about 4.3 ms, a third of the 12.4 ms call. The store open, the registry restore and the component read depend on what is stored and deployed, and the exit wait is the other large piece at this size.
+The work that depends on neither the request nor the deployment is spawn, start-up, confinement and the Wasmtime engine and pool set-up: about 4.5 ms, a third of the 12.5 ms call. The store open, the registry restore and the component read depend on what is stored and deployed, and the exit wait is the other large piece at this size.
 
 #### What grows with what
 
 ##### Deployed routes
 
-The worker reads every deployment record and rebuilds the verb registry on every call, so the cost follows the number of deployed routes even when they share one component. With 10,000 routes a call takes about 170 ms on the filesystem store and about 200 ms on PostgreSQL, against 12 and 19 ms with one route.
+The worker reads every deployment record and rebuilds the verb registry on every call, so the cost follows the number of deployed routes even when they share one component. With 10,000 routes a call takes about 180 ms on the filesystem store and about 210 ms on PostgreSQL, against 12.5 and 19 ms with one route.
 
 ##### Distinct deployed components
 
@@ -105,19 +104,19 @@ The worker does not read the deployed components when it rebuilds the registry. 
 
 ##### Stored objects
 
-The filesystem store loads its object path index on every isolated call: about 26 ms of the call at 100,000 objects and about 280 ms at 1,000,000. PostgreSQL does not. Its figures stay flat from 0 to 1,000,000 objects, at about 19 to 20 ms.
+The filesystem store loads its object path index on every isolated call: about 28 ms of the call at 100,000 objects and about 290 ms at 1,000,000. PostgreSQL does not. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
 
 ##### The exit wait
 
-After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the large points the wait measured between 10 and 61 ms.
+After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the points with 10,000 routes or components, or with 1,000,000 objects on the filesystem store, it measured between 25 and 81 ms.
 
-Memory grows the same way. At 10,000 routes the parent held 115 MB (filesystem) or 204 MB (PostgreSQL) and a worker peaked near 100 to 110 MB, against about 30 to 40 MB and 22 to 27 MB for one route. Size memory for the concurrency you allow times the worker peak, plus the parent.
+Memory grows the same way. At 10,000 routes the parent held 143 MB (filesystem) or 230 MB (PostgreSQL) and a worker peaked near 100 to 110 MB, against about 47 and 72 MB and 23 to 27 MB for one route. Size memory for the concurrency you allow times the worker peak, plus the parent.
 
 #### Sizing with process isolation
 
 - Count the deployed routes. The call cost follows them whether they share one component or each has its own.
 - On the filesystem store, a large object count adds to every isolated call. Past about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
-- With 100 routes or 100 components a call stayed under about 22 ms at p50 (30 ms at p99) on either store. A deployment of thousands calls for running the benchmark against your own verbs first.
+- With 100 routes or 100 components a call stayed under about 22 ms at p50 (23 ms at p99) on either store. A deployment of thousands calls for running the benchmark against your own verbs first.
 
 ### Cold start
 
