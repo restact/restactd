@@ -37,7 +37,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-restact-sdk = "0.1"   # add features = ["compose"] / ["object"] / ["event"]
+restact-sdk = "0.1.0-rc.1"   # add features = ["compose"] / ["object"] / ["event"]
 
 [lib]
 crate-type = ["cdylib"]

@@ -56,7 +56,7 @@ implements a `Verb` trait, and calls one macro — no hand-managed `bindings` mo
 
 ```toml
 [dependencies]
-restact-sdk = "0.1"       # add features = ["compose"] to compose other verbs
+restact-sdk = "0.1.0-rc.1"       # add features = ["compose"] to compose other verbs
 [lib]
 crate-type = ["cdylib"]
 ```

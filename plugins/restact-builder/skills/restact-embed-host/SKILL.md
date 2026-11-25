@@ -35,7 +35,7 @@ substrate for *user-programmable products*.
 
 ```toml
 [dependencies]
-restactd = "0.1"
+restactd = "0.1.0-rc.1"
 ```
 
 Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,

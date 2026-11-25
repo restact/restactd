@@ -21,7 +21,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    edition = "2021"
 
    [dependencies]
-   restact-sdk = "0.1"
+   restact-sdk = "0.1.0-rc.1"
 
    [lib]
    crate-type = ["cdylib"]
@@ -121,7 +121,7 @@ Enable the `object` feature and bind the verb to an object route:
 
 ```toml
 [dependencies]
-restact-sdk = { version = "0.1", features = ["object"] }
+restact-sdk = { version = "0.1.0-rc.1", features = ["object"] }
 ```
 
 <!-- verb-crate: object -->

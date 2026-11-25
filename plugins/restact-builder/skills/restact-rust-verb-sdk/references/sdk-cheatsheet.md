@@ -6,7 +6,7 @@ Verified against `sdk/rust/src/lib.rs`, `sdk/rust/Cargo.toml`, `examples/word-co
 ## Cargo features → worlds
 
 ```toml
-restact-sdk = { version = "0.1", features = ["compose"] }   # pick the minimum
+restact-sdk = { version = "0.1.0-rc.1", features = ["compose"] }   # pick the minimum
 ```
 
 | features | world | capabilities |

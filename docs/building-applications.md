@@ -37,7 +37,7 @@ The host is a Rust library, `restactd`, as well as the stock `restactd` binary. 
 ```toml
 # Cargo.toml of your platform crate
 [dependencies]
-restactd = "0.1"
+restactd = "0.1.0-rc.1"
 ```
 
 ```rust
