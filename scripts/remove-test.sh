@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Removing an object property (ADR-0127).
 #
 # Phase A, the data plane (feature `put-null-removes`): a `null` member in a `PUT /v1/<obj>`
@@ -26,9 +27,10 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-remove.log"
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init remove; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 SECRET="remove-test-secret-$$-padding-to-32-bytes"
@@ -41,7 +43,6 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 same() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
-command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
@@ -50,7 +51,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [KEY=VAL...] — a fresh data dir; KEEP_DATA=1 reuses the current one (a restart).
@@ -89,15 +90,15 @@ verb_cells() {
   body "[$p] discovery advertises object-remove" '"object-remove"' "$B/.well-known/restact"
   if [ ! -f "$PROBE" ]; then
     if [ -f examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm ]; then
-      bad "[$p] $PROBE is not built although the other example verbs are: it needs object.remove in wit/object.wit (scripts/build-examples.sh)"
+      bad "[$p] $PROBE is not built although the other example verbs are (run scripts/build-examples.sh)"
     else echo "  (skip) verb-tier cells: example verbs not built"; fi
     return
   fi
   code "[$p] deploy the probe as $p/{id}:wrun" 201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$PROBE" "$B/v1/modules?verb=$p/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
 
   o="$p/v1"; other="$p/v1-other"
-  code "[$p] seed $o" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",$pol}" "$B/v1/$o"
-  code "[$p] seed $other" 204 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/v1/$other"
+  code "[$p] seed $o" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",$pol}" "$B/v1/$o"
+  code "[$p] seed $other" 201 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/v1/$other"
   g="$(run_probe "$BH" "$o" $'rm a\nget a\nget b')"
   want  "[$p] rm answers ok and the read sees it gone" $'ok\n<none>\n2' "$g"
   nbody "[$p] a is gone from the stored object" '"a"' -H "$AH" "$B/v1/$o"
@@ -116,8 +117,8 @@ verb_cells() {
   body  "[$p] ...the stored policy is intact" '"write"' -H "$AH" "$B/v1/$o?meta=policy"
 
   # Authority: a reader without write is forbidden; a non-reader gets the free-path answer.
-  code "[$p] seed $p/ro (public read, owner write)" 204 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/ro"
-  code "[$p] seed $p/hidden (owner only)" 204 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
+  code "[$p] seed $p/ro (public read, owner write)" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/ro"
+  code "[$p] seed $p/hidden (owner only)" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
   g="$(run_probe "$BH" "$o" "rmat $p/ro a")"
   want  "[$p] a reader without write is forbidden" 'ERR:forbidden' "$g"
   g="$(run_probe "$BH" "$o" "rmat $p/hidden a")"
@@ -126,8 +127,8 @@ verb_cells() {
   body  "[$p] ...nor from ro" '"a":"1"' -H "$AH" "$B/v1/$p/ro"
 
   # Default level: a buffered remove is discarded on a trap, a foreign remove-at is not.
-  code "[$p] seed $p/t1" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t1"
-  code "[$p] seed $p/t2" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t2"
+  code "[$p] seed $p/t1" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t1"
+  code "[$p] seed $p/t2" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t2"
   c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary $'rm a\nrmat '"$p/t2"$' a\nfail' "$B/v1/$p/t1:wrun")"
   case "$c" in 2??) bad "[$p] a script ending in fail must not answer success (got $c)";; *) ok "[$p] a script ending in fail is an error (HTTP $c)";; esac
   body  "[$p] the buffered bound remove was discarded" '"a":"1"' -H "$AH" "$B/v1/$p/t1"
@@ -166,10 +167,10 @@ runner_cells() { # <label> <js|py>
   code "[$p] deploy the action $p/{id}:rm" 201 -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" "$B/v1/modules?verb=$p/%7Bid%7D:rm&kind=action&lang=$lang&exec=public&object=allow&$WALL"
   code "[$p] deploy the function $p/{id}:fn" 201 -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" "$B/v1/modules?verb=$p/%7Bid%7D:fn&kind=function&lang=$lang&exec=public&object=allow&$WALL"
   o="$p/o"; other="$p/other"
-  code "[$p] seed $o" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",\"once\":\"v\",$pol}" "$B/v1/$o"
-  code "[$p] seed $other" 204 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/v1/$other"
-  code "[$p] seed $p/hidden (owner only)" 204 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
-  code "[$p] declare once final" 204 -H "$AH" -X PUT -H "$JA" -d '[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]' "$B/v1/$p/%7Bid%7D:rm/props"
+  code "[$p] seed $o" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",\"once\":\"v\",$pol}" "$B/v1/$o"
+  code "[$p] seed $other" 201 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/v1/$other"
+  code "[$p] seed $p/hidden (owner only)" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
+  code "[$p] declare once final" 204 -H "$AH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}' "$B/v1/$p/%7Bid%7D:rm/props"
 
   same  "[$p] remove of a set property answers ok" 'ok' -H "$BH" -X POST -d 'rm a' "$B/v1/$o:rm"
   nbody "[$p] ...and a later GET shows it gone" '"a"' -H "$AH" "$B/v1/$o"
@@ -192,7 +193,7 @@ matrix() {
   body "[$p] discovery advertises put-null-removes" '"put-null-removes"' "$B/.well-known/restact"
 
   o="$p/basic"
-  code "[$p] seed $o" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2","c":"3"}' "$B/v1/$o"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2","c":"3"}' "$B/v1/$o"
   code "[$p] PUT {a:9,b:null} -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/v1/$o"
   body  "[$p] a was set"            '"a":"9"' "${A[@]}" "$B/v1/$o"
   body  "[$p] c is untouched"       '"c":"3"' "${A[@]}" "$B/v1/$o"
@@ -203,34 +204,34 @@ matrix() {
   body "[$p] ...and the object is unchanged" '"c":"3"' "${A[@]}" "$B/v1/$o"
 
   o="$p/allnull"
-  code "[$p] all-null PUT on a free path -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"b":null}' "$B/v1/$o"
+  code "[$p] all-null PUT on a free path -> 201" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"b":null}' "$B/v1/$o"
   code "[$p] ...creates a readable object" 200 "${A[@]}" "$B/v1/$o"
   code "[$p] ...owned by alice: bob may not write it" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"z":"1"}' "$B/v1/$o"
 
   o="$p/last"
-  code "[$p] seed $o" 204 "${A[@]}" -X PUT -H "$JA" -d '{"only":"1"}' "$B/v1/$o"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"only":"1"}' "$B/v1/$o"
   code "[$p] remove the last member -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"only":null}' "$B/v1/$o"
   code "[$p] the object is still readable" 200 "${A[@]}" "$B/v1/$o"
 
   o="$p/auth"
-  code "[$p] seed $o (public read, owner write)" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o"
+  code "[$p] seed $o (public read, owner write)" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o"
   code "[$p] control: bob's set is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"b":"x"}' "$B/v1/$o"
   code "[$p] bob's removal is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/v1/$o"
   code "[$p] an anonymous removal is refused (M3)" 401 -X PUT -H "$JA" -d '{"b":null}' "$B/v1/$o"
   body "[$p] b is still there" '"b":"2"' "${A[@]}" "$B/v1/$o"
 
   o="$p/owner"
-  code "[$p] seed $o" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/$o"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/$o"
   code "[$p] \$owner null -> 400" 400 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"$owner":null}' "$B/v1/$o"
   body "[$p] a refused PUT removed nothing" '"a":"1"' "${A[@]}" "$B/v1/$o"
 
   # Declared properties: a write ACL and a final property, through a JS verb's props.
   if [ -f "$JS_RUNNER" ]; then
     o="$p/decl1"
-    code "[$p] seed $o" 204 "${A[@]}" -X PUT -H "$JA" -d '{"locked":"x","once":"v","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/$o"
-    code "[$p] seed $p/decl2" 204 "${A[@]}" -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/$p/decl2"
+    code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"locked":"x","once":"v","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/$o"
+    code "[$p] seed $p/decl2" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/$p/decl2"
     code "[$p] deploy $p/{id}:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' "$B/v1/modules?verb=$p/%7Bid%7D:decl&kind=action&lang=text/javascript&exec=public&$WALL"
-    code "[$p] declare locked (write: nobody) and once (final)" 204 "${A[@]}" -X PUT -H "$JA" -d '[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]' "$B/v1/$p/%7Bid%7D:decl/props"
+    code "[$p] declare locked (write: nobody) and once (final)" 204 "${A[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}' "$B/v1/$p/%7Bid%7D:decl/props"
     o="$p/decl1"
     code "[$p] control: a set of the locked property is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"locked":"z"}' "$B/v1/$o"
     code "[$p] removing the locked property is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"locked":null}' "$B/v1/$o"
@@ -249,14 +250,30 @@ matrix() {
   fi
 
   o="$p/pol"
-  code "[$p] seed $o owner-only" 204 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o"
+  code "[$p] seed $o owner-only" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o"
   code "[$p] control: an anonymous read is hidden" 404 "$B/v1/$o"
   code "[$p] bob (a non-reader) gets the free-path answer" 404 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
   o2="$p/pol-pub"
-  code "[$p] seed $o2 public-read, owner-write" 204 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o2"
+  code "[$p] seed $o2 public-read, owner-write" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o2"
   code "[$p] bob (a reader) may not remove the policy" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o2"
   code "[$p] \$policy null by the owner -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
   code "[$p] the default (public read) now applies" 200 "$B/v1/$o"
+
+  # ADR-0148 cell 3 (restact#252): a `$policy` removal changes the object's ETag, and the
+  # same removal guarded by the pre-removal tag is refused with nothing written.
+  local o3="$p/pol-etag" t0 t1 t2
+  P1='{"read":["public"],"write":["owner"],"delete":["owner"]}'
+  P2='{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+  code "[$p] seed $o3 with a policy" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":'"$P1"'}' "$B/v1/$o3"
+  t0="$(etag_of "${A[@]}" "$B/v1/$o3")"
+  [ -n "$t0" ] && ok "[$p] $o3 carries an ETag" || bad "[$p] $o3 carries no ETag"
+  code "[$p] rewrite the policy (stales the tag)" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":'"$P2"'}' "$B/v1/$o3"
+  code "[$p] ADR-0148: \$policy null with the pre-rewrite tag -> 412" 412 "${A[@]}" -X PUT -H "$JA" -H "If-Match: $t0" -d '{"$policy":null}' "$B/v1/$o3"
+  body "[$p] ADR-0148: the refused removal left the policy" 'sub:bob' "${A[@]}" "$B/v1/$o3?meta=policy&raw=1"
+  t1="$(etag_of "${A[@]}" "$B/v1/$o3")"
+  code "[$p] \$policy null with the current tag -> 204" 204 "${A[@]}" -X PUT -H "$JA" -H "If-Match: $t1" -d '{"$policy":null}' "$B/v1/$o3"
+  t2="$(etag_of "${A[@]}" "$B/v1/$o3")"
+  [ -n "$t2" ] && [ "$t2" != "$t1" ] && ok "[$p] ADR-0148: removing the policy changed the ETag" || bad "[$p] ADR-0148: ETag unchanged by a \$policy removal ($t1 -> $t2)"
 
   verb_cells "$p"
   runner_cells "$p" js
@@ -268,7 +285,7 @@ start_host || exit 1
 matrix "inproc"
 
 say "A removal survives a restart over the same data directory"
-code "seed persist/p" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/persist/p"
+code "seed persist/p" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/persist/p"
 code "remove b" 204 "${A[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/v1/persist/p"
 KEEP_DATA=1 start_host || exit 1
 body  "a is still there after the restart" '"a":"1"' "${A[@]}" "$B/v1/persist/p"

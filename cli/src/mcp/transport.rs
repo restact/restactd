@@ -33,7 +33,7 @@ use restact::host::HostClient;
 /// why per-request state (like the bearer override) must never live on the struct
 /// (concurrent requests on one session would race) — this goes one step further and
 /// doesn't even share the struct across sessions: one handler per session, with state
-/// arriving via `RequestContext.extensions` at call time. `HostClient` is cheap to clone (an `Arc`-backed `reqwest::Client`
+/// arriving via `RequestContext.extensions` at call time. `HostClient` is cheap to clone (two `Arc`-backed `reqwest::Client`s
 /// plus two `String`s), so cloning the whole host list per session is not a real cost;
 /// `docs` (M5, extended M5-R2) is `LoadedDoc`'s own `Clone` (an `Arc`-backed schema map
 /// per route, plus the raw doc text/format), same story; `openapi_env_configured` is a

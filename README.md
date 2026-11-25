@@ -16,7 +16,7 @@ GET  /v1/pages/home                 # the data stored on the object pages/home, 
 ```
 
 restactd is pre-1.0 and the HTTP surface may change. The
-`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release, or earlier if the maintainer declares it. The motivation
+`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first release that is not a release candidate, or earlier if a maintainer declares it. The motivation
 is in [The problem](https://github.com/stackumi/restact#the-problem) and
 [Compared with other approaches](https://github.com/stackumi/restact#compared-with-other-approaches)
 in the specification repository.
@@ -27,19 +27,35 @@ in the specification repository.
 
 Each release on [GitHub](https://github.com/stackumi/restactd/releases) has `restactd` and `restact`
 archives for Linux (x86-64 and arm64) and Apple-silicon macOS, a `checksums.txt`, and two container
-images at `ghcr.io/stackumi/restactd`. The host archive carries the JavaScript and Python runners.
+images at `ghcr.io/stackumi/restactd`. `restactd` is the server and carries the JavaScript and Python
+runners; `restact` is the command line client the examples below use. Download both:
 
 ```sh
 VERSION=0.1.0                            # the release you want
 TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 base=https://github.com/stackumi/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
 curl -fLO $base/checksums.txt
 sha256sum -c checksums.txt --ignore-missing   # macOS: shasum -a 256 -c checksums.txt --ignore-missing
 tar -xzf restactd-v$VERSION-$TARGET.tar.gz
-./restactd-v$VERSION-$TARGET/bin/restactd    # serves http://127.0.0.1:8080
+tar -xzf restact-v$VERSION-$TARGET.tar.gz
+export PATH="$PWD/restactd-v$VERSION-$TARGET/bin:$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
+restactd                                 # serves http://127.0.0.1:8080
 ```
 
+`restactd` stays in the foreground and the first start takes a few seconds, so open a second terminal in
+the same directory. A new terminal has none of those variables, so set them again with the `PATH` line and
+check that the server answers:
+
+```sh
+VERSION=0.1.0                            # the same release
+TARGET=x86_64-unknown-linux-gnu          # the same target
+export PATH="$PWD/restactd-v$VERSION-$TARGET/bin:$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
+curl localhost:8080/healthz              # ok
+```
+
+The commands under [Deploy and call a verb](#deploy-and-call-a-verb) run in that second terminal.
 [Install](docs/start/install.md) covers the other archives, the `-full` flavour, macOS, the glibc floor
 and the images.
 
@@ -80,7 +96,30 @@ browser playground at `http://127.0.0.1:8080/playground.html`.
 
 ### Run with Docker
 
-Releases publish images to `ghcr.io/stackumi/restactd` ([Install](docs/start/install.md#run-a-container-image)). To build one from a checkout:
+Releases publish images to `ghcr.io/stackumi/restactd` ([Install](docs/start/install.md#run-a-container-image)). Run one:
+
+```sh
+VERSION=0.1.0                            # the release you want
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/stackumi/restactd:$VERSION
+```
+
+The image holds the server only; `restact` is not in it. In a second terminal, get the client from its
+release archive and put it on your `PATH`:
+
+```sh
+VERSION=0.1.0                            # the release you started
+TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing   # macOS: shasum -a 256 -c checksums.txt --ignore-missing
+tar -xzf restact-v$VERSION-$TARGET.tar.gz
+export PATH="$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
+curl localhost:8080/healthz              # ok
+```
+
+The commands under [Deploy and call a verb](#deploy-and-call-a-verb) then run against the container. To build
+an image from a checkout instead:
 
 ```sh
 git clone https://github.com/stackumi/restactd
@@ -163,6 +202,8 @@ restact ls objects                        # the objects you can read
 
 More in the [Quickstart](docs/start/quickstart.md) and the [HTTP API](docs/http-api.md).
 
+To see one verb give two users different answers, follow [Walkthrough: one verb, two callers](docs/guides/caller-walkthrough.md). It turns on authentication, seeds a few library records with different read policies and calls the same URL as each user.
+
 ## Verb languages
 
 | Language | Upload with | Needs |
@@ -194,7 +235,7 @@ Verbs, objects, capabilities and the shared budget are explained in
 Three things are specific to this host:
 
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
-  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
+  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `504` or `507`
   respectively (`429` because the call spent its compute budget, which HTTP treats like a rate limit).
 - A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
   and `RESTACT_MAX_VERB_WALL_MS` ceilings.
@@ -256,6 +297,9 @@ For Codex CLI and Cursor:
 ./plugins/install-skills.sh --plugin restact-client --project /path/to/project
 ```
 
+[Walkthrough: an agent calls a verb on an object](docs/guides/agent-walkthrough.md) deploys a verb, shows it to an
+MCP client as a tool and calls it against an object, using only the release archives.
+
 [`restact mcp`](cli/docs/mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
 REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
 it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and listed in
@@ -263,6 +307,8 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 
 ## Demos
 
+- [Walkthrough: one verb, two callers](docs/guides/caller-walkthrough.md) deploys one function and calls it as two
+  users who read different records.
 - [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
   library.
 - The built-in site has a demo page at `/demos.html` when the server runs with
@@ -324,3 +370,7 @@ Security tab), not in a public issue. If you cannot use GitHub, email security@r
 restactd is licensed under the [Apache License, Version 2.0](LICENSE). Contributions are accepted
 under the same licence, with a `Signed-off-by:` line on every commit; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Every release archive, the runners tarball and each container image carries `THIRD-PARTY-LICENSES.txt`,
+which lists the licence of each third-party crate that artifact contains and the licence texts. The files
+are generated from the locked dependency graphs and committed under [`release/notices/`](release/notices).

@@ -65,6 +65,13 @@ done
 has 'org\.opencontainers\.image\.source[= ]+"?https://github\.com/stackumi/restactd' "$TMP/final" && ok "label source is the public repository" || bad "label source is the public repository"
 has 'org\.opencontainers\.image\.licenses="Apache-2\.0"' "$TMP/final" && ok "label licenses is Apache-2.0" || bad "label licenses is Apache-2.0"
 has '^COPY LICENSE /usr/local/share/doc/restactd/LICENSE$' "$TMP/final" && ok "the image carries the licence text" || bad "the image carries the licence text"
+has '^COPY dist/\$\{?FLAVOUR\}?/linux-\$\{?TARGETARCH\}?/THIRD-PARTY-LICENSES\.txt /usr/local/share/doc/restactd/(THIRD-PARTY-LICENSES\.txt)?$' "$TMP/final" \
+  && ok "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" || bad "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" "want COPY dist/\${FLAVOUR}/linux-\${TARGETARCH}/THIRD-PARTY-LICENSES.txt /usr/local/share/doc/restactd/"
+# The root (dev) Dockerfile carries the licence and the full-flavour notices for its own architecture.
+grep -qF 'release/notices/restactd-full-$(uname -m)-unknown-linux-gnu.txt' Dockerfile && grep -qE '^COPY --from=prep /prep/doc/ /usr/local/share/doc/restactd/$' Dockerfile \
+  && ok "the root Dockerfile copies LICENSE and the full notices (by uname -m) to /usr/local/share/doc/restactd/" || bad "the root Dockerfile copies LICENSE and the full notices (by uname -m) to /usr/local/share/doc/restactd/"
+grep -qE 'cp LICENSE /prep/doc/LICENSE' Dockerfile && grep -qE '/prep/doc/THIRD-PARTY-LICENSES\.txt' Dockerfile && ok "the root Dockerfile names LICENSE and THIRD-PARTY-LICENSES.txt in the doc directory" || bad "the root Dockerfile names LICENSE and THIRD-PARTY-LICENSES.txt in the doc directory"
+for arch in x86_64 aarch64; do [ -s "release/notices/restactd-full-$arch-unknown-linux-gnu.txt" ] && ok "the root Dockerfile's source file exists for $arch" || bad "the root Dockerfile's source file exists for $arch" "release/notices/restactd-full-$arch-unknown-linux-gnu.txt"; done
 if [ -f "$DF" ] && ! grep -qE '(^|[ /"])(app|site|docs|spec|examples)(/|[ "]|$)' <(grep -E '^(COPY|ADD)' "$TMP/df"); then ok "no /app, site, docs, spec or examples"; else bad "no /app, site, docs, spec or examples"; fi
 if [ -f "$DF" ] && ! has '^RUN ' "$TMP/final"; then ok "no RUN in the final stage (distroless has no shell)"; else bad "no RUN in the final stage (distroless has no shell)"; fi
 
@@ -118,7 +125,7 @@ setup() { # setup DIR : a scratch repo with every tarball, stub smoke scripts th
   printf 'aa  js_runner.wasm\nbb  py_runner.wasm\n' > "$d/dist/runners/SHA256SUMS"
   for product in restactd restactd-full; do for triple in x86_64 aarch64; do
     n="$product-v$V-$triple-unknown-linux-gnu"
-    mkdir -p "$TMP/mk/$n/bin"; echo bin > "$TMP/mk/$n/bin/restactd"
+    mkdir -p "$TMP/mk/$n/bin"; echo bin > "$TMP/mk/$n/bin/restactd"; printf "notices\n" > "$TMP/mk/$n/THIRD-PARTY-LICENSES.txt"
     tar -czf "$d/dist/tarballs/$n.tar.gz" -C "$TMP/mk" "$n"
   done; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)
@@ -144,7 +151,7 @@ bl="$(grep -oE '^buildx build --builder [^ ]+' "$TMP/log" | awk '{print $4}' | s
 cr="$(grep -E '^buildx create' "$TMP/log" | grep -oE -- '--name [^ ]+' | sort -u | wc -l)"
 [ "$bl" -eq 4 ] && [ "$cr" -eq 4 ] && ok "four distinct fresh builders (a created, used and removed per build)" || bad "four distinct fresh builders" "builders used=$bl created=$cr"
 sk="$(grep -E '^run ' "$TMP/log" | grep -oE '[a-z./-]*skopeo[^ ]*' | sort -u)"
-if [ -n "$sk" ] && ! printf '%s\n' "$sk" | grep -vqE '^quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}$'; then ok "skopeo runs from a digest-pinned quay.io/skopeo/stable container"; else bad "skopeo runs from a digest-pinned quay.io/skopeo/stable container" "[$sk]"; fi
+if [ -n "$sk" ] && ! printf '%s\n' "$sk" | grep -vqE '^quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}$'; then ok "skopeo runs from a digest-pinned quay.io/skopeo/stable -immutable container"; else bad "skopeo runs from a digest-pinned quay.io/skopeo/stable -immutable container" "[$sk]"; fi
 grep -qE '^(image )?inspect ' "$TMP/log" && ok "the loaded image's id is read back (docker image inspect)" || bad "the loaded image's id is read back (docker image inspect)" "no inspect call was made"
 # the smoke tested THE ARCHIVE's image: a loaded image whose config digest differs is refused
 stage "$S" FAKE_IMAGE_ID="sha256:$(printf 'x%.0s' {1..64} | tr x 0)"
@@ -192,7 +199,7 @@ push 0.1.0 false   # the refusal loop above left the log empty: re-run the good 
 t="$(tags)"; want="0.1 0.1-full 0.1.0 0.1.0-full full latest "
 [ "$t" = "$want" ] && ok "final release tags: X.Y.Z, X.Y, latest; X.Y.Z-full, X.Y-full, full" || bad "final release tags" "got [$t]"
 [ "$(grep -E '^run ' "$TMP/plog" | grep -c -- 'copy --all --preserve-digests')" -eq 6 ] && ok "every push is skopeo copy --all --preserve-digests" || bad "every push is skopeo copy --all --preserve-digests"
-grep -E '^run ' "$TMP/plog" | grep -qE 'quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}' && ! grep -E '^run ' "$TMP/plog" | grep -vqE 'quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}' && ok "skopeo runs from a digest-pinned container" || bad "skopeo runs from a digest-pinned container"
+grep -E '^run ' "$TMP/plog" | grep -qE 'quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}' && ! grep -E '^run ' "$TMP/plog" | grep -vqE 'quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}' && ok "skopeo runs from a digest-pinned -immutable container" || bad "skopeo runs from a digest-pinned -immutable container"
 grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-slim.tar docker://ghcr.io/stackumi/restactd:latest' && grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-full.tar docker://ghcr.io/stackumi/restactd:full' && ok "slim tags come from a-slim.tar, full tags from a-full.tar" || bad "slim tags come from a-slim.tar, full tags from a-full.tar"
 push 0.1.0-rc.1 true
 t="$(tags)"

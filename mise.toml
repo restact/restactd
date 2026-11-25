@@ -9,15 +9,16 @@
 # and clippy runs with `-D warnings`, so an unpinned `stable` turned every clippy CI job red
 # the day 1.99.0 shipped. The pin makes a new Rust release a deliberate bump.
 #
-# Node is used by two things, so a checkout without it has a red `make ci`:
+# Node is used by three things, so a checkout without it has a red `make ci`:
 #   * `make js-test` / CI's "Playground JS tests" step — `node --test
 #     site/play.test.mjs` (the esc() output-encoding / XSS regression).
 #   * `scripts/oidc-test.sh` — serves a JWKS and mints RS256 tokens over a local
 #     node process; it hard-exits 2 when node is absent.
+#   * `make test-wasm-runner` — `node --test` on the wasm-runner calibration tooling.
 #
 # Pinned to the major with the patch floating. CI reads THIS line: the
 # `.github/actions/node-toolchain` composite (actions/setup-node, restact#365) parses `node =`
-# below, and the `static` and `suites` jobs run it, so CI and `mise install` cannot drift.
+# below, and the `static`, `suites` and `wasm-runner` jobs run it, so CI and `mise install` cannot drift.
 [tools]
 node = "24"
 # pnpm for docs-site/ (matches packageManager in docs-site/package.json); `make docs-site-install` needs it.
@@ -41,6 +42,10 @@ cargo-deny = "0.20.2"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.148"
 actionlint = "1.7.12"
 zizmor = "1.31.1"
+# cargo-about (the third-party notices generator, `make notices`; scripts/release/notices.sh) from its GitHub release:
+# mise checks the asset's sha256 against the release's digest. CI installs it with taiki-e/install-action
+# (`tool: cargo-about@...`); test-bootstrap.sh fails if the two differ.
+"github:EmbarkStudios/cargo-about" = "0.9.3"
 
 # Workflow lint (`make workflow-lint`, CI's static job): actionlint runs shellcheck over every `run:`
 # block, zizmor audits the workflows for security issues. CI installs zizmor with taiki-e/install-action

@@ -4,7 +4,7 @@ This page gives measured latency, throughput, cold-start and memory figures for 
 
 ## What was measured
 
-- **Hardware:** AMD Ryzen 7 5800X (8 cores, 16 threads), 31 GB RAM, NVMe SSD, Linux 7.2.
+- **Hardware:** AMD Ryzen 7 5800X (8 cores, 16 threads), 32 GB RAM, NVMe SSD, Linux 7.2.
 - **Build:** `restactd` release build, no optional features, Rust 1.99.1. Filesystem store. The data directory and the compile cache were on tmpfs (RAM), under `/tmp`, so disk speed is not part of these figures.
 - **Load generator:** `oha` 1.16 on the same machine, so the figures include loopback HTTP and exclude any network.
 - **The verb:** every tier runs the same small job, counting the words of a 43-byte body. It is deployed as an action and called with `POST`, so no response is served from a cache. The compiled verb is the Rust SDK `word-count-sdk` example; the JavaScript and Python verbs are one-line `invoke` functions.
@@ -29,7 +29,94 @@ Concurrency 8, one verb at a time. Latency is measured by the client, from reque
 
 In process, a call costs well under a millisecond for every tier. The JavaScript verb is slower than the Python one in this test; both run inside a shared runner component, and the measurement does not say why. A verb that does real work, calls objects or composes other verbs costs more than this trivial one.
 
-Process isolation starts a worker process for every request, and the worker loads its components before it runs. That start-up dominates the figures above. Python is likely the slowest because its runner component is the largest, 5.9 MB against 1 MB for JavaScript. This is the price of the isolation boundary; see [Storage and scaling](storage.md) for when to pay it.
+Process isolation starts a worker process for every request, and the worker loads its components before it runs. For this one-verb deployment, the start-up and the wait for the worker to exit make up most of the figures above. Python is likely the slowest because its runner component is the largest, 5.9 MB against 1 MB for JavaScript. This is the price of the isolation boundary; see [Storage and scaling](storage.md) for when to pay it. How the cost grows with the deployment is in the [envelope](#process-isolation-envelope) below.
+
+### Process-isolation envelope
+
+The figures above are for one deployed verb and an empty store. An isolated call also does work that grows with what is deployed and stored, so the cost of a call depends on the size of the deployment. These numbers come from `make bench-isolation` (see [Reproduce](#isolation-start-up-against-deployment-and-object-counts)). They are medians of three runs from one machine: a 16-thread desktop with 32 GB of RAM and an NVMe SSD (btrfs), a release build, 4 concurrent clients (the tables above use 8), and 200 requests per point after 8 warm-up requests. The data lived on the SSD, not on tmpfs as above, and the page cache was warm, since seeding leaves the store in it. PostgreSQL ran in a local container. Each point's store was seeded before its window opened. The digests points were seeded again for each run, and the other points were seeded once and measured three times on the same store (`BENCH_STORE`). The one-minute load was under 2 when each window began and rose to between 3.5 and 7 while the benchmark ran, from its own process churn, which is quieter than the load of 13 to 23 behind the process-isolation rows above. Treat these as a guide to how cost grows, not as figures for your hardware.
+
+Every route runs the same small Rust verb (`word-count-sdk`, a component of about 72 KB). "Routes" is the number of deployed verbs, "components" is the number of distinct deployed component digests, and "objects" is the number of stored objects.
+
+#### Filesystem store
+
+| Routes | Components | Objects | p50 | p99 | Calls/s | Parent RSS | Worker peak RSS |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | 0 | 12.5 ms | 13.3 ms | 320 | 47 MB | 23 MB |
+| 100 | 1 | 0 | 13.5 ms | 14.3 ms | 296 | 48 MB | 23 MB |
+| 1,000 | 1 | 0 | 29.6 ms | 32.6 ms | 139 | 57 MB | 31 MB |
+| 10,000 | 1 | 0 | 179 ms | 194 ms | 22 | 143 MB | 102 MB |
+| 100 | 100 | 0 | 13.5 ms | 14.2 ms | 296 | 49 MB | 22 MB |
+| 1,000 | 1,000 | 0 | 30.0 ms | 32.6 ms | 138 | 59 MB | 29 MB |
+| 10,000 | 10,000 | 0 | 193 ms | 224 ms | 20.6 | 147 MB | 101 MB |
+| 1 | 1 | 10,000 | 15.1 ms | 16.4 ms | 264 | 49 MB | 23 MB |
+| 1 | 1 | 100,000 | 40.9 ms | 42.7 ms | 98 | 66 MB | 31 MB |
+| 1 | 1 | 1,000,000 | 299 ms | 310 ms | 13.3 | 242 MB | 106 MB |
+| 10,000 | 10,000 | 1,000,000 | 475 ms | 514 ms | 8.4 | 319 MB | 181 MB |
+
+#### PostgreSQL
+
+| Routes | Components | Objects | p50 | p99 | Calls/s | Parent RSS | Worker peak RSS |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | 0 | 19.2 ms | 20.5 ms | 207 | 72 MB | 27 MB |
+| 100 | 1 | 0 | 21.1 ms | 22.2 ms | 189 | 71 MB | 26 MB |
+| 1,000 | 1 | 0 | 38.8 ms | 45.9 ms | 101 | 85 MB | 35 MB |
+| 10,000 | 1 | 0 | 210 ms | 223 ms | 19 | 230 MB | 110 MB |
+| 100 | 100 | 0 | 21.3 ms | 22.8 ms | 187 | 72 MB | 26 MB |
+| 1,000 | 1,000 | 0 | 38.9 ms | 46.9 ms | 101 | 81 MB | 33 MB |
+| 10,000 | 10,000 | 0 | 219 ms | 234 ms | 18.1 | 273 MB | 111 MB |
+| 1 | 1 | 10,000 | 19.4 ms | 21.1 ms | 206 | 71 MB | 26 MB |
+| 1 | 1 | 100,000 | 19.4 ms | 20.5 ms | 205 | 71 MB | 25 MB |
+| 1 | 1 | 1,000,000 | 19.4 ms | 20.8 ms | 206 | 71 MB | 25 MB |
+| 10,000 | 10,000 | 1,000,000 | 237 ms | 262 ms | 16.8 | 226 MB | 111 MB |
+
+#### Where one call spends its time
+
+This is the smallest point on the filesystem store (one route, no objects): 12.5 ms at p50, 320 calls a second. The phases nest, so the rows do not add up to the total. Indented rows sit inside the row above them.
+
+| Phase | p50 | Depends on |
+|---|---|---|
+| Spawn the worker (parent side) | 0.12 ms | Nothing |
+| Worker start-up (loader, `main`), to its first timed step | 1.33 ms | Nothing |
+| Read the request | 0.07 ms | The request |
+| Confinement | 0.12 ms | Nothing; the plan is fixed for the server's life |
+| Build the executor | 3.29 ms | Partly, as below |
+| &nbsp;&nbsp;Open the store (manifests, object index, page-token key) | 0.28 ms | The store's contents |
+| &nbsp;&nbsp;Wasmtime engine and instance pool set-up, the rest of the executor build | 2.97 ms | Nothing |
+| &nbsp;&nbsp;Registry restore (list deployments) | 0.03 ms | The deployment set |
+| Invoke | 1.45 ms | The request |
+| &nbsp;&nbsp;Check that the verb's stored code is a component (one blob read, kept for the call) | 0.08 ms | The verb called |
+| &nbsp;&nbsp;Ask the server for the compiled component | 0.66 ms | The verb called |
+| &nbsp;&nbsp;Open it | 0.36 ms | The verb called |
+| Worker total, from its first step until it exits, including clean-up after the reply | 6.87 ms | About 1.9 ms falls outside the marked phases, nearly all of it the clean-up after the reply, during the exit wait |
+| Parent waits for the worker to exit, after the reply | 5.07 ms | How long the worker takes to exit, checked every 5 ms; longer at large deployments (below) |
+
+The work that depends on neither the request nor the deployment is spawn, start-up, confinement and the Wasmtime engine and pool set-up: about 4.5 ms, a third of the 12.5 ms call. The store open, the registry restore and the component read depend on what is stored and deployed, and the exit wait is the other large piece at this size.
+
+#### What grows with what
+
+##### Deployed routes
+
+The worker reads every deployment record and rebuilds the verb registry on every call, so the cost follows the number of deployed routes even when they share one component. With 10,000 routes a call takes about 180 ms on the filesystem store and about 210 ms on PostgreSQL, against 12.5 and 19 ms with one route.
+
+##### Distinct deployed components
+
+The worker does not read the deployed components when it rebuilds the registry. It reads only the code of the verb it runs, when it runs it, so distinct components cost about what the same number of routes on one component costs. With 10,000 distinct components a call takes about 190 ms on the filesystem store and about 220 ms on PostgreSQL, and with 1,000 about 30 and 39 ms.
+
+##### Stored objects
+
+The filesystem store loads its object path index on every isolated call: about 28 ms of the call at 100,000 objects and about 290 ms at 1,000,000. PostgreSQL does not. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
+
+##### The exit wait
+
+After the worker replies, the parent waits for it to exit, checking every 5 ms. A small call usually pays one full interval, about 5 ms. At the points with 10,000 routes or components, or with 1,000,000 objects on the filesystem store, it measured between 25 and 81 ms.
+
+Memory grows the same way. At 10,000 routes the parent held 143 MB (filesystem) or 230 MB (PostgreSQL) and a worker peaked near 100 to 110 MB, against about 47 and 72 MB and 23 to 27 MB for one route. Size memory for the concurrency you allow times the worker peak, plus the parent.
+
+#### Sizing with process isolation
+
+- Count the deployed routes. The call cost follows them whether they share one component or each has its own.
+- On the filesystem store, a large object count adds to every isolated call. Past about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
+- With 100 routes or 100 components a call stayed under about 22 ms at p50 (23 ms at p99) on either store. A deployment of thousands calls for running the benchmark against your own verbs first.
 
 ### Cold start
 
@@ -46,7 +133,7 @@ A fresh upload is a new content hash, so the host has not seen it before. The co
 | First call of a stored verb after a restart, in process (Rust / JavaScript / Python) | 1.7 / 1.3 / 1.6 ms | 16 / 1.3 / 1.4 ms |
 | First call of a stored verb after a restart, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 36–89 / 203–464 / 732–1,796 ms |
 
-In process, the first call after an upload is within 0.3 ms of the second. The cache matters in two places. It cuts host start-up in process from about 0.9 s to about 0.06 s, and under process isolation it saves each worker from compiling the runner: with the cache off, a JavaScript call took 190 to 370 ms and a Python call 0.7 to 1.6 s in our runs, on every request. With process isolation, leave the cache on.
+In process, the first call after an upload is within 0.3 ms of the second. The cache matters in two places. It cuts host start-up in process from about 0.9 s to about 0.06 s, and under process isolation it saves the host from compiling the runner for each worker: with the cache off, a JavaScript call took 190 to 370 ms and a Python call 0.7 to 1.6 s in our runs, on every request. With process isolation, leave the cache on.
 
 ### Memory
 
@@ -74,20 +161,30 @@ RESTACT_TEST_PORT=9420 BENCH_OUT=bench.tsv ./scripts/bench-invoke.sh 20000 8 3
 
 The arguments are the request count, the concurrency and the number of runs. The script builds the release host and the Rust verb, starts its own host on `RESTACT_TEST_PORT`, runs the three sections (latency, cold start, memory) in process and under process isolation, writes every sample with the one-minute load average to `BENCH_OUT`, and prints the medians. A tier whose runner component is missing is skipped. Run it on an idle machine; the load column in the raw file tells you when it was not.
 
+### Isolation start-up against deployment and object counts
+
+`./scripts/bench-isolation.sh RESULTS_DIR` (or `make bench-isolation`) measures an isolating host as the number of deployed routes, distinct component digests and stored objects grows, on the filesystem store and, with a PostgreSQL-enabled build, on PostgreSQL. Each point reports boot time, isolated p50 and p99 latency, throughput at a fixed concurrency, the parent's RSS, the peak RSS of a worker and the p50 and p99 of every phase of a worker's start (`RESTACT_WORKER_PHASE_TIMING`). The script header lists its knobs; its results are one JSON line per point plus a summary table. The table adds a `startup` column, the time from the parent's `spawn` returning to the worker's first stamp (loader, `main`, telemetry set-up), derived from the two sides' lines, and a `lines_dropped` count of phase lines that reached the log damaged. Every point runs warm, because seeding leaves the store in the page cache, so the filesystem figures are not a cold start after a reboot. It reads `/proc` and `/sys`, so it is Linux only. Run it on an idle machine and from a release build. One axis can run alone, for example `BENCH_AXES=digests ./scripts/bench-isolation.sh RESULTS_DIR`; the script header lists the axes and the other knobs. The PostgreSQL leg needs `BENCH_BACKENDS="fs pg"` and `BENCH_PG_BIN`, the path of a host built with `--features postgres`. A large point can be seeded once and measured on later runs: `BENCH_STORE=DIR` keeps each point's store (filesystem points under `DIR`, PostgreSQL points in a docker volume the script names), and `BENCH_SEED_ONLY=1` with it seeds without measuring. The [envelope](#process-isolation-envelope) above comes from this script.
+
 ## Sizing
 
 - **Memory, in process.** Start from the idle host, about 40 MB. The measured peaks at 8 concurrent calls were 59 MB (Rust), 54 MB (JavaScript) and 49 MB (Python), which is 10 to 17 MB above idle, or about 1.2 to 2 MB a call. At 64 calls the peaks were 67, 78 and 93 MB, about 0.4 to 0.8 MB for each call beyond the first. Per tier, a rule that covers the 8-call peaks is 40 MB plus 2 MB for each call you expect to run at once for compiled verbs (59 MB at 8), and 1.5 MB for JavaScript (54 MB) and Python (49 MB); add whatever your own verbs allocate. The per-verb `mem_mb` limit is a ceiling for a single call, not a reservation: `RESTACT_MAX_VERB_MEMORY_MB` sizes address space, not resident memory. Set a container memory limit well above the figure you compute, since the peaks are sampled and short-lived.
-- **Memory, process isolation.** Every concurrent call is a worker process of its own, on top of the host. A Python worker was seen at up to about 50 MB while it ran. That is an upper bound, because the pages a worker shares with the host are counted twice. Multiply by your concurrency and add the host before you set a memory limit; this page has no clean measurement of it.
-- **Concurrency.** `RESTACT_MAX_INFLIGHT` (default 256) caps requests in flight across the host. Raise it only after you have confirmed that memory and the request timeout hold at the new value.
-- **Process isolation, throughput.** In this test a call cost 16 ms (Rust), 26 ms (JavaScript) or 92 ms (Python) at the median, and the host served 490, 310 and 82 calls a second at concurrency 8. Size for the tier you use, not for a single figure. If you need more, run more hosts against a shared database rather than raising the in-flight cap; see [Storage and scaling](storage.md). `RESTACT_WORKER_TIMEOUT_MS` should stay well above the cold figures in the cold-start table.
-- **Disk.** The compile cache is bounded by `RESTACT_COMPILE_CACHE_MAX_BYTES` (2 GiB by default). Put it on a persistent volume (these runs used tmpfs) so a restart does not recompile the runners.
+- **Memory, process isolation.** Every concurrent call is a worker process of its own, on top of the host. In the [envelope](#process-isolation-envelope) a worker running the Rust verb peaked at about 22 MB with one deployed route and about 100 to 110 MB with 10,000. A Python worker was seen at up to about 50 MB while it ran. These are upper bounds, because the pages a worker shares with the host are counted twice. Multiply by your concurrency and add the host before you set a memory limit.
+- **Loaded components.** The host keeps compiled components loaded in memory, up to `RESTACT_LOADED_COMPONENTS_MAX_BYTES` (default 512 MiB) in each process. A component is charged twice its compiled image, plus tens of bytes to a few kilobytes for each function, export, type and instantiation it contains (a type about 1 KiB, a module 16 KiB), rounded up to 64 KiB, so a verb of a few hundred kilobytes is charged about as many again and 512 MiB holds a few hundred of them, or four of the largest accepted (128 MiB each). The charge is an upper estimate of the memory, not a measurement of it. The JavaScript and Python runners are pinned and not counted: they were charged about 8.7 MB and 35.3 MB in the build measured, and every process that runs a script verb holds its runner, so in process isolation each worker adds that on top of the bound. A process's loaded-component memory is therefore the bound, plus the pinned runners, plus any component an in-flight call still holds after it was dropped for space. When the bound is full the least recently used components are dropped, a caller that holds more than its share loses them first, and a dropped component is loaded again from the compile cache at its next call: milliseconds with the disk cache on, a compile with it off. In process isolation a worker takes the compiled entry from the host, which reads it from the cache or compiles it, so a worker never touches the cache itself. Size the bound at least to the verbs you call in rotation.
+- **Concurrency.** `RESTACT_MAX_INFLIGHT` (default 256) caps requests in flight across the host. Raise it only after you have confirmed that memory and the request timeout hold at the new value. Under authentication, unauthenticated requests may hold only `RESTACT_MAX_INFLIGHT_ANONYMOUS` of them (half by default), so that a flood of them leaves the other half to signed-in callers.
+- **Request bodies.** `RESTACT_MAX_INFLIGHT_BODY_BYTES` (default 256 MiB) caps the bytes of request bodies buffered at once on a node, and it is the largest single term in worst-case memory: a host with a smaller memory limit should set it lower, but not below 12582912. Ordinary JSON traffic stays far under it; 21 concurrent uploads of the largest body (12 MiB) fill it, and the next gets a `503` to retry. Under authentication, unauthenticated requests may hold only `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` of it (half by default), so 10 concurrent 12 MiB anonymous uploads fill their share and the next gets a `429`.
+- **Response bodies.** `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` (default 256 MiB) caps the bytes of responses over 64 KiB that the node holds for clients that have not read them yet, whatever their read rate. A `GET` that does not fit gets a `503` to retry; a write waits for room within the request deadline. Responses of 64 KiB or less are never charged, so health checks and error documents keep flowing at a full budget. The node's total for held bytes is this value plus `RESTACT_MAX_INFLIGHT_BODY_BYTES`, so size both against the memory limit.
+- **Blocking reads.** `RESTACT_MAX_BLOCKING_READS` (default 64) caps the store reads that listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event-subscribe gates (object and host topics, and each event of an open stream, which waits for its permit instead of being refused), a webhook delivery's reads before its signature check, the schedule and subscription list and item reads, a schedule or subscription create's reads, a subscription delivery's gate (which waits instead of being refused) and the `/mcp` list tools may run at once on a node, so a flood of them cannot fill the blocking thread pool that verbs and the store share. A read waits up to 1 s for a permit, then gets a `503` to retry; under authentication anonymous callers (a webhook sender included) hold at most half (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`) and get a `429` past it. It holds no body bytes, so it adds nothing to the memory total.
+- **Connections.** `RESTACT_MAX_CONNECTIONS` (default 1024) bounds open connections, so it also bounds the memory held by connections that do nothing. Measured against a local host in its own cgroup, with the cap's worth of 1000 connections: idle connections added 13 MiB to `memory.current`; connections each holding a 127 KiB unfinished request head added 134 MiB; and 300 connections whose heads were complete and waiting on the in-flight queue added 72 MiB. Budget about 135 MiB for a full cap of slow heads, on top of the figures above, or lower the cap. These are one-time numbers from a loopback test, so the socket buffers the kernel charges to a remote peer's cgroup are not in them.
+- **Memory total.** A node's worst case is the in-process figures above, plus up to 256 MiB of buffered request bodies, plus about 135 MiB for a full connection cap of slow heads, plus what a node holds for clients that read slowly, about 687 MiB at the defaults: 256 MiB of response bodies, about 72 MiB of small responses and heads, about 144 MiB of live event frames, about 65 MiB of live events not yet read, about 21 MiB of event channel slots, and about 129 MiB of kernel send queue (`RESTACT_SEND_BUFFER_BYTES` doubled, per connection). A response larger than the response budget runs alone, so a verb allowed 512 MiB of memory adds up to that much more. A container's memory limit also counts the kernel's send queues and unread request bytes. The connection figures above come from a loopback test, and a real network can queue more bytes. Lower `RESTACT_MAX_CONNECTIONS` or `RESTACT_MAX_INFLIGHT_BODY_BYTES` if the sum does not fit your limit.
+- **Process isolation, throughput.** In this test a call cost 16 ms (Rust), 26 ms (JavaScript) or 92 ms (Python) at the median, and the host served 490, 310 and 82 calls a second at concurrency 8. Size for the tier you use, not for a single figure. If you need more, run more hosts against a shared database rather than raising the in-flight cap; see [Storage and scaling](storage.md). `RESTACT_WORKER_TIMEOUT_MS` should stay well above the cold figures in the cold-start table. These figures are for one deployed verb; the [envelope](#process-isolation-envelope) shows 23 calls a second at 10,000 routes and 6.3 at 10,000 distinct components on the filesystem store.
+- **Disk.** The compile cache is bounded by `RESTACT_COMPILE_CACHE_MAX_BYTES` (2 GiB by default), and the host deletes the least recently used entries to stay under it. A cap below the set of verbs in use means recompiles: set it to at least 4/3 of those verbs' entries plus the runners (about 20 MB for the two current runners; the boot line gives the exact figure). Every entry counts at least 1/16,384 of the cap and a pass leaves three quarters, so past about 12,000 distinct compiled components on one host no cap keeps them all. Put the directory on a persistent volume (these runs used tmpfs) so a restart does not recompile the runners.
 - **Fuel and wall time.** Per-verb `fuel` and `wall_ms` limits bound the work a single call may do. The figures above are for calls that finish in microseconds, so they say nothing about where those limits should sit for your verbs.
 
 ## Caveats
 
-- One machine, one workload, one small body. Verbs that read or write objects, compose other verbs, call out over the network or return large bodies behave differently, and the store matters: these runs used the filesystem store and no authentication.
+- The caveats below are about the latency, cold-start and memory runs above, not the envelope. One machine, one workload, one small body. Verbs that read or write objects, compose other verbs, call out over the network or return large bodies behave differently, and the store matters: these runs used the filesystem store and no authentication.
 - The load generator shared the machine with the host. Latency under a separate client and a real network will be higher.
 - Host start-up is timed from just before the process is launched to the first healthy answer to a `curl` poll every 10 ms, so it includes up to one poll. The cache-on figures held within about 25% across three repeats of the cold-start set. The cache-off figures under process isolation varied two to three times with machine load, so they are given as the range of the three repeat medians. The advice does not change: keep the compile cache on.
-- Other work was running on the machine, as stated above. The process-isolation latency rows were taken at a load average of 13 to 23.
-- Memory under process isolation is not tabulated. Workers live for a single request, and the 20 ms sampling misses most of them, so the peaks it produced were not stable enough to publish. Measure it on your own deployment with your own verbs.
-- The PostgreSQL store, OpenTelemetry and authentication add cost that this page does not measure.
+- Other work was running on the machine during those runs, as stated above. The process-isolation latency rows were taken at a load average of 13 to 23.
+- Memory of those runs under process isolation is not tabulated. Workers live for a single request, and the 20 ms sampling misses most of them, so the peaks it produced were not stable enough to publish. The envelope's worker peaks come from a different measurement; measure your own deployment with your own verbs.
+- OpenTelemetry and authentication add cost that this page does not measure. The PostgreSQL store is measured only in the envelope, under process isolation.

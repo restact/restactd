@@ -19,6 +19,17 @@ use bound_port::wait_for_bound_port;
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
+/// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
+/// without them refuses to start.
+const WASI_CAP_ENV: [(&str, &str); 6] = [
+    ("RESTACT_WASI_MAX_RANDOM_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_HANDLES", "10000"),
+    ("RESTACT_WASI_MAX_POLL_LIST", "10000"),
+    ("RESTACT_WASI_MAX_STREAM_WRITE_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096"),
+    ("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000"),
+];
+
 fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in [
@@ -138,13 +149,15 @@ fn worker(cap: Option<&str>) -> std::process::Output {
     c.env("RESTACT_WORKER", "1")
         .env("RESTACT_DATA_DIR", &dir)
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(WASI_CAP_ENV)
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_QUOTA_OBJECTS");
     if let Some(v) = cap {
         c.env("RESTACT_QUOTA_OBJECTS", v);
     }
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
-    child.stdin.take().expect("stdin").write_all(b"not a request").expect("write");
+    // A worker that refuses to start may exit before this write, so a broken pipe is not a failure.
+    let _ = child.stdin.take().expect("stdin").write_all(b"not a request");
     let out = child.wait_with_output().expect("wait");
     let _ = std::fs::remove_dir_all(&dir);
     out

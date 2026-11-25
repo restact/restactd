@@ -20,11 +20,11 @@ bash -n "$B" && ok "bootstrap.sh parses" || bad "bootstrap.sh does not parse"
 code() { grep -vE "^[[:space:]]*(#|echo[[:space:]]+(\"[^\"]*\"|'[^']*')([[:space:]]*>&2)?[[:space:]]*\$)" "$1"; }
 
 # The gate tools, as the script must install and check them, and as mise.toml must pin them.
-want="actionlint cargo-deny cargo-nextest gitleaks node shellcheck zizmor"
+want="actionlint cargo-about cargo-deny cargo-nextest gitleaks node shellcheck zizmor"
 sorted() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' '; }
 
 # The exact mise.toml key of a tool (a backend key like "aqua:o/r/name" stays whole), as `mise install` must be given it.
-mise_key() { sed -n "s/^\(\"\{0,1\}\([a-z]*:[a-z/-]*\/\)\{0,1\}$1\"\{0,1\}\) = .*/\1/p" "$M" | head -n 1; }
+mise_key() { sed -n "s/^\(\"\{0,1\}\([a-z]*:[A-Za-z0-9_.\/-]*\/\)\{0,1\}$1\"\{0,1\}\) = .*/\1/p" "$M" | head -n 1; }
 want_install=""
 for t in $want; do want_install="$want_install $(mise_key "$t")"; done
 # `mise install …` line: the real one, not an echo hint.
@@ -36,7 +36,7 @@ checked=$(code "$B" | sed -n 's/^[[:space:]]*for t in \(.*\); do[[:space:]]*$/\1
 [ "$checked" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh checks: $checked" \
   || bad "bootstrap.sh checks '$checked' in its tool loop, want '$(echo "$want" | sorted)'"
 for t in $want; do
-  grep -qE "^\"?([a-z]+:[a-z/-]+/)?$t\"? = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
+  grep -qE "^\"?([a-z]+:[A-Za-z0-9_./-]+/)?$t\"? = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
 # Python gates: every real pip install line installs the pinned requirements file, which names both packages.
@@ -50,7 +50,7 @@ pipbad=$(code "$B" | grep 'pip install' | grep -vc -e '-r scripts/ci/requirement
 if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi
 
 # Versions: mise.toml must equal the CI pin.
-mise_ver() { sed -n "s/^\"\{0,1\}\([a-z]*:[a-z/-]*\/\)\{0,1\}$1\"\{0,1\} = \"\([0-9.]*\)\".*/\2/p" "$M" | head -n 1; }
+mise_ver() { sed -n "s/^\"\{0,1\}\([a-z]*:[A-Za-z0-9_.\/-]*\/\)\{0,1\}$1\"\{0,1\} = \"\([0-9.]*\)\".*/\2/p" "$M" | head -n 1; }
 ci_pin() { sed -n "s/^ *tool: $1@\\([0-9.]*\\).*/\\1/p" "$CI" | head -n 1; }
 ci_nx=$(ci_pin cargo-nextest)
 [ -n "$ci_nx" ] && [ "$(mise_ver cargo-nextest)" = "$ci_nx" ] \
@@ -58,6 +58,19 @@ ci_nx=$(ci_pin cargo-nextest)
 ci_deny=$(ci_pin cargo-deny)
 [ -n "$ci_deny" ] && [ "$(mise_ver cargo-deny)" = "$ci_deny" ] \
   && ok "cargo-deny: mise.toml matches CI ($ci_deny)" || bad "cargo-deny: mise.toml '$(mise_ver cargo-deny)' vs CI '$ci_deny'"
+# cargo-about (third-party notices, release/notices): the mise.toml key is `"github:EmbarkStudios/cargo-about"`. The release
+# workflow's runners job is the one that runs it (`make notices-verify`), so that is where the install pin is tied.
+REL=${CI%/*}/release.yml
+rel_pin() { sed -n "s/^ *tool: $1@\\([0-9.]*\\).*/\\1/p" "$REL" | head -n 1; }
+ci_ab=$(rel_pin cargo-about)
+[ -n "$ci_ab" ] && [ "$(mise_ver cargo-about)" = "$ci_ab" ] \
+  && ok "cargo-about: mise.toml matches release.yml ($ci_ab)" || bad "cargo-about: mise.toml '$(mise_ver cargo-about)' vs release.yml '$ci_ab'"
+ab_all=$(grep -cE '^ *tool: cargo-about' "$REL")
+ab_d=$(sed -n 's/^ *tool: cargo-about@\([0-9.]*\) *$/\1/p' "$REL" | sort -u | wc -l | tr -d ' ')
+[ "$ab_all" -ge 1 ] && [ "$ab_d" -eq 1 ] && ok "every release.yml cargo-about install carries one exact pin" \
+  || bad "release.yml: want every 'tool: cargo-about' line pinned to one X.Y.Z ($ab_all installs, $ab_d distinct pins)"
+grep -qE '^"github:EmbarkStudios/cargo-about" = "[0-9]+\.[0-9]+\.[0-9]+"' "$M" \
+  && ok "mise.toml pins cargo-about under its github backend key" || bad "mise.toml has no \"github:EmbarkStudios/cargo-about\" = \"X.Y.Z\" line"
 # The shellcheck pin is installed in more than one job (static for actionlint, plugins-static for the skill lint):
 # every install must carry mise.toml's version.
 sc_all=$(grep -cE '^ *tool: shellcheck' "$CI")

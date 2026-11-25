@@ -8,9 +8,12 @@ summary: >-
 ---
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the fixed string `delegated` unless the operator discloses (amended 2026-11-17), and native verbs see what guest verbs see (restored 2026-11-18; the real actor through `NativeCtx::real_actor()`).
+
 Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`.
-This is a change to the standard; the wire-level text lives in the draft (§Delegated tokens, §Client
-actors, §The provenance facet, §Caller Identity, §Errors, §Security considerations) and this record carries
+This is a change to the standard; the wire-level text lives in the Delegation draft (§Delegated tokens, which
+holds the `delegation-bound` error and the delegation actor; §Client actors; §The provenance facet; §Security
+Considerations) and this record carries
 the decisions and their reasons. Where a section below says "the draft specifies", the draft is normative.
 
 ## Context
@@ -261,8 +264,8 @@ v1 three things follow the work: the grant's **liveness** (expiry, revocation, t
 - What the host threads is the actor. The delegation record rides on the frame beside `invoker` and is never
   re-derived. It is unchanged across a `runs_as=owner` switch: the switched frame keeps its owner authority and
   carries the actor.
-- A hook fired by a delegated write still runs under its registrant's authority, never the writer's (draft
-  §Events), carries the actor, and so do hook-to-write-to-hook chains.
+- A hook fired by a delegated write still runs under its registrant's authority, never the writer's (Events
+  draft §Events, Triggers, and Scheduling), carries the actor, and so do hook-to-write-to-hook chains.
 - Composition is the same through both executor backends: the process-isolation worker's wire format carries
   the record.
 - An asynchronous operation started under delegation completes under the bounds captured when it started and
@@ -312,7 +315,7 @@ schedule, an anonymous `GET` of a public function, or a hook.
 - **Hook code is the owner's to replace (a change to the base standard).** The draft already says replacing
   the code of a `runs_as=owner` verb MUST be performed by the owner (§Verb declaration). This record extends
   that to lifecycle hooks, which run under their owner's authority. A rollback is authorized identically to a
-  code replacement (draft §Deployment history), so a hook's rollback becomes owner-only too. Without it, a
+  code replacement (Objects draft §Deployment history and rollback), so a hook's rollback becomes owner-only too. Without it, a
   write share on a user's hook, including one the agent gave its own principal (limit 18), would let the
   agent's own bearer install new code that runs as the user with no stamp, no pause and no actor, and the
   user's "keep this" re-save would keep the share. The rule applies to every caller on every server
@@ -327,7 +330,7 @@ schedule, an anonymous `GET` of a public function, or a hook.
 
 A delegated principal is refused `403` `delegation-bound` for every method of the grants API (D2), the exchange
 (as the caller or as the `actor_token`, D3), client-actor redemption (D8), and sub-token minting
-(`POST /v1/tokens/sub`). Draft §Path-scoped sub-tokens' rule 2 gains the converse: a sub-token is refused `403`
+(`POST /v1/tokens/sub`). Delegation draft §Path-scoped sub-tokens' rule 2 gains the converse: a sub-token is refused `403`
 on the grants API and as the exchange's `actor_token`. A sub-token or delegated token in the exchange's
 `Authorization` header is the D3 step 1 `400`, which comes first.
 
@@ -376,7 +379,7 @@ agent harness's to keep.
   restact-mcp bridge over HTTP is the alternative.
 - **Embedder custom routes**: the host cannot know what they touch.
 - **Every administrative route** (`/admin/reset`, `/admin/checkpoint`, `/admin/reown`): host administration is
-  not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject matches `RESTACT_ADMIN_RESET`, at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
+  not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject is a root-scope operator (a `sub:` entry of `RESTACT_ADMIN_RESET`; amended 2026-11-24, restact#197, [ADR-0031](0031-object-policy-inheritance-accessors.md)), at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
 
 **Native verbs are not refused.** They are embedder code invoked through the ordinary verb path, so the edge's
 read-only rule refuses their actions. They gain `actor()` like any verb (D11). Under delegation
@@ -385,7 +388,7 @@ read-only rule refuses their actions. They gain `actor()` like any verb (D11). U
 ### D8 — Client actors (`delegated-client-actors`)
 
 For an actor that is a program on the user's machine with no principal of its own (a coding-agent plugin). The
-flow follows RFC 8252 loopback sign-in with RFC 7636 PKCE (the draft, §Client actors, specifies it):
+flow follows RFC 8252 loopback sign-in with RFC 7636 PKCE (the Delegation draft, §Client actors, specifies it):
 
 1. The program starts a loopback listener and opens a sign-in page with a `code_challenge`.
 2. That page, in the user's own session, calls `POST /v1/tokens/grants` with a `client` member
@@ -448,8 +451,8 @@ Decisions:
 
 ### D10 — The provenance facet (`object-provenance`)
 
-`GET /v1/<obj>?meta=provenance` returns `created` and `updated` members, each `{subject, actor?, at}`; the draft
-(§The provenance facet) specifies the shape.
+`GET /v1/<obj>?meta=provenance` returns `created` and `updated` members, each `{subject, actor?, at}`; the Delegation
+draft (§The provenance facet) specifies the shape.
 
 - It covers every committed mutation of the object, not only delegated ones: data-plane and capability writes,
   blob writes, `$policy` and `$owner` writes. It is committed atomically with the write it describes.
@@ -561,6 +564,7 @@ is wiring a connector to it. Keys are always typed by the user; the agent may cr
   ceiling and the root's, limit 14). No actor ceiling is added. `actor()` lets such a verb refuse an actor only
   where the agent cannot rewrite the verb (D11); under a write grant the agent can deploy its own elevated `llm`
   verb as the user, which is stamped (D6 c), so it stops with the grant but spends while the grant lives.
+  *Amended by ADR-0174: reserve and reconcile key on the subject the budget's owner reads (pairwise by default), not the real label.*
 - **Strict object binding** ([ADR-0030](0030-object-binding-modes.md)). The ancestor-ownership check is
   evaluated for the subject. The rollback exemption is unchanged, one reason `actor()` is structural only for
   verbs the subject cannot roll back (D11).
@@ -575,22 +579,24 @@ is wiring a connector to it. Keys are always typed by the user; the agent may cr
 
 ## Normative text
 
-The rules above live in the draft: §Delegated tokens (D1 to D7, D9, D12, D13), §Client actors (D8), §The
-provenance facet (D10), §Execution identity (a delegated request runs as its subject, and the bounds follow
-every frame it causes), §Path-scoped sub-tokens rule 2 (D7's converse), §Caller Identity (`actor()`, ambient,
-discloses the actor id only), §Deployment history (a history entry made under delegation SHOULD record the
-actor), §Verb properties (`boundVia`), §Verb declaration (hook code replacement and rollback are owner-only),
-§Events (the auto-published payload MAY carry `actor`, and MUST for a mutation made under delegation on a
-server advertising `delegated-tokens` and `targeted-invalidation`), §Errors and §IANA (`delegation-bound`,
-`403`; the two `urn:restact:` token-type URIs; the reserved paths) and §Security considerations (a Delegation
-bullet stating the honest limits, chiefly what survives revocation, and that a server accepting cookie-borne
-sessions on the grants API MUST apply its cross-site request forgery defense there). The registry rows are
+The rules above live in the Delegation draft: §Delegated tokens (D1 to D7, D9, D12, D13, with the delegated-request
+rule that a delegated request runs as its subject and the bounds follow every frame it causes, `delegation-bound`,
+`boundVia`, `deployedVia` and the delegation actor of the `identity` interface, the reserved paths and the two
+`urn:restact:` token-type URIs), §Client actors (D8), §The provenance facet (D10), §Path-scoped sub-tokens rule 2
+(D7's converse) and §Security Considerations (a Delegation bullet stating the honest limits, chiefly what survives
+revocation, and that a server accepting cookie-borne sessions on the grants API MUST apply its cross-site request
+forgery defense there). The rest sit in three other drafts. The core draft keeps §Caller Identity (the `identity`
+interface, which now names the delegation actor only as extension point E9) and §Verb declaration. The Events draft carries the hook
+code-replacement rule in §Events, Triggers, and Scheduling (owner-only, including rollback) and the `actor` member of
+the auto-published payload in §Publishing events (MAY carry `actor`, and MUST for a mutation made under delegation on a
+server advertising `delegated-tokens` and `targeted-invalidation`). The Objects draft's §Deployment history and
+rollback holds the history entry. The registry rows are
 `provisional`; `wit/identity.wit` carries `actor()`.
 
 **The exposure of the actor, stated per audience.** Provenance (D10) shows it to the object's readers; verb
 history and `meta` (D9) to the verb's writers and `meta` readers; the event payload to the topic's subscribers;
 `actor()` to every verb in a tree the delegated work reaches, including another owner's switched frames and
-hooks. No audience learns the grant id. The actor id is never the subject (D8), but a deployment's ids may name
+hooks (as the string `delegated` unless the operator discloses real identities, ADR-0173). No audience learns the grant id. The actor id is never the subject (D8), but a deployment's ids may name
 a workspace. Unlike ADR-0084's case, the decisive consumer is a refusal, and a refusal behind a grant fails open.
 
 ## Alternatives rejected

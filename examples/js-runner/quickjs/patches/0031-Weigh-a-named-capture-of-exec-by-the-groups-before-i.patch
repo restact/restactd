@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sat, 21 Nov 2026 10:30:00 -0600
+Subject: [PATCH] Weigh a named capture of exec by the groups before it
+
+exec with named groups and the d flag charged a flat 16 units a group,
+but each property added to groups and to indices.groups compares its name
+against every earlier one, so a regexp with 254 named groups cost 12.1M
+fuel between two reads of the handler, where the flat charge was 4,064
+units (3.3M).
+
+A named group now weighs the flat amount plus one unit for every 8
+capture groups before it, twice with the d flag, one for each object it
+defines on. The units are gathered and polled when they reach 512, and
+the remainder is debited at the end, so exec is no longer a single stretch
+however many groups it has. A group's weight is gathered and polled at the
+head of its iteration, before its atom is made, and an interrupt there
+frees the partial result through the existing fail path. At 254 groups
+the weight is 254 * 16 + 2 * (sum of i >> 3 for i under 254, about 4,000),
+about 12,100 units or 9.7M fuel of the 12M the exec costs, and the 254
+group cell falls to 8.5M between reads with the floor of the smaller
+groups held.
+
+The index is under 2^31 and the shift keeps each term under 2^28, the sum
+is polled at 512 so it stays in an int, and the poll clamps to one tick.
+No result changes.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index d005436..2cacc1c 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8959,6 +8959,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
+ #define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
+ #define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
++#define JS_POLL_NAMED_SCAN_SHIFT   3 /* and one unit per 8 groups before it (the compare against each earlier name) */
++#define JS_POLL_NAMED_CHUNK      512 /* named-group units gathered before a poll */
+ #define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built, its array and its match */
+ #define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match of a result only the output holds: a string freed (100 to 300 fuel, measured 150); an undefined one costs less and is charged the same */
+ #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
+@@ -51290,6 +51292,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+     const char *group_name_ptr;
+     JSAtom group_name;
+     JSProperty props[4]; // length, index, input, groups, in that order
++    int named_units = 0;
+ 
+     if (!re)
+         return JS_EXCEPTION;
+@@ -51408,11 +51411,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                 if (*group_name_ptr) {
+                     /* XXX: slow, should create a shape when the regexp is
+                        compiled */
++                    /* the group's weight is gathered and polled before its atom exists: defining the property compares its
++                       name against the earlier ones, and does so twice with `d` */
++                    named_units += JS_POLL_NAMED_UNITS + (i >> JS_POLL_NAMED_SCAN_SHIFT) +
++                                   ((re_flags & LRE_FLAG_INDICES) ? JS_POLL_NAMED_INDICES_UNITS + (i >> JS_POLL_NAMED_SCAN_SHIFT) : 0);
++                    if (named_units >= JS_POLL_NAMED_CHUNK) {
++                        if (js_poll_interrupts_n(ctx, named_units))
++                            goto fail;
++                        named_units = 0;
++                    }
+                     group_name = JS_NewAtom(ctx, group_name_ptr);
+                     if (group_name == JS_ATOM_NULL)
+                         goto fail;
+-                    js_interrupt_debit_small(ctx, JS_POLL_NAMED_UNITS +
+-                                             ((re_flags & LRE_FLAG_INDICES) ? JS_POLL_NAMED_INDICES_UNITS : 0));
+                 }
+                 group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
+             }
+@@ -51500,6 +51510,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+             }
+         }
+     }
++    if (named_units)
++        js_interrupt_debit_small(ctx, named_units); /* since the last poll */
+     ret = obj;
+     obj = JS_UNDEFINED;
+ fail:
+-- 
+2.56.0
+

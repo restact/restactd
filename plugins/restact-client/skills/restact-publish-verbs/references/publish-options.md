@@ -6,32 +6,42 @@ Content-Type: application/wasm | text/javascript | text/x-python
 <component bytes / script source>                → 201 Created
 ```
 
+An unrecognised parameter is refused `400 invalid-input` and nothing is deployed; names are case-sensitive. `PUT :verb/code` takes no parameters.
+
 | Param | Values | Effect |
 |---|---|---|
 | `verb` | route id, e.g. `docs:wordCount`, `rooms/{id}:look` (**required**; percent-encode `{`/`}` as `%7B`/`%7D`; default at most 1024 bytes after decoding (`RESTACT_MAX_ROUTE_BYTES`; also applies to `PUT :verb/code` and `PUT :verb/policy`), else `400 invalid-input`) | where the verb binds: entity pattern / collection / unbound |
 | `kind` | `function` \| `action` (default `action`) | taxonomy: function = GET, pure, cacheable; action = POST, side-effecting. The host ENFORCES purity: a function's `object.set`/`event.publish` → `403 forbidden-side-effect` |
-| `calls` | comma-separated verb list, e.g. `docs:wordCount,util:fmt` | the declared call graph for composition — an undeclared edge is `403` at runtime. Wildcards `*:<verbName>` need feature `compose-patterns` (actions only) |
-| `produces` | media type (default `application/octet-stream`) | the invocation response `Content-Type`; exactly one ASCII media type, else `400 invalid-input` (a comma list or non-ASCII value is refused). Every response gets nosniff + a strict CSP, and script-capable non-HTML types (SVG, XML) download as attachments, but the verb must still escape HTML itself |
-| `description` | UTF-8 prose, ≤ 1024 bytes (ADR-0102) | documentation, not a declaration of behavior — reflected verbatim (never redacted) in `:meta`, discovery, `/openapi.json` and the `/mcp` facet's `list_verbs`. Absent/empty = none declared; over the bound is `400 invalid-input` (never truncated). Decoded STRICTLY (never lossily) — invalid UTF-8 in the value is refused, not silently replaced. Standard form-encoding applies to the value: a literal `+` decodes to a space, so encode a literal `+` in the text as `%2B`. The KEY `description` is matched literally — a percent-encoded key spelling is not recognized and is ignored as an unrelated param; only the value is percent-decoded. A replacement through this endpoint re-declares it (an omitted value clears it); `PUT :verb/code` and rollback preserve the currently-registered one |
+| `calls` | comma-separated verb list, e.g. `docs:wordCount,util:fmt` | the declared call graph for composition; at most 256 entries, each within `RESTACT_MAX_ROUTE_BYTES` (1024 by default), else `400 invalid-input` — an undeclared edge is `403` at runtime. Wildcards `*:<verbName>` need feature `compose-patterns` (actions only) |
+| `produces` | media type (default `application/octet-stream`) | the invocation response `Content-Type`; exactly one ASCII media type of at most 256 bytes, else `400 invalid-input` (a comma list, non-ASCII or longer value is refused). Every response gets nosniff + a strict CSP, and script-capable non-HTML types (SVG, XML) download as attachments, but the verb must still escape HTML itself |
+| `description` | UTF-8 prose, ≤ 1024 bytes (ADR-0102) | documentation, not a declaration of behavior — reflected verbatim (never redacted) in `:meta`, discovery, `/openapi.json` and the `/mcp` facet's `list_verbs`. Absent/empty = none declared; over the bound is `400 invalid-input` (never truncated). Decoded STRICTLY (never lossily) — invalid UTF-8 in the value is refused, not silently replaced. Standard form-encoding applies to the value: a literal `+` decodes to a space, so encode a literal `+` in the text as `%2B`. The KEY is percent-decoded before it is matched, but lossily: a key that is not valid UTF-8 becomes U+FFFD, matches no parameter, and is refused `400`. A replacement through this endpoint re-declares it (an omitted value clears it); `PUT :verb/code` and rollback preserve the currently-registered one |
+| `requires` | comma-separated lowercase kebab-case feature tokens | the features the verb needs, reflected as `requiresFeatures` in discovery, `:meta` and `/openapi.json` (omitted when none). A malformed list, or more than 256 tokens, is `400 invalid-input`; a repeated key adds its values; a token the host does not advertise in `service.features` is `501 unsupported-feature` naming it, and nothing deploys. Empty = none. A POST re-declares it (omitted clears); `PUT :verb/code` and rollback preserve it. The server adds the tokens a declared shape implies and a deployer cannot remove them. While a required token is not advertised, running the verb (any path, including composition, hooks and firings) is `501 unsupported-feature`, and discovery, `/openapi.json` and `list_verbs` leave it out |
 | `input_schema`, `output_schema` | percent-encoded JSON text of one JSON Schema 2020-12, ≤ 8192 bytes each (ADR-0137, feature `verb-schemas`) | advisory documentation, never enforced; typed in discovery (`inputSchema`/`outputSchema`), `/openapi.json` and the `restact mcp` tools. Self-contained: no `$id`/anchors, `$ref` only `#/...` pointers that resolve to a subschema (`$defs`, not `definitions`). A violation is `400 invalid-input` naming the parameter and node. A POST re-declares them (omitted clears); `PUT :verb/code` and rollback preserve them. Send only when `service.features` has `verb-schemas` |
 | `lang` | source media type | declares a non-wasm source language; must appear in `service.acceptedSourceLanguages` or the upload is `415` |
 | `fuel` | integer | requested per-invocation compute; **clamped** to the server ceiling; a JS or Python source is re-parsed on every call out of this fuel, so a source over roughly 73 KB (Python) or 185 KB (JS), depending on the source, needs a higher value or it answers `429` at the default |
-| `mem_mb` | integer MiB | requested memory; clamped; an overflowing value is `400` |
-| `wall_ms` | integer ms | requested wall-clock; clamped (this is the real CPU-time bound) |
+| `mem_mb` | integer MiB | requested memory, the total across all the verb's linear memories; clamped; for a JavaScript verb at most 160 MiB takes effect; an overflowing value is `400` |
+| `wall_ms` | integer ms | requested wall-clock; clamped (the real CPU-time bound; a root verb's value bounds its whole call tree) |
 | `exec` | `public` \| `owner` | sets the verb's `execute` policy only. `public` = anyone may invoke it (with `verb-private-default`, `read` stays `owner`). On a host advertising `verb-private-default` (ADR-0108) a new verb is born owner-only for `read`/`execute`/`write`, so pass `exec=public` if anyone else must call it; any other value, empty included, is `400`. On older hosts anything but `owner` was silently public. A non-owner replacement carrying `exec` is `400` |
 | `runs_as` | `caller` (default) \| `owner` | `owner` = setuid-style (feature `runs-as-owner`): executes with the owner's subject-only authority; execute policy still checked against the real caller; billing stays the caller's |
-| `object` / `compose` / `event` / `llm` | `deny` | withhold a gated capability the component declares — a grant can only withhold, never add. `llm` is the ADR-0095 typed-connector capability; deploy refuses a `function`-kind **wasm-component** verb that declares `llm` at all, and never grants `llm` to a `function`-kind **source-language** verb either — so `llm=deny` is moot for a function either way |
+| `http` | `true` (feature `verb-http-handler`) | declares an HTTP verb: the verb reads the request (`request.method()`, declared header fields) and sets its own status, `Location`, header fields and content type (JS/Python define `handle(input)`; see `script-verb-contract.md`). The server adds `verb-http-handler` to `requires`. A wasm component importing `request`/`response` needs it too (else `400` naming `http`). On a host without the token it is an unknown parameter (`400`) and such a component `403 disallowed-import`. The three below are refused without it |
+| `request_headers` | comma list, at most 16 names, case-insensitive | the request header fields the verb may read; each must be inside `service.httpVerbs.requestHeaders` and off the host's deny list (credentials, proxy assertions, identity headers), else `400` naming `request_headers` |
+| `http_produces` | comma list of media types, at most 16 | types the verb may set as its content type besides `produces`; the server-written types (`application/problem+json`, `application/problem+xml`, `text/event-stream`) are refused. A `set-content-type` outside `produces` and this list is `500 invalid-verb-response` |
+| `verify` / `verify_secret` | scheme name or `none` / a reference under the secrets mount (feature `webhook-verification`) | the host checks a webhook's signature before the verb runs; needs `http=true`, an action, a concrete route and `exec=public`; see `references/verifiers.md` |
+| `redirects` | `none` (default) \| `same-origin` \| `listed-origins` | grants `302` (function) or `303` (action) with a `Location`: a path, or under `listed-origins` an absolute `https` URL to an origin the operator listed. An accessor verb takes only `none` |
+| `object` / `compose` / `event` / `llm` | `allow` \| `deny` | withhold a gated capability the component declares — a grant can only withhold, never add. `llm` is the ADR-0095 typed-connector capability; deploy refuses a `function`-kind **wasm-component** verb that declares `llm` at all, and never grants `llm` to a `function`-kind **source-language** verb either — so `llm=deny` is moot for a function either way. Each takes exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter |
 
-Success is `201 Created`. Deploying over an existing route you own replaces it. On a host
+`PUT …:verb/code` and rollback keep an HTTP declaration; a `POST /v1/modules` redeploy that omits `http` declares none, with a `warnings` entry.
+
+Success is `201 Created`; its body carries a `warnings` array, empty when the deploy drew none. Deploying over an existing route you own replaces it. On a host
 advertising `verb-private-default`, the replacement **keeps the verb's current policy** (`exec`, if
 given, overrides `execute` only); change anything else with `PUT …/policy`. Older hosts reset the
 policy on an owner re-upload, so re-apply it there.
 
 **Create-only** (feature `verb-conditional-requests`): add `-H 'If-None-Match: *'` to deploy only if
-the route is free. An existing verb at that route (an empty segment is refused `400`; `{x}` = `{id}`, as for
+the route is free. An existing verb at that route (an empty segment is refused `400`; `{x}` = `{id}` and `a/:x` = `a:x`, as for
 replacement) gives `412 precondition-failed` and nothing changes, or the replacement's `401`/`403`
-if you could not have replaced it; of concurrent create-only deploys handled by one host process at most one wins (the
-serialization is per node, so it does not span the nodes of a multi-node PostgreSQL deployment).
+if you could not have replaced it; of concurrent create-only deploys at most one wins (on PostgreSQL across all nodes, via a cluster-wide
+lock; a failed re-read of the route answers `503` and writes nothing).
 Any other `If-None-Match`, or an `If-Match`, on this endpoint is `400`. Without the feature the
 header is ignored, so check discovery first.
 
@@ -44,12 +54,13 @@ not accept deployment this way, and do not retry.
 
 | Status | Cause |
 |---|---|
-| `400` | bad param (unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` or `verb` over 1024 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
+| `400` | bad param (an unrecognised query parameter, `request_headers`/`http_produces`/`redirects` without `http=true`, a header name outside the ceiling, named in `detail`; unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` or `verb` over 1024 bytes, `calls` over 256 entries or an entry over `RESTACT_MAX_ROUTE_BYTES`, `produces` over 256 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
+| `400` | `verify` refused: not an action, a pattern route, a reserved accessor or lifecycle leaf, `redirects` other than none, an anonymous owner, `exec` not public, no `http=true`, `requires=object-cas` on any HTTP verb, `llm` granted (deploy a receiver with `llm=deny`), or `verify=none` on an owner-run verb without `runs_as`; `403` `secret-not-mount`, `secret-denied`, `secret-not-bound` or `secret-too-short` for the reference (see `references/verifiers.md`) |
 | `401` | anonymous mutation on an authed server — send a bearer token |
 | `403` | not the owner of the existing route/object; or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
 | `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |
 | `409` | object-binding `strict`: the target object doesn't exist or isn't yours — `PUT /v1/<obj>` first |
-| `413` | module/source over the size cap |
+| `413` | module/source over the size cap (`payload-too-large`) |
 | `415` | `unsupported-language` — no runner registered for that `Content-Type` |
 | `422` | `invalid-source` — the JS/Python failed the deploy-time parse; `detail` carries the engine message + line |
 | `503` | `unavailable` + `Retry-After` — the syntax check timed out (host busy / very large source); nothing stored, the source was not judged: retry the same upload |
@@ -61,13 +72,19 @@ not accept deployment this way, and do not retry.
 - `strict`: deploy requires the object to exist AND be owned by the deployer
   (`409` otherwise). In both coupled modes, `DELETE /v1/<obj>` cascades to every
   verb anchored at the object (bound to it, or an `{id}` pattern beneath it); all-or-nothing, `403`
-  if any is not yours to remove.
+  unless you may manage (own) every one.
 
 ## Requesting limits sensibly
 
 The server clamps every request to its own ceilings, so ask for what the verb
 needs and let the clamp protect the host. Read back the *effective* limits from
 `GET /v1/<obj>:<verb>/meta` after deploying.
+
+## Hook names must be actions
+
+Any name of the form `on` plus an uppercase letter (`onCreate`, `onFoo`) is a hook name. Deploy it with
+`kind=action`; as `kind=function` it is refused `400`. Only `onCreate`, `onChange` and `onDelete` are fired
+by this host and get the owner-only treatment below. `on`, `online` and `onboardUser` are ordinary names.
 
 ## Lifecycle-hook code is owner-only
 

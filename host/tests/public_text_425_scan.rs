@@ -258,9 +258,6 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {
-            if p.file_name().is_some_and(|n| n == "tests") {
-                continue;
-            }
             rust_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();

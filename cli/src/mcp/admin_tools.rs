@@ -173,6 +173,13 @@ pub(crate) fn check_deploy_args(
             ));
         }
     }
+    // `verify=none` drops the signature check, so it is a verb-admin act; a scheme needs none (a create sets `exec=public`, which a signed receiver requires, D33).
+    if arguments.get("verify").and_then(Value::as_str) == Some("none") && !gates.allow_verb_admin {
+        return Err(McpError::invalid_params(
+            "deploy_verb argument 'verify' = \"none\" is disabled: RESTACT_MCP_ALLOW_VERB_ADMIN is not set",
+            None,
+        ));
+    }
     Ok(())
 }
 
@@ -282,7 +289,7 @@ pub(crate) fn tools_for(
         out.push(
             read_tool(
                 GET_OPERATION,
-                "Reads an async operation's status (GET /operations/<id>), e.g. the `callId` (or the last segment of `statusUrl`) from a 202 response: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
+                "Reads an async operation's status (GET /operations/<id>), e.g. the last segment of the `name` (`operations/<id>`) in a 202 response: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
                 props(&[("id", string("The operation id."))]),
                 &["id"],
                 multi_host,
@@ -359,16 +366,27 @@ pub(crate) fn tools_for(
                     "dataProperties",
                     json!({
                         "type": "array",
-                        "description": "The complete list of declarations; an empty array removes them all.",
+                        "maxItems": 256,
+                        "description": "The complete list of declarations (at most 256); an empty array removes them all. The host refuses any member not listed here.",
                         "items": {
                             "type": "object",
+                            "additionalProperties": false,
                             "properties": {
-                                "name": {"type": "string"},
+                                "name": {"type": "string", "description": "At most 256 bytes; names starting '$' or '@' are reserved."},
                                 "scope": {"type": "string", "enum": ["instance", "shared"]},
                                 "final": {"type": "boolean"},
-                                "type": {"type": "string"},
-                                "default": {"type": "string"},
-                                "inherit": {"type": "boolean"},
+                                "type": {"type": "string", "description": "At most 256 bytes."},
+                                "default": {"not": {"type": "null"}, "description": "Any JSON value except null, at most 64 KiB."},
+                                "inherit": {"type": "boolean", "description": "Inherit the value up the object's ancestry; instance scope only."},
+                                "acl": {
+                                    "type": "object",
+                                    "description": "Who may read and write the property; an action you leave out keeps the host default (read: public, write: owner).",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "read": prop_acl_action(),
+                                        "write": prop_acl_action(),
+                                    },
+                                },
                             },
                             "required": ["name"],
                         },
@@ -537,6 +555,16 @@ fn policy_action(description: &str) -> Value {
     })
 }
 
+/// The host's per-action matcher bounds (management.rs MAX_MATCHERS_PER_ACTION / MAX_MATCHER_LEN).
+fn prop_acl_action() -> Value {
+    json!({
+        "type": "array",
+        "description": "Matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"), at most 64 of at most 512 bytes each.",
+        "maxItems": 64,
+        "items": {"type": "string"},
+    })
+}
+
 fn boolean(description: &str) -> Value {
     json!({"type": "boolean", "description": description})
 }
@@ -666,5 +694,45 @@ mod get_blob_overwrite_gate_tests {
     fn overwrite_true_is_accepted_with_data_writes_on() {
         let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": true}));
         assert!(check_get_blob_args(Some(&a), &gates(true)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod verify_admin_gate_tests {
+    use super::*;
+    use rmcp::model::ErrorCode;
+
+    fn args(v: serde_json::Value) -> JsonObject {
+        v.as_object().cloned().expect("an object")
+    }
+
+    fn gates(allow_verb_admin: bool) -> Gates {
+        Gates { allow_deploy: true, allow_verb_admin, ..Gates::default() }
+    }
+
+    /// `verify=none` removes the signature check, so it is a verb-admin act like `runs_as`: refused
+    /// at call time without `RESTACT_MCP_ALLOW_VERB_ADMIN`, whatever `tools/list` showed.
+    #[test]
+    fn verify_none_needs_verb_admin() {
+        let a = args(json!({"object": "demo", "verb": "hook", "verify": "none"}));
+        let err = check_deploy_args(Some(&a), &gates(false)).expect_err("refused without verb admin");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("verify") && err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"), "{}", err.message);
+        check_deploy_args(Some(&a), &gates(true)).expect("allowed with verb admin");
+    }
+
+    /// Control: setting a scheme is not admin-gated, and neither is the secret reference.
+    #[test]
+    fn a_scheme_and_a_secret_reference_need_no_verb_admin() {
+        let a = args(json!({"verify": "github", "verify_secret": "ws/1/secrets/k"}));
+        check_deploy_args(Some(&a), &gates(false)).expect("a signature gate only narrows who can run the verb");
+    }
+
+    /// `runs_as` on a verify-gated verb stays behind verb admin.
+    #[test]
+    fn runs_as_with_a_scheme_still_needs_verb_admin() {
+        let a = args(json!({"verify": "github", "verify_secret": "ws/1/secrets/k", "runs_as": "owner"}));
+        assert!(check_deploy_args(Some(&a), &gates(false)).is_err());
+        check_deploy_args(Some(&a), &gates(true)).expect("allowed with verb admin");
     }
 }

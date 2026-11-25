@@ -14,6 +14,14 @@ In short:
 
 By contributing you agree to the project's [code of conduct](CODE_OF_CONDUCT.md).
 
+## Comments
+
+Say why the code can't show, in a line or two, and link the ADR when it holds the reasoning. Leave
+out history ("previously", "before this change") and internal stage, round or review-finding
+labels. Keep the reason a security check exists, shortened, never dropped. Give each manifest
+dependency at most one comment line. The full rules are in
+[docs/project/contributing.md](docs/project/contributing.md#comments).
+
 ## Licence and sign-off
 
 restactd is licensed under the [Apache License, Version 2.0](LICENSE), and a contribution is

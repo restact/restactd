@@ -20,7 +20,7 @@ kept REST access and verb-mediated access on different rails:
 2. **No value inheritance.** `registry.resolve_property` inherits a property's *declaration*
    (scope/`final`/ACL) down the path hierarchy ([ADR-0020](0020-declared-data-properties.md)), but
    values never inherited, and the `default` field of a declaration was never read back.
-3. **Accessor verbs were specified but unbuilt.** The draft (§Active Properties,
+3. **Accessor verbs were specified but unbuilt.** The Objects draft (§Active Properties,
    [ADR-0012](0012-active-properties-accessor-verbs.md)) and the `x-restact` schema reserve
    `get`/`list`/`create`/`update`/`set`/`delete` with a `role`/name/kind contract, and make bare-path
    dispatch to a defined `:get` "OPTIONAL, server-selected". The host never dispatched to them.
@@ -76,6 +76,12 @@ is already public via discovery), whereas this object channel is a **manage (wri
 `obj:policy`, which the dispatcher would parse as invoking a verb named `policy`); the representation
 GET is byte-unchanged. An unknown `?meta=` facet is a `400`.
 
+**Amendment (2026-11-11):** the read-back is no longer gated on the `write` policy. `$policy` is set
+only by the object's owner (an ownerless object is owned by `anonymous`; under inheritance a governed
+object takes its nearest marked anchor's owner (and, for an anchor that is itself governed, its own owner too)), with no `write` grant involved, and `?meta=policy`
+answers exactly that principal. Anyone else, and an anonymous caller once authentication is
+configured, gets `404`. A delegated `role:`/`scope:`/`sub:` manager no longer qualifies.
+
 ### 2. Property value inheritance (`inherit`) — feature `property-inheritance`
 
 A per-property boolean **`inherit`** (default false). When set, reading a concrete object that lacks
@@ -83,7 +89,8 @@ the property locally falls back to the **nearest ancestor's stored value** (walk
 `docs/123 → docs`), then to the declared **`default`** (the base case of the `default` fallback
 ADR-0040 introduced). When false nothing inherits, so plain REST is unaffected; undeclared properties
 never inherit. `inherit` is meaningful only for `instance` scope and is rejected on a `shared`
-declaration. **An inherited value needs the caller's read on the ancestor that holds it**; an
+declaration. A declared `default` is never read for a non-`inherit` or `shared` member (ADR-0040
+amendment, 2026-11-08). **An inherited value needs the caller's read on the ancestor that holds it**; an
 unreadable ancestor reads as absent (ADR-0112).
 
 Inheritance is applied identically on both read paths through one store-aware helper
@@ -106,16 +113,20 @@ never-created path readable because some ancestor declares an `inherit` property
 `ExecCtx::read_object` enforces this with an early `attrs.is_empty() → None` guard *before* the
 inheritance merge, so `GET /v1/<phantom>` is `404` (and an SSE subscribe on it too). The same gate
 applies to the `object` capability for FOREIGN paths: `get-at` resolves an inherited value only when
-the target has its own stored data, and `shape`/`shape-at` derive from `read_object`. **Asymmetry by
-design:** a verb reading its OWN bound `this` via `object.get` still sees inherited defaults even on a
-never-stored path, because the snapshot is built for a deliberate invocation on that path.
+the target has its own stored data, and `shape`/`shape-at` derive from `read_object`. The bound `this`
+follows the same rule on every tier (Wasm, JS, Python, accessor dispatch, native): a verb's `object.get`
+on an object with no stored data reads absent, with no inherited value and no declared `default`.
+**Amendment (2026-11-09):** this replaces an earlier asymmetry that let the bound `get` of a never-stored
+path see inherited values and defaults. The invocation's own uncommitted writes count toward existence:
+once the verb has `set` a member on its bound object, its later reads of that object inherit and default
+as usual, resolved lazily because the snapshot cannot know the write is coming.
 
 ### 3. Accessor-verb dispatch — features `active-properties` + `bare-path-accessor-dispatch`
 
 A bare-object CRUD request dispatches to a defined accessor verb, **on by default**
 (`RESTACT_ACCESSOR_DISPATCH=off` is a kill-switch; advertised as `service.accessorDispatch`). Per
 method, candidates are tried in preference order and the first deployed wins
-(`accessor_for_method` in `lib.rs`; ADR-0037 added `set`/`list`, feature `set-list-accessors`):
+(`accessor_for_method` in `server/dispatch.rs`; ADR-0037 added `set`/`list`, feature `set-list-accessors`):
 
 | Method | Accessors tried | Kind |
 |---|---|---|
@@ -155,12 +166,22 @@ root and capture every bare data-plane request, running as the caller.
   Creating or replacing one (deploy, `PUT :verb/code`, rollback) is `403` unless auth is off or the
   caller matches the `RESTACT_ADMIN_RESET` operator matcher (never a path-scoped sub-token or a delegated request: ADR-0109 D7, restact#285). It applies in every binding mode; with
   no operator configured nobody may. Verbs and hooks bound to an owned object (`obj:onCreate`) are unaffected.
+  **Amendment (2026-11-24, restact#197):** the root-scope operator is a subject named by a `sub:<id>` entry of
+  `RESTACT_ADMIN_RESET`, compared as the `sub:` matcher compares it, never `sub:anonymous` or an empty id. A `role:`,
+  `group:`, `scope:`, `claim:` or `public` entry of that list admits `/admin/reset` and nothing at root scope. The
+  same subject list decides every root-scope operator act below (deploy, `PUT :code`, rollback, `:props`, the
+  operator's `DELETE`), and the refusal never depends on stored state: it is decided before the verb is looked up.
 - **Non-canonical paths.** An object path with an empty segment, or a leading or trailing `/` (also
   after percent-decoding), is `400 invalid-input` at deploy and on every `:verb/<prop>` route for
   every caller: the registry drops empty segments, so `/:get`, `//:get`, `/{id}:get` would otherwise
   alias root scope past the gate.
+  **Amendment (2026-11-17, restactd#1482):** `/a/:x` is first rewritten to `/a:x` (draft, Addressing) and is not such a path; it
+  reaches this gate as its canonical form (`{id}/:get` is `{id}:get`, `403` to a non-operator). A leading `:verb`
+  or one after an empty segment is never joined, so `/:get`, `//:get` and `a//:x` stay refused.
 - **Operator clean-up.** The operator may `DELETE :code` of any root-scope verb on an auth-on host
-  (find one with `GET /v1/:onCreate/meta` or discovery).
+  (find one with `GET /v1/:onCreate/meta` or discovery). The core draft's "Verbs at Root Scope" section permits
+  this (a MAY, restact#197): a server may let an operator subject remove a verb at root scope without that verb's
+  `write` authority, because removal introduces no code.
 - **Root `:props`.** `PUT :verb/props` at root scope is operator-only (`403` otherwise): a declared
   property ACL resolves registry-wide, so a root declaration can still narrow, hide a member, make it
   `final` or inject a default across every object.
@@ -196,7 +217,7 @@ has no conformance check.
   `ObjectPolicyRecord` and `object_policy_from_attrs`; `registry.rs` gains `effective_properties`;
   `data.rs`/`data_plane.rs` gain the three gates, the `$policy` carve-out and the inheritance read;
   `wasm_exec.rs` seeds inherited values in the snapshot and honors `inherit` in `get-at`; `deploy.rs`
-  validates accessor name/kind; `lib.rs` dispatches; `discovery.rs` advertises the features.
+  validates accessor name/kind; `server/dispatch.rs` dispatches; `discovery.rs` advertises the features.
 - **Process-isolation parity is automatic, no wire change.** `$policy` rides in the same per-object
   attrs map as `$owner`, read parent-side; an accessor verb runs in the worker like any verb.
 - **Frozen WIT untouched.** Host policy/resolution/dispatch + a new `dataProperty` field and feature

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object-binding modes (ADR-0030) — server-configurable verb↔object coupling.
 #
 # For each mode (implicit / auto-create / strict) this starts its own host over a
@@ -24,9 +25,9 @@ OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 RENDER=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-objbind.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init object-binding; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -75,7 +76,7 @@ same() {
 }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host <mode> [extra KEY=VAL env...] — fresh data dir per start so the index
@@ -113,7 +114,7 @@ gate_checks() {
       code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=zzz:yyy&kind=action&$WALL"
       code "[$m] GET zzz -> 404 (no auto-create)" 404 -X GET "$B/v1/zzz"
       # Implicit DELETE removes data only — a verb on the object survives.
-      code "[$m] PUT zzz data -> 204"             204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzz"
+      code "[$m] PUT zzz data -> 201"             201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzz"
       code "[$m] DELETE zzz -> 204"               204 -X DELETE "$B/v1/zzz"
       code "[$m] GET zzz -> 404 after delete"     404 -X GET "$B/v1/zzz"
       code "[$m] verb zzz:yyy survives delete"    200 -X GET "$B/v1/zzz:yyy/code"
@@ -130,7 +131,7 @@ gate_checks() {
     strict)
       code "[$m] deploy on missing object -> 409" 409 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
       body "[$m] 409 carries object-binding code" "object-binding" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
-      code "[$m] create object first -> 204"      204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sss"
+      code "[$m] create object first -> 201"      201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sss"
       code "[$m] deploy now succeeds -> 201"      201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
       code "[$m] re-deploy still 201"             201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
       code "[$m] second verb on same object 201"  201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:two&kind=action&$WALL"
@@ -143,10 +144,10 @@ gate_checks() {
 # verb's backing object so the deploy also passes under strict.
 core_smoke() {
   local m="$1"
-  code "[$m] create backing object"     204 -X PUT -H "$JA" -d '{"seed":"1"}' "$B/v1/core"
+  code "[$m] create backing object"     201 -X PUT -H "$JA" -d '{"seed":"1"}' "$B/v1/core"
   code "[$m] deploy core:echo (action)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=core:echo&kind=action&$WALL"
   body "[$m] invoke core:echo"          "hi" -X POST --data-binary 'echo hi' "$B/v1/core:echo"
-  code "[$m] data-plane PUT -> 204"     204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cobj"
+  code "[$m] data-plane PUT -> 201"     201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cobj"
   body "[$m] data-plane GET"            '"k"' -X GET "$B/v1/cobj"
   code "[$m] data-plane DELETE -> 204"  204 -X DELETE "$B/v1/cobj"
   code "[$m] GET deleted -> 404"        404 -X GET "$B/v1/cobj"
@@ -175,7 +176,7 @@ fresh_key_gate() {
   AH="Authorization: Bearer $ALICE"; BH="Authorization: Bearer $BOB"
 
   # --- a concrete route: gated on the object it binds to --------------------
-  code "[$L] alice creates+owns hq/one"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/hq/one"
+  code "[$L] alice creates+owns hq/one"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/hq/one"
   code "[$L] bob fresh key on alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:evil&kind=action&$WALL"
   body "[$L] 403 carries forbidden code"         '"restact_code":"forbidden"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:evil&kind=action&$WALL"
   code "[$L] bob squats an absent deeper object -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one/pages/p1:evil&kind=action&$WALL"
@@ -184,14 +185,14 @@ fresh_key_gate() {
 
   # --- wildcard-rooted engine verbs: gated on the CONCRETE ancestor ---------
   code "[$L] wildcard before its root exists -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action&$WALL"
-  code "[$L] alice creates+owns the root ws"     204 -H "$AH" -X PUT -H "$JA" -d '{"kind":"root"}' "$B/v1/ws"
+  code "[$L] alice creates+owns the root ws"     201 -H "$AH" -X PUT -H "$JA" -d '{"kind":"root"}' "$B/v1/ws"
   code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action&exec=public&$WALL"
   code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:evilView&kind=action&$WALL"
   code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action&$WALL"
   code "[$L] LEADING wildcard is root scope, operator-only -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:evil&kind=action&$WALL"
 
   # --- the mechanism stays usable ------------------------------------------
-  code "[$L] bob creates his own workspace"      204 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ws/bobws"
+  code "[$L] bob creates his own workspace"      201 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ws/bobws"
   body "[$L] the engine verb resolves on it"     "hi" -H "$BH" -X POST --data-binary 'echo hi' "$B/v1/ws/bobws:pageView"
   code "[$L] bob may extend his OWN object -> 201" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/bobws:mine&kind=action&$WALL"
 
@@ -199,9 +200,9 @@ fresh_key_gate() {
   local OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
   local PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
   local UP="wall_ms=30000"
-  code "[$L] alice creates hq/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/hq/priv"
+  code "[$L] alice creates hq/priv (owner-only)"  201 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/hq/priv"
   code "[$L] alice deploys hq/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/priv:a&kind=action&$UP"
-  code "[$L] alice creates hq/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/hq/pub"
+  code "[$L] alice creates hq/pub (public read)"  201 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/hq/pub"
   code "[$L] alice deploys hq/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/pub:a&kind=action&$UP"
   code "[$L] bob cannot read hq/priv -> 404"      404 -H "$BH" -X GET "$B/v1/hq/priv"
   code "[$L] bob's upload onto hidden hq/priv -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/priv:x&kind=action&$UP"
@@ -221,6 +222,28 @@ fresh_key_gate() {
   stop_host
 }
 
+# cascade_manage_gate <label> [extra KEY=VAL env...] — the object-DELETE cascade needs `manage` (owner-only) on
+# each bound verb, the same authority as `DELETE :verb/code` (ADR-0030, ADR-0060 D3). bob may delete the
+# object (its $policy lets him) and holds only `write` on alice's verb, so the cascade must refuse him.
+cascade_manage_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] cascade-manage gate needs openssl to mint JWTs"; return 0; }
+  start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH OBJ='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner","sub:bob"]}}'
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  code "[$L] alice creates cm/obj (bob may delete it)" 201 -H "$AH" -X PUT -H "$JA" -d "$OBJ" "$B/v1/cm/obj"
+  code "[$L] alice deploys cm/obj:v"                   201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=cm/obj:v&kind=action&$WALL"
+  code "[$L] alice grants bob write on cm/obj:v"       204 -H "$AH" -X PUT -H "$JA" -d '{"write":["owner","sub:bob"]}' "$B/v1/cm/obj:v/policy"
+  body "[$L] the grant landed (policy lists bob)"      'bob' -H "$AH" -X GET "$B/v1/cm/obj:v/policy"
+  code "[$L] bob's DELETE :code is refused (manage is owner-only)" 403 -H "$BH" -X DELETE "$B/v1/cm/obj:v/code"
+  code "[$L] bob's cascade DELETE of the object is refused" 403 -H "$BH" -X DELETE "$B/v1/cm/obj"
+  code "[$L] the verb is still served after the refusal" 200 -H "$AH" -X GET "$B/v1/cm/obj:v/code"
+  code "[$L] the object is still there after the refusal" 200 -H "$AH" -X GET "$B/v1/cm/obj"
+  code "[$L] alice's DELETE cascades"                  204 -H "$AH" -X DELETE "$B/v1/cm/obj"
+  code "[$L] the verb is gone after alice's cascade"   404 -H "$AH" -X GET "$B/v1/cm/obj:v/code"
+  stop_host
+}
+
 # auto_create_hidden_gate <label> [extra KEY=VAL env...] — under `auto-create` with auth, a deploy or
 # verb-property write onto an existing object the caller does not own and may not read is
 # `not-found` (the free-path answer would be a success), registers nothing and touches nothing.
@@ -232,9 +255,9 @@ auto_create_hidden_gate() {
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
   PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
-  code "[$L] alice creates ac/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ac/priv"
+  code "[$L] alice creates ac/priv (owner-only)"  201 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ac/priv"
   code "[$L] alice deploys ac/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:a&kind=action&$UP"
-  code "[$L] alice creates ac/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ac/pub"
+  code "[$L] alice creates ac/pub (public read)"  201 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ac/pub"
   code "[$L] alice deploys ac/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:a&kind=action&$UP"
   code "[$L] bob cannot read ac/priv -> 404"      404 -H "$BH" -X GET "$B/v1/ac/priv"
   code "[$L] bob's upload onto hidden ac/priv -> 404" 404 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
@@ -251,6 +274,43 @@ auto_create_hidden_gate() {
   stop_host
 }
 
+# store_fault_gate <mode> <label> [extra KEY=VAL env...] — restact#1082. A store READ error on the
+# object a verb binds to is neither "absent" nor "owned by someone else": the deploy is refused 503
+# for the owner and a stranger alike, in both coupled modes, and registers and creates nothing.
+# The suite cannot inject a fault into a live host's code, so it makes a real one: the object's
+# state file on the durable store is damaged (it no longer parses), which is exactly the read
+# error a failing PostgreSQL connection would give. The file is put back afterwards to prove the
+# fault was the only thing stopping the deploy (a transient fault), and that nothing changed.
+store_fault_gate() {
+  local m="$1" L="$2"; shift 2
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] store-fault gate needs openssl to mint JWTs"; return 0; }
+  start_host "$m" RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH sha f
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  code "[$L] alice creates and owns sf/one"        201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/sf/one"
+  sha="$(printf '%s' 'sf/one' | openssl dgst -sha256 -r | cut -d' ' -f1)"
+  f="$DATA/store/state/$sha.json"
+  if [ ! -f "$f" ]; then bad "[$L] the state file of sf/one is not at $f (the fault cannot be injected)"; stop_host; return 0; fi
+  cp "$f" "$f.keep"
+  # Control: before the fault a stranger is refused 403 and the owner deploys.
+  code "[$L] control: bob (non-owner) -> 403"      403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  printf '{ this is not json' >"$f"
+  # The intercept: the object itself now answers 503 (the fault is live, not a changed route).
+  code "[$L] the damaged object reads 503"         503 -H "$AH" -X GET "$B/v1/sf/one"
+  code "[$L] bob's deploy on the faulted object -> 503"   503 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  code "[$L] alice's (owner) deploy on it -> 503"          503 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
+  body "[$L] bob's 503 is the gate's own (ownership cannot be checked)"   'ownership cannot be checked' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  body "[$L] alice's 503 is the gate's own (ownership cannot be checked)" 'ownership cannot be checked' -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
+  nbody "[$L] the 503 does not quote the stored bytes"     'this is not json' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  cp "$f.keep" "$f"
+  code "[$L] nothing was registered (evil) -> 404" 404 -X GET "$B/v1/sf/one:evil/code"
+  code "[$L] nothing was registered (ok) -> 404"   404 -X GET "$B/v1/sf/one:ok/code"
+  code "[$L] alice still owns sf/one, data intact" 200 -H "$AH" -X GET "$B/v1/sf/one"
+  code "[$L] healed: bob is a non-owner again -> 403"      403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  code "[$L] healed: the owner deploys -> 201"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
+  stop_host
+}
+
 # empty_write_authority <label> [extra KEY=VAL env...] — a data-plane write whose body carries no
 # properties is still a write: a caller without write authority over an existing object gets the
 # refusal a write with a property gets (403 for a reader, 404 for a non-reader), and the object and
@@ -263,8 +323,8 @@ empty_write_authority() {
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   local OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
   local PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
-  code "[$L] alice creates ew/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ew/priv"
-  code "[$L] alice creates ew/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ew/pub"
+  code "[$L] alice creates ew/priv (owner-only)"  201 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ew/priv"
+  code "[$L] alice creates ew/pub (public read)"  201 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ew/pub"
   code "[$L] bob cannot read ew/priv -> 404"      404 -H "$BH" -X GET "$B/v1/ew/priv"
   code "[$L] bob reads ew/pub -> 200"             200 -H "$BH" -X GET "$B/v1/ew/pub"
   # The baselines: a write with a property.
@@ -300,13 +360,13 @@ anchored_definitions() {
   local DEP="$B/v1/modules"
 
   # --- the sequence: bob defines under his object, deletes it, carol takes the name ----------
-  code "[$L] bob creates the anchor zzanc"                204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc"
-  code "[$L] bob creates the sibling zzancy"              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzancy"
+  code "[$L] bob creates the anchor zzanc"                201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc"
+  code "[$L] bob creates the sibling zzancy"              201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzancy"
   code "[$L] bob: zzanc/{id}:x"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}:x&kind=action&exec=public&$WALL"
   code "[$L] bob: zzanc/{id}/sub/{id}:y"                  201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
   code "[$L] bob: zzanc:own"                              201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc:own&kind=action&exec=public&$WALL"
   code "[$L] bob: zzancy/{id}:x (anchored at the sibling)" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzancy/{id}:x&kind=action&exec=public&$WALL"
-  code "[$L] bob creates zzanc/0"                         204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/0"
+  code "[$L] bob creates zzanc/0"                         201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/0"
   # The control: the pattern verb dispatches under the anchor now, so a 404 below means it was removed.
   body "[$L] control: bob's pattern verb runs for alice under zzanc" "hi" -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/0:x"
   code "[$L] bob deletes his child first"                204 -H "$BH" -X DELETE "$B/v1/zzanc/0"
@@ -316,8 +376,8 @@ anchored_definitions() {
   code "[$L] zzanc/{id}/sub/{id}:y was removed with it"   404 -H "$BH" -X GET "$B/v1/zzanc/{id}/sub/{id}:y/code"
   code "[$L] zzanc:own was removed with it"               404 -H "$BH" -X GET "$B/v1/zzanc:own/code"
   code "[$L] the sibling's definition survives"           200 -H "$BH" -X GET "$B/v1/zzancy/{id}:x/code"
-  code "[$L] carol takes the name"                        204 -H "$CH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc"
-  code "[$L] alice creates a child under it"              204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/1"
+  code "[$L] carol takes the name"                        201 -H "$CH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc"
+  code "[$L] alice creates a child under it"              201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/1"
   code "[$L] nothing of bob's dispatches there"           404 -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/1:x"
   code "[$L] nor at depth"                                404 -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/1/sub/2:y"
   code "[$L] carol has no stranger's definition to remove" 404 -H "$CH" -X DELETE "$B/v1/zzanc/{id}:x/code"
@@ -328,7 +388,7 @@ anchored_definitions() {
   code "[$L] after a restart: the sibling's survives"     200 -H "$BH" -X GET "$B/v1/zzancy/{id}:x/code"
 
   # --- all-or-nothing: one anchored definition is not the caller's -------------------------
-  code "[$L] bob creates zf"                              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zf"
+  code "[$L] bob creates zf"                              201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zf"
   code "[$L] bob: zf/{id}:mine"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}:mine&kind=action&exec=public&$WALL"
   code "[$L] bob: zf/{id}/sub/{id}:theirs"                201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}/sub/{id}:theirs&kind=action&exec=public&$WALL"
   # Move only the deep definition to carol: a subtree reown at zf/{id}/sub selects it and not zf/{id}:mine.
@@ -342,10 +402,10 @@ anchored_definitions() {
   code "[$L] and takes the rest with it"                  404 -H "$BH" -X GET "$B/v1/zf/{id}:mine/code"
 
   # --- a plain reown moves the definitions anchored at the path ----------------------------
-  code "[$L] bob creates zr"                              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zr"
+  code "[$L] bob creates zr"                              201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zr"
   code "[$L] bob: zr/{id}:x"                              201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/{id}:x&kind=action&exec=public&$WALL"
   code "[$L] bob: zr/{id}/sub/{id}:y"                     201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
-  code "[$L] bob creates zr/lit"                          204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zr/lit"
+  code "[$L] bob creates zr/lit"                          201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zr/lit"
   code "[$L] bob: zr/lit:k (anchored at zr/lit)"          201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/lit:k&kind=action&exec=public&$WALL"
   body "[$L] a plain reown lists the anchored definitions" '"route":"zr/{id}/sub/{id}:y"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"alice","path":"zr","subtree":false}' "$B/admin/reown"
   code "[$L] bob can no longer manage zr/{id}:x"          403 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/{id}:x/policy"
@@ -368,7 +428,7 @@ ancestry_guard() {
   CH="Authorization: Bearer $(mint carol)"; OH="Authorization: Bearer $(mint op)"
   # --- legacy data written on an open host: no owner ------------------------------------------
   start_host implicit "$@" || return 0
-  code "[$L] open host: legacy leg/doc written without a credential" 204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/leg/doc"
+  code "[$L] open host: legacy leg/doc written without a credential" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/leg/doc"
   KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
   log_has "[$L] the boot posture line says the guard is on" "ancestor-creation guard: on ("
   log_has "[$L] ... and names the operator exemption" "operator exemption: [sub:op] (RESTACT_ADMIN_REOWN)"
@@ -378,7 +438,7 @@ ancestry_guard() {
   code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/v1/leg"
 
   # --- the rule and its fixed refusal ----------------------------------------------------------
-  code "[$L] alice creates ag/a/b"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a/b"
+  code "[$L] alice creates ag/a/b"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a/b"
   code "[$L] bob creating ag/a above it -> 409"                409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
   body "[$L] ... with the ancestor-claim code"                 "$CLAIM" -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
   body "[$L] ... and the fixed detail"                         "cannot create 'ag/a': objects or verb definitions at or below it might belong to another principal" -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
@@ -387,49 +447,49 @@ ancestry_guard() {
   nbody "[$L] ... nor the foreign object"                      'ag/a/b' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
   code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/v1/ag/a"
   code "[$L] a non-JSON create is refused alike"               409 -H "$BH" -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'raw' "$B/v1/ag/a"
-  code "[$L] the descendant's owner creates the ancestor"      204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
-  code "[$L] control: bob creates where nothing lies below"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/free"
-  code "[$L] bob's own descendant"                             204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/m/n"
-  code "[$L] bob creates above his own descendant"             204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/m"
+  code "[$L] the descendant's owner creates the ancestor"      201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
+  code "[$L] control: bob creates where nothing lies below"    201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/free"
+  code "[$L] bob's own descendant"                             201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/m/n"
+  code "[$L] bob creates above his own descendant"             201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/m"
   log_has "[$L] the operator log names the refusal"            "ancestor-claim: refused create of 'ag/a' by bob at"
   log_has "[$L] ... and the first foreign object and owner"    "first foreign object 'ag/a/b' owned by alice"
 
   # --- wildcard characters in a path are literal -----------------------------------------------
-  code "[$L] alice creates wx/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/wx/doc"
-  code "[$L] bob creates 'w_' (no object below it)"            204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/w_"
-  code "[$L] alice creates u_/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/u_/doc"
+  code "[$L] alice creates wx/doc"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/wx/doc"
+  code "[$L] bob creates 'w_' (no object below it)"            201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/w_"
+  code "[$L] alice creates u_/doc"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/u_/doc"
   code "[$L] bob creating 'u_' above it -> 409"                409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/u_"
-  code "[$L] alice creates pz/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/pz/doc"
-  code "[$L] bob creates 'p%' (no object below it)"            204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/p%25"
-  code "[$L] alice creates q%/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/q%25/doc"
+  code "[$L] alice creates pz/doc"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/pz/doc"
+  code "[$L] bob creates 'p%' (no object below it)"            201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/p%25"
+  code "[$L] alice creates q%/doc"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/q%25/doc"
   code "[$L] bob creating 'q%' above it -> 409"                409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/q%25"
 
   # --- an accessor, hook or declaration cannot be planted on an ancestor someone else's data lies under
   local k kind
   for k in get update set delete; do
     kind=action; [ "$k" = get ] && kind=function
-    code "[$L] alice creates acc$k/doc"                        204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/acc$k/doc"
+    code "[$L] alice creates acc$k/doc"                        201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/acc$k/doc"
     code "[$L] bob cannot create the anchor acc$k above it"    409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/acc$k"
     code "[$L] bob's :$k accessor has no anchor to hang from"  409 -H "$BH" -X POST --data-binary @"$([ "$k" = get ] && echo "$WC" || echo "$OP")" "$B/v1/modules?verb=acc$k/{id}:$k&kind=$kind&$WALL"
     code "[$L] alice's acc$k/doc is untouched"                 200 -H "$AH" -X GET "$B/v1/acc$k/doc"
   done
-  code "[$L] alice creates hk/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk/doc"
+  code "[$L] alice creates hk/doc"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk/doc"
   code "[$L] bob cannot create the anchor hk"                  409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk"
   code "[$L] bob's onCreate hook has no anchor"                409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hk/{id}:onCreate&kind=action&$WALL"
   code "[$L] no hook was registered"                           404 -H "$AH" -X GET "$B/v1/hk/{id}:onCreate/code"
-  code_not2xx "[$L] a declaration on the claimed ancestor"         -H "$BH" -X PUT -H "$JA" -d '[{"name":"p"}]' "$B/v1/hk/{id}:onCreate/props"
+  code_not2xx "[$L] a declaration on the claimed ancestor"         -H "$BH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/v1/hk/{id}:onCreate/props"
 
   # --- the operator exemption: direct request, explicit signal ---------------------------------
-  code "[$L] alice creates ex/a/b"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a/b"
+  code "[$L] alice creates ex/a/b"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a/b"
   code "[$L] the operator without the signal -> 409"           409 -H "$OH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
   code "[$L] the operator with another value -> 409"           409 -H "$OH" -H "X-Restact-Operator-Exempt: yes" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
   code "[$L] a non-operator with the signal -> 409"            409 -H "$BH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
   code "[$L] nothing was stored by a refused attempt"          404 -H "$AH" -X GET "$B/v1/ex/a"
   log_has2 "[$L] the log says the signal was absent"           "ancestor-claim: " "'ex/a'" "signal"
-  code "[$L] the operator with the signal is admitted"         204 -H "$OH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
+  code "[$L] the operator with the signal is admitted"         201 -H "$OH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
   log_has "[$L] the exempt create is logged"                   "ancestor-claim: exempt create of 'ex/a' by sub:op"
   body "[$L] the exempt object is the operator's own"          '"subject":"op"' -H "$AH" -X GET "$B/v1/ex/a?meta=provenance"
-  code "[$L] the exemption covers ownerless legacy data too"   204 -H "$OH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/leg"
+  code "[$L] the exemption covers ownerless legacy data too"   201 -H "$OH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/leg"
   stop_host
 }
 
@@ -451,13 +511,13 @@ ancestry_guard_verbs() {
   local SETTRY='function invoke(i){ try { obj.set("k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("ancestor-claim") >= 0 ? "ancestor-claim" : String(e && e.message)); } }'
   local AT='function invoke(i){ obj.setAt("vtx/shared","k","v"); return "ok"; }'
   local ATTRY='function invoke(i){ try { obj.setAt("vtx/shared","k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("ancestor-claim") >= 0 ? "ancestor-claim" : String(e && e.message)); } }'
-  code "[$L] alice creates the anchor vt"                      204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt"
+  code "[$L] alice creates the anchor vt"                      201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt"
   code "[$L] deploy vt/{id}:mk"                                201 -H "$AH" -X POST -H "$JS" --data-binary "$SET" "$DEP?verb=vt/{id}:mk$Q&$WALL"
   code "[$L] deploy vt/{id}:try"                               201 -H "$AH" -X POST -H "$JS" --data-binary "$SETTRY" "$DEP?verb=vt/{id}:try$Q&$WALL"
   code "[$L] deploy vt/{id}:at"                                201 -H "$AH" -X POST -H "$JS" --data-binary "$AT" "$DEP?verb=vt/{id}:at$Q&$WALL"
   code "[$L] deploy vt/{id}:atry"                              201 -H "$AH" -X POST -H "$JS" --data-binary "$ATTRY" "$DEP?verb=vt/{id}:atry$Q&$WALL"
-  code "[$L] alice's object below the bound instance"          204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/7/c"
-  code "[$L] alice's object below the set-at target"           204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vtx/shared/c"
+  code "[$L] alice's object below the bound instance"          201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/7/c"
+  code "[$L] alice's object below the set-at target"           201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vtx/shared/c"
   # controls: the same verbs where nothing foreign lies below
   body "[$L] control: bob's bound set creates vt/9"            "ok" -H "$BH" -X POST "$B/v1/vt/9:mk"
   body "[$L] control: the caller owns what it created"         '"subject":"bob"' -H "$AH" -X GET "$B/v1/vt/9?meta=provenance"
@@ -472,12 +532,12 @@ ancestry_guard_verbs() {
   body "[$L] the descendant's owner may create above it"       "ok" -H "$AH" -X POST "$B/v1/vt/7:mk"
   # the same refusal through accessor dispatch: a PATCH is turned into a :set verb call
   code "[$L] deploy the :set accessor"                         201 -H "$AH" -X POST -H "$JS" --data-binary "$SET" "$DEP?verb=vt/{id}:set$Q&$WALL"
-  code "[$L] alice's object below vt/5"                        204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/5/c"
+  code "[$L] alice's object below vt/5"                        201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/5/c"
   code "[$L] accessor dispatch: bob's PATCH vt/5 -> 409"       409 -H "$BH" -X PATCH -H "$JA" -d '{"k":"v"}' "$B/v1/vt/5"
   body "[$L] ... with the ancestor-claim code"                 "$CLAIM" -H "$BH" -X PATCH -H "$JA" -d '{"k":"v"}' "$B/v1/vt/5"
   code "[$L] control: the accessor creates vt/6"               200 -H "$BH" -X PATCH -H "$JA" -d '{"k":"v"}' "$B/v1/vt/6"
   # a verb frame is never the operator
-  code "[$L] alice's object below vt/3"                        204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/3/c"
+  code "[$L] alice's object below vt/3"                        201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/3/c"
   code "[$L] the operator invoking a creating verb is refused" 409 -H "$OH" -H "$SIG" -X POST "$B/v1/vt/3:mk"
   body "[$L] ... with the ancestor-claim code"                 "$CLAIM" -H "$OH" -H "$SIG" -X POST "$B/v1/vt/3:mk"
   log_hasnt "[$L] no exempt create was logged for the verb"    "exempt create of 'vt/3'"
@@ -512,10 +572,10 @@ ancestry_guard_defs() {
   code "[$L] strict: bob creating the anchor of alice's definition -> 409" 409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or/p"
   body "[$L] ... with the ancestor-claim code" '"restact_code":"ancestor-claim"' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or/p"
   code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/v1/or/p"
-  code "[$L] the definition's owner creates its anchor"        204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or/p"
+  code "[$L] the definition's owner creates its anchor"        201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or/p"
   start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 0
   code "[$L] implicit+inheritance: alice's pattern"            201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=or2/p/{id}:v&kind=action&exec=public&$WALL"
-  code "[$L] a foreign pattern does not refuse the create"     204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or2/p"
+  code "[$L] a foreign pattern does not refuse the create"     201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or2/p"
   stop_host
 }
 
@@ -530,8 +590,8 @@ ancestry_guard_switch() {
   start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   nbody "[$L] implicit, inheritance off: the token is not advertised" '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
   log_has "[$L] the boot line says why" "ancestor-creation guard: off (implicit binding, policy inheritance off)"
-  code "[$L] alice creates sw/a/b"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a/b"
-  code "[$L] bob creates sw/a: the guard is off"               204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a"
+  code "[$L] alice creates sw/a/b"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a/b"
+  code "[$L] bob creates sw/a: the guard is off"               201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a"
   # off: no authentication
   start_host strict "$@" || return 0
   nbody "[$L] no authentication: the token is not advertised"  '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
@@ -540,7 +600,7 @@ ancestry_guard_switch() {
   start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
   body "[$L] implicit + inheritance: the token is advertised"  '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
   log_has "[$L] the boot line names the operator exemption" "ancestor-creation guard: on (implicit binding, policy inheritance on); operator exemption: [sub:op] (RESTACT_ADMIN_REOWN)"
-  code "[$L] alice creates sw/a/b"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a/b"
+  code "[$L] alice creates sw/a/b"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a/b"
   code "[$L] bob creating sw/a -> 409"                         409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a"
   # on without an operator
   start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
@@ -548,7 +608,7 @@ ancestry_guard_switch() {
   # auto-create: the guard is checked before the deploy, and nothing is registered or created
   start_host auto-create RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   body "[$L] auto-create: the token is advertised"             '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
-  code "[$L] bob creates ac1/b"                                204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ac1/b"
+  code "[$L] bob creates ac1/b"                                201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ac1/b"
   CH="Authorization: Bearer $(mint carol)"
   code "[$L] carol's deploy whose object would sit above it -> 409" 409 -H "$CH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac1:act&kind=action&$WALL"
   body "[$L] ... with the ancestor-claim code"                 '"restact_code":"ancestor-claim"' -H "$CH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac1:act&kind=action&$WALL"
@@ -583,8 +643,8 @@ ancestry_audit() {
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   # a clean store: two principals, no ancestor above a foreign object
   start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  code "[$L] clean: alice writes au/a"       204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/au/a"
-  code "[$L] clean: bob writes bu/b/leaf"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/bu/b/leaf"
+  code "[$L] clean: alice writes au/a"       201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/au/a"
+  code "[$L] clean: bob writes bu/b/leaf"    201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/bu/b/leaf"
   stop_host
   audit_run $AENV "$@"
   [ "$AUDIT_RC" = 0 ] && ok "[$L] audit of a clean store exits 0" || bad "[$L] audit of a clean store: wanted exit 0, got $AUDIT_RC ($AUDIT_OUT)"
@@ -594,8 +654,8 @@ ancestry_audit() {
   esac
   # a seeded claim: bob writes below, then alice writes the ancestor above him
   start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  code "[$L] claim: bob writes cl/x/leaf"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x/leaf"
-  code "[$L] claim: alice writes cl/x (guard off)" 204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x"
+  code "[$L] claim: bob writes cl/x/leaf"    201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x/leaf"
+  code "[$L] claim: alice writes cl/x (guard off)" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x"
   stop_host
   before="$(find "$DATA" -type f -exec sha256sum {} + | sort -k2)"
   audit_run $AENV "$@"
@@ -641,8 +701,8 @@ ancestry_audit() {
 
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || echo "  (warn) render-html build failed — renderHTML checks will skip"
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component render-html || { guests_prebuilt && exit 2; echo "  (warn) render-html build failed — renderHTML checks will skip"; }
 
 for mode in implicit auto-create strict; do
   say "Mode: $mode (in-process backend)"
@@ -653,6 +713,9 @@ done
 
 say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
+say "A store read error on the bound object refuses the deploy 503 (restact#1082)"
+store_fault_gate strict "strict/store-fault"
+store_fault_gate auto-create "auto-create/store-fault"
 say "Hidden objects under auto-create, two principals"
 auto_create_hidden_gate "auto-create/auth"
 
@@ -687,13 +750,13 @@ if command -v openssl >/dev/null 2>&1; then
   # ADR-0113 §2.4 matrix under the default (two principals): foreign 403, a
   # leading-wildcard route 403 for a non-operator, DELETE cascade, and bob's declaration refused.
   BH="Authorization: Bearer $(mint bob)"
-  code "[default/auth] alice creates+owns dflt/one"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/one"
+  code "[default/auth] alice creates+owns dflt/one"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/one"
   code "[default/auth] bob deploys onto alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:evil&kind=action&$WALL"
   code "[default/auth] alice (owner) deploys -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:ok&kind=action&$WALL"
   code "[default/auth] leading-wildcard route -> 403 for a non-operator" 403 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:x&kind=action&$WALL"
-  code "[default/auth] alice creates+owns dflt/two"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/two"
+  code "[default/auth] alice creates+owns dflt/two"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/two"
   code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/two:v&kind=action&$WALL"
-  code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '[{"name":"p"}]' "$B/v1/dflt/two:v/props"
+  code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/v1/dflt/two:v/props"
   code "[default/auth] alice DELETEs dflt/one -> 204"        204 -H "$AH" -X DELETE "$B/v1/dflt/one"
   code "[default/auth] DELETE cascaded to dflt/one:ok -> 404" 404 -X GET "$B/v1/dflt/one:ok/code"
   # explicit implicit stays possible, with a boot warning (ruling 130 F4)
@@ -724,6 +787,9 @@ code "[quota] o3 object NOT minted -> 404" 404 -X GET "$B/v1/o3"
 # deploy, not just object mints.
 code "[quota] re-deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v2&kind=action&$WALL"
 
+say "Object-delete cascade needs manage on each bound verb"
+cascade_manage_gate "cascade-manage"
+
 say "Parity: the same matrix under process isolation (ADR-0019)"
 for mode in implicit auto-create strict; do
   say "Mode: $mode (process isolation)"
@@ -737,6 +803,9 @@ done
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
 auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
+cascade_manage_gate "cascade-manage/iso" RESTACT_ISOLATION=process
+say "Store-fault gate under process isolation"
+store_fault_gate strict "strict/store-fault/iso" RESTACT_ISOLATION=process
 say "Anchored definitions under process isolation"
 anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
 say "Empty-body write authority under process isolation"

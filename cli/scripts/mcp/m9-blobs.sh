@@ -160,6 +160,21 @@ run_cap_round() {
   else
     bad "an over-cap file must be refused naming the knob: $BODY"
   fi
+  call get_object '{"path":"art/ok"}'
+  if tool_ok && printf '%s' "$BODY" | jq -e '(.result.content // []) | length > 0' >/dev/null 2>&1; then
+    ok "get_object of a 500-byte object under RESTACT_MCP_MAX_BLOB_BYTES=1000 returns inline"
+  else
+    bad "an under-cap get_object must return inline: $BODY"
+  fi
+  head -c 1500 /dev/urandom >"$FILE_ROOT/mid.bin"
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/octet-stream' --data-binary @"$FILE_ROOT/mid.bin" "$BASE/v1/art/mid")" = "201" ] \
+    || bad "seeding art/mid (1500 bytes) failed"
+  call get_object '{"path":"art/mid"}'
+  if refused_call && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("RESTACT_MCP_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
+    ok "get_object of a 1500-byte object over RESTACT_MCP_MAX_BLOB_BYTES=1000 is refused, naming the knob"
+  else
+    bad "an over-cap get_object must be refused naming the knob: $BODY"
+  fi
   [ "$(status_of art/over)" = "404" ] && ok "the refused file never reached the host" || bad "art/over exists on the host"
   mcp_stop
 
@@ -258,7 +273,7 @@ run_overwrite_gate_round() {
   start_host "$HOSTENV" || exit 1
   # seed the blob straight on the host: put_blob is not listed with data writes off
   printf '\x89PNG\r\n\x1a\n\x00\xff\xfe' >"$FILE_ROOT/seed.png"
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/v1/art/seed")" = "204" ] \
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/v1/art/seed")" = "201" ] \
     && ok "seeded art/seed on the host" || bad "could not seed art/seed on the host"
   mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 
@@ -322,10 +337,42 @@ run_overwrite_gate_round() {
   rm -rf "$FILE_ROOT"
 }
 
+run_binary_read_round() {
+  say "#1171 — get_object and resources/read return a binary body byte-exact (image block / blob contents)"
+  FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
+  start_host "$HOSTENV" || exit 1
+  make_png "$FILE_ROOT/pic.png" 3000
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/pic.png" "$BASE/v1/art/pic")" = "201" ] \
+    && ok "seeded art/pic on the host" || bad "could not seed art/pic on the host"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
+
+  call get_object '{"path":"art/pic"}'
+  printf '%s' "$BODY" | jq -r '.result.content[0] | select(.type=="image") | .data' | base64 -d >"$FILE_ROOT/via-tool.png"
+  if printf '%s' "$BODY" | jq -e '.result.isError != true and (.result.content | length) == 1 and .result.content[0].type == "image" and .result.content[0].mimeType == "image/png" and (.result._meta.etag | type) == "string"' >/dev/null 2>&1 \
+    && cmp -s "$FILE_ROOT/via-tool.png" "$FILE_ROOT/pic.png"; then
+    ok "get_object returns one image block whose bytes equal what was put"
+  else
+    bad "get_object did not return the exact PNG as an image block: $(printf '%s' "$BODY" | head -c 400)"
+  fi
+
+  mcp_req resources/read "$(jq -nc --arg u "$BASE/v1/art/pic" '{uri:$u}')"
+  printf '%s' "$BODY" | jq -r '.result.contents[0].blob // empty' | base64 -d >"$FILE_ROOT/via-res.png"
+  if printf '%s' "$BODY" | jq -e '(.result.contents | length) == 1 and (.result.contents[0] | has("blob")) and .result.contents[0].mimeType == "image/png"' >/dev/null 2>&1 \
+    && cmp -s "$FILE_ROOT/via-res.png" "$FILE_ROOT/pic.png"; then
+    ok "resources/read returns a blob contents entry whose bytes equal what was put"
+  else
+    bad "resources/read did not return the exact PNG as a blob: $(printf '%s' "$BODY" | head -c 400)"
+  fi
+  mcp_stop
+  stop_host
+  rm -rf "$FILE_ROOT"
+}
+
 run_roundtrip_round
 run_cap_round
 run_confinement_round
 run_gating_round
 run_overwrite_gate_round
+run_binary_read_round
 
 summary

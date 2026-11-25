@@ -292,17 +292,28 @@ pub(crate) async fn call(
                 Err(result) => return Ok(result),
             };
             match call.verb_put(&route, "policy", &args.policy).await {
-                Ok(Invocation::Ok { .. }) => {
+                Ok(Invocation::Ok { warnings, .. }) => {
                     let mut set: Vec<&str> = policy.keys().map(String::as_str).collect();
                     set.sort_unstable();
-                    Ok(success(
-                        format!(
-                            "Updated the policy of '{route}' (set: {}; any action not named \
-                             keeps its current value).",
-                            set.join(", ")
-                        ),
-                        json!({"route": route, "set": set}),
-                    ))
+                    let text = format!(
+                        "Updated the policy of '{route}' (set: {}; any action not named \
+                         keeps its current value).",
+                        set.join(", ")
+                    );
+                    let mut structured = json!({"route": route, "set": set});
+                    if !warnings.is_empty() {
+                        structured["warnings"] = json!(warnings
+                            .iter()
+                            .map(|_| restact::warning::AccessorReadBoundary::CODE)
+                            .collect::<Vec<_>>());
+                    }
+                    let mut result = success(text, structured);
+                    result.content.extend(
+                        warnings
+                            .iter()
+                            .map(|w| ContentBlock::text(format!("Warning: {}", w.text()))),
+                    );
+                    Ok(result)
                 }
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -322,8 +333,9 @@ pub(crate) async fn call(
                 Ok(route) => route,
                 Err(result) => return Ok(result),
             };
-            // The host reads a bare array or `{"dataProperties": [...]}`; send the bare one.
-            match call.verb_put(&route, "props", &args.data_properties).await {
+            // The host takes only the object form `{"dataProperties": [...]}`.
+            let body = json!({"dataProperties": args.data_properties});
+            match call.verb_put(&route, "props", &body).await {
                 Ok(Invocation::Ok { .. }) => Ok(success(
                     format!("Replaced the data properties of '{route}'."),
                     json!({"route": route}),
@@ -416,6 +428,12 @@ async fn get_verb(
         }
     };
     out.entry("route").or_insert_with(|| json!(route));
+    // Discovery shows a signature gate as `httpVerb.verify`; say what it means for a caller (ADR-0161 D22).
+    let descriptor = out.get("verb").unwrap_or(&Value::Null);
+    let gated = descriptor.get("httpVerb").or_else(|| out.get("httpVerb")).is_some_and(|h| h.get("verify").is_some_and(|v| !v.is_null()));
+    if gated {
+        out.insert("reachable".to_string(), json!(tools::SIGNED_DELIVERIES_ONLY));
+    }
 
     // The facet validators `if_match` needs (ADR-0108 D8/D12), only when the host honours
     // them; a facet whose read returned no ETag is simply absent.

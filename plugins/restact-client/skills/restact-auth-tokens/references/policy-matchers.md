@@ -13,7 +13,7 @@ grants); a single matcher may be written as a bare string.
 | `group:<g>` | caller is in the group (feature `caller-groups`) | `groups` (array) |
 | `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
-| `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data |
+| `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. A verb fills the property with the caller's REAL subject via `obj.setSubject(name)` (needs the caller's token to carry scope `identity:disclose` on a pairwise host, and on OIDC the IdP must issue it; `caller.subject()` is pairwise by default and never matches) |
 | `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /v1/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
 
 ## Verb policy (`GET`/`PUT /v1/<obj>:<verb>/policy`)
@@ -37,6 +37,9 @@ grants); a single matcher may be written as a bare string.
   publicly readable by default, so `readers:` pointing at it admits EVERY
   caller, anonymous included. Point it at an object with its own `$policy` or
   under a governing anchor.
+- A `get`/`list` accessor's `execute` is not a read boundary: it governs only that
+  method, and the object's other read paths stay under its `$policy`. A narrower
+  `execute` makes the host answer with a `Restact-Warning` header.
 - `PUT` sets the actions you send; omitted ones keep their value (ADR-0108
   D14), so `{"execute":"owner"}` leaves `read`/`write` alone → `204`;
   an unrecognized matcher or empty list →
@@ -52,7 +55,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 - Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
   owner-delete. Writing a dimension **replaces** its list — include `owner`
   again if you still want it.
-- Gated by the object's *current* `write` policy; read back with
+- Set only by the object's owner (the anchor's owner when governed), who needs no `write` grant; read back, by the same principal only, with
   `GET /v1/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner
   (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).

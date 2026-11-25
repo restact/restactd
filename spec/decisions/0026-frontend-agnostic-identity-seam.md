@@ -74,7 +74,7 @@ advertised in the discovery document / `service.features`, and there is no confo
 ## Consequences
 
 - `host/src/auth.rs` gains `TrustedHeaders` + `principal_from_trusted_headers`; `AppState` carries the
-  config; `authenticate_request` (`host/src/lib.rs`) tries the trusted source first. Auth runs
+  config; `authenticate_request` (`host/src/edge_auth.rs`) tries the trusted source first. Auth runs
   host-side before process-isolation dispatch, so the worker — which reconstructs the principal from
   the wire request and never authenticates — is unaffected, and the header *names* (not secrets) need
   no propagation or stripping.
@@ -118,7 +118,7 @@ advertised in the discovery document / `service.features`, and there is no confo
 
   Known trade-offs:
   - **JWKS URL must be HTTPS.** A remote plaintext `RESTACT_OIDC_JWKS_URL` is refused at startup
-    (`jwks_url_is_secure` in `lib.rs`); only loopback `http://` is allowed (the test harness). The
+    (`jwks_url_is_secure` in `boot.rs`); only loopback `http://` is allowed (the test harness). The
     JWKS is the trust root — a plaintext fetch is MITM-able into a full auth bypass. Likewise an
     invalid `RESTACT_OIDC_JWT_HEADER` is refused (would silently never match → OIDC inert).
   - **Key-rotation window.** The unknown-`kid` refetch is throttled (≥60s between fetches) to bound a

@@ -62,10 +62,10 @@ curl -s -X POST http://localhost:8080/mcp \
 ```
 
 ```json
-{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"anon\":false,\"groups\":[],\"roles\":[],\"scopes\":[],\"subject\":\"alice\"}"}],"structuredContent":{"anon":false,…,"subject":"alice"},"isError":false}}
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"anon\":false,\"groups\":[],\"roles\":[],\"scopes\":[],\"subject\":\"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90\"}"}],"structuredContent":{"anon":false,…,"subject":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90"},"isError":false}}
 ```
 
-Each call goes through the same authentication, policy and quota path as the equivalent HTTP request. A missing or bad token comes back as a tool result with `isError: true` and the usual problem body, for example `401 invalid bearer token`. An anonymous request follows whatever the HTTP side allows, so on a host with no authentication configured the endpoint is open too.
+The `subject` is the pairwise identifier a verb reads by default (opaque; the real login name only on a host that discloses). Each call goes through the same authentication, policy and quota path as the equivalent HTTP request. A missing or bad token comes back as a tool result with `isError: true` and the usual problem body, for example `401 invalid bearer token`. An anonymous request follows whatever the HTTP side allows, so on a host with no authentication configured the endpoint is open too.
 
 For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
 
@@ -84,18 +84,14 @@ For a client that supports remote MCP servers over HTTP, point it at `http://loc
 
 The bridge sends `tools/list_changed` after each deploy, so a verb the agent just wrote appears in its tool list. This is the forge loop: the agent finds that no tool answers a question, writes a small function verb, deploys it and calls it once instead of making many calls and carrying the intermediate results.
 
-Build it from source. It is part of the `restact` binary in the same Cargo workspace:
-
-```sh
-cargo build -p restact              # produces target/debug/restact
-```
+It is part of the `restact` client, which each release ships as an archive ([Install](../start/install.md#unpack-and-run)); [Walkthrough: an agent calls a verb on an object](agent-walkthrough.md) uses it end to end. To build it from a checkout instead, run `cargo build -p restact`, which produces `target/debug/restact`.
 
 By default it serves MCP over standard input and output and talks to `http://127.0.0.1:8080`. Configure it with environment variables:
 
 ```sh
 RESTACT_MCP_HOST_URL=http://127.0.0.1:8080 \
 RESTACT_MCP_BEARER="$TOKEN" \
-./target/debug/restact mcp
+restact mcp
 ```
 
 To register it with Claude Code, add it to a project `.mcp.json`:
@@ -119,12 +115,12 @@ The common settings:
 
 | Variable | Effect |
 |---|---|
-| `RESTACT_MCP_HOST_URL` | The server to bridge. Without any chosen server (this variable, `RESTACT_MCP_HOSTS`, `RESTACT_URL`, `--url` or a context) the bridge uses `http://127.0.0.1:8080` and sends it no token. |
-| `RESTACT_MCP_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. |
+| `RESTACT_MCP_HOST_URL` | The server to bridge, as a base URL that may carry a path (`https://h.example/restact`). Without any chosen server (this variable, `RESTACT_MCP_HOSTS`, `RESTACT_URL`, `--url` or a context) the bridge uses `http://127.0.0.1:8080` and sends it no token. |
+| `RESTACT_MCP_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. Give each its own token with `RESTACT_MCP_BEARER_<NAME>` (name uppercased, `RESTACT_MCP_BEARER_ALPHA`). `RESTACT_MCP_BEARER` with a host that has no token of its own refuses to start, over stdio and as a listener, unless `RESTACT_MCP_SHARED_BEARER=1` shares it. A name may not contain `--` or end in `-`. |
 | `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. It is not sent to the unchosen default `http://127.0.0.1:8080`, so set a server too (for example `RESTACT_MCP_HOST_URL`). `RESTACT_MCP_LISTEN` refuses to start with no chosen server. |
 | `RESTACT_MCP_ALLOW_PLAINTEXT` | The bridge refuses to start when it would send a token to a non-loopback `http://` server named by `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS`. `1` accepts plain http for those. A context follows its own `allow-plaintext` setting, and `RESTACT_URL` and `--url` are never covered. Whatever the token, a server URL must be http or https with a host and no credentials, query or fragment, or the bridge exits 2. |
 | `RESTACT_MCP_ALLOW_DEPLOY` | Set a false value (`0`, `false`, `off` or `no`) to hide the deploy, rollback and delete tools and give the agent a read and invoke bridge only. |
-| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object`. |
+| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object` and to refuse `get_blob` with `overwrite: true`. |
 | `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. A true value (`1`, `true`, `on` or `yes`) adds tools to set verb policy and to create schedules and subscriptions. |
 | `RESTACT_MCP_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
 | `RESTACT_MCP_ALLOW_SHARED_LISTENER` | Needed to listen with `RESTACT_MCP_BEARER` (or another fallback token) or `RESTACT_MCP_FILE_ROOT` set. Takes `1`/`true`/`on`/`yes`. |

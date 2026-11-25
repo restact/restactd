@@ -61,7 +61,7 @@ operation that never settled.
 ## Implementation note
 
 The U+0000 check on `PUT :policy`, `PUT :props` and `POST :rollback` bodies runs in
-`host/src/lib.rs` beside the duplicate-member check, before any lookup, so a missing verb and a
+`host/src/server/dispatch.rs` beside the duplicate-member check, before any lookup, so a missing verb and a
 bad body answer alike.
 
 ## Alternatives considered
@@ -85,9 +85,19 @@ host `/mcp` facet is invoke-only, tool arguments unaffected; plugins: cheat-shee
 
 ## Residual risk
 
-A future write surface that bypasses the choke points; legacy file-store data at U+0000 paths;
-read-side PostgreSQL binds and other unstored parameters (`filter=`, verb query, token-exchange id),
-tracked in restactd#937.
+A future write surface that bypasses the choke points; legacy file-store data at U+0000 paths.
+
+## Read-side note (2026-11-05, restactd#937; Chris)
+
+A read parameter holding U+0000 matches nothing; an order-by key holding it orders as absent. On
+PostgreSQL this is done before the bind: a prefix, predicate or cursor with a NUL answers an empty
+page, an order-by key with a NUL is never bound and reads as a property no object has, and a
+keyed lookup (grant, token-exchange `subject_token`, blob, deployment, attrs, registration) answers
+not found, so the exchange is `401 invalid_grant` as on Mem and Fs.
+
+Exceptions: `GET /v1?prefix=` and URL paths are refused `400` on every store (`?prefix=` by object_list's own check, paths by D3), before any
+store is reached. A verb-tier prefix (`obj.query`, native `query`) has no such guard in front of it
+and Mem and Fs answer it with an empty page, so PostgreSQL does too.
 
 ## References
 

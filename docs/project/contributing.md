@@ -23,7 +23,7 @@ make run                   # serves http://127.0.0.1:8080
 
 `./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema). Without gitleaks, the first `git commit` fails in the secret-scan hook that bootstrap enables.
 
-Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the Dockerfile builder stage's tag and digest. `make check-toolchain-pin` fails if they disagree.
+Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the `rust:` tag and digest of the Dockerfile's builder and runners stages. `make check-toolchain-pin` fails if they disagree. A change to `Cargo.lock`, `deny.toml` or that pin can also need `make notices`; see [Third-party notices](releasing.md#third-party-notices).
 
 ## Formatting
 
@@ -48,15 +48,25 @@ When you change observable behavior, extend the tests in the same change:
 - `./scripts/conformance-test.sh` runs the [conformance suite](../reference/conformance.md).
 - The other `scripts/*-test.sh` suites cover one area each: auth, persistence, quotas, isolation, lifecycle hooks, schedules, egress and more. [Development setup](../development.md#test) lists them.
 
-Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs most of the gates CI runs (about 9 to 17 minutes on an unchanged tree with a warm build directory, about 25 after a change to the host crate, and about 30 from a cold build directory; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins. It leaves out the black-box suites (`make suites`) and the otel, PostgreSQL and plugin end-to-end jobs (`make ci-otel`, `make postgres-test`, `make plugins-e2e`).
+Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs most of the gates CI runs (about 9 to 17 minutes on an unchanged tree with a warm build directory, about 25 after a change to the host crate, and about 30 from a cold build directory; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins. It leaves out the black-box suites (`make suites`, the plugin end-to-end suite included) and the otel and PostgreSQL jobs (`make ci-otel`, `make postgres-test`).
 
 ## Rules that protect compatibility
 
-- The WIT package `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first public release, or earlier if the maintainer declares it), but a change to anything under `wit/` needs the maintainer's approval first. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. A change to an existing declaration touches every component built against the package and lands as one change set. After the freeze, existing declarations are never edited. See [WIT interfaces](../reference/wit.md#stability).
+- The WIT package `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first release that is not a release candidate, or earlier if a maintainer declares it), but a change to anything under `wit/` needs a maintainer's approval first. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. A change to an existing declaration touches every component built against the package and lands as one change set. After the freeze, existing declarations are never edited. See [WIT interfaces](../reference/wit.md#stability).
 - Every optional feature is advertised in discovery and works only when advertised. A new feature gets its own token, and the host answers `501` for a verb that requires an unsupported feature. See [Feature flags in discovery](../reference/features.md).
 - The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.
 - The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
+
+## Comments
+
+A comment says why the code can't show, in as few lines as it takes, usually one or two. When an ADR holds the reasoning, link it instead of retelling it.
+
+- No history. Leave out "previously", "no longer", "before this change" and the like; the comment describes the code as it is, and git has the rest.
+- No internal labels. Stage, tranche, round and review-finding tags (`C.7a`, `fix round 1`, `SEC-H1`) mean nothing to the next reader.
+- Keep the reason a security check exists, shortened to a line. Never delete it.
+- A manifest gets one comment line per dependency, and only when the dependency's presence or pin needs explaining.
+- Items that are part of a public API carry documentation comments that follow the same rules.
 
 ## Secrets
 

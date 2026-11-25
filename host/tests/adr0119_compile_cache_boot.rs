@@ -4,8 +4,8 @@
 //! - an operator key file that is missing or the wrong size refuses boot (D3), naming the variable;
 //! - a cache root that fails the D2 checks does NOT stop the host: it serves with the disk cache off
 //!   and says so on stderr (an optimization must not become a denial-of-service lever);
-//! - no `HOME`/`XDG_CACHE_HOME` and no `RESTACT_COMPILE_CACHE_DIR`: boots, warns once, names the
-//!   variable that fixes it, under both executor backends;
+//! - no `HOME`/`XDG_CACHE_HOME` and no `RESTACT_COMPILE_CACHE_DIR`: in process it boots, warns once and names
+//!   the variable that fixes it; under process isolation the cache is the compile hand-off, so boot is refused;
 //! - a healthy boot with the JS runner present writes sealed entries under the configured root and
 //!   never lets `$HOME/.config/wasmtime/config.toml` redirect compiled code (D1);
 //! - the boot sweep (D6) removes a stale foreign fingerprint directory.
@@ -25,6 +25,17 @@ use std::time::{Duration, Instant};
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
+/// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
+/// without them refuses to start.
+const WASI_CAP_ENV: [(&str, &str); 6] = [
+    ("RESTACT_WASI_MAX_RANDOM_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_HANDLES", "10000"),
+    ("RESTACT_WASI_MAX_POLL_LIST", "10000"),
+    ("RESTACT_WASI_MAX_STREAM_WRITE_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096"),
+    ("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000"),
+];
+
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -40,11 +51,19 @@ fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandl
     (log, h)
 }
 
+/// One `request` frame: u32 big-endian length (type byte plus payload), type byte 0, the JSON.
+fn request_frame(json: &str) -> Vec<u8> {
+    let mut frame = (json.len() as u32 + 1).to_be_bytes().to_vec();
+    frame.push(0);
+    frame.extend_from_slice(json.as_bytes());
+    frame
+}
+
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().expect("log")).into_owned()
 }
 
-#[path = "../src/require_artifact.rs"]
+#[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 fn js_runner() -> Option<PathBuf> {
@@ -211,7 +230,7 @@ fn a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host() {
 }
 
 #[test]
-fn no_home_or_xdg_boots_with_one_warning_naming_the_variable_on_both_backends() {
+fn no_home_or_xdg_warns_in_process_and_refuses_under_isolation() {
     for isolation in ["inprocess", "process"] {
         let data = private_tempdir::private_tempdir();
         let mut env: Vec<(&str, &str)> = Vec::new();
@@ -219,7 +238,17 @@ fn no_home_or_xdg_boots_with_one_warning_naming_the_variable_on_both_backends() 
             env.push(("RESTACT_ISOLATION", "process"));
         }
         let o = boot(data.path(), &env, &["HOME", "XDG_CACHE_HOME"], Duration::from_millis(200));
-        let Outcome::Served(stderr) = o else { panic!("[{isolation}] no cache directory must not stop the host") };
+        // Under process isolation the compile child's cache is the hand-off, so no cache directory refuses boot
+        // naming the variable (ADR-0164 D2); in-process the host serves with the cache off.
+        let stderr = match (isolation, o) {
+            ("process", Outcome::Exited(st, stderr)) => {
+                assert!(!st.success(), "[process] boot is refused:\n{stderr}");
+                stderr
+            }
+            ("process", Outcome::Served(stderr)) => panic!("[process] no cache directory must refuse boot:\n{stderr}"),
+            (_, Outcome::Served(stderr)) => stderr,
+            (_, Outcome::Exited(_, stderr)) => panic!("[{isolation}] no cache directory must not stop the host:\n{stderr}"),
+        };
         let lc = stderr.to_lowercase();
         let n = lc.matches("compile cache").count();
         assert!(n >= 1, "[{isolation}] boot warns that the compile cache is off:\n{stderr}");
@@ -299,9 +328,9 @@ fn the_boot_sweep_removes_a_stale_foreign_fingerprint_directory() {
 
 #[test]
 fn a_worker_process_never_sweeps() {
-    // A RESTACT_WORKER child shares the cache and must not run the boot sweep (D6: "the server
-    // process, not a worker"). It is handed a REAL request carrying the cache root and a key, so it
-    // gets past parsing and builds its executor on that root: a wrongly placed sweep would run.
+    // A RESTACT_WORKER child must not run the boot sweep (D6: "the server process, not a worker"), and
+    // holds no cache root or key at all (ADR-0180). The root is in its environment anyway, and a REAL
+    // request gets it past parsing and builds its executor: a worker that read the variable would sweep.
     use std::io::Write;
     let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
@@ -316,27 +345,34 @@ fn a_worker_process_never_sweeps() {
     let mut key = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
     // A worker only LOADS the server's page-token key (ADR-0071 A4); stand in for the server's boot.
-    let pt = data.path().join("page-token.key");
+    std::fs::create_dir_all(data.path().join("store")).unwrap();
+    let pt = data.path().join("store").join("page-token.key");
     std::fs::write(&pt, key).unwrap();
     std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Likewise the lock-stripe seed: a worker only loads what the server creates.
+    std::fs::create_dir_all(data.path().join("store/locks")).unwrap();
+    let ss = data.path().join("store/locks/stripe.key");
+    std::fs::write(&ss, key).unwrap();
+    std::fs::set_permissions(&ss, std::fs::Permissions::from_mode(0o600)).unwrap();
     let req = serde_json::json!({
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},
-        "compile_cache_root": root.to_str().unwrap(),
-        "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
+        "parent_pid": std::process::id(), "confinement": "skip",
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", data.path())
-        .env_remove("RESTACT_COMPILE_CACHE_DIR")
+        .env("RESTACT_COMPILE_CACHE_DIR", &root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn worker");
-    child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+    child.stdin.take().unwrap().write_all(&request_frame(&req.to_string())).unwrap();
     let (stdout, r1) = drain(child.stdout.take().unwrap());
     let (stderr, r2) = drain(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -348,10 +384,68 @@ fn a_worker_process_never_sweeps() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = (r1.join(), r2.join());
-    let resp: serde_json::Value = serde_json::from_str(text(&stdout).trim())
-        .unwrap_or_else(|e| panic!("the worker answered with a response, proving it ran past parsing ({e}); stderr:\n{}", text(&stderr)));
+    // stdout is one `reply` frame (type byte 3): a 4-byte length, the type, then the response.
+    let raw = stdout.lock().expect("log").clone();
+    assert!(raw.len() > 5 && raw[4] == 3, "the worker answered with a reply frame, proving it ran past parsing; stdout {:?}; stderr:\n{}", text(&stdout), text(&stderr));
+    let resp: serde_json::Value = serde_json::from_slice(&raw[5..])
+        .unwrap_or_else(|e| panic!("the reply frame holds a response ({e}); stderr:\n{}", text(&stderr)));
     assert!(resp.get("ok").is_some(), "a WireResponse: {resp}");
     assert!(entry.exists(), "a worker leaves the cache alone");
+}
+
+#[test]
+fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
+    // The real worker binary only LOADS the lock-stripe seed. With none present it must refuse
+    // (a worker that minted its own would lock different files than the server), not answer.
+    use std::io::Write;
+    let tmp = private_tempdir::private_tempdir();
+    let root = tmp.path().join("cc");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = private_tempdir::private_tempdir();
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
+    std::fs::create_dir_all(data.path().join("store")).unwrap();
+    let pt = data.path().join("store").join("page-token.key");
+    std::fs::write(&pt, key).unwrap();
+    std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let req = serde_json::json!({
+        "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
+        "scopes": [], "roles": [], "groups": [], "claims": {},
+        "parent_pid": std::process::id(), "confinement": "skip",
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
+        .env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
+        .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(WASI_CAP_ENV)
+        .env("RESTACT_DATA_DIR", data.path())
+        .env_remove("RESTACT_COMPILE_CACHE_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker");
+    child.stdin.take().unwrap().write_all(&request_frame(&req.to_string())).unwrap();
+    let (stdout, r1) = drain(child.stdout.take().unwrap());
+    let (stderr, r2) = drain(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the worker did not exit; stderr:\n{}", text(&stderr));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = (r1.join(), r2.join());
+    assert!(!status.success(), "a worker with no stripe seed must exit non-zero");
+    assert!(text(&stdout).is_empty(), "worker stdout carries only a response; got: {}", text(&stdout));
+    assert!(text(&stderr).contains("stripe.key"), "stderr must name the seed file:\n{}", text(&stderr));
+    assert!(!data.path().join("store/locks/stripe.key").exists(), "a worker never creates the seed");
 }
 
 // ------------------------------------------- review findings (restact#323): links and FIFOs

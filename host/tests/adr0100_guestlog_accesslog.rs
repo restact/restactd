@@ -225,6 +225,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -277,7 +281,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         for (k, v) in extra_qs {
             req = req.query(k, v);
@@ -462,30 +466,41 @@ fn adr0100_d6_guest_log_over_byte_cap_is_dropped_whole_with_marker() {
 #[test]
 fn adr0100_d6_guest_log_rate_bucket_caps_burst_and_rate_limits_its_own_marker() {
     let runner = require_js_runner!();
+    // The slowest refill the knob allows (1/s; 0 is invalid), so the bound below stays tight.
     let host = HostProc::start(
         &runner,
         &[
-            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "20"),
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "1"),
             ("RESTACT_GUEST_LOG_BURST", "50"),
             ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"), // keep the ceiling out of the way
         ],
     );
     assert_eq!(host.deploy_js("ratelog:t3", "action", LOG_LOOP, &[], None), 201);
 
-    // First burst: 100 lines in one invocation, burst=50 -> only 50 should land.
+    // First burst: 100 lines in one invocation, burst=50 -> 50 land, plus every whole token the
+    // bucket refilled during this invocation's own measured wall time (restact#564: under load
+    // one invocation can outlast a refill). `floor`, as in the defaults test below, so a fast
+    // box still proves the exact 50.
+    let invocation_start = Instant::now();
     assert_eq!(host.post_route("ratelog:t3", "100", None), 200);
+    let elapsed = invocation_start.elapsed();
     host.settle();
     let after_first = host.stderr_text();
     let landed_first = count_occurrences(&after_first, "[guest ratelog:t3 log");
-    assert_eq!(
-        landed_first, 50,
-        "burst=50 should admit exactly 50 of 100 logged lines in one invocation; got {landed_first}.\n\
+    let ceiling = 50 + elapsed.as_secs_f64().floor() as usize;
+    assert!(
+        (50..=ceiling).contains(&landed_first) && landed_first < 100,
+        "burst=50 should admit 50 of 100 logged lines in one invocation, plus at most one per \
+         whole second it took ({elapsed:?}): expected 50 <= landed <= {ceiling}; \
+         got {landed_first}.\n\
          (full stderr so far:\n{after_first})"
     );
+    let dropped_first = 100 - landed_first;
 
-    // Second burst, same window: the tenant bucket is already drained, so
-    // every one of these should ALSO be dropped, but the marker itself is
-    // rate-limited — still exactly one marker total across both bursts.
+    // Second burst, same window: the tenant bucket is drained (bar the odd
+    // token refilled since), so nearly all of these are ALSO dropped, but the
+    // marker itself is rate-limited — still exactly one marker total across
+    // both bursts.
     assert_eq!(host.post_route("ratelog:t3", "10", None), 200);
     host.settle();
     let after_second = host.stderr_text();
@@ -496,10 +511,11 @@ fn adr0100_d6_guest_log_rate_bucket_caps_burst_and_rate_limits_its_own_marker() 
          though both bursts overran the bucket; got {marker_count} `reason=rate` marker(s).\n\
          (full stderr:\n{after_second})"
     );
+    let marker = format!("route=ratelog:t3 n={dropped_first} reason=rate");
     assert!(
-        after_second.contains("n=50") && after_second.contains("route=ratelog:t3"),
-        "the marker should name n=50 (100 - burst 50) and route=ratelog:t3; \
-         full stderr:\n{after_second}"
+        after_second.contains(&marker),
+        "the marker should name the first burst's drops (n={dropped_first}: 100 - {landed_first} \
+         landed) for route=ratelog:t3: `{marker}`; full stderr:\n{after_second}"
     );
 
     // Negative control (ADR-0100 D6 pin (ii): "a negative control just below
@@ -512,7 +528,7 @@ fn adr0100_d6_guest_log_rate_bucket_caps_burst_and_rate_limits_its_own_marker() 
     let ctrl_host = HostProc::start(
         &runner,
         &[
-            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "20"),
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "1"),
             ("RESTACT_GUEST_LOG_BURST", "50"),
             ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"),
         ],
@@ -578,8 +594,10 @@ fn adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner() {
         &[
             ("RESTACT_JWT_SECRET", secret),
             ("RESTACT_OBJECT_BINDING", "implicit"),
-            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "3"),
-            ("RESTACT_GUEST_LOG_BURST", "3"),
+            // The slowest refill the knob allows (1/s; 0 is invalid), and a burst of 10, so a
+            // mis-keyed bucket stays visible below unless the checks take 10 s or more.
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "1"),
+            ("RESTACT_GUEST_LOG_BURST", "10"),
             ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"),
         ],
     );
@@ -612,33 +630,46 @@ fn adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner() {
         204
     );
 
-    // bob invokes alice's elevated verb, logging enough lines (5) to exceed
-    // his own burst=3 bucket — IF the limiter keys on `invoker` (bob), not
+    // bob invokes alice's elevated verb, logging enough lines (12) to exceed
+    // his own burst=10 bucket — IF the limiter keys on `invoker` (bob), not
     // `principal` (alice, after the runs_as=owner switch).
-    assert_eq!(host.post_route("elevated:t5", "5", Some(&bob)), 200);
+    let bob_start = Instant::now();
+    assert_eq!(host.post_route("elevated:t5", "12", Some(&bob)), 200);
     host.settle();
 
-    // bob's bucket should now be exhausted for this window: a SUBSEQUENT
-    // invocation of bob's OWN plain verb should be throttled to nothing.
-    assert_eq!(host.post_route("bobplain:t5", "1", Some(&bob)), 200);
+    // bob's bucket should now be exhausted: a SUBSEQUENT invocation of bob's OWN plain verb
+    // gets only what the bucket refilled since (restact#564: under load that can be a token or
+    // two, so the check is a bound over both of bob's invocations, not "nothing lands"). Every
+    // line charged to bob, across both, comes out of ONE burst=10 bucket plus at most one token
+    // per whole second measured; keyed on principal instead, bob's own bucket would still be
+    // full here and his total would be the elevated verb's 10 plus 10 more.
+    assert_eq!(host.post_route("bobplain:t5", "10", Some(&bob)), 200);
+    let bob_elapsed = bob_start.elapsed();
     host.settle();
     let stderr = host.stderr_text();
-    let bob_landed = stderr.contains("[guest bobplain:t5 log");
+    let bob_landed = count_occurrences(&stderr, "[guest elevated:t5 log")
+        + count_occurrences(&stderr, "[guest bobplain:t5 log");
+    let bob_ceiling = 10 + bob_elapsed.as_secs_f64().floor() as usize;
     assert!(
-        !bob_landed,
-        "bob's bucket should already be exhausted by the elevated verb's drops charged to HIM \
-         (the key is invoker, never principal) — his own plain-verb log line should NOT reach \
-         stderr, but it did. Full stderr:\n{stderr}"
+        (10..=bob_ceiling).contains(&bob_landed),
+        "the elevated verb's lines must be charged to bob (the key is invoker, never principal): \
+         bob's two invocations share one burst=10 bucket that starts full and refills 1/s, so \
+         10 to {bob_ceiling} lines (10 + floor({:.3}s)) land across both; got {bob_landed}. \
+         Full stderr:\n{stderr}",
+        bob_elapsed.as_secs_f64()
     );
 
-    // alice's bucket is untouched: her own plain verb still logs normally.
-    assert_eq!(host.post_route("aliceplain:t5", "1", Some(&alice)), 200);
+    // alice's bucket is untouched: her own plain verb logs a full burst. Exact whatever the
+    // timing (her bucket starts full and never holds more than 10); charged to alice instead,
+    // the elevated call would have drained it and these lines would be dropped.
+    assert_eq!(host.post_route("aliceplain:t5", "10", Some(&alice)), 200);
     host.settle();
     let stderr2 = host.stderr_text();
-    assert!(
-        stderr2.contains("[guest aliceplain:t5 log"),
-        "alice's own bucket must be untouched by bob's activity on her elevated verb; \
-         full stderr:\n{stderr2}"
+    let alice_landed = count_occurrences(&stderr2, "[guest aliceplain:t5 log");
+    assert_eq!(
+        alice_landed, 10,
+        "alice's own bucket must be untouched by bob's activity on her elevated verb, so all 10 \
+         of her lines land; got {alice_landed}. Full stderr:\n{stderr2}"
     );
 }
 
@@ -829,7 +860,7 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     // This host has RESTACT_JWT_SECRET set (needed below for the schedule +
     // sub-token sites), so auth IS configured and an anonymous mutation would
     // be refused (401) — the PUT is authenticated as alice.
-    assert_eq!(put_status, 204, "alice's authenticated PUT should succeed");
+    assert_eq!(put_status, 201, "alice's authenticated PUT should succeed");
     host.settle();
     let after = host.stderr_text();
     let new_slice = &after[before.min(after.len())..];
@@ -1276,6 +1307,45 @@ fn adr0100_fix_t_i5_respond_async_invocation_still_logs_one_access_line() {
         "the one access line for an async-accepted invocation should carry the RESPONSE the \
          caller received, status=202; full stderr:\n{stderr}"
     );
+}
+
+// An over-long Idempotency-Key is refused 400 before any run, and each refusal still emits exactly
+// one `access ` line carrying that 400 (POST arm and accessor arm).
+#[test]
+fn an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(
+        &runner,
+        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")],
+    );
+    let key256 = "k".repeat(256);
+    assert_eq!(host.deploy_js("idemcap:t", "action", LOG_PASSTHROUGH, &[], None), 201);
+    assert_eq!(host.deploy_js("idemacc/1:update", "action", LOG_PASSTHROUGH, &[], None), 201);
+
+    // POST arm.
+    let before = host.stderr_len();
+    let status = host.post_route_headers("idemcap:t", "hi", &[("Idempotency-Key", &key256)], None);
+    assert_eq!(status, 400, "an over-long key is refused");
+    host.settle();
+    let after = host.stderr_text();
+    let slice = &after[before.min(after.len())..];
+    let lines: Vec<&str> = slice.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(lines.len(), 1, "the POST-arm refusal must log exactly one access line:\n{slice}");
+    assert!(lines[0].contains("status=400"), "the line carries the 400: {}", lines[0]);
+
+    // Accessor arm.
+    let before = host.stderr_len();
+    let url = format!("{}/v1/idemacc/1", host.base);
+    let st = status_of(
+        http().put(&url).header("Content-Type", "application/json").header("Idempotency-Key", &key256).send(r#"{"v":"1"}"#),
+    );
+    assert_eq!(st, 400, "an over-long key is refused on the accessor arm");
+    host.settle();
+    let after = host.stderr_text();
+    let slice = &after[before.min(after.len())..];
+    let lines: Vec<&str> = slice.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(lines.len(), 1, "the accessor-arm refusal must log exactly one access line:\n{slice}");
+    assert!(lines[0].contains("status=400") && lines[0].contains("path=/v1/idemacc/1"), "the line carries the 400: {}", lines[0]);
 }
 
 // ── T-M1 (Minor 1) — the conflated reason: a size-drop and several ─────────

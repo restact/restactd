@@ -32,7 +32,7 @@ behind a proxy that forwards a username, a user can register `agent:w1:helper` a
 that agent. They then own what the agent owns, pass its `sub:` grants, and look like the agent to
 every verb and screen that classifies by prefix.
 
-Two reservations exist today in `reserved_subject_refused` (`host/src/lib.rs`), on every ordinary
+Two reservations exist today in `reserved_subject_refused` (`host/src/edge_auth.rs`), on every ordinary
 path: the exact subject `anonymous` (restact#276), and the prefix `client:` while the host advertises
 `delegated-client-actors` (ADR-0109 D8). Neither is configurable. ADR-0026 recorded the shared
 namespace as a known trade-off, left to a deployment rule ("one identity source per subject
@@ -247,7 +247,7 @@ item 3).
 
 ## Consequences
 
-- `host/src/lib.rs`: `reserve_subject` takes the mechanism and the rules; `reserved_subject_refused`
+- `host/src/edge_auth.rs`: `reserve_subject` takes the mechanism and the rules; `reserved_subject_refused`
   becomes a classifier returning the refusal class. `AppState` holds the parsed rules. `serve()` parses
   both variables and merges the builder's entries; a parse error is boot-fatal. `HostBuilder` gains
   `reserve_subject_prefix`. The parsers live in `auth.rs` next to `TrustedHeaders`, as pure functions.
@@ -302,7 +302,7 @@ This ADR deliberately has no per-prefix exception for an external source.
 
 ## Test plan
 
-New unit file `host/src/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. Its helpers come
+New unit file `host/src/tests/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. Its helpers come
 from `sec_principal_tests.rs` (the `Cfg { oidc: Option<String> }` with `build`, `stock`,
 `trusted_x_user`, `assert_probe_refused`, `assert_probe_served`, and `OidcKey`, a runtime ES256 key
 with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` gains

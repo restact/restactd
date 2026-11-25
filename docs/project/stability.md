@@ -6,7 +6,7 @@ restactd is pre-1.0. This page says which parts you can build on and which can s
 
 ### Compiled verbs
 
-The WIT package `rest-act:plugin@0.1.0` freezes at outside adoption: the first public release, or earlier if the maintainer declares it. From then on an existing declaration is never removed or changed. A new capability arrives as an addition in the same package, and the host binds the superset of every world, so a verb compiled today keeps linking on a later host. The guarantee runs one way. A verb that imports a newer interface will not link on an older host, so check the feature token first. The rules are on the [WIT interfaces](../reference/wit.md#stability) page.
+The WIT package `rest-act:plugin@0.1.0` freezes at outside adoption: the first release that is not a release candidate (a tag with no `-rc`), or earlier if a maintainer declares it. A public release candidate does not freeze it, and its release notes say the interface may still change. From the freeze on, an existing declaration is never removed or changed. A new capability arrives as an addition in the same package, and the host binds the superset of every world, so a verb compiled today keeps linking on a later host. The guarantee runs one way. A verb that imports a newer interface will not link on an older host, so check the feature token first. The rules are on the [WIT interfaces](../reference/wit.md#stability) page.
 
 ### Discovery
 
@@ -19,13 +19,13 @@ An optional behaviour is advertised as a token in `service.features`, and a new 
 - The Rust embedding API that [Embed restactd in a Rust app](../building-applications.md) describes.
 - Environment variable names and defaults in [Configuration](../configuration.md).
 
-The core (the addressing grammar, the function and action methods, the data plane, problem documents and discovery) follows the draft specification and is checked by the [conformance suite](../reference/conformance.md). The draft itself is not an adopted standard and can change.
+The core (the addressing grammar, the function and action methods, the data plane, problem documents and discovery) follows the draft specification and is checked by the [conformance suite](../reference/conformance.md), which lists [what it covers and what it does not](../reference/conformance.md#what-the-suite-covers). Each release's notes record the [protocol revision, WIT digest and conformance version](releasing.md#the-compatibility-baseline) it ships. The draft itself is not an adopted standard and can change.
 
 ## Stored data and upgrades
 
 ### Filesystem store
 
-The data directory holds a `format.json` file naming the layout, currently `restact-fsstore/1`. A host refuses to open a directory whose stamp names another format or cannot be parsed. A directory with data but no stamp is adopted and stamped on first open.
+The store directory, `<data-dir>/store/`, holds a `format.json` file naming the layout, currently `restact-fsstore/2`. A host refuses to open a store whose stamp names another format or cannot be parsed, and refuses a data directory that holds the older layout's files at its top level. Nothing migrates a data directory between layouts. A store directory with data but no stamp is adopted and stamped on first open.
 
 ### PostgreSQL
 

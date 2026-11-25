@@ -10,8 +10,10 @@
 #     artifact skips it silently);
 #   - the compile cache is live under /home/nonroot/.cache/restactd (HOME resolves, is writable);
 #   - a JavaScript verb and a Python verb deploy and invoke in-process AND under
-#     RESTACT_ISOLATION=process (the worker re-exec);
-#   - `docker exec <c> restactd token mint` works, and its token is accepted by the server.
+#     RESTACT_ISOLATION=process (the worker re-exec), whose boot line shows the workers confined;
+#   - `docker exec <c> restactd token mint` works, and its token is accepted by the server;
+#   - the published run line (README "Run with Docker"): RESTACT_ALLOW_UNAUTHENTICATED_BIND=1, a named volume, a loopback
+#     publish and no JWT secret boots healthy, and a JavaScript function deploys and is called with plain curl.
 #
 # Release mode (the release image of release/image.Dockerfile, restact#485):
 #   image-boot-smoke.sh --release slim|full --version V --commit C --js-sha H --py-sha H IMAGE
@@ -83,8 +85,11 @@ start() {
     docker volume rm "$vol" >/dev/null 2>&1 || { echo "cannot remove stale volume $vol" >&2; exit 2; }
   fi
   if [[ " ${VOLS[*]:-} " != *" $vol "* ]]; then docker volume create "$vol" >/dev/null; VOLS+=("$vol"); fi
+  local -a envs=(-e RESTACT_JWT_SECRET="$SECRET" ${EX[@]+"${EX[@]}"})
+  # The published line carries no secret and no example content, only the flag that lets it bind.
+  [ -z "${PUBLISHED:-}" ] || envs=(-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1)
   docker run -d --name "$name" -p "127.0.0.1:$PORT:8080" -v "$vol:/data" \
-    -e RESTACT_JWT_SECRET="$SECRET" ${EX[@]+"${EX[@]}"} "$@" "$IMAGE" >/dev/null
+    "${envs[@]}" "$@" "$IMAGE" >/dev/null
 }
 # wait_healthy NAME: the HEALTHCHECK itself must report healthy, not only /healthz answer.
 wait_healthy() {
@@ -169,6 +174,12 @@ L="$(logs "$C2")"
 # The intercept: this run really is the worker-process backend, and the first was not.
 if printf '%s' "$L" | grep -q 'isolation: per-request worker process'; then ok "[process] the host booted with the worker-process executor"
 else bad "[process] no 'isolation: per-request worker process' line, so this run did not exercise the worker backend"; fi
+# A healthy boot alone does not show the workers are confined: the default must log the enforced plan, not a downgrade.
+if printf '%s' "$L" | grep -Eq 'worker confinement: landlock abi [0-9]+.*seccomp socket filter.*\(RESTACT_WORKER_CONFINEMENT=required\)'; then
+  ok "[process] the boot line says the workers are confined (Landlock and the socket filter, required)"
+else bad "[process] no enforced 'worker confinement: landlock abi ...' boot line: $(printf '%s' "$L" | grep -i 'worker confinement' | head -2 | tr '\n' '|')"; fi
+printf '%s' "$L" | grep -q 'warning: worker confinement' && bad "[process] the log has a worker confinement warning: $(printf '%s' "$L" | grep 'warning: worker confinement' | head -1)" \
+  || ok "[process] no worker confinement warning"
 printf '%s' "$L" | grep -q 'compile cache: /home/nonroot/.cache/restactd' && ok "[process] compile cache is live under /home/nonroot/.cache/restactd" \
   || bad "[process] no 'compile cache: /home/nonroot/.cache/restactd' line"
 printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[process] the log has a 'compile cache disabled' warning" || ok "[process] no 'compile cache disabled' warning"
@@ -176,6 +187,18 @@ exercise process "$C2"
 # A worker re-exec during invoke can warn about the cache only after boot: read the log again.
 L="$(logs "$C2")"
 printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[process] the log has a 'compile cache disabled' warning after invoke" || ok "[process] no 'compile cache disabled' warning after invoke"
+
+# ---- run 3: the published run line, no secret ---------------------------------------------------
+docker rm -f "$C2" >/dev/null 2>&1
+CP="$TAG-pub"
+PUBLISHED=1 start "$CP" "$TAG-pubv"
+if wait_healthy "$CP"; then ok "[published] the README run line (no JWT secret) reaches healthy"
+else bad "[published] the README run line never became healthy"; logs "$CP" | tail -15; fi
+c="$(code -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "js:"+i; }' "$B/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript")"
+[ "$c" = 201 ] && ok "[published] an anonymous JavaScript deploy answers 201" || bad "[published] an anonymous deploy answered $c, want 201"
+body="$(curl -s "$B/v1/greeter:hello?input=Ada")"
+case "$body" in *js:Ada*) ok "[published] the deployed function is called with plain curl" ;; *) bad "[published] the call returned: $(printf '%s' "$body" | head -c 200)" ;; esac
+docker rm -f "$CP" >/dev/null 2>&1
 
 # ---- release mode: the version line, and the database url on the slim/full asymmetry ---------------
 if [ -n "$RELEASE" ]; then

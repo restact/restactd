@@ -63,6 +63,10 @@ pub(super) fn run() -> Result<Done, Failure> {
             _ => fail(1, format!("cannot open the store: {e}")),
         }
     })?;
+    // An audit over an empty registry would report declarations as absent, so a failed deployment list ends it.
+    if exec.restore_refusal().is_some() {
+        return Err(fail(1, "the audit could not read the store: the deployments could not be listed".to_string()));
+    }
     // Natives are part of the precedence audit (ADR-0118 D8).
     crate::configure_host().apply(&exec);
     // What this host's startup would write, from the same environment and files the server reads.

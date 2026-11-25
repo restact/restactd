@@ -8,6 +8,14 @@ summary: >-
 ---
 # ADR-0024 — JavaScript scripting tier: embed-and-interpret, not compile
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+
+Amended by [ADR-0167](0167-js-runner-tick-cap-from-the-embedder.md): an embedder without wasm fuel can lower the tick cap in sub-decision 4 through one WASI environment value.
+
+Amended by [ADR-0171](0171-js-runner-per-call-heap-cap.md): the runner frame gains an options flag (bit `0x80` of the mode byte) that adds a per-call heap cap, which can only lower the 24 MiB heap.
+
+Amended by [ADR-0179](0179-js-heap-exhaustion-is-memory-limit.md): a script that exhausts the heap answers `memory-limit` (`507`) instead of `script-error`.
+
 ## Context
 
 [ADR-0010](0010-language-agnostic-via-mime.md) reserved the language-agnostic story: the upload
@@ -109,10 +117,12 @@ script** — never compiling user source on the host.
    builtins (the Promise constructor, thenable lookup, `using` disposal) catch the abort without
    honouring its uncatchable flag and let the script resume. The handler therefore carries a
    backstop: once it has been called a handful of times after the trip, it traps the instance, and
-   restactd answers that trap with `500`. The bound covers script loops, not every builtin: one
-   that loops natively without polling (`copyWithin`, `reverse` or `splice` over a huge array-like)
-   never reaches the handler. A host that meters no fuel (for example a jco host) therefore keeps
-   its own wall-clock bound; this one stops ordinary runaway loops cleanly before that. The
+   restactd answers that trap with `500`. Every handler call also reads the monotonic clock and
+   discards the value, so a host with no fuel or epochs can end a runaway script by trapping in its
+   clock import at a deadline. The bound covers script loops, not every builtin: one that loops
+   natively without polling (`copyWithin`, `reverse` or `splice` over a huge array-like, or a string
+   search) never reaches the handler. A host that meters no fuel (for example a jco host) therefore keeps
+   its own wall-clock bound (ADR-0182 now makes the runner's native builtins poll the handler too; only its listed residuals still need that bound); this one stops ordinary runaway loops cleanly before that. The
    cap sits above the host's per-verb fuel ceiling: `MIN_FUEL_PER_TICK`, the fuel one tick costs on
    the cheapest measured workload halved, times the cap is at least `DEFAULT_MAX_VERB_FUEL`, and a
    host unit test pins that product. At the default ceiling the fuel and wall limits therefore

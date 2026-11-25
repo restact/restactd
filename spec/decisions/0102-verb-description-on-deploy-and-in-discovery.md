@@ -106,7 +106,7 @@ One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb decla
 - Zero client change on either model-facing surface: the bridge and the facet already pass the member through.
 - A deployer that omits the parameter sees byte-identical discovery.
 
-**Tests.** (Test labels T6 = persistence of a record written before the field existed, T7 = the facet's `list_verbs` carrying the description.) The lifecycle, persistence, bound, absence and facet cases are in `host/src/http_tests.rs`; a `discovery.rs` test asserts every conditional descriptor key is declared in `$defs.verb.properties`.
+**Tests.** (Test labels T6 = persistence of a record written before the field existed, T7 = the facet's `list_verbs` carrying the description.) The lifecycle, persistence, bound, absence and facet cases are in `host/src/tests/http_tests.rs`; a `discovery.rs` test asserts every conditional descriptor key is declared in `$defs.verb.properties`.
 
 ## Amendment 2026-11-02: route length (restactd#862)
 

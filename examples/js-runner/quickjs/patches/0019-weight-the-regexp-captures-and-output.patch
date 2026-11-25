@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Thu, 19 Nov 2026 12:00:00 -0600
+Subject: [PATCH] Weight the captures and the output loop of a regexp replace
+
+A regexp result with many captures was charged as if it had none. Exec
+charged 8 units a match and the loops that read a result's captures
+(replace builds its substitution array from them, split appends them to
+its output) charged nothing. A custom exec sets the length of its
+result, so those loops are as long as a script wants: 1.9 billion
+fuel between two clock reads at a length of one million. An ordinary
+regexp with 10 groups put 16M between reads, one with 10 named groups
+and a function replacer 13M, one with 40 groups and a function replacer
+33M, and a function replacer alone 9.8M.
+
+Exec now charges 3 units for each capture beyond the first (about 1,200
+fuel to build and release one) and 6 more for a named capture (its atom
+and its property of groups, about 2,500). With the d flag a capture also
+builds its [start, end] array, 6 more units, and a named one its
+property of indices.groups, 10 more. The capture loops of replace and
+split poll every 32 captures at 3 units each and debit the rest. The
+output loop of a global replace keeps its weight of 8 units a result
+(the substitution array it makes and releases, the copy, and for a
+function replacer the call), now under the name JS_POLL_REPLACE_UNITS
+for what it covers. The results are released once the output is built,
+as before (a WeakRef to one can tell when), but before the tail of the
+source is copied, which lowers peak memory, and polled every 32 at 4
+units each, not in one run that no poll covered. That release is
+weighted per result, not per capture, so a result with many
+participating captures is released under-charged.
+
+The longest stretch of the cases measured, from a plain replace to 40
+groups with a function replacer and 30,000 captures from a custom exec,
+is 9.0M fuel; an exec loop with the d flag stays under 7M. Results are
+unchanged.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 31 +++++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index b5b901b..501b781 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8809,6 +8809,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
+ #define JS_POLL_CANDIDATE_UNITS    1 /* string search by first character: a position where it matches and the rest is compared */
+ #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
++#define JS_POLL_REPLACE_UNITS      8 /* global replace: one result of the loop that builds the output, its release apart (a function replacer is the dearest) */
++#define JS_POLL_CAPTURE_UNITS      3 /* one capture of a regexp result: built by exec (about 1,200 fuel), then read and stored by replace or split (600 to 2,000) */
++#define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
++#define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
++#define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
++#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built */
+ #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
+ #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
+ #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
+@@ -51128,7 +51134,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+     }
+     if (rc == 1) {
+         /* the result and its captures, built for each match */
+-        if (js_poll_small(ctx, JS_POLL_CALL_UNITS))
++        if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (capture_count - 1) * JS_POLL_CAPTURE_UNITS +
++                          ((re_flags & LRE_FLAG_INDICES) ? capture_count * JS_POLL_INDICES_UNITS : 0)))
+             goto fail;
+     }
+     if (rc != 1) {
+@@ -51199,6 +51206,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                     group_name = JS_NewAtom(ctx, group_name_ptr);
+                     if (group_name == JS_ATOM_NULL)
+                         goto fail;
++                    js_interrupt_debit_small(ctx, JS_POLL_NAMED_UNITS +
++                                             ((re_flags & LRE_FLAG_INDICES) ? JS_POLL_NAMED_INDICES_UNITS : 0));
+                 }
+                 group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
+             }
+@@ -51851,7 +51860,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+         JSValue result;
+         /* the results are as many as the matches; a replacement with no token charges nothing of its own */
+         if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
+-            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_MATCH_UNITS))
++            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_REPLACE_UNITS))
+             goto exception;
+         result = results->arr[j];
+         if (js_get_length32(ctx, &nCaptures, result) < 0)
+@@ -51877,6 +51886,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+             goto exception;
+         for(n = 1; n < nCaptures; n++) {
+             JSValue capN;
++            /* a custom exec sets the length of its result, so the loop is as long as the script wants */
++            if ((n & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
++                js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_CAPTURE_UNITS))
++                goto exception;
+             capN = JS_GetPropertyInt64(ctx, result, n);
+             if (JS_IsException(capN))
+                 goto exception;
+@@ -51889,6 +51902,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+                                             JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                 goto exception;
+         }
++        js_interrupt_debit_small(ctx, ((n - 1) & (JS_POLL_GENERIC_CHUNK - 1)) * JS_POLL_CAPTURE_UNITS); /* since the last poll */
+         JS_FreeValue(ctx, namedCaptures);
+         namedCaptures = JS_GetProperty(ctx, result, JS_ATOM_groups);
+         if (JS_IsException(namedCaptures))
+@@ -51933,6 +51947,14 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
+         }
+     }
++    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released at a weight per result, not per capture */
++    for(j = 0; results->len > 0; j++) {
++        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
++            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))
++            goto exception;
++        JS_FreeValue(ctx, results->arr[--results->len]); /* from the end, as value_buffer_free does */
++    }
++    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_RELEASE_UNITS);
+     string_buffer_concat(b, sp, nextSourcePosition, sp->len);
+     res = string_buffer_end(b);
+     goto done1;
+@@ -52105,6 +52127,10 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+                 if (js_get_length64(ctx, &numberOfCaptures, z))
+                     goto exception;
+                 for(i = 1; i < numberOfCaptures; i++) {
++                    /* a custom exec sets the length of its result, so the loop is as long as the script wants */
++                    if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
++                        js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_CAPTURE_UNITS))
++                        goto exception;
+                     sub = JS_GetPropertyInt64(ctx, z, i);
+                     if (JS_IsException(sub))
+                         goto exception;
+@@ -52118,6 +52144,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+                     if (lengthA == lim)
+                         goto done;
+                 }
++                js_interrupt_debit_small(ctx, ((i - 1) & (JS_POLL_GENERIC_CHUNK - 1)) * JS_POLL_CAPTURE_UNITS); /* since the last poll */
+                 q = p;
+             }
+         }
+-- 
+2.56.0
+

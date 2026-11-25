@@ -34,6 +34,8 @@ access method=GET path=/v1/demo:run subject=alice status=405
 
 The access log is the complete per-route record. Metric route labels fold into an overflow series when a host has very many distinct routes, and the access line does not.
 
+When the connection cap is full, the host logs `warning: connection cap reached (RESTACT_MAX_CONNECTIONS=N): refused M connection(s) since the last report, K open` on the `restact.connections` target: the first refusal at once, then at most one line every 10 seconds. It names no client address. Header timeouts, send stalls and client resets log at debug on the same target.
+
 Values that callers control (paths, subjects, error text from a verb) are escaped before they are logged, so one request cannot forge a second log line. Verb `log` output is rate-limited per tenant and in total (`RESTACT_GUEST_LOG_RATE_PER_SEC`, `RESTACT_GUEST_LOG_BURST`, `RESTACT_GUEST_LOG_CEILING_PER_SEC`).
 
 ## Health and readiness
@@ -43,10 +45,12 @@ curl -i localhost:8080/healthz    # 200 ok
 curl -i localhost:8080/readyz     # 200 ready
 ```
 
-- `/healthz` answers `200` with `ok` as long as the process is serving HTTP. It checks nothing else. Use it as the liveness probe.
+- `/healthz` answers `200` with `ok` as long as the process is serving HTTP. It checks nothing else. Use it as the liveness probe, through the probe listener when you have one (below).
 - `/readyz` answers `200` with `ready` when the backing store responds. On PostgreSQL it runs `SELECT 1`; if the database is unreachable it answers `503` and logs a warning. Memory and filesystem stores are always ready. Use it as the readiness probe so a node that lost its database is taken out of rotation.
 
-Both are exempt from the `RESTACT_ALLOWED_HOSTS` check, so a probe that addresses the container by IP works. The Docker image's built-in `HEALTHCHECK` uses `/healthz`.
+Both are exempt from the `RESTACT_ALLOWED_HOSTS` check, so a probe that addresses the container by IP works. The Docker image's built-in `HEALTHCHECK` runs `restactd healthcheck`, which requests `/healthz` on the probe listener.
+
+`RESTACT_PROBE_BIND` (a loopback address and port, `127.0.0.1:8081` in the image, off by default) starts a second listener that serves only `/healthz` and `/readyz`. It has its own small connection limit and short deadlines and is outside `RESTACT_MAX_CONNECTIONS`, so liveness stays green while the main port is full. Readiness belongs on the main port: a node at its cap should fail it and shed load. The probe listener shows that the process answers, not that the main port is accepting. See [Production checklist](production.md#monitoring).
 
 ## OpenTelemetry
 
@@ -121,8 +125,30 @@ Metrics are exported on the same endpoint settings. None of them carries a subje
 | `restact.llm.calls`, `.tokens` | Calls to configured model connectors. |
 | `restact.auth.decisions`, `restact.policy.decisions` | Authentication and authorization outcomes, including denials. |
 | `restact.guest.log.dropped` | Verb log lines dropped by the rate limiter. |
+| `restact.store.blob.reclaimed`, `.reclaimed_bytes` | Binary values freed because nothing references them any more, by backend and by what found them (`overwrite`, `release`, `boot`, `checkpoint`, `pin-expiry`). PostgreSQL frees a blob on an overwrite or delete in a database trigger, which is not counted. Under `RESTACT_ISOLATION=process` a reclaim that happens inside a worker is not counted either, because workers build no exporter; the parent's release after it reaps the worker is counted. |
 
 The three instruments that carry a verb route label stop adding new label sets after 500; further sets fold into one point with `otel.metric.overflow=true`. Use the access log for per-route accounting on a host with many routes.
+
+## Webhook deliveries
+
+A host that verifies webhook deliveries ([Receive signed webhooks](../guides/webhooks.md)) writes one `warn` line for each refusal on the `restact.webhook.audit` log target, and counts every delivery. No line carries the signature, the key, the key's length or the content, and the route is escaped like any other caller-controlled value.
+
+```text
+webhook-audit: reason=mismatch scheme=github route=github/acme:recv
+webhook-audit: reason=guard-full scheme=github route=github/acme:recv scope=owner
+webhook-audit: outcome=unknown scheme=github route=github/acme:recv
+```
+
+A refusal carries one `reason` from a closed set: `too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp`, `mismatch`, `not-bound`, `secret-denied`, `secret-unavailable`, `key-too-short`, `owner-changed`, `replay`, `in-flight`, `guard-full`, `quota` and `rate-limited`. `guard-full` adds `scope=owner` or `scope=host` when the replay guard is full; with no `scope` it is the node's claim capacity, a transient refusal that carries `Retry-After: 1`. `replay` and `in-flight` are a delivery that lost its start to a claim held by an earlier delivery, possibly on another node. `rate-limited` is a mismatch the host did not recheck against the backend, or a second key load for one owner, both withheld to protect the secrets backend. The [troubleshooting page](troubleshooting.md#webhook-deliveries-fail) maps each reason to a fix.
+
+A delivery the blocking-read limiter refuses (`503` or `429`, before its signature check) writes no line and is not counted in `restact.webhook.deliveries`; the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) and tracing show it when enabled. A delivery that ran has no reason. Its line carries an `outcome` instead. `outcome=released` is a verb that failed, answered `400` or more, or was refused by the host after the signature check, and the claim is freed so a resend runs again. `outcome=unknown` means the worker was lost, or a store fault hit at the commit, after the verb may have committed. The host keeps the claim, so a resend is answered as a replay and the verb is not run twice. An accepted delivery writes no line.
+
+Lines for the reasons any sender can trigger without a valid signature (`too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp` and `future-timestamp`) are limited to 20 per 60 seconds for each reason. The rest are written as they happen. When an owner's share of the replay guard reaches 80%, the host writes `webhook-audit: reason=guard-near-full owner=<tag> count=N cap=N`, once for each time it crosses, where the tag is the first four bytes, in hex, of an opaque owner tag. A holder that finds its claim gone writes `webhook-audit: reason=claim-lost op=accept` or `op=release`.
+
+| Instrument | Use it to watch |
+|---|---|
+| `restact.webhook.deliveries` | Every delivery except one the blocking-read limiter refused, with the labels `scheme`, `outcome` (`accepted`, `refused`, `released` or `unknown`) and `reason` (`none` when there is no refusal). It has no route label, so its size stays fixed. |
+| `restact.webhook.audit.dropped` | Audit lines the rate limit withheld, by `reason`. A climbing value means someone is sending unsigned or malformed requests faster than the log shows. |
 
 ## Metering signals
 
@@ -132,18 +158,20 @@ Each invocation is metered for fuel (compute), wall-clock time, memory and call 
 |---|---|---|
 | Per-verb fuel exhausted | `429` | `cpu-budget` |
 | Per-tenant call, fuel or storage quota exhausted | `429` | `quota` |
-| Wall-clock deadline | `408` | `timeout` |
+| Wall-clock deadline | `504` | `timeout` |
 | Memory limit | `507` | `memory-limit` |
 | Composition depth, fan-out or cycle | `508` | `composition-cycle` |
 
-Count `429` and `507` responses in your proxy or from the access log to see which tenants hit limits; the `restact_code` is in the response body, not in the access line. See [Troubleshooting](troubleshooting.md#budget-exhaustion) for what each means and how to raise it.
+Count `429`, `504` and `507` responses in your proxy or from the access log to see which tenants hit limits; the `restact_code` is in the response body, not in the access line. See [Troubleshooting](troubleshooting.md#budget-exhaustion) for what each means and how to raise it.
 
 ## What to alert on
 
 - `/readyz` failing for more than a few probe intervals.
-- A rising rate of `5xx`, and of `429` with `restact_code: quota`.
+- The `connection cap reached` warning repeating: the node is at `RESTACT_MAX_CONNECTIONS`, from load, slow clients or a flood.
+- A rising rate of `5xx` (a verb that runs past its wall-clock limit counts here, as a `504`), and of `429` with `restact_code: quota`.
 - `restact.events.dropped` above zero, and `restact.guest.log.dropped` climbing.
 - `restact.store.op.duration` and `restact.worker.spawn.duration` p99.
+- `restact.webhook.deliveries` with `outcome=unknown`, which marks a delivery the host could not prove committed, and a `webhook-audit: reason=guard-near-full` line, which comes before an owner's routes start answering `503`.
 - On PostgreSQL, the log line `restact.pg.quota read_failed fail_open=true`: quota enforcement is degraded while the database errors.
 
 ## Related

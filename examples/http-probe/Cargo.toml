@@ -1,0 +1,27 @@
+[package]
+name = "http-probe"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+serde_json = "=1.0.154"
+
+# Off here: the conformance fixture must not import the gated interfaces. `http-probe-gated` turns it on.
+[features]
+gated = []
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.component]
+package = "rest-act:http-probe"
+
+[package.metadata.component.target]
+path = "../../wit"
+world = "plugin-object-compose-event-http-handler"
+
+[workspace]

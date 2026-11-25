@@ -20,7 +20,7 @@ Configuration is by environment variable (all optional):
 
 | Var | Effect |
 |---|---|
-| `RESTACT_DATA_DIR` | Durable filesystem store (content-addressed blobs + `deployments.json` + per-object `state/`). Absent → in-memory, ephemeral. |
+| `RESTACT_DATA_DIR` | Durable filesystem store (content-addressed blobs + `deployments.json` + per-object `state/`, all under `<data-dir>/store/`). Absent → in-memory, ephemeral. |
 | `RESTACT_JWT_SECRET` | Enable HS256 bearer auth. Absent → anonymous-only. |
 | `RESTACT_TRUSTED_IDENTITY_HEADER` (+ `_ROLES_HEADER` / `_SCOPES_HEADER`) | Trust a perimeter proxy's forwarded-identity header as the principal, consulted **before** the bearer path ([ADR-0026], Phase 1 — no signature). **Only safe when restact is reachable *only* via that proxy and it strips client-supplied copies.** Absent → off. |
 | `RESTACT_ISOLATION=process` | Run each invocation in an isolated worker subprocess ([ADR-0019]); requires `RESTACT_DATA_DIR`. |
@@ -38,7 +38,7 @@ Configuration is by environment variable (all optional):
 | `main.rs` | HTTP layer: routing/dispatch (`handle_v1`), discovery, the verb-property management plane, async operations, RFC 9457 error mapping, static-site + in-repo doc serving, verb bootstrap. |
 | `wasm_exec.rs` | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory limits, composition, the gated `object` data capability (`get`/`set`/`get-at`, deadlock-safe), and data-property enforcement (`prop_read`/`prop_write_check`). The **JavaScript tier** ([ADR-0024]) registers a shared QuickJS runner: a `text/javascript` verb's stored source is framed with the request input and *interpreted* under the same limits/capabilities (no per-upload compilation). |
 | `registry.rs` | Verb resolution — keyed on `(object-path-pattern, verb)` with an ancestor walk; `Binding` Entity/Collection/Unbound. A `DeployedVerb` carries the component `hash` (for a `text/javascript` verb, the shared runner + a `source_sha256` for the stored script, [ADR-0024]), `imports`, `allowed_calls`, `PropertyDef` declarations + capability grants; `resolve_property` (declaration + owner + def-path) backs the data plane and `get-at`. |
-| `store.rs` | The `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (blobs, deployment records, per-object attribute state incl. `@shared/` keys). |
+| `store.rs` | The `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (under `<data-dir>/store/`: blobs, deployment records, per-object attribute state incl. `@shared/` keys). |
 | `policy.rs` | Authorization: the MOO `public`/`owner` verb policy + canonical subject matchers (`role:`/`scope:`/`claim:`…) for per-property ACLs. |
 | `auth.rs` | HS256 bearer-JWT verification → `Principal`. |
 | `quota.rs` | Per-tenant quotas (fuel + invocation count). |

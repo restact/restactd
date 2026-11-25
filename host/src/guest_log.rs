@@ -18,17 +18,18 @@
 //!
 //! **Mechanism, in the ADR's own order.** (1) The byte cap is checked on the
 //! WHOLE escaped stderr line — `[guest <pattern> log <level>] <message>`,
-//! prefix included, not just the message (fix round, R6: the docs row says
-//! "per-line cap" and this makes it mean that) — measured by the caller
+//! prefix included, not just the message (the docs row says "per-line cap"
+//! and this makes it mean that) — measured by the caller
 //! (`wasm_exec.rs`, which builds the full line before this module is ever
 //! consulted for it). (2) A process-wide ceiling token bucket binds first.
-//! (3) Inside it, one per-tenant token bucket, keyed on the invoker's label —
-//! never the (possibly `runs_as_owner`-switched) principal; the caller passes
-//! whichever key it wants, and `wasm_exec.rs` passes `invoker.label()`. There
+//! (3) Inside it, one per-tenant token bucket, keyed on the tree's billing account
+//! (the invoker's label, or the owner's webhook account for a delivery, ADR-0161
+//! D20) — never the (possibly `runs_as_owner`-switched) principal; the caller
+//! passes whichever key it wants, and `wasm_exec.rs` passes the account's key. There
 //! is deliberately no third, per-route bucket (ADR-0100 D6 point 5) —
 //! attribution rides on the drop marker instead.
 //!
-//! **The marker's key is `(tenant, route, reason)`** (fix round, R1/Minor 1):
+//! **The marker's key is `(tenant, route, reason)`:**
 //! `route` is the HOST-MINTED DEPLOYED ROUTE PATTERN (`wasm_exec.rs` resolves
 //! it via `Registry::resolve_def`), never the caller's concrete route — a
 //! caller cannot buy a fresh, unmetered marker by inventing a new object id.
@@ -86,7 +87,7 @@
 //!
 //! **Residual, documented not fixed (ADR-0100 D6 residual (d)):** a worker
 //! child killed on its wall-clock deadline (`RESTACT_ISOLATION=process`)
-//! flushes nothing — the parent's `408` is the only signal for that
+//! flushes nothing — the parent's `504` is the only signal for that
 //! invocation.
 
 use std::collections::HashMap;
@@ -231,13 +232,13 @@ impl GuestLogLimiter {
         }
     }
 
-    /// Admit or drop ONE already-escaped guest-log LINE (fix round, R6: the
-    /// whole `[guest <pattern> log <level>] <message>` line, not just the
-    /// message — the caller, `wasm_exec.rs`, builds it before calling this).
-    /// `tenant` is the key the caller chooses (`wasm_exec.rs` passes
-    /// `invoker.label()` — see ADR-0100 D6 on why it must never be
+    /// Admit or drop ONE already-escaped guest-log LINE (the whole
+    /// `[guest <pattern> log <level>] <message>` line, not just the message —
+    /// the caller, `wasm_exec.rs`, builds it before calling this).
+    /// `tenant` is the key the caller chooses (`wasm_exec.rs` passes the tree's
+    /// billing account key — see ADR-0100 D6 on why it must never be
     /// `principal`); `route` is the current frame's HOST-MINTED DEPLOYED
-    /// ROUTE PATTERN (fix round R1/B2 — never the caller's concrete route),
+    /// ROUTE PATTERN (never the caller's concrete route),
     /// used only for drop attribution. Order: byte cap, then the process
     /// ceiling, then the per-tenant bucket — matching the ADR's own
     /// enumerated mechanism order.
@@ -263,6 +264,12 @@ impl GuestLogLimiter {
             self.record_drop(tenant, route, "rate");
             GuestLogAdmit::Dropped
         }
+    }
+
+    /// Test seam: the keys that hold a per-tenant bucket.
+    #[cfg(test)]
+    pub(crate) fn bucket_keys(&self) -> Vec<String> {
+        self.tenant_buckets.lock_safe().keys().cloned().collect()
     }
 
     /// Fix round 2, R10/I2': if this key's CURRENTLY OPEN window has

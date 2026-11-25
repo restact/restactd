@@ -19,7 +19,12 @@ fn host_child() {
     if std::env::var("EMBED_LOCK_CHILD").as_deref() != Ok("1") {
         return;
     }
-    restactd::run(HostBuilder::new()).expect("host run");
+    // The mapping the docs give an embedder: the library already logged the refusal, so the
+    // child prints nothing more and exits 1.
+    if let Err(e) = restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd"))) {
+        let _code: std::process::ExitCode = e.into();
+        std::process::exit(1);
+    }
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;

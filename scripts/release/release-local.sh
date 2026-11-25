@@ -7,7 +7,8 @@
 # The per-target build is scripts/release/build-target.sh (binaries, the four tarballs, the smoke), the same script the
 # release workflow's build legs run. Then the verify stage runs the scripts the workflow's verify job runs: checksums.sh
 # (the exact asset set, written as checksums.txt; Linux x86_64 only, the one target a local run can complete),
-# notes.sh (the release notes render) and update-restact-pins.sh --checksums-file, the pins parse (only when all three targets are present, which a local run never has).
+# check-calibrated-pair.sh --warn (the wasm-runner pair against the calibration), the third-party notices (make check-notices first,
+# before anything builds; make notices-verify after packing on Linux, or the graph check on a Mac), notes.sh (the release notes render) and update-restact-pins.sh --checksums-file, the pins parse (only when all three targets are present, which a local run never has).
 #   Linux x86_64:  binaries are built in the pinned manylinux_2_28 container (needs Docker) and every ELF is
 #                  checked against the glibc 2.28 floor. Runners and fixtures come from Docker builds too.
 #   Linux aarch64: binaries are built natively in the aarch64 manylinux_2_28 container (no emulation, no cross build) with the
@@ -15,8 +16,8 @@
 #                  name them as on macOS: RUNNERS_TARBALL or RUNNERS_DIR, and FIXTURES_DIR.
 #   macOS:         binaries are built natively (`cargo build --profile dist`), no Docker. Fixtures build natively
 #                  too when cargo-component is installed. Runners are built on Linux only, so name them: RUNNERS_TARBALL=<restactd-runners-v*.tar.gz> (or RUNNERS_DIR=<dir
-#                  with js_runner.wasm py_runner.wasm SHA256SUMS>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
-#                  netizen.wasm counter.js> skips the fixture build, e.g. unpacked from a Linux build's conformance tarball.
+#                  with js_runner.wasm py_runner.wasm SHA256SUMS wasm-runner/>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
+#                  netizen.wasm http_probe.wasm counter.js> skips the fixture build, e.g. unpacked from a Linux build's conformance tarball.
 # A *-dev VERSION builds without RESTACT_RELEASE_VERSION (the version token is `dev`). Any other VERSION must equal
 # the crate version in Cargo.toml, as the build requires. Env: RESTACT_TEST_PORT (smoke port), SKIP_SMOKE=1, IMAGES=1 (then build the slim and -full images from the tarballs, scripts/release/images-local.sh;
 # Linux x86_64, OUT=dist).
@@ -35,6 +36,7 @@ case "$os:$arch" in
   *) echo "release-local: unsupported build host $os $arch" >&2; exit 2 ;;
 esac
 bash scripts/release/build-target.sh --check "$T" "$V" || exit $?   # a bad VERSION fails now, not after the runners build
+make check-notices   # stale or missing third-party notices fail now, not after the builds
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"; export SOURCE_DATE_EPOCH
 step() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -48,7 +50,7 @@ elif [ -z "${RUNNERS_DIR:-}" ]; then
   [ "$os:$arch" = Linux:x86_64 ] || { echo "release-local: on $os $arch set RUNNERS_TARBALL or RUNNERS_DIR (runners are built on Linux x86_64)" >&2; exit 2; }
   step "runners (Docker)"; bash scripts/release/build-runners.sh "$OUT/runners"; RUNNERS_DIR="$OUT/runners"
 fi
-for f in js_runner.wasm py_runner.wasm SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || { echo "release-local: $RUNNERS_DIR/$f missing" >&2; exit 1; }; done
+for f in js_runner.wasm py_runner.wasm SHA256SUMS wasm-runner/SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || { echo "release-local: $RUNNERS_DIR/$f missing" >&2; exit 1; }; done
 # ---- fixtures ------------------------------------------------------------------------------------
 if [ -z "${FIXTURES_DIR:-}" ] && [ "$os" = Linux ] && [ "$arch" != x86_64 ]; then
   echo "release-local: on Linux $arch set FIXTURES_DIR (fixtures are built on Linux x86_64; unpack a conformance tarball's share/restact-conformance/fixtures)" >&2; exit 2
@@ -61,7 +63,10 @@ export RUNNERS_DIR FIXTURES_DIR OUT
 bash scripts/release/build-target.sh "$T" "$V"
 # ---- the runners tarball (packed once, whatever the targets) ----------------------------------------
 step "runners tarball"
-bash scripts/release/package.sh --product restactd-runners --version "v$V" --out "$OUT" --runners "$RUNNERS_DIR" >/dev/null
+bash scripts/release/package.sh --product restactd-runners --version "v$V" --out "$OUT" --runners "$RUNNERS_DIR" --docs "$ROOT" --notices release/notices >/dev/null
+# The committed notices must be what the generator writes now (Linux has the toolchain; the Mac checks its graph).
+if [ "$os" = Linux ]; then step "third-party notices (regenerate and compare)"; make notices-verify
+else step "third-party notices (graph)"; make notices-graph-check TARGET="$T"; fi
 # ---- verify: the workflow's verify job, through the same scripts --------------------------------------
 step "verify"
 mkdir -p "$OUT/assets"
@@ -73,7 +78,8 @@ if [ "$T" = x86_64-unknown-linux-gnu ]; then
 else
   echo "release-local: checksums.sh needs the whole asset set of a target; only x86_64-unknown-linux-gnu can complete one locally (skipped on $T)"
 fi
-bash scripts/release/notes.sh --tag "v$V" --runner-sums "$RUNNERS_DIR/SHA256SUMS" --no-images --dispatch >/dev/null
+bash scripts/release/check-calibrated-pair.sh --warn --sums "$RUNNERS_DIR/wasm-runner/SHA256SUMS" --results examples/wasm-runner/calibration/results.json
+bash scripts/release/notes.sh --tag "v$V" --runner-sums "$RUNNERS_DIR/SHA256SUMS" --wasm-runner-sums "$RUNNERS_DIR/wasm-runner/SHA256SUMS" --no-images --dispatch >/dev/null
 if [ -f "$OUT/assets/checksums.txt" ] && [ "$(ls "$OUT"/assets/restact-v"${V}"-*.tar.gz 2>/dev/null | wc -l)" -eq 3 ]; then
   plugins/tools/update-restact-pins.sh "v$V" --rev "$(git rev-parse HEAD)" --checksums-file "$OUT/assets/checksums.txt" --pins-file "$OUT/restact-pins.env"
 else

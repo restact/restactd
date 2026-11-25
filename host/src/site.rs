@@ -36,9 +36,9 @@ pub(crate) async fn healthz() -> &'static str {
 /// The shared "no resource" 404 (ADR-0106 D4): `problem+json` naming the
 /// request path, byte-for-byte what `repo_doc` already returned for any path
 /// outside its safelist. Used directly as the router's fallback when the
-/// built-in site is off (`build_router_with`, `lib.rs`), and by `repo_doc`'s
+/// built-in site is off (`build_router_with`, `server/router.rs`), and by `repo_doc`'s
 /// own refusals below, so the two can never drift.
-fn not_found_response(req_path: &str) -> Response {
+pub(crate) fn not_found_response(req_path: &str) -> Response {
     problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at {req_path}"), req_path)
 }
 
@@ -247,11 +247,10 @@ pub(crate) async fn use_case_page_in(dir: &str, name: &str) -> Response {
 }
 
 /// The built-in static site's route block (ADR-0106 D1/D3): the 10 pages,
-/// the use-case detail route, the 3 assets and the 6 example sources — moved
-/// here as ONE contiguous block, unchanged, from `lib.rs`'s former
-/// unconditional `build_router`. Merged into the main router only when
+/// the use-case detail route, the 3 assets and the 6 example sources, kept as ONE
+/// contiguous block. Merged into the main router only when
 /// [`crate::HostBuilder::with_builtin_site`] turns the switch on
-/// (`build_router_with`, `lib.rs`), BEFORE the custom-route loop, so a
+/// (`build_router_with`, `server/router.rs`), BEFORE the custom-route loop, so a
 /// site-on collision still panics at the same point it always has.
 pub(crate) fn site_routes() -> Router<Arc<AppState>> {
     Router::new()

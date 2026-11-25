@@ -25,6 +25,10 @@ surface, conventions) and overrides anything here that disagrees.
   a refused route is never encoded.
 - Gated tools are checked at call time as well as in `tools/list`; new gates default closed.
 - Not rustfmt-formatted (workspace rule) — never run `cargo fmt` (`rustfmt.toml` disables it).
+- **Comments say why, briefly.** A comment states what the code can't show, in a line or two, and links the ADR
+  when one holds the reasoning. No history ("previously", "before this change"), no stage, round or
+  review-finding labels (`C.7a`, `fix round 1`, `SEC-H1`), and one line per dependency in a manifest. Keep the why of a
+  security check, shortened. See CONTRIBUTING.md "Comments".
 
 ## Definition of done
 
@@ -48,7 +52,7 @@ surface, conventions) and overrides anything here that disagrees.
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
   `.superpowers/`, and returns build-artifact hits as noise.
-- Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
+- Read a big doc (`CLAUDE.md`, `restact/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up

@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0025 — Python scripting tier: a second embed-and-interpret runner (monty)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+
 
 ## Context
 

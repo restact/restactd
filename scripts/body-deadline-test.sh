@@ -14,6 +14,9 @@
 #   (3) with RESTACT_MAX_INFLIGHT=2, two trickling SSE-shaped requests really do hold both permits
 #       (a /healthz probe queues: the intercept fired), and once the deadline cuts them the
 #       permits are returned and /healthz answers;
+#   (3b) the OUTER request deadline: a verb still running when RESTACT_REQUEST_TIMEOUT_MS passes
+#       (its own wall limit is far longer) is ended with 504 `timeout`, not 408, which is only for a
+#       body still arriving (the two cuts above);
 #   (4) a real, BODYLESS SSE subscribe is still exempt: it outlives the deadline (the fix must
 #       bound body transfer, not the stream);
 # on both executor backends.
@@ -25,6 +28,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 TMO_MS=2000                 # RESTACT_REQUEST_TIMEOUT_MS under test
 CUT_MAX=$((TMO_MS/1000 + 8))  # seconds: generous bound on a cut (load-tolerant)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="$(mktemp "${TMPDIR:-/tmp}/restact-body-deadline.XXXXXX.log")"
@@ -79,7 +83,8 @@ while time.time() - t0 < max_wait:
         if mode == "trickle" or b"\r\n\r\n" not in seen:
             # a response while the body is still incomplete is the server giving up on us
             if mode == "trickle":
-                print(f"CUT {time.time()-t0:.1f} {seen.split(chr(13).encode())[0][:60]!r}"); sys.exit(0)
+                closing = int(b"connection: close" in seen.lower().split(b"\r\n\r\n")[0])
+                print(f"CUT {time.time()-t0:.1f} {seen.split(chr(13).encode())[0][:60]!r} close={closing}"); sys.exit(0)
         continue
     if mode == "trickle":
         try:
@@ -135,6 +140,7 @@ ok = (len(cont) == n and t_h is not None
       and (t_h - t0) >= tmo - 0.01)
 print("VERDICT", "PASS" if ok else "FAIL")
 PY
+build_guest component demo || { echo "demo build failed"; exit 2; }
 probe() { python3 "$PROBE" "$1" "$2" "$3" "$4" "$5" 127.0.0.1 "$RESTACT_TEST_PORT"; }
 
 assert_cut() { # desc, probe output [, required status]
@@ -148,8 +154,26 @@ matrix() {
   local label="$1"; shift
   say "[$label] trickled body is cut at the deadline (RESTACT_REQUEST_TIMEOUT_MS=$TMO_MS)"
   start_host "$@" || return
-  assert_cut "SSE-subscribe-shaped GET with a trickled body" "$(probe GET /v1/bd-obj 'text/event-stream' trickle 14)" 408
-  assert_cut "ordinary POST action with a trickled body"     "$(probe POST /v1/bd-obj:act '*/*' trickle 14)" 408
+  out="$(probe GET /v1/bd-obj 'text/event-stream' trickle 14)"
+  assert_cut "SSE-subscribe-shaped GET with a trickled body" "$out" 408
+  case "$out" in *close=1) ok "the SSE-shaped 408 announces Connection: close" ;; *) bad "the SSE-shaped 408 lacks Connection: close: $out" ;; esac
+  out="$(probe POST /v1/bd-obj:act '*/*' trickle 14)"
+  assert_cut "ordinary POST action with a trickled body" "$out" 408
+  case "$out" in *close=1) ok "the ordinary 408 announces Connection: close" ;; *) bad "the ordinary 408 lacks Connection: close: $out" ;; esac
+
+  say "[$label] a verb that outlives the outer request deadline answers 504, not 408"
+  # The verb's own wall (8 s) and fuel are far beyond the 2 s request deadline, so only the outer
+  # deadline can end the call; the deploy asserts the intercept is real rather than a vacuous 504.
+  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bd:spin&kind=action&fuel=100000000000000&wall_ms=8000")"
+  [ "$dc" = 201 ] && ok "deploy the long-running verb (HTTP $dc)" || bad "deploy the long-running verb — wanted 201, got $dc"
+  hdrs="$(curl -gsi -m 7 -X POST --data-binary 'loop' "$B/v1/bd:spin")"
+  case "$(printf '%s' "$hdrs" | head -1)" in
+    *" 504"*) ok "outer deadline -> 504" ;;
+    *) bad "outer deadline — wanted 504, got: $(printf '%s' "$hdrs" | head -1)" ;;
+  esac
+  printf '%s' "$hdrs" | grep -q 'request exceeded the deadline' && ok "the 504 names the request deadline, not the verb wall" || bad "the 504 detail is not the request deadline: $(printf '%s' "$hdrs" | tail -1 | cut -c1-200)"
+  printf '%s' "$hdrs" | grep -qi '^retry-after:' && bad "the 504 carries Retry-After" || ok "the 504 carries no Retry-After"
+  printf '%s' "$hdrs" | grep -q '"restact_code": *"timeout"' && ok "the 504 carries restact_code timeout" || bad "the 504 lacks restact_code timeout: $(printf '%s' "$hdrs" | tail -1 | cut -c1-200)"
 
   say "[$label] a bodyless SSE subscribe is still exempt from the deadline"
   # The stream needs an existing object (a missing one answers 404, which would make this control vacuous).

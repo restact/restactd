@@ -9,8 +9,13 @@
 #   Every external image ref must be `name:tag@sha256:<64 hex>` (tag AND digest). Exempt: `scratch`, a
 #   FROM naming an earlier stage, a ref containing `$` (a variable), and a line carrying the marker
 #   `# image-pin: local` (an image built earlier in the same job).
+#   One name:tag carries one digest everywhere. With a .github/dependabot.yml, every ref must also equal (tag
+#   AND digest) a ref in a file Dependabot's docker or docker-compose entries watch (restact#1077).
 #   Exit 0 when clean; exit 1 otherwise, printing `file:line: <ref>` per violation.
-# The last row runs the guard on the real tree: it fails until Dockerfile, compose files and scripts pin.
+#   A docker or docker-compose entry whose directory (literal or glob) lies under /.github is a violation:
+#   GitHub refuses a Dependabot docker PR that writes under .github/. The tracker lives in scripts/ci/image-pins.
+# The last row runs the guard on the real tree: it fails until Dockerfile, compose files and scripts pin
+# and the tracker sits outside .github/.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -138,9 +143,163 @@ verdict fail "same name:tag, two digests in two files" "postgres:16"
 mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG" > "$D/Dockerfile"; run "$D"
 verdict pass "same name:tag, same digest in two files" ""
 
+# Tracked images (restact#1077): with a .github/dependabot.yml, every image ref must carry a tag and
+# digest that a Dependabot-watched file (a docker or docker-compose entry's directory) also carries.
+DG3="sha256:$(printf 'c%.0s' $(seq 64))"
+dbot() { # D, then the docker entry's directories as a YAML flow list
+  mkdir -p "$1/.github" "$1/scripts/ci/image-pins"
+  printf 'version: 2\nupdates:\n  - package-ecosystem: "docker"\n    directories: %s\n  - package-ecosystem: "docker-compose"\n    directory: "/"\n' "$2" > "$1/.github/dependabot.yml"
+}
+mk; dbot "$D" '["/", "/scripts/ci/image-pins"]'
+printf 'FROM moby/buildkit:v0.34.1@%s AS buildkit\n' "$DG" > "$D/scripts/ci/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/stage.sh"; run "$D"
+verdict pass "tracked: a script copy matches the tracker" ""
+mk; dbot "$D" '["/", "/scripts/ci/image-pins"]'
+printf 'FROM moby/buildkit:v0.34.1@%s AS buildkit\n' "$DG" > "$D/scripts/ci/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG3" > "$D/scripts/stage.sh"; run "$D"
+verdict fail "tracked: a copy with the tracker's tag but another digest" "moby/buildkit:v0.34.1"
+mk; dbot "$D" '["/", "/scripts/ci/image-pins"]'
+printf 'FROM moby/buildkit:v0.35.0@%s AS buildkit\n' "$DG3" > "$D/scripts/ci/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/stage.sh"; run "$D"
+verdict fail "tracked: the tracker's tag bumped, a copy left on the old tag" "moby/buildkit:v0.34.1"
+mk; dbot "$D" '["/"]'
+printf 'services:\n  s:\n    image: postgres:17@%s\n' "$DG3" > "$D/docker-compose.postgres.yml"
+mkdir -p "$D/.github/workflows"; printf 'jobs:\n  j:\n    services:\n      pg:\n        image: postgres:16@%s\n' "$DG" > "$D/.github/workflows/ci.yml"; run "$D"
+verdict fail "tracked: compose tag bumped, a workflow services copy left behind" "postgres:16"
+mk; dbot "$D" '["/"]'
+printf 'SKOPEO=x\ndocker run --rm quay.io/skopeo/stable:v1.22.3@%s copy a b\n' "$DG" > "$D/scripts/push.sh"; run "$D"
+verdict fail "tracked: an image no Dependabot-watched file carries" "quay.io/skopeo/stable:v1.22.3"
+mk; dbot "$D" '["/"]'
+printf 'FROM moby/buildkit:v0.34.1@%s AS buildkit\n' "$DG" > "$D/scripts/ci/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/stage.sh"; run "$D"
+verdict fail "tracked: a tracker in a directory dependabot.yml does not list watches nothing" "moby/buildkit:v0.34.1"
+mk; dbot "$D" '["/"]'
+printf 'FROM gcr.io/distroless/cc:nonroot@%s AS a\nFROM gcr.io/distroless/cc:debug-nonroot@%s AS b\n' "$DG" "$DG3" > "$D/Dockerfile"
+printf 'docker pull gcr.io/distroless/cc:debug-nonroot@%s\n' "$DG3" > "$D/scripts/pull.sh"; run "$D"
+verdict pass "tracked: two tracked tags of one image, a copy of either" ""
+mk; printf 'docker pull quay.io/skopeo/stable:v1.22.3@%s\n' "$DG" > "$D/scripts/pull.sh"; run "$D"
+verdict pass "no dependabot.yml: the tracking rule is off" ""
+mk; dbot "$D" '["/", "/scripts/ci/image-pins"]'
+printf 'FROM quay.io/skopeo/stable:v1.22.3@%s AS skopeo\n' "$DG" > "$D/scripts/ci/image-pins/Dockerfile"
+printf 'SKOPEO=quay.io/skopeo/stable:v1.22.2@%s\n' "$DG3" > "$D/scripts/push.sh"; run "$D"
+verdict fail "tracked: a pin held in an ordinary variable is checked too" "quay.io/skopeo/stable:v1.22.2"
+mk; printf 'SKOPEO=quay.io/skopeo/stable@%s\n' "$DG" > "$D/scripts/push.sh"; run "$D"
+verdict fail "a digest-only ref in an ordinary variable has no tag" "quay.io/skopeo/stable@"
+trk() { # D: a tracker carrying buildkit v0.35.0 with digest DG3, watched
+  dbot "$1" '["/", "/scripts/ci/image-pins"]'
+  printf 'FROM moby/buildkit:v0.35.0@%s AS buildkit\n' "$DG3" > "$1/scripts/ci/image-pins/Dockerfile"
+}
+mk; trk "$D"; printf 'export BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: a stale copy in an exported _IMAGE variable" "moby/buildkit:v0.34.1"
+mk; trk "$D"; printf 'build_image=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: a stale copy in a lower-case image= variable" "moby/buildkit:v0.34.1"
+mk; trk "$D"; printf 'docker run --rm moby/buildkit:v0.35.0@%s sh -c "docker pull moby/buildkit:v0.34.1@%s"\n' "$DG3" "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: a stale second image on a docker run line" "moby/buildkit:v0.34.1"
+mk; trk "$D"; printf 'B="${B:-moby/buildkit:v0.34.1@%s}"\n' "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: a stale copy as a \${VAR:-default}" "moby/buildkit:v0.34.1"
+mk; trk "$D"; printf 'R=reg.example:5000/tool:1.0@%s\n' "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: a registry with a port is read whole" "reg.example:5000/tool:1.0"
+mk; dbot "$D" '["/", "/scripts/ci/image-pins"]'
+printf 'FROM scratch AS x\nCOPY --from=moby/buildkit:v0.34.1@%s /a /a\n' "$DG" > "$D/scripts/ci/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: only FROM lines track (Dependabot does not bump COPY --from=)" "moby/buildkit:v0.34.1"
+mk; dbot "$D" '["/", "/scripts/ci/*"]'; mkdir -p "$D/scripts/ci/image-pins/deep"
+printf 'FROM moby/buildkit:v0.34.1@%s AS buildkit\n' "$DG" > "$D/scripts/ci/image-pins/deep/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: a directory glob's * does not cross /" "moby/buildkit:v0.34.1"
+fix() { OUT="$("$guard" --fix "$1" 2>&1)"; RC=$?; }
+# GitHub refuses a Dependabot docker PR that writes under .github/, so a docker or docker-compose entry
+# watching a directory there is a violation whatever else is true of the tree.
+ghdir() { # D, ecosystem, directories (YAML flow list)
+  mkdir -p "$1/.github/image-pins"
+  printf 'version: 2\nupdates:\n  - package-ecosystem: "docker"\n    directory: "/"\n  - package-ecosystem: "%s"\n    directories: %s\n' "$2" "$3" > "$1/.github/dependabot.yml"
+  printf 'FROM moby/buildkit:v0.34.1@%s AS buildkit\n' "$DG" > "$1/.github/image-pins/Dockerfile"
+}
+mk; ghdir "$D" docker '["/.github/image-pins"]'; run "$D"
+verdict fail "dependabot: a docker entry under /.github is refused" "GitHub refuses"
+mk; ghdir "$D" docker '["/.github/*"]'; run "$D"
+verdict fail "dependabot: a docker entry with a /.github/* glob is refused" "GitHub refuses"
+mk; ghdir "$D" docker-compose '["/.github/image-pins"]'; run "$D"
+verdict fail "dependabot: a docker-compose entry under /.github is refused" "GitHub refuses"
+mk; ghdir "$D" docker-compose '["/.github/*"]'; run "$D"
+verdict fail "dependabot: a docker-compose entry with a /.github/* glob is refused" "GitHub refuses"
+mk; ghdir "$D" docker '["/.github"]'; run "$D"
+verdict fail "dependabot: a docker entry on /.github itself is refused" "GitHub refuses"
+mk; mkdir -p "$D/.github"; printf 'version: 2\nupdates:\n  - package-ecosystem: "github-actions"\n    directory: "/.github"\n  - package-ecosystem: "docker"\n    directory: "/"\n' > "$D/.github/dependabot.yml"; run "$D"
+verdict pass "dependabot: a github-actions entry under /.github is fine" ""
+
+# An -immutable tag is a tag like any other: quay.io never overwrites it, so Dependabot's bump of the
+# tracker is a real tag-and-digest change.
+IMM="quay.io/skopeo/stable:v1.25.1-immutable@$DG"
+mk; dbot "$D" '["/", "/scripts/ci/image-pins"]'
+printf 'FROM %s AS skopeo\n' "$IMM" > "$D/scripts/ci/image-pins/Dockerfile"
+printf 'SKOPEO=%s\n' "$IMM" > "$D/scripts/push.sh"; run "$D"
+verdict pass "tracked: an -immutable tag, tracker and a script copy agree" ""
+mk; dbot "$D" '["/", "/scripts/ci/image-pins"]'
+printf 'FROM %s AS skopeo\n' "$IMM" > "$D/scripts/ci/image-pins/Dockerfile"
+printf 'SKOPEO=quay.io/skopeo/stable:v1.22.3-immutable@%s\n' "$DG3" > "$D/scripts/push.sh"; run "$D"
+verdict fail "tracked: a stale -immutable copy fails" "quay.io/skopeo/stable:v1.22.3-immutable"
+fix "$D"; verdict pass "fix: a stale script copy is rewritten to the tracked -immutable tag" ""
+grep -qF "$IMM" "$D/scripts/push.sh" && ok "fix: the script now carries the -immutable tag and digest" || bad "fix: push.sh is $(cat "$D/scripts/push.sh")"
+
+mk; trk "$D"; mkdir -p "$D/docs"; printf 'Run `docker run moby/buildkit:v0.34.1@%s` or `docker run restactd`.\n' "$DG" > "$D/docs/x.md"; run "$D"
+verdict fail "tracked: a stale pinned copy in docs (unpinned doc examples are not refs)" "docs/x.md:1: moby/buildkit:v0.34.1"
+mk; trk "$D"; mkdir -p "$D/docs"; printf 'Run `docker run restactd` or `docker pull moby/buildkit`.\n' > "$D/docs/x.md"; run "$D"
+verdict pass "docs: unpinned example commands are prose" ""
+mk; trk "$D"; printf 'BUILDKIT_IMAGE=${REG}/moby/buildkit:v0.35.0@%s\ndocker run "$(MIRROR)/x:1@%s"\nX=img:${TAG}@%s\n' "$DG3" "$DG" "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict pass "tracked: a ref built from a variable (registry, tag) stays exempt" ""
+mk; trk "$D"; printf 'B="${B-moby/buildkit:v0.34.1@%s}"\n' "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: a stale copy as a \${VAR-default} is named whole" "scripts/s.sh:1: moby/buildkit:v0.34.1 is"
+mk; trk "$D"; mkdir -p "$D/docs"; printf 'cosign verify ghcr.io/x/y@%s\nsee https://example.test/x:1@%s\n' "$DG" "$DG" > "$D/docs/x.md"; run "$D"
+verdict pass "docs: a digest-only ref or a URL is prose, not a copy" ""
+mk; mkdir -p "$D/.github"; printf 'version: 2\nupdates:\n  - "docker"\n' > "$D/.github/dependabot.yml"; run "$D"
+verdict fail "tracked: a malformed dependabot.yml fails with a message" "dependabot.yml"
+
+# --fix (restact#1077): rewrite every stale copy from the ref Dependabot bumps, then re-check.
+sum_() { (cd "$1" && find . -type f ! -path './.github/dependabot.yml' -exec sha256sum {} + | sort | sha256sum); }
+mk; trk "$D"; mkdir -p "$D/.github/workflows" "$D/docs"
+printf 'services:\n  pg:\n    image: postgres:17@%s\n' "$DG3" > "$D/docker-compose.postgres.yml"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\nB="${B:-moby/buildkit:v0.34.1@%s}"\ndocker run --rm postgres:16@%s\n' "$DG" "$DG" "$DG" > "$D/scripts/s.sh"
+printf 'jobs:\n  j:\n    services:\n      pg:\n        image: postgres:16@%s\n    steps:\n      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f\n        with:\n          driver-opts: image=moby/buildkit:v0.34.1@%s\n' "$DG" "$DG" > "$D/.github/workflows/ci.yml"
+printf 'X_IMAGE ?= moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/Makefile"
+printf 'Run `docker run postgres:16@%s`.\n' "$DG" > "$D/docs/x.md"
+run "$D"; verdict fail "fix: before, the stale copies fail" "postgres:16"
+fix "$D"; verdict pass "fix: a tag-and-digest bump is synced to every copy" ""
+grep -rqF 'v0.34.1' "$D" && bad "fix: an old buildkit tag is left: $(grep -rlF v0.34.1 "$D" | tr '\n' ' ')" || ok "fix: no old buildkit tag is left"
+grep -qF "\${B:-moby/buildkit:v0.35.0@$DG3}" "$D/scripts/s.sh" && ok "fix: a \${VAR:-default} keeps its shape" || bad "fix: \${VAR:-default} rewritten wrongly: $(sed -n 2p "$D/scripts/s.sh")"
+run "$D"; verdict pass "fix: the guard is green afterwards" ""
+h1="$(sum_ "$D")"; fix "$D"; h2="$(sum_ "$D")"
+[ "$RC" -eq 0 ] && [ "$h1" = "$h2" ] && ok "fix: a second run changes nothing" || bad "fix: not idempotent (rc=$RC)"
+mk; trk "$D"; printf 'BUILDKIT_IMAGE=moby/buildkit:v0.35.0@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
+verdict pass "fix: a copy on the tracked tag with another digest gets the tracked digest" ""
+mk; dbot "$D" '["/"]'
+printf 'FROM gcr.io/distroless/cc:nonroot@%s AS a\nFROM gcr.io/distroless/cc:debug-nonroot@%s AS b\n' "$DG" "$DG3" > "$D/Dockerfile"
+printf 'docker pull gcr.io/distroless/cc:latest@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
+verdict fail "fix: a copy whose tag matches none of several tracked tags is left for a person" "gcr.io/distroless/cc:latest"
+mk; dbot "$D" '["/"]'; printf 'docker pull quay.io/skopeo/stable:v1.22.3@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
+verdict fail "fix: an untracked image is left for a person" "quay.io/skopeo/stable:v1.22.3"
+mk; trk "$D"; mkdir -p "$D/docs" "$D/.github/workflows"
+printf 'Pinned to moby/buildkit:v0.34.1@%s.\n' "$DG" > "$D/docs/x.md"
+printf 'jobs:\n  j:\n    steps:\n      - uses: docker://moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/.github/workflows/w.yml"
+printf 'B=moby/buildkit:v0.34.1@%s\r\nC=1\r\n' "$DG" > "$D/scripts/crlf.sh"
+fix "$D"; verdict pass "fix: a ref before a period, after docker://, and in a CRLF file" ""
+grep -q $'\r$' "$D/scripts/crlf.sh" && ok "fix: CRLF line endings are kept" || bad "fix: CRLF line endings were lost"
+mk; trk "$D"; printf 'FROM scratch AS s\nARG V=v0.34.1\nFROM moby/buildkit:${V}@%s AS b\n' "$DG" > "$D/Dockerfile.tool"; fix "$D"
+verdict fail "fix: a ref with no literal copy is left for a person, not reported synced" "left for a person"
+printf '%s' "$OUT" | grep -q 'Dockerfile.tool: moby/buildkit:v0.34.1 ->' && bad "fix: claimed a rewrite it did not make" || ok "fix: claims no rewrite it did not make"
+mk; dbot "$D" '["/", "/release"]'; mkdir -p "$D/release"
+printf 'FROM moby/buildkit:v0.35.0@%s AS a\n' "$DG" > "$D/Dockerfile"; printf 'FROM moby/buildkit:v0.35.0@%s AS a\n' "$DG3" > "$D/release/b.Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
+grep -qF 'v0.34.1' "$D/scripts/s.sh" && ok "fix: two tracked digests for one tag (mid-bump) is ambiguous, left alone" || bad "fix: picked one of two tracked digests"
+mk; trk "$D"; printf 'X=moby/buildkit:v0.34.1@%s # image-pin: local\nY=moby/buildkit:v0.34.1@%s\n' "$DG" "$DG" > "$D/scripts/s.sh"; "$guard" "$D" --fix >/dev/null 2>&1
+[ "$(grep -c 'v0.34.1' "$D/scripts/s.sh")" = 1 ] && ok "fix: --fix after ROOT works, and an image-pin: local line is left alone" || bad "fix: $(tr '\n' '|' < "$D/scripts/s.sh")"
+
 # The real tree.
 run "$root"
 [ "$RC" -eq 0 ] && ok "this repository: every external image ref is tag+digest" \
   || bad "this repository has unpinned image refs ($(printf '%s' "$OUT" | grep -c .) output lines)"
+[ -f "$root/scripts/ci/image-pins/Dockerfile" ] && [ ! -e "$root/.github/image-pins" ] \
+  && ok "this repository: the tracker lives in scripts/ci/image-pins, not under .github/" \
+  || bad "this repository: the tracker must be scripts/ci/image-pins/Dockerfile and .github/image-pins must be gone"
 
 exit "$fail"

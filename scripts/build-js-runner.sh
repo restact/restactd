@@ -11,7 +11,7 @@
 # Requires cargo-component + the wasm32-wasip2 target (see scripts/bootstrap.sh).
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 # Warn (never fail) when the local cargo-component differs from the release pin: the shipped runner
 # bytes come from `make release-runners`, which uses release/versions.env's exact toolchain.
 if [ -f "$ROOT/release/versions.env" ]; then
@@ -31,6 +31,33 @@ cd "$ROOT/examples/js-runner"
 # so it is at least VISIBLE in every build log, not silently unpinned.
 cargo component --version
 rustc --version
+# QuickJS's __FILE__ embeds the checkout path. cc joins every set CFLAGS form and rquickjs-sys replaces plain
+# CFLAGS for wasi, so appending to the target form keeps the operator's flags and never lets host CFLAGS in.
+case "$ROOT" in
+  *[[:space:]]*) echo "warning: $ROOT contains whitespace, so the build root cannot be mapped out of the C compile; this build embeds the path and is not byte-identical across checkouts" >&2 ;;
+  *) export CFLAGS_wasm32_wasip2="${CFLAGS_wasm32_wasip2:+$CFLAGS_wasm32_wasip2 }-ffile-prefix-map=$ROOT=." ;;
+esac
+# rquickjs panic locations embed the registry path under CARGO_HOME, and the vendored rquickjs-sys (a path crate
+# outside the workspace) embeds its checkout path; map both to canonical values. Setting RUSTFLAGS switches off
+# cargo-config rustflags, deliberate for a pinned build; CARGO_ENCODED_RUSTFLAGS wins over it.
+add_rustflag() {
+  if [ -n "${CARGO_ENCODED_RUSTFLAGS+set}" ]; then
+    export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}$1"
+  else
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$1"
+  fi
+}
+# rustc applies the last matching mapping, so the root map goes first: a CARGO_HOME inside the checkout keeps its /cargo form.
+case "$ROOT" in
+  *[[:space:]]*) ;; # warned above
+  *) add_rustflag "--remap-path-prefix=$ROOT=." ;;
+esac
+cargo_home="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
+case "$cargo_home" in
+  "") ;;
+  *[[:space:]]*) echo "warning: CARGO_HOME $cargo_home contains whitespace, so it cannot be mapped; this build embeds the path and is not byte-identical across machines" >&2 ;;
+  *) add_rustflag "--remap-path-prefix=$cargo_home=/cargo" ;;
+esac
 cargo component build --locked --release --target wasm32-wasip2
 WASM="target/wasm32-wasip2/release/js_runner.wasm"
 echo "built: examples/js-runner/$WASM"

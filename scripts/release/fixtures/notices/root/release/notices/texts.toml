@@ -1,0 +1,48 @@
+[[text]]
+crate = "rquickjs-core"
+version = "0.14.0"
+alias = "rquickjs@0.14.0"
+sha256 = "7e519a79c43acebe4751fdedc450d5a32a37ac980e79bdd3c6bba62508270455"
+
+[[text]]
+crate = "monty"
+version = "1.4.0"
+file = "texts/monty-MIT.txt"
+sha256 = "2b68a8dc911069bf1e19fa2c768b5986608c6be0022632795a40d60114a1749d"
+repo = "https://github.com/pydantic/monty"
+commit = "4b015dc4a1e0"
+path = "LICENSE"
+
+[[text]]
+crate = "ittapi"
+version = "0.4.0"
+alias = "ittapi-sys@0.4.0"
+sha256 = "3830ff1b1981c0fab68729c63bd67261554a16a49f6036a4a8dc7a3b81fd67ea"
+elected = "BSD-3-Clause"
+
+[toolchain]
+rust = "1.99.1"
+wasi-sdk = "24.0"
+
+[[toolchain.component]]
+name = "Rust standard library (std, core, alloc)"
+license = "MIT OR Apache-2.0"
+tie = "rust"
+file = "texts/rust-std.txt"
+sha256 = "b7840af4876d01777ec927e06db56678e3b00fd4c961167cac5fdca593af14cd"
+
+[[toolchain.component]]
+name = "wasi-libc (WASI SDK)"
+license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+tie = "wasi-sdk"
+runners = true
+file = "texts/wasi-libc.txt"
+sha256 = "c2e3b15560f1f52ddc8eafd8fa5c9c609115ff1b5470a043680c63b3ee8fd650"
+
+[[toolchain.component]]
+name = "compiler-rt (WASI SDK)"
+license = "Apache-2.0 WITH LLVM-exception"
+tie = "wasi-sdk"
+runners = true
+file = "texts/compiler-rt.txt"
+sha256 = "47f7a30966dfab700a9406ae72c8ebbee4c488e15c2c1c8e4b573832e15ba42a"

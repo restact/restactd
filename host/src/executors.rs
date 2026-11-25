@@ -33,7 +33,7 @@ impl ReownVerbOutcome {
     }
 }
 
-use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, VerbKind};
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind};
 
 /// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
 pub const DAMAGED_VALUE: &str = "the stored value is damaged";
@@ -42,10 +42,11 @@ pub const DAMAGED_VALUE: &str = "the stored value is damaged";
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
 /// [`Executor::object_get_repr`] so the handler reads the attribute map once.
 pub enum ObjectRepr {
-    /// A content-addressed binary value (`$blob`) — `(content_type, bytes)`.
-    Binary { content_type: String, bytes: Vec<u8> },
+    /// A content-addressed binary value (`$blob`) — `(content_type, bytes)` and its ADR-0148 tag.
+    Binary { content_type: String, bytes: Vec<u8>, etag: String },
     /// The caller-readable JSON properties (per-property ACL applied).
-    Json(crate::store::Attrs),
+    /// The properties and the ADR-0148 tag of the same snapshot.
+    Json(crate::store::Attrs, String),
     /// No data (object absent) or the read was denied (absent-indistinguishable).
     Absent,
     /// The object store failed (own record unreadable, or the governing-policy
@@ -77,17 +78,20 @@ pub struct ExactRegistration {
     /// replacement — granting frame-originator visibility is the reading verb's
     /// OWNER's decision, not a write-grantee's.
     pub invoker_grant: bool,
-    /// Whether the registration found is a NATIVE default (ADR-0052) rather than
-    /// a previously uploaded verb. Informational — the write-ACL gate applies
-    /// identically either way (stock natives ship anonymous-owned, so they are
-    /// unshadowable on an auth host unless the embedder opens `write`).
-    pub is_native: bool,
+    /// The HTTP declaration, which holds the verify gate a deployment keeps or clears (ADR-0161 D4).
+    pub http: Option<crate::http_verb::HttpDecl>,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
 /// (with the method/kind, authorization, attenuation, limits, and quota the
 /// implementation enforces), and the verb-property management plane.
-pub trait Executor: Send + Sync {
+///
+/// Crate-private: it is not part of the embedding surface.
+///
+/// ```compile_fail,E0603
+/// use restactd::Executor;
+/// ```
+pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from its component bytes under `route`: validate, enforce
     /// the import allow-list, persist (content-addressed), and index it.
     fn deploy(
@@ -118,6 +122,36 @@ pub trait Executor: Send + Sync {
         want_wasm: bool,
         opts: &DeployOptions,
     ) -> Result<PreparedDeploy, DeployError>;
+
+    /// How a deploy gets its component without a wasm permit or a lock (ADR-0164 D4): `Some` when this
+    /// executor compiles uploads in a compile child. The default compiles in the closure that prepares.
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        None
+    }
+
+    /// The cheap, bytes-independent refusals of [`Self::prepare_deploy`] for a component upload, run before
+    /// any compile is paid for. Default: none.
+    fn precheck_deploy(&self, _route: &str, _opts: &DeployOptions) -> Result<(), DeployError> {
+        Ok(())
+    }
+
+    /// [`Self::prepare_deploy`] for a component upload whose compile already ran ([`Self::deploy_compiler`]).
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        _component: crate::compile_cache::Loaded,
+    ) -> Result<PreparedDeploy, DeployError> {
+        self.prepare_deploy(route, bytes, true, opts)
+    }
+
+    /// Whether verbs are given real caller identities (ADR-0173 D1); drives discovery's `identity-real`.
+    fn identity_disclosed(&self) -> bool;
+
+    /// Test seam: park inside the deploy's blocking closure.
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {}
 
     /// The short half of a deploy: persist and index what [`Self::prepare_deploy`]
     /// validated. `deploy`/`deploy_source` are the two halves back to back.
@@ -151,6 +185,8 @@ pub trait Executor: Send + Sync {
     /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
     /// the object's lock is released.
     fn object_fire_created(&self, object_path: &str, principal: &Principal);
+    /// Record the creation's bus event inside the caller's critical section (ADR-0156).
+    fn object_publish_created(&self, object_path: &str, principal: &Principal);
 
     /// Remove an object [`Self::object_create_held`] just created, because the work it
     /// was created for failed. The caller still holds the object's lock.
@@ -159,7 +195,7 @@ pub trait Executor: Send + Sync {
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8])
-        -> Result<String, DeployError>;
+        -> Result<String, RunnerRegisterError>;
 
     /// Withdraw a source media type's interpreter tier from new deploys and discovery
     /// (a runner pin the file did not match). Verbs already deployed keep their runner.
@@ -174,6 +210,30 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError>;
+
+    /// [`Self::invoke`] for an HTTP request root (ADR-0161 D8): the entry is the root frame's
+    /// request and its cost account is the quota key. A verb that is not an HTTP verb answers
+    /// `200` and its bytes. Never a second path: each backend runs its `invoke` path. In process the
+    /// root sees the entry's method and the outcome carries the frame's content type. Under
+    /// `RESTACT_ISOLATION=process` the parent hands the worker the method, the entry kind, the declared
+    /// request header fields it extracted and a pin of the record it resolved; the worker answers the response its frame assembled, and the parent
+    /// checks it again against its own record, so the outcome is what the parent accepted. A worker
+    /// whose record differs from the pin runs nothing and the call is [`InvokeError::Superseded`].
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError>;
+
+    /// The refusal every request gets while this executor cannot say what the store holds, so it serves nothing
+    /// (ADR-0016): an isolation worker whose restore could not list the deployments, or a node whose failed reset
+    /// could not list what the wipe left.
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        None
+    }
 
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
@@ -208,6 +268,12 @@ pub trait Executor: Send + Sync {
 
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
+    /// Give the executor the feature tokens the server advertises, so it refuses a verb that
+    /// requires one outside the set (draft, Deployment profile, "Required features").
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>);
+    /// The set last given to `set_advertised_features`; none until then, and a verb that requires a
+    /// token is refused and hidden against none, so invocation and discovery share one predicate.
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>;
     /// ADR-0111 D4: whether the verb `route` resolves to is a paused lifecycle hook.
     /// Meta-only; never in `VerbInfo` or discovery.
     fn verb_paused(&self, route: &str) -> bool;
@@ -262,6 +328,45 @@ pub trait Executor: Send + Sync {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
 
+    /// [`Self::set_policy`] with the component the write's plan compiled under the scheduler (ADR-0164 D4).
+    fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
+    ) -> Option<Result<(), DeployError>> {
+        let _ = hint;
+        self.set_policy(route, policy, deployed_by, via)
+    }
+
+    /// The compile scheduler, when compiles run in a child (ADR-0164). `None` compiles in this process.
+    fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
+        None
+    }
+
+    /// The stored code a policy write would re-validate, by digest, for a write's plan.
+    fn plan_policy_digest(&self, _route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        None
+    }
+
+    /// The Wasm history entry a rollback names, by the entry's own digest, for a write's plan.
+    fn plan_rollback_digest(
+        &self,
+        _route: &str,
+        _target_sha256: &str,
+        _target_source_sha256: Option<&str>,
+        _target_source_media_type: Option<&str>,
+    ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
+        Ok(None)
+    }
+
+    /// The stored blob a plan named, read once its compile slot is held.
+    fn read_stored_blob(&self, _digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        None
+    }
+
     /// The resolved verb's declared data properties (`props` property; ADR-0020).
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>>;
 
@@ -276,7 +381,7 @@ pub trait Executor: Send + Sync {
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
     /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
-    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::with_verb_key`).
+    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::verb_section`, cluster-wide on PostgreSQL, ADR-0155).
     /// `None` when the route has no stored deployment or its owner is no longer `from`.
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>>;
 
@@ -314,6 +419,17 @@ pub trait Executor: Send + Sync {
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     fn reload_route(&self, route: &str);
 
+    /// Like [`reload_route`](Self::reload_route) but returns the store error, for the multi-node verb
+    /// critical section (restact#204, #1177): re-read the route the caller holds the cluster lock
+    /// on, taking neither the reconcile mutex nor a floor. A failed re-read must refuse the write, not decide on
+    /// stale local state. It also fails when a record IS stored but this node cannot build its
+    /// registry entry from it. No default: a silent no-op would fail open.
+    fn refresh_held(&self, route: &str) -> std::io::Result<()>;
+
+    /// Re-read every stored definition that could resolve for the instance path (and drop local
+    /// ones the store lacks), for a caller holding no cluster lock (restact#1167, #1177). No default: a silent no-op would fail open.
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()>;
+
     /// Full registry reconcile from the durable store (ADR-0050): re-index every
     /// stored deployment and drop any in-memory entry the store no longer has. Run by
     /// the deployment listener on each (re)connect so a signal missed during a
@@ -348,8 +464,8 @@ pub trait Executor: Send + Sync {
     /// **newly created** by this write (no prior stored data), decided under the
     /// object lock — the data plane uses it to fire the right lifecycle hook (ADR-0035).
     /// `pre` is the optional data-plane `If-Match` / `If-None-Match` pair (ADR-0061,
-    /// feature `atomic-conditional`; restact#182), evaluated against the object's
-    /// caller-readable ETag INSIDE the write lock and AFTER the write authorization
+    /// feature `atomic-conditional`; restact#182), evaluated against the
+    /// object's tag (ADR-0148) INSIDE the write lock and AFTER the write authorization
     /// gate (RFC 9110 13.2.1: a caller who may not write gets `403`, never `412`), so
     /// two racing conditional writers resolve to exactly one success + one
     /// `PreconditionFailed` (412) and `If-None-Match: *` is a create-only write.
@@ -398,18 +514,11 @@ pub trait Executor: Send + Sync {
     /// reference (ADR-0053). Gated by the object-level write policy. Returns
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
-    /// the current ETag (a blob's is its content hash, as `GET` serves) under the
-    /// write lock after the write authorization gate.
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> Result<bool, InvokeError>;
-
-    /// [`Self::object_put_blob`] with the request's operator-exemption status.
+    /// the object's current tag (ADR-0148, as `GET` serves) under the
+    /// write lock after the write authorization gate. `origin` is the request's
+    /// creation-exemption status. The store charges the stored bytes to the row's `$owner`
+    /// under the object lock, before the lifecycle reaction (ADR-0152); the caller makes
+    /// only the call-quota pre-check (the data plane and `RouteExecutor` both do).
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -418,21 +527,11 @@ pub trait Executor: Send + Sync {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_put_blob(object_path, principal, content_type, bytes, pre)
-    }
+    ) -> Result<bool, InvokeError>;
 
-    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated
-    /// against `principal`. `None` if absent, not binary, or read-denied.
-    fn object_get_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)>;
-
-    /// `object_get_blob` that reports a store fault (`Unavailable`, 503) or a dangling or corrupt
-    /// `$blob` reference (`Internal`, 500) as `Err` (restact#999).
+    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated against `principal`.
+    /// `Ok(None)` if absent, not binary, or read-denied; a store fault (`Unavailable`, 503) or a dangling or
+    /// corrupt `$blob` reference (`Internal`, 500) is `Err` (restact#999).
     fn object_get_blob_checked(
         &self,
         object_path: &str,
@@ -443,8 +542,23 @@ pub trait Executor: Send + Sync {
     /// DIRECTLY right now (a `GET /v1/<object_path>` would `200`, not `404`)? A
     /// policy check only — no verb code runs — so it is safe for `ProcessExecutor`
     /// to answer from its own in-process `inner` rather than a worker round-trip,
-    /// exactly like `object_get_blob` above.
+    /// exactly like `object_get_blob_checked`.
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
+
+    /// [`object_directly_readable`](Self::object_directly_readable) that reports a store fault
+    /// from its own read (`Err`, `Unavailable`) instead of answering `false`. For a caller that
+    /// must tell "cannot read" from "could not check" (the deploy gate, restact#1082).
+    fn object_directly_readable_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError>;
+
+    /// The authorization floor of `topic`'s event replay (ADR-0158 D5): events at or below it were published
+    /// before the latest change to the authority governing reads of the object, and are never replayed. `Err`
+    /// is a store fault or a governance walk that failed closed, which the caller answers `503`. A pure
+    /// stored-state read, so `ProcessExecutor` answers it in-process like `object_directly_readable`.
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError>;
 
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
@@ -462,28 +576,9 @@ pub trait Executor: Send + Sync {
     /// that one is a disclosure filter whose anchor walk skips store errors.
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
 
-    /// ADR-0083 half 2's `onDelete` read-gate pin: would
-    /// `principal` have been able to read `object_path` DIRECTLY, evaluated against
-    /// `attrs` — a PRE-DELETE snapshot of the object's own attrs — rather than the
-    /// live store (which no longer holds the object by the time a subtree delivery
-    /// renders). Resolves the standard ADR-0062 ladder over the snapshot: the
-    /// object's OWN `$policy` if `attrs` carries one; else the nearest marked
-    /// governing anchor AS OF NOW (the anchor is a separate, non-deleted object, so
-    /// a live lookup here is the same benign point-in-time TOCTOU every other gate
-    /// already tolerates); else the global default. A policy check only — no verb
-    /// code runs — so `ProcessExecutor` answers in-process, exactly like
-    /// `object_directly_readable` above.
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool;
-
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
-    /// instead of `object_get_blob` then `object_get` each re-reading it (review Perf-M1,
-    /// a flat 2× on every non-binary read). Required, with no default: the two methods a default
+    /// instead of a blob read then an object read, each re-reading it. Required, with no default: the two methods a default
     /// could compose return `Option` and cannot carry a store fault, so a default would answer an
     /// error as "absent" (restact#999). The ACL semantics are those of the two methods it replaces
     /// (object-level `$policy` for a blob, per-property ACL for JSON).
@@ -492,31 +587,48 @@ pub trait Executor: Send + Sync {
     /// The object's owner (`$owner`), or `None` if unset / no data, or
     /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL
     /// helper for `DELETE /v1/<obj>` (ADR-0030).
-    fn object_owner(&self, object_path: &str) -> Option<String>;
+    ///
+    /// `Err` is a store fault (`Unavailable`): never read it as "absent" (restact#1082).
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 
     /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) as
     /// wire tokens, returning `(owner, {read,write,delete})`. This backs the
     /// metadata channel `GET /v1/<obj>?meta=policy` — `$policy` stays out of the
     /// representation (concepts §13), so this is the only way to read it back.
-    /// Gated on **manage authority**: only a principal the object's `write` policy
-    /// admits (the owner, or a delegated `role:`/`scope:`/`sub:` manager who may
-    /// SET `$policy`) may read it. Everyone else — and a non-existent object — get
+    /// Gated on whoever may SET `$policy`: the nearest marked anchor's owner when one
+    /// governs the object (plus the object's own owner when it is itself a marked anchor), else the object's own owner (an ownerless object is owned by
+    /// `anonymous`); no `write` grant admits it. Everyone else — and a non-existent object — get
     /// `None`, which the handler maps to `404` (absent-indistinguishable; no
     /// existence or authorization oracle, like the object read gate).
     /// `raw=true` returns the STORED `$policy` (only explicitly-set dimensions;
     /// unset stay empty — ADR-0034); `false` returns the EFFECTIVE policy (defaults
     /// filled — which under ADR-0062 may come from a governing anchor). The
-    /// manage-authority gate is identical for both, and under inheritance uses the
-    /// effective (possibly inherited) write policy. The third tuple element is the
+    /// gate is identical for both. The third tuple element is the
     /// governance `source` (ADR-0062): `Some("self"|"default"|<anchor-path>)` when
     /// policy inheritance is enabled, `None` when the feature is off (so the handler
     /// omits the field and `?meta=policy` output stays byte-identical).
+    ///
+    /// `Err` is a store fault on the object's own record or its governing-policy walk
+    /// (`Unavailable`), never the `None` of an absent or denied object. Required, with no default.
     fn object_policy(
         &self,
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
+    ) -> std::result::Result<Option<(String, ObjectPolicyRecord, Option<String>)>, InvokeError>;
+
+    /// The read-boundary advisory for a `get`/`list` accessor route: `Some` when its
+    /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
+    /// what `caller` may see (manage authority over every object consulted), else `None`. Pure reads;
+    /// any fault or refused gate is `None`. `anonymous_only` is true on a host with no authentication.
+    /// Required, with no default: a default `None` would silently drop the advisory under an executor
+    /// that forgot to delegate.
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<AccessorAdvisory>;
 
     /// ADR-0109 D10: the provenance record of `object_path` for
     /// `GET /v1/<obj>?meta=provenance` (`object-provenance`), or `None` when the
@@ -524,8 +636,11 @@ pub trait Executor: Send + Sync {
     /// own `$policy.read`, or its governing anchor's (ADR-0062), exactly the first test a
     /// `GET` of it applies -- so a denial and an absent object are indistinguishable
     /// (`404`). A legacy object (written before the feature) answers `Some({})`.
+    ///
+    /// `Err` is a store fault (`Unavailable`), never the `None` of an absent or denied object.
+    /// Required, with no default.
     fn object_provenance(&self, object_path: &str, principal: &Principal)
-        -> Option<serde_json::Value>;
+        -> std::result::Result<Option<serde_json::Value>, InvokeError>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default
@@ -566,12 +681,18 @@ pub trait Executor: Send + Sync {
     /// 429 can carry an honest `Retry-After` and detail (ADR-0057).
     fn quota_exceeded(&self, tenant: &str) -> Option<QuotaHit>;
 
+    /// RESTACT_QUOTA_VERBS: `Err` when a write at `route` would CREATE a stored deployment record for
+    /// `owner` while `owner` already owns the cap many (or the count cannot be read). `Ok` with no
+    /// cap, or when the route already has a stored record. Soft: read, not reserved. Required of
+    /// every executor so a new wrapper cannot silently skip the cap.
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal>;
+
     /// Record one metered operation (e.g. a data-plane write) against `tenant`.
     fn quota_debit(&self, tenant: &str, fuel: u64);
 
     /// ADR-0094 D6: `Some(hit)` when `tenant` is at or over one of the three
     /// egress caps, counting the call about to run. Checked BEFORE a mediated
-    /// call (the `quota_storage_exceeded` precedent). Default `None` — a backend
+    /// call. Default `None` — a backend
     /// with no egress accounting never gates.
     fn quota_egress_exceeded(&self, _tenant: &str) -> Option<QuotaHit> {
         None
@@ -580,18 +701,6 @@ pub trait Executor: Send + Sync {
     /// ADR-0094 D6: record one mediated call's measured bytes + wall time
     /// against `tenant`. Default no-op; the in-process executor tallies it.
     fn quota_debit_egress(&self, _tenant: &str, _bytes: u64, _wall_ms: u64) {}
-
-    /// `Some(hit)` when storing `additional` blob bytes would push `tenant` over
-    /// its storage quota (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). Checked before
-    /// a blob `PUT`. The default is `None` (no storage cap); the in-process
-    /// executor consults its quotas.
-    fn quota_storage_exceeded(&self, _tenant: &str, _additional: u64) -> Option<QuotaHit> {
-        None
-    }
-
-    /// Record `bytes` of stored blob against `tenant`'s storage quota (ADR-0053). Default
-    /// no-op; the in-process executor tallies it.
-    fn quota_debit_storage(&self, _tenant: &str, _bytes: u64) {}
 
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `create_only`
     /// is `If-None-Match: *` (restact#182): an existing slot is refused
@@ -643,10 +752,44 @@ pub trait Executor: Send + Sync {
 /// to [`Executor::readers_can_read`], which reads the live store on
 /// every call (no cache) and answers `false` for an absent object or a store
 /// error, for exactly the principal passed.
-pub struct ExecutorReaders<'a>(pub &'a dyn Executor);
+pub(crate) struct ExecutorReaders<'a>(pub &'a dyn Executor);
 
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
     fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
         self.0.readers_can_read(path, principal)
+    }
+}
+
+/// Which accessor a read-boundary advisory is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessorVerb {
+    Get,
+    List,
+}
+
+/// What the advisory's object read was taken from: the object the accessor is deployed on, or the
+/// baseline of an instance created without its own `$policy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessorTarget {
+    Object,
+    Instance,
+}
+
+/// An accessor whose `execute` is narrower than the object read it fronts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessorAdvisory {
+    pub verb: AccessorVerb,
+    pub target: AccessorTarget,
+}
+
+impl AccessorAdvisory {
+    /// The `Restact-Warning` member. A fixed string per case: nothing request-derived reaches a header.
+    pub fn header_member(&self) -> &'static str {
+        match (self.verb, self.target) {
+            (AccessorVerb::Get, AccessorTarget::Object) => "accessor-read-boundary;verb=get;target=object",
+            (AccessorVerb::Get, AccessorTarget::Instance) => "accessor-read-boundary;verb=get;target=instance",
+            (AccessorVerb::List, AccessorTarget::Object) => "accessor-read-boundary;verb=list;target=object",
+            (AccessorVerb::List, AccessorTarget::Instance) => "accessor-read-boundary;verb=list;target=instance",
+        }
     }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Generic OIDC / JWKS verification test (ADR-0026 Phase 2).
 #
 # Exercises the *live* JWKS-fetch path that the in-process unit tests mock: a
@@ -23,8 +24,9 @@ command -v node >/dev/null 2>&1 || { echo "this test needs node to serve JWKS + 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 IDENT=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-oidc.XXXXXX")"
-LOG="${TMPDIR:-/tmp}/restact-oidc.log"
-NODELOG="${TMPDIR:-/tmp}/restact-oidc-jwks.log"
+run_dir_init oidc
+LOG="$RUN_DIR/host.log"
+NODELOG="$RUN_DIR/jwks.log"
 TOK_FILE="$(mktemp "${TMPDIR:-/tmp}/restact-oidc-tok.XXXXXX")"
 SERVE_JS="$(mktemp "${TMPDIR:-/tmp}/restact-oidc-serve.XXXXXX.js")"
 JWKS_PORT=   # chosen by the OS (node listens on :0) and reported back via $TOK_FILE
@@ -37,9 +39,11 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 cleanup() {
+  local rc=$?
   [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }
   [ -n "$NODE" ] && { kill "$NODE" 2>/dev/null; wait "$NODE" 2>/dev/null; }
   rm -rf "$DATA" "$TOK_FILE" "$SERVE_JS"
+  run_dir_finish "$rc"
 }
 trap cleanup EXIT
 
@@ -139,6 +143,9 @@ code() {
   [ "$c" = "$want" ] && ok "$desc (HTTP $c)" || bad "$desc — wanted $want, got $c"
 }
 # body <desc> <want-substr> <curl-args...>
+# A verb reads a principal as a pairwise identifier, not the token's subject (ADR-0173 D4): relations, not literals.
+call() { curl -gs "$@"; }
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
 body() {
   local desc="$1" want="$2"; shift 2
   local out; out="$(curl -gs "$@")"
@@ -146,12 +153,12 @@ body() {
 }
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
 say "Build host + example verbs"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
 
 say "Start local JWKS server (node) + host (RESTACT_OIDC_*, no HS256 secret)"
 start_jwks || { echo "jwks server did not start; see $NODELOG"; exit 2; }
@@ -164,11 +171,16 @@ BOBH=(-H "Authorization: Bearer $VALID_BOB")
 
 say "Valid OIDC token establishes the principal (subject/roles/scopes)"
 code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public&$WALL"
-body "alice sees her subject"   "alice@corp.example" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+A1="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"; A2="$(call "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+B1="$(call "${BOBH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+is_pw "alice sees a pairwise subject" "$A1"
+is_pw "bob sees a pairwise subject" "$B1"
+[ "$A1" = "$A2" ] && ok "alice's two calls read the same identifier" || bad "alice's identifier changed: '$A1' vs '$A2'"
+[ "$A1" != "$B1" ] && ok "alice and bob read different identifiers" || bad "alice and bob read the same identifier '$A1'"
 body "alice is not anonymous"   "false"  "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
 body "alice sees her roles"     "editor" "${AH[@]}" -X POST --data-binary 'roles'  "$B/v1/who:me"
 body "alice sees her scopes"    "write"  "${AH[@]}" -X POST --data-binary 'scopes' "$B/v1/who:me"
-body "alice sees a scalar claim" "eng"   "${AH[@]}" -X POST --data-binary 'claim dept' "$B/v1/who:me"
+body "alice's claims are withheld by default" "<none>" "${AH[@]}" -X POST --data-binary 'claim dept' "$B/v1/who:me"
 body "anonymous sees 'anonymous'" "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 
 say "MOO ownership: the verified subject owns its uploads"
@@ -186,7 +198,10 @@ code "garbage bearer -> 401"     401 -H "Authorization: Bearer not.a.jwt"   -X P
 
 say "Reserved external subjects (restact#325): OIDC, prefix agent:"
 stop_host
-start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" || { echo "host did not restart; see $LOG"; exit 2; }
+# The checks below read which subject was accepted, so verbs see real identities here (ADR-0173 D1); the store
+# records the mode, so the switch is the operator's act.
+RESTACT_DATA_DIR="$DATA" ./target/debug/restactd identity-key mode real >>"$LOG" 2>&1 || { echo "identity-key mode real failed; see $LOG"; exit 2; }
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" || { echo "host did not restart; see $LOG"; exit 2; }
 for t in AGENT COLON SPACE ZWSP; do
   tok="${!t}"
   code "$t who:me -> 401"  401 -H "Authorization: Bearer $tok" -X POST --data-binary 'whoami' "$B/v1/who:me"
@@ -202,7 +217,7 @@ done
 
 say "RESTACT_EXTERNAL_SUBJECT_ALLOW=colon admits only the colon rule"
 stop_host
-start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon || { echo "host did not restart; see $LOG"; exit 2; }
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon || { echo "host did not restart; see $LOG"; exit 2; }
 body "COLON who:me returns the workload subject" "repo:o/r:ref:refs/heads/main" -H "Authorization: Bearer $COLON" -X POST --data-binary 'whoami' "$B/v1/who:me"
 for t in AGENT SPACE ZWSP; do
   tok="${!t}"
@@ -211,7 +226,7 @@ done
 
 say "HS256 beside OIDC: the reserved namespace is served on the same header"
 stop_host
-start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_JWT_SECRET="$HS_SECRET" || { echo "host did not restart; see $LOG"; exit 2; }
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_JWT_SECRET="$HS_SECRET" || { echo "host did not restart; see $LOG"; exit 2; }
 body "HS256 agent:ws:slug is served" "agent:ws:slug" -H "Authorization: Bearer $HS_AGENT" -X POST --data-binary 'whoami' "$B/v1/who:me"
 code "OIDC AGENT is still refused" 401 -H "Authorization: Bearer $AGENT" -X POST --data-binary 'whoami' "$B/v1/who:me"
 

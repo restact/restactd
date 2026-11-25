@@ -1,0 +1,414 @@
+//! The steps of the draft's "Verifying a delivery" that make no call into an executor (ADR-0161 D17):
+//! the size and route checks, the header fields, the key checks, the MAC under its semaphore, and the
+//! replay identity. The edge (`invoke.rs`) orders them, runs the claim and invokes the verb.
+//!
+//! A refusal is a [`Refused`]: the wire answer and the one audit reason. Every step-5 refusal is
+//! byte-identical on the wire, so a sender cannot tell which check failed.
+
+use super::keys::{KeyCache, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
+use super::schemes::{self, Parsed, Reason, Scheme};
+use crate::quota::QuotaClock;
+use crate::sync::LockExt;
+use crate::webhook_replay::{FullScope, ReplayId, Retention, HOST_CAP_VAR, OWNER_CAP_VAR};
+use axum::http::StatusCode;
+use axum::body::Bytes;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+pub(crate) const SIGNED_ONLY: &str = "this route accepts only signed deliveries";
+pub(crate) const OWN_ROUTE_ONLY: &str = "this verb accepts only signed deliveries at its own route";
+/// Step 5's one detail: it names neither the check that failed nor anything about the reference.
+const UNAVAILABLE: &str = "this route cannot verify deliveries right now; try again shortly";
+
+/// `github` keeps an identity for 72 hours from acceptance; a timestamped scheme for the window plus
+/// a 60 s margin for clock skew (ADR-0161 D21).
+const GITHUB_RETENTION_SECS: u64 = 72 * 3600;
+const TIMESTAMP_RETENTION_SECS: u64 = 360;
+
+/// A refused delivery: the answer and the audit reason from the draft's closed set.
+#[derive(Debug)]
+pub(crate) struct Refused {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) detail: String,
+    /// The audit reason (draft, "Failures and audit").
+    pub(crate) reason: &'static str,
+    /// `owner` or `host`, on a `guard-full` refusal.
+    pub(crate) scope: Option<&'static str>,
+    /// Step 5's `503` carries `Retry-After: 1`.
+    pub(crate) retry_after: bool,
+}
+
+fn refused(status: StatusCode, code: &'static str, detail: String, reason: &'static str) -> Refused {
+    Refused { status, code, detail, reason, scope: None, retry_after: false }
+}
+
+/// Step 5's refusal: one status, one detail and one header whatever failed.
+pub(crate) fn unavailable(reason: &'static str) -> Refused {
+    Refused { retry_after: true, ..refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", UNAVAILABLE.to_string(), reason) }
+}
+
+/// A delivery the claim limiter did not admit (ADR-0183), refused before anything was claimed: the owner's
+/// account share is `429` `quota`, a node with no capacity left `503` `unavailable`. The detail says it is
+/// the node's claim capacity, not the replay guard, so no variable is named.
+pub(crate) fn claim_not_admitted(account_share: bool) -> Refused {
+    let r = if account_share {
+        refused(StatusCode::TOO_MANY_REQUESTS, "quota", "the owner's webhook account has too many deliveries starting on this node; retry shortly".to_string(), "quota")
+    } else {
+        refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "this node is starting too many deliveries (its claim capacity, not the replay guard); retry later".to_string(), "guard-full")
+    };
+    Refused { retry_after: true, ..r }
+}
+
+/// `403 signature-invalid`, the draft's detail and one reason (steps 4 and 6).
+fn signature_invalid(why: &str, reason: &'static str) -> Refused {
+    refused(StatusCode::FORBIDDEN, "signature-invalid", format!("{SIGNED_ONLY}: {why}"), reason)
+}
+
+/// Step 1: the content is no larger than the server verifies.
+pub(crate) fn check_size(len: usize, cap: usize) -> Result<(), Refused> {
+    if len > cap {
+        return Err(refused(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload-too-large",
+            format!("the delivery is larger than the {cap} bytes this server verifies"),
+            "too-large",
+        ));
+    }
+    Ok(())
+}
+
+/// Step 2: the request reaches the verb at the route it is defined at, not by inheritance.
+pub(crate) fn check_route(requested: &str, defining: Option<&str>) -> Result<(), Refused> {
+    let own = defining.is_some_and(|d| crate::registry::canonical_route(d) == crate::registry::canonical_route(requested));
+    if own {
+        return Ok(());
+    }
+    Err(refused(StatusCode::FORBIDDEN, "forbidden", OWN_ROUTE_ONLY.to_string(), "wrong-route"))
+}
+
+/// Step 4: the scheme's header fields, read from the raw map (none for an entry that carries no
+/// request, so the facet gets `missing-header`).
+pub(crate) fn parse_fields(scheme: Scheme, headers: Option<&axum::http::HeaderMap>, now_secs: i64) -> Result<Parsed, Refused> {
+    let empty = axum::http::HeaderMap::new();
+    schemes::parse(scheme, headers.unwrap_or(&empty), now_secs).map_err(|r| signature_invalid(r.as_str(), r.as_str()))
+}
+
+/// The entries a reference's `verifiers` member lists, as `(route, owner)`.
+type Listed = Vec<(String, String)>;
+
+/// Step 5 up to the key: the owner is still who accepted the deliveries, the reference is a canonical
+/// path under the mount, the owner may read it and its `verifiers` member lists this route and owner.
+/// `read` is the owner's own read of the reference, so a reference it cannot read answers as an absent one.
+pub(crate) fn check_reference(
+    mount: Option<&str>,
+    decl: &crate::http_verb::VerifyDecl,
+    route: &str,
+    owner: &str,
+    read: impl FnOnce(&str) -> Option<crate::store::Attrs>,
+) -> Result<(), Refused> {
+    if decl.accepted_by != owner {
+        return Err(unavailable("owner-changed"));
+    }
+    let reference = decl.secret.as_str();
+    let canonical = reference.split('/').all(|seg| !seg.is_empty());
+    if !canonical || !mount.is_some_and(|m| crate::secrets::mount_matches(m, reference)) {
+        return Err(unavailable("not-bound"));
+    }
+    let Some(record) = read(reference) else { return Err(unavailable("secret-denied")) };
+    let listed: Listed = crate::http_verb::verify_deploy::listed(&record).unwrap_or_default();
+    let route = crate::registry::canonical_route(route);
+    if !listed.iter().any(|(r, o)| crate::registry::canonical_route(r) == route && o == owner) {
+        return Err(unavailable("not-bound"));
+    }
+    Ok(())
+}
+
+/// The first 16 bytes of the SHA-256 of the owner's webhook account key (ADR-0161 D21).
+pub(crate) fn owner_tag(owner: &str) -> OwnerTag {
+    let key = super::account::CostAccount::webhook(owner).quota_key();
+    let d = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&d.as_ref()[..16]);
+    tag
+}
+
+/// A key and the instant it was resolved; the bytes wipe on drop.
+pub(crate) struct Key {
+    bytes: Zeroizing<Vec<u8>>,
+    resolved_at: Instant,
+}
+
+fn decode(scheme: Scheme, resolved: &ResolvedKey) -> Result<Key, Refused> {
+    match schemes::decode_key(scheme, resolved.key.expose_bytes()) {
+        Ok(bytes) => Ok(Key { bytes, resolved_at: resolved.resolved_at }),
+        Err(r @ Reason::KeyTooShort) => Err(unavailable(r.as_str())),
+        Err(_) => Err(unavailable("key-too-short")),
+    }
+}
+
+/// Step 5's key: from the cache or one resolve, then the 16-byte floor.
+pub(crate) async fn resolve_key(cache: &KeyCache, owner: OwnerTag, reference: &str, scheme: Scheme) -> Result<Key, Refused> {
+    let resolved = cache.lookup(owner, reference).await.map_err(|r: KeyRefusal| unavailable(r.audit_reason()))?;
+    decode(scheme, &resolved)
+}
+
+/// The blocking-thread bound of step 6: `max(2, cores / 2)` permits, of which one owner tag may hold
+/// at most half, so a flood signed for one owner cannot starve every other owner's deliveries.
+pub(crate) fn mac_permits_for(cores: usize) -> usize {
+    (cores / 2).max(2)
+}
+
+struct GateInner {
+    total: usize,
+    owner_cap: usize,
+    st: Mutex<GateState>,
+    freed: tokio::sync::Notify,
+}
+
+struct GateState {
+    free: usize,
+    held: HashMap<OwnerTag, usize>,
+}
+
+pub(crate) struct MacGate {
+    inner: Arc<GateInner>,
+}
+
+impl std::fmt::Debug for MacGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacGate").field("total", &self.inner.total).field("free", &self.free()).finish()
+    }
+}
+
+/// A MAC slot; it returns to the gate when dropped.
+pub(crate) struct MacPermit {
+    inner: Arc<GateInner>,
+    owner: OwnerTag,
+}
+
+impl Drop for MacPermit {
+    fn drop(&mut self) {
+        {
+            let mut st = self.inner.st.lock_safe();
+            st.free += 1;
+            if let Some(n) = st.held.get_mut(&self.owner) {
+                *n -= 1;
+                if *n == 0 {
+                    st.held.remove(&self.owner);
+                }
+            }
+        }
+        self.inner.freed.notify_waiters();
+    }
+}
+
+impl MacGate {
+    pub(crate) fn new(total: usize) -> MacGate {
+        let total = total.max(1);
+        let inner = GateInner { total, owner_cap: (total / 2).max(1), st: Mutex::new(GateState { free: total, held: HashMap::new() }), freed: tokio::sync::Notify::new() };
+        MacGate { inner: Arc::new(inner) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.inner.total
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_cap(&self) -> usize {
+        self.inner.owner_cap
+    }
+
+    pub(crate) fn free(&self) -> usize {
+        self.inner.st.lock_safe().free
+    }
+
+    /// A permit if one is free and `owner` is under its share.
+    pub(crate) fn try_acquire(&self, owner: OwnerTag) -> Option<MacPermit> {
+        let mut st = self.inner.st.lock_safe();
+        if st.free == 0 || st.held.get(&owner).copied().unwrap_or(0) >= self.inner.owner_cap {
+            return None;
+        }
+        st.free -= 1;
+        *st.held.entry(owner).or_insert(0) += 1;
+        Some(MacPermit { inner: self.inner.clone(), owner })
+    }
+
+    /// Waits for a permit; the request's own timeout bounds the wait, as it drops this future.
+    pub(crate) async fn acquire(&self, owner: OwnerTag) -> MacPermit {
+        loop {
+            let notified = self.inner.freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(p) = self.try_acquire(owner) {
+                return p;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// One MAC on a blocking thread, the permit moving into the closure so the thread count stays
+/// bounded after the request gives up.
+async fn mac_once(gate: &MacGate, owner: OwnerTag, key: Key, parsed: &Arc<Parsed>, body: &Bytes) -> Result<[u8; 32], Refused> {
+    let permit = gate.acquire(owner).await;
+    let (parsed, body) = (parsed.clone(), body.clone());
+    let joined = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        schemes::verify(&key.bytes, &[&parsed.prefix, &body], &parsed.candidates)
+    })
+    .await;
+    match joined {
+        Ok(Ok(mac)) => Ok(mac),
+        Ok(Err(_)) => Err(signature_invalid("does not match", "mismatch")),
+        Err(_) => Err(unavailable("secret-unavailable")),
+    }
+}
+
+/// Step 6: the MAC over the scheme's signed content. A mismatch against a key older than five seconds
+/// re-resolves the key once and checks again, so a key rotated on another node verifies at once; no
+/// MAC permit is held across the re-resolve. Returns the MAC the server computed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_signature(
+    gate: &MacGate,
+    cache: &KeyCache,
+    owner: OwnerTag,
+    reference: &str,
+    scheme: Scheme,
+    parsed: &Arc<Parsed>,
+    body: &Bytes,
+    key: Key,
+) -> Result<[u8; 32], Refused> {
+    let stale = key.resolved_at;
+    match mac_once(gate, owner, key, parsed, body).await {
+        Err(first) if first.reason == "mismatch" => match cache.refresh(owner, reference, stale).await {
+            RefreshOutcome::Refreshed(newer) => mac_once(gate, owner, decode(scheme, &newer)?, parsed, body).await,
+            RefreshOutcome::RateLimited => Err(signature_invalid("does not match", "rate-limited")),
+            RefreshOutcome::Mismatch => Err(first),
+        },
+        other => other,
+    }
+}
+
+/// The identity of a delivery: the route, the reference path and the MAC the server computed, NUL
+/// separated (ADR-0161 D21). The route is the verb's own, never the request target's text.
+pub(crate) fn replay_identity(route: &str, reference: &str, mac: &[u8; 32]) -> ReplayId {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(crate::registry::canonical_route(route).as_bytes());
+    ctx.update(&[0]);
+    ctx.update(reference.as_bytes());
+    ctx.update(&[0]);
+    ctx.update(mac);
+    let mut id = [0u8; 32];
+    id.copy_from_slice(ctx.finish().as_ref());
+    id
+}
+
+/// How long the identity is kept: `github` for 72 hours, a timestamped scheme until its timestamp plus 360 s.
+pub(crate) fn retention(parsed: &Parsed) -> Retention {
+    match parsed.timestamp {
+        Some(ts) => Retention::Until(ts.saturating_add(TIMESTAMP_RETENTION_SECS)),
+        None => Retention::For(GITHUB_RETENTION_SECS),
+    }
+}
+
+/// Step 7's refusal when the guard cannot record another identity; the detail names the scope's variable.
+pub(crate) fn guard_full(scope: FullScope) -> Refused {
+    let (name, detail) = match scope {
+        FullScope::Owner => ("owner", format!("the replay guard for this route's owner is full; the server operator can raise {OWNER_CAP_VAR}")),
+        FullScope::Host => ("host", format!("this server's replay guard is full; the server operator can raise {HOST_CAP_VAR}")),
+    };
+    Refused { scope: Some(name), ..refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail, "guard-full") }
+}
+
+/// The audit counter's name (draft, "Audit"): `scheme`, `outcome` and `reason`, and no route, whose
+/// values an attacker chooses without bound.
+pub(crate) const DELIVERIES_COUNTER: &str = concat!("restact", ".webhook.deliveries");
+/// Audit lines of steps 1 to 4 that the limiter withheld.
+pub(crate) const AUDIT_DROPPED_COUNTER: &str = concat!("restact", ".webhook.audit.dropped");
+
+pub(crate) fn delivery_labels(scheme: &str, outcome: &str, reason: &str) -> [(&'static str, String); 3] {
+    [("scheme", scheme.to_string()), ("outcome", outcome.to_string()), ("reason", reason.to_string())]
+}
+
+/// The reasons a sender can trigger for free (steps 1 to 4); their lines are rate-limited.
+fn is_free_reason(reason: &str) -> bool {
+    matches!(reason, "too-large" | "wrong-route" | "missing-header" | "malformed-header" | "stale-timestamp" | "future-timestamp")
+}
+
+/// Lines per reason per window for steps 1 to 4: enough to see a pattern, too few to fill a log.
+const AUDIT_LINES_PER_WINDOW: u32 = 20;
+const AUDIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The limiter a host starts with.
+pub(crate) fn default_audit_limiter() -> AuditLimiter {
+    AuditLimiter::new(AUDIT_LINES_PER_WINDOW, AUDIT_WINDOW, Arc::new(crate::quota::InstantClock))
+}
+
+/// Count a delivery's outcome, and write its audit line unless the limiter withholds it. The line names
+/// the reason, the scheme and the route; never the signature, the key, its length or the content.
+pub(crate) fn record(limiter: &AuditLimiter, route: &str, scheme: &str, outcome: &str, reason: &str, scope: Option<&str>) {
+    crate::telemetry::metrics::add_counter(DELIVERIES_COUNTER, 1, &delivery_labels(scheme, outcome, reason));
+    if outcome == "accepted" {
+        return;
+    }
+    if is_free_reason(reason) && !limiter.admit(reason) {
+        return;
+    }
+    let route = crate::egress::escape_field(route);
+    // A delivery with no draft reason (an unknown outcome, a verb's own failure) names its outcome instead,
+    // so the line never carries a reason outside the draft's closed set.
+    let what = if reason == "none" { format!("outcome={outcome}") } else { format!("reason={reason}") };
+    match scope {
+        Some(scope) => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route} scope={scope}"),
+        None => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route}"),
+    }
+}
+
+/// A per-reason window on the audit lines that anyone can trigger for free (steps 1 to 4); the lines
+/// past the window are counted, not written.
+pub(crate) struct AuditLimiter {
+    max: u32,
+    window: Duration,
+    clock: Arc<dyn QuotaClock>,
+    seen: Mutex<HashMap<String, (Instant, u32)>>,
+    dropped: AtomicU64,
+}
+
+impl std::fmt::Debug for AuditLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLimiter").field("max", &self.max).field("dropped", &self.dropped()).finish()
+    }
+}
+
+impl AuditLimiter {
+    pub(crate) fn new(max_per_window: u32, window: Duration, clock: Arc<dyn QuotaClock>) -> Self {
+        Self { max: max_per_window, window, clock, seen: Mutex::new(HashMap::new()), dropped: AtomicU64::new(0) }
+    }
+
+    /// Whether a line for `reason` may be written now.
+    pub(crate) fn admit(&self, reason: &str) -> bool {
+        let now = self.clock.now();
+        let mut seen = self.seen.lock_safe();
+        let slot = seen.entry(reason.to_string()).or_insert((now, 0));
+        if now.saturating_duration_since(slot.0) >= self.window {
+            *slot = (now, 0);
+        }
+        if slot.1 < self.max {
+            slot.1 += 1;
+            return true;
+        }
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        crate::telemetry::metrics::add_counter(AUDIT_DROPPED_COUNTER, 1, &[("reason", reason.to_string())]);
+        false
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
