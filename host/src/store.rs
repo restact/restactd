@@ -164,6 +164,11 @@ pub struct DeploymentRecord {
     // ordinary wasm verb (so framing/interpretation is keyed on its presence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sha256: Option<String>,
+    /// `sha256` names a component, set by the host when it writes the record (never a deploy parameter), so a
+    /// restore in an isolation worker need not read the blob to learn it. Absent means unknown (the restore
+    /// reads the blob); a rewrite carries it unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub component: bool,
     // Declared data properties on this verb's object (ADR-0020). Empty = none
     // declared → all attributes default to instance-scoped, mutable, public.
     #[serde(default)]
@@ -4614,6 +4619,9 @@ impl FsStore {
                 break;
             }
             written += 1;
+            if written == 1 {
+                test_pause("RESTACT_TEST_FS_BATCH_PAUSE_DIR");
+            }
         }
         if failure.is_none() {
             failure = publish().err();
@@ -7164,6 +7172,7 @@ mod tests {
             input_schema: None,
             output_schema: None,
             source_sha256: None,
+            component: false,
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,

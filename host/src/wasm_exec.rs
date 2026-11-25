@@ -393,6 +393,9 @@ pub(crate) struct ExecCtx {
     /// source-language verb doesn't re-read the store every invoke (perf-F1).
     /// Bounded; keyed by `source_sha256`.
     source_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
+    /// An isolation worker's per-invocation verdicts on the code it runs (restactd#1816): its restore skips the
+    /// code reads, so each distinct blob is read once here, on first use. `None` in every other role.
+    code_checks: Option<Arc<Mutex<lifecycle::BlobMemo>>>,
     /// Per-tenant quota ledger. Shared here (not just on `WasmtimeExecutor`) so
     /// server-initiated invocations (lifecycle hooks, ADR-0039) can charge their
     /// registrant's tenant from the engine, where only `&ExecCtx` is in hand.
@@ -618,6 +621,34 @@ impl ExecCtx {
             ))),
             Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
         }
+    }
+
+    /// The fault of the code `dv` runs, read on its first use in an isolation worker, whose restore skips the
+    /// read (ADR-0016 amendment). `None` in any other role, for a native entry and for healthy code.
+    fn unchecked_code_fault(&self, route: &str, dv: &DeployedVerb) -> Option<CodeFault> {
+        let memo = self.code_checks.as_ref()?;
+        if dv.native.is_some() {
+            return None;
+        }
+        let held = memo.lock_safe().cached(&dv.sha256);
+        let verdict = held.unwrap_or_else(|| {
+            let read = lifecycle::BlobMemo::read(&*self.store, &dv.sha256);
+            memo.lock_safe().remember(&dv.sha256, read.clone());
+            read
+        });
+        if matches!(verdict, Ok(Some(true))) || (matches!(verdict, Ok(Some(false))) && dv.source_sha256.is_some()) {
+            return None;
+        }
+        let route_esc = crate::egress::escape_field(route);
+        let (fault, warning) = match verdict {
+            Ok(Some(_)) => (CodeFault::Missing, format!("blob {} is not a component for '{route_esc}'", dv.sha256)),
+            Ok(None) => (CodeFault::Missing, format!("blob {} missing for '{route_esc}'", dv.sha256)),
+            Err(e) => (e.code_fault(), format!("blob read failed for '{route_esc}': {e}")),
+        };
+        if self.registry.warn_first(format!("{route}|{}", dv.sha256)) {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "warning: {warning}");
+        }
+        Some(fault)
     }
 
     /// Fetch a source blob by hash through a bounded in-memory cache (perf-F1).
@@ -2636,6 +2667,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
         // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
         // nothing was staged (`batch` empty): no span for a commit with no writes.
+        // An isolation worker asks its parent first, so the kill deadline cannot land inside the write within the
+        // cap (ADR-0185); a refusal or a dead channel discards the set, nothing written. A no-op elsewhere.
+        if !batch.is_empty() {
+            if let Err(e) = crate::frames::request_commit() {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: atomic-invocation commit DISCARDED (the parent gave no leave to write: {e})");
+                return Err(commit_fault("write", &std::io::Error::other(e.to_string())));
+            }
+        }
         let batch_start = std::time::Instant::now();
         let _op_span_entered = if !batch.is_empty() {
             let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
@@ -5586,6 +5625,13 @@ fn invoke_core_resolved(
         }
         return Err(code_fault_error(fault));
     }
+    // An isolation worker's restore did not read the code, so this is where a missing or damaged blob fences.
+    if let Some(fault) = ctx.unchecked_code_fault(route, &dv) {
+        if is_root {
+            crate::request::mark_store_fault(route, fault);
+        }
+        return Err(code_fault_error(fault));
+    }
 
     // Required features (draft, Deployment profile): after the execute check, so a caller who may
     // not run the verb learns nothing of it, and on this one path every invocation takes: a root,
@@ -8236,6 +8282,9 @@ mod js_tick_env_tests;
 
 #[cfg(test)]
 mod js_heap_cap_tests;
+
+#[cfg(test)]
+mod js_stack_overflow_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;

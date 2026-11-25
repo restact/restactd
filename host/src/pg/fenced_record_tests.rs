@@ -29,7 +29,16 @@ fn who(s: &str) -> Principal {
 fn on_scratch(what: &'static str, body: impl FnOnce(String) + Send + 'static) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(with_scratch(what, 1, |url| async move {
-        std::thread::spawn(move || body(url)).join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        // The body's thread draws its backends from the units `with_scratch` reserved, not from a second
+        // reservation made while those are held: with more test threads than the gate has permits, every
+        // test would hold one reservation and wait for another.
+        let units = test_support::detach_scope();
+        std::thread::spawn(move || {
+            let _scope = units.map(test_support::scope);
+            body(url)
+        })
+        .join()
+        .unwrap_or_else(|p| std::panic::resume_unwind(p));
     }));
 }
 
@@ -154,5 +163,22 @@ fn pg_fr_a_declared_owner_only_property_stays_hidden_when_the_declaring_blob_is_
         assert!(!matches!(&got, Ok(v) if v.contains("S3CRET-1769")), "failed: a worker that could not read the declaring blob served an owner-only property: {got:?}");
         let ok = ask("bob");
         assert!(ok.is_ok(), "failed: the probe's own blob reads fine, so the verb runs: {ok:?}");
+    });
+}
+
+/// The isolation worker's restore over PostgreSQL reads no component bodies either: the cost the measurement
+/// found (a read per distinct deployed blob, per call) is on this backend. Counted at the store seam.
+#[test]
+fn pg_fr_an_isolation_worker_restore_reads_no_component_bodies() {
+    use crate::tests::restore_blob_read_tests::{build, deploy_all, HEADER_BOUND, N};
+    on_scratch("pg_fr_restore_reads", |scratch| {
+        let backend = test_support::backend(&scratch).expect("connect the scratch backend");
+        let store: Arc<dyn Store> = Arc::new(crate::pg::PgStore::from_backend_with_caps(backend, None, None));
+        deploy_all(&store);
+        let counting = crate::tests::blob_read_tests::CountingStore::new(store);
+        let exec = build(counting.clone(), crate::wasm_exec::StoreRole::IsolationWorker);
+        assert_eq!(exec.descriptors().len(), N, "control: every record restored");
+        let bound = HEADER_BOUND * N as u64;
+        assert!(counting.bytes_read() <= bound, "a worker restore of {N} distinct components read {} blob bytes (bound {bound})", counting.bytes_read());
     });
 }

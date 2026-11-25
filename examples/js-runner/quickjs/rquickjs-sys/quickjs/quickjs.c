@@ -372,6 +372,7 @@ struct JSRuntime {
     JSValue current_exception;
     /* true if inside an out of memory error, to avoid recursing */
     bool in_out_of_memory;
+    bool stack_overflowed; /* set by JS_ThrowStackOverflow, never cleared */
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
     /* true if inside JS_FreeRuntime */
@@ -3208,15 +3209,15 @@ JSRuntime *JS_GetRuntime(JSContext *ctx)
 
 static void update_stack_limit(JSRuntime *rt)
 {
-#if defined(__wasi__)
-    rt->stack_limit = 0; /* no limit */
-#else
-    if (rt->stack_size == 0) {
+    /* On wasm32 the frame address is an address in the shadow stack, which
+       grows down like a native one. The shadow stack sits at the bottom of
+       linear memory, so a top below the size must not wrap to a huge limit
+       that every check would exceed. */
+    if (rt->stack_size == 0 || rt->stack_top <= rt->stack_size) {
         rt->stack_limit = 0; /* no limit */
     } else {
         rt->stack_limit = rt->stack_top - rt->stack_size;
     }
-#endif
 }
 
 void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size)
@@ -8809,7 +8810,41 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 
 static JSValue JS_ThrowStackOverflow(JSContext *ctx)
 {
-    return JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = rt->current_stack_frame;
+    JSValue obj;
+
+    /* A script that caught this error would keep running with a nearly full
+       stack, and a native call from there can run off it. The error is
+       uncatchable, marked before its backtrace is built so that building it
+       runs no script (see JS_ThrowInterrupted). A few builtins (the Promise
+       constructor, a thenable lookup) catch any exception whatever its mark,
+       so the runtime also remembers the overflow for an embedder to read. The
+       counter is zeroed so that the next poll, which every call and every
+       backward branch makes, reaches the embedder's handler at once instead
+       of after a tick of work: nothing that swallowed the error gets to make
+       a call or loop before the handler stops it. */
+    rt->stack_overflowed = true;
+    ctx->interrupt_counter = 0;
+    obj = JS_MakeError2(ctx, JS_RANGE_ERROR, false,
+                        "Maximum call stack size exceeded");
+    if (unlikely(JS_IsException(obj))) {
+        /* out of memory: throw JS_NULL to avoid recursing */
+        obj = JS_NULL;
+    } else {
+        JS_SetUncatchableError(ctx, obj);
+        if (!rt->in_out_of_memory &&
+            (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
+            build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+    }
+    return JS_Throw(ctx, obj);
+}
+
+/* Not declared in quickjs.h: the embedder declares it itself. Set only by
+   JS_ThrowStackOverflow, so no script can set it. */
+bool JS_HasStackOverflowed(JSRuntime *rt)
+{
+    return rt->stack_overflowed;
 }
 
 static JSValue JS_ThrowTypeErrorNotAConstructor(JSContext *ctx,
@@ -8909,7 +8944,8 @@ static void JS_ThrowInterrupted(JSContext *ctx)
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
-    ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    /* After a stack overflow every poll reaches the handler (see JS_ThrowStackOverflow). */
+    ctx->interrupt_counter = rt->stack_overflowed ? 0 : JS_INTERRUPT_COUNTER_INIT;
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
             JS_ThrowInterrupted(ctx);
@@ -51202,7 +51238,7 @@ static int js_regexp_charge(void *opaque, int steps)
     ctx->interrupt_counter -= steps >> 1;
     if (ctx->interrupt_counter > 0)
         return 0;
-    ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    ctx->interrupt_counter = rt->stack_overflowed ? 0 : JS_INTERRUPT_COUNTER_INIT;
     return (rt->interrupt_handler &&
             rt->interrupt_handler(rt, rt->interrupt_opaque));
 }
