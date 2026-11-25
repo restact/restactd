@@ -427,7 +427,7 @@ def table(rows, cols):
 KEY_PHASES = [
     ("parent.spawn", "spawn"), ("worker.startup", "startup"), ("worker.confine", "confine"), ("worker.store_open", "store_open"),
     ("worker.store_manifests", "manifests"), ("worker.store_index", "index"),
-    ("worker.registry_restore", "restore"), ("worker.registry_blob_read", "blob_read"),
+    ("worker.registry_restore", "restore"), ("worker.registry_blob_read", "blob_read"), ("worker.code_check_read", "code_read"),
     ("worker.artifact_ask", "art_ask"), ("worker.artifact_open", "art_open"),
     ("worker.invoke", "invoke"), ("parent.exit_wait", "exit_wait"), ("parent.reap", "reap"), ("worker.total", "w_total"),
 ]

@@ -52,7 +52,7 @@ fn open_worker_executor(
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
         drop(store_open);
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits, loaded_bound);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::IsolationWorker, None, key, identity, wasi_limits, loaded_bound);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -67,7 +67,7 @@ fn open_worker_executor(
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     drop(store_open);
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits, loaded_bound)
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::IsolationWorker, None, key, identity, wasi_limits, loaded_bound)
 }
 
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
@@ -394,6 +394,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             }
         }));
         drop(invoke_phase);
+        WasmtimeExecutor::emit_code_check_reads();
         let unknown_outcome = marks.unknown_outcome;
         // Typed, host-set only: the restore check above, or the fence check refusing the root frame's own route.
         let store_fault = if restore_fault {
