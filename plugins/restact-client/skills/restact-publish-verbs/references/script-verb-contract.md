@@ -135,7 +135,8 @@ scales to dozens of verbs sharing one helper file).
   **caller-visible** — never put secrets in error messages; do use it as your
   debugging channel.
 - A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
-  (a script that catches the failure and returns still succeeds); Python's heap
-  limit raises `MemoryError`, a `422` `script-error`.
+  (a script that catches the failure and returns still succeeds). Recursing past the runner's
+  192 KiB stack (about 680 plain frames) is also `507` `memory-limit`, but uncatchable: no `catch` runs.
+  Python's heap limit raises `MemoryError`, a `422` `script-error`.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
   hot verbs small.

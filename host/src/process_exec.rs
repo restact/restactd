@@ -470,6 +470,17 @@ fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
     (timeout_ms / 20).clamp(100, 1_000).min(timeout_ms / 2)
 }
 
+/// A worker killed within its commit grace of a grant: the batch may be torn on a filesystem store (ADR-0185), so the
+/// operator hears of it. Silent when no grant was given or the kill came well after it.
+fn log_commit_overrun(kill_at: &crate::frames::ExchangeDeadline) {
+    if kill_at.commit_in_flight(Instant::now()) {
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_WORKER,
+            "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown"
+        );
+    }
+}
+
 /// The worker's wasm deadline as unix-epoch milliseconds, measured from now.
 fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
     let now = std::time::SystemTime::now()
@@ -540,6 +551,9 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_TEST_CONFINEMENT_UNAVAILABLE",
     #[cfg(debug_assertions)]
     "RESTACT_TEST_WORKER_PROBE",
+    // Debug builds only: parks a worker's atomic batch after its first key, so a test can outlast the kill deadline.
+    #[cfg(debug_assertions)]
+    "RESTACT_TEST_FS_BATCH_PAUSE_DIR",
     // Debug builds only: the object path whose state write fails inside a worker's atomic batch (#1793).
     #[cfg(debug_assertions)]
     "RESTACT_TEST_FS_BATCH_FAIL_AT",
@@ -1336,7 +1350,9 @@ impl ProcessExecutor {
         // The shas this exchange has asked for: a repeat is a reload, whatever the worker says.
         let mut asked = std::collections::HashSet::new();
         let exchange_phase = phase_timing::stamp();
-        let exchange = crate::frames::serve_exchange(stdout, stdin, deadline_at, &limits, |q| match q.kind {
+        // A granted `commit` request moves the kill later, within a cap (ADR-0185); every kill below reads it.
+        let kill_at = crate::frames::ExchangeDeadline::with_commit_grace(deadline_at, crate::frames::COMMIT_GRACE, crate::frames::COMMIT_GRACE_CAP);
+        let exchange = crate::frames::serve_exchange(stdout, stdin, kill_at.clone(), &limits, |q| match q.kind {
             crate::frames::QueryKind::Artifact => self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at, worker_pid),
             crate::frames::QueryKind::Pairwise => crate::frames::Answer::Err { id: q.id, code: "internal".to_string() },
         });
@@ -1359,7 +1375,7 @@ impl ProcessExecutor {
                             exit_status = Some(status);
                             break;
                         }
-                        Ok(None) if Instant::now() >= deadline_at => {
+                        Ok(None) if Instant::now() >= kill_at.at() => {
                             let _ = child.kill();
                             let _ = child.wait();
                             timed_out = true;
@@ -1390,10 +1406,13 @@ impl ProcessExecutor {
                             exit_status = Some(status);
                             break;
                         }
-                        Ok(None) if !eof || Instant::now() >= deadline_at => {
+                        Ok(None) if !eof || Instant::now() >= kill_at.at() => {
                             cut_at_deadline = eof;
                             let _ = child.kill();
                             let _ = child.wait();
+                            if eof {
+                                log_commit_overrun(&kill_at);
+                            }
                             break;
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
@@ -1408,6 +1427,9 @@ impl ProcessExecutor {
                 // could observe depends on it.
                 reap.fire();
                 crate::request::mark_unknown_outcome();
+                if matches!(e, ExchangeError::Deadline) {
+                    log_commit_overrun(&kill_at);
+                }
                 return match e {
                     ExchangeError::Deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
                     _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),

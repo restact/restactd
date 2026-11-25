@@ -167,7 +167,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). |
+| `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). Only its `sub:` entries are root-scope operators. |
 | `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. `restactd audit ancestry` (read-only, no lock, runs beside a live server) lists the claimed ancestors, changed same-level pattern pairs and orphan definitions a store holds (run it with the server's environment and working directory: claims and orphans are in scope only when the guard is on there, and the host's own bootstrap state shows as `host-bootstrap` and is not counted); the remedy is `POST /admin/reown`, or `restactd reown` when the server is stopped. |
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. `restactd checkpoint` calls it when a server runs, sending to one IP-literal `RESTACT_BIND` address (bearer on stdin: `restactd token mint ... \| restactd checkpoint --token-stdin`). |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot has the data directory's shape, `store/` plus `webhook-replay.log`; `restactd restore --from <snapshot>` restores one into a stopped host). |
@@ -226,7 +226,7 @@ Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster t
       verbs — do not override it with `implicit`, which does not gate verb definition on object ownership. With it set,
       every **collection root** a `{id}` route binds to (`ws` for `ws/{id}:…`) is created,
       credentialed, *before* users can reach the host — roots are first-writer-owns.
-- [ ] A verb at the service root (`:name`, or a leading wildcard `{id}:name`) is deployable only by the operator (`RESTACT_ADMIN_RESET`) when auth is on; everyone else binds verbs to objects they own.
+- [ ] A verb at the service root (`:name`, or a leading wildcard `{id}:name`) is deployable only by a `sub:` operator of `RESTACT_ADMIN_RESET` (a role, group, scope, claim or `public` entry never qualifies) when auth is on; everyone else binds verbs to objects they own.
 - [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
 - [ ] `RESTACT_ISOLATION=process`.
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set, plus `RESTACT_QUOTA_WINDOW_SECS` on a

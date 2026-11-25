@@ -193,3 +193,22 @@ async fn a_wall_limit_stop_releases_the_key_on_both_backends() {
         );
     }
 }
+
+/// A worker that finds the verb's code gone reports the typed store fault, the parent answers `503`, and the
+/// key is released: with the code back, the same key runs (a leaked claim would answer 409).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_finds_the_code_gone_releases_the_key() {
+    let Some(wasm) = guest(CLOCK) else { return };
+    let h = Host::isolated(30_000, |_| real_worker());
+    deploy(&h.st, "gone/{id}:run", 30_000, &wasm).await;
+    let blob = crate::store::fs_store_root(&h.dir).join("blobs").join(format!("{}.wasm", crate::store::sha256_hex(&wasm)));
+    assert!(blob.is_file(), "control: the blob is where the test removes it");
+    std::fs::remove_file(&blob).unwrap();
+
+    let (first, body) = call(&h.st, "POST", "/v1/gone/1:run", Some("k-gone"), "sleep:10").await;
+    assert_eq!(first, StatusCode::SERVICE_UNAVAILABLE, "the worker's check at invoke answers 503: {body}");
+
+    std::fs::write(&blob, &wasm).unwrap();
+    let (again, body) = call(&h.st, "POST", "/v1/gone/1:run", Some("k-gone"), "sleep:10").await;
+    assert_eq!((again, body.as_str()), (StatusCode::OK, "slept:10"), "the refusal released the key, so the retry runs: {body}");
+}

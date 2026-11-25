@@ -138,7 +138,7 @@ fn parse(text: &str) -> (Vec<Line>, Vec<String>) {
 const PARENT_PHASES: &[&str] = &["prepare", "command", "spawn", "request_write", "exchange", "exit_wait", "reap", "settle"];
 const WORKER_PHASES: &[&str] = &[
     "total", "read_request", "confine", "store_open", "store_manifests", "store_index", "engine_init", "registry_list",
-    "registry_restore", "registry_blob_read", "executor_build", "invoke", "reply",
+    "registry_restore", "registry_blob_read", "executor_build", "invoke", "code_check_read", "reply",
 ];
 
 /// Every worker pid in the log has each listed phase once on its side.
@@ -294,7 +294,10 @@ fn a_component_verb_reports_the_artifact_phases_on_both_sides() {
         assert!(matches!(answer.extra.get("cache").map(String::as_str), Some("hit" | "miss")), "{:?}", answer.extra);
         let ask = mine.iter().find(|l| l.phase == "artifact_ask").unwrap();
         assert!(ask.extra.get("bytes").is_some_and(|b| b.parse::<u64>().is_ok_and(|b| b > 0)), "{:?}", ask.extra);
-        let read = mine.iter().find(|l| l.phase == "registry_blob_read").unwrap();
+        // A deployed component's record carries its kind, so the restore reads no blob and the call reads its own (#1816).
+        let restore = mine.iter().find(|l| l.phase == "registry_blob_read").unwrap();
+        assert_eq!(restore.extra.get("n").map(String::as_str), Some("0"), "{:?}", restore.extra);
+        let read = mine.iter().find(|l| l.phase == "code_check_read").unwrap();
         assert!(read.extra.get("n").is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n >= 1)), "{:?}", read.extra);
     }
 }

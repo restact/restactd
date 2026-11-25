@@ -175,6 +175,11 @@ pub(crate) fn scope(budget: Budget) -> Scope {
     Scope(())
 }
 
+/// Take the thread's open scope out, to hand to the thread that runs the test body (see [`scope`]).
+pub(crate) fn detach_scope() -> Option<Budget> {
+    AMBIENT.with(|a| a.borrow_mut().take())
+}
+
 /// Units for one default backend: from the thread's scope when open, else a fresh reservation.
 fn backend_budget() -> Budget {
     AMBIENT.with(|a| match a.borrow_mut().as_mut() {
