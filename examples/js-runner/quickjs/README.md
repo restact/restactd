@@ -7,9 +7,10 @@ workspace `exclude` so clippy and the manifest guards never treat third-party co
 
 | Path | What |
 |---|---|
-| `rquickjs-sys/` | The crate named by `SOURCE`, minus `EXCLUDE`, with `patches/*.patch` applied. Never edited by hand. |
+| `rquickjs-sys/` | The crate named by `SOURCE`, minus `EXCLUDE`, with `patches/*.patch` and then `crate-patches/*.patch` applied. Never edited by hand. |
 | `SOURCE` | `key=value`: the crate, its version and sha256, the quickjs-ng commit it vendors, the files left out, and `ALLOW_EMPTY_SERIES` while the series has no patch yet. |
 | `patches/NNNN-<slug>.patch` | The series: `git format-patch` output made in a quickjs-ng clone at `QUICKJS_NG_COMMIT`, paths relative to the quickjs-ng root, applied under `rquickjs-sys/quickjs/`. Each carries `Upstream:` and `License: MIT` trailers. |
+| `crate-patches/NNNN-<slug>.patch` | A second series, relative to the crate root and applied there, for `build.rs` alone (ADR-0182). It only tells cargo which files the build compiles, so it never changes what is compiled or how. Each carries `Upstream:` and `License: MIT` trailers. |
 | `POLL-INVENTORY.md` | Every audited loop and bulk call: where it is at the base commit, its class, the patch that polls it or the follow-up issue, and the test cells that cover it. Hand-written; update it with every series change. |
 | `tests/bug1672/` | The tests the backported upstream PRs add for the hunks the series took, byte for byte as the PRs have them, under quickjs-ng's licence (MIT, `rquickjs-sys/quickjs/LICENSE`). From #1756 @ `95c68fb9b28eaa73c173cdba5530dce32dee29c8`: `Array.prototype.{concat,copyWithin,flat,join,reverse,sort}.js`. From #1857 @ `109ec0a2ebb01c5897a506d75ddf1a567e1ee45e`: `Array.prototype.sort-default-comparison.js`, `JSON.{parse,rawJSON,rawJSON-1,rawJSON-2,rawJSON-3,stringify}.js`, `TypedArray.prototype.set.js`. They are not part of the crate, and `check-quickjs-vendor` does not cover them; `make quickjs-upstream-test` copies them into upstream's `tests/bug1672/` before it runs the suite. |
 | `LICENSE-rquickjs` | The rquickjs MIT notice (the crate ships none). QuickJS's own licence stays at `rquickjs-sys/quickjs/LICENSE`. |
@@ -37,9 +38,12 @@ Make the change in a quickjs-ng clone at `QUICKJS_NG_COMMIT`, regenerate the fil
 upstream's own warning flags, `-Wall -Wextra -Wno-sign-compare -Wno-unused-parameter` (the two classes its CMake build
 disables and its own source warns on), with no warning the pristine source lacks. A patch touches only files the crate compiles (`quickjs.c`,
 `libunicode.c`/`.h`, `libregexp.c`/`.h`, `cutils.h`); `--check` refuses a patch that touches anything else. The first patch
-also deletes `ALLOW_EMPTY_SERIES` from `SOURCE`; `--check` fails while both exist. Any change to the C source,
-`--write` included, needs `touch rquickjs-sys/build.rs` before the runner is built: the build script declares
-`rerun-if-changed` only for its wasi files, so cargo otherwise reuses the old object.
+also deletes `ALLOW_EMPTY_SERIES` from `SOURCE`; `--check` fails while both exist. `--check` also refuses a crate patch that
+touches anything but `build.rs` (a text edit to the existing file only: no binary hunk, mode change, or added or removed file),
+and each series is held to its own allowlist: a C patch cannot reach `build.rs`, a crate patch cannot reach `quickjs/`.
+The build script names every vendored C and header file in `cargo:rerun-if-changed` (`crate-patches/0001`), so cargo
+reruns it, and rebuilds `libquickjs.a`, whenever one of them changes, for every target and cargo entry point; no manual
+`touch` is needed.
 
 ## Bumping rquickjs
 

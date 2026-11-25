@@ -159,6 +159,18 @@ Facts the decision rests on:
   series, rebased at each bump, with its reason in the README. When the series is empty, the vendored tree, the
   `[patch]` and the exclude go, and the check fails until they do.
 
+## Amendment, 2026-11-24: a crate-level series for `build.rs`
+
+D1 and D2 cover patches under `quickjs/`. A second series, `examples/js-runner/quickjs/crate-patches/NNNN-*.patch`
+(paths relative to the crate root, `Upstream:` and `License: MIT` trailers), changes three things in the rules:
+
+- **`build.rs` only.** The crate-level series may touch `build.rs` and no other file, by text edit only.
+- **Cargo's bookkeeping only.** It may not change what is compiled or how: no source file, define, flag, compiler or
+  link change. Its one use so far names every vendored C and header file in `cargo:rerun-if-changed`, because a build
+  script that names any input is rerun only for those, so an edit to the C otherwise left a stale `libquickjs.a`.
+- **Both allowlists are enforced, each on its own series.** `--check` holds the C series to the C allowlist and the
+  crate series to `build.rs`, judging each series' own change set, never the combined result, and `--write` applies both.
+
 ## Approval
 
 Approved 2026-11-14 by Nathan Byrd, before task B:
