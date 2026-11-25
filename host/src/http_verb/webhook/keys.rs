@@ -135,9 +135,11 @@ fn age(now: Instant, then: Instant) -> Duration {
 }
 
 impl Inner {
-    /// Records a finished resolve, frees its owner slot and its permit, then wakes the waiters, so a
-    /// caller that has its verdict already sees the permit and the slot back.
+    /// Records a finished resolve, frees its owner slot and the permit it is handed (None when the
+    /// closure already dropped it, or none was taken), then wakes the waiters.
     fn finish(&self, reference: &str, owner: OwnerTag, kind: Kind, key: Option<Arc<SecretValue>>, permit: Option<OwnedSemaphorePermit>, tx: &watch::Sender<Option<Verdict>>) {
+        // First, so whoever can see the outcome also sees the permit back.
+        drop(permit);
         let verdict = {
             let mut st = self.st.lock_safe();
             let now = self.clock.now();
@@ -162,7 +164,6 @@ impl Inner {
                 resolved.map_or(Verdict::Failed, Verdict::Key)
             }
         };
-        drop(permit);
         #[cfg(test)]
         if let Some(probe) = self.verdict_probe.lock_safe().clone() {
             probe(self.permits.available_permits(), self.st.lock_safe().owners.contains(&owner));
@@ -201,7 +202,7 @@ fn start_flight(inner: &Arc<Inner>, st: &mut State, owner: OwnerTag, reference: 
         })
         .await;
         if joined.is_err() {
-            // The closure's unwind already dropped the permit.
+            // A panicked or cancelled closure has already dropped the permit.
             inner.finish(&reference, owner, kind, None, None, &tx);
         }
     });

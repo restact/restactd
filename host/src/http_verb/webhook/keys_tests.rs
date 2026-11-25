@@ -871,6 +871,7 @@ async fn a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     let seen = probe(&cache);
     assert_eq!(cache.lookup(A, "r").await.expect_err("failed"), KeyRefusal::SecretUnavailable);
     assert_released_at_every_wake(&seen, "failure");
+    assert_eq!(cache.free_permits(), 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -880,6 +881,7 @@ async fn a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter() {
     let seen = probe(&cache);
     assert_eq!(cache.lookup(A, "bad").await.expect_err("a panic is a failed resolve"), KeyRefusal::SecretUnavailable);
     assert_released_at_every_wake(&seen, "panic");
+    assert_eq!(cache.free_permits(), 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -890,4 +892,5 @@ async fn a_refresh_returns_its_permit_before_it_wakes_a_waiter() {
     let seen = probe(&cache);
     cache.refresh(A, "r", old.resolved_at).await;
     assert_released_at_every_wake(&seen, "refresh");
+    assert_eq!(cache.free_permits(), 4);
 }
