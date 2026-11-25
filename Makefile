@@ -474,7 +474,7 @@ quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
 
-check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ (self-test, then the real tree; ADR-0182)
+check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ + crate-patches/ (self-test, then the real tree; ADR-0182)
 	bash scripts/quickjs-vendor-selftest.sh
 	bash scripts/quickjs-vendor.sh --check
 
