@@ -58,7 +58,8 @@ fn b64(bytes: &[u8]) -> String {
 
 fn mint_with(secret: &[u8], sub: &str) -> String {
     let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = b64(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#).as_bytes());
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    let p = b64(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#).as_bytes());
     let mut mac = HmacSha256::new_from_slice(secret).expect("hmac key");
     mac.update(format!("{h}.{p}").as_bytes());
     let sig = b64(&mac.finalize().into_bytes());
@@ -96,9 +97,23 @@ pub fn base_env(stub: &OtlpStub) -> Vec<(String, String)> {
 /// serialized — the tests' traffic still runs in parallel.
 static BOOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The mutex plus an advisory file lock: under cargo-nextest every test is its own process, so the
+/// mutex alone no longer serializes anything (#874). Both drop together when the boot returns.
+fn boot_guard() -> (std::sync::MutexGuard<'static, ()>, std::fs::File) {
+    let m = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("restactd-c8-boot.lock"))
+        .expect("open the boot lock file");
+    f.lock().expect("take the boot file lock");
+    (m, f)
+}
+
 pub fn start_host(env: &[(String, String)]) -> HostProc {
     let refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let _boot = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _boot = boot_guard();
     HostProc::start(&refs)
 }
 
@@ -109,6 +124,16 @@ pub fn start_js_host(mut env: Vec<(String, String)>) -> Option<HostProc> {
     let runner = super::c7a_host::require_js_runner()?;
     env.push(("RESTACT_JS_RUNNER_WASM".to_string(), runner.to_string_lossy().into_owned()));
     Some(start_host(&env))
+}
+
+/// [`start_js_host`] with the data dir on tmpfs, for a test whose many durable writes would
+/// otherwise wait on disk fsync.
+pub fn start_js_host_fast(mut env: Vec<(String, String)>) -> Option<HostProc> {
+    let runner = super::c7a_host::require_js_runner()?;
+    env.push(("RESTACT_JS_RUNNER_WASM".to_string(), runner.to_string_lossy().into_owned()));
+    let refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let _boot = boot_guard();
+    Some(HostProc::start_fast(&refs))
 }
 
 // ── traceparent fixtures ─────────────────────────────────────────────────
@@ -240,7 +265,7 @@ fn deploy_js_query(base: &str, bearer: &str, route: &str, kind: &str, what: &str
 
 /// Deploy a JS verb as `bearer` (a non-anonymous caller is required on an
 /// auth-configured host). Returns the status.
-// restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+// restact#342: not a timing test; the 2 s default 504s on a loaded runner.
 pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
     deploy_js_query(base, bearer, route, kind, kind, &[("wall_ms", "30000")], src)
 }
@@ -479,7 +504,7 @@ pub fn seed_js_verb(data: &std::path::Path, route: &str, kind: &str, src: &str) 
     let runner = super::c7a_host::require_js_runner()?;
     let runner = runner.to_string_lossy().into_owned();
     let mut seed = {
-        let _boot = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _boot = boot_guard();
         HostProc::start_in(data, &[("RESTACT_JS_RUNNER_WASM", runner.as_str())])
     };
     let st = seed.deploy_js(route, kind, src);
@@ -492,14 +517,21 @@ pub fn seed_js_verb(data: &std::path::Path, route: &str, kind: &str, src: &str) 
 /// One directly-driven worker run.
 pub struct WorkerRun {
     pub status: std::process::ExitStatus,
+    /// The worker's one `reply` frame as `worker_parent::drive` rebuilt it (u32 big-endian length, type byte 3, the
+    /// `WireResponse` JSON); `drive` has already failed the run if stdout held anything else. Empty when the worker
+    /// sent no reply.
+    pub stdout_raw: Vec<u8>,
+    /// `stdout_raw` for a message, lossy.
     pub stdout: String,
     pub stderr: String,
 }
 
 impl WorkerRun {
-    /// The worker's stdout parsed as its one `WireResponse`.
+    /// The `WireResponse` in the reply frame, if there is one.
     pub fn response(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(self.stdout.trim()).ok()
+        let b = &self.stdout_raw;
+        let len = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        (b.len() == 4 + len && b.get(4) == Some(&3)).then(|| serde_json::from_slice(&b[5..]).ok()).flatten()
     }
     pub fn ok(&self) -> bool {
         self.response().and_then(|r| r.get("ok").and_then(serde_json::Value::as_bool)) == Some(true)
@@ -510,58 +542,31 @@ impl WorkerRun {
 /// `WireRequest` for `root` with `input` on stdin, `extra_env` in its OWN
 /// environment (every OTEL_*/RESTACT_* knob `c7a_host::STRIPPED_ENV` lists is
 /// removed first, so the child sees only what the pin sets) — and wait for it
-/// (bounded, 120 s: it compiles the js-runner itself).
+/// (bounded, 120 s). The test is the worker's parent: it serves the js-runner
+/// the worker asks for (`worker_parent`).
 pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str, input: &str) -> WorkerRun {
-    use std::io::Write as _;
     let runner = super::c7a_host::require_js_runner().expect("run_worker needs the js-runner");
+    super::c7a_host::seed_stripe_key(data);
     let mut cmd = super::c7a_host::base_command(data, super::c7a_host::free_port());
     cmd.env_remove("TRACEPARENT")
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
-        .env("RESTACT_JS_RUNNER_WASM", &runner)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .envs(super::c7a_host::WASI_CAP_ENV)
+        .env("RESTACT_JS_RUNNER_WASM", &runner);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restactd as a worker");
     let wire = serde_json::json!({
         "root": root,
         "input_b64": base64::engine::general_purpose::STANDARD.encode(input.as_bytes()),
         "principal": null,
         "required": null,
+        "parent_pid": std::process::id(),
+        "confinement": "skip",
     });
-    child
-        .stdin
-        .take()
-        .expect("worker stdin")
-        .write_all(wire.to_string().as_bytes())
-        .expect("write WireRequest");
-    // Drain both pipes on threads so a chatty child never blocks on a full pipe.
-    let mut out_pipe = child.stdout.take().expect("stdout");
-    let mut err_pipe = child.stderr.take().expect("stderr");
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut out_pipe, &mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut err_pipe, &mut s);
-        s
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(st) = child.try_wait().expect("try_wait") {
-            break st;
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            break child.wait().expect("wait after kill");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    WorkerRun { status, stdout: out_t.join().unwrap_or_default(), stderr: err_t.join().unwrap_or_default() }
+    // The worker holds no compile key: this stands in for the parent that serves it the runner (ADR-0180).
+    let run = super::c7a_host::worker_parent::drive(cmd, wire, &[runner.as_path()]);
+    WorkerRun { status: run.status, stdout: String::from_utf8_lossy(&run.reply_frame).into_owned(), stdout_raw: run.reply_frame, stderr: run.stderr }
 }

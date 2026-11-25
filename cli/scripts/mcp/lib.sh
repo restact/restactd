@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Shared black-box helpers for the `restact mcp` milestone suites — adapted from
-# the sigilverse repo's scripts/lib.sh (curl-assert idioms against a real REST:ACT host) plus a new
-# MCP-over-stdio layer, since the bridge's black box is a JSON-RPC bridge, not an HTTP host: a
-# milestone script starts the reference host, seeds it via curl, then drives the bridge as an
-# MCP client over a persistent bash coproc and asserts on the JSON-RPC traffic.
+# Shared black-box helpers for the `restact mcp` milestone suites: curl-assert idioms against a
+# real REST:ACT host, plus an MCP-over-stdio layer, since the bridge's black box is a JSON-RPC
+# bridge, not an HTTP host. A milestone script starts the reference host, seeds it via curl, then
+# drives the bridge as an MCP client over a persistent bash coproc and asserts on the JSON-RPC
+# traffic.
 set -u
 
 # The bridge is `restact mcp`, a subcommand of the restact CLI (cli/src/mcp/, see cli/CLAUDE.md);
@@ -58,7 +58,7 @@ require_js_runner() {
   exit 2
 }
 
-# --- base64url + JWT minting (sigilverse style, portable across OpenSSL/LibreSSL) -------------
+# --- base64url + JWT minting (portable across OpenSSL/LibreSSL) ------------------------------
 
 b64url() { openssl base64 | tr -d '\n=' | tr '+/' '-_'; }
 
@@ -70,6 +70,9 @@ mint() {
   s=$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$s"
 }
+
+# mint_sub <subject> -> a token with a day's lifetime; the host refuses an HS256 token with no exp or one past its cap.
+mint_sub() { mint "{\"sub\":\"$1\",\"exp\":$(( $(date +%s) + 86400 ))}"; }
 
 # --- plain curl helpers against the REST:ACT host (seeding + direct HTTP assertions) ----------
 
@@ -94,8 +97,7 @@ deploy_js() {
   local url="$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
   [ -n "$calls" ] && url="$url&calls=$calls"
   # -g (globoff) is required: without it curl treats {}/[] in the URL as its own glob syntax
-  # and silently strips them, corrupting entity-bound routes like `docs/{id}:wordCount` (see
-  # sigilverse's deploy_js, which uses `curl -gs` for the same reason).
+  # and silently strips them, corrupting entity-bound routes like `docs/{id}:wordCount`.
   local args=(-gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$src" "$url")
   [ -n "$bearer" ] && args+=(-H "authorization: Bearer $bearer")
   local out
@@ -104,7 +106,7 @@ deploy_js() {
   BODY="${out%$'\n'*}"
 }
 
-# --- host lifecycle (sigilverse style: mktemp data dir, background, poll /healthz) ------------
+# --- host lifecycle (mktemp data dir, background, poll /healthz) -----------------------------
 
 # start_host [ENV=VAL ...] -> launches restactd over a fresh temp data dir.
 start_host() {
@@ -117,7 +119,7 @@ start_host() {
     echo "stale host already answering $BASE/healthz before start_host; a previous round didn't stop cleanly"
     return 1
   fi
-  DATA_DIR=$(mktemp -d)
+  DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lib.XXXXXX")
   # `env` so caller-supplied `KEY=VALUE` operands (e.g. RESTACT_JWT_SECRET=... via "$@") are
   # parsed as environment assignments rather than as a command word.
   env \
@@ -161,7 +163,7 @@ stop_host() {
   DATA_DIR=""
 }
 
-# --- MCP-over-stdio client (the new part): one bridge session = one bash coproc ---------------
+# --- MCP-over-stdio client: one bridge session = one bash coproc -----------------------------
 #
 # The bridge speaks newline-delimited JSON-RPC 2.0 on stdin/stdout (stderr is free-form logs).
 # A coproc keeps a single session alive across many assertions in one script, since later
@@ -180,7 +182,7 @@ NOTIFS=()
 # mcp_start [ENV=VAL ...] -> launches the bridge, performs the initialize/initialized handshake.
 # Sets BODY to the initialize response and MCP_ERR to its .error (if any).
 mcp_start() {
-  MCP_STDERR_LOG=$(mktemp)
+  MCP_STDERR_LOG=$(mktemp "${TMPDIR:-/tmp}/lib.XXXXXX")
   MCP_ID=0
   NOTIFS=()
   coproc MCP { env "$@" "$VBIN" mcp ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>>"$MCP_STDERR_LOG"; }

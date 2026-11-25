@@ -148,9 +148,19 @@ fn only_snapshot(ckpt: &Path) -> PathBuf {
     snaps[0].clone()
 }
 
+/// Seeds `/v1/blobby`. A host booted with a short request timeout can refuse the PUT with 504, or
+/// 408 for a cut body, on a loaded machine; the PUT is idempotent, so either is retried for up to 30 s.
 fn seed_blob(h: &Host) {
-    let (st, body) = send(&h.base, "PUT", "/v1/blobby", "application/octet-stream", &vec![7u8; 4096]);
-    assert!((200..300).contains(&st), "seeding a binary object: {st} {body}");
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (st, body) = send(&h.base, "PUT", "/v1/blobby", "application/octet-stream", &vec![7u8; 4096]);
+        if (200..300).contains(&st) {
+            return;
+        }
+        assert!(st == 408 || st == 504, "seeding a binary object: {st} {body}");
+        assert!(Instant::now() < end, "seeding a binary object: still 408/504 after retrying for 30 s: {body}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn reset_during_checkpoint(backend: &[(&str, &str)]) {
@@ -318,6 +328,8 @@ fn checkpoint_outlives_request_timeout(backend: &[(&str, &str)]) {
     let mut env: Vec<(&str, &str)> = backend.to_vec();
     env.push(("RESTACT_REQUEST_TIMEOUT_MS", "1000"));
     let h = boot(data.path(), ckpt.path(), pause.path(), &env);
+    // The seed runs under the same 1 s deadline and retries a 408 or 504; only the checkpoint below is
+    // meant to outlast the timeout.
     seed_blob(&h);
     let base = h.base.clone();
     let cp = std::thread::spawn(move || send(&base, "POST", "/admin/checkpoint", "application/json", b"{}"));

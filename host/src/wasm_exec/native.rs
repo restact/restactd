@@ -2,8 +2,8 @@
 //! handed to a native (host-implemented) verb (ADR-0052).
 //!
 //! It wraps a [`HostState`] and exposes the SAME object / compose / event / identity
-//! behavior the wasm capability host impls provide — by delegating straight to them —
-//! so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
+//! behavior the wasm capability host impls provide — by delegating to them, or for the writes to the same
+//! inner write they call (a native frame has no wall to trap at) — so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
 //! like a wasm verb (there is ONE implementation of each behavior). It additionally
 //! exposes the ordered `query` primitive (the platform's queryable surface for
 //! composing verbs, e.g. `feed:candidates`).
@@ -17,17 +17,49 @@ use super::rest_act::plugin::event::Host as _EventHost;
 use super::rest_act::plugin::object::Host as _ObjectHost;
 use super::*;
 
+/// What [`NativeCtx::subject`] reads on this host (ADR-0173 D1): the same two forms the `identity`
+/// interface reports to a guest as `subject-kind`. Defined here because the bindgen enum cannot carry docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectForm {
+    /// An identifier private to the verb owner's namespace.
+    Pairwise,
+    /// The caller's real subject, because the operator discloses it.
+    Real,
+}
+
 /// Trusted execution context for a native verb. The verb body receives
 /// `&mut NativeCtx` and returns `Result<Vec<u8>, InvocationError>` — exactly the shape
 /// of the 0.1.0 `invoke(payload) -> result<payload, invocation-error>` export.
 pub struct NativeCtx {
     inner: HostState,
     input: Vec<u8>,
+    // Set when `subject()`/`invoker()` met a host with no identity key; the frame then fails whatever the handler
+    // returns, and every later side effect is refused.
+    keyless_fault: std::sync::atomic::AtomicBool,
 }
 
 impl NativeCtx {
     pub(super) fn new(inner: HostState, input: Vec<u8>) -> Self {
-        Self { inner, input }
+        Self { inner, input, keyless_fault: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    pub(super) fn keyless_fault(&self) -> bool {
+        self.keyless_fault.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Report a keyless fault to the handler and latch it for the frame (ADR-0173 D9).
+    fn keyless(&self) -> InvocationError {
+        self.keyless_fault.store(true, std::sync::atomic::Ordering::Release);
+        ie("internal", KEYLESS_MESSAGE.into())
+    }
+
+    /// Refuse a side effect once the frame has met a keyless fault: the frame is already failed, and a guest stops
+    /// at its trap, so a handler that swallowed the error must not go on to write, publish or compose.
+    fn effects_open(&self) -> Result<(), InvocationError> {
+        if self.keyless_fault() {
+            return Err(ie("internal", KEYLESS_MESSAGE.into()));
+        }
+        Ok(())
     }
 
     /// The per-invocation object-data buffer (merged into the store on success).
@@ -49,26 +81,59 @@ impl NativeCtx {
 
     // ---- object capability (ADR-0023/0033), gated on the verb's grant ----------
 
-    /// Read a declared property of the bound object `this` (`object.get`).
-    pub fn get(&mut self, name: &str) -> Option<String> {
-        _ObjectHost::get(&mut self.inner, name.to_string())
+    /// Read a declared property of the bound object `this` (`object.get`). A non-string value
+    /// reads as its canonical JSON text; use [`Self::get_value`] for the typed value.
+    /// A store fault is `unavailable`, never `None`.
+    pub fn get(&mut self, name: &str) -> Result<Option<String>, InvocationError> {
+        Ok(self.get_value(name)?.map(|v| crate::store::value_text(&v)))
     }
-    /// Write a declared property of the bound object `this` (`object.set`).
+    /// Write a string to a declared property of the bound object `this` (`object.set`).
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
-        _ObjectHost::set(&mut self.inner, name.to_string(), value.to_string())
+        self.effects_open()?;
+        self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()), false)
     }
     /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
-    pub fn get_at(&mut self, path: &str, name: &str) -> Option<String> {
-        _ObjectHost::get_at(&mut self.inner, path.to_string(), name.to_string())
+    /// A store fault is `unavailable`, never `None` (which is absent or not readable).
+    pub fn get_at(&mut self, path: &str, name: &str) -> Result<Option<String>, InvocationError> {
+        Ok(self.get_value_at(path, name)?.map(|v| crate::store::value_text(&v)))
     }
-    /// Write a property on ANOTHER object by path (`object.set-at`), ACL-gated.
+    /// Write a string property on ANOTHER object by path (`object.set-at`), ACL-gated.
     pub fn set_at(&mut self, path: &str, name: &str, value: &str) -> Result<(), InvocationError> {
-        _ObjectHost::set_at(
-            &mut self.inner,
-            path.to_string(),
-            name.to_string(),
-            value.to_string(),
-        )
+        self.set_value_at(path, name, &serde_json::Value::String(value.to_string()))
+    }
+
+    /// [`Self::get`] with the stored JSON type (ADR-0136): a string is `Value::String`.
+    pub fn get_value(&mut self, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
+        self.inner.get_value(name.to_string()).map_err(crate::wasm_exec::invoke_error_to_ie)
+    }
+    /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
+    pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        self.inner.set_value(name.to_string(), v, false)
+    }
+    /// [`Self::get_at`] with the stored JSON type.
+    pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
+        self.inner
+            .get_at_value(path.to_string(), name.to_string())
+            .map_err(crate::wasm_exec::invoke_error_to_ie)
+    }
+    /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
+    pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        self.inner.set_at_value(path.to_string(), name.to_string(), v, false)
+    }
+
+    /// Remove a property of the bound object `this` (`object.remove`).
+    pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        _ObjectHost::remove(&mut self.inner, name.to_string())
+    }
+    /// Remove a property of ANOTHER object by path (`object.remove-at`), ACL-gated.
+    pub fn remove_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string())
     }
 
     // ---- compose (ADR-0009/0022) -----------------------------------------------
@@ -76,6 +141,7 @@ impl NativeCtx {
     /// Invoke another verb (`compose.invoke`): deny-by-default (declared calls),
     /// attenuated, budgeted, cycle/fan-out-bounded — through the same `invoke_core`.
     pub fn compose(&mut self, verb: &str, input: Vec<u8>) -> Result<Vec<u8>, InvocationError> {
+        self.effects_open()?;
         self.inner.compose_invoke_inner(verb.to_string(), input)
     }
 
@@ -83,6 +149,7 @@ impl NativeCtx {
 
     /// Publish an event on a topic (`event.publish`); refused for a `function`.
     pub fn publish(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
         // ADR-0120 D2 (also enforced inside `_EventHost::publish`).
         _EventHost::publish(
             &mut self.inner,
@@ -92,43 +159,112 @@ impl NativeCtx {
         )
     }
 
-    // ---- identity (ADR-0027), ambient ------------------------------------------
+    // ---- identity (ADR-0027, ADR-0173 D9), ambient ------------------------------
+    //
+    // The default accessors answer what a guest of the same owner reads in this frame, so a value a native
+    // verb returns to a composing upload is never the real identity. The real values are the `real_*` family below.
 
-    /// The runs-as-caller principal.
-    pub fn principal(&self) -> &Principal {
-        &self.inner.principal
+    /// The caller's identifier as a guest of this verb's owner reads it: pairwise over the owner, or the real
+    /// subject when the operator discloses. `Ok(None)` when anonymous. A host with no key fails the frame with
+    /// `internal`, even if the handler ignores the error, and every later write, publish or compose of the
+    /// frame is refused with the same error. For the real subject see [`Self::real_subject`].
+    pub fn subject(&self) -> Result<Option<String>, InvocationError> {
+        self.inner.visible_subject(&self.inner.principal.subject).map_err(|_| self.keyless())
     }
-    pub fn subject(&self) -> Option<String> {
-        self.inner.principal.subject.clone()
+    /// The frame originator (ADR-0084) as [`Self::subject`] reads it. `Ok(None)` unless this native verb was
+    /// registered with `invoker_grant: true` (`NativeVerbSpec`), mirroring the deploy-time `?invoker=1` grant.
+    /// For the real originator see [`Self::real_invoker`].
+    pub fn invoker(&self) -> Result<Option<String>, InvocationError> {
+        self.inner.visible_invoker().map_err(|_| self.keyless())
     }
+    /// The named claim, only when the operator lists it in `RESTACT_IDENTITY_CLAIMS` or discloses (a claim
+    /// can name its subject). For any claim see [`Self::real_claim`].
+    pub fn claim(&self, name: &str) -> Option<String> {
+        self.inner.visible_claim(name)
+    }
+    /// The delegation actor (ADR-0109 D11), ambient: the fixed string `delegated` when a delegation bounds
+    /// this frame, the real actor id when the operator discloses, `None` otherwise. For the real actor see
+    /// [`Self::real_actor`].
+    pub fn actor(&self) -> Option<String> {
+        self.inner.visible_actor()
+    }
+    /// Whether [`Self::subject`] is pairwise or real on this host.
+    pub fn subject_kind(&self) -> SubjectForm {
+        match self.inner.visible_subject_form() {
+            super::rest_act::plugin::identity::SubjectForm::Real => SubjectForm::Real,
+            super::rest_act::plugin::identity::SubjectForm::Pairwise => SubjectForm::Pairwise,
+        }
+    }
+    /// True when the caller has no subject.
     pub fn is_anonymous(&self) -> bool {
         self.inner.principal.is_anonymous()
     }
+    /// Roles the caller's credential carries.
     pub fn roles(&self) -> &[String] {
         &self.inner.principal.roles
     }
+    /// Scopes the caller's credential carries.
     pub fn scopes(&self) -> &[String] {
         &self.inner.principal.scopes
     }
+    /// Groups the caller belongs to.
     pub fn groups(&self) -> &[String] {
         &self.inner.principal.groups
     }
-    pub fn claim(&self, name: &str) -> Option<String> {
+    /// Write the caller's real subject to a declared property of the bound object `this` (`object.set-subject`),
+    /// through the same checks as [`Self::set`]. The way to name the caller for a `prop:` matcher without
+    /// reading it. An anonymous caller is refused `forbidden`, and on a pairwise host so is a caller who has not
+    /// consented (the `identity:disclose` scope), unless the frame is on its verb owner's own chain.
+    pub fn set_subject(&mut self, name: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        // The same consent rule as the Wasm import (ADR-0181), decided before any store access.
+        self.inner.subject_consent()?;
+        let (v, check_only) = self.inner.subject_write();
+        self.inner.set_value(name.to_string(), v, check_only)
+    }
+    /// [`Self::set_subject`] on ANOTHER object by path (`object.set-subject-at`), ACL-gated.
+    pub fn set_subject_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
+        self.inner.subject_consent()?;
+        let (v, check_only) = self.inner.subject_write();
+        self.inner.set_at_value(path.to_string(), name.to_string(), v, check_only)
+    }
+
+    // ---- the real identity (ADR-0173 D9) -----------------------------------------
+    //
+    // Server-side use only (audit, credential lookup, the embedder's own records). The value must never
+    // reach a verb an untrusted party wrote: not this verb's output, a property such a verb may read, an
+    // event, or a composed input. To name the caller for a `prop:` matcher, use `set_subject`.
+
+    /// The runs-as principal. Server-side use only: the value must never reach a verb an untrusted party
+    /// wrote (its output, a readable property, an event, a composed input).
+    pub fn real_principal(&self) -> &Principal {
+        &self.inner.principal
+    }
+    /// The caller's real subject, or `None` when anonymous. Server-side use only: the value must never reach
+    /// a verb an untrusted party wrote (its output, a readable property, an event, a composed input). To name
+    /// the caller for a `prop:` matcher, use [`Self::set_subject`].
+    pub fn real_subject(&self) -> Option<String> {
+        self.inner.principal.subject.clone()
+    }
+    /// The named claim from the caller's credential, whatever it is. Server-side use only: the value must
+    /// never reach a verb an untrusted party wrote (its output, a readable property, an event, a composed input).
+    pub fn real_claim(&self, name: &str) -> Option<String> {
         self.inner.principal.claims.get(name).cloned()
     }
-    /// The frame originator (ADR-0084), deny-by-default: `None` unless this
-    /// native verb was registered with `invoker_grant: true` (`NativeVerbSpec`),
-    /// mirroring the deploy-time `?invoker=1` grant an uploaded verb opts into.
-    pub fn invoker(&self) -> Option<String> {
+    /// The real frame originator, `None` unless this native verb was registered with `invoker_grant: true`.
+    /// Server-side use only: the value must never reach a verb an untrusted party wrote (its output, a
+    /// readable property, an event, a composed input).
+    pub fn real_invoker(&self) -> Option<String> {
         if !self.inner.invoker_granted {
             return None;
         }
         self.inner.invoker.subject.clone()
     }
-    /// The delegation actor (ADR-0109 D11), ambient: the same frame record a
-    /// guest's `identity.actor()` reads (`None` when no delegation bounds this
-    /// frame). The actor id only, never the delegating subject.
-    pub fn actor(&self) -> Option<String> {
+    /// The real delegation actor id from the frame record, `None` when no delegation bounds this frame.
+    /// Server-side use only: the value must never reach a verb an untrusted party wrote (its output, a
+    /// readable property, an event, a composed input).
+    pub fn real_actor(&self) -> Option<String> {
         self.inner.actor.clone()
     }
 
@@ -142,6 +278,8 @@ impl NativeCtx {
     /// A request header by name (case-insensitive) — e.g. `Signature`/`Digest`/`Date`
     /// for a federation inbox verifying an HTTP Signature. Root frame only. Native
     /// verbs are trusted, so full header access is granted (unlike an uploaded verb).
+    /// An identity-bearing header (`Authorization`, a trusted identity header) carries the real identity and
+    /// falls under the same rule as the `real_*` accessors: it must never reach a verb an untrusted party wrote.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.inner.request.as_ref().and_then(|r| r.header(name))
     }
@@ -187,17 +325,7 @@ impl NativeCtx {
                 cursor,
                 &self.inner.principal,
             )
-            .map_err(|e| match e {
-                crate::PageTokenError::Refused => InvocationError {
-                    code: "invalid-input".into(),
-                    message: e.to_string(),
-                },
-                crate::PageTokenError::StoreUnavailable => InvocationError {
-                    code: "unavailable".into(),
-                    message: e.to_string(),
-                },
-                _ => InvocationError { code: "host-error".into(), message: e.to_string() },
-            })
+            .map_err(page_token_ie)
     }
 
     // ---- binary object values (ADR-0053) -------------------------------
@@ -206,9 +334,12 @@ impl NativeCtx {
     /// caller. The platform's binary-read surface for composing verbs — e.g. an
     /// `avatar:get` accessor that reads the stored image, transforms it, and returns
     /// the bytes (verb output is already binary). `None` if absent / not binary /
-    /// read-denied.
-    pub fn get_bytes(&self, path: &str) -> Option<(String, Vec<u8>)> {
-        self.inner.ctx.object_get_blob(path, &self.inner.principal)
+    /// read-denied; a store fault is `unavailable` and a dangling or corrupt blob `internal`.
+    pub fn get_bytes(&self, path: &str) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
+        self.inner
+            .ctx
+            .object_get_blob_checked(path, &self.inner.principal)
+            .map_err(crate::wasm_exec::invoke_error_to_ie)
     }
 
     // ---- async I/O bridge (ADR-0052) -------------------------------------------
@@ -217,9 +348,10 @@ impl NativeCtx {
     /// — e.g. an outbound HTTP call for ActivityPub federation delivery, or a signed
     /// fetch of a remote actor's key. Spins a temporary current-thread runtime, so it
     /// works both in-process (on the blocking pool) and inside an isolation worker
-    /// (a plain thread with no ambient runtime). `None` only if a runtime cannot be
-    /// created (resource exhaustion). The call BLOCKS the thread for the future's
-    /// duration — bounded by the request/wall-clock budget; for large fan-outs use the
+    /// (a plain thread with no ambient runtime). `None` if a runtime cannot be created
+    /// (resource exhaustion), if the thread already has an entered runtime (see the
+    /// invariant below), or once the frame has met a keyless fault. The call BLOCKS the
+    /// thread for the future's duration — bounded by the request/wall-clock budget; for large fan-outs use the
     /// schedule/async-operation path rather than blocking one request. (Untrusted
     /// *uploaded* verbs reach the outside through ADR-0051's broker, not this.)
     ///
@@ -229,6 +361,10 @@ impl NativeCtx {
     /// worker on a plain OS thread) — the same discipline wasmtime-wasi's sync shims
     /// require. Do not call native verbs inline from an async task.
     pub fn block_on<F: std::future::Future>(&self, fut: F) -> Option<F::Output> {
+        // After a keyless fault the future is dropped unrun (`None`), like the writers' refusal.
+        if self.keyless_fault() {
+            return None;
+        }
         run_off_reactor(fut)
     }
 }
@@ -261,22 +397,33 @@ pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Outpu
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct NativeVerbSpec {
+    /// Whether the verb is a safe function or a side-effecting action.
     pub kind: VerbKind,
+    /// Fuel, memory and time limits the verb runs under.
     pub limits: Limits,
     /// Interface ids surfaced in discovery as the verb's capability manifest.
     pub imports: Vec<String>,
+    /// Verbs this one may call through composition.
     pub allowed_calls: std::collections::HashSet<String>,
+    /// Who may read, execute or write the verb.
     pub policy: crate::policy::Policy,
+    /// Whether the verb may compose other verbs.
     pub granted_compose: bool,
+    /// Whether the verb may read and write object data: its bound object, and other objects by
+    /// path under the ACLs of the principal it runs as.
     pub granted_data: bool,
+    /// Whether the verb may publish events.
     pub granted_event: bool,
     /// Whether this native verb is granted the `llm` typed-connector
     /// capability (ADR-0095). Default false — a native verb is host Rust code,
     /// never a wasm import declaration, so this exists only for embedding-API
-    /// symmetry with the other grant flags; nothing in this task sets it true.
+    /// symmetry with the other grant flags.
     pub granted_llm: bool,
+    /// Media type the verb's response carries, advertised in discovery.
     pub produces: Option<String>,
+    /// Data properties the verb declares on its bound object.
     pub data_properties: Vec<crate::policy::PropertyDef>,
+    /// Run under the verb owner's authority instead of the caller's.
     pub runs_as_owner: bool,
     /// The invoker grant (ADR-0084): whether this native verb may read
     /// `identity.invoker()`. Default false (deny-by-default).
@@ -311,12 +458,17 @@ impl WasmtimeExecutor {
     /// attenuated, and billed exactly like a wasm verb. Generalizes `bootstrap`.
     pub fn register_native_verb(&self, route: &str, spec: NativeVerbSpec, handler: NativeHandler) {
         let (object_path, verb) = split_route(route);
+        // A native has no record write, so its edges take its own kind: the parent and every worker agree
+        // whatever their registries held at registration (ADR-0043).
+        let action_calls = if spec.kind == VerbKind::Action { spec.allowed_calls.clone() } else { Default::default() };
         let dv = DeployedVerb {
+            http: None,
             sha256: format!("native:{route}"),
             kind: spec.kind,
             limits: spec.limits,
             imports: spec.imports,
             allowed_calls: spec.allowed_calls,
+            action_calls,
             policy: spec.policy,
             granted_compose: spec.granted_compose,
             granted_data: spec.granted_data,
@@ -329,20 +481,41 @@ impl WasmtimeExecutor {
             // the ADR's declared-at-deploy surface is `?description=` on
             // `POST /v1/modules`, which a native verb never goes through.
             description: None,
+            requires: Vec::new(),
+            schemas: Default::default(),
             data_properties: spec.data_properties,
             runs_as_owner: spec.runs_as_owner,
             invoker_grant: spec.invoker_grant,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: Some(handler),
         };
         self.ctx.registry.insert(object_path, verb, dv);
     }
 }
 
+/// The guest-visible form of a query's page-token fault.
+fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
+    match e {
+        crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
+        // Native queries carry no deadline, so this is unreachable; treated as unavailable.
+        crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => ie("unavailable", e.to_string()),
+        crate::PageTokenError::SealFailed => ie("internal", e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::run_off_reactor;
+    use super::{page_token_ie, run_off_reactor};
+
+    #[test]
+    fn query_faults_map_to_registered_codes() {
+        use crate::PageTokenError::*;
+        assert_eq!(page_token_ie(Refused).code, "invalid-input");
+        assert_eq!(page_token_ie(StoreUnavailable).code, "unavailable");
+        assert_eq!(page_token_ie(SealFailed).code, "internal");
+    }
 
     #[test]
     fn run_off_reactor_runs_on_a_plain_thread() {

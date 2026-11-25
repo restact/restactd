@@ -13,6 +13,7 @@ check() { # expected, then the paths (printf'd one per line; none = empty stdin)
 check false docs/design/canvas/Main.dc.html docs/images/restact-mark.svg
 check false README.md CLAUDE.md DEFERRED.md
 check false .claude/HANDOFF.md .claude/skills/verify-green/SKILL.md LICENSE LICENSE-MIT
+check true  docs/guides/rust.md
 check false docs/x/a.md README.md spec/decisions/0001-x.md
 check false docs/design/restact-brand-board.html docs/images/restact-mark.svg docs/notes/x.md
 check false docs/architecture/subsystems/http-surface.md
@@ -37,6 +38,11 @@ check true  docs-site/scripts/gen-c4.mjs host/src/lib.rs
 check true  docs-site
 check true  docs-sitex/a.js
 check true  host/src/lib.rs
+check true  examples/wasm-runner/src/lib.rs
+check true  examples/wasm-runner/harness/Cargo.toml
+check true  wit/world.wit
+check true  host/Cargo.toml
+check true  scripts/check-unsafe.sh
 check true  cli/src/main.rs cli/build.rs
 check true  docs/x/a.md host/src/lib.rs
 check true  README.md Makefile
@@ -85,7 +91,7 @@ check true  ''                   # a blank line
 check true  ''  docs/x/a.md
 
 # classify-event.sh against a scratch repo: event / diff-failure / SHA handling.
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+T="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-changes.XXXXXX")"; trap 'rm -rf "$T"' EXIT
 here="$PWD"
 ( cd "$T" && git init -q . && git config user.email t@t && git config user.name t \
   && mkdir -p docs/x host && echo a >docs/x/a.md && echo r >host/r.rs && git add -A && git commit -qm base ) >/dev/null

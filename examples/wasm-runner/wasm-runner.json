@@ -1,0 +1,74 @@
+{
+  "wasmtime": "50.0.3",
+  "features": {
+    "compiler": ["runtime", "component-model", "pulley", "std", "custom-virtual-memory", "cranelift"],
+    "runner": ["runtime", "component-model", "pulley", "std", "custom-virtual-memory"]
+  },
+  "engine": {
+    "target": "pulley32",
+    "consume_fuel": true,
+    "epoch_interruption": false,
+    "signals_based_traps": false,
+    "memory_reservation": 0,
+    "memory_guard_size": 0,
+    "memory_reservation_for_growth": 0,
+    "memory_init_cow": false,
+    "parallel_compilation": false,
+    "debug_info": false,
+    "generate_address_map": false,
+    "proposals": {
+      "wasm_component_model": true,
+      "wasm_gc": false,
+      "wasm_function_references": false,
+      "wasm_exceptions": false,
+      "wasm_wide_arithmetic": false,
+      "wasm_component_model_async": false,
+      "wasm_threads": false
+    }
+  },
+  "frame": {
+    "magic": [82, 65],
+    "mode_run": 1,
+    "mode_validate": 2,
+    "mode_http": 3,
+    "header_version": 1,
+    "envelope_version": 2,
+    "header_len": 52
+  },
+  "limits": {
+    "max_inner_fuel": 100000000000,
+    "max_inner_memory": 536870912,
+    "min_inner_memory": 65536,
+    "max_component_bytes": 10485760,
+    "max_component_functions": 50000,
+    "max_component_instances": 2048,
+    "max_wasm_stack": 1048576,
+    "compiler_max_memory": 1073741824,
+    "runner_max_memory": 2214592512,
+    "store": {
+      "table_elements": 100000,
+      "total_component_instances": 1000,
+      "total_core_instances": 1000,
+      "total_memories": 256,
+      "total_tables": 256
+    }
+  },
+  "validate_trap": {
+    "stderr_capture_bytes": 4096,
+    "markers": ["memory allocation of ", "out of memory", "capacity overflow"],
+    "out_of_memory": {
+      "code": "invalid-component",
+      "status": 400,
+      "message": "compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)"
+    },
+    "other": { "code": "internal", "status": 500, "message": "the host could not compile the component" },
+    "recompile": { "code": "internal", "status": 500, "message": "the host could not compile the component" }
+  },
+  "runner_codes": ["cpu-budget", "memory-limit", "trap", "internal"],
+  "wit_package": "rest-act:plugin@0.1.0",
+  "runner_wit_package": "restactd:wasm-runner@0.1.0",
+  "worlds": {
+    "compiler": "plugin",
+    "runner": "restactd:wasm-runner/runner"
+  }
+}

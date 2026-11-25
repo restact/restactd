@@ -91,8 +91,8 @@ fn success(text: String, structured: Value) -> CallToolResult {
 }
 
 /// Validate `object` + `verb` and resolve them to the route discovery names. An alias
-/// spelling resolves to the discovery route; a route discovery does not list is
-/// `invalid_params` (the discovery fetch is the only request made).
+/// spelling resolves to the discovery route; a route that is neither listed nor deployed is
+/// `invalid_params` (discovery, then an unauthenticated `OPTIONS`, are the only requests made).
 async fn resolve_route(
     host: &HostClient,
     bearer: Option<&str>,
@@ -104,7 +104,7 @@ async fn resolve_route(
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
-    resolve_in(&doc, &route).map(Ok)
+    resolve_in(host, bearer, &doc, &route).await.map(Ok)
 }
 
 /// `resolve_route`, also saying whether the host advertises `verb-conditional-requests`
@@ -123,26 +123,48 @@ async fn resolve_route_conditional(
     let conditional = doc
         .service
         .has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
-    resolve_in(&doc, &route).map(|r| Ok((r, conditional)))
+    resolve_in(host, bearer, &doc, &route)
+        .await
+        .map(|r| Ok((r, conditional)))
 }
 
-fn resolve_in(doc: &DiscoveryDoc, route: &str) -> Result<String, McpError> {
+/// The route discovery names for `route`, else the builder's own route when an
+/// unauthenticated `OPTIONS` confirms a verb is deployed there: discovery lists a verb only
+/// to a caller who may read or invoke it (ADR-0139), and the admin routes carry their own
+/// authorization, so a caller who cannot see a verb still reaches the host's 401/403 or its
+/// answer. Only a route that is neither listed nor deployed is refused.
+async fn resolve_in(
+    host: &HostClient,
+    bearer: Option<&str>,
+    doc: &DiscoveryDoc,
+    route: &str,
+) -> Result<String, McpError> {
     let wanted = canonical_route(route);
-    let entry = doc
+    let Some(entry) = doc
         .verbs
         .iter()
         .find(|entry| canonical_route(&entry.route) == wanted)
-        .ok_or_else(|| {
-            McpError::invalid_params(
-                format!(
-                    "unknown route '{route}': not in the host's discovery document \
-                     (/.well-known/restact), so nothing was sent. Check the spelling \
-                     (\"<object>:<verb>\", matching discovery's segment shape; a wildcard \
-                     route is addressed by its template, e.g. \"ws/{{id}}:rowCreate\")"
-                ),
-                None,
-            )
-        })?;
+    else {
+        // A concrete route a listed definition covers (a visible template or ancestor) keeps the
+        // refusal that says to address it by its template, with no probe: `OPTIONS` answers for
+        // any route that resolves, so it cannot tell a child from the verb itself.
+        let deployed = !crate::mcp::forge::covered_by_listing(doc, route) && matches!(
+            host.with_bearer(bearer).route_probe(route).await,
+            Ok(restact::host::RouteProbe::Deployed { .. })
+        );
+        if deployed {
+            return Ok(route.to_string());
+        }
+        return Err(McpError::invalid_params(
+            format!(
+                "unknown route '{route}': not listed for this caller and not deployed there as \
+                 far as the host says (/.well-known/restact, OPTIONS), so nothing was sent. \
+                 Check the spelling (\"<object>:<verb>\", matching discovery's segment shape; \
+                 a wildcard route is addressed by its template, e.g. \"ws/{{id}}:rowCreate\")"
+            ),
+            None,
+        ));
+    };
     // Defence in depth: discovery text is the host's, but the builder never trusts a string
     // it has not checked.
     crate::mcp::route::check_route(&entry.route).map_err(|why| McpError::invalid_params(why, None))?;
@@ -270,17 +292,28 @@ pub(crate) async fn call(
                 Err(result) => return Ok(result),
             };
             match call.verb_put(&route, "policy", &args.policy).await {
-                Ok(Invocation::Ok { .. }) => {
+                Ok(Invocation::Ok { warnings, .. }) => {
                     let mut set: Vec<&str> = policy.keys().map(String::as_str).collect();
                     set.sort_unstable();
-                    Ok(success(
-                        format!(
-                            "Updated the policy of '{route}' (set: {}; any action not named \
-                             keeps its current value).",
-                            set.join(", ")
-                        ),
-                        json!({"route": route, "set": set}),
-                    ))
+                    let text = format!(
+                        "Updated the policy of '{route}' (set: {}; any action not named \
+                         keeps its current value).",
+                        set.join(", ")
+                    );
+                    let mut structured = json!({"route": route, "set": set});
+                    if !warnings.is_empty() {
+                        structured["warnings"] = json!(warnings
+                            .iter()
+                            .map(|_| restact::warning::AccessorReadBoundary::CODE)
+                            .collect::<Vec<_>>());
+                    }
+                    let mut result = success(text, structured);
+                    result.content.extend(
+                        warnings
+                            .iter()
+                            .map(|w| ContentBlock::text(format!("Warning: {}", w.text()))),
+                    );
+                    Ok(result)
                 }
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
@@ -300,8 +333,9 @@ pub(crate) async fn call(
                 Ok(route) => route,
                 Err(result) => return Ok(result),
             };
-            // The host reads a bare array or `{"dataProperties": [...]}`; send the bare one.
-            match call.verb_put(&route, "props", &args.data_properties).await {
+            // The host takes only the object form `{"dataProperties": [...]}`.
+            let body = json!({"dataProperties": args.data_properties});
+            match call.verb_put(&route, "props", &body).await {
                 Ok(Invocation::Ok { .. }) => Ok(success(
                     format!("Replaced the data properties of '{route}'."),
                     json!({"route": route}),
@@ -394,6 +428,12 @@ async fn get_verb(
         }
     };
     out.entry("route").or_insert_with(|| json!(route));
+    // Discovery shows a signature gate as `httpVerb.verify`; say what it means for a caller (ADR-0161 D22).
+    let descriptor = out.get("verb").unwrap_or(&Value::Null);
+    let gated = descriptor.get("httpVerb").or_else(|| out.get("httpVerb")).is_some_and(|h| h.get("verify").is_some_and(|v| !v.is_null()));
+    if gated {
+        out.insert("reachable".to_string(), json!(tools::SIGNED_DELIVERIES_ONLY));
+    }
 
     // The facet validators `if_match` needs (ADR-0108 D8/D12), only when the host honours
     // them; a facet whose read returned no ETag is simply absent.

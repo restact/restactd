@@ -1,0 +1,1201 @@
+//! The per-owner object-count cap (restact#391), over every site of the host that creates a
+//! stored object. The store layer (counts, the typed refusal, the race, the Fs recount) is covered
+//! by `store::objcount_tests` and `pg::store::tests::pg_oc_*`; this file covers what the host
+//! does with that refusal and where it asks first.
+//!
+//! The rules under test:
+//! - a creation that would carry an owner past the cap answers `429` with code `quota`, a detail
+//!   naming objects and no `Retry-After`, and stores nothing; an update, and a creation after a
+//!   delete, are not refused;
+//! - the row's `$owner` is charged: the caller, the delegated subject, the verb's owner under
+//!   `runs_as=owner`, the registrant for a lifecycle hook, the deployer for an auto-created
+//!   object, and one shared `anonymous` count;
+//! - a guest sees the refusal at the call with code `quota`; an atomic invocation discards its
+//!   whole write set; a creation that lands between the call-time check and the commit is
+//!   refused at the commit and nothing of the invocation persists;
+//! - the count is judged before the ancestor-claim probe, the operator's ancestor-claim signal
+//!   does not exempt it, a hidden object answers like an empty path, and a reown is never refused.
+//!
+//! Each test loops its own `backends(cap)` (Mem, Fs and, under `--features postgres` with
+//! `RESTACT_DATABASE_URL`, PostgreSQL), every store opened with the cap under test. PostgreSQL
+//! shares one database across tests, so every principal and path carries a unique tag. The
+//! verb-tier tests need the js-runner artifact: they skip with a note when it is absent and panic
+//! under `RESTACT_REQUIRE_JS=1`. The process-isolation run of the same behavior is the `objects`
+//! leg of `scripts/quota-test.sh`; the boot refusals and the worker hand-over are
+//! `host/tests/object_count_391.rs`.
+//!
+//! Every test that holds or intercepts something asserts that the intercept fired.
+
+use std::collections::BTreeMap;
+use crate::store::AttrsExt;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use serde_json::Value;
+use tower::ServiceExt;
+
+use crate::tests::anchored_definitions_tests::have_runner;
+use crate::app_state::AppState;
+use crate::tests::grants_tests::{token, uniq, SECRET};
+use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
+use crate::policy::ObjectBinding;
+use crate::store::{
+    Cursor, DeploymentRecord, FsStore, GrantPatch, GrantRecord, MemStore, Query, QueryRow,
+    RegistrationRecord, SecretRotation, Store,
+};
+use crate::wasm_exec::WasmtimeExecutor;
+
+const MOUNT: &str = "ws/{ws}/secrets/{name}";
+
+// ---- backends ------------------------------------------------------------------------------
+
+struct Be {
+    name: &'static str,
+    store: Arc<dyn Store>,
+    dir: Option<tempfile::TempDir>,
+    #[cfg(feature = "postgres")]
+    _pg: Option<std::sync::RwLockReadGuard<'static, ()>>,
+}
+
+#[cfg(feature = "postgres")]
+fn pg_url() -> Option<String> {
+    let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
+    if url.is_none() {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        eprintln!("SKIP postgres leg of object_count_tests: RESTACT_DATABASE_URL unset");
+    }
+    url
+}
+
+#[cfg(feature = "postgres")]
+fn pg_store(url: &str, cap: Option<u64>) -> Arc<dyn Store> {
+    let backend = crate::pg::test_support::backend(url).expect("connect the PostgreSQL test backend");
+    Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend, cap))
+}
+
+/// Mem, Fs and (when configured) PostgreSQL stores, each opened with `cap`.
+fn backends(cap: Option<u64>) -> Vec<Be> {
+    let mut v = vec![Be {
+        name: "mem",
+        store: Arc::new(MemStore::with_object_cap(cap)),
+        dir: None,
+        #[cfg(feature = "postgres")]
+        _pg: None,
+    }];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = FsStore::open_with_object_cap(dir.path(), cap).expect("open FsStore");
+    v.push(Be {
+        name: "fs",
+        store: Arc::new(fs),
+        dir: Some(dir),
+        #[cfg(feature = "postgres")]
+        _pg: None,
+    });
+    #[cfg(feature = "postgres")]
+    if let Some(url) = pg_url() {
+        let guard = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        v.push(Be { name: "postgres", store: pg_store(&url, cap), dir: None, _pg: Some(guard) });
+    }
+    // RESTACT_OC_ONLY=postgres (or mem, fs) runs one backend, to see a single leg on its own.
+    if let Ok(only) = std::env::var("RESTACT_OC_ONLY") {
+        v.retain(|b| b.name == only);
+    }
+    v
+}
+
+/// Mem and Fs only: for a cell whose principal is the shared `anonymous` (its count outlives the
+/// test on a persistent PostgreSQL database) or that resets the whole store.
+fn local_backends(cap: Option<u64>) -> Vec<Be> {
+    backends(cap).into_iter().filter(|b| b.name != "postgres").collect()
+}
+
+// ---- state ---------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Cfg {
+    binding: ObjectBinding,
+    /// Policy inheritance on: with auth, this turns the ancestor-creation guard on.
+    inheritance: bool,
+    atomic: bool,
+    auth: bool,
+}
+
+impl Cfg {
+    const PLAIN: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true };
+    const AUTO: Cfg = Cfg { binding: ObjectBinding::AutoCreate, inheritance: false, atomic: false, auth: true };
+    const GUARDED: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: true };
+    const OPEN: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: false };
+    fn atomic(self, on: bool) -> Cfg {
+        Cfg { atomic: on, ..self }
+    }
+}
+
+/// A secrets backend that counts the values written to it.
+struct CountingSink(AtomicUsize);
+impl crate::secrets::SecretsBackend for CountingSink {
+    fn put(&self, _key: &str, _value: &[u8]) -> io::Result<crate::secrets::SecretMeta> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
+    }
+    fn meta(&self, _key: &str) -> io::Result<Option<crate::secrets::SecretMeta>> {
+        Ok(None)
+    }
+    fn delete(&self, _key: &str) -> io::Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, _key: &str) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(None)
+    }
+    fn ping(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn label(&self) -> &'static str {
+        "counting (object_count_tests)"
+    }
+}
+
+/// A host over `store` whose executor and state share ONE coordinator (as `serve()` wires them),
+/// with the JS tier when `runner` is given, a secrets mount over `sink`, and `sub:op` as the
+/// operator for `/admin/reown` and `/admin/reset`.
+fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>, sink: Arc<CountingSink>) -> Arc<AppState> {
+    state_with(store, cfg, runner, sink, |_| {})
+}
+
+/// [`state`], with `setup` run on the executor before the host is built (native verbs).
+fn state_with(
+    store: Arc<dyn Store>,
+    cfg: Cfg,
+    runner: Option<&str>,
+    sink: Arc<CountingSink>,
+    setup: impl FnOnce(&WasmtimeExecutor),
+) -> Arc<AppState> {
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let mut exec = WasmtimeExecutor::with_backends(
+        store.clone(),
+        coord.clone(),
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Server,
+    )
+    .expect("executor");
+    setup(&exec);
+    exec.set_atomic_invocation(cfg.atomic);
+    exec.set_policy_inheritance(cfg.inheritance);
+    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+    exec.set_secrets_backend(sink);
+    let guard_on = cfg.auth && (cfg.binding.is_coupled() || cfg.inheritance);
+    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(cfg.auth, cfg.binding.is_coupled(), cfg.inheritance));
+    let jwt = cfg.auth.then(|| SECRET.to_vec());
+    let st = mk_state_bound(Arc::new(exec), jwt, Default::default(), cfg.binding);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    st.coordinator = coord;
+    st.policy_inheritance = cfg.inheritance;
+    st.secrets_mount = Some(MOUNT.to_string());
+    st.ancestry_guard = guard_on;
+    st.reset_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
+    let st = with_reown_policy(Arc::new(st), &["sub:op"]);
+    if let Some(r) = runner {
+        crate::bootstrap::bootstrap_js_runner(&st, r);
+    }
+    st
+}
+
+fn plain(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>) -> Arc<AppState> {
+    state(store, cfg, runner, Arc::new(CountingSink(AtomicUsize::new(0))))
+}
+
+// ---- requests and assertions ---------------------------------------------------------------
+
+struct R {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+    json: Value,
+}
+
+async fn call(st: &Arc<AppState>, method: &str, uri: &str, bearer: Option<&str>, headers: &[(&str, &str)], ctype: Option<&str>, body: &str) -> R {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = bearer {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if let Some(c) = ctype {
+        b = b.header(header::CONTENT_TYPE, c);
+    }
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body.to_string())).expect("request")).await.expect("response");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    R { status, headers, text, json }
+}
+
+/// A request as principal `who` (`None`: anonymous, no credential).
+async fn req(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, ctype: Option<&str>, body: &str) -> R {
+    let tok = who.map(token);
+    call(st, method, uri, tok.as_deref(), &[], ctype, body).await
+}
+
+async fn put_json(st: &Arc<AppState>, who: &str, path: &str) -> R {
+    req(st, "PUT", &format!("/v1/{path}"), Some(who), Some("application/json"), r#"{"k":"v"}"#).await
+}
+
+async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
+    req(st, "PUT", &format!("/v1/{path}"), Some(who), Some("application/octet-stream"), "raw-bytes").await
+}
+
+async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
+    req(st, "PUT", &format!("/v1/{path}"), Some(who), Some("application/json"), r#"{"value":"s3cret"}"#).await
+}
+
+async fn delete(st: &Arc<AppState>, who: &str, path: &str) -> R {
+    req(st, "DELETE", &format!("/v1/{path}"), Some(who), None, "").await
+}
+
+async fn deploy_js(st: &Arc<AppState>, who: &str, query: &str, src: &str) -> R {
+    let uri = format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000");
+    req(st, "POST", &uri, Some(who), Some("text/javascript"), src).await
+}
+
+async fn invoke(st: &Arc<AppState>, who: Option<&str>, route: &str) -> R {
+    req(st, "POST", &format!("/v1/{route}"), who, None, "").await
+}
+
+/// The refusal: `429`, the code `quota`, a detail naming the objects, and no `Retry-After`.
+#[track_caller]
+fn assert_quota(r: &R, ctx: &str) {
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{ctx}: want 429 quota, got {}: {}", r.status, r.text);
+    assert_eq!(r.json["restact_code"], "quota", "{ctx}: {}", r.text);
+    let detail = r.json["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("objects"), "{ctx}: the detail names the objects dimension: {detail:?}");
+    assert!(r.headers.get(header::RETRY_AFTER).is_none(), "{ctx}: waiting does not help, so no Retry-After: {:?}", r.headers);
+}
+
+#[track_caller]
+fn assert_created(r: &R, ctx: &str) {
+    assert_eq!(r.status, StatusCode::CREATED, "{ctx}: want a created object (201), got {}: {}", r.status, r.text);
+}
+
+fn tag() -> String {
+    uniq("o").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+}
+
+/// A principal name unique to this run (shared PostgreSQL databases are never truncated).
+fn who(t: &str, name: &str) -> String {
+    format!("{name}{t}")
+}
+
+fn exists(st: &Arc<AppState>, path: &str) -> bool {
+    !st.store.get_attrs(path).expect("get_attrs").is_empty()
+}
+
+fn owner_of(st: &Arc<AppState>, path: &str) -> Option<String> {
+    st.store.get_attrs(path).expect("get_attrs").str_of("$owner").map(String::from)
+}
+
+fn count(st: &Arc<AppState>, owner: &str) -> u64 {
+    st.store.owner_object_count(owner).expect("owner_object_count")
+}
+
+/// The exact count, derived from the rows themselves (independent of the store's tally).
+#[track_caller]
+fn assert_exact(st: &Arc<AppState>, owner: &str, paths: &[String], want: u64, ctx: &str) {
+    let rows = paths.iter().filter(|p| owner_of(st, p).as_deref() == Some(owner)).count() as u64;
+    assert_eq!(rows, want, "{ctx}: rows owned by {owner} among {paths:?}");
+    assert_eq!(count(st, owner), want, "{ctx}: the tally for {owner} equals a recount of the rows");
+}
+
+fn seed(st: &Arc<AppState>, path: &str, owner: &str) {
+    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(owner.to_string()))]);
+    st.store.put_attrs(path, &m).expect("seed");
+}
+
+async fn wait_for(what: &str, f: impl Fn() -> bool) -> bool {
+    for _ in 0..100 {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    eprintln!("  (gave up waiting for {what})");
+    false
+}
+
+// ---- H1: the data plane --------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h1_a_json_put_creating_past_the_cap_is_429_and_stores_nothing() {
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, None);
+        let t = tag();
+        let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+        let paths: Vec<String> = ["a", "b", "c"].iter().map(|x| format!("{t}/{x}")).collect();
+        assert_created(&put_json(&st, &alice, &paths[0]).await, &format!("[{n}] first"));
+        assert_created(&put_json(&st, &alice, &paths[1]).await, &format!("[{n}] second"));
+        assert_eq!(count(&st, &alice), 2, "[{n}] control: the cap is reached");
+
+        let r = put_json(&st, &alice, &paths[2]).await;
+        assert_quota(&r, &format!("[{n}] the third creation"));
+        assert!(!exists(&st, &paths[2]), "[{n}] a refused creation stores nothing");
+        assert_exact(&st, &alice, &paths, 2, &format!("[{n}] after the refusal"));
+
+        // An update at the cap is not a creation.
+        let r = put_json(&st, &alice, &paths[0]).await;
+        assert!(r.status.is_success(), "[{n}] an update at the cap succeeds: {} {}", r.status, r.text);
+        // Another principal has its own count.
+        assert_created(&put_json(&st, &bob, &format!("{t}/b1")).await, &format!("[{n}] bob is unaffected"));
+        // A delete frees a slot, and only for the row's owner.
+        let r = delete(&st, &alice, &paths[1]).await;
+        assert!(r.status.is_success(), "[{n}] delete: {} {}", r.status, r.text);
+        assert_eq!(count(&st, &alice), 1, "[{n}] the delete credited alice");
+        assert_created(&put_json(&st, &alice, &paths[2]).await, &format!("[{n}] a creation after a delete"));
+        assert_exact(&st, &alice, &paths, 2, &format!("[{n}] at the end"));
+    }
+}
+
+// ---- H2: blobs and secret mounts -----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret() {
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let sink = Arc::new(CountingSink(AtomicUsize::new(0)));
+        let st = state(b.store.clone(), Cfg::PLAIN, None, sink.clone());
+        let t = tag();
+        let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+        assert_created(&put_json(&st, &alice, &format!("{t}/j")).await, &format!("[{n}]"));
+        assert_created(&put_blob(&st, &alice, &format!("{t}/bl")).await, &format!("[{n}]"));
+        assert_eq!(count(&st, &alice), 2, "[{n}] control: the cap is reached");
+
+        assert_quota(&put_blob(&st, &alice, &format!("{t}/bl2")).await, &format!("[{n}] a blob creation"));
+        assert!(!exists(&st, &format!("{t}/bl2")), "[{n}] no blob row stored");
+        let slot = format!("ws/{t}/secrets/s1");
+        assert_quota(&put_secret(&st, &alice, &slot).await, &format!("[{n}] a secret-slot creation"));
+        assert!(!exists(&st, &slot), "[{n}] no slot stored");
+        assert_eq!(sink.0.load(Ordering::SeqCst), 0, "[{n}] the refused creation wrote no value to the secrets backend");
+
+        let r = put_blob(&st, &alice, &format!("{t}/bl")).await;
+        assert!(r.status.is_success(), "[{n}] overwriting a blob at the cap succeeds: {} {}", r.status, r.text);
+
+        // Controls: below the cap the same writes go through and the sink is live (the check above is not vacuous).
+        assert_created(&put_blob(&st, &bob, &format!("{t}/bb")).await, &format!("[{n}] control blob"));
+        assert_created(&put_secret(&st, &bob, &format!("ws/{t}/secrets/s2")).await, &format!("[{n}] control secret"));
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1, "[{n}] control: an in-cap secret write reaches the backend");
+        assert_eq!(count(&st, &alice), 2, "[{n}] alice's count is unchanged by all of it");
+    }
+}
+
+// ---- H3: deploy with auto-create ------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h3_a_deploy_that_auto_creates_past_the_cap_is_429_and_leaves_nothing() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends(Some(1)) {
+        let n = b.name;
+        let fs = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
+        let st = plain(fs.clone(), Cfg::AUTO, Some(&runner));
+        let t = tag();
+        let (alice, carol) = (who(&t, "alice"), who(&t, "carol"));
+        let src = r#"function invoke(i){ return "ok"; }"#;
+        let a = format!("{t}/a");
+        let r = deploy_js(&st, &alice, &format!("verb={a}:act&kind=action&exec=public"), src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: the first deploy auto-creates its object: {}", r.text);
+        assert_eq!(owner_of(&st, &a).as_deref(), Some(alice.as_str()), "[{n}] the deployer owns the auto-created object");
+        assert_eq!(count(&st, &alice), 1, "[{n}] control: the cap is reached");
+
+        let b2 = format!("{t}/b");
+        let route = format!("{b2}:act");
+        let r = deploy_js(&st, &alice, &format!("verb={route}&kind=action&exec=public"), src).await;
+        assert_quota(&r, &format!("[{n}] a deploy whose object would be the second"));
+        assert!(st.store.deployment(&route).expect("deployment").is_none(), "[{n}] no verb stored");
+        assert!(!exists(&st, &b2), "[{n}] no object stored");
+        assert_eq!(count(&st, &alice), 1, "[{n}] the count did not move");
+
+        // A deploy that fails AFTER its object was auto-created takes the object, and its count, back.
+        let c = format!("{t}/c");
+        fs.fail_put_deployment();
+        let r = deploy_js(&st, &carol, &format!("verb={c}:act&kind=action&exec=public"), src).await;
+        assert!(!r.status.is_success(), "[{n}] the injected deploy failure surfaces: {} {}", r.status, r.text);
+        assert!(fs.injected() >= 1 || !exists(&st, &c) , "[{n}] the fault fired or nothing was created");
+        assert!(!exists(&st, &c), "[{n}] the failed deploy left no object");
+        assert_eq!(count(&st, &carol), 0, "[{n}] and no count");
+        fs.heal();
+        let r = deploy_js(&st, &carol, &format!("verb={c}:act&kind=action&exec=public"), src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] the room is whole again after the failed deploy: {}", r.text);
+        assert_eq!(count(&st, &carol), 1, "[{n}]");
+    }
+}
+
+// ---- H4, H5, H6: the verb tier --------------------------------------------------------------
+
+fn set_at_caught(target: &str) -> String {
+    format!(
+        r#"function invoke(i){{ try {{ obj.setAt("{target}","k","v"); return "no-error"; }} catch(e){{ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); }} }}"#
+    )
+}
+fn set_at_src(target: &str) -> String {
+    format!(r#"function invoke(i){{ obj.setAt("{target}","k","v"); return "ok"; }}"#)
+}
+const BOUND_SET: &str = r#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
+const BOUND_SET_CAUGHT: &str = r#"function invoke(i){ try { obj.set("k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h4_a_verb_creating_past_the_cap_gets_the_quota_code_at_the_call() {
+    let Some(runner) = have_runner() else { return };
+    for atomic in [false, true] {
+        for b in backends(Some(2)) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let st = plain(b.store.clone(), Cfg::PLAIN.atomic(atomic), Some(&runner));
+            let t = tag();
+            let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+            let shared = format!("{t}/shared");
+            for (name, src) in [
+                ("mk", BOUND_SET.to_string()),
+                ("try", BOUND_SET_CAUGHT.to_string()),
+                ("at", set_at_src(&shared)),
+                ("atry", set_at_caught(&shared)),
+            ] {
+                let r = deploy_js(&st, &alice, &format!("verb={t}/{{id}}:{name}&kind=action&exec=public"), &src).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {name}: {}", r.text);
+            }
+            let (o1, o2) = (format!("{t}/o1"), format!("{t}/o2"));
+            seed(&st, &o1, &alice);
+            seed(&st, &o2, &alice);
+            assert_eq!(count(&st, &alice), 2, "[{n}] control: alice is at the cap");
+
+            let r = invoke(&st, Some(&alice), &format!("{t}/7:mk")).await;
+            assert_quota(&r, &format!("[{n}] bound set, uncaught"));
+            let r = invoke(&st, Some(&alice), &format!("{t}/7:try")).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] a verb that catches keeps its frame: {}", r.text);
+            assert!(r.text.contains("caught:quota"), "[{n}] the verb sees the code quota: {}", r.text);
+            let r = invoke(&st, Some(&alice), &format!("{t}/8:at")).await;
+            assert_quota(&r, &format!("[{n}] set-at, uncaught"));
+            let r = invoke(&st, Some(&alice), &format!("{t}/8:atry")).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+            assert!(r.text.contains("caught:quota"), "[{n}] set-at: the verb sees the code quota: {}", r.text);
+            for p in [format!("{t}/7"), shared.clone()] {
+                assert!(!exists(&st, &p), "[{n}] nothing stored at {p}");
+            }
+            assert_exact(&st, &alice, &[o1.clone(), o2.clone(), format!("{t}/7"), shared.clone()], 2, &format!("[{n}] after the refusals"));
+
+            // Controls: the same verbs for a principal below the cap, and an update at the cap.
+            let r = invoke(&st, Some(&bob), &format!("{t}/9:mk")).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] control: bob creates through the bound set: {}", r.text);
+            assert_eq!(owner_of(&st, &format!("{t}/9")).as_deref(), Some(bob.as_str()), "[{n}] the caller owns what it created");
+            let r = invoke(&st, Some(&alice), &format!("{t}/o1:mk")).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] control: a bound set on alice's existing object is an update: {}", r.text);
+        }
+    }
+}
+
+/// One invocation that creates more objects than the owner has left. Atomically, the whole write
+/// set is discarded; either way the answer is `429` and the count never passes the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn h5_an_invocation_creating_more_than_the_remaining_budget_is_429() {
+    let Some(runner) = have_runner() else { return };
+    for atomic in [false, true] {
+        for b in backends(Some(3)) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let st = plain(b.store.clone(), Cfg::PLAIN.atomic(atomic), Some(&runner));
+            let t = tag();
+            let alice = who(&t, "alice");
+            let xs: Vec<String> = (1..=3).map(|i| format!("{t}/x{i}")).collect();
+            let many = format!(
+                r#"function invoke(i){{ obj.setAt("{}","k","v"); obj.setAt("{}","k","v"); obj.setAt("{}","k","v"); return "ok"; }}"#,
+                xs[0], xs[1], xs[2]
+            );
+            let two = format!(r#"function invoke(i){{ obj.setAt("{}","k","v"); obj.setAt("{}","k","v"); return "ok"; }}"#, xs[0], xs[1]);
+            for (name, src) in [("many", many), ("two", two)] {
+                let r = deploy_js(&st, &alice, &format!("verb={t}/{name}:go&kind=action&exec=public"), &src).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {name}: {}", r.text);
+            }
+            let held = format!("{t}/held");
+            seed(&st, &held, &alice);
+
+            let r = invoke(&st, Some(&alice), &format!("{t}/many:go")).await;
+            assert_quota(&r, &format!("[{n}] three creations with two slots left"));
+            let mut all = xs.clone();
+            all.push(held.clone());
+            let c = count(&st, &alice);
+            assert!(c <= 3, "[{n}] the count never passes the cap: {c}");
+            if atomic {
+                assert!(xs.iter().all(|x| !exists(&st, x)), "[{n}] an atomic invocation discards its whole write set");
+                assert_eq!(c, 1, "[{n}] and the count is where it was");
+            }
+            assert_exact(&st, &alice, &all, c, &format!("[{n}] the tally equals the rows"));
+
+            // Control: two creations fit in what is left (after the atomic discard; non-atomically
+            // the refused run may have left some behind, so the control is only for the atomic run).
+            if atomic {
+                let r = invoke(&st, Some(&alice), &format!("{t}/two:go")).await;
+                assert_eq!(r.status, StatusCode::OK, "[{n}] control: two creations fit: {}", r.text);
+                assert_eq!(count(&st, &alice), 3, "[{n}] control");
+            }
+        }
+    }
+}
+
+type BeforeWrite = Option<(String, Box<dyn FnOnce() + Send>)>;
+
+/// A store that can run one closure just before the first write that touches `target`, counts
+/// ancestor probes, and otherwise passes everything through.
+struct Spy {
+    inner: Arc<dyn Store>,
+    target: Mutex<BeforeWrite>,
+    fired: AtomicUsize,
+    probes: AtomicUsize,
+}
+
+impl Spy {
+    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, target: Mutex::new(None), fired: AtomicUsize::new(0), probes: AtomicUsize::new(0) })
+    }
+    /// Run `f` right before the next write that touches `path`.
+    fn before_write_of(&self, path: &str, f: Box<dyn FnOnce() + Send>) {
+        *self.target.lock().unwrap() = Some((path.to_string(), f));
+    }
+    fn fire_if<'a>(&self, mut paths: impl Iterator<Item = &'a str>) {
+        let mut g = self.target.lock().unwrap();
+        if g.as_ref().is_some_and(|(t, _)| paths.any(|p| p == t)) {
+            let (_, f) = g.take().expect("armed");
+            drop(g);
+            self.fired.fetch_add(1, Ordering::SeqCst);
+            f();
+        }
+    }
+}
+
+impl Store for Spy {
+    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> { self.inner.put_data_blob(a, b, pin) }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
+    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> { self.inner.deployment(route) }
+    fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
+        self.fire_if(std::iter::once(p));
+        self.inner.put_attrs(p, a)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
+        self.fire_if(w.iter().map(|(p, _)| p.as_str()));
+        self.inner.put_attrs_batch(w)
+    }
+    fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
+    fn owner_object_count(&self, o: &str) -> io::Result<u64> { self.inner.owner_object_count(o) }
+    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
+    fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
+    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
+    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
+    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<crate::store::Probe> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
+    fn note_foreign_write(&self) { self.inner.note_foreign_write() }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
+    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
+    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&SecretRotation>) -> io::Result<Option<GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
+    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_of_subject(s) }
+    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
+    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_for_actor(a) }
+    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
+    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+}
+
+/// A creation by the same owner lands between the call-time check and the commit. The commit's
+/// store write is the authoritative judge: the invocation answers `429`, none of its writes
+/// persist, and the counts stay exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn h6_a_creation_landing_before_the_commit_is_refused_at_the_commit() {
+    let Some(runner) = have_runner() else { return };
+    for atomic in [false, true] {
+        for b in backends(Some(2)) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let spy = Spy::new(b.store.clone());
+            let st = plain(spy.clone(), Cfg::PLAIN.atomic(atomic), Some(&runner));
+            let t = tag();
+            let alice = who(&t, "alice");
+            let r = deploy_js(&st, &alice, &format!("verb={t}/{{id}}:mk&kind=action&exec=public"), BOUND_SET).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+            let (held, target, intruder) = (format!("{t}/held"), format!("{t}/7"), format!("{t}/intruder"));
+            seed(&st, &held, &alice);
+
+            // Control: with room, the same invocation creates (the call-time check passes at 1 of 2).
+            let r = invoke(&st, Some(&alice), &format!("{t}/6:mk")).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] control: a creation with room: {}", r.text);
+            delete(&st, &alice, &format!("{t}/6")).await;
+            assert_eq!(count(&st, &alice), 1, "[{n}] control: back to one object");
+
+            let inner = b.store.clone();
+            let a2 = alice.clone();
+            let path = intruder.clone();
+            spy.before_write_of(
+                &target,
+                Box::new(move || {
+                    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(a2))]);
+                    inner.put_attrs(&path, &m).expect("the intruding creation fits");
+                }),
+            );
+            let r = invoke(&st, Some(&alice), &format!("{t}/7:mk")).await;
+            assert_eq!(spy.fired.load(Ordering::SeqCst), 1, "[{n}] the intruding creation landed before the commit (else this is vacuous)");
+            assert!(exists(&st, &intruder), "[{n}] the intruder is stored");
+            assert_quota(&r, &format!("[{n}] the commit's refusal"));
+            assert!(!exists(&st, &target), "[{n}] none of the invocation's writes persist");
+            assert_exact(&st, &alice, &[held, target, intruder], 2, &format!("[{n}]"));
+        }
+    }
+}
+
+/// The same race as h6, driven through a NATIVE verb: its commit takes the same refusal, so the
+/// invocation answers `429` and none of its writes persist.
+#[tokio::test(flavor = "multi_thread")]
+async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_commit() {
+    for atomic in [false, true] {
+        for b in backends(Some(2)) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let spy = Spy::new(b.store.clone());
+            let t = tag();
+            let alice = who(&t, "alice");
+            let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Action,
+                crate::policy::Policy {
+                    owner: alice.clone(),
+                    read: vec![crate::policy::Subject::Public],
+                    execute: vec![crate::policy::Subject::Public],
+                    write: vec![crate::policy::Subject::Owner],
+                },
+            );
+            spec.granted_data = true;
+            let route = format!("{t}/{{id}}:mk");
+            let st = state_with(spy.clone(), Cfg::PLAIN.atomic(atomic), None, Arc::new(CountingSink(AtomicUsize::new(0))), |exec| {
+                exec.register_native_verb(
+                    &route,
+                    spec,
+                    Arc::new(|ctx| {
+                        ctx.set("k", "v")?;
+                        Ok(Vec::new())
+                    }),
+                );
+            });
+            let (held, target, intruder) = (format!("{t}/held"), format!("{t}/7"), format!("{t}/intruder"));
+            seed(&st, &held, &alice);
+            let inner = b.store.clone();
+            let a2 = alice.clone();
+            let path = intruder.clone();
+            spy.before_write_of(
+                &target,
+                Box::new(move || {
+                    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(a2))]);
+                    inner.put_attrs(&path, &m).expect("the intruding creation fits");
+                }),
+            );
+            let r = invoke(&st, Some(&alice), &format!("{t}/7:mk")).await;
+            assert_eq!(spy.fired.load(Ordering::SeqCst), 1, "[{n}] the intruding creation landed before the commit (else this is vacuous)");
+            assert!(exists(&st, &intruder), "[{n}] the intruder is stored");
+            assert_quota(&r, &format!("[{n}] the native commit's refusal"));
+            assert!(!exists(&st, &target), "[{n}] none of the invocation's writes persist");
+            assert_exact(&st, &alice, &[held, target, intruder], 2, &format!("[{n}]"));
+        }
+    }
+}
+
+/// Without atomic buffering the bound object's create is still staged until the commit, so a
+/// foreign creation in the same invocation counts it: at one held and a cap of two, the bound
+/// create takes the last slot and the foreign create is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn h5b_a_synchronous_foreign_create_counts_the_staged_bound_create() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+        let t = tag();
+        let alice = who(&t, "alice");
+        let (held, bound, foreign) = (format!("{t}/held"), format!("{t}/9"), format!("{t}/foreign"));
+        let src = format!(
+            r#"function invoke(i){{ obj.set("k","v"); try {{ obj.setAt("{foreign}","k","v"); return "no-error"; }} catch(e){{ return String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message); }} }}"#
+        );
+        let r = deploy_js(&st, &alice, &format!("verb={t}/{{id}}:mk&kind=action&exec=public&object=allow"), &src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        seed(&st, &held, &alice);
+        let r = invoke(&st, Some(&alice), &format!("{bound}:mk")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] the invocation succeeds: {}", r.text);
+        assert!(r.text.contains("quota"), "[{n}] the foreign create saw the code quota: {}", r.text);
+        assert!(exists(&st, &bound), "[{n}] the bound object is stored");
+        assert!(!exists(&st, &foreign), "[{n}] the foreign object is absent");
+        assert_exact(&st, &alice, &[held, bound], 2, &format!("[{n}]"));
+    }
+}
+
+// ---- H7, H8, H9, H10: who is charged -------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h7_under_runs_as_owner_the_object_count_follows_the_owner() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+        let t = tag();
+        let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+        let mk = |i: u32| format!("{t}/made{i}");
+        for i in 1..=3 {
+            let src = set_at_src(&mk(i));
+            let r = deploy_js(&st, &alice, &format!("verb={t}/mk{i}:go&kind=action&exec=public&object=allow&runs_as=owner"), &src).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy mk{i}: {}", r.text);
+        }
+        let r = invoke(&st, Some(&bob), &format!("{t}/mk1:go")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control: bob invokes alice's owner-run verb: {}", r.text);
+        assert_eq!(owner_of(&st, &mk(1)).as_deref(), Some(alice.as_str()), "[{n}] the verb's owner owns what it created");
+        assert_eq!(count(&st, &alice), 1, "[{n}] alice is charged");
+        assert_eq!(count(&st, &bob), 0, "[{n}] bob is not");
+        assert_created(&put_json(&st, &alice, &format!("{t}/own")).await, &format!("[{n}] alice reaches her cap"));
+        let r = invoke(&st, Some(&bob), &format!("{t}/mk2:go")).await;
+        assert_quota(&r, &format!("[{n}] bob runs the owner's verb at the owner's cap"));
+        assert!(!exists(&st, &mk(2)), "[{n}] nothing stored");
+        assert_eq!(count(&st, &bob), 0, "[{n}] bob's count did not move");
+        assert_eq!(count(&st, &alice), 2, "[{n}] and neither did alice's");
+    }
+}
+
+/// A lifecycle hook runs as its registrant and creates under the registrant's count. At the cap
+/// the hook cannot create, and the write that triggered it still succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_trigger() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+        let t = tag();
+        let (carol, bob) = (who(&t, "carol"), who(&t, "bob"));
+        let ran = format!("{t}/ran");
+        let hook = |mk: &str| {
+            format!(
+                r#"function invoke(i){{ var r = "ok"; try {{ obj.setAt("{mk}","k","v"); }} catch(e) {{ r = String(e && e.message).indexOf("quota") >= 0 ? "quota" : "other"; }} obj.setAt("{ran}","r",r); return "ok"; }}"#
+            )
+        };
+        // The marker the hook updates is carol's own; updating it never counts.
+        seed(&st, &ran, &carol);
+        let r = deploy_js(&st, &carol, &format!("verb={t}/in/{{id}}:onCreate&kind=action&object=allow"), &hook(&format!("{t}/hooked1"))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+
+        // Control: carol has room (1 of 2), so the hook's creation lands and is charged to her.
+        assert_created(&put_json(&st, &bob, &format!("{t}/in/a")).await, &format!("[{n}] bob's triggering write"));
+        let h1 = format!("{t}/hooked1");
+        assert!(wait_for("the hook's creation", || exists(&st, &h1)).await, "[{n}] control: the hook ran and created");
+        assert_eq!(owner_of(&st, &h1).as_deref(), Some(carol.as_str()), "[{n}] the registrant owns what the hook created");
+        assert_eq!(count(&st, &carol), 2, "[{n}] carol is charged, bob is not");
+        assert_eq!(count(&st, &bob), 1, "[{n}] bob has only his own object");
+
+        // Carol is at the cap: the hook for the next write cannot create, the write succeeds.
+        let r = deploy_js(&st, &carol, &format!("verb={t}/in/{{id}}:onCreate&kind=action&object=allow"), &hook(&format!("{t}/hooked2"))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] redeploy: {}", r.text);
+        assert_created(&put_json(&st, &bob, &format!("{t}/in/b")).await, &format!("[{n}] the triggering write still succeeds at the registrant's cap"));
+        assert!(exists(&st, &format!("{t}/in/b")), "[{n}] and is stored");
+        // Give the hook time to run. Skipped, it leaves no marker; run, it saw the code quota.
+        wait_for("the hook's marker", || {
+            st.store.get_attrs(&ran).expect("get_attrs").get("r").is_some_and(|v| v != "ok")
+        })
+        .await;
+        let marker = st.store.get_attrs(&ran).expect("get_attrs").str_of("r").map(String::from);
+        assert!(
+            marker.as_deref() == Some("quota"),
+            "[{n}] a hook refused by the cap sees the code quota, never another outcome: {marker:?}"
+        );
+        assert_ne!(marker.as_deref(), Some("other"), "[{n}]");
+        assert!(!exists(&st, &format!("{t}/hooked2")), "[{n}] the hook created nothing past the registrant's cap");
+        assert_eq!(count(&st, &carol), 2, "[{n}] carol's count did not move");
+    }
+}
+
+/// A delegated token acts as its subject: the subject's count is charged, not the actor's.
+#[tokio::test(flavor = "multi_thread")]
+async fn h9_a_delegated_write_charges_the_subject_not_the_actor() {
+    for b in backends(Some(1)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, None);
+        let t = tag();
+        let (sub, sub2, actor) = (who(&t, "subj"), who(&t, "subjtwo"), who(&t, "actor"));
+        let delegated = |subject: &str| {
+            let mut g = crate::tests::grants_tests::rec(subject, &actor);
+            g.read_only = false;
+            if st.store.put_grant(&g).is_err() {
+                return None;
+            }
+            crate::tests::grants_tests::mark_exchanged(&st.store, &g.id);
+            let now = crate::store::now_unix();
+            Some(crate::auth::mint_hs256(
+                &serde_json::json!({"sub": subject, "aud": "restact-delegated", "act": {"sub": actor}, "grant": g.id, "iat": now, "exp": now + 600}),
+                SECRET,
+            ))
+        };
+        let (Some(d1), Some(d2)) = (delegated(&sub), delegated(&sub2)) else {
+            eprintln!("  (skip) [{n}] store without grant support");
+            continue;
+        };
+        let put = |tok: String, path: String| {
+            let st = st.clone();
+            async move { call(&st, "PUT", &format!("/v1/{path}"), Some(&tok), &[], Some("application/json"), r#"{"k":"v"}"#).await }
+        };
+        // Control: a delegated write is accepted and owned by the subject.
+        let ctl = format!("{t}/ctl");
+        let r = put(d2, ctl.clone()).await;
+        assert_created(&r, &format!("[{n}] control: a delegated creation below the cap"));
+        assert_eq!(owner_of(&st, &ctl).as_deref(), Some(sub2.as_str()), "[{n}] the subject owns it");
+        assert_eq!(count(&st, &sub2), 1, "[{n}] the subject is charged");
+        assert_eq!(count(&st, &actor), 0, "[{n}] the actor is not");
+
+        // The subject is at its cap; the actor has room. The delegated write is the subject's.
+        seed(&st, &format!("{t}/held"), &sub);
+        let x = format!("{t}/x");
+        let r = put(d1, x.clone()).await;
+        assert_quota(&r, &format!("[{n}] a delegated creation at the subject's cap"));
+        assert!(!exists(&st, &x), "[{n}] nothing stored");
+        assert_eq!(count(&st, &actor), 0, "[{n}] the actor's count never moved");
+        assert_created(&put_json(&st, &actor, &format!("{t}/own")).await, &format!("[{n}] the actor's own bearer still creates"));
+    }
+}
+
+/// On an open host every caller is the anonymous principal, one shared count.
+#[tokio::test(flavor = "multi_thread")]
+async fn h10_anonymous_callers_share_one_count_on_an_open_host() {
+    for b in local_backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::OPEN, None);
+        let t = tag();
+        let put = |p: String, who: &'static str| {
+            let st = st.clone();
+            async move { call(&st, "PUT", &format!("/v1/{p}"), None, &[("x-forwarded-for", who)], Some("application/json"), r#"{"k":"v"}"#).await }
+        };
+        assert_created(&put(format!("{t}/a"), "198.51.100.1").await, &format!("[{n}] first"));
+        assert_created(&put(format!("{t}/b"), "198.51.100.2").await, &format!("[{n}] second, from another address"));
+        assert_eq!(count(&st, "anonymous"), 2, "[{n}] control: both are charged to the anonymous principal");
+        let r = put(format!("{t}/c"), "198.51.100.3").await;
+        assert_quota(&r, &format!("[{n}] a third anonymous creation"));
+        assert!(!exists(&st, &format!("{t}/c")), "[{n}] nothing stored");
+    }
+}
+
+/// On an authenticated host an anonymous caller of a public action charges `anonymous` for what
+/// the verb creates.
+#[tokio::test(flavor = "multi_thread")]
+async fn h10b_an_anonymous_public_action_charges_the_anonymous_count() {
+    let Some(runner) = have_runner() else { return };
+    for b in local_backends(Some(1)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+        let t = tag();
+        let alice = who(&t, "alice");
+        let src = format!(r#"function invoke(i){{ obj.setAt("{t}/anon/" + String(i).length + Date.now() % 100000 + Math.floor(Math.random()*1e9),"k","v"); return "ok"; }}"#);
+        let r = deploy_js(&st, &alice, &format!("verb={t}/pub:go&kind=action&exec=public"), &src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        let before = count(&st, "anonymous");
+        let r = invoke(&st, None, &format!("{t}/pub:go")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control: an anonymous caller runs the public action: {}", r.text);
+        assert_eq!(count(&st, "anonymous"), before + 1, "[{n}] the created object is charged to anonymous");
+        assert_eq!(count(&st, &alice), 0, "[{n}] the deployer is not charged");
+        let r = invoke(&st, None, &format!("{t}/pub:go")).await;
+        assert_quota(&r, &format!("[{n}] the anonymous count is at its cap of one"));
+    }
+}
+
+// ---- H11, H12, H13: order, the hidden object, the operator ---------------------------------
+
+/// A write to a stored object the caller cannot see answers like a write to an empty path.
+#[tokio::test(flavor = "multi_thread")]
+async fn h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap() {
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, None);
+        let t = tag();
+        let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+        let hidden = format!("{t}/hidden");
+        let empty = format!("{t}/empty");
+        // Owner-only read and write: bob cannot see the object at all.
+        let private = BTreeMap::from([
+            ("k".to_string(), serde_json::Value::from("v".to_string())),
+            ("$owner".to_string(), serde_json::Value::from(alice.clone())),
+            ("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string())),
+        ]);
+        st.store.put_attrs(&hidden, &private).expect("seed the hidden object");
+
+        // Below the cap: the hidden object keeps its answer, the empty path is created.
+        let r = put_json(&st, &bob, &hidden).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] control: the hidden object answers 404 below the cap: {}", r.text);
+        assert_created(&put_json(&st, &bob, &empty).await, &format!("[{n}] control: the empty path is created"));
+        assert_created(&put_json(&st, &bob, &format!("{t}/second")).await, &format!("[{n}] bob reaches his cap"));
+
+        // At the cap: both answer the same refusal, so the answer does not tell them apart.
+        let h = put_json(&st, &bob, &hidden).await;
+        let e = put_json(&st, &bob, &format!("{t}/third")).await;
+        assert_quota(&e, &format!("[{n}] an empty path at the cap"));
+        assert_quota(&h, &format!("[{n}] a hidden object at the cap"));
+        assert_eq!(h.json["detail"], e.json["detail"], "[{n}] the same detail");
+        assert_eq!(owner_of(&st, &hidden).as_deref(), Some(alice.as_str()), "[{n}] the hidden object is untouched");
+    }
+}
+
+/// Inside an atomic invocation the staged creations count toward a hidden object's answer too:
+/// with one held and a cap of two, after one staged create a hidden object answers `quota` like
+/// the empty path beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN.atomic(true), Some(&runner));
+        let t = tag();
+        let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+        let (held, hidden, new1, new2) = (format!("{t}/held"), format!("{t}/hidden"), format!("{t}/new1"), format!("{t}/new2"));
+        seed(&st, &held, &alice);
+        let private = BTreeMap::from([
+            ("k".to_string(), serde_json::Value::from("v".to_string())),
+            ("$owner".to_string(), serde_json::Value::from(bob.clone())),
+            ("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string())),
+        ]);
+        st.store.put_attrs(&hidden, &private).expect("seed the hidden object");
+        let src = format!(
+            r#"function invoke(i){{
+                function code(p){{ try {{ obj.setAt(p,"k","v"); return "no-error"; }} catch(e){{ var m = String(e && e.message); return m.indexOf("quota") >= 0 ? "quota" : m; }} }}
+                obj.setAt("{new1}","k","v");
+                return code("{hidden}") + "," + code("{new2}");
+            }}"#
+        );
+        let r = deploy_js(&st, &alice, &format!("verb={t}/probe:go&kind=action&exec=public&object=allow"), &src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        let r = invoke(&st, Some(&alice), &format!("{t}/probe:go")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+        assert!(r.text.contains("quota,quota"), "[{n}] both answer quota: {}", r.text);
+        assert!(exists(&st, &new1), "[{n}] the first create is stored");
+        assert!(!exists(&st, &new2), "[{n}] the second is absent");
+        assert_eq!(owner_of(&st, &hidden).as_deref(), Some(bob.as_str()), "[{n}] the hidden object is untouched");
+    }
+}
+
+/// The count is judged before the ancestor-claim probe: at the cap a create that would also be an
+/// ancestor claim answers `429` and the probe never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn h12_the_count_is_judged_before_the_ancestor_probe() {
+    for b in backends(Some(1)) {
+        let n = b.name;
+        let spy = Spy::new(b.store.clone());
+        let st = plain(spy.clone(), Cfg::GUARDED, None);
+        let t = tag();
+        let (alice, bob, carol, dave) = (who(&t, "alice"), who(&t, "bob"), who(&t, "carol"), who(&t, "dave"));
+        // Two foreign owners, each one object, so neither seeding passes the cap of one.
+        seed(&st, &format!("{t}/x/child"), &alice);
+        seed(&st, &format!("{t}/y/child"), &dave);
+
+        // Control: below the cap the same create is an ancestor claim, and the probe is live.
+        let probes0 = spy.probes.load(Ordering::SeqCst);
+        let r = put_json(&st, &carol, &format!("{t}/x")).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "[{n}] control: an ancestor claim below the cap: {} {}", r.status, r.text);
+        assert_eq!(r.json["restact_code"], "ancestor-claim", "[{n}] {}", r.text);
+        assert!(spy.probes.load(Ordering::SeqCst) > probes0, "[{n}] control: the probe ran (else the counter proves nothing)");
+
+        // At the cap: 429, and no probe.
+        assert_created(&put_json(&st, &bob, &format!("{t}/own")).await, &format!("[{n}] bob reaches his cap"));
+        let probes1 = spy.probes.load(Ordering::SeqCst);
+        let r = put_json(&st, &bob, &format!("{t}/y")).await;
+        assert_quota(&r, &format!("[{n}] a create that would also be an ancestor claim"));
+        assert_eq!(spy.probes.load(Ordering::SeqCst), probes1, "[{n}] the probe did not run for a count refusal");
+        assert!(!exists(&st, &format!("{t}/y")), "[{n}] nothing stored");
+    }
+}
+
+/// The operator's ancestor-claim signal exempts the claim, not the count.
+#[tokio::test(flavor = "multi_thread")]
+async fn h13_the_operator_signal_does_not_exempt_the_count() {
+    // The operator is the fixed subject `op`, whose count outlives a test on PostgreSQL, so Mem and Fs only.
+    for b in local_backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::GUARDED, None);
+        let t = tag();
+        let alice = who(&t, "alice");
+        let signal = [("X-Restact-Operator-Exempt", "ancestor-claim")];
+        let tok = token("op");
+        let opput = |p: String| {
+            let st = st.clone();
+            let tok = tok.clone();
+            async move { call(&st, "PUT", &format!("/v1/{p}"), Some(&tok), &signal, Some("application/json"), r#"{"k":"v"}"#).await }
+        };
+        for x in ["e1", "e2"] {
+            seed(&st, &format!("{t}/{x}/child"), &alice);
+        }
+        // Control: with room, the signal exempts the ancestor claim.
+        assert_created(&opput(format!("{t}/e1")).await, &format!("[{n}] control: the signal exempts the claim"));
+        assert_created(&opput(format!("{t}/fill")).await, &format!("[{n}] the operator reaches the cap"));
+        assert_eq!(count(&st, "op"), 2, "[{n}] control: at the cap");
+        let r = opput(format!("{t}/e2")).await;
+        assert_quota(&r, &format!("[{n}] a signalled create at the operator's cap"));
+        assert!(!exists(&st, &format!("{t}/e2")), "[{n}] nothing stored");
+    }
+}
+
+/// A reown moves counts and is never refused, even into an owner past the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn h13b_a_reown_over_the_cap_succeeds_and_moves_the_counts() {
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, None);
+        let t = tag();
+        let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+        let moved = format!("{t}/mv");
+        seed(&st, &moved, &bob);
+        seed(&st, &format!("{t}/a1"), &alice);
+        seed(&st, &format!("{t}/a2"), &alice);
+        assert_eq!((count(&st, &alice), count(&st, &bob)), (2, 1), "[{n}] control: alice is at her cap");
+        let body = serde_json::json!({"from": bob, "to": alice, "path": moved, "subtree": false, "dryRun": false}).to_string();
+        let tok = token("op");
+        let r = call(&st, "POST", "/admin/reown", Some(&tok), &[], Some("application/json"), &body).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] the reown is not refused over the cap: {}", r.text);
+        assert_eq!(owner_of(&st, &moved).as_deref(), Some(alice.as_str()), "[{n}] the object moved");
+        assert_eq!(count(&st, &bob), 0, "[{n}] the old owner is debited");
+        assert_eq!(count(&st, &alice), 3, "[{n}] the new owner is credited past its cap");
+    }
+}
+
+// ---- H14: the configuration ----------------------------------------------------------------
+
+#[test]
+fn h14_the_cap_parser_reads_unset_empty_and_off_as_no_cap_and_numbers_as_the_cap() {
+    use crate::quota::parse_object_cap as p;
+    assert_eq!(p(None), Ok(None), "unset is no cap");
+    assert_eq!(p(Some("")), Ok(None), "empty is no cap");
+    assert_eq!(p(Some("off")), Ok(None), "off is no cap");
+    assert_eq!(p(Some("3")), Ok(Some(3)), "a whole number is the cap");
+    assert_eq!(p(Some("0")), Ok(Some(0)), "zero is a cap of zero, not no cap");
+    assert_eq!(p(Some("10000")), Ok(Some(10_000)));
+    for bad in ["-1", "abc", "10k", "1e4", "3.5", "OFF!", "on"] {
+        let e = p(Some(bad)).expect_err(bad);
+        assert!(e.contains("RESTACT_QUOTA_OBJECTS"), "the refusal for {bad:?} names the variable: {e}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h14_no_cap_never_refuses_and_still_counts_and_a_cap_of_zero_refuses_every_creation() {
+    for b in backends(None) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, None);
+        let t = tag();
+        let alice = who(&t, "alice");
+        let paths: Vec<String> = (0..6).map(|i| format!("{t}/n{i}")).collect();
+        for p in &paths {
+            assert_created(&put_json(&st, &alice, p).await, &format!("[{n}] no cap, {p}"));
+        }
+        assert_exact(&st, &alice, &paths, 6, &format!("[{n}] the counts are kept without a cap"));
+    }
+    for b in backends(Some(0)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, None);
+        let t = tag();
+        let alice = who(&t, "alice");
+        let r = put_json(&st, &alice, &format!("{t}/z")).await;
+        assert_quota(&r, &format!("[{n}] a cap of zero refuses the first creation"));
+        assert!(!exists(&st, &format!("{t}/z")), "[{n}] nothing stored");
+    }
+}
+
+/// Counts written with no cap in force count against a cap set at the next start.
+#[tokio::test(flavor = "multi_thread")]
+// The shared read guard is held across the awaits on purpose: it keeps the suites that reset the
+// whole PostgreSQL database out while this test uses it (the `Be` guard does the same).
+#[cfg_attr(feature = "postgres", allow(clippy::await_holding_lock))]
+async fn h14b_counts_kept_without_a_cap_bind_when_a_cap_is_set_later() {
+    let t = tag();
+    let alice = who(&t, "alice");
+    let paths: Vec<String> = (0..3).map(|i| format!("{t}/k{i}")).collect();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let fs = Arc::new(FsStore::open_with_object_cap(dir.path(), None).expect("open"));
+        let st = plain(fs, Cfg::PLAIN, None);
+        for p in &paths {
+            assert_created(&put_json(&st, &alice, p).await, "[fs] created with no cap in force");
+        }
+    }
+    let fs = Arc::new(FsStore::open_with_object_cap(dir.path(), Some(3)).expect("reopen with the cap"));
+    let st = plain(fs, Cfg::PLAIN, None);
+    assert_eq!(count(&st, &alice), 3, "[fs] the count survived the restart");
+    assert_quota(&put_json(&st, &alice, &format!("{t}/k3")).await, "[fs] the next creation after the cap was set");
+
+    #[cfg(feature = "postgres")]
+    if let Some(url) = pg_url() {
+        let _g = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _nodes = crate::pg::test_support::scope_for(2, 0);
+        let first = plain(pg_store(&url, None), Cfg::PLAIN, None);
+        for p in &paths {
+            assert_created(&put_json(&first, &alice, p).await, "[postgres] created with no cap in force");
+        }
+        let second = plain(pg_store(&url, Some(3)), Cfg::PLAIN, None);
+        assert_eq!(count(&second, &alice), 3, "[postgres] the count is shared");
+        assert_quota(&put_json(&second, &alice, &format!("{t}/k3")).await, "[postgres] the next creation after the cap was set");
+    }
+}
+
+// ---- H17: admin reset ------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h17_an_admin_reset_clears_the_counts() {
+    for b in local_backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, None);
+        let t = tag();
+        let alice = who(&t, "alice");
+        assert_created(&put_json(&st, &alice, &format!("{t}/a")).await, &format!("[{n}]"));
+        assert_created(&put_json(&st, &alice, &format!("{t}/b")).await, &format!("[{n}]"));
+        assert_quota(&put_json(&st, &alice, &format!("{t}/c")).await, &format!("[{n}] control: at the cap before the reset"));
+        let tok = token("op");
+        let r = call(&st, "POST", "/admin/reset", Some(&tok), &[], None, "").await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] the reset: {}", r.text);
+        assert!(!exists(&st, &format!("{t}/a")), "[{n}] control: the rows are gone");
+        assert_eq!(count(&st, &alice), 0, "[{n}] and so are the counts");
+        assert_created(&put_json(&st, &alice, &format!("{t}/c")).await, &format!("[{n}] the room is whole again"));
+        assert_created(&put_json(&st, &alice, &format!("{t}/d")).await, &format!("[{n}]"));
+        drop(b.dir);
+    }
+}

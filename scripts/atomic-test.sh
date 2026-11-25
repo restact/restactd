@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Atomic-invocation consistency (ADR-0013 level / ADR-0046, opt-in via
 # RESTACT_CONSISTENCY=atomic-invocation): ALL the data one verb invocation
 # mutates — its bound object's buffered writes AND its foreign `set-at` targets
@@ -30,8 +31,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-atomic.log"
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init atomic; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -42,7 +43,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -155,11 +156,11 @@ inherit_leg() {
   local A=(-H "Authorization: Bearer $(mint alice)")
   local BOB=(-H "Authorization: Bearer $(mint bob)")
   local JS=(-X POST -H 'Content-Type: text/javascript')
-  local PROPS='[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]'
+  local PROPS='{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}'
   say "[$m] Inherited values are gated at the holder (restact#407)"
   code "[$m] alice deploys ih:decl"        201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ return "decl"; }' "$B/v1/modules?verb=ih:decl&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$m] alice declares sec/pub"        204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d "$PROPS" "$B/v1/ih:decl/props"
-  code "[$m] alice stores the holder"       204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"sec":"S3CRET","pub":"OPEN"}' "$B/v1/ih"
+  code "[$m] alice stores the holder"       201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"sec":"S3CRET","pub":"OPEN"}' "$B/v1/ih"
   code "[$m] alice deploys ih/{id}:rd"      201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ var s=obj.get("sec"); obj.set("touched","1"); return String(s); }' "$B/v1/modules?verb=ih/{id}:rd&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$m] alice declares the probe's members" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d "$PROPS" "$B/v1/ih/{id}:rd/props"
   code "[$m] alice deploys ihx:go"          201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ obj.setAt("ih/9","x","1"); return String(obj.getAt("ih/9","sec")); }' "$B/v1/modules?verb=ihx:go&kind=action&exec=public&lang=text/javascript&$WALL"
@@ -206,9 +207,9 @@ write_leg() {
   local JSON=(-X PUT -H 'Content-Type: application/json')
   local SRC='function invoke(i){ try { obj.setAt(String(i),"x","y"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }'
   say "[$m] A verb's write to an unreadable object is answered as to an absent one"
-  code "[$m] alice marks the owner-only anchor" 204 "${A[@]}" "${JSON[@]}" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/ws"
-  code "[$m] alice stores ws/priv"   204 "${A[@]}" "${JSON[@]}" -d '{"k":"v"}' "$B/v1/ws/priv"
-  code "[$m] alice stores ws/shared (bob may read)" 204 "${A[@]}" "${JSON[@]}" -d '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' "$B/v1/ws/shared"
+  code "[$m] alice marks the owner-only anchor" 201 "${A[@]}" "${JSON[@]}" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/ws"
+  code "[$m] alice stores ws/priv"   201 "${A[@]}" "${JSON[@]}" -d '{"k":"v"}' "$B/v1/ws/priv"
+  code "[$m] alice stores ws/shared (bob may read)" 201 "${A[@]}" "${JSON[@]}" -d '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' "$B/v1/ws/shared"
   code "[$m] alice deploys vt:w" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$SRC" "$B/v1/modules?verb=vt:w&kind=action&exec=public&lang=text/javascript&$WALL"
   body "[$m] the owner may write ws/priv" "wrote" "${A[@]}" -X POST --data-binary 'ws/priv' "$B/v1/vt:w"
   local absent unread shared

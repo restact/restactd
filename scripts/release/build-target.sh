@@ -6,16 +6,17 @@
 #   build-target.sh --check TARGET VERSION  validate the arguments only, then exit 0
 #
 # TARGET must be this machine's own target: release binaries are built natively, never cross.
-# VERSION is the crate version (stamped in as RESTACT_RELEASE_VERSION, which the build requires to equal it) or a
+# VERSION is the crate version (stamped in as RESTACT_RELEASE_VERSION, which the build requires to equal it), a
+# `<crate>-nightly.YYYYMMDD[.N]` label (stamped with the crate version; the tarballs carry the full label) or a
 # `*-dev` label (built without it, so the version token is `dev`).
 # Inputs, from the environment:
 #   RUNNERS_DIR   js_runner.wasm py_runner.wasm SHA256SUMS            (default dist/runners)
-#   FIXTURES_DIR  demo.wasm word_count.wasm netizen.wasm counter.js   (default dist/fixtures)
+#   FIXTURES_DIR  demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js   (default dist/fixtures)
 #   OUT           where the tarballs go; binaries are built into OUT/bin   (default dist)
 #   SKIP_SMOKE=1  skip the smoke;  RESTACT_TEST_PORT  the smoke's port (default 9351)
 # Steps: the binaries (Linux: build-linux.sh in the pinned manylinux_2_28 container, which also checks the glibc
-# floor; macOS: build-binaries.sh natively), then package.sh for restactd, restactd-full, restact and
-# restact-conformance, then smoke.sh on the slim tarball (with the conformance tarball) and on the full one.
+# floor; macOS: build-binaries.sh natively), then package.sh (with the committed release/notices) for restactd, restactd-full, restact and
+# restact-conformance, then smoke.sh on the slim tarball (with the restact and conformance tarballs) and on the full one.
 # The runners tarball is not per target: it is packed once, by the verify stage.
 # Failure: non-zero, `build-target: <reason>` on stderr. Usage: exit 2. Bash 3.2 clean (macOS).
 set -euo pipefail
@@ -44,6 +45,8 @@ relver=""
 case "$V" in
   *-dev) ;;
   "$crate") relver="$V" ;;
+  # A nightly is the crate version it was built from, so the binaries print the crate version.
+  "$crate"-nightly.*) [[ "$V" =~ ^"$crate"-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$ ]] || die "VERSION $V is not <crate>-nightly.YYYYMMDD[.N]"; relver="$crate" ;;
   *) die "VERSION $V is neither the crate version ($crate) nor a *-dev label" ;;
 esac
 [ -z "$CHECK" ] || exit 0
@@ -51,7 +54,9 @@ esac
 RUNNERS_DIR="${RUNNERS_DIR:-$ROOT/dist/runners}"
 FIXTURES_DIR="${FIXTURES_DIR:-$ROOT/dist/fixtures}"
 for f in js_runner.wasm py_runner.wasm SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || die "$RUNNERS_DIR/$f is missing"; done
-for f in demo.wasm word_count.wasm netizen.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
+for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
+# The committed notices (make notices) are packed into every archive: fail before the build, not after it.
+for p in restactd restactd-full restact restact-conformance; do [ -s "release/notices/$p-$T.txt" ] || die "release/notices/$p-$T.txt is missing (run make notices; a target without notices cannot be packaged)"; done
 OUT="${OUT:-$ROOT/dist}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 commit="$(git rev-parse HEAD 2>/dev/null | cut -c1-7 || true)"
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then commit="${commit}-dirty"; fi
@@ -69,7 +74,7 @@ fi
 
 step "tarballs"
 rm -f "$OUT"/restactd-v"$V"-"$T".tar.gz "$OUT"/restactd-full-v"$V"-"$T".tar.gz "$OUT"/restact-v"$V"-"$T".tar.gz "$OUT"/restact-conformance-v"$V"-"$T".tar.gz
-pk() { bash scripts/release/package.sh --version "v$V" --target "$T" --out "$OUT" --docs "$ROOT" "$@" >/dev/null; }
+pk() { bash scripts/release/package.sh --version "v$V" --target "$T" --out "$OUT" --docs "$ROOT" --notices release/notices "$@" >/dev/null; }
 pk --product restactd --bin "$BIN/restactd" --runners "$RUNNERS_DIR"
 pk --product restactd-full --bin "$BIN/restactd-full" --runners "$RUNNERS_DIR"
 pk --product restact --bin "$BIN/restact"
@@ -77,8 +82,8 @@ pk --product restact-conformance --bin "$BIN/restact-conformance" --fixtures "$F
 
 if [ -z "${SKIP_SMOKE:-}" ]; then
   export RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-9351}"
-  step "smoke: restactd (slim, with the conformance tarball)"
-  bash scripts/release/smoke.sh "$OUT/restactd-v$V-$T.tar.gz" --flavour slim --commit "$commit" "$OUT/restact-conformance-v$V-$T.tar.gz"
+  step "smoke: restactd (slim, with the restact and conformance tarballs)"
+  bash scripts/release/smoke.sh "$OUT/restactd-v$V-$T.tar.gz" --flavour slim --commit "$commit" --client "$OUT/restact-v$V-$T.tar.gz" "$OUT/restact-conformance-v$V-$T.tar.gz"
   step "smoke: restactd-full"
   bash scripts/release/smoke.sh "$OUT/restactd-full-v$V-$T.tar.gz" --flavour full --commit "$commit"
 fi

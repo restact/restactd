@@ -42,7 +42,7 @@
       "enum": ["eventual", "conditional", "atomic-invocation", "transactional"]
     },
     "objectBindingMode": {
-      "description": "How deploying a verb relates to the existence of the object it binds to (draft §Object binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
+      "description": "How deploying a verb relates to the existence of the object it binds to (Objects draft §Object Binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
       "type": "string",
       "enum": ["implicit", "auto-create", "strict"]
     },
@@ -68,13 +68,19 @@
         "data-properties",
         "property-defaults",
         "object-data-access",
+        "object-data-read",
         "object-listing",
         "object-query",
         "object-listing-prefix",
         "verb-object-query",
         "object-self-path",
+        "object-remove",
+        "object-set-subject",
+        "put-null-removes",
+        "typed-values",
         "binary-values",
         "object-binary",
+        "object-binary-write",
         "object-binding",
         "ancestor-creation-guard",
         "object-policy",
@@ -85,11 +91,15 @@
         "caller-identity",
         "caller-groups",
         "identity-invoker",
+        "identity-subject-kind",
+        "identity-real",
         "prop-matchers",
         "readers-matchers",
         "compose-patterns",
+        "verb-not-deployed",
         "runs-as-owner",
         "schedules",
+        "registration-outcomes",
         "verb-subscriptions",
         "verb-subscriptions-read-gate",
         "query-input",
@@ -114,13 +124,75 @@
         "delegated-tokens",
         "delegated-client-actors",
         "identity-actor",
-        "object-provenance"
+        "object-provenance",
+        "verb-schemas",
+        "verb-http-handler",
+        "webhook-verification"
       ]
     },
+    "httpVerb": {
+      "description": "The HTTP shape of a verb deployed with `http` (feature `verb-http-handler`): the request headers the verb reads, the response media types it may produce, the redirect grant it holds and, for a webhook receiver, the signature scheme that gates it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestHeaders", "produces", "redirects"],
+      "properties": {
+        "requestHeaders": {
+          "description": "Request header names the verb may read, lowercased. Each was within the server's `service.httpVerbs.requestHeaders` ceiling when the verb was deployed; any other header is invisible to the verb.",
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$" },
+          "uniqueItems": true
+        },
+        "produces": {
+          "description": "Every media type the verb may set as its response `Content-Type`, the verb's own `produces` type first. A response outside this list is refused by the host.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "redirects": {
+          "description": "The redirect grant: whether the verb may answer with a redirect, and to where. `none` = no `302` or `303`; `same-origin` = a path on the server's own origin; `listed-origins` = such a path, or an absolute `https` URL on an origin the server's operator has listed.",
+          "type": "string",
+          "enum": ["none", "same-origin", "listed-origins"]
+        },
+        "verify": {
+          "description": "Present when the verb is a verified webhook receiver (feature `webhook-verification`). The host checks the request's signature before the verb runs and answers 403 `signature-invalid` otherwise. A descriptor names the scheme only, never the secret reference.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scheme"],
+          "properties": {
+            "scheme": {
+              "description": "The signature scheme, one of the server's `service.httpVerbs.webhookSchemes`, e.g. `github`, `slack`, `stripe`, `standard-webhooks`.",
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*$"
+            }
+          }
+        }
+      }
+    },
+    "httpVerbs": {
+      "description": "info.x-restact.httpVerbs: the request-header ceiling and the webhook schemes the server implements, advertised with the verb-http-handler feature.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestHeaders"],
+      "properties": {
+        "requestHeaders": {
+          "description": "The ceiling on request headers a verb may declare, lowercased and sorted. It never includes a header the server withholds from verbs, such as credentials.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$" },
+          "uniqueItems": true
+        },
+        "webhookSchemes": {
+          "description": "The signature schemes a verb may name in `httpVerb.verify.scheme`. Present only when the server advertises `webhook-verification`.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "uniqueItems": true
+        }
+      }
+    },
     "world": {
-      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `plugin-object-event` / `plugin-object-compose-event` additionally add the gated `event` publish import (ADR-0039). `plugin-llm` / `plugin-object-llm` / `plugin-object-compose-event-llm` add the gated `llm` model-completion import (feature `llm-connector`) to `plugin`, `plugin-object` and `plugin-object-compose-event` respectively. A server MAY instead report a verb that imports `llm` under the world it would target without `llm`, naming `rest-act:plugin/llm` in `interfaces`; the reference host does. `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
+      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `plugin-object-event` / `plugin-object-compose-event` additionally add the gated `event` publish import (ADR-0039). `plugin-llm` / `plugin-object-llm` / `plugin-object-compose-event-llm` add the gated `llm` model-completion import (feature `llm-connector`) to `plugin`, `plugin-object` and `plugin-object-compose-event` respectively. A server MAY instead report a verb that imports `llm` under the world it would target without `llm`, naming `rest-act:plugin/llm` in `interfaces`; the reference host does. `plugin-http-handler`, `plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler` add the `request` and `response` imports (feature `verb-http-handler`) to `plugin`, `plugin-object`, `plugin-object-compose-event` and `plugin-object-compose-event-llm` respectively. An HTTP verb whose other capabilities match none of those four reports its base world; every HTTP verb lists `rest-act:plugin/request` and `rest-act:plugin/response` in `interfaces`. `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
       "type": "string",
-      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose", "plugin-object-event", "plugin-object-compose-event", "plugin-llm", "plugin-object-llm", "plugin-object-compose-event-llm"]
+      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose", "plugin-object-event", "plugin-object-compose-event", "plugin-llm", "plugin-object-llm", "plugin-object-compose-event-llm", "plugin-http-handler", "plugin-object-http-handler", "plugin-object-compose-event-http-handler", "plugin-object-compose-event-llm-http-handler"]
     },
     "verbProperty": {
       "description": "A verb-property name from the REST:ACT Verb Property Names registry (e.g. code, policy, meta).",
@@ -201,7 +273,7 @@
           "uniqueItems": true
         },
         "maxDurationSeconds": {
-          "description": "Wall-clock deadline; exceeding it yields restact_code=timeout (408).",
+          "description": "Wall-clock deadline; exceeding it yields restact_code=timeout (504).",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -252,12 +324,12 @@
       "required": ["name", "kind"],
       "properties": {
         "name": {
-          "description": "The verb name. For an application verb this is an AIP-136 camelCase name (`^[a-z][A-Za-z0-9]*$`, not a reserved data-method name); for an accessor it is one of get/list/create/update/set/delete; for a lifecycle hook it begins with `on` (e.g. onCreate, onEnter). The applicable rule is selected by `role`.",
+          "description": "The verb name. For an application or view verb this is an AIP-136 camelCase name (`^[a-z][A-Za-z0-9]*$`, neither a reserved data-method name nor `on` followed by an uppercase letter); for an accessor it is one of get/list/create/update/set/delete; for a lifecycle hook it begins with `on` (e.g. onCreate, onEnter). The applicable rule is selected by `role`.",
           "type": "string",
           "minLength": 1
         },
         "role": {
-          "description": "What kind of verb this is. `application` (default) = an ordinary custom verb; `accessor` = a representation accessor (ADR-0012, draft §Active Properties); `lifecycle-hook` = a server-invoked event hook (draft §Events); `view` = a presentation verb (ADR-0056): a function producing `application/vnd.restact.ui+json`, a declarative UI document a catalog-aware client renders.",
+          "description": "What kind of verb this is. `application` (default) = an ordinary custom verb; `accessor` = a representation accessor (ADR-0012, Objects draft §Active Properties); `lifecycle-hook` = a server-invoked event hook (Events draft §Events, Triggers, and Scheduling); `view` = a presentation verb (ADR-0056): a function producing `application/vnd.restact.ui+json`, a declarative UI document a catalog-aware client renders.",
           "type": "string",
           "enum": ["application", "accessor", "lifecycle-hook", "view"],
           "default": "application"
@@ -284,6 +356,7 @@
           "default": "unsupported"
         },
         "capabilities": { "$ref": "#/$defs/capabilities" },
+        "httpVerb": { "$ref": "#/$defs/httpVerb" },
         "callGraph": {
           "description": "The verb's declared composition targets. Statically inspectable; enforced before execution (draft §Composition).",
           "type": "array",
@@ -329,11 +402,19 @@
           "description": "The invoker grant (ADR-0084, feature `identity-invoker`): `true` = this verb was deployed with `?invoker=1` and may read `identity.invoker()` — the frame originator of an authority-switched invocation (`runsAs: \"owner\"`, or the synthesized registrant for a server-initiated tree). Deny-by-default: absent or `false` = not granted, so `identity.invoker()` returns none in every frame this verb runs in.",
           "type": "boolean"
         },
-        "description": { "type": "string" }
+        "description": { "type": "string" },
+        "inputSchema": {
+          "description": "JSON Schema (draft 2020-12) describing the verb's invocation input when that input is a JSON document: the request body, or a function's decoded `?input=` value (feature `verb-schemas`, ADR-0137). Documentation only: a server does not validate invocations against it. Self-contained: no `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or `$vocabulary`, `$schema` only at the root and only the 2020-12 URI, and every `$ref` is `#` or an in-document JSON Pointer fragment. Absent = none declared.",
+          "allOf": [{ "$ref": "#/$defs/verbSchema" }]
+        },
+        "outputSchema": {
+          "description": "JSON Schema (draft 2020-12) describing the verb's invocation response when that response is a JSON document (feature `verb-schemas`, ADR-0137). Documentation only: a server does not validate responses against it. The same self-containment rules as `inputSchema`. Absent = none declared.",
+          "allOf": [{ "$ref": "#/$defs/verbSchema" }]
+        }
       },
       "allOf": [
         {
-          "$comment": "Application verbs (the default when role is absent): AIP-136 camelCase name, never a reserved data-method name.",
+          "$comment": "Application verbs (the default when role is absent): AIP-136 camelCase name, never a reserved data-method name and never a reserved hook name (`on` followed by an uppercase letter; the core draft's reserved names).",
           "if": {
             "properties": { "role": { "const": "application" } }
           },
@@ -341,7 +422,12 @@
             "properties": {
               "name": {
                 "pattern": "^[a-z][A-Za-z0-9]*$",
-                "not": { "enum": ["get", "list", "create", "update", "delete", "set"] }
+                "not": {
+                  "anyOf": [
+                    { "enum": ["get", "list", "create", "update", "delete", "set"] },
+                    { "pattern": "^on[A-Z]" }
+                  ]
+                }
               }
             }
           }
@@ -356,7 +442,12 @@
             "properties": {
               "name": {
                 "pattern": "^[a-z][A-Za-z0-9]*$",
-                "not": { "enum": ["get", "list", "create", "update", "delete", "set"] }
+                "not": {
+                  "anyOf": [
+                    { "enum": ["get", "list", "create", "update", "delete", "set"] },
+                    { "pattern": "^on[A-Z]" }
+                  ]
+                }
               },
               "kind": { "const": "function" },
               "produces": { "const": "application/vnd.restact.ui+json" }
@@ -376,7 +467,7 @@
           }
         },
         {
-          "$comment": "Read accessors (get/list) MUST be functions — GET-safe and cacheable (draft §Active Properties).",
+          "$comment": "Read accessors (get/list) MUST be functions — GET-safe and cacheable (Objects draft §Active Properties).",
           "if": {
             "required": ["role"],
             "properties": {
@@ -387,7 +478,7 @@
           "then": { "properties": { "kind": { "const": "function" } } }
         },
         {
-          "$comment": "Mutating accessors (set/update/create/delete) are actions (draft §Active Properties).",
+          "$comment": "Mutating accessors (set/update/create/delete) are actions (Objects draft §Active Properties).",
           "if": {
             "required": ["role"],
             "properties": {
@@ -398,7 +489,7 @@
           "then": { "properties": { "kind": { "const": "action" } } }
         },
         {
-          "$comment": "Lifecycle hooks are reserved verb names beginning with `on` (draft §Events). The `on[A-Z]…` pattern is the reserved-for-future namespace (ADR-0014); the CRUD slice implemented today (ADR-0035) fires only onCreate/onChange/onDelete. Hooks are side-effecting → MUST be actions, mirroring mutating accessors.",
+          "$comment": "Lifecycle hooks are reserved verb names beginning with `on` (Events draft §Events, Triggers, and Scheduling). The `on[A-Z]…` pattern is the reserved-for-future namespace (ADR-0014); the CRUD slice implemented today (ADR-0035) fires only onCreate/onChange/onDelete. Hooks are side-effecting → MUST be actions, mirroring mutating accessors.",
           "if": {
             "required": ["role"],
             "properties": { "role": { "const": "lifecycle-hook" } }
@@ -461,6 +552,10 @@
         }
       ]
     },
+    "verbSchema": {
+      "description": "A JSON Schema document (draft 2020-12): an object or a boolean (JSON Schema Core §4.3.1). This extension schema checks only that shape; the declaring server enforces the self-contained profile (ADR-0137 D2).",
+      "type": ["object", "boolean"]
+    },
     "reference": {
       "description": "A JSON Reference to a reusable verb definition under components.x-restact-verbs.",
       "type": "object",
@@ -494,6 +589,25 @@
       "description": "info.x-restact: service-wide REST:ACT configuration and the machine-readable feature manifest that backs /.well-known/restact.",
       "type": "object",
       "additionalProperties": false,
+      "allOf": [
+        {
+          "$comment": "A server MUST NOT advertise webhook-verification without verb-http-handler and secrets-management.",
+          "if": {
+            "required": ["features"],
+            "properties": { "features": { "contains": { "const": "webhook-verification" } } }
+          },
+          "then": {
+            "properties": {
+              "features": {
+                "allOf": [
+                  { "contains": { "const": "verb-http-handler" } },
+                  { "contains": { "const": "secrets-management" } }
+                ]
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "version": {
           "description": "Version of the x-restact extension this document targets.",
@@ -501,17 +615,18 @@
           "default": "0.1.0"
         },
         "discovery": {
-          "description": "URI of the server's discovery document (draft §Discovery), conventionally /.well-known/restact.",
+          "description": "URI of the server's discovery document (draft §Discovery), conventionally /.well-known/restact. A URI reference (RFC 3986), resolved against the URL of the document or request that returned it; behind a base URL with a path prefix, a value that begins with `/` includes the prefix, for example /restact/.well-known/restact.",
           "type": "string",
           "format": "uri-reference"
         },
         "openapi": {
-          "description": "URI of the OpenAPI document describing this server's live surface (draft §Discovery, ADR-0054), conventionally /openapi.json. Resolved relative to the discovery document's URL. Advertised together with the openapi-document feature.",
+          "description": "URI of the OpenAPI document describing this server's live surface (draft §Discovery, ADR-0054), conventionally /openapi.json. A URI reference resolved relative to the discovery document's URL; behind a path prefix it carries the base URL's prefix. The advertised OpenAPI document of a prefixed server has a `servers` entry naming the base URL and writes its paths without the prefix. Advertised together with the openapi-document feature.",
           "type": "string",
           "format": "uri-reference"
         },
+        "httpVerbs": { "$ref": "#/$defs/httpVerbs" },
         "asyncStatusPath": {
-          "description": "Base path under which asynchronous operation resources are exposed (AIP-151). Defaults to /operations.",
+          "description": "Base path under which asynchronous operation resources are exposed (AIP-151). Defaults to /operations; behind a base URL with a path prefix the default is the prefixed path, for example /restact/operations. A URI reference (RFC 3986), resolved against the URL of the document or request that returned it; behind a base URL with a path prefix, a value that begins with `/` includes the prefix, for example /restact/operations.",
           "type": "string",
           "format": "uri-reference",
           "default": "/operations"
@@ -522,15 +637,15 @@
         },
         "objectBinding": {
           "allOf": [{ "$ref": "#/$defs/objectBindingMode" }],
-          "description": "How this server couples verb deployment to object existence (draft §Object binding, ADR-0030). Defaults to strict on a server with authentication configured, otherwise implicit (ADR-0113). Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
+          "description": "How this server couples verb deployment to object existence (Objects draft §Object Binding, ADR-0030). Defaults to strict on a server with authentication configured, otherwise implicit (ADR-0113). Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
         },
         "accessorDispatch": {
-          "description": "Whether a bare-object CRUD request (GET/PUT/PATCH/POST/DELETE on an object path) dispatches to a defined representation accessor verb (:get/:update/:create/:delete; draft §Active Properties, ADR-0031). When false the data path always serves the stored representation. Advertised together with the bare-path-accessor-dispatch feature.",
+          "description": "Whether a bare-object CRUD request (GET/PUT/PATCH/POST/DELETE on an object path) dispatches to a defined representation accessor verb (:get/:update/:create/:delete; Objects draft §Active Properties, ADR-0031). When false the data path always serves the stored representation. Advertised together with the bare-path-accessor-dispatch feature.",
           "type": "boolean",
           "default": true
         },
         "lifecycleHooks": {
-          "description": "Whether a data-plane mutation (PUT/DELETE on an object path) fires the bound object's lifecycle-hook verb if deployed (onCreate/onChange/onDelete; draft §Events, ADR-0035). When false a deployed hook verb is inert. Advertised together with the lifecycle-hooks feature.",
+          "description": "Whether a data-plane mutation (PUT/DELETE on an object path) fires the bound object's lifecycle-hook verb if deployed (onCreate/onChange/onDelete; Events draft §Events, Triggers, and Scheduling, ADR-0035). When false a deployed hook verb is inert. Advertised together with the lifecycle-hooks feature.",
           "type": "boolean",
           "default": true
         },
@@ -604,29 +719,28 @@
       }
     },
     "asyncAccepted": {
-      "description": "Body of the 202 Accepted response returned when a verb is invoked asynchronously. The statusUrl mirrors the HTTP Location header.",
+      "description": "Body of the 202 Accepted response returned when a verb is invoked asynchronously: the operation resource in its first state. Its name carries the id the HTTP Location header points at.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["callId", "statusUrl"],
+      "required": ["name", "done"],
       "properties": {
-        "callId": {
-          "description": "Server-assigned id of this invocation.",
+        "name": {
+          "description": "Resource name of the operation, e.g. operations/4f3c.",
           "type": "string"
         },
-        "statusUrl": {
-          "description": "Absolute or relative URL of the operation resource to poll (under asyncStatusPath).",
-          "type": "string",
-          "format": "uri-reference"
+        "done": {
+          "description": "False in the 202 body.",
+          "const": false
         },
-        "estimatedDurationSeconds": {
-          "description": "Server's estimate of remaining time to completion, if known.",
-          "type": "number",
-          "minimum": 0
+        "metadata": {
+          "description": "Optional progress / diagnostic metadata.",
+          "type": "object",
+          "additionalProperties": true
         }
       }
     },
     "asyncOperation": {
-      "description": "An asynchronous operation resource (AIP-151) returned by GET on statusUrl. DELETE on the same URL requests cancellation.",
+      "description": "An asynchronous operation resource (AIP-151) returned by GET on the Location URL. DELETE on the same URL requests cancellation.",
       "type": "object",
       "additionalProperties": true,
       "required": ["name", "done"],

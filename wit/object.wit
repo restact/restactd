@@ -10,7 +10,7 @@ package rest-act:plugin@0.1.0;
 //
 // Added as a NEW, separately-gated interface in the SAME package: the existing
 // `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
-// in world.wit keep their contract, so already-compiled components keep linking (their
+// keep their contract, so already-compiled components keep linking (their
 // imports are untouched). Deny-by-default falls out for free: only a verb whose
 // world IMPORTS `object` can reach it, exactly as for `compose`.
 
@@ -21,6 +21,21 @@ package rest-act:plugin@0.1.0;
 /// could not.
 interface object {
     use types.{invocation-error};
+
+    /// A property value (feature `typed-values`). `text` is a JSON string,
+    /// carried raw. `json` is any other JSON value as JSON text; the host emits
+    /// it in RFC 8785 canonical form. Top-level null is not a value: a stored
+    /// property is never null (a null member removes, feature `put-null-removes`).
+    ///
+    /// On a write the host checks the payload: `json(t)` must be valid JSON
+    /// whose numbers fit the host's number rule, else the call fails with
+    /// `invalid-input`; `json("null")` is refused with `invalid-input`; a `json`
+    /// payload that parses to a string is stored as that string, so a string
+    /// has exactly one stored form and reads back as `text`.
+    variant property-value {
+        text(string),
+        json(string),
+    }
 
     /// The path of the bound object `this` — the CONCRETE object the verb was
     /// invoked on, never the route pattern it was deployed at (feature
@@ -46,9 +61,10 @@ interface object {
 
     /// Read a declared data property of the bound object `this`. Returns none
     /// when the property is absent OR the caller is not permitted to read it
-    /// (a read-denied property is indistinguishable from an absent one). Values
-    /// are UTF-8 strings (the property/JSON model; binary may come later).
-    get: func(name: string) -> option<string>;
+    /// (a read-denied property is indistinguishable from an absent one). A
+    /// stored string reads as `text`; any other stored JSON value reads as
+    /// `json` in canonical form (see `property-value`).
+    get: func(name: string) -> option<property-value>;
 
     /// Write a declared data property of `this`. Returns an error on a write-ACL
     /// denial (`forbidden`) or a `final` (write-once) property that is already
@@ -57,13 +73,13 @@ interface object {
     /// nothing stored there: a creation refusal, else `not-found`, and nothing is
     /// written. A refused creation fails here, at the call. The host persists the
     /// write only if the whole invocation succeeds.
-    set: func(name: string, value: string) -> result<_, invocation-error>;
+    set: func(name: string, value: property-value) -> result<_, invocation-error>;
 
     /// Read a declared data property of ANOTHER object by path (an ancestor on
     /// the inheritance chain, or any other object), ACL-gated against the
     /// runs-as-caller principal. Returns none if absent or read-denied — a verb
     /// can never read what the caller could not.
-    get-at: func(path: string, name: string) -> option<string>;
+    get-at: func(path: string, name: string) -> option<property-value>;
 
     /// Write a declared data property on ANOTHER object by path, ACL-gated
     /// against the runs-as-caller principal — the **cross-object write-policy
@@ -80,13 +96,15 @@ interface object {
     /// reserved `@`/`$` namespaces and `shared`-scoped properties. A target that
     /// exists but that the caller may not read is answered as an absent target is
     /// (a creation refusal, else `not-found`), and nothing is written.
-    set-at: func(path: string, name: string, value: string) -> result<_, invocation-error>;
+    set-at: func(path: string, name: string, value: property-value) -> result<_, invocation-error>;
 
     /// Conditional write — a per-property compare-and-swap (feature
     /// `object-cas`). Write property `name` on the object at `path` to `value`
     /// ONLY IF its current committed value (exactly what `get-at` would return for
     /// this runs-as-caller) equals `expected`; `expected = none` means "iff the
-    /// property is currently absent" (a create-if-absent). Fails with the
+    /// property is currently absent" (a create-if-absent). Two values are equal
+    /// when their stored forms are equal: `text` byte-for-byte, `json` by its
+    /// canonical form, and a `text` never equals a `json`. Fails with the
     /// `precondition-failed` code on a mismatch — the guest's signal to re-read and
     /// retry, so a verb can run a bounded read-modify-write loop over a JSON-encoded
     /// collection with NO lost updates.
@@ -103,9 +121,9 @@ interface object {
     /// size caps — so it never writes what the caller could not. Rejects the reserved
     /// `@`/`$` namespaces and `shared`-scoped properties exactly as `set-at` does.
     /// Authority is decided before the comparison, so a caller who may read the target
-    /// but not write it never learns whether the stored value matched. A caller who may
-    /// not read an existing target gets the answer the same call gets when nothing is
-    /// stored at the target, including the outcome of its comparison.
+    /// but not write it never learns whether the stored value matched. A principal who
+    /// may write but not read the property gets `precondition-failed`, and `expected` is
+    /// never compared.
     ///
     /// REFUSED under the `atomic-invocation` consistency level: while an
     /// invocation executes at that level, this call fails with
@@ -120,8 +138,44 @@ interface object {
     /// conformant guest can depend on it). At every OTHER level — including
     /// `conditional`, the reference host's default — this method's contract is
     /// exactly as described above, unchanged.
-    set-at-if: func(path: string, name: string, value: string,
-                    expected: option<string>) -> result<_, invocation-error>;
+    set-at-if: func(path: string, name: string, value: property-value,
+                    expected: option<property-value>) -> result<_, invocation-error>;
+
+    /// Remove a data property of `this` (feature `object-remove`).
+    /// Afterwards it reads as a property that was never set: none, or, for an
+    /// `inherit` property, the inherited value or its default. Authorized
+    /// exactly as `set` of the same name. Returns an error on a write-ACL denial
+    /// (`forbidden`), a `final` property that is set (`property-final`), or an
+    /// instance-scoped name on a `this` that holds no data (`not-found`). A
+    /// `shared`-scoped name is removed from the verb's shared state, where
+    /// `set` writes it. Removing a property that is not set succeeds and
+    /// changes nothing. The host persists the removal only if the whole
+    /// invocation succeeds.
+    remove: func(name: string) -> result<_, invocation-error>;
+
+    /// Remove a data property of ANOTHER object by path (feature
+    /// `object-remove`), under the same cross-object write-policy intersection
+    /// as `set-at`: permitted only if the caller could have removed it through
+    /// the data plane, so a verb is never a confused deputy. Like `set-at`, it
+    /// commits synchronously at the call (buffered at the `atomic-invocation`
+    /// level), and a `remove-at` of the verb's OWN bound object is equivalent
+    /// to `remove`. Returns `not-found` when no object is stored at `path`: a
+    /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
+    /// `shared`-scoped properties.
+    remove-at: func(path: string, name: string) -> result<_, invocation-error>;
+
+    /// Set data property `name` of `this` to the text of the runs-as principal's
+    /// REAL subject (feature `object-set-subject`). It is a `set` of that value
+    /// by the same code: the same grant, purity (`forbidden-side-effect`), ACL,
+    /// `final`, size and quota checks apply. Nothing of the subject is returned,
+    /// but the property then holds it for every reader of it, this verb included.
+    /// An anonymous principal has no subject: the call answers the first refusal
+    /// a `set` of an empty text would, else `forbidden`, and writes nothing.
+    set-subject: func(name: string) -> result<_, invocation-error>;
+
+    /// `set-subject` for ANOTHER object by path, under the same cross-object
+    /// write-policy intersection as `set-at`.
+    set-subject-at: func(path: string, name: string) -> result<_, invocation-error>;
 
     /// The shape of an object as visible to this verb: the data property names it
     /// may read, the direct child object paths it may read, and the verb names
@@ -134,8 +188,8 @@ interface object {
         /// and are readable by the caller — the object-graph navigation axis.
         children: list<string>,
         /// Verb names invokable on the object (resolved up the path ancestry +
-        /// `{id}` patterns), as the bare verb tails. Listed regardless of execute
-        /// policy, mirroring the public discovery document.
+        /// `{id}` patterns), as the bare verb tails. Listed only when the frame's principal may
+        /// read or invoke the verb, as in that principal's discovery document.
         verbs: list<string>,
     }
 
@@ -163,6 +217,41 @@ interface object {
     /// runs-as-caller principal exactly as `get-at` / `shape-at` are.
     get-bytes-at: func(path: string) -> option<tuple<string, list<u8>>>;
 
+    /// Write the BINARY representation of the bound object `this` (feature
+    /// `object-binary-write`), the write counterpart of `get-bytes`: `data` becomes
+    /// the object's content-addressed `$blob` with media type `content-type`. The
+    /// host derives the reference (`$blob`/`$blob-type`/`$blob-size`) from the bytes,
+    /// so a verb never names a blob and cannot point an object at bytes it did not
+    /// supply. The object's JSON properties are left as they are.
+    ///
+    /// `content-type` must be a single media type (`type/subtype` with optional
+    /// parameters, no comma, no control character) and not a JSON type
+    /// (`application/json`, `application/<x>+json`, the property form), else
+    /// `invalid-input`; `""` stores `application/octet-stream`. `data` over the
+    /// host's per-value limit fails with `object-too-large`; a storage or object-count
+    /// quota with `quota`.
+    ///
+    /// Authorized as a binary `PUT /v1/<this>` by the runs-as-caller principal would
+    /// be: the object-level write policy (`$policy.write`, first-writer-owns, the
+    /// governed-creation gate), not a property ACL. Fails with `forbidden` on a
+    /// denial or without the `object` grant, `forbidden-side-effect` in a `function`,
+    /// and `invalid-input` on a secrets-mount path. When the object exists and the
+    /// caller may not read it, the answer is the one the same call gets with nothing
+    /// stored there (a creation refusal, else `not-found`), and nothing is written.
+    /// Like `set`, the host persists the write only if the whole invocation
+    /// succeeds; `get-bytes` later in the same invocation reads it back.
+    set-bytes: func(content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    /// Write the binary representation of ANOTHER object by path (feature
+    /// `object-binary-write`), under the cross-object write-policy intersection of
+    /// `set-at`: permitted only if the caller could have made the same binary
+    /// `PUT /v1/<path>`, so a verb is never a confused deputy. Same content-type,
+    /// size, quota and error rules as `set-bytes`. Like `set-at`, it commits
+    /// synchronously at the call (buffered at the `atomic-invocation` level), and a
+    /// `set-bytes-at` of the verb's OWN bound object is equivalent to `set-bytes`.
+    /// Rejects the reserved `@` namespace.
+    set-bytes-at: func(path: string, content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
     /// A keyset continuation cursor for `query`. OPAQUE to the guest: a verb
     /// threads the `cursor` it received back into the next `query` unmodified and never
     /// constructs or interprets one. The host seals the scan position with authenticated
@@ -184,11 +273,12 @@ interface object {
         path: string,
         /// The caller-readable property map as `(name, value)` pairs, sorted by name.
         /// A read-denied property is absent — indistinguishable from unset, as in `get-at`.
-        properties: list<tuple<string, string>>,
-        /// The value this row was ordered on (the `order-by` property, or the path when
-        /// `order-by` is none). Informational only: continuation goes through the opaque
-        /// `cursor`, never through this value.
-        order-value: string,
+        properties: list<tuple<string, property-value>>,
+        /// The value this row was ordered on (the `order-by` property, or the path as
+        /// `text` when `order-by` is none; `text("")` when the property is absent).
+        /// Informational only: continuation goes through the opaque `cursor`, never
+        /// through this value.
+        order-value: property-value,
     }
 
     /// One page of `query` results plus its continuation cursor.
@@ -211,14 +301,20 @@ interface object {
     /// - `prefix` scopes the scan to a path prefix (e.g. `"tables/t1/rows/"`); `""`
     ///   is the whole store (rarely what a verb wants).
     /// - `order-by` names a property to order on; `none` orders by object path.
-    ///   Ordering is LEXICOGRAPHIC over the string value — only push down an ordering
-    ///   whose stored encoding is lexicographically correct (ISO-8601 dates,
-    ///   zero-padded numbers, text). Numeric ordering over unpadded values must stay
-    ///   in the verb.
+    ///   Rows order by the stored value's type first — strings and absent, then
+    ///   numbers, booleans, arrays, objects — then within a type: strings
+    ///   lexicographically by bytes, numbers numerically, booleans false before true,
+    ///   arrays and objects unordered (the path breaks ties). A stored string orders exactly as
+    ///   before, so an encoding that was lexicographically correct (ISO-8601 dates,
+    ///   zero-padded numbers) still is.
     /// - `descending` reverses the order.
-    /// - `predicate` is a single `(key, value)` EQUALITY filter, applied to the
+    /// - `predicate` is a single `(key, literal)` EQUALITY filter, applied to the
     ///   caller-READABLE value — a property the caller may not read never matches, so
-    ///   the filter is no information-leak oracle.
+    ///   the filter is no information-leak oracle. The literal is a string: a stored
+    ///   string matches it byte-for-byte, and any other stored value matches when its
+    ///   canonical form equals the literal parsed as JSON — so the literal `5` matches
+    ///   both the string "5" and the number 5, and a literal that is not JSON matches
+    ///   only the identical string. No coercion.
     /// - `limit` bounds the page. The host CLAMPS it to a per-call maximum and treats
     ///   `0` as "the maximum"; a query can therefore never materialize an unbounded
     ///   result set inside the guest's heap. Chunk deliberately (a few hundred rows)

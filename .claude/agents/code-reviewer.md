@@ -25,9 +25,9 @@ findings go back to the orchestrator for re-dispatch.
 2. **Function purity and composition.** A `function` cannot mutate (`object.set`/`set-at`,
    `event.publish`, a function→action compose edge); shared budget is boundary-debited; limits
    (fuel/epoch/memory/wall) are clamped to the server ceilings, never self-granted.
-3. **WIT package and the standard.** any change under `wit/` (comments included) has Chris's approval (ADR-0116); a declaration change is a breaking change landed as one coordinated set with every consumer, or it is a finding; WIT additions additive;
+3. **WIT package and the standard.** any change under `wit/` (comments included) has a maintainer's approval (ADR-0116); a declaration change is a breaking change landed as one coordinated set with every consumer, or it is a finding; WIT additions additive;
    `openapi/x-restact-extension.schema.json` extended via `$defs` and validated; no behaviour the
-   draft doesn't specify, and any normative change flagged as needing Chris's approval.
+   draft doesn't specify, and any normative change flagged as needing a maintainer's approval.
 4. **Discovery-gated and fail-closed.** New optional behaviour advertises a feature token, returns
    `501` when unsupported, and leaves a host that never enables it byte-identical. Auth/policy/
    quota/egress errors fail closed unless an ADR says otherwise.
@@ -47,6 +47,9 @@ findings go back to the orchestrator for re-dispatch.
    note, is a finding.
 9. **YAGNI.** Speculative generality, unused abstraction, or config surface added for a
    hypothetical future need.
+10. **Comment policy.** These are findings: a comment that narrates history, carries a stage, round or review-finding
+   label, or runs past a line or two where an ADR link would do; and a manifest dependency with more than one comment
+   line. A security rationale is shortened, never dropped.
 
 ## Verdict format
 
@@ -77,7 +80,7 @@ Only Critical and Important findings block approval. Cite file and line for ever
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
   `.superpowers/`, and returns build-artifact hits as noise.
-- Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
+- Read a big doc (`CLAUDE.md`, `restact/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up

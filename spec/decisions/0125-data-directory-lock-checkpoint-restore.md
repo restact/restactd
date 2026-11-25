@@ -9,7 +9,14 @@ summary: >-
 ---
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
-Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. Accepted 2026-10-27.
+Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
+Amended 2026-11-17 (worker confinement, restactd#1512 and #1579): D1's workers no longer inherit the lock descriptor; they die with the server.
+Ruling (Christopher Byrd, 2026-11-18): this D1 amendment is approved as written. The lock drops a moment before the parent-death signal lands on Linux, and off Linux a worker lives to its wall-clock budget; both are accepted residuals.
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): D3 step 2's list of entries a data directory without a store may hold gains `identity.key`; a checkpoint carries `store/identity.key-id` and `store/identity.mode` but not the key, and a restore leaves the live key in place.
+Amended 2026-11-17 (#1512): the store's artifacts are under `<data-dir>/store/`, so a snapshot, the restore staging directory and `pre-restore-<ts>/` mirror the data directory (D3), and `verify_store_root` takes the store root.
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
+
+Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
 The lock (restact#508), the commands (restact#522) and D5's admin-operation lock (restact#551) are
 built. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line. Amends ADR-0048
 (the live copy order, the offline path, how the endpoint's copy runs, and how a snapshot is named while it
@@ -48,7 +55,7 @@ stripe files.
 
 - The lock is a non-blocking exclusive `flock`, through std's `File::try_lock` or the `rustix` call
   `coordinator.rs` already makes. No `unsafe`, no new crate.
-- `locks/` is not a store artifact. A checkpoint does not copy it, `POST /admin/reset` does not
+- `locks/` is not a store artifact (the store's own lock files are in `store/locks/`). A checkpoint does not copy it, `POST /admin/reset` does not
   remove it and a restore does not replace it.
 - A serving restactd holds the lock for its whole life. It takes it in `open_backends` before
   `FsStore::open`, so the lock is held before the first write. Each offline command (`checkpoint`
@@ -59,10 +66,15 @@ stripe files.
   `AlreadyExists` or `NotADirectory`) exits through the coordinator's own fatal pair (ADR-0072), in
   its words. Any other failure to create `locks`, such as a permissions error, is the
   cannot-open-data-dir pair with its "fix the directory's permissions" advice, in both modes.
-- Workers keep the lock held. The parent clears close-on-exec on the lock's descriptor (a safe
-  `rustix` call), so every worker inherits it. A `flock` belongs to the open file description, so
-  it is released only when the parent and every worker have exited. The worker never touches the
-  descriptor.
+- Workers do not hold the lock. The descriptor stays close-on-exec, so a worker has no handle on
+  it: Landlock does not mediate an open descriptor, and an escaped worker holding one could
+  `flock(LOCK_UN)` it or rewrite the holder text. Each worker instead dies with the server: it sets
+  `PR_SET_PDEATHSIG` to `SIGKILL` first thing and exits if its parent is no longer the process that
+  spawned it, so no writer outlives the server that holds the directory (Linux; elsewhere a worker
+  ends at its wall deadline). A worker is spawned from the thread that serves the request and that
+  thread waits for it, so the signal never fires early. A killed server therefore frees the
+  directory within a moment, not after the longest verb budget: the lock drops when the server's descriptors close, a little before
+  the parent-death signal reaches its workers, so a worker can briefly outlive the lock.
 - The holder writes one JSON line into the file:
   `{"holder":H,"pid":N,"since":<unix>,"build":"<version line>"}`. A server writes `starting` when
   it locks, `server` only once it is listening, and `stopping` from the start of shutdown. An
@@ -95,7 +107,7 @@ code, or send a live checkpoint's request to the `RESTACT_BIND` address while no
 there. Forging it takes write access to the data directory, which already lets that user rewrite
 every owner, grant and deployment in the store.
 
-Only the parent takes the lock and every worker inherits it, so the in-process and
+Only the parent takes the lock and no worker holds it, so the in-process and
 `RESTACT_ISOLATION=process` executors hold it the same way. An embedder's binary takes it too,
 because it lives in `open_backends`.
 
@@ -103,7 +115,7 @@ because it lives in `open_backends`.
 
 `restactd checkpoint [--out DIR] [--token-stdin] [--timeout D] [--json]` acts on the filesystem
 store only. It reads the server's variables through the server's functions: the store decision in
-`open_backends` and the checkpoint-directory default (factored out of `lib.rs` for it).
+`open_backends` and the checkpoint-directory default (in `boot.rs`).
 
 The store decision, shared with `restore`, comes before anything else:
 
@@ -157,12 +169,12 @@ and says on stderr that the server will still finish the snapshot and announce i
 `@host/checkpoint`. The output is the snapshot path alone; `--json` prints
 `{"snapshot": PATH, "mode": "live"|"offline", "durationMs": N}`.
 
-`--out DIR` must not exist and must not lie inside the store artifacts (exit 2). Offline, the copy
+`--out DIR` must not exist and must not lie inside the store directory (exit 2). Offline, the copy
 goes to DIR and no retention runs. Live, the server still writes into its own checkpoint directory,
 because an HTTP caller never chooses a server path, and the command copies that snapshot to DIR and
 verifies the copy.
 
-Both commands verify with one function, `verify_store_root(dir)`. It writes nothing. It checks that
+Both commands verify with one function, `verify_store_root(dir)`, given the store root (`<snapshot>/store/`). It writes nothing. It checks that
 `format.json` names a format this binary reads, every JSON artifact parses with the store's own
 parsers, every blob's SHA-256 equals the hex in its file name (`blobs/<sha>.wasm`, the name every
 blob has, code or data), and every blob that a deployment record or a stored `$blob` reference
@@ -189,32 +201,36 @@ sweep. The endpoint replies only after the rename.
 `restactd restore --from DIR [--json]` replaces a stopped host's store with a snapshot, in place.
 After the store decision (D2):
 
-1. `--from` must be a directory that is neither the data directory nor inside its store artifacts
-   (exit 2), and a filesystem store root rather than an in-memory dump (`memstore.json` without
-   `format.json` is exit 1).
+1. `--from` must be a directory that is neither the data directory nor inside its `store/`
+   (exit 2), and a snapshot of a filesystem store (`store/format.json` naming the current format)
+   rather than an in-memory dump (`memstore.json` without it is exit 1). A snapshot of the
+   `restact-fsstore/1` format is refused (exit 1), and so is one whose `store/` is a symlink.
 2. A missing data directory is created, so a restore onto a fresh volume works. An existing one
-   must be a store root or hold a restore marker (step 4); otherwise it may hold only
-   `lost+found`, `locks/`, `snapshots/`, `page-token.key`, `pre-restore-*` and leftover
-   `.restore-staging-*` directories, and anything else is exit 2.
+   must hold a store (`store/format.json`) or a restore marker (step 4); otherwise it may hold only
+   `lost+found`, `locks/`, `snapshots/`, `identity.key`, a `store/` that holds nothing but `locks/`
+   and `page-token.key`, `pre-restore-*` and leftover `.restore-staging-*` directories, and anything
+   else is exit 2. A data directory with the old top-level layout is exit 2, and nothing migrates it.
 3. It takes the lock. Held by a server or by another command: exit 6, nothing touched. The
    filesystem cannot lock: exit 3.
 4. An unreadable `RESTORE-IN-PROGRESS.json`, or one whose staging directory is missing, is exit
    1, nothing touched. A readable one means an earlier restore was cut off, and it rolls that one
    back first (below). A `.restore-staging-*` directory that no marker names is removed.
-5. It copies the snapshot's store artifacts into `<data-dir>/.restore-staging-<ts>/`, created
-   create-new and on the same filesystem as the live artifacts, so the later renames are atomic.
-   `CHECKPOINT.json` and anything else that is not a store artifact stay behind.
+5. It copies the snapshot's artifacts (the store's under `store/`, and `webhook-replay.log`) into
+   `<data-dir>/.restore-staging-<ts>/`, laid out like the data directory, created create-new and on
+   the same filesystem as the live artifacts, so the later renames are atomic. `CHECKPOINT.json`
+   and anything else that is not an artifact stay behind.
 6. It verifies the staged copy. On any failure it removes the staging directory and exits 1, with
    nothing live touched.
 7. It writes the marker atomically and fsyncs it and the data directory. Phase A creates
-   `<data-dir>/pre-restore-<ts>/` create-new and renames every current artifact into it. Phase B
-   renames every staged artifact into place, `format.json` first. Each live path is empty by the
+   `<data-dir>/pre-restore-<ts>/` create-new and renames every current artifact into it, under the same
+   paths (`pre-restore-<ts>/store/blobs`). Phase B
+   renames every staged artifact into place, `store/format.json` first. Each live path is empty by the
    time anything is renamed onto it, so no rename lands on an existing path and a non-empty
    `blobs/` is never a target. Then it removes the marker, which is the commit point, then the
    empty staging directory, and releases the lock. A rename that fails in either phase rolls back
    and exits 1.
-8. It prints the `pre-restore-<ts>` path. When the data directory was a store root, that
-   directory is one too, so `restactd restore --from` it undoes the restore. The command never
+8. It prints the `pre-restore-<ts>` path. When the data directory held a store, that
+   directory has a snapshot's shape, so `restactd restore --from` it undoes the restore. The command never
    deletes it.
 
 The marker holds only `ts` and `from`. The command derives `<data-dir>/.restore-staging-<ts>` and
@@ -225,22 +241,25 @@ counter, and both directories are created create-new, so two restores in the sam
 share one.
 
 Rollback undoes the phases in reverse, and staging tells it which side of phase B it is on. A
-verified staged copy always holds `format.json`; phase B moves it out first and the rollback moves
-it back last, so staging holds `format.json` exactly when no live artifact came from staging. If it
+verified staged copy always holds `store/format.json`; phase B moves it out first and the rollback moves
+it back last, so staging holds `store/format.json` exactly when no live artifact came from staging. If it
 does, every live artifact is an original. Otherwise every live artifact came from staging, and the
-rollback first moves each one back there, `format.json` last. Then it moves each original from
+rollback first moves each one back there, `store/format.json` last. Then it moves each original from
 `pre-restore-<ts>/` back to its live path, and last it removes the marker, then staging and the
 emptied `pre-restore-<ts>/`. Every step is a rename that first checks where its artifact is, so a
 rollback that is itself cut off runs again from the same marker and reads its phase correctly, and
 nothing is deleted until all the originals are back.
 
-`page-token.key` moves aside with the artifacts, so the restored host makes a fresh key: a snapshot
+`store/page-token.key` moves aside with the artifacts, so the restored host makes a fresh key: a snapshot
 never carries one (ADR-0071 A4), and page tokens issued before the restore stop working. The
 artifact list is one constant shared by `checkpoint`, `wipe_all` and `restore`, so the three cannot
-drift: `blobs/`, `state/`, `deployments.json`, `objects.json`, `registrations.json`, `grants.json`
-and `format.json`, with `page-token.key` added for the move-aside only. Everything else in the data
-directory stays where it is (`locks/`, the default `snapshots/`, earlier `pre-restore-*`
-directories).
+drift: `store/blobs/`, `store/state/`, `store/deployments.json`, `store/objects.json`,
+`store/registrations.json`, `store/grants.json`, `store/identity.key-id`, `store/identity.mode`, `store/format.json` and the
+root's `webhook-replay.log`, with `store/page-token.key` added for the move-aside only. The identity key
+(`identity.key`, beside `store/`) is not an artifact: a snapshot never carries it and a restore leaves the live key in
+place. Everything else in
+the data directory stays where it is (`locks/`, `store/locks/`, the default `snapshots/`, earlier
+`pre-restore-*` directories).
 
 The restore works in place rather than by swapping directories because the data directory is often
 a mount point (the images' `/data` volume, a Kubernetes volume), which cannot be renamed, and the
@@ -276,7 +295,7 @@ confined (C1, C2); what their records grant is the trust question. The live path
 it is an ordinary admin request, and a server never writes a snapshot outside its own checkpoint
 directory. The offline path and restore need write access to the data directory, which already lets
 that user rewrite every file in it. `--out` and `--from` are canonicalized and refused when they
-overlap the store artifacts, and the staging and move-aside directories are named by the command
+lie inside `store/`, and the staging and move-aside directories are named by the command
 inside the data directory, never at a path the caller or the marker supplies.
 
 ### D5. The admin-operation lock
@@ -382,8 +401,8 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   unlocked and the offline commands refuse. A network filesystem that accepts `flock` but does not
   enforce it across clients lets two machines share a directory; the storage guide says a
   filesystem store belongs to one machine.
-- A worker that outlives a crashed parent holds the directory until its invocation's wall-clock
-  budget ends, so `restore` and a restarted server wait up to the longest wall-clock limit.
+- A worker dies with a crashed parent on Linux, but the lock drops at the parent's exit before the death signal arrives, so for a
+  short window a worker can still write. Off Linux a worker lives to its wall-clock budget.
 - A forged `server` holder (D1) can send the live request, bearer included, to whatever listens on
   the `RESTACT_BIND` address while no server does. Forging needs write access to the data directory,
   but an OIDC bearer may be accepted by other services too.
@@ -400,3 +419,7 @@ restact#508, restact#522, restact#551, restact#509, restact#392, restact#477, re
 restact#555, restact#223, restact#215. ADR-0024, ADR-0045, ADR-0047, ADR-0048, ADR-0049, ADR-0050,
 ADR-0052, ADR-0071, ADR-0072, ADR-0092, ADR-0109, ADR-0117, ADR-0124. `docs/operate/storage.md`,
 `docs/operate/docker.md`.
+
+## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+
+The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

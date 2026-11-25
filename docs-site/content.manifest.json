@@ -133,6 +133,13 @@
     "label": "Outbound calls and secrets"
   },
   {
+    "src": "docs/guides/webhooks.md",
+    "slug": "guides/webhooks",
+    "group": "Guides",
+    "order": 95,
+    "label": "Signed webhooks"
+  },
+  {
     "src": "docs/guides/authentication.md",
     "slug": "guides/authentication",
     "group": "Guides",
@@ -145,6 +152,20 @@
     "group": "Guides",
     "order": 110,
     "label": "Use restactd from AI agents"
+  },
+  {
+    "src": "docs/guides/agent-walkthrough.md",
+    "slug": "guides/agent-walkthrough",
+    "group": "Guides",
+    "order": 115,
+    "label": "Walkthrough: an agent and an object"
+  },
+  {
+    "src": "docs/guides/caller-walkthrough.md",
+    "slug": "guides/caller-walkthrough",
+    "group": "Guides",
+    "order": 116,
+    "label": "Walkthrough: one verb, two callers"
   },
   {
     "src": "docs/building-applications.md",
@@ -173,6 +194,13 @@
     "group": "Operate",
     "order": 30,
     "label": "Observability"
+  },
+  {
+    "src": "docs/operate/performance.md",
+    "slug": "operate/performance",
+    "group": "Operate",
+    "order": 35,
+    "label": "Performance"
   },
   {
     "src": "docs/operate/production.md",
@@ -229,6 +257,13 @@
     "group": "Reference",
     "order": 50,
     "label": "Errors and status codes"
+  },
+  {
+    "src": "docs/reference/wasm-runner.md",
+    "slug": "reference/wasm-runner",
+    "group": "Reference",
+    "order": 55,
+    "label": "The wasm-runner"
   },
   {
     "src": "docs/reference/conformance.md",

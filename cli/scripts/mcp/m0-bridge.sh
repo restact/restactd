@@ -15,7 +15,7 @@ require_js_runner
 test_host_kill_port
 test_host_preflight
 
-WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
+WIZ_JWT=$(mint_sub wiz)
 
 GREET_JS='function invoke(input) {
   var body = {};
@@ -167,12 +167,19 @@ run_auth_round() {
   # under RESTACT_JWT_SECRET — restrict execute to the deploying subject so the anonymous-denied
   # assertion below actually exercises the 401 path (ADR-0017: 401 for the anonymous principal,
   # 403 for an authenticated-but-non-matching one).
-  req PUT "$BASE/v1/demo:greet/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/v1/demo:greet/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then
     ok "restrict demo:greet execute to sub:wiz ($RC)"
   else
     bad "PUT demo:greet/policy ($RC): $BODY"
   fi
+
+  # A verb the anonymous caller may READ but not EXECUTE is listed to it (ADR-0139), and calling its
+  # own dynamic tool must still reach the host's execute gate: the 401 comes from the host.
+  deploy_js "demo:peek" function "" "$WIZ_JWT" "$GREET_JS"
+  if [ "$RC" = 201 ]; then ok "seed demo:peek as wiz (201)"; else bad "seed demo:peek as wiz ($RC): $BODY"; fi
+  req PUT "$BASE/v1/demo:peek/policy" '{"read":"public","execute":"sub:wiz"}' "$WIZ_JWT"
+  if is_2xx; then ok "demo:peek: read public, execute sub:wiz ($RC)"; else bad "PUT demo:peek/policy ($RC): $BODY"; fi
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
   mcp_req tools/call '{"name":"demo__greet","arguments":{"name":"forge"}}'
@@ -185,12 +192,31 @@ run_auth_round() {
   mcp_stop
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
-  mcp_req tools/call '{"name":"demo__greet","arguments":{"name":"forge"}}'
+  # ADR-0139: the host lists a verb only to a caller who may read or invoke it, so the anonymous
+  # caller has no demo__greet tool to call. invoke_verb with the route reaches the host's own
+  # execute gate, which answers 401 (a listing never says "not deployed" for a hidden verb).
+  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:greet","input":{"name":"forge"}}}'
   if printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then
-    ok "tools/call demo__greet anonymous: isError true, mentions 401/unauthorized"
+    ok "invoke_verb demo:greet anonymous: isError true, mentions 401/unauthorized"
   else
-    bad "tools/call demo__greet anonymous should be denied ($BODY)"
+    bad "invoke_verb demo:greet anonymous should be denied ($BODY)"
+  fi
+
+  mcp_req tools/call '{"name":"demo__peek","arguments":{"name":"forge"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
+      && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then
+    ok "tools/call demo__peek anonymous (listed, not executable): the host's 401"
+  else
+    bad "tools/call demo__peek anonymous should get the host's 401 ($BODY)"
+  fi
+
+  # ADR-0139: a caller who may neither read nor invoke a verb does not see its tool.
+  mcp_req tools/list '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '[.result.tools[].name] | index("demo__greet") == null' >/dev/null 2>&1; then
+    ok "tools/list as anonymous omits demo__greet (a non-viewer is not listed the verb)"
+  else
+    bad "tools/list as anonymous should omit demo__greet ($BODY)"
   fi
 
   mcp_req tools/list '{}'

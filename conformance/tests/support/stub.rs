@@ -36,14 +36,24 @@ pub struct Reply {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+    pub location: Option<String>,
+    /// Further response headers, written as given.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
     pub fn json(status: u16, body: serde_json::Value) -> Self {
-        Reply { status, content_type: "application/json", body: body.to_string() }
+        Reply { status, content_type: "application/json", body: body.to_string(), location: None, headers: Vec::new() }
+    }
+    pub fn located(status: u16, location: &str, body: serde_json::Value) -> Self {
+        Reply { location: Some(location.to_string()), ..Reply::json(status, body) }
+    }
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
     }
     pub fn empty(status: u16) -> Self {
-        Reply { status, content_type: "application/json", body: String::new() }
+        Reply { status, content_type: "application/json", body: String::new(), location: None, headers: Vec::new() }
     }
 }
 
@@ -112,8 +122,10 @@ fn handle(mut stream: TcpStream, handler: &(dyn Fn(&Req) -> Reply + Send + Sync)
     let mut body = vec![0u8; len];
     let _ = reader.read_exact(&mut body);
     let reply = handler(&Req { method, target, body });
+    let location = reply.location.as_ref().map(|l| format!("location: {l}\r\n")).unwrap_or_default();
+    let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     let head = format!(
-        "HTTP/1.1 {} X\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {} X\r\ncontent-type: {}\r\n{location}{extra}content-length: {}\r\nconnection: close\r\n\r\n",
         reply.status,
         reply.content_type,
         reply.body.len()
@@ -182,13 +194,25 @@ fn strip_ansi(s: &str) -> String {
 /// Run the conformance binary against `base`. `env` is added to a clean baseline (every
 /// `RESTACT_*` knob the runner reads is removed first).
 pub fn run_conformance(base: &str, env: &[(&str, &str)]) -> Report {
+    run_conformance_args(base, env, &[])
+}
+
+/// `run_conformance` with command-line arguments (e.g. `--profile core`).
+pub fn run_conformance_args(base: &str, env: &[(&str, &str)], args: &[&str]) -> Report {
+    report_from(run_conformance_raw(base, env, args))
+}
+
+/// `run_conformance_args` without parsing: stdout exactly as the runner wrote it to a pipe.
+pub fn run_conformance_raw(base: &str, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-conformance"));
     for k in [
         "RESTACT_CONFORMANCE_TOKEN",
         "RESTACT_CONFORMANCE_NO_SETUP",
         "RESTACT_CONFORMANCE_REQUIRE_FEATURES",
         "RESTACT_CONFORMANCE_ONLY",
+        "RESTACT_CONFORMANCE_TIMING",
         "RESTACT_CONFORMANCE_SECRETS_PATH",
+        "RESTACT_CONFORMANCE_NORMALIZED_PATHS",
         "RESTACT_FIX_DEMO",
         "RESTACT_FIX_WC",
         "RESTACT_FIX_NET",
@@ -198,14 +222,16 @@ pub fn run_conformance(base: &str, env: &[(&str, &str)]) -> Report {
         "RESTACT_TOKEN_GROUPS",
         "RESTACT_TOKEN_CLIENT",
         "RESTACT_TOKEN_OPERATOR",
+        "NO_COLOR",
     ] {
         cmd.env_remove(k);
     }
+    cmd.args(args);
     cmd.env("RESTACT_BASE_URL", base);
     for (k, v) in env {
         cmd.env(k, v);
     }
-    report_from(cmd.output().expect("run restact-conformance"))
+    cmd.output().expect("run restact-conformance")
 }
 
 pub fn report_from(out: std::process::Output) -> Report {

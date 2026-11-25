@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sun, 15 Nov 2026 19:15:32 -0600
+Subject: [PATCH] Poll for interrupts in String.prototype.normalize and
+ localeCompare
+
+normalize and localeCompare ran libunicode to the end without reaching the
+handler: a run of 130,000 combining marks in the wrong order is two billion
+fuel of insertion sort in sort_cc, and the linear passes around it cost 500 to
+5,000 fuel a character, so even a text of 50,000 characters was a quarter of a
+billion fuel between two polls, and a loop of calls earned one unit per call.
+
+unicode_normalize takes an optional callback, which quickjs.c points at the
+context's poll counter; a caller that passes NULL polls nothing. The
+decomposition (a chunk of source characters at a time), the insertion sort
+(each move, and the characters between runs a chunk at a time), the
+composition (each character and each step of its scan back over the preceding
+marks) and NFC's latin1 shortcut (the test and the copy a chunk at a time)
+count their lookups and hand them over a window at a time: two steps for a
+combining-class lookup or a pair looked up to compose, a step and a half for a
+character outside a run of marks. The steps left in the window when a
+decomposition or composition ends are handed over too. A stop frees the buffer (the failure
+exit also leaked it when an allocation failed) and answers -1.
+
+In quickjs.c the conversions to and from UTF-32 and localeCompare's final
+comparison run a chunk at a time with a poll, and each call charges itself,
+since a loop of short texts cost 4,000 to 7,000 fuel a call for one unit.
+normalize and localeCompare pass the context as libunicode's opaque pointer.
+
+Upstream: none yet
+License: MIT
+---
+ libunicode.c | 137 ++++++++++++++++++++++++++++++++++++++-------------
+ libunicode.h |   7 ++-
+ quickjs.c    |  73 ++++++++++++++++++++++++---
+ 3 files changed, 175 insertions(+), 42 deletions(-)
+
+diff --git a/libunicode.c b/libunicode.c
+index 6d53933..783671f 100644
+--- a/libunicode.c
++++ b/libunicode.c
+@@ -973,42 +973,86 @@ static int unicode_get_cc(uint32_t c)
+     }
+ }
+ 
+-static void sort_cc(int *buf, int len)
++/* Work is counted in steps, about one table lookup (150 to 1000 fuel), and
++   handed to the embedder's unicode_check_interrupt a window of them at a
++   time. A nonzero answer means the run must stop. */
++#define UNICODE_POLL_WINDOW 64
++#define UNICODE_SORT_CHUNK 64 /* characters scanned for marks per poll */
++#define UNICODE_NFD_CHUNK 64 /* source characters decomposed per poll */
++#define UNICODE_LATIN1_CHUNK 4096 /* characters tested for NFC's shortcut per poll */
++#define UNICODE_LATIN1_SHIFT 3 /* a step per 8 characters tested and copied (about 24 fuel each) */
++#define UNICODE_GET_CC_STEPS 2 /* a combining-class lookup: 20 fuel past the table, up to 1,200 inside it */
++#define UNICODE_COMPOSE_STEPS 2 /* looking a pair up in the composition table: a binary search, about 2,000 fuel */
++#define UNICODE_SCAN_HALF_STEPS 3 /* a character outside a run of marks, in half steps: one lookup and the loop around it */
++
++static int unicode_no_interrupt(void *opaque, int steps)
+ {
+-    int i, j, k, cc, cc1, start, ch1;
+-
+-    for(i = 0; i < len; i++) {
+-        cc = unicode_get_cc(buf[i]);
+-        if (cc != 0) {
+-            start = i;
+-            j = i + 1;
+-            while (j < len) {
+-                ch1 = buf[j];
+-                cc1 = unicode_get_cc(ch1);
+-                if (cc1 == 0)
+-                    break;
+-                k = j - 1;
+-                while (k >= start) {
+-                    if (unicode_get_cc(buf[k]) <= cc1)
++    return 0;
++}
++
++/* `w` is a counter the caller keeps in a local, `t_` a local int. */
++#define UNICODE_POLL(opaque, w, n) /* uses `interrupt` */ \
++    (((w) += (n)) >= UNICODE_POLL_WINDOW && \
++     (t_ = interrupt(opaque, (w)), (w) = 0, t_))
++
++/* return -1 if the interrupt handler stopped it. The buffer is scratch: a
++   stop part-way leaves it unsorted and the caller discards it. */
++static int sort_cc(int *buf, int len, void *opaque, int *work, UnicodeInterruptFunc *interrupt)
++{
++    int i, j, k, cc, cc1, start, ch1, w = *work, t_;
++
++    for(i = 0; i < len; ) {
++        /* the characters outside a run of marks are charged a chunk at a time; the run's own are charged as it sorts */
++        int from = i, runs = 0;
++        int end = len - i > UNICODE_SORT_CHUNK ? i + UNICODE_SORT_CHUNK : len;
++
++        for(; i < end; i++) {
++            cc = unicode_get_cc(buf[i]);
++            if (cc != 0) {
++                start = i;
++                j = i + 1;
++                while (j < len) {
++                    ch1 = buf[j];
++                    cc1 = unicode_get_cc(ch1);
++                    if (cc1 == 0)
+                         break;
+-                    buf[k + 1] = buf[k];
+-                    k--;
++                    k = j - 1;
++                    while (k >= start) {
++                        if (unicode_get_cc(buf[k]) <= cc1)
++                            break;
++                        buf[k + 1] = buf[k];
++                        k--;
++                        if (UNICODE_POLL(opaque, w, UNICODE_GET_CC_STEPS))
++                            goto stop;
++                    }
++                    buf[k + 1] = ch1;
++                    j++;
++                    if (UNICODE_POLL(opaque, w, 2 * UNICODE_GET_CC_STEPS))
++                        goto stop;
+                 }
+-                buf[k + 1] = ch1;
+-                j++;
++                runs += j - start - 1;
++                i = j;
+             }
+-            i = j;
+         }
++        if (UNICODE_POLL(opaque, w, ((i - from - runs) * UNICODE_SCAN_HALF_STEPS) >> 1))
++            goto stop;
+     }
++    *work = w;
++    return 0;
++ stop:
++    *work = w;
++    return -1;
+ }
+ 
++/* `work` counts the lookups; the caller polls between calls. */
+ static void to_nfd_rec(DynBuf *dbuf,
+-                       const int *src, int src_len, int is_compat)
++                       const int *src, int src_len, int is_compat, int *work)
+ {
+     uint32_t c, v;
+     int i, l;
+     uint32_t res[UNICODE_DECOMP_LEN_MAX];
+ 
++    *work += src_len;
+     for(i = 0; i < src_len; i++) {
+         c = src[i];
+         if (c >= 0xac00 && c < 0xd7a4) {
+@@ -1022,7 +1066,7 @@ static void to_nfd_rec(DynBuf *dbuf,
+         } else {
+             l = unicode_decomp_char(res, c, is_compat);
+             if (l) {
+-                to_nfd_rec(dbuf, (int *)res, l, is_compat);
++                to_nfd_rec(dbuf, (int *)res, l, is_compat, work);
+             } else {
+                 dbuf_put_u32(dbuf, c);
+             }
+@@ -1048,9 +1092,11 @@ static int compose_pair(uint32_t c0, uint32_t c1)
+ 
+ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+                       UnicodeNormalizationEnum n_type,
+-                      void *opaque, DynBufReallocFunc *realloc_func)
++                      void *opaque, DynBufReallocFunc *realloc_func,
++                      UnicodeInterruptFunc *interrupt)
+ {
+-    int *buf, buf_len, i, p, starter_pos, cc, last_cc, out_len;
++    int work = 0, *pwork = &work;
++    int *buf, buf_len, i, p, starter_pos, cc, last_cc, out_len, w, t_;
+     bool is_compat;
+     DynBuf dbuf_s, *dbuf = &dbuf_s;
+     
+@@ -1060,6 +1106,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+     }
+ 
+     is_compat = n_type >> 1;
++    if (!interrupt)
++        interrupt = unicode_no_interrupt;
+ 
+     dbuf_init2(dbuf, opaque, realloc_func);
+     if (dbuf_claim(dbuf, sizeof(int) * src_len))
+@@ -1067,41 +1115,60 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+ 
+     /* common case: latin1 is unaffected by NFC */
+     if (n_type == UNICODE_NFC) {
+-        for(i = 0; i < src_len; i++) {
+-            if (src[i] >= 0x100)
+-                goto not_latin1;
+-        }
+         buf = (int *)dbuf->buf;
+-        memcpy(buf, src, src_len * sizeof(int));
++        for(i = 0; i < src_len; ) {
++            int start = i, end = src_len - i > UNICODE_LATIN1_CHUNK ? i + UNICODE_LATIN1_CHUNK : src_len;
++            for(; i < end; i++) {
++                if (src[i] >= 0x100)
++                    goto not_latin1;
++            }
++            /* copied a chunk at a time: the copy is the dearer half */
++            memcpy(buf + start, src + start, (end - start) * sizeof(int));
++            if (UNICODE_POLL(opaque, (*pwork), (end - start) >> UNICODE_LATIN1_SHIFT))
++                goto fail;
++        }
+         *pdst = (uint32_t *)buf;
+         return src_len;
+     not_latin1: ;
+     }
+ 
+-    to_nfd_rec(dbuf, (const int *)src, src_len, is_compat);
++    for(i = 0; i < src_len; i += UNICODE_NFD_CHUNK) {
++        to_nfd_rec(dbuf, (const int *)src + i,
++                   src_len - i > UNICODE_NFD_CHUNK ? UNICODE_NFD_CHUNK : src_len - i,
++                   is_compat, pwork);
++        if (UNICODE_POLL(opaque, (*pwork), 0))
++            goto fail;
++    }
+     if (dbuf_error(dbuf)) {
+     fail:
++        dbuf_free(dbuf);
+         *pdst = NULL;
+         return -1;
+     }
+     buf = (int *)dbuf->buf;
+     buf_len = dbuf->size / sizeof(int);
+ 
+-    sort_cc(buf, buf_len);
++    if (sort_cc(buf, buf_len, opaque, pwork, interrupt))
++        goto fail;
+ 
+     if (buf_len <= 1 || (n_type & 1) != 0) {
+         /* NFD / NFKD */
++        if (*pwork && interrupt(opaque, *pwork))
++            goto fail;
+         *pdst = (uint32_t *)buf;
+         return buf_len;
+     }
+ 
+     i = 1;
+     out_len = 1;
++    w = *pwork;
+     while (i < buf_len) {
+         /* find the starter character and test if it is blocked from
+            the character at 'i' */
+         last_cc = unicode_get_cc(buf[i]);
+         starter_pos = out_len - 1;
++        if (UNICODE_POLL(opaque, w, 2 * UNICODE_GET_CC_STEPS))
++            goto fail;
+         while (starter_pos >= 0) {
+             cc = unicode_get_cc(buf[starter_pos]);
+             if (cc == 0)
+@@ -1110,9 +1177,11 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+                 goto next;
+             last_cc = 256;
+             starter_pos--;
++            if (UNICODE_POLL(opaque, w, UNICODE_GET_CC_STEPS))
++                goto fail;
+         }
+         if (starter_pos >= 0 &&
+-            (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
++            (w += UNICODE_COMPOSE_STEPS, p = compose_pair(buf[starter_pos], buf[i])) != 0) {
+             buf[starter_pos] = p;
+             i++;
+         } else {
+@@ -1120,6 +1189,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+             buf[out_len++] = buf[i++];
+         }
+     }
++    if (w && interrupt(opaque, w))
++        goto fail;
+     *pdst = (uint32_t *)buf;
+     return out_len;
+ }
+diff --git a/libunicode.h b/libunicode.h
+index 66c0b38..9e14bfe 100644
+--- a/libunicode.h
++++ b/libunicode.h
+@@ -109,9 +109,14 @@ bool lre_is_id_start(uint32_t c);
+ bool lre_is_id_continue(uint32_t c);
+ bool lre_is_white_space(uint32_t c);
+ 
++/* Called with the table lookups made since the last call; a non zero answer
++   stops the run, which is unwound as an error. */
++typedef int UnicodeInterruptFunc(void *opaque, int steps);
++
+ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+                       UnicodeNormalizationEnum n_type,
+-                      void *opaque, void *(*realloc_func)(void *opaque, void *ptr, size_t size));
++                      void *opaque, void *(*realloc_func)(void *opaque, void *ptr, size_t size),
++                      UnicodeInterruptFunc *interrupt /* may be NULL */);
+ 
+ /* Unicode character range functions */
+ 
+diff --git a/quickjs.c b/quickjs.c
+index 91d1953..a10202c 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8809,6 +8809,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
+ #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
+ #define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit is about 290 fuel) */
++#define JS_POLL_NORMALIZE_UNITS   24 /* the call itself: its allocations and the conversions around it, about 8k fuel */
++#define JS_POLL_UTF32_CHUNK     2048 /* characters converted to or from UTF-32 per poll; a power of 2 */
++#define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
++#define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
+ #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
+ #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+@@ -49026,6 +49030,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
+     return !lre_is_cased(c1);
+ }
+ 
++/* libunicode's poll point: `steps` of table lookups since its last call, a poll unit each */
++static int js_unicode_interrupt(void *opaque, int steps)
++{
++    JSContext *ctx = opaque;
++    return js_poll_interrupts_n(ctx, steps) != 0;
++}
++
++/* return -1 if it ran out of memory or the interrupt handler stopped it */
+ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
+ {
+     uint32_t *b;
+@@ -49034,9 +49046,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
+     j = -1;
+     n = p->len;
+     b = js_malloc(ctx, max_int(1, n) * sizeof(*b));
+-    if (b)
+-        for (i = j = 0; i < n;)
+-            b[j++] = string_getc(p, &i);
++    if (b) {
++        /* a long string is converted a chunk at a time, the last (or only) piece without a poll of its own */
++        for (i = j = 0; n - i > JS_POLL_UTF32_CHUNK;) {
++            int end = i + JS_POLL_UTF32_CHUNK;
++            while (i < end)
++                b[j++] = string_getc(p, &i);
++            if (js_poll_interrupts_n(ctx, JS_POLL_UTF32_UNITS)) {
++                js_free(ctx, b);
++                b = NULL;
++                j = -1;
++                break;
++            }
++        }
++        if (b) {
++            while (i < n)
++                b[j++] = string_getc(p, &i);
++        }
++    }
+     *pbuf = b;
+     return j;
+ }
+@@ -49070,24 +49097,41 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
+ 
+     // TODO(bnoordhuis) skip normalization when input is latin1
+     an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
+-                           (DynBufReallocFunc *)js_realloc);
++                           (DynBufReallocFunc *)js_realloc, js_unicode_interrupt);
+     if (an == -1)
+         goto exception;
++    if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
++        js_free(ctx, ts);
++        goto exception;
++    }
+     js_free(ctx, as);
+     as = ts;
+ 
+     // TODO(bnoordhuis) skip normalization when input is latin1
+     bn = unicode_normalize(&ts, bs, bn, UNICODE_NFC, ctx,
+-                           (DynBufReallocFunc *)js_realloc);
++                           (DynBufReallocFunc *)js_realloc, js_unicode_interrupt);
+     if (bn == -1)
+         goto exception;
++    if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
++        js_free(ctx, ts);
++        goto exception;
++    }
+     js_free(ctx, bs);
+     bs = ts;
+ 
+     n = min_int(an, bn);
+-    for (i = 0; i < n; i++)
++    for (i = 0; n - i > JS_POLL_UTF32_CHUNK; ) {
++        int end = i + JS_POLL_UTF32_CHUNK;
++        for (; i < end; i++)
++            if (as[i] != bs[i])
++                goto differ;
++        if (js_poll_interrupts_n(ctx, JS_POLL_UTF32_COMPARE_UNITS))
++            goto exception;
++    }
++    for (; i < n; i++)
+         if (as[i] != bs[i])
+             break;
++ differ:
+     if (i < n)
+         cmp = compare_u32(as[i], bs[i]);
+     else
+@@ -49160,7 +49204,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
+     StringBuffer b_s, *b = &b_s;
+     if (string_buffer_init(ctx, b, len))
+         return JS_EXCEPTION;
+-    for(i = 0; i < len; i++) {
++    for(i = 0; len - i > JS_POLL_UTF32_CHUNK; ) {
++        int end = i + JS_POLL_UTF32_CHUNK;
++        for(; i < end; i++) {
++            if (string_buffer_putc(b, buf[i]))
++                goto fail;
++        }
++        if (js_poll_interrupts_n(ctx, JS_POLL_UTF32_UNITS))
++            goto fail;
++    }
++    for(; i < len; i++) {
+         if (string_buffer_putc(b, buf[i]))
+             goto fail;
+     }
+@@ -49220,10 +49273,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+     }
+ 
+     out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
+-                                ctx->rt, (DynBufReallocFunc *)js_realloc_rt);
++                                ctx, (DynBufReallocFunc *)lre_realloc, js_unicode_interrupt);
+     js_free(ctx, buf);
+     if (out_len < 0)
+         return JS_EXCEPTION;
++    if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
++        js_free(ctx, out_buf);
++        return JS_EXCEPTION;
++    }
+     val = JS_NewUTF32String(ctx, out_buf, out_len);
+     js_free(ctx, out_buf);
+     return val;

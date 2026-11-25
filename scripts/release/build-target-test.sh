@@ -4,7 +4,7 @@
 # and the real package.sh in a scratch tree; no Docker, no cargo.
 #   - usage and argument errors exit 2; a target that is not this host's is refused (no cross builds);
 #   - a VERSION that is neither the crate version nor *-dev is refused;
-#   - missing runners or fixtures are refused, naming the directory, before any build;
+#   - missing runners or fixtures are refused, naming the directory, before any build; so is a missing release/notices file;
 #   - the happy path builds with the right arguments, writes the four per-target tarballs, then smokes the slim
 #     tarball with the conformance tarball and the full tarball, in that order, after every package;
 #   - SKIP_SMOKE=1 skips the smoke; a failing smoke fails the script.
@@ -54,7 +54,9 @@ S
   printf '[workspace.package]\nversion = "%s"\n' "$V" > "$d/Cargo.toml"
   printf 'readme\n' > "$d/README.md"; printf '# Changelog\n' > "$d/CHANGELOG.md"; printf 'licence\n' > "$d/LICENSE"
   printf 'js\n' > "$d/runners/js_runner.wasm"; printf 'py\n' > "$d/runners/py_runner.wasm"; printf 'aa  js_runner.wasm\nbb  py_runner.wasm\n' > "$d/runners/SHA256SUMS"
-  for f in demo.wasm word_count.wasm netizen.wasm counter.js; do echo "$f" > "$d/fixtures/$f"; done
+  for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do echo "$f" > "$d/fixtures/$f"; done
+  mkdir -p "$d/release/notices"
+  for n in restactd restactd-full restact restact-conformance; do printf 'notices %s\n' "$n" > "$d/release/notices/$n-$HOST.txt"; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)
 }
 bt() { # bt DIR ARGS... : runs the scratch build-target.sh; sets OUT ERR RC and the stub log
@@ -77,6 +79,13 @@ if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "$TMP/nope" && [ ! -s "$TMP/l
 FIXTURES_DIR="$TMP/nofix" bt "$S1" "$HOST" "$V"
 if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "$TMP/nofix" && [ ! -s "$TMP/log" ]; then ok "missing fixtures are refused, naming the directory, before any build"; else bad "missing fixtures are refused" "rc=$RC err=[$ERR]"; fi
 
+# A missing notices file for any of the four products is refused, naming it, before any build.
+for np in restactd restactd-full restact restact-conformance; do
+  S5="$TMP/s5-$np"; setup "$S5"; rm "$S5/release/notices/$np-$HOST.txt"
+  bt "$S5" "$HOST" "$V"
+  if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "release/notices/$np-$HOST.txt" && [ ! -s "$TMP/log" ]; then ok "a missing $np notices file is refused, naming it, before any build"; else bad "a missing $np notices file is refused before any build" "rc=$RC err=[$ERR] log=[$(head -2 "$TMP/log")]"; fi
+done
+
 # The happy path.
 S2="$TMP/s2"; setup "$S2"
 bt "$S2" "$HOST" "$V"
@@ -91,6 +100,7 @@ esac
 slim="$(grep -n "^smoke.sh .*restactd-v$V-$HOST.tar.gz --flavour slim" "$TMP/log" | head -1)"
 full="$(grep -n "^smoke.sh .*restactd-full-v$V-$HOST.tar.gz --flavour full" "$TMP/log" | head -1)"
 if [ -n "$slim" ] && [ -n "$full" ] && printf '%s' "$slim" | grep -q "restact-conformance-v$V-$HOST.tar.gz" && ! printf '%s' "$full" | grep -q conformance; then ok "smoke runs on the slim tarball with the conformance tarball, and on the full tarball"; else bad "smoke runs on the slim tarball with the conformance tarball, and on the full tarball" "$(cat "$TMP/log")"; fi
+if printf '%s' "$slim" | grep -q -- "--client .*restact-v$V-$HOST.tar.gz"; then ok "the slim smoke gets the restact tarball through --client"; else bad "the slim smoke gets the restact tarball through --client" "$slim"; fi
 tar -tzf "$S2/dist/restact-conformance-v$V-$HOST.tar.gz" | grep -q 'fixtures/counter.js' && ok "the conformance tarball carries the fixtures from FIXTURES_DIR" || bad "the conformance tarball carries the fixtures from FIXTURES_DIR"
 tar -tzf "$S2/dist/restactd-v$V-$HOST.tar.gz" | grep -q 'share/restactd/runners/js_runner.wasm' && ok "the server tarballs carry the runners from RUNNERS_DIR" || bad "the server tarballs carry the runners from RUNNERS_DIR"
 
@@ -104,6 +114,43 @@ S4="$TMP/s4"; setup "$S4"
 S5="$TMP/s5"; setup "$S5"
 bt "$S5" "$HOST" 0.0.0-dev
 if [ "$RC" -eq 0 ] && ! grep -q 'release-version' "$TMP/log" && [ -s "$S5/dist/restactd-v0.0.0-dev-$HOST.tar.gz" ]; then ok "a *-dev version builds without --release-version"; else bad "a *-dev version builds without --release-version" "rc=$RC $ERR $(cat "$TMP/log")"; fi
+
+# A nightly version is <crate version>-nightly.YYYYMMDD[.N]: stamped as the crate version (the binaries print it),
+# named with the full nightly version. Any other prerelease label, or a nightly on another base, is refused.
+NV="$V-nightly.20261112"
+S6="$TMP/s6"; setup "$S6"
+bt "$S6" --check "$HOST" "$NV"; [ "$RC" -eq 0 ] && ok "--check accepts $NV" || bad "--check accepts $NV" "rc=$RC $ERR"
+bt "$S6" --check "$HOST" "$NV.2"; [ "$RC" -eq 0 ] && ok "--check accepts a numbered nightly ($NV.2)" || bad "--check accepts $NV.2" "rc=$RC $ERR"
+bt "$S6" --check "$HOST" "$NV.17"; [ "$RC" -eq 0 ] && ok "--check accepts a two-digit nightly number" || bad "--check accepts $NV.17" "rc=$RC $ERR"
+for badv in "1.2.4-nightly.20261112" "0.0.0-nightly.20261112" "1.2.3-nightly.2026111" "1.2.3-nightly.202611123" "1.2.3-nightly.20261112.0" "1.2.3-nightly.20261112.01" \
+            "1.2.3-nightly.20261112.2.3" "1.2.3-nightly.20261112x" "1.2.3-nightly." "1.2.3-nightly" "1.2.3-nightlyX.20261112" "1.2.3-nightly.2026111a" "1.2.3-Nightly.20261112" \
+            "1.2.3-beta.1" "1.2.3-rc.1" "1.2.3-alpha" "1.2.3+nightly.20261112" ; do
+  bt "$S6" --check "$HOST" "$badv"
+  if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q 'build-target\|usage'; then ok "--check refuses $badv"; else bad "--check refuses $badv" "rc=$RC err=[$ERR]"; fi
+done
+# A nightly on a workspace at another version names the crate version in the refusal.
+bt "$S6" --check "$HOST" "9.9.9-nightly.20261112"
+if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q '1\.2\.3'; then ok "a nightly on another base version is refused, naming the crate version"; else bad "a nightly on another base version is refused, naming the crate version" "rc=$RC err=[$ERR]"; fi
+
+S7="$TMP/s7"; setup "$S7"
+bt "$S7" "$HOST" "$NV"
+[ "$RC" -eq 0 ] && ok "a nightly build exits 0" || bad "a nightly build exits 0" "rc=$RC $ERR"
+n=0; for p in restactd restactd-full restact restact-conformance; do [ -s "$S7/dist/$p-v$NV-$HOST.tar.gz" ] && n=$((n + 1)); done
+[ "$n" -eq 4 ] && ok "the four tarballs carry the full nightly version in their names" || bad "the four tarballs carry the full nightly version in their names" "$(ls "$S7/dist")"
+case "$HOST" in
+  *linux*) grep -q "^build-linux.sh .*--release-version $V\( \|\$\)" "$TMP/log" && ok "Linux stamps the crate version, not the nightly one" || bad "Linux stamps the crate version, not the nightly one" "$(cat "$TMP/log")" ;;
+  *) grep -q "^build-binaries.sh .*--release-version $V\( \|\$\)" "$TMP/log" && ok "macOS stamps the crate version, not the nightly one" || bad "macOS stamps the crate version, not the nightly one" "$(cat "$TMP/log")" ;;
+esac
+if [ -s "$TMP/log" ] && ! grep -q -- "--release-version [^ ]*nightly" "$TMP/log"; then ok "no build script is told a nightly release version"; else bad "a build script was given the nightly version" "$(cat "$TMP/log")"; fi
+slim="$(grep -n "^smoke.sh .*restactd-v$NV-$HOST.tar.gz --flavour slim" "$TMP/log" | head -1)"
+full="$(grep -n "^smoke.sh .*restactd-full-v$NV-$HOST.tar.gz --flavour full" "$TMP/log" | head -1)"
+if [ -n "$slim" ] && [ -n "$full" ] && printf '%s' "$slim" | grep -q "restact-conformance-v$NV-$HOST.tar.gz" && printf '%s' "$slim" | grep -q -- "--client .*restact-v$NV-$HOST.tar.gz"; then ok "a nightly is smoked on the slim tarball with the conformance and restact tarballs, and on the full one"; else bad "a nightly is smoked on the slim tarball with the conformance and restact tarballs, and on the full one" "$(cat "$TMP/log")"; fi
+S8="$TMP/s8"; setup "$S8"
+bt "$S8" "$HOST" "$NV.3"
+if [ "$RC" -eq 0 ] && [ -s "$S8/dist/restact-conformance-v$NV.3-$HOST.tar.gz" ]; then ok "a numbered nightly builds and is named with its number"; else bad "a numbered nightly builds and is named with its number" "rc=$RC $ERR $(ls "$S8/dist")"; fi
+S9="$TMP/s9"; setup "$S9"
+bt "$S9" "$HOST" "1.2.3-beta.1"
+if [ "$RC" -ne 0 ] && [ ! -s "$TMP/log" ]; then ok "a non-nightly prerelease label is refused before any build"; else bad "a non-nightly prerelease label is refused before any build" "rc=$RC log=[$(cat "$TMP/log")]"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -12,7 +12,7 @@
 
 **Coupled mode.** The binding modes `auto-create` and `strict`. In them an object and its verbs belong together: you must own an existing object to deploy a verb onto it, and deleting the object deletes its bound verbs.
 
-**Epoch.** The Wasmtime mechanism restactd uses for the wall-clock limit. The host advances a counter on a timer, and a verb that is still running when it passes the deadline stops with `408`.
+**Epoch.** The Wasmtime mechanism restactd uses for the wall-clock limit. The host advances a counter on a timer, and a verb that is still running when it passes the deadline stops with `504`.
 
 **Feature token.** A string in `service.features` of the discovery document that says an optional behaviour is present. See [Feature flags in discovery](features.md).
 
@@ -20,11 +20,11 @@
 
 **Function.** A verb called with `GET`. It cannot write, publish or call an action, so its result is safe to cache. Compare *action*.
 
-**Lifecycle hook.** A verb named `onCreate`, `onChange` or `onDelete` that runs after a write or delete to its object commits. It runs as its registrant. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
+**Lifecycle hook.** A hook name is `on` plus an uppercase letter (`onCreate`, `onFoo`); it deploys only as an action. The server fires three of them, `onCreate`, `onChange` and `onDelete`, after a write or delete to the object commits, and each runs as its registrant. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
 
 **Object.** A path in the server's tree. It holds data and may have verbs bound to it.
 
-**Presentation verbs.** An optional extension of REST:ACT in which a function returns a declarative UI document (media type `application/vnd.restact.ui+json`) instead of data. Specified in a separate draft in the [Specification repository](https://github.com/stackumi/restact-specs).
+**Presentation verbs.** An optional extension of REST:ACT in which a function returns a declarative UI document (media type `application/vnd.restact.ui+json`) instead of data. Specified in a separate draft in the [Specification repository](https://github.com/stackumi/restact).
 
 **Registrant.** The principal who deployed a lifecycle hook or registered a schedule or subscription. These later run with the registrant's authority and nothing more.
 

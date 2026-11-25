@@ -30,6 +30,8 @@
 # a manual copy-paste step; it exists only inside this throwaway dev-mode
 # container and its own docker volume. Never reuse a fixed token outside local
 # dev, and never point this compose file at anything but a scratch OpenBao.
+# Both ports are published on 127.0.0.1 only: OpenBao answers to that fixed token
+# and the host runs with no authentication.
 x-dev-root-token: &dev-root-token "restact-dev-root-token"
 
 services:
@@ -39,7 +41,7 @@ services:
       BAO_DEV_ROOT_TOKEN_ID: *dev-root-token
       BAO_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
     ports:
-      - "8200:8200"
+      - "127.0.0.1:8200:8200"
     # Dev-mode OpenBao mlocks memory by default; IPC_LOCK avoids requiring the
     # container run privileged just to satisfy that.
     cap_add:
@@ -62,7 +64,7 @@ services:
   # 13)") — `check_secure_permissions`'s refusal is about GROUP/OTHER bits, not
   # ownership, so this is a compose-harness concern, not a host-code one.
   token-writer:
-    image: busybox:1.38.0@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e
+    image: busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
     environment:
       DEV_ROOT_TOKEN: *dev-root-token
     command: >
@@ -84,8 +86,11 @@ services:
       RESTACT_SECRETS_MOUNT: "ws/{ws}/secrets/{name}"
       RESTACT_SECRETS_TOKEN_FILE: /shared/token
       RESTACT_BIND: 0.0.0.0:8080
+      # This demo runs with no authentication, and the host refuses a non-loopback bind with
+      # none unless this is set. Set RESTACT_JWT_SECRET instead to demo an authenticated host.
+      RESTACT_ALLOW_UNAUTHENTICATED_BIND: "1"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - openbao-token:/shared:ro
     depends_on:

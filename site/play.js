@@ -387,7 +387,7 @@ const EXAMPLES = {
   global: {
     files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "pages/{id}:hit", kind: "action",
     invokeRoute: "pages/home:hit", method: "POST", body: "",
-    props: '[{"name":"count","scope":"shared"}]',
+    props: '{"dataProperties":[{"name":"count","scope":"shared"}]}',
   },
 };
 
@@ -680,7 +680,7 @@ async function objectSave() {
     return;
   }
   out.innerHTML = fmtResponse(r);
-  if (r.status === 204) listObjects();
+  if (r.status >= 200 && r.status < 300) listObjects();
 }
 
 // Delete an object's stored data (DELETE /v1/<obj>). In a coupled object-binding

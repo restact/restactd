@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0095 — Typed connectors: `rest-act:plugin/egress` re-dispositioned as a framework, `rest-act:plugin/llm` as its first interface, and the budget spend plane (feature `llm-connector`)
 
+Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18): D7's worker channel is a framed exchange with no query kind for a call, not one request and one reply.
+
 - Builds on: [ADR-0094](0094-mediated-outbound-call.md) (the connector record, the SSRF/affinity/bounds rules, and the host-side credential splice are defined there and reused here unchanged)
 - Env flags: none new. The `llm` interface needs a mediated credential, so it is in service only on a host where `RESTACT_EGRESS_ALLOW` and the [ADR-0087] mount are both configured, but it is advertised on its own terms (D8), never as a consequence of another token.
 - Feature token: `llm-connector` (Specification Required registry addition)
@@ -90,10 +92,15 @@ enum description for `outbound` still reads "allow-listed outbound HTTP only"; a
 "mediated, typed, allow-listed outbound through connector objects only" (the value's name stays, per
 the registry's permanence rule) is part of the pending schema change.
 
+**Amendment (Chris, 2026-11-10): D1 is the chosen shape.** Typed interfaces per kind of outside thing,
+`webhook.post` first, are the way a verb reaches an outside service. The general `outbound` interface
+that the open ADR-0104 proposal describes is not the chosen shape. The rule that verbs have no raw HTTP
+holds at release; the `webhook` interface is implemented after the release, behind its own feature token.
+
 ### D2 — The connector record, extended
 
 [ADR-0094] D1's members (`destination`, `secretRefs`, `pathPrefixes`, `limits`; the reference host
-honors only `pathPrefixes[0]` as a fixed prefix and does not read `limits`, per the limits note in D3) and its three birth
+honors only `pathPrefixes[0]` as a fixed prefix and does not read `limits`, per the limits note in D3; a `pathPrefixes` that is not a non-empty JSON array of strings is `egress-connector-invalid`, restactd#832) and its three birth
 rules (own explicit `$policy`; the use-grant is that policy's `read` list; `write`/`delete` are
 owner-only, so a write grant can never move the credential's slots or paths) are reused verbatim. A
 typed connector **MUST NOT carry `splice`**: the typed interface's registry row names the
@@ -108,7 +115,7 @@ used through a typed interface additionally carries (string values; JSON-encoded
 | `purity` | no | `"safe"` or `"effectful"`; **absent is `"effectful"`**. An author declaration the host *narrows*, never widens: an operation the host knows to be effectful (D4) is effectful whatever the member says. |
 | `meterTier` | no | `"0"`, `"1"` or `"2"` (D5); absent is `"0"`. |
 | `budget` | yes for `llm` | The object path of a **budget root** (D6) whose `<b>/state` has the same effective `$owner` as the connector object itself. |
-| `models` | no | JSON-encoded `{"default": "<id>", "allowed": ["<id>", …]}`. A request naming a model not in `allowed` (when present) is refused; a request naming none uses `default`; no `default` and no request model is refused. |
+| `models` | no | JSON-encoded `{"default": "<id>", "allowed": ["<id>", …]}`. A request naming a model not in `allowed` (when present) is refused; a request naming none uses `default`; no `default` and no request model is refused. A `models` that is not a JSON object, a non-string `default`, an `allowed` that is not an array, or a non-string `allowed` entry is `egress-connector-invalid` (restactd#832). |
 | `pricing` | no | JSON-encoded per-million-token USD micros `{"inputPerMTok", "outputPerMTok", "cacheReadPerMTok"}`: the owner's statement of the counterparty's price list, used for Tier-2 reconciliation (D5). The host never knows true billing; every usd figure it records is a **vendor estimate** and is labeled so. |
 | `estimateUsdMicrosPerCall` | yes when `meterTier` ≥ `"1"` | The conservative per-call reservation (D5/D6). |
 
@@ -275,6 +282,12 @@ Top-level members (owner-written through the ordinary data plane; **never** writ
 | `subCeilings` | JSON-encoded `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. Each entry is an object so a per-principal member can be added later without re-shaping the map. A principal absent from the map is bounded by the root ceiling only. |
 | `totals` | JSON-encoded, the **accrual envelope**, the one member the host writes. |
 
+An absent `ceilingUsdMicros`, `ceilingCalls`, `periodSeconds` or `subCeilings` means no such bound. A
+present one that is not a decimal-integer string (for `subCeilings`: not a string holding a JSON object,
+or the caller's entry not an object or its `ceilingUsdMicros` not a decimal-integer string) refuses the
+call at any tier with `budget-unconfigured` before anything is reserved; it never reads as "no ceiling"
+(restactd#882).
+
 A top-level member this list does not name is neither read nor written by the host. A `state`
 carrying any of `periodStart`, `spentUsdMicros`, `calls` or `bySubject` **at the top level** (the
 pre-envelope spelling) is refused `budget-unconfigured` with the member named, never read past. A
@@ -292,6 +305,15 @@ Inside `totals` (a JSON object; each value a decimal-integer string unless noted
 | `nextLedgerSeq` | any writer that appends a row | The pre-increment sequence, **inside the envelope**, so the row key and the totals bump are one CAS for both writers. |
 | `openReservations` | host only | `{"<seq>": {"principal", "usdMicros", "reservedAt"}}`: the host's own in-flight reservations, keyed by their row's sequence. It makes the expiry fold implementable without a ledger scan (O(rows) at the moment a runaway caller produces them fastest) and survives the crash the fold exists for. |
 | `foldedReservations` | host only | `{"<seq>": {"estimate", "banked", "foldedAt"}}`: a reservation the fold has moved out of `openReservations`. `estimate` is the originally held figure (audit only); `banked` is what the fold actually moved into `spentUsdMicros` (the row's own settled figure when the row was already terminal, else the estimate). Reconcile and release correct against `banked`, never `estimate`, since the fold already resolved `reservedUsdMicros`. Entries are pruned once older than the fold horizon past `foldedAt`, inside the next totals write of any kind. |
+
+An absent accrual sub-member reads as zero (or empty). A present one of the wrong shape (a decimal
+member that is not a decimal-integer string, a `bySubject`/`openReservations`/`foldedReservations` that
+is not an object, any entry in them that is not an object or whose decimal members are malformed, an
+`openReservations` entry whose `principal` is missing or not a string, or a reservation key that is not a canonical
+decimal-integer string), or a missing or unusable `periodStart` or `nextLedgerSeq`, makes the whole envelope
+`budget-unconfigured` for reserve, fold, reconcile and release alike; the host then
+writes nothing, so it never overwrites the embedder's figures with a value it could not read
+(restactd#886).
 
 **Every writer carries through what it does not own.** A writer that rewrites `totals` reads the
 envelope, changes only the sub-members it is entitled to, and writes back **every other sub-member,
@@ -355,7 +377,9 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
 
 1. **Reserve** (§8 item 1; the fold horizon's rationale is written once, at step 4). Read `state` as the owner; refuse `budget-unconfigured` if `totals` is
    absent, not a JSON object, or lacks a usable `periodStart` or `nextLedgerSeq` (never defaulted: a
-   defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger). Prune
+   defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger), or if a
+   ceiling member is present but malformed (above), at every tier, or if the rollover arithmetic on
+   `periodSeconds` and `periodStart` overflows. Prune
    `foldedReservations`, **fold** expired reservations (below), and **roll** the period if due. Then
    two **independent** comparisons, either of which refuses `budget-exhausted` (429) naming the
    binding one. *Root*: `calls + 1 > ceilingCalls`, or at tier ≥ 1 `spent + reserved + estimate >
@@ -368,7 +392,7 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    ledger so the owner cannot create rows there) is `budget-ungoverned`, and the host **releases the
    reservation with a compensating conditional write before refusing**, so a misgoverned ledger
    cannot leak headroom. A reserve that cannot win its CAS within the call's wall budget is
-   `egress-busy` ([ADR-0094] D9): under the object write lock the two writers serialize, so this is
+   `unavailable` ([ADR-0094] D9, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): under the object write lock the two writers serialize, so this is
    starvation, not a new failure class.
 2. **Perform** (§8 item 2) the call ([ADR-0094] D5/D6/D7 machinery; the D3 adapter).
 3. **Reconcile** (§8 item 3). Before touching totals, read the row; if it is already terminal, return
@@ -436,6 +460,8 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    the credential to, and re-reads the list before adding an `llm` import to an existing elevated
    verb. Host behavior is the [ADR-0044] idiom working as designed.
 
+   *Amended by ADR-0174: the per-caller keys in the budget object are the subject the budget's owner reads, not the real caller's label.*
+
 #### Rollover (amendment item 3)
 
 Rollover is a property of the object, so **every writer applies it**: the host on a reserve, and the
@@ -485,8 +511,7 @@ policy read, budget reserve or I/O. The worker never opens a secrets backend, ne
 allowlist, and never holds a spliced value; [ADR-0087] D3's fatal boot interlocks stay in
 `serve()`, server process only.
 
-Why refuse rather than marshal: the worker-to-parent channel is one-shot (a `WireRequest` on stdin,
-closed before the worker runs; a `WireResponse` on stdout at exit, in `process_exec.rs`), so a
+Why refuse rather than marshal: the worker-to-parent channel has no query kind for a call (a request frame on stdin, which stays open only for the artifact queries of [ADR-0180](0180-workers-hold-no-compile-cache-key.md), and a reply frame on stdout, in `process_exec.rs` and `frames.rs`), so a
 running worker cannot ask the parent to perform a call and wait. The **stronger** design, in which
 the parent performs the call and returns the bounded, scrubbed response over a bidirectional worker
 channel, is the same prerequisite [ADR-0094] D2.2 names for `NativeCtx` access, and one such channel
@@ -523,6 +548,22 @@ excerpt), `forbidden-side-effect` (403, the existing code). Every refusal is a s
 tier, token counts, the reconciled usd figure and its estimate flag. Never the prompt, never the
 completion: the audit plane records that a call happened and what it cost, not what was said; the
 ledger row is the durable accounting record and likewise carries no content.
+
+**Amendment (Chris, 2026-11-03): script verbs on a host without `llm-connector`.**
+A source-language verb deployed by `POST /v1/modules` while the host does not offer `llm-connector` is
+not granted `llm`. This is the script counterpart of the upload gate, since the shared runner gives no
+per-verb import signal. Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and
+its `llm.complete` is refused `forbidden` (not granted) rather than `unsupported-feature`. A
+connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` (without
+`llm=deny`), never silently; code and policy writes keep the stored grant. A wasm verb deployed with `llm`
+keeps reporting it after a restart without the connector, and so does a script verb deployed while the
+connector was present; both are refused at call time.
+
+**Amendment (2026-11-09, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): the budget plane's faults.**
+A budget-plane fault answers `internal` (500), or `unavailable` (503) when the store failed or the ledger is
+contended, in place of `budget-internal-error`. An `llm.complete` that runs after egress was switched off answers
+`501 unsupported-feature`, in place of `mediated-egress-unavailable`. `typed-call-unavailable-under-isolation`
+answers `501`.
 
 ## What is NOT asked
 

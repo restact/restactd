@@ -1,9 +1,10 @@
 //! `PgCoordinator`: the `Coordinator` trait over PostgreSQL (ADR-0050) — cross-node
 //! object-write locking + single-fire schedule claims.
 //!
-//! * `lock_for` — the snapshot-read lock. A snapshot SELECT is atomic, so a per-node
-//!   mutex is sufficient here (the cross-node guarantee is in `with_locks`); reusing
-//!   the in-process lock map keeps reads cheap.
+//! * `lock_for` / `lock_set_for` — the snapshot-read locks. A snapshot SELECT is atomic,
+//!   so a per-node mutex is sufficient here (the cross-node guarantee is in `with_locks`);
+//!   they come from a fixed stripe array of its own (`LockStripes`), as in-process
+//!   (bounded memory, the trait's default `lock_set_for`).
 //! * `with_locks` — holds a `pg_advisory_lock` per key on ONE connection across the
 //!   (synchronous) write body. The body's `PgStore` reads/writes go through the pool
 //!   on OTHER connections while the lock is held, so two nodes writing the same object
@@ -16,37 +17,196 @@
 //! worker while awaiting release), so many concurrent `with_locks` calls don't
 //! exhaust the runtime threads — they're bounded only by the connection pool.
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use crate::coordinator::Coordinator;
+use crate::coordinator::{Claim, Coordinator, LockStripes};
 use crate::store::RegistrationRecord;
-use crate::sync::LockExt;
 use crate::wasm_exec::InvokeError;
 
 use super::{to_io, PgBackend};
 
 pub struct PgCoordinator {
     backend: Arc<PgBackend>,
-    /// Per-node snapshot-read locks (the `lock_for` map), exactly as in-process —
-    /// the snapshot read needs no cross-node lock.
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-node snapshot-read locks: the fixed stripe array, as in-process.
+    locks: LockStripes,
 }
 
 impl PgCoordinator {
-    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend, locks: Mutex::new(HashMap::new()) }
+    /// The set claim behind both trait methods: the UPDATE, then the presence check for the ids it did not move,
+    /// then the insert arm for any with no cursor row. Without a `topic` that is at most six round trips and the
+    /// cursor table alone. With one, the first transaction (BEGIN, the log lock, the row lock, the log read, the
+    /// UPDATE, COMMIT) holds the log tables' ACCESS SHARE lock before the cursor rows, TRUNCATE's order, and the
+    /// deletion check runs after the rows are locked and before they move, so a delete committed while the claim
+    /// waited is seen. A refused subscription still advances, and is reported [`Claim::Refused`].
+    fn claim_fires(&self, sub_ids: &[&str], ev_seq: u64, topic: Option<&str>) -> Vec<Claim> {
+        use std::collections::HashSet;
+        if sub_ids.is_empty() {
+            return Vec::new();
+        }
+        let pool = self.backend.pool();
+        let ids: Vec<String> = sub_ids.iter().map(|s| s.to_string()).collect();
+        let seq = ev_seq as i64;
+        let topic: Option<String> = topic.map(str::to_string);
+        let (won, refused, err): (HashSet<String>, HashSet<String>, Option<io::Error>) = self.backend.block(async move {
+            let stepped: io::Result<(Vec<String>, Vec<String>)> = async {
+                if let Some(topic) = &topic {
+                    let mut tx = pool.begin().await.map_err(to_io)?;
+                    // The reset's TRUNCATE takes the log tables before the cursor table, so this claim takes
+                    // them first too; reading the log after the row lock would form a cycle with it.
+                    sqlx::query("LOCK TABLE event_log, event_prune_marks IN ACCESS SHARE MODE")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(to_io)?;
+                    // Rows are locked in `sub_id` order, so two nodes' batches over overlapping id sets take
+                    // their row locks in the same order and cannot deadlock. Under READ COMMITTED a row a
+                    // peer moved meanwhile is re-checked against `seq < $2` after its lock frees, and drops
+                    // out. The log is read by a later statement, which sees what committed while the lock
+                    // was awaited; a subquery of the UPDATE would not.
+                    let locked: Vec<String> = sqlx::query_scalar(
+                        "SELECT sub_id FROM subscription_cursors WHERE sub_id = ANY($1) AND seq < $2 ORDER BY sub_id FOR UPDATE",
+                    )
+                    .bind(&ids)
+                    .bind(seq)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+                    if locked.is_empty() {
+                        tx.commit().await.map_err(to_io)?;
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                    let deleted = super::events::deleted_after_on(&mut *tx, topic, ev_seq).await?;
+                    sqlx::query("UPDATE subscription_cursors SET seq = $2 WHERE sub_id = ANY($1) AND seq < $2")
+                        .bind(&locked)
+                        .bind(seq)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(to_io)?;
+                    tx.commit().await.map_err(to_io)?;
+                    return Ok(if deleted { (Vec::new(), locked) } else { (locked, Vec::new()) });
+                }
+                // Rows are locked in `sub_id` order, so two nodes' batches over overlapping id sets take
+                // their row locks in the same order and cannot deadlock. A plain multi-row UPDATE locks
+                // in scan order. Under READ COMMITTED a row a peer moved meanwhile is re-checked
+                // against `seq < $2` after its lock frees, and drops out.
+                let updated: Vec<String> = sqlx::query_scalar(
+                    "WITH locked AS (SELECT sub_id FROM subscription_cursors \
+                       WHERE sub_id = ANY($1) AND seq < $2 ORDER BY sub_id FOR UPDATE) \
+                     UPDATE subscription_cursors c SET seq = $2 FROM locked \
+                     WHERE c.sub_id = locked.sub_id AND c.seq < $2 RETURNING c.sub_id",
+                )
+                .bind(&ids)
+                .bind(seq)
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)?;
+                Ok((updated, Vec::new()))
+            }
+            .await;
+            let (updated, refused) = match stepped {
+                Ok(v) => v,
+                Err(e) => return Ok((HashSet::new(), HashSet::new(), Some(e))),
+            };
+            let mut won: HashSet<String> = updated.into_iter().collect();
+            let mut refused: HashSet<String> = refused.into_iter().collect();
+            let rest: Vec<String> = ids.into_iter().filter(|i| !won.contains(i) && !refused.contains(i)).collect();
+            if rest.is_empty() {
+                return Ok((won, refused, None));
+            }
+            let tail: io::Result<(Vec<String>, bool)> = async {
+                let present: HashSet<String> =
+                    sqlx::query_scalar("SELECT sub_id FROM subscription_cursors WHERE sub_id = ANY($1)")
+                        .bind(&rest)
+                        .fetch_all(&pool)
+                        .await
+                        .map_err(to_io)?
+                        .into_iter()
+                        .collect();
+                // A present cursor the UPDATE didn't move loses, as in the single claim.
+                let absent: Vec<String> = rest.into_iter().filter(|i| !present.contains(i)).collect();
+                if absent.is_empty() {
+                    return Ok((Vec::new(), false));
+                }
+                let mut tx = pool.begin().await.map_err(to_io)?;
+                // Load-bearing, not dead: it locks `registrations` BEFORE the INSERT locks the cursor
+                // table, TRUNCATE's order (see the single claim), so the two cannot deadlock.
+                sqlx::query("SELECT id FROM registrations WHERE id = ANY($1) AND kind = 'subscription'")
+                    .bind(&absent)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+                let inserted: Vec<String> = sqlx::query_scalar(
+                    "INSERT INTO subscription_cursors (sub_id, seq) \
+                     SELECT r.id, $2 FROM registrations r WHERE r.id = ANY($1) AND r.kind = 'subscription' ORDER BY r.id \
+                     ON CONFLICT (sub_id) DO UPDATE SET seq = EXCLUDED.seq \
+                     WHERE subscription_cursors.seq < EXCLUDED.seq RETURNING sub_id",
+                )
+                .bind(&absent)
+                .bind(seq)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(to_io)?;
+                // The new cursor rows are locked until the commit, so this reads the log with them held.
+                let deleted = match &topic {
+                    Some(t) if !inserted.is_empty() => super::events::deleted_after_on(&mut *tx, t, ev_seq).await?,
+                    _ => false,
+                };
+                tx.commit().await.map_err(to_io)?;
+                Ok((inserted, deleted))
+            }
+            .await;
+            match tail {
+                Ok((inserted, deleted)) => {
+                    if deleted {
+                        refused.extend(inserted);
+                    } else {
+                        won.extend(inserted);
+                    }
+                    Ok((won, refused, None))
+                }
+                Err(e) => Ok((won, refused, Some(e))),
+            }
+        })
+        .unwrap_or_else(|e| (HashSet::new(), HashSet::new(), Some(e)));
+        if let Some(e) = err {
+            // Fail CLOSED for the undecided ids: a missed delivery beats a duplicate across nodes.
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: subscription-fire claim failed for a batch of {} subscription(s), {} already won: {e}",
+                sub_ids.len(),
+                won.len()
+            );
+        }
+        sub_ids
+            .iter()
+            .map(|id| {
+                if won.contains(*id) {
+                    Claim::Won
+                } else if refused.contains(*id) {
+                    Claim::Refused
+                } else {
+                    Claim::Lost
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Result<Self, crate::coordinator::RandomSourceError> {
+        Ok(Self { backend, locks: LockStripes::new()? })
     }
 }
 
 impl Coordinator for PgCoordinator {
+    fn spans_nodes(&self) -> bool {
+        true
+    }
+
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.locks
-            .lock_safe()
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        self.locks.lock_for(key)
+    }
+
+    fn stripe_of(&self, key: &str) -> usize {
+        self.locks.stripe_index(key)
     }
 
     fn with_locks(
@@ -125,7 +285,7 @@ impl Coordinator for PgCoordinator {
         result
     }
 
-    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<Option<u64>> {
         let pool = self.backend.pool();
         let id = rec.id.clone();
         let now = rec.last_fired_unix as i64; // the caller advanced this to "now"
@@ -139,9 +299,15 @@ impl Coordinator for PgCoordinator {
             // denormalized column (review P-M6: no full-jsonb rewrite per fire — a
             // frequently-firing schedule changed one bigint); `registrations()` reads
             // `last_fired_unix` from the column so a reload sees the authoritative value.
+            // The row is locked and its previous `last_fired_unix` read in a CTE, so the winner
+            // learns the value it replaced: the firing's `dueAt` comes from that, not from this
+            // node's possibly stale copy. A loser matches nothing.
             let won: Option<i64> = sqlx::query_scalar(
-                "UPDATE registrations SET last_fired_unix = $2 \
-                 WHERE id = $1 AND last_fired_unix + $3 <= $2 RETURNING last_fired_unix",
+                "WITH cur AS (SELECT id, last_fired_unix AS prev FROM registrations \
+                   WHERE id = $1 FOR UPDATE) \
+                 UPDATE registrations r SET last_fired_unix = $2 FROM cur \
+                 WHERE r.id = cur.id AND cur.prev + $3 <= $2 \
+                 RETURNING cur.prev",
             )
             .bind(&id)
             .bind(now)
@@ -149,7 +315,7 @@ impl Coordinator for PgCoordinator {
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
-            Ok(won.is_some())
+            Ok(won.map(|p| p.max(0) as u64))
         })
     }
 
@@ -162,12 +328,13 @@ impl Coordinator for PgCoordinator {
             // node decides each (subscription, event) and an event at or below the cursor is never decided
             // again.
             //
-            // Lock order against the reset's TRUNCATE, which locks `registrations` and then
-            // `subscription_cursors`. The hot path (the UPDATE and the presence check) touches
-            // `subscription_cursors` alone, so it holds nothing TRUNCATE needs first and cannot form a
-            // cycle. The insert arm, which runs only when a live subscription has no cursor row, reads
-            // `registrations` FIRST in its own transaction and writes the cursor after, the same order as
-            // TRUNCATE, so it cannot form one either.
+            // Lock order against the reset's TRUNCATE, which locks `registrations`, the log tables and then
+            // `subscription_cursors`. This claim's hot path (the UPDATE and the presence check) touches
+            // `subscription_cursors` alone, so it holds nothing TRUNCATE needs first. The insert arm, which
+            // runs only when a live subscription has no cursor row, reads `registrations` FIRST in its own
+            // transaction and writes the cursor after, the same order as TRUNCATE. The topic claim
+            // (`claim_fires`) reads the log, so it takes the log tables before its cursor rows. None forms a
+            // cycle.
             let won: Option<String> = sqlx::query_scalar(
                 "UPDATE subscription_cursors SET seq = $2 WHERE sub_id = $1 AND seq < $2 RETURNING sub_id",
             )
@@ -222,6 +389,20 @@ impl Coordinator for PgCoordinator {
             );
             false
         })
+    }
+
+    /// The single claim above over a set of subscriptions, statement for statement with `= ANY`: the
+    /// UPDATE, then the presence check for the ids it did not move, then the insert arm for any with no
+    /// cursor row. Same lock order, same per-id outcome, at most six round trips (restact#691).
+    ///
+    /// The UPDATE commits on its own, so its winners are decided even if a later step fails: an error
+    /// fails closed only for the ids still undecided, which, as in the single claim, wrote no row.
+    fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
+        self.claim_fires(sub_ids, ev_seq, None).into_iter().map(|c| c == Claim::Won).collect()
+    }
+
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, topic: &str) -> Vec<Claim> {
+        self.claim_fires(sub_ids, ev_seq, Some(topic))
     }
 
     fn notify_registry_change(&self, route: &str) {

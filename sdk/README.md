@@ -1,7 +1,7 @@
 # Guest SDKs
 
 Guidance and libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
-component for the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract, in the world that names exactly
+component for the [`rest-act:plugin@0.1.0`](../wit/) contract, in the world that names exactly
 the capabilities it imports (from `plugin`, log only, to `plugin-object-compose-event-llm`). The table in the
 `restact-sdk` section below lists the six worlds the SDK offers.
 
@@ -96,9 +96,9 @@ cargo build --release --target wasm32-wasip2
 | `compose,event` | `plugin-object-compose-event` | everything |
 
 With the `object` feature, `restact_sdk::object` wraps the `object` capability: `path`, `get`, `set`,
-`get_at`, `set_at`, `set_at_if` (compare-and-swap), `shape`, `shape_at`, `get_bytes`, `get_bytes_at` and
+`get_at`, `set_at`, `set_at_if` (compare-and-swap), `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `set_subject`, `set_subject_at` and
 the paginated `query`. `restact_sdk::caller` reads the runs-as-caller identity: `subject`,
-`is_anonymous`, `roles`, `scopes`, `groups` and `claim`. `invoker` and `actor` are reachable raw under
+`is_anonymous`, `roles`, `scopes`, `groups`, `claim` and `subject_kind`. `subject` is an opaque pairwise identifier by default; `object::set_subject` stores the real one, and on a pairwise host it is refused `403` unless the caller's own token carries `identity:disclose` or the verb's owner started the work. `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`, as is anything else the wrappers don't cover.
 
 World selection is exact when the verb crate is a **leaf** in its feature graph (the usual case).
@@ -179,4 +179,4 @@ arguments by keyword as well as by position; every other call is positional only
   [docs/authoring-verbs.md](../docs/authoring-verbs.md#python-server-side-no-toolchain)).
 - **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and Rust-as-source — any source the host can
   compile to a `rest-act:plugin@0.1.0` component via a sandboxed build step (deferred;
-  [source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md)).
+  [source-languages registry](https://github.com/stackumi/restact/blob/main/registries/source-languages.md)).

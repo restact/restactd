@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 use crate::policy::Policy;
 
+pub use crate::compile_child::CompileLimit;
+
 /// The attenuable capability set for an invocation (Milestone E-3). `host`
 /// (logging) is always present; `compose` is the gated capability. The
 /// effective set flows DOWN a composition tree as the intersection of each
@@ -69,21 +71,51 @@ pub(crate) fn declares_llm(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/llm"))
 }
 
+/// Is this one import the HTTP `request` or `response` interface?
+pub(crate) fn is_http_import(import: &str) -> bool {
+    import.starts_with("rest-act:plugin/request") || import.starts_with("rest-act:plugin/response")
+}
+
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
 /// data plane can hold so an (anonymous) caller can't fill the store unbounded.
 pub(crate) const MAX_OBJECT_KEYS: usize = 1024;
 pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized attrs per object
 
-/// Is `path` a client-addressable object path? Rejects the empty path, any path
-/// with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
+/// The longest object path the host stores or addresses, in bytes. An object's path is also its
+/// event topic, so this is the topic cap (`events::MAX_TOPIC_BYTES`); the store's index keys
+/// stay well inside their limits at this length.
+pub const MAX_OBJECT_PATH_BYTES: usize = 1024;
+
+/// The `invalid-input` detail for a path over the cap. Names the cap, never the path.
+pub(crate) fn path_cap_detail() -> String {
+    format!("object path is longer than {MAX_OBJECT_PATH_BYTES} bytes")
+}
+
+/// `BadRequest` for a path over the cap, so every write path refuses it alike.
+pub(crate) fn refuse_over_cap(path: &str) -> std::result::Result<(), InvokeError> {
+    if path.len() > MAX_OBJECT_PATH_BYTES {
+        return Err(InvokeError::BadRequest(path_cap_detail()));
+    }
+    Ok(())
+}
+
+/// Is `path` a client-addressable object path? Rejects a path over [`MAX_OBJECT_PATH_BYTES`], the
+/// empty path, any path with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
 /// storage keys), and any path with an empty segment. This is the confinement
 /// boundary for the data plane and `object.get-at`: a client/verb must never name
 /// an internal storage key directly and thereby bypass the declaring property's ACL
 /// (review C1/C2). MOD-S10: the `@` check is per-SEGMENT (not just leading), so a
-/// path like `foo/@bar` is rejected too — matching the draft's "a segment beginning
+/// path like `foo/@bar` is rejected too; a path containing U+0000 is refused (#863) — matching the draft's "a segment beginning
 /// with `@`" rule and removing any reserved-namespace ambiguity below the root.
 pub fn is_addressable_object_path(path: &str) -> bool {
+    path.len() <= MAX_OBJECT_PATH_BYTES && has_addressable_shape(path)
+}
+
+/// [`is_addressable_object_path`] without the length cap: a listing prefix longer than any
+/// path simply matches nothing, so it is judged on shape alone.
+pub(crate) fn has_addressable_shape(path: &str) -> bool {
     !path.is_empty()
+        && !path.contains('\0')
         && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@') || seg == "." || seg == "..")
 }
 
@@ -126,6 +158,7 @@ impl VerbKind {
     // fallible `std::str::FromStr` contract, and `VerbKind` is now part of the public
     // embedding surface (re-exported from the lib crate), so the lint wakes. Keeping
     // the inherent name avoids churning every call site for a method that can't fail.
+    /// Parse a verb kind token; anything other than `"function"` is an action.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         Self::from(s)
@@ -171,6 +204,14 @@ pub fn is_lifecycle_hook(verb: &str) -> bool {
     matches!(verb, HOOK_ON_CREATE | HOOK_ON_CHANGE | HOOK_ON_DELETE)
 }
 
+/// Is `verb` a lifecycle-hook NAME (#1092; draft §Addressing)? Every `on` + ASCII uppercase
+/// letter + anything name: legal as an action, refused as a function, tagged `lifecycle-hook`
+/// in discovery. Deliberately broader than [`is_lifecycle_hook`], which stays the three CRUD
+/// hooks the host fires (and the only ones that gain firing, owner elevation and the root gate).
+pub fn is_hook_name(verb: &str) -> bool {
+    verb.strip_prefix("on").and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
+}
+
 /// Why a deploy was rejected. Mapped to HTTP by the management plane.
 #[derive(Debug)]
 pub enum DeployError {
@@ -183,6 +224,8 @@ pub enum DeployError {
     /// A property declaration conflicts with another verb's on the same object
     /// (ADR-0023 / review M-sec1) → 409.
     Conflict(String),
+    /// A check the write depends on could not be completed (a store read failed) → 503, nothing written.
+    Unavailable(String),
     /// The supplied source language has no registered runtime on this host
     /// (ADR-0010 / ADR-0024) → 415.
     UnsupportedLanguage(String),
@@ -193,10 +236,14 @@ pub enum DeployError {
     /// window. Not a verdict on the source → 503 `unavailable` + `Retry-After`,
     /// nothing stored (restact#491, ADR-0123).
     ValidationTimeout,
+    /// The runner failed in a way that does not describe the source (restact#1150): a server fault, 500 `internal`.
+    Internal(String),
     /// A reserved representation-accessor name (`get`/`list`/`create`/`update`/
     /// `set`/`delete`, ADR-0012/ADR-0031) was deployed with the wrong kind — a read
     /// accessor must be a function, a mutating one an action → 400.
     InvalidAccessor(String),
+    /// A record whose HTTP shape breaks an invariant (ADR-0161 D9, D22) → 400.
+    InvalidInput(String),
     /// A `function` declared a call edge to a (currently-deployed) action, which
     /// the function-purity rule forbids — "a function MUST NOT invoke an action"
     /// (C2, draft §HTTP Method Semantics) → 400.
@@ -208,21 +255,118 @@ pub enum DeployError {
     /// `GET`, cacheable, side-effect-free by the draft's §HTTP Method
     /// Semantics). Carries the reserved code `forbidden-side-effect` (D8) → 400.
     FunctionEffectfulImport(String),
+    /// The host is busy compiling, or the verb changed between a write's planning and its commit → 503 with
+    /// `Retry-After`; nothing was written (ADR-0164 D4, D6).
+    Busy(String),
+    /// The caller already has the most compiles it may have waiting → 429 `quota` with `Retry-After`.
+    QueueFull(String),
+    /// The compile outlived the request's deadline → 504 `timeout`.
+    CompileTimeout(String),
+}
+
+/// Why a trusted runner could not be registered: the deploy error, plus the compile limit that ended its compile
+/// when one did, so the boot line can name it. Only a runner registration returns it; a deploy answers with the
+/// plain [`DeployError`].
+#[derive(Debug)]
+pub struct RunnerRegisterError {
+    pub limit: Option<CompileLimit>,
+    pub error: DeployError,
+}
+
+impl From<DeployError> for RunnerRegisterError {
+    fn from(error: DeployError) -> Self {
+        RunnerRegisterError { limit: None, error }
+    }
+}
+
+impl std::fmt::Display for RunnerRegisterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+
+/// The lead the management plane puts before an `invalid-component` detail.
+pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
+
+/// Cap, in characters, on the whole `invalid-component` problem `detail` (lead included).
+pub const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
+
+/// Text an upload controls, made safe to quote in a problem detail or a log line: invisible
+/// formatting characters (bidi controls, zero-width characters, tags) are dropped, control
+/// characters and the line and paragraph separators become a space, runs of spaces collapse,
+/// and the result is cut on a character boundary with an ellipsis to at most `budget` chars.
+pub(crate) fn clean_untrusted_text(raw: &str, budget: usize) -> String {
+    let mut text = String::new();
+    for c in raw.chars() {
+        if crate::auth::is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
+            continue;
+        }
+        let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
+        if c == ' ' && text.ends_with(' ') {
+            continue;
+        }
+        text.push(c);
+    }
+    if text.chars().count() > budget {
+        let mut cut: String = text.chars().take(budget.saturating_sub(1)).collect();
+        cut.push('\u{2026}');
+        cut
+    } else {
+        text
+    }
+}
+
+const FORBIDDEN_INTERFACE_LEAD: &str = "module imports forbidden interface '";
+const DISALLOWED_IMPORT_LEAD: &str = "disallowed import: ";
+
+/// The management detail for a refused import, held to [`INVALID_COMPONENT_DETAIL_CAP`] whole,
+/// lead and closing quote included, as `invalid_component` holds its own.
+pub(crate) fn forbidden_interface_detail(name: &str) -> String {
+    let budget = INVALID_COMPONENT_DETAIL_CAP.saturating_sub(FORBIDDEN_INTERFACE_LEAD.chars().count() + 1);
+    format!("{FORBIDDEN_INTERFACE_LEAD}{}'", clean_untrusted_text(name, budget))
+}
+
+impl DeployError {
+    /// An `InvalidComponent` built from a wasmtime parse or validation error, so the refusal
+    /// names the rejected feature (`exceptions proposal not enabled`). The text is the error
+    /// chain. It can quote the upload (an export or import name, the first bytes of a non-wasm
+    /// file) and the engine's own limits (a memory ceiling), but never a host path: the
+    /// compiled-component cache reports its own faults separately. The chain is cleaned by
+    /// [`clean_untrusted_text`] so the whole problem detail (the management lead plus `context`)
+    /// stays within [`INVALID_COMPONENT_DETAIL_CAP`]. Callers: `compile_code` (a
+    /// `Component::from_binary` error) and the verb-world check at deploy.
+    pub(crate) fn invalid_component(context: &str, e: &dyn std::fmt::Display) -> Self {
+        // `{:#}` renders the whole chain on both anyhow and wasmtime errors.
+        let budget = INVALID_COMPONENT_DETAIL_CAP
+            .saturating_sub(INVALID_COMPONENT_LEAD.chars().count() + context.chars().count());
+        let body = clean_untrusted_text(&format!("{e:#}"), budget);
+        DeployError::InvalidComponent(format!("{context}{body}"))
+    }
 }
 
 impl std::fmt::Display for DeployError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DeployError::InvalidComponent(m) => write!(f, "invalid component: {m}"),
-            DeployError::DisallowedImport(i) => write!(f, "disallowed import: {i}"),
+            DeployError::DisallowedImport(i) => {
+                let budget = INVALID_COMPONENT_DETAIL_CAP.saturating_sub(DISALLOWED_IMPORT_LEAD.chars().count());
+                write!(f, "{DISALLOWED_IMPORT_LEAD}{}", clean_untrusted_text(i, budget))
+            },
             DeployError::Io(m) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
+            DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
             DeployError::ValidationTimeout => write!(f, "source validation timed out"),
+            DeployError::Internal(m) => write!(f, "internal: {m}"),
             DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
+            DeployError::InvalidInput(m) => write!(f, "invalid input: {m}"),
             DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
             DeployError::FunctionEffectfulImport(m) => write!(f, "forbidden side effect: {m}"),
+            DeployError::Busy(m) => write!(f, "busy: {m}"),
+            DeployError::QueueFull(m) => write!(f, "too many compiles waiting: {m}"),
+            DeployError::CompileTimeout(m) => write!(f, "compile timed out: {m}"),
         }
     }
 }
@@ -233,6 +377,40 @@ impl std::error::Error for DeployError {}
 pub struct DeployInfo {
     pub sha256: String,
     pub imports: Vec<String>,
+    /// A source-language verb's effective grants from THIS deploy (its `imports`
+    /// are the shared runner's superset); `None` for a wasm component.
+    pub script_grants: Option<ScriptGrants>,
+}
+
+/// The gated interfaces a source-language verb effectively holds.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptGrants {
+    pub compose: bool,
+    pub object: bool,
+    pub event: bool,
+    pub llm: bool,
+}
+
+impl ScriptGrants {
+    /// Whether the gated interface `gate` (`compose`, `object`, `event`, `llm`) is held;
+    /// any other name is ungated.
+    pub fn holds(&self, gate: &str) -> bool {
+        match gate {
+            "compose" => self.compose,
+            "object" => self.object,
+            "event" => self.event,
+            "llm" => self.llm,
+            _ => true,
+        }
+    }
+}
+
+/// How a deploy decides the kinds of a verb's declared call edges (ADR-0043).
+pub(crate) enum EdgeKinds {
+    /// A write that carries code or declarations: resolve each edge now.
+    Record,
+    /// A write that restates the stored verb (a policy write): carry the stored action edges forward.
+    Keep(std::collections::HashSet<String>),
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into
@@ -274,6 +452,12 @@ pub struct DeployOptions {
     /// (`upload_module`), so this is always either absent or already valid by
     /// the time it reaches `deploy`/`deploy_source`.
     pub description: Option<String>,
+    /// Feature tokens the verb needs, declared at deploy (`?requires=`); already validated
+    /// against the advertised features at the management plane.
+    pub requires: Vec<String>,
+    /// Declared input/output JSON Schemas (ADR-0137): documentation only, already
+    /// validated at the management plane.
+    pub schemas: crate::registry::VerbSchemas,
     /// Runs-as-owner (ADR-0044): deploy the verb to execute with its OWNER's
     /// authority (setuid-style opt-in via `?runs_as=owner`). Default false.
     pub runs_as_owner: bool,
@@ -295,6 +479,8 @@ pub struct DeployOptions {
     /// that is merely rewriting policy/props may pass its own identity here
     /// without it corrupting the CODE's attribution.
     pub deployed_by: Option<String>,
+    /// The HTTP-verb declaration (ADR-0161 D4); `None` for a verb that is not one.
+    pub http: Option<crate::http_verb::HttpDecl>,
     /// ADR-0109 D6 c: the delegation this write was made under, and the
     /// rollback target's provenance. Default (no delegation, not a rollback)
     /// for every write except a delegated one and a rollback.
@@ -318,6 +504,9 @@ pub fn split_route(route: &str) -> (&str, &str) {
 /// pattern form). Deny-by-default is preserved: a wildcard is itself an explicit
 /// deploy-time declaration.
 pub fn call_allowed(allowed: &std::collections::HashSet<String>, target: &str) -> bool {
+    // `a/:x` names the route `a:x`; the declared entries are canonical from deploy.
+    let target = crate::registry::join_verb_alias(target);
+    let target = target.as_ref();
     if allowed.contains(target) {
         return true;
     }
@@ -359,8 +548,8 @@ pub fn policy_inheritance_from_env() -> bool {
 /// feature token) so the advert can't drift from the behavior. Off by default →
 /// `check_creation_gate`'s ungoverned branch stays today's unconditional
 /// first-writer-owns, so an unconfigured host is byte-identical to before this
-/// ADR. The same env reaches the isolation worker (not stripped at spawn), so
-/// parent and worker resolve identically — no separate mirroring is needed.
+/// ADR. The variable is on the worker allowlist, so parent and worker resolve
+/// identically — no separate mirroring is needed.
 pub fn governed_creation_from_env() -> bool {
     matches!(
         std::env::var("RESTACT_GOVERNED_CREATION")
@@ -401,7 +590,7 @@ pub const ALLOWED_IMPORT_PREFIXES: &[&str] = &[
 /// The interfaces the host defines under `rest-act:plugin/`, one per interface in the WIT
 /// package. The linker accepts an import whose instance type is empty even when the host defines
 /// nothing under that name, so an unknown interface under the allowed prefix is refused by name.
-pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
+pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
 
 /// Reject a module that imports any interface outside the allow-list. Returns
 /// the offending interface id on rejection.
@@ -426,9 +615,12 @@ pub struct Limits {
     pub wall_clock_ms: u64,
 }
 
+/// A verb's default fuel budget; the webhook account's fuel default is a count of these.
+pub const DEFAULT_VERB_FUEL: u64 = 200_000_000;
+
 impl Default for Limits {
     fn default() -> Self {
-        Limits { fuel: 200_000_000, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
+        Limits { fuel: DEFAULT_VERB_FUEL, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
     }
 }
 
@@ -442,6 +634,11 @@ impl Default for Limits {
 /// metering-game/overflow surface), so an epoch-dominant verb that requests lots of
 /// fuel to let the wall deadline fire first still works.
 pub const DEFAULT_MAX_VERB_FUEL: u64 = 100_000_000_000; // 500× the default 200M
+/// The webhook account's default per-window caps (ADR-0161 D20), for each of calls and fuel the operator leaves
+/// unset: 65536 calls, and 65536 default verbs' worth of fuel, over a day.
+pub const DEFAULT_WEBHOOK_ACCOUNT_CALLS: u64 = 65_536;
+pub const DEFAULT_WEBHOOK_ACCOUNT_FUEL: u64 = DEFAULT_WEBHOOK_ACCOUNT_CALLS * DEFAULT_VERB_FUEL;
+pub const DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS: u64 = 24 * 60 * 60;
 pub const DEFAULT_MAX_VERB_MEMORY_BYTES: usize = 512 * 1024 * 1024; // 16× the default 32 MiB
 pub const DEFAULT_MAX_VERB_WALL_MS: u64 = 30_000; // under the 60s request timeout
 
@@ -460,7 +657,7 @@ pub fn max_verb_memory_bytes() -> usize {
 }
 
 impl Limits {
-    /// Clamp each field down to `ceiling` (M1): an uploader-requested limit may
+    /// Clamp each field down to `ceiling`: an uploader-requested limit may
     /// never exceed the server's per-verb ceiling, so a malicious upload can't
     /// self-grant unbounded fuel/memory/wall.
     pub fn clamped_to(self, ceiling: &Limits) -> Limits {
@@ -469,6 +666,19 @@ impl Limits {
             memory_bytes: self.memory_bytes.min(ceiling.memory_bytes),
             wall_clock_ms: self.wall_clock_ms.min(ceiling.wall_clock_ms),
         }
+    }
+}
+
+/// The detail of the 503 a fenced verb answers when its code blob read failed.
+pub(crate) const STORE_FAULT_DETAIL: &str = "the verb's stored code could not be read; retry";
+/// The detail of the 503 a fenced verb answers when its code blob is missing.
+pub(crate) const BLOB_MISSING_DETAIL: &str = "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it";
+
+/// The refusal a fenced verb answers: a failed read is retryable, a missing blob needs an operator.
+pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError {
+    match fault {
+        crate::registry::CodeFault::ReadError => InvokeError::Busy { detail: STORE_FAULT_DETAIL.to_string(), retry_after_secs: 1 },
+        crate::registry::CodeFault::Missing => InvokeError::Unavailable(BLOB_MISSING_DETAIL.to_string()),
     }
 }
 
@@ -485,8 +695,16 @@ pub enum InvokeError {
     BudgetExhausted,
     /// A composition rule was violated (undeclared edge, cycle, depth/fan-out).
     Composition(String),
-    /// The requested verb is not deployed.
+    /// An object or an unaddressable route was not found (never an absent verb: see
+    /// [`Self::VerbNotDeployed`]).
     NotFound,
+    /// The route resolves to no verb definition (ADR-0138), so no verb ran for it. Minted only by
+    /// the host's own resolution; a verb that ran never passes it up (`invoke_core` answers it
+    /// `not-found`).
+    VerbNotDeployed,
+    /// A request the host refuses as malformed with the data plane's own `400 invalid-input` (a body
+    /// the secrets mount cannot take). Minted by the host in the parent only.
+    BadRequest(String),
     /// The guest returned a structured error.
     Guest { code: String, message: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
@@ -514,14 +732,26 @@ pub enum InvokeError {
     /// action") → 403 `forbidden-side-effect` (C2).
     FunctionSideEffect(String),
     /// A pre-mapped failure from an isolated worker process (carries the HTTP
-    /// status + restact_code + detail the worker already computed).
-    Remote { status: u16, code: String, detail: String },
+    /// status + restact_code + detail the worker already computed). `over_limit` is set only by
+    /// the parent, when it refused a worker reply for its size; nothing a worker sends reaches it.
+    Remote { status: u16, code: String, detail: String, over_limit: bool },
     /// The guest trapped, or instantiation failed.
     Trap(String),
     /// ADR-0087 R5: a mediated secrets-mount operation could not reach its
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
+    /// The host cannot serve the call right now (a compile it needs is waiting on load) → `503` with
+    /// `Retry-After: retry_after_secs`.
+    Busy { detail: String, retry_after_secs: u64 },
+    /// An isolated worker found the verb's deployment changed between the parent's resolution and its
+    /// own, so it ran nothing and committed nothing (ADR-0161 D13) → `503 unavailable` with
+    /// `Retry-After: 1`. The one error a caller may treat as "the verb never ran".
+    Superseded(String),
+    /// The host's own stored data is damaged (a `$blob` reference whose bytes are missing, or fail
+    /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
+    /// store error go to the log, never the caller (restact#999).
+    Internal(String),
     /// A HOST-side rule refused the operation (a write, or since ADR-0071 A5 a read: an unissued
     /// query cursor), naming its own reserved
     /// `restact_code` (ADR-0094's creating-write rule is the first: an object
@@ -541,7 +771,8 @@ impl std::fmt::Display for InvokeError {
             InvokeError::OutOfFuel => write!(f, "CPU budget exhausted"),
             InvokeError::BudgetExhausted => write!(f, "shared request compute budget exhausted"),
             InvokeError::Composition(m) => write!(f, "composition error: {m}"),
-            InvokeError::NotFound => write!(f, "no verb deployed"),
+            InvokeError::NotFound => write!(f, "not found"),
+            InvokeError::VerbNotDeployed => write!(f, "no verb deployed"),
             InvokeError::Guest { code, message } => write!(f, "{code}: {message}"),
             InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
             InvokeError::Unauthorized => write!(f, "authentication required"),
@@ -551,9 +782,12 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
-            InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
-            InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Unavailable(m) | InvokeError::Superseded(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
+            InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
         }
     }
@@ -562,6 +796,150 @@ impl std::fmt::Display for InvokeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// restact#1067 review I1: the detail drops every character that can reorder, hide or split
+    /// text in a log or a client, and keeps ordinary text including non-ASCII letters.
+    #[test]
+    fn invalid_component_detail_drops_format_and_control_characters() {
+        let mut hostile = String::new();
+        let ranges: [(u32, u32); 9] = [
+            (0x202A, 0x202E),
+            (0x2066, 0x2069),
+            (0x200B, 0x200F),
+            (0x2060, 0x2060),
+            (0xFEFF, 0xFEFF),
+            (0xE0000, 0xE007F),
+            (0x2028, 0x2029),
+            (0x00, 0x1F),
+            (0x7F, 0x9F),
+        ];
+        for (lo, hi) in ranges {
+            for cp in lo..=hi {
+                hostile.push('x');
+                hostile.push(char::from_u32(cp).unwrap());
+            }
+        }
+        let e = format!("import name `caf\u{e9} \u{65e5}\u{672c}{hostile}end`");
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("lead: ", &e) else {
+            panic!("not InvalidComponent")
+        };
+        for c in m.chars() {
+            let cp = c as u32;
+            let bad = c.is_control()
+                || matches!(cp, 0x202A..=0x202E | 0x2066..=0x2069 | 0x200B..=0x200F | 0x2060 | 0xFEFF | 0xE0000..=0xE007F | 0x2028 | 0x2029);
+            assert!(!bad, "U+{cp:04X} survived: {m:?}");
+        }
+        assert!(m.contains("caf\u{e9} \u{65e5}\u{672c}"), "ordinary text lost: {m:?}");
+        assert!(m.starts_with("lead: ") && m.contains("end"), "{m:?}");
+    }
+
+    /// The text a render keeps of the character between two ordinary marker letters.
+    fn kept_between_markers(rendered: &str) -> String {
+        let (Some(a), Some(z)) = (rendered.find('Q'), rendered.rfind('Z')) else {
+            return format!("<markers lost: {rendered:?}>");
+        };
+        rendered[a + 1..z].to_string()
+    }
+
+    /// A `DisallowedImport` name is cleaned by the same rule as `invalid_component`: for every
+    /// scalar value, both keep or drop exactly the same text, so there is one character set.
+    #[test]
+    fn disallowed_import_display_cleans_the_same_characters_as_invalid_component() {
+        let mut diverged = Vec::new();
+        for cp in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(cp) else { continue };
+            let name = format!("Q{c}Z");
+            let DeployError::InvalidComponent(want) = DeployError::invalid_component("", &name) else {
+                panic!("not InvalidComponent")
+            };
+            let got = DeployError::DisallowedImport(name).to_string();
+            if kept_between_markers(&got) != kept_between_markers(&want) {
+                diverged.push(format!("U+{cp:04X}"));
+                if diverged.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        assert!(diverged.is_empty(), "DisallowedImport renders these differently from invalid_component: {diverged:?}");
+    }
+
+    #[test]
+    fn disallowed_import_display_drops_control_and_format_characters_but_keeps_the_name() {
+        let hostile = "url=<\u{1b}[31m\u{202e}EVIL\n\u{2028}\u{2029}\u{200b}\u{e0041}>";
+        let shown = DeployError::DisallowedImport(hostile.to_string()).to_string();
+        for c in shown.chars() {
+            let cp = c as u32;
+            let bad = c.is_control()
+                || crate::auth::is_format_char(c)
+                || matches!(cp, 0x2060..=0x206F | 0xE0000..=0xE007F | 0x2028 | 0x2029);
+            assert!(!bad, "U+{cp:04X} survived: {shown:?}");
+        }
+        assert!(shown.contains("EVIL") && shown.contains("url="), "the name must stay readable: {shown:?}");
+        assert!(shown.starts_with("disallowed import: "), "{shown:?}");
+    }
+
+    #[test]
+    fn disallowed_import_display_is_capped_like_invalid_component() {
+        let long = format!("Q{}Z", "x".repeat(5000));
+        let shown = DeployError::DisallowedImport(long).to_string();
+        assert!(
+            shown.chars().count() <= INVALID_COMPONENT_DETAIL_CAP + 64,
+            "an over-long name must be cut, got {} chars",
+            shown.chars().count()
+        );
+        assert!(!shown.contains('Z'), "the tail of an over-long name is cut");
+    }
+
+    /// The whole management detail, lead and closing quote included, is held to the cap exactly;
+    /// a name that just fits is quoted whole.
+    #[test]
+    fn forbidden_interface_detail_is_bounded_exactly() {
+        let long = forbidden_interface_detail(&"x".repeat(1000));
+        assert_eq!(long.chars().count(), INVALID_COMPONENT_DETAIL_CAP);
+        assert!(long.ends_with("\u{2026}'"), "{long:?}");
+        let room = INVALID_COMPONENT_DETAIL_CAP - FORBIDDEN_INTERFACE_LEAD.chars().count() - 1;
+        let fits = forbidden_interface_detail(&"x".repeat(room));
+        assert_eq!(fits.chars().count(), INVALID_COMPONENT_DETAIL_CAP);
+        assert!(fits.ends_with("x'") && !fits.contains('\u{2026}'), "{fits:?}");
+    }
+
+    #[test]
+    fn disallowed_import_display_is_bounded_exactly() {
+        let shown = DeployError::DisallowedImport("x".repeat(1000)).to_string();
+        let lead = "disallowed import: ".chars().count();
+        assert_eq!(shown.chars().count(), INVALID_COMPONENT_DETAIL_CAP);
+        assert!(shown.ends_with('\u{2026}'), "{shown:?}");
+        let fits = DeployError::DisallowedImport("x".repeat(INVALID_COMPONENT_DETAIL_CAP - lead)).to_string();
+        assert!(fits.ends_with('x') && !fits.contains('\u{2026}'), "{fits:?}");
+    }
+
+    /// restact#1067 review I2: a cut that lands inside a multi-byte character is still a valid
+    /// string, ends with the ellipsis, and the whole detail respects the cap (counted in chars,
+    /// as the helper counts them).
+    #[test]
+    fn invalid_component_detail_cut_inside_a_multibyte_char() {
+        for ch in ['\u{20ac}', '\u{65e5}', '\u{1F600}'] {
+            let e: String = std::iter::repeat_n(ch, 2000).collect();
+            let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &e) else {
+                panic!("not InvalidComponent")
+            };
+            let total = INVALID_COMPONENT_LEAD.chars().count() + m.chars().count();
+            assert_eq!(total, INVALID_COMPONENT_DETAIL_CAP, "{ch:?}: a cut detail fills the cap exactly");
+            assert!(m.ends_with('\u{2026}'), "{ch:?}: no ellipsis");
+        }
+        // Text exactly at the budget is kept whole; one more character is cut.
+        let budget = INVALID_COMPONENT_DETAIL_CAP - INVALID_COMPONENT_LEAD.chars().count();
+        let fits: String = std::iter::repeat_n('\u{65e5}', budget).collect();
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &fits) else {
+            panic!("not InvalidComponent")
+        };
+        assert_eq!(m, fits, "text at the budget must not be cut");
+        let over = format!("{fits}x");
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &over) else {
+            panic!("not InvalidComponent")
+        };
+        assert!(m.ends_with('\u{2026}') && m.chars().count() == budget, "{m:?}");
+    }
 
     #[test]
     fn call_allowed_exact_and_wildcard() {

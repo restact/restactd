@@ -56,9 +56,9 @@ cleanup_m11() {
 }
 trap 'cleanup_m11; mcp_stop; stop_host' EXIT
 
-ALICE=$(mint '{"sub":"alice","exp":9999999999}')
-BOB=$(mint '{"sub":"bob","exp":9999999999}')
-ROOT_JWT=$(mint '{"sub":"root","exp":9999999999}')
+ALICE=$(mint_sub alice)
+BOB=$(mint_sub bob)
+ROOT_JWT=$(mint_sub root)
 
 # Variables a developer shell may carry; every bridge launch below drops them first.
 CLEAN=(-u RESTACT_MCP_HOST_URL -u RESTACT_MCP_HOSTS -u RESTACT_MCP_BEARER -u RESTACT_URL -u RESTACT_CONTEXT -u RESTACT_TOKEN)
@@ -111,7 +111,8 @@ whoami_subject() {
 
 say "M11 — restact mcp: host and bearer from the selected context"
 
-start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
+# Which token was sent is proved by the name the verb reads, so verbs see real identities (ADR-0173 D1).
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
 # exec=public: the verb must run for any caller (anonymous included) so the subject it reports is the
 # only thing that differs between the rows.
 out=$(curl -gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $ROOT_JWT" \
@@ -332,7 +333,7 @@ chmod 600 "$CFG"
 LURL="http://127.0.0.1:$LISTEN_PORT/mcp"
 h_post() { # <json> [bearer] [sid] -> RC, BODY, HDRS
   local hdr args out
-  hdr=$(mktemp)
+  hdr=$(mktemp "${TMPDIR:-/tmp}/m11-context.XXXXXX")
   args=(-sS -D "$hdr" -X POST "$LURL" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -w $'\n%{http_code}' --data-binary "$1")
   [ -n "${2:-}" ] && args+=(-H "Authorization: Bearer $2")
   [ -n "${3:-}" ] && args+=(-H "mcp-session-id: $3")
@@ -390,7 +391,7 @@ if grep -qiE "authorization|$BOB" "$SINK_LOG"; then bad "LISTEN: RESTACT_TOKEN w
 else ok "LISTEN: RESTACT_TOKEN is not lent to header-less HTTP clients"; fi
 
 # Companion: an explicit RESTACT_MCP_BEARER is still the fallback identity, exactly as before.
-listen_sink_run RESTACT_MCP_BEARER="$BOB" -- --context sinkctx
+listen_sink_run RESTACT_MCP_BEARER="$BOB" RESTACT_MCP_ALLOW_SHARED_LISTENER=1 -- --context sinkctx
 [ "${SINK_HITS:-0}" -ge 1 ] && ok "LISTEN + RESTACT_MCP_BEARER: the bridge talked to the sink ($SINK_HITS request(s))" || bad "LISTEN + RESTACT_MCP_BEARER: the sink was never contacted"
 if grep -qi "^  authorization: Bearer $BOB\$" "$SINK_LOG"; then ok "LISTEN: an explicit RESTACT_MCP_BEARER is lent to a header-less client (unchanged)"
 else bad "LISTEN: explicit RESTACT_MCP_BEARER not sent: $(grep -i authorization "$SINK_LOG" | head -2)"; fi
@@ -470,11 +471,11 @@ rc=$?
 if [ "$rc" = 2 ] && [ ! -s "$WORK/p.out" ] && grep -q 'RESTACT_MCP_ALLOW_PLAINTEXT' "$WORK/p.err"; then ok "RESTACT_MCP_ALLOW_PLAINTEXT=maybe: refused, not ignored (exit 2, named)"
 else bad "RESTACT_MCP_ALLOW_PLAINTEXT=maybe: wanted exit 2 naming the variable, got $rc: $(head -c 300 "$WORK/p.err")"; fi
 # Controls: the opt-out starts the same bridge; loopback http with a token is no exposure.
-start_listener RESTACT_MCP_HOST_URL="$OFF_BOX" RESTACT_MCP_BEARER="$BOB" RESTACT_MCP_ALLOW_PLAINTEXT=1 -- \
+start_listener RESTACT_MCP_HOST_URL="$OFF_BOX" RESTACT_MCP_BEARER="$BOB" RESTACT_MCP_ALLOW_PLAINTEXT=1 RESTACT_MCP_ALLOW_SHARED_LISTENER=1 -- \
   && ok "HOST_URL + BEARER on remote http + RESTACT_MCP_ALLOW_PLAINTEXT=1: the bridge starts" \
   || bad "the opt-out did not start the bridge: $(head -c 300 "$WORK/br.err")"
 stop_listener
-start_listener RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" -- \
+start_listener RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" RESTACT_MCP_ALLOW_SHARED_LISTENER=1 -- \
   && ok "HOST_URL + BEARER on loopback http: the bridge starts" || bad "loopback http was refused: $(head -c 300 "$WORK/br.err")"
 stop_listener
 

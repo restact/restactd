@@ -3,6 +3,10 @@
 //! error statuses).
 
 use std::time::Duration;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 
 /// Marks a check error as "this server cannot run the check", not "the server failed it".
 pub const UNAVAILABLE: &str = "unavailable: ";
@@ -23,6 +27,35 @@ pub fn is_setup_route(path: &str) -> bool {
     SETUP_ROUTES.iter().any(|r| {
         rest.strip_prefix(r).is_some_and(|t| t.is_empty() || !t.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
     })
+}
+
+/// Joins `path` to `base` as text, so a base with a path prefix keeps it; a trailing `/` on the
+/// base is dropped so the join never doubles the slash.
+pub fn join_base(base: &str, path: &str) -> String {
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
+/// Resolves an RFC 3986 reference (a `Location`, a discovery member) against the URL of the
+/// request that returned it. An absolute-path reference replaces the whole path, so a server
+/// that already carries its prefix in the reference is not prefixed twice.
+pub fn resolve_ref(request_url: &str, reference: &str) -> String {
+    match url::Url::parse(request_url).and_then(|u| u.join(reference)) {
+        Ok(u) => u.to_string(),
+        Err(_) => reference.to_string(),
+    }
+}
+
+/// The resource id in a `Location`: the last non-empty path segment of the reference resolved
+/// against the request URL, ignoring query, fragment and a trailing slash. `None` when there is
+/// no segment to take.
+pub fn location_id(request_url: &str, location: &str) -> Option<String> {
+    let u = url::Url::parse(&resolve_ref(request_url, location)).ok()?;
+    u.path_segments()?.rfind(|s| !s.is_empty()).map(String::from)
+}
+
+/// `scheme://host:port` of a URL, for the same-origin test before a token is attached.
+fn origin_of(u: &str) -> Option<String> {
+    url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization())
 }
 
 pub struct Client {
@@ -111,6 +144,76 @@ impl SseParser {
     }
 }
 
+/// Lets the client read an early final response. A server may answer and close before it has read the whole
+/// request body (RFC 9112, section 9.6), so the client's write of the rest fails with a reset or a broken pipe
+/// while the answer is already on the wire. The transport swallows that failure and discards the remaining
+/// output; the read that follows returns the response, or the write error when none arrived.
+#[derive(Debug)]
+struct EarlyResponse;
+
+impl Connector<Box<dyn Transport>> for EarlyResponse {
+    type Out = Box<dyn Transport>;
+
+    fn connect(&self, _: &ConnectionDetails, chained: Option<Box<dyn Transport>>) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|inner| Box::new(EarlyResponseTransport { inner, write_error: None }) as Box<dyn Transport>))
+    }
+}
+
+#[derive(Debug)]
+struct EarlyResponseTransport {
+    inner: Box<dyn Transport>,
+    write_error: Option<String>,
+}
+
+impl EarlyResponseTransport {
+    /// The write failure as an end-of-file carrying its text: ureq's body reader takes `UnexpectedEof` as the
+    /// normal end of a body that runs to connection close, where a broken pipe would drop the body.
+    fn write_failure(&self) -> Option<ureq::Error> {
+        self.write_error.as_ref().map(|why| ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why.clone())))
+    }
+}
+
+impl Transport for EarlyResponseTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.write_error.is_some() {
+            return Ok(());
+        }
+        match self.inner.transmit_output(amount, timeout) {
+            Err(ureq::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                self.write_error = Some(e.to_string());
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let got = self.inner.await_input(timeout);
+        // Nothing more arrived after the failed write: that failure is the transport error.
+        match (&got, self.write_failure()) {
+            (Ok(false) | Err(ureq::Error::Io(_)), Some(failed)) => Err(failed),
+            _ => got,
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.write_error.is_none() && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
 pub struct Resp {
     pub status: u16,
     pub etag: Option<String>,
@@ -123,22 +226,40 @@ pub struct Resp {
     pub csp: Option<String>,
     /// `Cache-Control` (ADR-0109 D2: every grants response is `no-store`).
     pub cache_control: Option<String>,
+    /// Every `Vary` header value, joined with `, `.
+    pub vary: Option<String>,
+    /// `Restact-Read-Set` and `Restact-Read-Set-Coarse`, as `name: value` pairs joined with `, `
+    /// (the core reserves both names for servers advertising `targeted-invalidation`).
+    pub read_set: Option<String>,
     pub body: String,
+    /// Every response header as `(lowercase name, value)`, one entry per field line, for checks that read fields
+    /// the typed members above do not carry.
+    pub headers: Vec<(String, String)>,
+    /// The raw response body, for payloads that are not UTF-8 (`body` is its lossy UTF-8 decoding).
+    pub body_bytes: Vec<u8>,
+}
+
+impl Resp {
+    /// The values of the header field `name` (compared case-insensitively), one per field line.
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect()
+    }
 }
 
 impl Client {
     pub fn new(base: String, token: Option<String>) -> Self {
         // 4xx/5xx are returned as a normal response, not an error. ureq 3 reads proxy
         // variables by default; ureq 2 never did.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            // Follow up to 5 redirects, then hand back the last response rather than erroring.
-            .max_redirects(5)
+            // A redirect is handed back as sent: checks judge the status and Location a server answered with.
+            .max_redirects(0)
             .max_redirects_will_error(false)
             .proxy(None)
             .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .into();
+            .build();
+        let connector = DefaultConnector::new().chain(EarlyResponse);
+        let agent = ureq::Agent::with_parts(config, connector, DefaultResolver::default());
         Self { agent, base, token, setup_skipped: None }
     }
 
@@ -168,24 +289,81 @@ impl Client {
     /// The request builder `send` and `sse_frames` share: URL (a path or an absolute URL), bearer
     /// token, and the extra headers with `set` semantics.
     fn request(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> ureq::http::request::Builder {
-        let url = if path.starts_with("http") { path.to_string() } else { format!("{}{}", self.base, path) };
+        let url = if path.starts_with("http") { path.to_string() } else { join_base(&self.base, path) };
         let mut req = ureq::http::Request::builder().method(method).uri(url.as_str());
         if let Some(t) = &self.token {
             req = req.header("authorization", format!("Bearer {t}"));
         }
+        let mut seen: Vec<&str> = Vec::new();
         for (k, v) in headers {
-            // `set` semantics: a repeated name replaces the earlier value.
-            if let Some(h) = req.headers_mut() {
-                h.remove(*k);
+            // `set` semantics against what the client itself added (the bearer); a name the caller lists more
+            // than once is sent on that many field lines.
+            if !seen.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                if let Some(h) = req.headers_mut() {
+                    h.remove(*k);
+                }
+                seen.push(k);
             }
             req = req.header(*k, *v);
         }
         req
     }
 
-    /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL (for
-    /// a `Location` header returned by the server).
+    /// The base URL this client was built with, without a trailing slash.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The id of the resource a `Location` names, resolved against the request made to `from_path`.
+    pub fn location_id(&self, location: &str, from_path: &str) -> Option<String> {
+        location_id(&join_base(&self.base, from_path), location)
+    }
+
+    /// Send to `reference` (a `Location` or a discovery member) resolved against the URL of the
+    /// request made to `from_path`, so a prefixed base is not applied to it a second time.
+    pub fn send_ref(
+        &self,
+        method: &str,
+        reference: &str,
+        from_path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Resp, String> {
+        let from = if from_path.starts_with("http") { from_path.to_string() } else { join_base(&self.base, from_path) };
+        let target = resolve_ref(&from, reference);
+        // A reference to another origin carries no credentials: neither the client's token nor an
+        // explicit authorization header, or a hostile server could harvest them with a `Location`.
+        if origin_of(&target) != origin_of(&from) {
+            let kept: Vec<(&str, &str)> =
+                headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("authorization")).copied().collect();
+            return self.anonymous().send(method, &target, &kept, body);
+        }
+        self.send(method, &target, headers, body)
+    }
+
+    /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL; follow a reference
+    /// the server returned with `send_ref`, not this.
     pub fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Resp, String> {
+        // `GET` content is only a MAY for a server, so a check that relies on it must say so.
+        if method.eq_ignore_ascii_case("GET") && body.is_some_and(|b| !b.is_empty()) {
+            return Err(format!("{method} {path}: a GET with content; send a function's input in ?input= or use send_get_content"));
+        }
+        self.send_any(method, path, headers, body)
+    }
+
+    /// Like `send`, for the checks that put content on a `GET` on purpose (an optional feature's
+    /// probe, or the refusal of a request carrying both `?input=` and content).
+    pub fn send_get_content(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Resp, String> {
+        self.send_any("GET", path, headers, Some(body))
+    }
+
+    fn send_any(
         &self,
         method: &str,
         path: &str,
@@ -215,8 +393,19 @@ impl Client {
         let nosniff = hdr("x-content-type-options");
         let csp = hdr("content-security-policy");
         let cache_control = hdr("cache-control");
-        let body = resp.body_mut().read_to_string().unwrap_or_default();
-        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, body })
+        let vary_values: Vec<&str> = resp.headers().get_all("vary").iter().filter_map(|v| v.to_str().ok()).collect();
+        let vary = if vary_values.is_empty() { None } else { Some(vary_values.join(", ")) };
+        let rs: Vec<String> = ["restact-read-set", "restact-read-set-coarse"]
+            .iter()
+            .filter(|n| resp.headers().contains_key(**n))
+            .map(|n| format!("{n}: {}", String::from_utf8_lossy(resp.headers()[*n].as_bytes())))
+            .collect();
+        let read_set = if rs.is_empty() { None } else { Some(rs.join(", ")) };
+        let headers: Vec<(String, String)> =
+            resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+        let body_bytes = resp.body_mut().read_to_vec().unwrap_or_default();
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, read_set, body, headers, body_bytes })
     }
 }
 
@@ -331,5 +520,248 @@ mod tests {
             assert!(!is_setup_route(&format!("/v1/{r}")), "{r} is not deployed by setup");
             assert!(!is_setup_route(&format!("/v1/{r}/policy")), "{r}/policy is not deployed by setup");
         }
+    }
+
+    // A base URL may carry a path prefix. Paths the runner writes are joined to it as text;
+    // a URI reference the server returned (`Location`, `service.openapi`) resolves against the
+    // URL of the request that returned it. Resolving a path as a reference drops the prefix.
+
+    #[test]
+    fn join_base_appends_the_path_to_a_prefixed_base_as_text() {
+        assert_eq!(join_base("http://h/restact", "/v1/a"), "http://h/restact/v1/a");
+        assert_eq!(join_base("http://h", "/v1/a"), "http://h/v1/a");
+        assert_eq!(join_base("http://h/restact", "/.well-known/restact"), "http://h/restact/.well-known/restact");
+    }
+
+    #[test]
+    fn join_base_trims_a_trailing_slash_from_the_base() {
+        assert_eq!(join_base("http://h/restact/", "/v1/a"), "http://h/restact/v1/a");
+        assert_eq!(join_base("http://h/", "/v1/a"), "http://h/v1/a");
+    }
+
+    #[test]
+    fn resolve_ref_does_not_double_the_prefix_of_an_absolute_path_reference() {
+        assert_eq!(
+            resolve_ref("http://h/restact/v1/a:act", "/restact/operations/1"),
+            "http://h/restact/operations/1"
+        );
+        assert_eq!(resolve_ref("http://h/v1/a:act", "/operations/1"), "http://h/operations/1");
+    }
+
+    #[test]
+    fn resolve_ref_passes_an_absolute_url_through_and_resolves_a_relative_one() {
+        assert_eq!(resolve_ref("http://h/restact/v1/a", "http://other/x/y"), "http://other/x/y");
+        assert_eq!(resolve_ref("http://h/restact/v1/a:act", "op/1"), "http://h/restact/v1/op/1");
+    }
+
+    /// A one-connection-per-request stub that records each request target and answers 202 with
+    /// `Location` for a POST and 200 otherwise. Returns its address and the recorded targets.
+    fn stub(location: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { return };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut line = head.lines().next().unwrap_or("").split_whitespace();
+                let method = line.next().unwrap_or("").to_string();
+                let target = line.next().unwrap_or("").to_string();
+                sink.lock().expect("lock").push(target);
+                let reply = if method == "POST" {
+                    format!("HTTP/1.1 202 A\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                };
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    #[test]
+    fn a_base_with_a_path_and_a_trailing_slash_is_requested_without_a_doubled_slash() {
+        let (addr, seen) = stub("/restact/operations/1");
+        let c = Client::new(format!("http://{addr}/restact/"), None);
+        let r = c.send("GET", "/v1/a", &[], None).expect("send");
+        assert_eq!(r.status, 200);
+        assert_eq!(*seen.lock().expect("lock"), vec!["/restact/v1/a".to_string()]);
+    }
+
+    #[test]
+    fn an_async_location_from_a_prefixed_server_is_requested_under_the_prefix_once() {
+        let (addr, seen) = stub("/restact/operations/1");
+        let c = Client::new(format!("http://{addr}/restact"), None);
+        let r = c.send("POST", "/v1/a:act", &[], Some(b"{}")).expect("send");
+        assert_eq!(r.status, 202);
+        let loc = r.location.expect("the stub sent a Location");
+        let r2 = c.send_ref("GET", &loc, "/v1/a:act", &[], None).expect("follow");
+        assert_eq!(r2.status, 200);
+        // The intercept fired (two requests) and the second one carries the prefix exactly once.
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            vec!["/restact/v1/a:act".to_string(), "/restact/operations/1".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolve_ref_follows_the_rfc_3986_examples() {
+        // RFC 3986 section 5.4, against both a root and a prefixed request URL.
+        let table: &[(&str, &str)] = &[
+            ("g:h", "g:h"), ("g", "/b/c/g"), ("./g", "/b/c/g"), ("g/", "/b/c/g/"), ("/g", "/g"),
+            ("//g", "//g"), ("?y", "/b/c/d;p?y"), ("g?y", "/b/c/g?y"), ("#s", "/b/c/d;p?q#s"),
+            ("g#s", "/b/c/g#s"), ("g?y#s", "/b/c/g?y#s"), (";x", "/b/c/;x"), ("g;x", "/b/c/g;x"),
+            ("g;x?y#s", "/b/c/g;x?y#s"), ("", "/b/c/d;p?q"), (".", "/b/c/"), ("./", "/b/c/"),
+            ("..", "/b/"), ("../", "/b/"), ("../g", "/b/g"), ("../..", "/"), ("../../", "/"),
+            ("../../g", "/g"), ("../../../g", "/g"), ("../../../../g", "/g"), ("/./g", "/g"),
+            ("/../g", "/g"), ("g.", "/b/c/g."), (".g", "/b/c/.g"), ("g..", "/b/c/g.."),
+            ("..g", "/b/c/..g"), ("./../g", "/b/g"), ("./g/.", "/b/c/g/"), ("g/./h", "/b/c/g/h"),
+            ("g/../h", "/b/c/h"), ("g;x=1/./y", "/b/c/g;x=1/y"), ("g;x=1/../y", "/b/c/y"),
+            ("g?y/./x", "/b/c/g?y/./x"), ("g?y/../x", "/b/c/g?y/../x"), ("g#s/./x", "/b/c/g#s/./x"),
+            ("g#s/../x", "/b/c/g#s/../x"),
+        ];
+        for prefix in ["", "/restact"] {
+            let req = format!("http://a{prefix}/b/c/d;p?q");
+            for (r, want) in table {
+                let got = resolve_ref(&req, r);
+                let want = if r.starts_with("g:") {
+                    (*want).to_string()
+                } else if want.starts_with("//") {
+                    format!("http:{want}/")
+                } else if r.starts_with('/') {
+                    format!("http://a{want}")
+                } else {
+                    // Three climbs leave the prefix; fewer stay under it.
+                    if r.matches("../").count() >= 3 { continue }
+                    format!("http://a{prefix}{want}")
+                };
+                assert_eq!(got, want, "{r:?} against {req}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_ref_keeps_the_prefix_for_dot_segments_and_query_only_references() {
+        let req = "http://h/restact/v1/a:act?x=1";
+        assert_eq!(resolve_ref(req, "../operations/1"), "http://h/restact/operations/1");
+        assert_eq!(resolve_ref(req, "./g"), "http://h/restact/v1/g");
+        assert_eq!(resolve_ref(req, "?y"), "http://h/restact/v1/a:act?y");
+        assert_eq!(resolve_ref(req, ""), "http://h/restact/v1/a:act?x=1");
+        assert_eq!(resolve_ref(req, "/restact/./g"), "http://h/restact/g");
+        assert_eq!(resolve_ref(req, "g/../h"), "http://h/restact/v1/h");
+    }
+
+    #[test]
+    fn location_id_is_the_last_non_empty_path_segment() {
+        let req = "http://h/restact/v1/conf:run";
+        assert_eq!(location_id(req, "/restact/operations/7/").as_deref(), Some("7"));
+        assert_eq!(location_id(req, "/restact/operations/7?x=1#f").as_deref(), Some("7"));
+        assert_eq!(location_id(req, "http://h/restact/operations/7").as_deref(), Some("7"));
+        assert_eq!(location_id(req, "../operations/7").as_deref(), Some("7"));
+        assert_eq!(location_id(req, "http://h/").as_deref(), None);
+        assert_eq!(location_id(req, "//").as_deref(), None);
+    }
+
+    #[test]
+    fn an_off_origin_reference_carries_no_authorization_header() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let head = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = head.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                *sink.lock().expect("lock") = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let c = Client::new("http://127.0.0.1:1/restact".into(), Some("secret-token".into()));
+        let r = c
+            .send_ref("GET", &format!("http://{addr}/x"), "/v1/a", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
+            .expect("send");
+        assert_eq!(r.status, 200);
+        let head = head.lock().expect("lock");
+        assert!(head.starts_with("get /x "), "{head}");
+        assert!(!head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"), "{head}");
+        assert!(head.contains("x-keep: 1"), "{head}");
+    }
+
+    /// A server that reads only the request head, answers `status` with `Connection: close` and closes
+    /// while the client is still writing a body it never reads (RFC 9112 allows this early final response).
+    /// Closing with unread data makes the kernel reset the connection, the hardest interleaving for a
+    /// client that must still read the answer.
+    fn early_responder(status_line: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = s.write_all(status_line.as_bytes());
+                    // Dropping the stream closes it with the body still unread.
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    const BIG_BODY: usize = 32 * 1024 * 1024;
+    const REFUSED: &str = "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-type: application/problem+json\r\ncontent-length: 28\r\n\r\n{\"restact_code\":\"too-large\"}";
+
+    #[test]
+    fn an_early_final_response_is_read_when_the_body_write_fails() {
+        let base = early_responder(REFUSED);
+        let body = vec![b'x'; BIG_BODY];
+        for round in 0..5 {
+            let c = Client::new(base.clone(), None);
+            let r = c.send("POST", "/v1/modules", &[("content-type", "application/octet-stream")], Some(&body));
+            let r = r.unwrap_or_else(|e| panic!("round {round}: the 413 on the wire went unread: {e}"));
+            assert_eq!(r.status, 413, "round {round}");
+            assert!(r.body.contains("too-large") && r.body.ends_with('}'), "round {round}: {}", r.body);
+        }
+    }
+
+    /// An early response whose body has no length and no chunking ends at connection close.
+    const REFUSED_BY_CLOSE: &str =
+        "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-type: application/problem+json\r\n\r\n{\"restact_code\":\"too-large\"}";
+
+    #[test]
+    fn an_early_response_ended_by_close_is_read_whole() {
+        let base = early_responder(REFUSED_BY_CLOSE);
+        let body = vec![b'x'; BIG_BODY];
+        for round in 0..5 {
+            let c = Client::new(base.clone(), None);
+            let r = c.send("POST", "/v1/modules", &[], Some(&body)).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert_eq!(r.status, 413, "round {round}");
+            assert_eq!(r.body, "{\"restact_code\":\"too-large\"}", "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_body_write_failure_with_no_response_is_a_transport_error_not_a_hang() {
+        let base = early_responder("");
+        let body = vec![b'x'; BIG_BODY];
+        let start = std::time::Instant::now();
+        let c = Client::new(base, None);
+        let e = match c.send("POST", "/v1/modules", &[], Some(&body)) {
+            Ok(r) => panic!("no response was sent, got {}", r.status),
+            Err(e) => e,
+        };
+        assert!(e.starts_with("transport"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{e}");
     }
 }

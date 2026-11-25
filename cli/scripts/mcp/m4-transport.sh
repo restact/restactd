@@ -23,8 +23,8 @@ test_host_kill_port
 test_host_preflight
 
 HTTP_PORT="${HTTP_PORT:-18080}"
-WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
-RIVAL_JWT=$(mint '{"sub":"rival","exp":9999999999}')
+WIZ_JWT=$(mint_sub wiz)
+RIVAL_JWT=$(mint_sub rival)
 
 # --- second REST:ACT host (round 4 needs two hosts alive at once; lib.sh's start_host/stop_host
 # assume a single $BASE, so this is suite-local rather than a change to lib.sh's existing
@@ -44,7 +44,7 @@ start_host2() {
     echo "stale host2 already answering $BASE2/healthz before start_host2"
     return 1
   fi
-  DATA_DIR2=$(mktemp -d)
+  DATA_DIR2=$(mktemp -d "${TMPDIR:-/tmp}/m4-transport.XXXXXX")
   env \
     RESTACT_DATA_DIR="$DATA_DIR2" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER_WASM" \
@@ -108,7 +108,7 @@ HDRS=""
 http_post() {
   local url="$1" data="$2" bearer="${3:-}" sid="${4:-}"
   local hdrfile
-  hdrfile=$(mktemp)
+  hdrfile=$(mktemp "${TMPDIR:-/tmp}/m4-transport.XXXXXX")
   local args=(-sS -D "$hdrfile" -X POST "$url" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
@@ -192,7 +192,7 @@ start_http_bridge() {
   local port="$1"
   shift
   test_host_kill_port "$port" 'restact'   # exact comm: never restactd; a stale bridge would satisfy wait_http_listening
-  BRIDGE_LOG=$(mktemp)
+  BRIDGE_LOG=$(mktemp "${TMPDIR:-/tmp}/m4-transport.XXXXXX")
   env RESTACT_MCP_LISTEN="127.0.0.1:$port" "$@" "$VBIN" mcp >"$BRIDGE_LOG" 2>&1 &
   BRIDGE_PID=$!
   if wait_http_listening "127.0.0.1:$port"; then
@@ -335,7 +335,7 @@ run_http_auth_round() {
   deploy_js "demo:secret" function "" "$WIZ_JWT" "$secret_js"
   if [ "$RC" = 201 ]; then ok "seed demo:secret as wiz (201)"; else bad "seed demo:secret as wiz ($RC): $BODY"; fi
 
-  req PUT "$BASE/v1/demo:secret/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/v1/demo:secret/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then
     ok "restrict demo:secret execute to sub:wiz ($RC)"
   else
@@ -368,25 +368,37 @@ run_http_auth_round() {
     bad "tools/call demo__secret with wiz bearer ($BODY)"
   fi
 
+  # ADR-0139: the host lists a verb only to a caller who may read or invoke it, so the anonymous and
+  # rival callers have no demo__secret tool. The denial cells below call invoke_verb with the route,
+  # which reaches the host's own execute gate (401 for anonymous, 403 for an authenticated
+  # non-matching identity) instead of an "unknown tool" error from the bridge.
   # -- assert 6: no header -> anonymous fallback, NOT an env bearer that was never set --
-  http_post "$url" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"demo__secret","arguments":{}}}' "" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '401|unauthorized'; then
-    ok "tools/call demo__secret WITHOUT Authorization: tool error carrying 401 (anonymous fallback, no env-bearer leakage)"
+    ok "invoke_verb demo:secret WITHOUT Authorization: tool error carrying 401 (anonymous fallback, no env-bearer leakage)"
   else
-    bad "tools/call demo__secret without bearer should be denied 401 ($BODY)"
+    bad "invoke_verb demo:secret without bearer should be denied 401 ($BODY)"
   fi
 
   # -- assert 7 (recommended by the brief): a DIFFERENT identity's bearer on the SAME session,
   # denied distinctly (403, authenticated-but-non-matching per ADR-0017 — same convention
   # m0-bridge.sh's auth round comment cites) — proves auth really is resolved per REQUEST, not
   # bound to the session the way Mcp-Session-Id might naively suggest.
-  http_post "$url" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"demo__secret","arguments":{}}}' "$RIVAL_JWT" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "$RIVAL_JWT" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '403|forbidden'; then
-    ok "tools/call demo__secret WITH a different identity (rival) on the SAME session: denied per-request (403) — proves per-request auth, not session-bound"
+    ok "invoke_verb demo:secret WITH a different identity (rival) on the SAME session: denied per-request (403) — proves per-request auth, not session-bound"
   else
-    bad "tools/call demo__secret with rival bearer should be 403 ($BODY)"
+    bad "invoke_verb demo:secret with rival bearer should be 403 ($BODY)"
+  fi
+
+  # -- assert 7a: a non-viewer's tools/list omits the tool (ADR-0139), while the owner's lists it.
+  http_post "$url" '{"jsonrpc":"2.0","id":30,"method":"tools/list","params":{}}' "$RIVAL_JWT" "$HTTP_SID"
+  if is_2xx && printf '%s' "$(http_json)" | jq -e '[.result.tools[].name] | index("demo__secret") == null' >/dev/null 2>&1; then
+    ok "tools/list WITH the rival bearer omits demo__secret (a non-viewer is not listed the verb)"
+  else
+    bad "tools/list with rival bearer should omit demo__secret ($BODY)"
   fi
 
   # -- assert 7b/7c: header OVERRIDES a CONFIGURED env bearer, not just "fills in when env is
@@ -400,7 +412,7 @@ run_http_auth_round() {
   # Authorization genuinely overrides the configured env bearer, mirroring the bearer resolution
   # order in DESIGN.md (header, step 1, beats RESTACT_MCP_BEARER, step 3).
   stop_http_bridge
-  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$RIVAL_JWT"; then
+  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$RIVAL_JWT" RESTACT_MCP_ALLOW_SHARED_LISTENER=1; then
     bad "HTTP bridge (configured env bearer=rival) failed to start on 127.0.0.1:$HTTP_PORT (override-precedence asserts skipped)"
     stop_http_bridge
     stop_host
@@ -425,12 +437,12 @@ run_http_auth_round() {
   # -- assert 7c (pairs with 7b; the inverse drops out naturally with the bridge already up on
   # this env): no header -> the CONFIGURED env bearer (rival) is actually used, and denied,
   # confirming the env fallback is live rather than silently ignored in both directions.
-  http_post "$url" '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"demo__secret","arguments":{}}}' "" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '403|forbidden'; then
-    ok "tools/call demo__secret WITHOUT Authorization header: configured env bearer (rival) is used and denied (403) — confirms env fallback is live, not inert"
+    ok "invoke_verb demo:secret WITHOUT Authorization header: configured env bearer (rival) is used and denied (403) — confirms env fallback is live, not inert"
   else
-    bad "tools/call demo__secret without header should fall back to configured rival env bearer and be denied 403 ($BODY)"
+    bad "invoke_verb demo:secret without header should fall back to configured rival env bearer and be denied 403 ($BODY)"
   fi
 
   stop_http_bridge
@@ -459,10 +471,10 @@ run_multihost_anonymous_round() {
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host B (201)"; else bad "seed mh:thing host B ($RC): $BODY"; fi
 
   req PUT "$BASE/v1/data/alphaObj" '{"marker":"alpha-data"}'
-  if [ "$RC" = 204 ]; then ok "seed data/alphaObj on host A (204)"; else bad "seed data/alphaObj host A ($RC): $BODY"; fi
+  if [ "$RC" = 201 ]; then ok "seed data/alphaObj on host A (201)"; else bad "seed data/alphaObj host A ($RC): $BODY"; fi
 
   req PUT "$BASE2/v1/data/betaObj" '{"marker":"beta-data"}'
-  if [ "$RC" = 204 ]; then ok "seed data/betaObj on host B (204)"; else bad "seed data/betaObj host B ($RC): $BODY"; fi
+  if [ "$RC" = 201 ]; then ok "seed data/betaObj on host B (201)"; else bad "seed data/betaObj host B ($RC): $BODY"; fi
 
   mcp_start RESTACT_MCP_HOSTS="alpha=$BASE,beta=$BASE2"
 
@@ -559,12 +571,12 @@ run_multihost_bearer_round() {
   is_2xx || bad "create mh object on host B as wiz ($RC): $BODY"
   deploy_js "mh:thing" function "" "$WIZ_JWT" "$mh_a_js"
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host A as wiz (201)"; else bad "seed mh:thing host A as wiz ($RC): $BODY"; fi
-  req PUT "$BASE/v1/mh:thing/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/v1/mh:thing/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then ok "restrict mh:thing execute to sub:wiz on host A ($RC)"; else bad "PUT mh:thing/policy host A ($RC): $BODY"; fi
 
   deploy_js_at "$BASE2" "mh:thing" function "" "$WIZ_JWT" "$mh_b_js"
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host B as wiz (201)"; else bad "seed mh:thing host B as wiz ($RC): $BODY"; fi
-  req PUT "$BASE2/v1/mh:thing/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE2/v1/mh:thing/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then ok "restrict mh:thing execute to sub:wiz on host B ($RC)"; else bad "PUT mh:thing/policy host B ($RC): $BODY"; fi
 
   # No global RESTACT_MCP_BEARER: only alpha gets an env bearer, via the per-host override.
@@ -579,16 +591,100 @@ run_multihost_bearer_round() {
   fi
 
   # -- assert 12b: the alpha-only override does NOT leak to beta (no global RESTACT_MCP_BEARER) --
-  mcp_req tools/call '{"name":"beta--mh__thing","arguments":{}}'
+  # ADR-0139: anonymous has no beta--mh__thing tool (the host lists a verb only to a caller who may
+  # read or invoke it), so the denial is read off invoke_verb with the route, which reaches the
+  # host's own execute gate.
+  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"mh:thing","host":"beta"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then
-    ok "beta--mh__thing denied anonymous: RESTACT_MCP_BEARER_ALPHA does not leak to host beta"
+    ok "invoke_verb mh:thing on beta denied anonymous: RESTACT_MCP_BEARER_ALPHA does not leak to host beta"
   else
-    bad "beta--mh__thing should be denied anonymous ($BODY)"
+    bad "invoke_verb mh:thing on beta should be denied anonymous ($BODY)"
   fi
 
   mcp_stop
   stop_host2
+  stop_host
+}
+
+# =================================================================================================
+# Round 5 — one HTTP bridge, two callers: each caller's tools/list is computed for its own bearer
+# (ADR-0139 D6). alice and bob each own a verb that only they may read or invoke. Concurrent
+# tools/list calls as each of them, on one bridge, never return the other's private tool.
+# =================================================================================================
+
+run_http_catalog_round() {
+  say "M4 — HTTP per-caller catalog (JWT host): concurrent tools/list as alice and bob never cross"
+
+  local alice_jwt bob_jwt
+  alice_jwt=$(mint_sub alice)
+  bob_jwt=$(mint_sub bob)
+
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+
+  # Strict object binding is the default on a host that signs tokens: each owner creates the
+  # object first. A verb uploaded through POST /v1/modules is born owner-only for read and execute.
+  local who jwt
+  for who in alice bob; do
+    jwt="$alice_jwt"; [ "$who" = bob ] && jwt="$bob_jwt"
+    req PUT "$BASE/v1/cat$who" '{"s":"anchor"}' "$jwt"
+    is_2xx || bad "create cat$who object as $who ($RC): $BODY"
+    deploy_js "cat$who:priv" function "" "$jwt" 'function invoke() { return { ok: true }; }'
+    if [ "$RC" = 201 ]; then ok "seed cat$who:priv as $who (201, born owner-only)"; else bad "seed cat$who:priv as $who ($RC): $BODY"; fi
+  done
+
+  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE"; then
+    bad "HTTP bridge failed to start on 127.0.0.1:$HTTP_PORT (round 5 skipped)"
+    stop_http_bridge
+    stop_host
+    return
+  fi
+
+  local url="http://127.0.0.1:$HTTP_PORT/mcp"
+  # One session per request (six per caller), initialised first and then all listed at once, so a
+  # catalog cached for one caller and served to the other shows up as a crossed name.
+  local sids_a=() sids_b=() i
+  for i in 1 2 3 4 5 6; do
+    if ! http_mcp_init "$url" "$alice_jwt"; then bad "alice handshake $i failed (RC=$INIT_RC): $INIT_BODY"; stop_http_bridge; stop_host; return; fi
+    sids_a+=("$HTTP_SID")
+    if ! http_mcp_init "$url" "$bob_jwt"; then bad "bob handshake $i failed (RC=$INIT_RC): $INIT_BODY"; stop_http_bridge; stop_host; return; fi
+    sids_b+=("$HTTP_SID")
+  done
+
+  local out; out=$(mktemp -d "${TMPDIR:-/tmp}/m4-transport.XXXXXX")
+  local list='{"jsonrpc":"2.0","id":9,"method":"tools/list"}' pids=()
+  for i in 1 2 3 4 5 6; do
+    ( curl -sS -X POST "$url" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+        -H "Authorization: Bearer $alice_jwt" -H "mcp-session-id: ${sids_a[$((i - 1))]}" --data-binary "$list" >"$out/a$i" 2>&1 ) &
+    pids+=($!)
+    ( curl -sS -X POST "$url" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+        -H "Authorization: Bearer $bob_jwt" -H "mcp-session-id: ${sids_b[$((i - 1))]}" --data-binary "$list" >"$out/b$i" 2>&1 ) &
+    pids+=($!)
+  done
+  wait "${pids[@]}"   # only the curls: a bare wait would also wait on the host and the bridge
+
+  local sample='' names a_has_own=0 a_sees_bob=0 b_has_own=0 b_sees_alice=0 empty=0
+  for i in 1 2 3 4 5 6; do
+    names=$(http_json "$(cat "$out/a$i")" | jq -r '.result.tools[]?.name' 2>/dev/null)
+    [ -z "$names" ] && { empty=$((empty + 1)); sample=$(head -c 300 "$out/a$i"); }
+    printf '%s\n' "$names" | grep -qx 'catalice__priv' && a_has_own=$((a_has_own + 1))
+    printf '%s\n' "$names" | grep -qx 'catbob__priv' && a_sees_bob=$((a_sees_bob + 1))
+    names=$(http_json "$(cat "$out/b$i")" | jq -r '.result.tools[]?.name' 2>/dev/null)
+    [ -z "$names" ] && empty=$((empty + 1))
+    printf '%s\n' "$names" | grep -qx 'catbob__priv' && b_has_own=$((b_has_own + 1))
+    printf '%s\n' "$names" | grep -qx 'catalice__priv' && b_sees_alice=$((b_sees_alice + 1))
+  done
+  rm -rf "$out"
+
+  # Vacuity guards: every list answered, and each caller sees its own verb, so an empty or
+  # failed response cannot make the negative asserts pass.
+  if [ "$empty" -eq 0 ]; then ok "all 12 concurrent tools/list calls returned tools"; else bad "$empty of 12 tools/list calls returned no tools (sample: $sample)"; fi
+  if [ "$a_has_own" -eq 6 ]; then ok "alice's tools/list includes catalice__priv (6/6)"; else bad "alice's tools/list included catalice__priv in $a_has_own of 6"; fi
+  if [ "$b_has_own" -eq 6 ]; then ok "bob's tools/list includes catbob__priv (6/6)"; else bad "bob's tools/list included catbob__priv in $b_has_own of 6"; fi
+  if [ "$b_sees_alice" -eq 0 ]; then ok "bob's tools/list never returns alice's private tool"; else bad "bob's tools/list returned catalice__priv in $b_sees_alice of 6"; fi
+  if [ "$a_sees_bob" -eq 0 ]; then ok "alice's tools/list never returns bob's private tool"; else bad "alice's tools/list returned catbob__priv in $a_sees_bob of 6"; fi
+
+  stop_http_bridge
   stop_host
 }
 
@@ -597,5 +693,6 @@ run_http_basic_round
 run_http_auth_round
 run_multihost_anonymous_round
 run_multihost_bearer_round
+run_http_catalog_round
 
 summary

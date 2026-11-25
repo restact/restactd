@@ -18,13 +18,13 @@ Any language that compiles to a WASI 0.2 component can write a verb. Rust is the
 
 A JavaScript verb defines `function invoke(input)`. The host stores the source and, on each request, passes it with the request input to one trusted QuickJS runner component. Nothing is compiled per upload, so the host has no compiler to attack.
 
-The runner exposes the host capabilities as globals: `log`, `compose`, `publish`, `obj` (`get`, `set`, `getAt`, `setAt`, `setAtIf`, `query`, `path`, `shape`, `shapeAt`), `llm` and `caller` (`subject`, `isAnonymous`, `roles`, `scopes`, `groups`, `claim`). The runner caps its heap at 24 MiB and its stack at 512 KiB, below the host limits. A script that recurses without end overflows the stack and the request fails with `500` and `restact_code: trap`; the host is unaffected. A source that does not parse is rejected at upload with `422`. See [Write verbs in JavaScript](../guides/javascript.md).
+The runner exposes the host capabilities as globals: `log`, `compose`, `publish`, `obj` (`get`, `getBytes`, `getBytesAt`, `set`, `getAt`, `setAt`, `setAtIf`, `remove`, `removeAt`, `query`, `path`, `shape`, `shapeAt`, `setSubject`, `setSubjectAt`; on a pairwise host the two store the caller's real subject only with the caller's consent, see [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller)), `llm` (`complete`) and `caller` (`subject`, `isAnonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`, `subjectKind`). The runner caps its heap at 24 MiB and its stack at 192 KiB, below the host limits, and declares a 160 MiB linear-memory maximum. A script that recurses without end, or allocates past the heap, exhausts memory and the request fails with `507` and `restact_code: memory-limit`; the host is unaffected. A source that does not parse is rejected at upload with `422`. See [Write verbs in JavaScript](../guides/javascript.md).
 
 ## Python
 
 A Python verb defines `def invoke(input)`. It is interpreted by monty, a Python interpreter written in Rust, embedded in a runner component. monty implements a subset of the language, and the runner narrows it further:
 
-- `log`, `compose` and `publish` are functions. `obj`, `llm` and `caller` are host-provided objects in snake_case: `obj.get`, `get_bytes`, `get_bytes_at`, `set`, `get_at`, `set_at`, `shape`, `shape_at`, `set_at_if`, `path`, `query`, `llm.complete` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`. `obj.query` takes keyword arguments and returns a page object, with the same fields as the JavaScript page in snake_case.
+- `log`, `compose` and `publish` are functions. `obj`, `llm` and `caller` are host-provided objects in snake_case: `obj.get`, `get_bytes`, `get_bytes_at`, `set`, `get_at`, `set_at`, `remove`, `remove_at`, `shape`, `shape_at`, `set_at_if`, `path`, `query`, `set_subject`, `set_subject_at`, `llm.complete` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`, `subject_kind`. `obj.query` takes keyword arguments and returns a page object, with the same fields as the JavaScript page in snake_case.
 - Input is a `str`. Return a string, or a dict or list that is serialised as JSON; `None` gives an empty body.
 
 What runs, checked against the pinned runner:
@@ -35,7 +35,7 @@ What runs, checked against the pinned runner:
 - Imports: `json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime` values and `random` after an explicit `random.seed(n)`, `hashlib` (digests, not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path` work. The clock and sleep (`time.time`, `time.sleep`, `datetime.datetime.now`), unseeded `random`, `open`, directory listing, `os.path` existence and stat checks, path resolution (`os.path.realpath`) and environment reads fail with `script-error: unsupported operation (os/filesystem)`. Other modules, for example `socket` and `subprocess`, fail with a catchable `ModuleNotFoundError`. There are no third-party packages.
 - `eval()` and `exec()` run inside the same sandbox, with the script's own names and limits. Never pass caller input to them: the code would run with the verb's authority, including `runs_as=owner`.
 - Exceptions: you can catch builtin exceptions, including `RecursionError`. An uncaught one returns `422 script-error` with the traceback.
-- Limits: recursion is capped at 1000 frames and the heap at 24 MiB. Exceeding the heap raises `MemoryError`.
+- Limits: recursion is capped at 1000 frames and the heap at 24 MiB. Exceeding the heap raises `MemoryError`, which an uncaught script returns as `422 script-error`; a verb deployed with a lower `mem_mb` gets `507` first.
 
 A source that does not parse is rejected at upload with `422`. See [Write verbs in Python](../guides/python.md).
 

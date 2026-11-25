@@ -25,7 +25,7 @@ body:
     id: standard
     attributes:
       label: Does it change the protocol?
-      description: A change to the wire format or a registry is a pull request to restact-specs first.
+      description: A change to the wire format or a registry is a pull request to the specification repository (stackumi/restact) first.
       options:
         - No, host or tooling only
         - Yes, or I am not sure

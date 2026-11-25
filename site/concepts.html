@@ -107,7 +107,7 @@ POST /v1/counters/99:increment   → {"count": 1}   <span class="c"># independen
       <div class="grid">
         <div class="card">
           <h3>Wall-clock</h3>
-          <p>Exceed the time budget → <code class="inline">408</code>. Enforced by interrupt, not
+          <p>Exceed the time budget → <code class="inline">504</code>. Enforced by interrupt, not
             cooperation.</p>
         </div>
         <div class="card">
@@ -190,7 +190,7 @@ def invoke(input):
       <p class="section-lede" style="margin-top:6px;">The runner exposes the same host capabilities a
         wasm verb gets as JS globals (<code class="inline">log</code>,
         <code class="inline">compose</code>, <code class="inline">obj.get</code>/<code class="inline">set</code>/<code class="inline">getAt</code>,
-        and <code class="inline">caller.subject()</code> for the ambient caller identity),
+        and <code class="inline">caller.subject()</code> for the ambient, pairwise-by-default caller identity),
         so a JS verb has the same behaviors, gating and limits, no compiler runs on the server.</p>
       <p class="section-lede" style="margin-top:6px;">The object state those
         <code class="inline">obj</code> calls touch is per-object and private by default. An optional
@@ -200,14 +200,14 @@ def invoke(input):
         sensitive state is opt-in, never accidental (<a href="uses/code-on-view.html">example</a>).</p>
       <div class="cta" style="margin-top:18px;">
         <a class="btn primary" href="playground.html">Try it →</a>
-        <a class="btn ghost" href="https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md">Read the draft</a>
+        <a class="btn ghost" href="https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md">Read the draft</a>
       </div>
     </div>
   </section>
 
   <footer>
     <div class="wrap">
-      in the repo&nbsp;→ <a href="https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md">spec (stackumi/restact-specs)</a> ·
+      in the repo&nbsp;→ <a href="https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md">spec (stackumi/restact)</a> ·
       <a href="../wit/">WIT contract</a> ·
       <a href="why.html">why</a> ·
       <a href="demos.html">demos</a>

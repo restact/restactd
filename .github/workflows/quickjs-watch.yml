@@ -14,10 +14,21 @@ permissions:
 jobs:
   watch:
     name: vendored quickjs-ng vs upstream advisories
-    runs-on: arc-light
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
+      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
+      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
+      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
+      # public repository (docs/development.md, Pull requests). Fails closed.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
       - name: compare
         env:

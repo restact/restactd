@@ -21,6 +21,7 @@ mod problem;
 mod registrations;
 mod resources;
 mod route;
+mod strict_json;
 mod target;
 mod tools;
 mod transport;
@@ -103,7 +104,10 @@ fn check_plaintext_targets(
 }
 
 async fn serve(config: config::Config) -> anyhow::Result<()> {
-
+    // Which token each host gets, never its value, before any discovery sends it.
+    for h in &config.hosts {
+        eprintln!("restact mcp: host '{}' token source: {}", h.name, h.token_source.label());
+    }
     let mut hosts = Vec::with_capacity(config.hosts.len());
     let mut host_names = Vec::with_capacity(config.hosts.len());
     for host_config in &config.hosts {
@@ -244,6 +248,14 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                     "restact mcp: warning: serving MCP off loopback ({addr}) because {} is set; \
                      the bridge has no authentication of its own",
                     config::ALLOW_NONLOOPBACK_VAR
+                );
+            }
+            if !config.shared_listener.is_empty() {
+                eprintln!(
+                    "restact mcp: warning: this listener shares {} with every local user and \
+                     process because {} is set",
+                    config.shared_listener.join(", "),
+                    config::ALLOW_SHARED_LISTENER_VAR
                 );
             }
             eprintln!("restact mcp: serving MCP over Streamable HTTP at http://{addr}/mcp");

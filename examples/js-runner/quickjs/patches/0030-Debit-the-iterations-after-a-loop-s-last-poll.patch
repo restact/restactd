@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sat, 21 Nov 2026 10:20:00 -0600
+Subject: [PATCH] Debit the iterations after a loop's last poll
+
+Three loops polled once every 32 iterations and kept nothing for the 1 to
+31 iterations after the last poll, so a loop of calls that each ended just
+short of one chunk never reached the counter: spreading a 31 or 32 element
+array ran 110M fuel between two reads, Array.from of a 31 element
+array-like 88M, and a global replace of 31 matches 11.2M.
+
+Each now debits JS_POLL_TAIL(iterations) units of its own weight after the
+loop, as the release loop of a replace already did, without a poll: the
+counter goes down and the next poll that is reached fires the handler. The
+spread of a fast array in js_append_enumerate takes the collect weight,
+Array.from of an array-like the virtual-step weight, and the output loop of
+a global replace the replace weight.
+
+The tail is 1 to 32 iterations at a weight of at most 8 units, so it is at
+most 256 units and an int; the counter is allowed to go below zero, and
+the next poll resets it. It is one add. No result changes.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 49298aa..d005436 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -18079,6 +18079,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
+                                              js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
+                 goto exception;
+         }
++        js_interrupt_debit_small(ctx, JS_POLL_TAIL(count32) * JS_POLL_COLLECT_UNITS); /* since the last poll */
+     } else {
+     general_case:
+         for (;;) {
+@@ -43899,6 +43900,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
+                                             JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                 goto exception;
+         }
++        js_interrupt_debit_small(ctx, JS_POLL_TAIL(k) * JS_POLL_VIRTUAL_STEP_UNITS); /* since the last poll */
+     }
+     if (JS_SetProperty(ctx, r, JS_ATOM_length, js_uint32(k)) < 0)
+         goto exception;
+@@ -52151,6 +52153,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
+         }
+     }
++    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_REPLACE_UNITS); /* since the last poll */
+     /* the results live until the output is built, as unpatched; each is released at 4 units plus 1 per capture beyond the match,
+        read from the array's count, for a result only the output holds (a custom exec may return one array many times) */
+     for(release = 0; results->len > 0; ) {
+-- 
+2.56.0
+

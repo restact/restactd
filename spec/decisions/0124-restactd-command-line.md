@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0124 — The restactd command line (restact#478, restact#505)
 
-Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. Accepted 2026-10-27.
+Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
 D1 to D3 describe the binary as built for restact#478, except the parts they mark as not built yet.
 Driven by restact#478, restact#505 and restact#392.
 [ADR-0125](0125-data-directory-lock-checkpoint-restore.md) holds the `checkpoint` and `restore`
@@ -60,7 +60,7 @@ calls `try_parse_from` and prints the rendered help, version or usage error at i
 `eprint!` sites, so the ADR-0100 print allowlist sees every one. A command writes only its result to
 stdout and its diagnostics to stderr, and each new print site joins the allowlist.
 
-The ancestry audit (amends ADR-0118 D11; Chris, 2026-10-20) is `restactd audit ancestry`. Its
+The ancestry audit (amends ADR-0118 D11) is `restactd audit ancestry`. Its
 semantics are D11's: it starts no listener, prints `ancestry-audit:` lines, and exits 0 with no
 findings, 3 with findings and 1 when it cannot complete; a usage error is 2. A serving host's
 one-line hint names the command. It is built with ADR-0118 step 1d.
@@ -147,7 +147,7 @@ The commit comes from the first of these that answers:
    `.git/index`, and no git failure fails the build.
 4. `unknown`.
 
-Build-time variables start with `RESTACT_` (Chris, 2026-10-20): `RESTACT_BUILD_COMMIT`,
+Build-time variables start with `RESTACT_`: `RESTACT_BUILD_COMMIT`,
 `RESTACT_RELEASE_VERSION`, and the runner pins `RESTACT_BUILD_JS_RUNNER_SHA` and
 `RESTACT_BUILD_PY_RUNNER_SHA` (64 lowercase hex each, both or neither, else the build fails; not
 built yet). `docs/configuration.md` lists them under "Build-time variables", and the server never
@@ -159,10 +159,10 @@ The Docker build context has no `.git` (`.dockerignore`), so the `Dockerfile` ta
 Image CI passes the version on tag builds and fails when `--version` reports `commit=unknown` or a
 version other than the tag's.
 
-Reading git in every profile means each commit or checkout recompiles the `restactd` package. Chris
-chose that so a source build names its commit; a fixed `RESTACT_BUILD_COMMIT` turns the git path
-off. The script runs git only inside the repository being compiled, whose source already runs code
-at build time, so git configuration there grants nothing new.
+Reading git in every profile means each commit or checkout recompiles the `restactd` package. That
+is the price of a source build that names its commit; a fixed `RESTACT_BUILD_COMMIT` turns the git
+path off. The script runs git only inside the repository being compiled, whose source already runs
+code at build time, so git configuration there grants nothing new.
 
 ### D4. healthcheck and token mint
 

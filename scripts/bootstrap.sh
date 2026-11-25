@@ -10,16 +10,21 @@ set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # The cargo-component version is read from the "Install cargo-component (pinned)" step of ci.yml; check-toolchain-pin.sh
-# enforces that the Dockerfile and every ci.yml install carry the same version.
-# `bootstrap.sh --print-ci-pins` prints it, so scripts/ci/test-bootstrap.sh checks the same extraction
-# this script uses. RESTACT_BOOTSTRAP_CI_YML points the read at another file (the test's mutation copies).
+# enforces that the Dockerfile and every ci.yml install carry the same version. The wasm-tools version is
+# read from mise.toml. `bootstrap.sh --print-ci-pins` prints both, so scripts/ci/test-bootstrap.sh checks the
+# same extraction this script uses. RESTACT_BOOTSTRAP_CI_YML and RESTACT_BOOTSTRAP_MISE point the reads at
+# other files (the test's mutation copies).
 ci_cargo_component_pin() {
-  sed -n 's/^ *tool: cargo-component@\([0-9.]*\).*/\1/p' "${RESTACT_BOOTSTRAP_CI_YML:-.github/workflows/ci.yml}" | head -n 1
+  sed -n 's/^ *tool: cargo-component@\([0-9]*\.[0-9]*\.[0-9]*\)[[:space:]]*$/\1/p' "${RESTACT_BOOTSTRAP_CI_YML:-.github/workflows/ci.yml}" | head -n 1
+}
+mise_wasm_tools_pin() {
+  sed -n 's/^wasm-tools = "\([0-9]*\.[0-9]*\.[0-9]*\)"[[:space:]]*$/\1/p' "${RESTACT_BOOTSTRAP_MISE:-mise.toml}" | head -n 1
 }
 if [ "${1:-}" = "--print-ci-pins" ]; then
-  pin=$(ci_cargo_component_pin)
-  echo "cargo-component=$pin"
-  [ -n "$pin" ]
+  cc=$(ci_cargo_component_pin || true); wt=$(mise_wasm_tools_pin || true)
+  echo "cargo-component=$cc"
+  echo "wasm-tools=$wt"
+  [ -n "$cc" ] && [ -n "$wt" ]
   exit
 fi
 
@@ -41,30 +46,39 @@ cargo --version
 rustc --version
 
 # ---------------------------------------------------------------------------
-# WebAssembly component tooling
-#   - wasm-tools      : validate / inspect / compose components
-#   - cargo-component : build Rust -> WASI 0.2 components
-#   - wac             : declarative component composition
-#   - wkg             : fetch/publish WIT packages & components to OCI registries
+# WebAssembly component tooling, each at one pinned version, installed with --locked
+#   - cargo-component : build Rust -> WASI 0.2 components (pinned in ci.yml, below)
+#   - wasm-tools      : validate / inspect components; `make sdk-abi-check` diffs its output
+#                       against committed goldens (pinned in mise.toml)
 # Prefer prebuilt binaries (cargo-binstall) to avoid long source builds.
 # ---------------------------------------------------------------------------
 say "WASM component tooling"
 if ! command -v cargo-binstall >/dev/null 2>&1; then
   echo "    (tip: install cargo-binstall for fast prebuilt installs)"
 fi
-# install_tool BINARY [CRATE]: the crate defaults to the binary's name.
-install_tool() {
-  local bin="$1" crate="${2:-$1}"
-  if command -v "$bin" >/dev/null 2>&1; then echo "    $bin: present"; return; fi
-  if command -v cargo-binstall >/dev/null 2>&1; then
-    cargo binstall -y "$crate"
+# install_pinned BINARY VERSION: present at that version, else installed at it. A different version
+# earlier on PATH than ~/.cargo/bin still wins after the install, so that case is reported.
+on_path_version() { command -v "$1" >/dev/null 2>&1 && "$1" --version | awk '{print $2}'; }
+install_pinned() {
+  local bin="$1" ver="$2"
+  if [ "$(on_path_version "$bin")" = "$ver" ]; then
+    echo "    $bin: present ($ver)"
+    return
+  elif command -v cargo-binstall >/dev/null 2>&1; then
+    cargo binstall -y --locked "$bin@$ver"
   else
-    cargo install "$crate"
+    cargo install --locked --version "$ver" "$bin"
+  fi
+  if [ "$(on_path_version "$bin")" != "$ver" ]; then
+    echo "    $bin: installed $ver, but $(command -v "$bin" || echo "nothing on PATH") reports '$(on_path_version "$bin")'; put ~/.cargo/bin first on PATH"
   fi
 }
-install_tool wasm-tools
-install_tool wac wac-cli
-install_tool wkg
+WASM_TOOLS_VERSION="$(mise_wasm_tools_pin)"
+if [ -z "$WASM_TOOLS_VERSION" ]; then
+  echo "could not read the wasm-tools pin from mise.toml" >&2
+  exit 1
+fi
+install_pinned wasm-tools "$WASM_TOOLS_VERSION"
 
 # cargo-component is pinned to the version CI uses (the "Install cargo-component" step in
 # .github/workflows/ci.yml): `make check-bindings` diffs its output against committed files.
@@ -73,39 +87,33 @@ if [ -z "$CARGO_COMPONENT_VERSION" ]; then
   echo "could not read the cargo-component pin from .github/workflows/ci.yml" >&2
   exit 1
 fi
-if command -v cargo-component >/dev/null 2>&1 \
-   && [ "$(cargo-component --version | awk '{print $2}')" = "$CARGO_COMPONENT_VERSION" ]; then
-  echo "    cargo-component: present ($CARGO_COMPONENT_VERSION)"
-elif command -v cargo-binstall >/dev/null 2>&1; then
-  cargo binstall -y --locked "cargo-component@$CARGO_COMPONENT_VERSION"
-else
-  cargo install --locked --version "$CARGO_COMPONENT_VERSION" cargo-component
-fi
+install_pinned cargo-component "$CARGO_COMPONENT_VERSION"
 
 # ---------------------------------------------------------------------------
 # Gate tools, all pinned in mise.toml: gitleaks (the pre-commit scan and `make secrets-scan`),
-# cargo-deny (`make deny`), the shellcheck linter (`make plugins-check`) and node (`make js-test`,
-# scripts/oidc-test.sh). Python's PyYAML and jsonschema serve `make openapi-validate` and
+# cargo-deny (`make deny`), cargo-nextest (`make host-tests`), the shellcheck linter (`make plugins-check`), node (`make js-test`,
+# scripts/oidc-test.sh), actionlint + zizmor (`make workflow-lint`) and cargo-about (`make notices`). Python's PyYAML and jsonschema serve `make openapi-validate` and
 # `make plugins-check`.
 # ---------------------------------------------------------------------------
-say "Gate tools (gitleaks, cargo-deny, shellcheck, node)"
+say "Gate tools (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, cargo-about)"
 if command -v mise >/dev/null 2>&1; then
   mise trust --quiet mise.toml
-  mise install gitleaks cargo-deny shellcheck node
+  mise install gitleaks cargo-deny "aqua:nextest-rs/nextest/cargo-nextest" shellcheck node actionlint zizmor "github:EmbarkStudios/cargo-about"
 else
   echo "    mise not found: install it from https://mise.jdx.dev and re-run, or install the versions"
-  echo "    pinned in mise.toml (gitleaks, cargo-deny, shellcheck, node) by hand."
+  echo "    pinned in mise.toml (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, cargo-about) by hand."
 fi
 
 # A gate tool counts as present when it is on PATH, because `make deny`, `make js-test` and
 # `make plugins-check` run it from PATH. gitleaks also counts when only mise finds it: the pre-commit
-# hook and `make secrets-scan` resolve it through `mise which`.
+# hook and `make secrets-scan` resolve it through `mise which`; `make workflow-lint` does the same for
+# actionlint and zizmor.
 missing=""
-for t in gitleaks cargo-deny shellcheck node; do
+for t in gitleaks cargo-deny cargo-nextest shellcheck node actionlint zizmor cargo-about; do
   if command -v "$t" >/dev/null 2>&1; then
     echo "    $t: present"
-  elif [ "$t" = gitleaks ] && command -v mise >/dev/null 2>&1 && mise which "$t" >/dev/null 2>&1; then
-    echo "    $t: present (through mise, which is how the hook and make secrets-scan find it)"
+  elif { [ "$t" = gitleaks ] || [ "$t" = actionlint ] || [ "$t" = zizmor ]; } && command -v mise >/dev/null 2>&1 && mise which "$t" >/dev/null 2>&1; then
+    echo "    $t: present (through mise, which is how the hook and the make targets find it)"
   elif command -v mise >/dev/null 2>&1 && mise which "$t" >/dev/null 2>&1; then
     echo "    $t: installed by mise but not on PATH, so make cannot find it"
     echo "    fix: add 'eval \"\$(mise activate bash)\"' to your shell rc (zsh/fish: the matching mise activate),"

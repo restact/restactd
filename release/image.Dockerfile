@@ -5,16 +5,16 @@
 #   docker buildx build -f release/image.Dockerfile --build-arg FLAVOUR=slim|full \
 #       --build-arg RESTACT_RELEASE_VERSION=X.Y.Z --build-arg RESTACT_BUILD_COMMIT=<sha> .
 #
-# The context is dist/<flavour>/linux-<arch>/bin/restactd (unpacked from the tarballs by
-# scripts/release/stage-images.sh), dist/runners/ (js_runner.wasm, py_runner.wasm, SHA256SUMS) and
-# release/data/. scripts/release/stage-images.sh builds it twice and compares the digests; it is the
+# The context is dist/<flavour>/linux-<arch>/bin/restactd and THIRD-PARTY-LICENSES.txt (both unpacked from the
+# tarballs by scripts/release/stage-images.sh), dist/runners/ (js_runner.wasm, py_runner.wasm, SHA256SUMS) and
+# release/data/ and LICENSE. scripts/release/stage-images.sh builds it twice and compares the digests; it is the
 # only caller. The binary finds the runners through the installed layout: /usr/local/bin/restactd looks
 # for the sibling /usr/local/share/restactd. No /app, site, docs, spec or examples ship.
 #
 # The pinned base is the same ref and digest as the root Dockerfile's runtime-base. The binary is the
 # manylinux build (glibc 2.28 or later), which runs on this base's glibc.
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:08476c244888bfb425bae1ae4dd7c17f093e972aab8426883d97f3c6f280f7c1
 
 ARG FLAVOUR
 ARG TARGETARCH
@@ -30,6 +30,8 @@ COPY dist/runners/js_runner.wasm dist/runners/py_runner.wasm dist/runners/SHA256
 
 # The durable store, owned by the runtime user; the process-isolation worker re-exec inherits the uid.
 COPY --chown=65532:65532 release/data/ /data/
+COPY LICENSE /usr/local/share/doc/restactd/LICENSE
+COPY dist/${FLAVOUR}/linux-${TARGETARCH}/THIRD-PARTY-LICENSES.txt /usr/local/share/doc/restactd/
 VOLUME ["/data"]
 
 WORKDIR /
@@ -45,11 +47,10 @@ ENV HOME=/home/nonroot \
 
 EXPOSE 8080
 
-# licenses is NOASSERTION until the licence is chosen (restact#471).
 LABEL org.opencontainers.image.source="https://github.com/stackumi/restactd" \
       org.opencontainers.image.version="${RESTACT_RELEASE_VERSION}" \
       org.opencontainers.image.revision="${RESTACT_BUILD_COMMIT}" \
-      org.opencontainers.image.licenses="NOASSERTION" \
+      org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="restactd (${FLAVOUR}): the REST:ACT reference host"
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \

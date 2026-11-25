@@ -50,6 +50,10 @@
       "js": "caller.actor",
       "py": "caller.actor"
     },
+    "identity.subject-kind": {
+      "js": "caller.subjectKind",
+      "py": "caller.subject_kind"
+    },
     "object.path": {
       "js": "obj.path",
       "py": "obj.path"
@@ -74,6 +78,22 @@
       "js": "obj.setAtIf",
       "py": "obj.set_at_if"
     },
+    "object.set-subject": {
+      "js": "obj.setSubject",
+      "py": "obj.set_subject"
+    },
+    "object.set-subject-at": {
+      "js": "obj.setSubjectAt",
+      "py": "obj.set_subject_at"
+    },
+    "object.remove": {
+      "js": "obj.remove",
+      "py": "obj.remove"
+    },
+    "object.remove-at": {
+      "js": "obj.removeAt",
+      "py": "obj.remove_at"
+    },
     "object.shape": {
       "js": "obj.shape",
       "py": "obj.shape"
@@ -90,9 +110,45 @@
       "js": "obj.getBytesAt",
       "py": "obj.get_bytes_at"
     },
+    "object.set-bytes": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": { "issue": 227 },
+        "py": { "issue": 227 }
+      }
+    },
+    "object.set-bytes-at": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": { "issue": 227 },
+        "py": { "issue": 227 }
+      }
+    },
     "object.query": {
       "js": "obj.query",
       "py": "obj.query"
+    },
+    "request.method": {
+      "js": "request.method",
+      "py": "request.method"
+    },
+    "request.header": {
+      "js": "request.header",
+      "py": "request.header"
+    },
+    "response.set-status": {
+      "js": "response.setStatus",
+      "py": "response.set_status"
+    },
+    "response.set-header": {
+      "js": "response.setHeader",
+      "py": "response.set_header"
+    },
+    "response.set-content-type": {
+      "js": "response.setContentType",
+      "py": "response.set_content_type"
     }
   },
   "extras": {

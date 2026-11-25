@@ -29,7 +29,12 @@ package rest-act:plugin@0.1.0 {
   interface object {
     use types.{invocation-error};
 
-    set-at: func(path: string, name: string, value: string) -> result<_, invocation-error>;
+    variant property-value {
+      text(string),
+      json(string),
+    }
+
+    set-at: func(path: string, name: string, value: property-value) -> result<_, invocation-error>;
   }
 }
 

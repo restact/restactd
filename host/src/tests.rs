@@ -1,0 +1,465 @@
+//! The host's unit-test modules. Declared here so the crate root holds production code only.
+
+/// hyper's request-target cap, which the head limit derives from; runs without the owned loop.
+#[cfg(test)]
+pub(crate) mod listen_hyper_cap_tests;
+/// The owned accept loop's bounds.
+#[cfg(test)]
+pub(crate) mod listen_tests;
+#[cfg(test)]
+pub(crate) mod body_budget_http_tests;
+/// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
+#[cfg(test)]
+pub(crate) mod unread_body_keepalive_tests;
+#[cfg(test)]
+pub(crate) mod body_budget_tests;
+/// ADR-0170: the anonymous shares of the body budget and the in-flight permits.
+#[cfg(test)]
+pub(crate) mod body_share_classify_tests;
+#[cfg(test)]
+pub(crate) mod body_share_http_tests;
+#[cfg(test)]
+pub(crate) mod inflight_share_tests;
+#[cfg(test)]
+pub(crate) mod oidc_refresh_tests;
+#[cfg(test)]
+pub(crate) mod live_window_http_tests;
+#[cfg(test)]
+pub(crate) mod live_window_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_http_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_socket_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_tests;
+#[cfg(test)]
+pub(crate) mod limit_env_tests;
+#[cfg(test)]
+pub(crate) mod principal_inflight_http_tests;
+#[cfg(test)]
+pub(crate) mod object_read_shares_tests;
+#[cfg(test)]
+pub(crate) mod idem_claim_tests;
+#[cfg(test)]
+pub(crate) mod idem_lost_worker_tests;
+#[cfg(test)]
+pub(crate) mod install_layout_tests;
+/// restact#976: WASI sleeps and polls end at the verb's wall limit.
+#[cfg(test)]
+pub(crate) mod wasi_wall_tests;
+/// restact#244: one wall-clock deadline per composition tree.
+#[cfg(test)]
+pub(crate) mod tree_deadline_tests;
+/// restact#1217: a hook fired by a write inside a tree is capped by that tree's deadline.
+#[cfg(test)]
+pub(crate) mod tree_deadline_hook_tests;
+#[cfg(test)]
+pub(crate) mod wasi_alloc_tests;
+/// The loaded-component charge holds against hostile component shapes.
+#[cfg(test)]
+pub(crate) mod component_charge_w1_tests;
+/// The charge ceiling at a deploy, the entry overhead and the old entry format.
+#[cfg(test)]
+pub(crate) mod compile_charge_ceiling_tests;
+/// The census sealed under the entry tag, `Refusal::Charge`, the open's admit and the real artifacts.
+#[cfg(test)]
+pub(crate) mod compile_charge_census_tests;
+#[cfg(test)]
+pub(crate) mod wasi_limits_tests;
+#[cfg(test)]
+pub(crate) mod page_token_tests;
+/// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
+#[cfg(test)]
+pub(crate) mod typed_values_tests;
+#[cfg(test)]
+pub(crate) mod store_checkpoint_tests;
+#[cfg(test)]
+pub(crate) mod store_subdir_tests;
+#[cfg(test)]
+pub(crate) mod writer_no_read_tests;
+#[cfg(test)]
+pub(crate) mod store_probe_tests;
+#[cfg(test)]
+pub(crate) mod probe_deadline_tests;
+/// The compile child (ADR-0164): limits, driver, probe, hand-off.
+#[cfg(test)]
+pub(crate) mod compile_child_tests;
+#[cfg(test)]
+pub(crate) mod compile_child_domain_tests;
+#[cfg(test)]
+pub(crate) mod compile_deploy_tests;
+#[cfg(test)]
+pub(crate) mod compile_lazy_tests;
+#[cfg(test)]
+mod runner_compile_limit_tests;
+/// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
+#[cfg(test)]
+pub(crate) mod process_artifact_tests;
+#[cfg(test)]
+pub(crate) mod artifact_accessor_tests;
+/// The worker side of the artifact query (ADR-0180 D2, D3).
+#[cfg(test)]
+pub(crate) mod worker_artifact_tests;
+/// A real worker whose artifact channel breaks ends at once with no reply (ADR-0180 D4).
+#[cfg(test)]
+pub(crate) mod worker_channel_break_tests;
+/// A real worker holds no cache root, key or compile hand-over, and refuses a half-open artifact channel (ADR-0180 D5).
+#[cfg(test)]
+pub(crate) mod worker_no_cache_key_tests;
+/// The operator's log line for a deploy refused for its charge.
+#[cfg(test)]
+pub(crate) mod compile_charge_log_tests;
+/// An isolation parent's lazy compile re-checks the disk entry after its slot wait.
+#[cfg(test)]
+pub(crate) mod compile_lazy_recheck_tests;
+/// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
+#[cfg(test)]
+pub(crate) mod loaded_reload_tests;
+#[cfg(test)]
+pub(crate) mod compile_instance_tests;
+#[cfg(test)]
+pub(crate) mod compile_iso_tests;
+#[cfg(test)]
+pub(crate) mod compile_child_calibration;
+#[cfg(test)]
+pub(crate) mod budget_read_fault_tests;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
+pub(crate) mod webhook_replay_tests;
+
+#[cfg(test)]
+pub(crate) mod require_artifact;
+#[cfg(test)]
+pub(crate) mod bootstrap_allowlist_tests;
+#[cfg(test)]
+pub(crate) mod grants_tests;
+#[cfg(test)]
+pub(crate) mod schedule_delete_tests;
+#[cfg(test)]
+pub(crate) mod registration_blocking_tests;
+pub(crate) mod registration_churn_tests;
+#[cfg(test)]
+pub(crate) mod registration_read_blocking_tests;
+#[cfg(test)]
+pub(crate) mod grants_exchange_tests;
+/// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
+#[cfg(test)]
+pub(crate) mod paused_hook_tests;
+/// restact#307 (ADR-0120 D8): the hook read-gate tests.
+#[cfg(test)]
+pub(crate) mod hook_read_gate_tests;
+/// restact#984: a hook runs the definition its authority was resolved from.
+#[cfg(test)]
+pub(crate) mod hook_definition_tests;
+/// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
+#[cfg(test)]
+pub(crate) mod publish_integrity_tests;
+#[cfg(test)]
+pub(crate) mod admin_reown_tests;
+#[cfg(test)]
+pub(crate) mod reown_tests;
+#[cfg(test)]
+pub(crate) mod replay_floor_tests;
+#[cfg(test)]
+pub(crate) mod replay_floor_prop_tests;
+#[cfg(test)]
+pub(crate) mod replay_floor_bus_tests;
+#[cfg(test)]
+pub(crate) mod late_delivery_tests;
+#[cfg(test)]
+pub(crate) mod live_floor_tests;
+#[cfg(test)]
+pub(crate) mod live_lag_gap_tests;
+#[cfg(test)]
+pub(crate) mod late_verdict_tests;
+#[cfg(test)]
+pub(crate) mod multi_node_mem_tests;
+#[cfg(test)]
+pub(crate) mod anchored_definitions_tests;
+#[cfg(test)]
+pub(crate) mod same_level_precedence_tests;
+#[cfg(test)]
+pub(crate) mod delegation_edge_tests;
+#[cfg(test)]
+pub(crate) mod delegation_stamp_tests;
+#[cfg(test)]
+pub(crate) mod delegation_advert_tests;
+#[cfg(test)]
+pub(crate) mod delegation_client_subject_tests;
+#[cfg(test)]
+pub(crate) mod fault_store_tests;
+#[cfg(test)]
+pub(crate) mod fenced_record_tests;
+#[cfg(test)]
+pub(crate) mod registry_restore_work_tests;
+#[cfg(test)]
+pub(crate) mod blocking_offload_tests;
+#[cfg(test)]
+pub(crate) mod idem_runtime_thread_tests;
+/// Host faults answer `internal` / `unavailable`.
+#[cfg(test)]
+pub(crate) mod fault_codes_tests;
+/// Request content over a size cap answers `payload-too-large`.
+#[cfg(test)]
+pub(crate) mod payload_too_large_tests;
+/// The egress and llm refusals carry registered codes.
+#[cfg(test)]
+pub(crate) mod egress_codes_tests;
+// restact#612: a write dropped entirely at commit leaves no trace.
+#[cfg(test)]
+pub(crate) mod dropped_write_tests;
+// restactd#1793: a refused batch on the filesystem store leaves none of its rows behind.
+#[cfg(test)]
+pub(crate) mod fs_batch_rollback_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_isolation_tests;
+// restactd#1793: an isolated worker is never killed part-way through its commit.
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_grace_tests;
+#[cfg(test)]
+pub(crate) mod http_tests;
+// ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
+#[cfg(test)]
+pub(crate) mod put_null_tests;
+// ADR-0148: the object ETag covers $owner and $policy (restactd#252).
+#[cfg(test)]
+pub(crate) mod etag_policy_tests;
+// ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
+#[cfg(test)]
+pub(crate) mod object_remove_tests;
+// `@`-prefixed property names are reserved everywhere, as `$` names are.
+#[cfg(test)]
+pub(crate) mod reserved_at_tests;
+#[cfg(test)]
+pub(crate) mod transport_guard_tests;
+#[cfg(test)]
+pub(crate) mod origin_guard_tests;
+#[cfg(test)]
+pub(crate) mod ownership_tests;
+// restact#622: a JSON request body with a repeated member name is refused 400.
+#[cfg(test)]
+pub(crate) mod ijson_tests;
+#[cfg(test)]
+pub(crate) mod ancestry_guard_tests;
+#[cfg(test)]
+pub(crate) mod secret_slot_path_tests;
+// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
+#[cfg(test)]
+pub(crate) mod put_create_tests;
+#[cfg(test)]
+pub(crate) mod cron_tests;
+#[cfg(test)]
+pub(crate) mod dot_segment_tests;
+#[cfg(test)]
+pub(crate) mod verb_alias_1482_tests;
+/// The object path cap (1024 bytes) on every route and store.
+#[cfg(test)]
+pub(crate) mod path_cap_tests;
+/// restactd#863: U+0000 is refused on every write surface, on every store.
+#[cfg(test)]
+pub(crate) mod nul_refusal_tests;
+/// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
+#[cfg(test)]
+pub(crate) mod nul_937_tests;
+/// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
+/// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
+#[cfg(test)]
+pub(crate) mod verb_not_deployed_host_tests;
+/// restact#391: the per-owner object-count cap, end to end over the host's write sites.
+#[cfg(test)]
+pub(crate) mod object_count_tests;
+/// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
+#[cfg(test)]
+pub(crate) mod storage_quota_tests;
+/// restactd#722: reclaiming data blobs that no object references any more (store level).
+#[cfg(test)]
+pub(crate) mod blob_gc_tests;
+/// restactd#988: the per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`), over every creation entry.
+#[cfg(test)]
+pub(crate) mod verb_quota_tests;
+#[cfg(test)]
+pub(crate) mod source_validate_budget_tests;
+#[cfg(test)]
+pub(crate) mod sec_principal_tests;
+#[cfg(test)]
+pub(crate) mod root_scope_matrix_tests;
+#[cfg(test)]
+pub(crate) mod reserved_external_subject_tests;
+// restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
+#[cfg(test)]
+pub(crate) mod custom_route_credential_tests;
+// #1092: the split core's host rules (Read-Set gating, delegated aud refusal, on[A-Z] hook
+// names, `?input=`). Written FIRST (TDD).
+#[cfg(test)]
+pub(crate) mod core_rules_1092_tests;
+// #1153: an unrecognised deploy parameter is refused 400 invalid-input.
+#[cfg(test)]
+pub(crate) mod strict_deploy_params_1153_tests;
+
+// The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
+#[cfg(test)]
+pub(crate) mod http_verb_deploy_tests;
+
+// The stamped `requires`, the off switch and the boot lines.
+#[cfg(test)]
+pub(crate) mod http_verb_off_switch_tests;
+
+// A declared call's kind is recorded at the caller's write; the `calls` parse.
+#[cfg(test)]
+pub(crate) mod call_edge_kind_tests;
+
+// The JavaScript runner's `handle`, `request` and `response` over HTTP.
+#[cfg(test)]
+pub(crate) mod http_verb_js_tests;
+// The Python tier's `handle`, `request` and `response` (ADR-0161 D16).
+#[cfg(test)]
+pub(crate) mod http_verb_py_tests;
+
+// An HTTP verb fired by a hook, schedule or subscription, or dispatched as an accessor (ADR-0161 D15).
+#[cfg(test)]
+pub(crate) mod http_verb_entries_tests;
+
+// Discovery and OpenAPI for HTTP-shaped verbs: `service.httpVerbs`, `httpVerb`, the worlds and the statuses.
+#[cfg(test)]
+pub(crate) mod http_verb_discovery_tests;
+
+// Webhook verification at deployment.
+#[cfg(test)]
+pub(crate) mod http_verb_verify_deploy_tests;
+
+// The webhook verifier pipeline through the host (ADR-0161 D17 to D21).
+#[cfg(test)]
+pub(crate) mod webhook_verify_tests;
+
+// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
+#[cfg(test)]
+pub(crate) mod requires_features_1159_tests;
+#[cfg(test)]
+pub(crate) mod requires_invoke_paths_tests;
+#[cfg(test)]
+pub(crate) mod object_read_tier_tests;
+// ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
+// `compile_cache` and the `restact-cwasm` crate exist.
+#[cfg(test)]
+pub(crate) mod compile_cache_tests;
+// The secrets-mount DELETE is one critical section (restact#584).
+#[cfg(test)]
+pub(crate) mod secret_mount_lock_tests;
+/// restactd#1690: blob reads are bounded by their class ceiling.
+#[cfg(test)]
+pub(crate) mod blob_bounded_tests;
+/// restact#571: the index load reads each distinct blob at most once.
+#[cfg(test)]
+pub(crate) mod blob_read_tests;
+/// restactd#1816: a worker's restore reads no deployed code it does not run; every writer records the kind.
+#[cfg(test)]
+pub(crate) mod restore_blob_read_tests;
+/// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
+#[cfg(test)]
+pub(crate) mod blob_write_tests;
+/// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
+#[cfg(test)]
+pub(crate) mod binary_reaction_tests;
+#[cfg(test)]
+pub(crate) mod link_at_deploy_tests;
+/// The wasm-runner's import-policy vector against restactd's own import functions.
+#[cfg(test)]
+pub(crate) mod wasm_runner_policy_tests;
+/// The wasm-runner's compiler-memory contract against restactd's own compile child.
+#[cfg(test)]
+pub(crate) mod wasm_runner_compile_parity_tests;
+/// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
+#[cfg(test)]
+pub(crate) mod verb_section_pg_tests;
+#[cfg(test)]
+pub(crate) mod wasm_threads_tests;
+/// restact#986: the memory cap bounds the invocation's total, not each memory.
+#[cfg(test)]
+pub(crate) mod invocation_memory_tests;
+/// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
+#[cfg(test)]
+pub(crate) mod stack_overflow_tests;
+/// A damaged object index under process isolation: the worker still opens.
+#[cfg(test)]
+pub(crate) mod worker_damaged_index_tests;
+/// restact#626: a stored verb that no longer links answers 500 `verb-unlinkable`.
+#[cfg(test)]
+pub(crate) mod verb_unlinkable_tests;
+
+/// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
+/// A SIBLING of `http_tests`, not
+/// a submodule of it, so it reuses that module's `pub(crate)` state builders
+/// (`fresh_state`, `mk_state`, `with_egress`, `with_secrets`,
+/// `fresh_state_egress_configured`) the same way `mcp_facet`'s own tests do
+/// — see `http_tests.rs`'s doc comments on those functions. `allow(dead_code)`
+/// at the module boundary (not inside the pinned file itself, which this
+/// task's brief holds unedited): `get_as` is request-plumbing this RED-pinned
+/// harness ships ahead of every test that will need a bearer-authenticated
+/// GET, not dead scaffolding to trim.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod spans_tests;
+
+#[cfg(test)]
+pub(crate) mod store_children_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_cost_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_wall_tests;
+
+#[cfg(test)]
+pub(crate) mod wall_rig;
+
+#[cfg(test)]
+pub(crate) mod query_wall_tests;
+
+#[cfg(test)]
+pub(crate) mod store_query_deadline_tests;
+
+/// The worker confinement plan (ADR-0177): the pure ruleset plan, and a re-exec'd probe child under the real kernel domain.
+#[cfg(test)]
+pub(crate) mod confine_tests;
+
+/// ADR-0173: pairwise caller identity: derivation vectors, the key and its id, the boot matrix, the settings.
+#[cfg(test)]
+pub(crate) mod identity_key_tests;
+
+/// ADR-0181: `set-subject` needs the caller's consent unless the frame is on an owner-rooted chain.
+#[cfg(test)]
+pub(crate) mod set_subject_consent_tests;
+/// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
+#[cfg(test)]
+pub(crate) mod set_subject_tests;
+/// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
+#[cfg(test)]
+pub(crate) mod read_limiter_tests;
+pub(crate) mod sse_event_gate_tests;
+
+/// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
+#[cfg(test)]
+pub(crate) mod frames_tests;
+
+/// A stored blob read with no bound, for tests that inspect what a store holds. Production reads always pass a
+/// class ceiling, so this exists only here.
+#[cfg(test)]
+pub(crate) trait BlobUnbounded {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>>;
+}
+
+#[cfg(test)]
+impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(match self.get_blob_bounded(sha256, u64::MAX)? {
+            crate::store::BlobRead::Found(b) => Some(b),
+            crate::store::BlobRead::Missing => None,
+            crate::store::BlobRead::TooLarge { .. } => unreachable!("no blob exceeds u64::MAX"),
+        })
+    }
+}

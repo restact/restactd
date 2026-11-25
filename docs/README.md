@@ -1,9 +1,10 @@
 # REST:ACT documentation
 
 These pages document restactd, the reference implementation of REST:ACT. The conceptual model is in
-[`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) and the normative wire format is in the
-[protocol draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md),
-which is written as an Internet-Draft and not yet submitted to the IETF.
+[`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) and the normative wire format is in the
+[core protocol draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md),
+its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft. They are
+written as Internet-Drafts and not yet submitted to the IETF.
 
 ## Get started
 
@@ -25,15 +26,15 @@ which is written as an Internet-Draft and not yet submitted to the IETF.
 
 [JavaScript](guides/javascript.md), [Python](guides/python.md), [Rust](guides/rust.md),
 [object data](guides/object-data.md), [composition](guides/composition.md),
-[authentication](guides/authentication.md), [lifecycle hooks](guides/lifecycle-hooks.md),
-[schedules and subscriptions](guides/schedules.md), [external calls](guides/egress.md),
-[AI agents](guides/ai-agents.md), and [embedding the host](building-applications.md). Writing verbs
+[authentication](guides/authentication.md) with a [two-caller walkthrough](guides/caller-walkthrough.md), [lifecycle hooks](guides/lifecycle-hooks.md),
+[schedules and subscriptions](guides/schedules.md), [external calls](guides/egress.md), [signed webhooks](guides/webhooks.md),
+[AI agents](guides/ai-agents.md) with a [walkthrough](guides/agent-walkthrough.md), and [embedding the host](building-applications.md). Writing verbs
 across all languages is covered in [authoring verbs](authoring-verbs.md).
 
 ## Operate
 
 [Production checklist](operate/production.md), [Docker](operate/docker.md),
-[storage](operate/storage.md), [observability](operate/observability.md) and
+[storage](operate/storage.md), [observability](operate/observability.md), [performance](operate/performance.md) and
 [troubleshooting](operate/troubleshooting.md).
 
 ## Reference
@@ -47,6 +48,7 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 | [Building applications](building-applications.md) | Embedding the host as a library, native verbs, custom routes and the query primitive. |
 | [Development](development.md) | Building, running and testing the project. |
 | [Errors](reference/errors.md), [features](reference/features.md), [WIT](reference/wit.md), [conformance](reference/conformance.md) | Lookup tables. |
+| [The wasm-runner](reference/wasm-runner.md) | The Pulley compiler and runner components for hosts without native Wasmtime: what ships, the frame, the host contract and memory. |
 
 ## Architecture
 

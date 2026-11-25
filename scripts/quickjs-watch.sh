@@ -2,10 +2,11 @@
 # QuickJS advisory watch (restact#207). RustSec covers Rust crates, not the QuickJS C source that
 # rquickjs-sys vendors, so this compares the vendored quickjs-ng version with the upstream security
 # advisories: exit 1 naming every advisory whose patched version is newer than the vendored one.
-# A newer upstream release is a non-fatal note. Missing, empty or malformed input fails closed.
+# A newer upstream release is a non-fatal note; at the bump, drop every patches/ backport whose upstream PR that
+# release merged (examples/js-runner/quickjs/README.md). Missing, empty or malformed input fails closed.
 #
 # Inputs (each overridable so the selftest needs neither the registry nor the network):
-#   QUICKJS_WATCH_VENDORED    vendored version, e.g. 0.16.2 (default: read from the pinned rquickjs-sys)
+#   QUICKJS_WATCH_VENDORED    vendored version, e.g. 0.16.2 (default: read from the vendored rquickjs-sys)
 #   QUICKJS_WATCH_RQUICKJS    pinned rquickjs crate version (default: examples/js-runner/Cargo.lock)
 #   QUICKJS_WATCH_ADVISORIES  file with the advisories JSON (default: gh api .../security-advisories)
 #   QUICKJS_WATCH_LATEST      version of the latest upstream release (default: gh api .../releases/latest)
@@ -15,17 +16,8 @@ die() { echo "quickjs-watch: $*" >&2; exit 2; }
 
 vendored="${QUICKJS_WATCH_VENDORED:-}"
 if [ -z "$vendored" ]; then
-  lock="$root/examples/js-runner/Cargo.lock"
-  [ -f "$lock" ] || die "cannot read $lock"
-  sys="$(awk '/^name = "rquickjs-sys"$/ {getline; gsub(/version = |"/, ""); print; exit}' "$lock")"
-  [ -n "$sys" ] || die "rquickjs-sys is not in $lock"
-  find_hdr() { ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/rquickjs-sys-"$sys"/quickjs/quickjs.h 2>/dev/null | head -n1; }
-  hdr="$(find_hdr)"
-  if [ -z "$hdr" ]; then
-    cargo fetch --locked --manifest-path "$root/examples/js-runner/Cargo.toml" >/dev/null 2>&1
-    hdr="$(find_hdr)"
-  fi
-  [ -n "$hdr" ] || die "rquickjs-sys-$sys is not in the cargo registry"
+  hdr="$root/examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.h"
+  [ -f "$hdr" ] || die "cannot read the vendored $hdr"
   maj="$(awk '$2=="QJS_VERSION_MAJOR"{print $3}' "$hdr")"
   min="$(awk '$2=="QJS_VERSION_MINOR"{print $3}' "$hdr")"
   pat="$(awk '$2=="QJS_VERSION_PATCH"{print $3}' "$hdr")"
@@ -41,7 +33,7 @@ if [ -z "$rq" ]; then
   [ -n "$rq" ] || die "rquickjs is not in $lock"
 fi
 
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-watch.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 adv="$tmp/advisories.json"
 if [ -n "${QUICKJS_WATCH_ADVISORIES:-}" ]; then
   [ -f "$QUICKJS_WATCH_ADVISORIES" ] || die "advisories file $QUICKJS_WATCH_ADVISORIES not found"
@@ -150,7 +142,7 @@ for a in data:
 
 lv = ver(latest)
 if lv and lv > v:
-    print(f"quickjs-watch: note: upstream release {fmt(lv)} is newer than the vendored {vendored}")
+    print(f"quickjs-watch: note: upstream release {fmt(lv)} is newer than the vendored {vendored}; at the bump, drop each quickjs/patches backport whose upstream PR it merged")
 if unknown:
     for u in unknown:
         print(f"quickjs-watch: {u}", file=sys.stderr)

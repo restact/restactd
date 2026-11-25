@@ -30,19 +30,42 @@ package rest-act:plugin@0.1.0 {
   interface object {
     use types.{invocation-error};
 
+    variant property-value {
+      text(string),
+      json(string),
+    }
+
     record object-shape {
       properties: list<string>,
       children: list<string>,
       verbs: list<string>,
     }
 
-    get: func(name: string) -> option<string>;
+    record query-cursor {
+      order-value: string,
+      path: string,
+    }
 
-    set: func(name: string, value: string) -> result<_, invocation-error>;
+    record query-object {
+      path: string,
+      properties: list<tuple<string, property-value>>,
+      order-value: property-value,
+    }
 
-    get-at: func(path: string, name: string) -> option<string>;
+    record query-page {
+      objects: list<query-object>,
+      cursor: option<query-cursor>,
+    }
 
-    set-at: func(path: string, name: string, value: string) -> result<_, invocation-error>;
+    get: func(name: string) -> option<property-value>;
+
+    set: func(name: string, value: property-value) -> result<_, invocation-error>;
+
+    get-at: func(path: string, name: string) -> option<property-value>;
+
+    set-at: func(path: string, name: string, value: property-value) -> result<_, invocation-error>;
+
+    set-at-if: func(path: string, name: string, value: property-value, expected: option<property-value>) -> result<_, invocation-error>;
 
     shape: func() -> object-shape;
 
@@ -51,6 +74,12 @@ package rest-act:plugin@0.1.0 {
     get-bytes: func() -> option<tuple<string, list<u8>>>;
 
     get-bytes-at: func(path: string) -> option<tuple<string, list<u8>>>;
+
+    set-bytes: func(content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    set-bytes-at: func(path: string, content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    query: func(prefix: string, order-by: option<string>, descending: bool, predicate: option<tuple<string, string>>, limit: u32, cursor: option<query-cursor>) -> query-page;
   }
   interface compose {
     use types.{payload, invocation-error};

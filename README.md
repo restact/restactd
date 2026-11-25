@@ -5,12 +5,12 @@
 
 # restactd
 
-restactd is the reference server for [REST:ACT](https://github.com/stackumi/restact-specs), a
+restactd is the reference server for [REST:ACT](https://github.com/stackumi/restact), a
 protocol that lets HTTP clients upload small WebAssembly programs, called verbs, and call them at
 a URL, so an API's clients can add behavior next to the server's data without a server release. It
 is written in Rust and runs each call in Wasmtime under fuel, memory and time limits.
 
-[Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/stackumi/restact-specs) · [Agent plugins](plugins/README.md)
+[Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/stackumi/restact) · [Agent plugins](plugins/README.md)
 
 ```http
 GET  /v1/greeter:hello?input=Ada    # a function: called with GET, cannot change state
@@ -18,19 +18,55 @@ POST /v1/pages/home:visit           # an action: called with POST, may write dat
 GET  /v1/pages/home                 # the data stored on the object pages/home, as JSON
 ```
 
-There is no tagged release yet and the HTTP surface may change. The
-`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release, or earlier if the maintainer declares it. The motivation
-is in [The problem](https://github.com/stackumi/restact-specs#the-problem) and
-[Compared with other approaches](https://github.com/stackumi/restact-specs#compared-with-other-approaches)
+restactd is pre-1.0 and the HTTP surface may change. The
+`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first release that is not a release candidate, or earlier if a maintainer declares it. The motivation
+is in [The problem](https://github.com/stackumi/restact#the-problem) and
+[Compared with other approaches](https://github.com/stackumi/restact#compared-with-other-approaches)
 in the specification repository.
 
 ## Quick start
 
+### Download a release
+
+Each release on [GitHub](https://github.com/stackumi/restactd/releases) has `restactd` and `restact`
+archives for Linux (x86-64 and arm64) and Apple-silicon macOS, a `checksums.txt`, and two container
+images at `ghcr.io/stackumi/restactd`. `restactd` is the server and carries the JavaScript and Python
+runners; `restact` is the command line client the examples below use. Download both:
+
+```sh
+VERSION=0.1.0                            # the release you want
+TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing   # macOS: shasum -a 256 -c checksums.txt --ignore-missing
+tar -xzf restactd-v$VERSION-$TARGET.tar.gz
+tar -xzf restact-v$VERSION-$TARGET.tar.gz
+export PATH="$PWD/restactd-v$VERSION-$TARGET/bin:$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
+restactd                                 # serves http://127.0.0.1:8080
+```
+
+`restactd` stays in the foreground and the first start takes a few seconds, so open a second terminal in
+the same directory. A new terminal has none of those variables, so set them again with the `PATH` line and
+check that the server answers:
+
+```sh
+VERSION=0.1.0                            # the same release
+TARGET=x86_64-unknown-linux-gnu          # the same target
+export PATH="$PWD/restactd-v$VERSION-$TARGET/bin:$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
+curl localhost:8080/healthz              # ok
+```
+
+The commands under [Deploy and call a verb](#deploy-and-call-a-verb) run in that second terminal.
+[Install](docs/start/install.md) covers the other archives, the `-full` flavour, macOS, the glibc floor
+and the images.
+
 ### Build from source
 
-restactd is built and tested on x86-64 Linux. Each release builds the `restact` client (with
-`restact mcp`) for x86-64 and arm64 Linux and for Apple-silicon macOS. Other platforms, Intel Macs
-included, build from source untested. Windows is not supported.
+The full test suite runs on x86-64 Linux. Each release builds `restactd`, `restact` and the other
+archives for x86-64 and arm64 Linux and for Apple-silicon macOS, and smoke-tests the host archives on their
+own platform. Other platforms, Intel Macs included, build from source untested. Windows is not supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
 first build. The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`,
@@ -41,7 +77,7 @@ takes a few minutes.
 git clone https://github.com/stackumi/restactd
 cd restactd
 rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
-cargo install cargo-component --locked
+cargo install cargo-component --locked --version 0.21.1
 make build-js-runner                     # the JavaScript verb tier
 cargo run -p restactd                    # serves http://127.0.0.1:8080
 ```
@@ -63,7 +99,30 @@ browser playground at `http://127.0.0.1:8080/playground.html`.
 
 ### Run with Docker
 
-*No image is published yet; build one from a checkout.*
+Releases publish images to `ghcr.io/stackumi/restactd` ([Install](docs/start/install.md#run-a-container-image)). Run one:
+
+```sh
+VERSION=0.1.0                            # the release you want
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/stackumi/restactd:$VERSION
+```
+
+The image holds the server only; `restact` is not in it. In a second terminal, get the client from its
+release archive and put it on your `PATH`:
+
+```sh
+VERSION=0.1.0                            # the release you started
+TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing   # macOS: shasum -a 256 -c checksums.txt --ignore-missing
+tar -xzf restact-v$VERSION-$TARGET.tar.gz
+export PATH="$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
+curl localhost:8080/healthz              # ok
+```
+
+The commands under [Deploy and call a verb](#deploy-and-call-a-verb) then run against the container. To build
+an image from a checkout instead:
 
 ```sh
 git clone https://github.com/stackumi/restactd
@@ -72,8 +131,8 @@ make docker-build                        # ghcr.io/stackumi/restactd:dev, with J
 make docker-run                          # data persists in the restact-data volume
 ```
 
-The image defaults to `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to loopback names. `make docker-run` publishes the port on 127.0.0.1 only. `PORT=0.0.0.0:8080` publishes an
-unauthenticated server on every interface.
+The image defaults to `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to loopback names (that is not access control). `make docker-run` publishes the port on 127.0.0.1 only. With no authentication the host refuses
+to start on any other `PORT`, such as `0.0.0.0:8080`: set `RESTACT_JWT_SECRET` and run `docker run` yourself to expose it.
 
 With no authentication configured every caller is anonymous and may deploy, replace or delete any
 verb. The default bind address keeps that to your machine. Read
@@ -113,21 +172,20 @@ An action bound to every object under `pages/` can write that object's data:
 ```sh
 cat > visit.js <<'EOF'
 function invoke(input) {
-  const n = Number(obj.get("visits") ?? 0) + 1;
-  obj.set("visits", String(n));
+  const n = (obj.get("visits") ?? 0) + 1;
+  obj.set("visits", n);
   return { visits: n };
 }
 EOF
 restact deploy visit.js --verb 'pages/{id}:visit' --kind action
 restact call pages/home:visit                         # {"visits":1}
 restact call pages/home:visit                         # {"visits":2}
-restact get pages/home                                # {"visits":"2"}
+restact get pages/home                                # {"visits":2}
 ```
 
 `pages/{id}` binds the verb to every object under `pages/`. Inside the verb, `obj` is the object
 the URL names, and its writes are that object's data, readable with a plain GET. (With curl, `{id}`
-needs `-g`; `restact` sends it as written.) Object properties are stored as strings, so the verb returns the number `2`
-and the object holds `"2"`.
+needs `-g`; `restact` sends it as written.) Object properties are typed, so the verb stores the number `2` and a plain GET returns it as `2`.
 
 A verb that never returns is cut off:
 
@@ -146,6 +204,8 @@ restact ls objects                        # the objects you can read
 ```
 
 More in the [Quickstart](docs/start/quickstart.md) and the [HTTP API](docs/http-api.md).
+
+To see one verb give two users different answers, follow [Walkthrough: one verb, two callers](docs/guides/caller-walkthrough.md). It turns on authentication, seeds a few library records with different read policies and calls the same URL as each user.
 
 ## Verb languages
 
@@ -174,11 +234,11 @@ See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),
 ## How it works
 
 Verbs, objects, capabilities and the shared budget are explained in
-[How it works](https://github.com/stackumi/restact-specs#how-it-works) in the specification README.
+[How it works](https://github.com/stackumi/restact#how-it-works) in the specification README.
 Three things are specific to this host:
 
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
-  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
+  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `504` or `507`
   respectively (`429` because the call spent its compute budget, which HTTP treats like a rate limit).
 - A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
   and `RESTACT_MAX_VERB_WALL_MS` ceilings.
@@ -240,6 +300,9 @@ For Codex CLI and Cursor:
 ./plugins/install-skills.sh --plugin restact-client --project /path/to/project
 ```
 
+[Walkthrough: an agent calls a verb on an object](docs/guides/agent-walkthrough.md) deploys a verb, shows it to an
+MCP client as a tool and calls it against an object, using only the release archives.
+
 [`restact mcp`](cli/docs/mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
 REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
 it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and listed in
@@ -247,6 +310,8 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 
 ## Demos
 
+- [Walkthrough: one verb, two callers](docs/guides/caller-walkthrough.md) deploys one function and calls it as two
+  users who read different records.
 - [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
   library.
 - The built-in site has a demo page at `/demos.html` when the server runs with
@@ -272,7 +337,7 @@ server advertises. `make conformance` runs it against restactd on both executor 
 | [Get started](docs/start/introduction.md) | [introduction](docs/start/introduction.md), [install](docs/start/install.md), [quickstart](docs/start/quickstart.md) and [tutorial](docs/start/tutorial.md) |
 | [Concepts](docs/concepts/overview.md) | verbs and objects, capabilities and budgets, identity and authority, discovery, language tiers |
 | [Guides](docs/guides/javascript.md) | JavaScript, Python, Rust, object data, composition, authentication, lifecycle hooks, schedules, external calls, AI agents, [embedding](docs/building-applications.md) and [authoring verbs](docs/authoring-verbs.md) |
-| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, troubleshooting |
+| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, [performance](docs/operate/performance.md), troubleshooting |
 | [Reference](docs/reference/errors.md) | errors, features, WIT, conformance, plus the top-level references below |
 | [HTTP API](docs/http-api.md) | every route, header and status |
 | [Configuration](docs/configuration.md) | environment variables, security, the production checklist |
@@ -282,12 +347,12 @@ server advertises. `make conformance` runs it against restactd on both executor 
 | [Development](docs/development.md) | building, testing, Docker, the [repository layout](docs/development.md#repository-layout) |
 | [Project](docs/project/status.md) | status, FAQ and contributing |
 | [Decisions](spec/decisions/README.md) | the architecture decision records, with a generated index |
-| [Specification](https://github.com/stackumi/restact-specs) | the draft, concepts and registries |
+| [Specification](https://github.com/stackumi/restact) | the draft, concepts and registries |
 
 ## Contributing
 
-`make bootstrap` installs the toolchain, `cargo-component`, `wasm-tools`, `wac`, `wkg` and the git
-hooks. `make help` lists the targets, `make ci` runs the full gate set, `make smoke` runs the fast
+`make bootstrap` installs the toolchain, `cargo-component`, `wasm-tools` and the git hooks. `make help`
+lists the targets, `make ci` runs most of the CI gates, `make smoke` runs the fast
 black-box suite and `make suites` runs the rest.
 
 A behavior change extends `scripts/spike-smoke.sh` and the conformance suite, and both must pass
@@ -300,8 +365,15 @@ restactd treats every upload as hostile; the [security model](docs/architecture/
 explains the design and [Configuration](docs/configuration.md#security) lists the defenses.
 
 Report vulnerabilities privately through GitHub private vulnerability reporting (this repository's
-Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details.
+Security tab), not in a public issue. If you cannot use GitHub, email security@restact.org.
+[SECURITY.md](SECURITY.md) has the details.
 
 ## License
 
-*No license file yet. The crates declare `Apache-2.0 OR MIT`, not yet final.*
+restactd is licensed under the [Apache License, Version 2.0](LICENSE). Contributions are accepted
+under the same licence, with a `Signed-off-by:` line on every commit; see
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+Every release archive, the runners tarball and each container image carries `THIRD-PARTY-LICENSES.txt`,
+which lists the licence of each third-party crate that artifact contains and the licence texts. The files
+are generated from the locked dependency graphs and committed under [`release/notices/`](release/notices).

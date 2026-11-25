@@ -33,7 +33,7 @@ else
 fi
 
 STAMP="$ROOT/.claude/handoffs/.nudge/$SID"
-if [ -e "$STAMP" ] && [ $(( $(date +%s) - $(stat -c %Y "$STAMP") )) -lt "$EVERY" ]; then exit 0; fi
+if [ -e "$STAMP" ] && [ $(( $(date +%s) - $(file_mtime "$STAMP") )) -lt "$EVERY" ]; then exit 0; fi
 mkdir -p "$(dirname "$STAMP")" && touch "$STAMP"
 
 MSG="Context is ~$((TOKENS / 1000))K tokens; auto-compaction is close and is held until this session's handoff is under $((HANDOFF_MAX_AGE / 60)) min old. ${WHAT} Rewrite it now (current task, decisions, active agents, next step), keeping \"session ${SID:0:8}\" in its first 3 lines — or, if this session keeps no program handoff, write the shared .claude/HANDOFF.md instead."

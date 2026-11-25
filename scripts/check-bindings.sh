@@ -39,15 +39,16 @@ bad()  { printf '  \033[31mDRIFT\033[0m %s\n' "$*"; }
 
 if ! command -v cargo-component >/dev/null 2>&1; then
   echo "ERROR: cargo-component is not installed — this guard cannot run." >&2
-  echo "       Install it with: cargo install cargo-component --locked   (or ./scripts/bootstrap.sh)" >&2
+  echo "       Install the version CI pins with ./scripts/bootstrap.sh" >&2
   exit 2
 fi
 
 say "Regenerating committed bindings with $(cargo component --version)"
 
-# Tracked generated bindings. git ls-files (not find) so an untracked scratch
-# copy under examples/ can never be mistaken for a guarded file.
-mapfile -t FILES < <(git ls-files 'examples/*/src/bindings.rs' | sort)
+# Tracked generated bindings, one level deep only (a nested crate such as
+# examples/wasm-runner/harness uses wasmtime bindgen, not cargo-component). git ls-files (not find)
+# so an untracked scratch copy under examples/ can never be mistaken for a guarded file.
+mapfile -t FILES < <(git ls-files ':(glob)examples/*/src/bindings.rs' | sort)
 if [ "${#FILES[@]}" -eq 0 ]; then
   echo "ERROR: no tracked examples/*/src/bindings.rs found — the guard is looking in the wrong place." >&2
   exit 2

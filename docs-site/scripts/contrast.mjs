@@ -71,6 +71,7 @@ export function ratio(fg, bg) {
  * of a UI component. */
 const PAIRS = [
   ['body text', '--ink', '--ground', 4.5],
+  ['header text on the brand band', '--on-brand', '--brand', 4.5],
   ['body text on a panel', '--ink', '--surface', 4.5],
   ['secondary text', '--ink-2', '--ground', 4.5],
   ['tertiary text, on its worst ground', '--ink-3', '--surface-2', 4.5],

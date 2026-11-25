@@ -30,7 +30,7 @@ The script prints an OK/MISSING table and exits 1 on any gap. Interpreting a mis
 
 With auth on (`RESTACT_JWT_SECRET`), an anonymous caller **may not mutate** (M3): deploy,
 management-plane writes, and data-plane `PUT`/`DELETE` return `401`. So mint a bearer for the
-seeding principal ("admin"/"wizard") and use it for every write. The token's `roles` map to
+seeding principal ("admin"/"wizard") with `restactd token mint` and use it for every write. The token's `roles` map to
 `Principal.roles`, so `role:admin` property ACLs and admin verbs are enforced by the host. Use
 the same secret the host runs with. (With no auth configured the host is intentionally open and
 anonymous may write — but seed with a token anyway so the app is portable to an authed host.)
@@ -61,14 +61,15 @@ choice.
   via the ancestor walk; a **more-specific definition** (`app/widget:view`, `app/widget/1001:view`)
   overrides it by depth. This is the core inheritance idea — one deployment serves a whole subtree.
 - A **composing verb** must declare every call edge (`&calls=system:log`); an undeclared edge is
-  `403` at invoke. A `function` may only call functions.
+  `403` at invoke. A `function` may only call functions. Each edge's kind is recorded when the caller
+  is deployed, so redeploy callers after a callee changes kind.
 - A **`runs_as=owner`** verb executes with its owner's authority (setuid-style) — for a curated
   mutation any caller may trigger but only the owner's authority may perform.
 
 ### 4. Set property ACLs + object `$policy` — after the verbs exist
 
 A declared property's ACL lives on its **carrier verb**: `PUT /v1/<obj>:<verb>/props` with a JSON
-array of `{name, acl:{read:[...], write:[...]}, ...}`. Matchers are the canonical vocabulary
+object `{"dataProperties": [{name, acl:{read:[...], write:[...]}, ...}]}` (a bare array is `400`). Matchers are the canonical vocabulary
 (`public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:k=v`, and per-instance `prop:<name>`).
 An object baseline `$policy` (`{read,write,delete}`) is written on the data plane; **a `$policy`
 dimension write REPLACES that dimension's list**, so include every matcher you still want.
@@ -95,7 +96,7 @@ A subscription's topic object must already exist and be readable by the register
 the `admin-reset` token → `POST /admin/reset` as an admitted principal (wipes ALL tenant state,
 re-runs the startup bootstrap — restart-over-fresh-data-dir equivalence, though the event `seq`
 survives for SSE cursors; it answers `409 conflict` while a checkpoint runs, so retry) → re-run the idempotent seed. Without the feature, the seed's own
-idempotency is the reset; groom prior-session strays with individual `DELETE`s.
+idempotency is the reset; groom prior-session strays with individual `DELETE`s. On PostgreSQL the reset is not atomic across nodes: stop the other nodes and have no management writes in flight, reset on one, then restart them.
 
 Treat the seed script + its object-data file as the app's **restorable checkpoint**. Stamp the
 data file with a format version and have the seed refuse a stale/foreign file (the

@@ -6,7 +6,7 @@ A client asks the server what it supports instead of assuming. The answer is a J
 curl localhost:8080/.well-known/restact
 ```
 
-The response has two top-level members: `service`, the server's configuration, and `verbs`, every deployed verb with its route and descriptor.
+The response has two top-level members: `service`, the server's configuration, and `verbs`, the deployed verbs visible to the caller (those it may read, run or own) with their route and descriptor.
 
 ```json
 {
@@ -26,6 +26,10 @@ The response has two top-level members: `service`, the server's configuration, a
 ```
 
 This is trimmed; the real document carries more members. Some, such as `delegation` and `subTokenTtl`, appear only when their feature is on. See the [HTTP API](../http-api.md#discovery) for the full shape.
+
+## The base URL
+
+The URL a client is given is a base URL: a scheme, an authority and, for a server mounted under a path, a prefix, as in `https://h.example/restact`. restactd has no prefix. A client appends every path to the base as text, so discovery is at `<base>/.well-known/restact`, and it does not derive the base from another URL or ask the origin's root. A `Location` (the one on a `202` too), `service.openapi`, `$links` or `$verbs` value is a reference: resolve it against the URL of the request that returned it. Object paths and routes (a discovery `route`, a `$name`, an event topic) never carry the prefix.
 
 ## What `service` tells you
 
@@ -53,6 +57,6 @@ The conformance suite relies on the same mechanism. It reads the discovery docum
 
 ## OpenAPI
 
-`GET /openapi.json` returns an OpenAPI 3.1 document of the live surface: every discovered verb route as a path, with the REST:ACT descriptor attached under `x-restact`. It is built from the same source as discovery, so it reveals nothing the unauthenticated discovery document does not. It carries a strong `ETag` and honours `If-None-Match`. The server always serves it, and `service.openapi` points to it.
+`GET /openapi.json` returns an OpenAPI 3.1 document of the live surface: every verb route the caller may read or invoke as a path, with the REST:ACT descriptor attached under `x-restact`. It is built from the same source and filtered the same way as discovery, so it reveals nothing the discovery document does not show that caller. Its strong `ETag` is a hash of the filtered body, so a tag from one caller's view never matches another's. It honours `If-None-Match`. The server always serves it, and `service.openapi` points to it.
 
 An operator can set `RESTACT_OPENAPI_SPEC` to a hand-written OpenAPI 3.1 file. The server then merges that document with the live parts on each request: verb descriptors always stay current, and the operator's own operation objects and data-plane documentation pass through. See [Configuration](../configuration.md).

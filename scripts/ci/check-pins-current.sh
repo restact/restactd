@@ -48,6 +48,8 @@ SOURCES = {
     "pnpm": ("npm", "pnpm"),
     "gitleaks": ("github", "gitleaks/gitleaks"),
     "shellcheck": ("github", "koalaman/shellcheck"),
+    "actionlint": ("github", "rhysd/actionlint"),
+    "zizmor": ("github", "zizmorcore/zizmor"),
     "rust": ("github", "rust-lang/rust"),
 }
 EXACT = re.compile(r"^\d+\.\d+\.\d+$")
@@ -65,7 +67,7 @@ def mise_pins(d):
             continue
         v = m.group(3) or m.group(4)
         if v and EXACT.match(v):
-            out[m.group(2)] = v
+            out[re.sub(r"^.*[:/]", "", m.group(2))] = v  # a `backend:owner/repo/name` key is the tool `name`
     return out
 
 def workflow_pins(d):

@@ -19,6 +19,7 @@
 //! produced, so a store with many precedence changes is never held in memory.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::store::AttrsExt;
 use std::io::{self, Write};
 
 use crate::ancestry_guard::{anchor_owned_by, AncestryGuard};
@@ -206,7 +207,7 @@ fn guard_off_note() -> &'static str {
 
 /// `$provenance.created.at` as stored: a fixed-width UTC RFC 3339 stamp, which orders as text. Any
 /// other shape is no stamp.
-fn created_at(attrs: &BTreeMap<String, String>) -> Option<String> {
+fn created_at(attrs: &crate::store::Attrs) -> Option<String> {
     let at = provenance::body(attrs).get("created")?.get("at")?.as_str()?.to_string();
     let b = at.as_bytes();
     let shaped = b.len() == 20
@@ -253,13 +254,13 @@ struct Row {
 
 /// An owner that is the anonymous principal: an open host stores none, an authenticated host
 /// stores the reserved subject. The guard's own probe treats both alike.
-fn anonymous(owner: Option<&String>) -> bool {
-    owner.is_none_or(|o| o == "anonymous")
+fn anonymous(owner: Option<&serde_json::Value>) -> bool {
+    owner.is_none_or(|o| o.as_str() == Some("anonymous"))
 }
 
 /// Does the stored object equal what bootstrap writes at `path`: anonymous, the expected user
 /// attributes and no system key beyond the owner and the provenance?
-fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &BTreeMap<String, String>) -> bool {
+fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &crate::store::Attrs) -> bool {
     let Some(want) = seeds.objects.get(path) else { return false };
     if !anonymous(attrs.get("$owner")) {
         return false;
@@ -333,7 +334,7 @@ pub(crate) fn audit(
         for p in &paths {
             let attrs = store.get_attrs(p)?;
             let bootstrap = is_bootstrap_object(seeds, p, &attrs);
-            rows.insert(p, Row { owner: attrs.get("$owner").cloned(), created: created_at(&attrs), bootstrap });
+            rows.insert(p, Row { owner: attrs.str_of("$owner").map(String::from), created: created_at(&attrs), bootstrap });
         }
         #[derive(Default)]
         struct Acc {
@@ -355,7 +356,7 @@ pub(crate) fn audit(
                 let ancestor = &path[..end];
                 end += 1;
                 let Some(a) = rows.get(ancestor) else { continue };
-                if probe_row_is_foreign(row.owner.as_ref(), a.owner.as_deref()) {
+                if probe_row_is_foreign(row.owner.as_deref(), a.owner.as_deref()) {
                     let e = acc.entry(ancestor).or_default();
                     e.stamps.push(row.created.clone());
                     e.owners.insert(row.owner.clone());
@@ -429,7 +430,7 @@ pub(crate) fn audit(
         for (route, anchor, owner) in defs {
             let attrs = store.get_attrs(&anchor)?;
             if !anchor_owned_by(&attrs, &owner) {
-                let anchor_owner = (!attrs.is_empty()).then(|| attrs.get("$owner").cloned());
+                let anchor_owner = (!attrs.is_empty()).then(|| attrs.str_of("$owner").map(String::from));
                 let bootstrap = anchor_owner.is_some() && is_bootstrap_object(seeds, &anchor, &attrs) && is_bootstrap_verb(seeds, map, &crate::registry::canonical_route(&route));
                 orphans.push(Orphan { route, anchor, owner, anchor_owner, bootstrap });
             }
@@ -484,7 +485,7 @@ mod tests {
     fn only_a_fixed_width_utc_stamp_is_a_stamp() {
         let with = |at: &str| {
             let mut m = BTreeMap::new();
-            m.insert("$provenance".to_string(), format!(r#"{{"created":{{"at":"{at}"}}}}"#));
+            m.insert("$provenance".to_string(), serde_json::Value::from(format!(r#"{{"created":{{"at":"{at}"}}}}"#)));
             m
         };
         assert_eq!(created_at(&with("2026-10-01T00:00:00Z")), s("2026-10-01T00:00:00Z"));

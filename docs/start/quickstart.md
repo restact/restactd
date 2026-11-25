@@ -2,21 +2,22 @@
 
 In about five minutes you will deploy a JavaScript function and an action, call both, read the server's discovery document and watch the sandbox stop a runaway verb. You need a running restactd with the JavaScript runner and the `restact` command line; see [Install](install.md). `curl` appears where the raw HTTP is the point.
 
+The commands assume `restactd` and `restact` are on your `PATH`, as set up in [Unpack and run](install.md#unpack-and-run). Run the host in one terminal and everything else in a second; a new terminal has to set `VERSION`, `TARGET` and the `PATH` line again.
+
 The examples assume the host at `localhost:8080`. The default configuration has no authentication, so every call below works without credentials. Data lives in memory and is gone when you stop the server.
 
 ## 1. Start the host
 
-From the repository root:
+Start the `restactd` you installed ([Install](install.md)):
 
 ```sh
-cargo run -p restactd
+restactd
 ```
 
-In another terminal, build the client and check that the server answers:
+In another terminal, put the `restact` client on your `PATH` and check that the server answers. If you built from a checkout instead, run `cargo run -p restactd` from the repository root, and `cargo build -p restact` followed by `export PATH="$PWD/target/debug:$PATH"` for the client.
 
 ```sh
-cargo build -p restact
-export PATH="$PWD/target/debug:$PATH"
+restact --version
 curl localhost:8080/healthz
 ```
 
@@ -63,7 +64,7 @@ location: /v1/greeter:hello
 …
 ```
 
-The query parameters say what you are deploying. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. The response body is a JSON descriptor of the deployed verb.
+The query parameters say what you are deploying. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. The response body is a JSON object with the verb's `verb` route, `kind`, the `sha256` of its source and its `imports`. The full descriptor is in the discovery document and at `:verb/meta`.
 
 ## 3. Call it with GET
 
@@ -153,7 +154,7 @@ restact discover
 
 That prints a summary: the version, the object binding mode, the features, the accepted languages and the verbs. `restact discover --raw` prints the whole document, which is what `curl localhost:8080/.well-known/restact` returns.
 
-The document has two parts. `service` carries the accepted source languages, the list of optional `features` this host advertises, and the default limits. `verbs` lists every deployed verb with its route, kind and capabilities. Your two verbs appear there:
+The document has two parts. `service` carries the accepted source languages, the list of optional `features` this host advertises, and the default limits. `verbs` lists the deployed verbs the caller may see (read, run or own) with their route, kind and capabilities. Your two verbs appear there:
 
 ```json
 {
@@ -227,7 +228,7 @@ restact call notes/todo:save --post --input '{"text":"x"}'
 ```
 
 ```text
-restact: not-found (HTTP 404): no verb deployed
+restact: verb-not-deployed (HTTP 404): no verb deployed
 ```
 
 Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. Set `RESTACT_DATA_DIR` to a directory to keep verbs and data across restarts.
@@ -237,5 +238,8 @@ Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. 
 - Build a multi-user app with object data, queries, authentication and a lifecycle hook: [Tutorial: build a small app](tutorial.md).
 - Understand the pieces: [The model in one page](../concepts/overview.md).
 - Write verbs in depth: [JavaScript](../guides/javascript.md), [Python](../guides/python.md), [Rust](../guides/rust.md).
+- Control a verb's status, headers and redirects: [HTTP verbs](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects).
 - Every route, header and status code: [HTTP API](../http-api.md).
+- Call a verb from an AI agent over MCP: [Walkthrough: an agent calls a verb on an object](../guides/agent-walkthrough.md).
 - Turn on authentication: [Add authentication](../guides/authentication.md).
+- See a verb run with its caller's permissions: [Walkthrough: one verb, two callers](../guides/caller-walkthrough.md).

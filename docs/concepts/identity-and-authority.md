@@ -16,17 +16,19 @@ A verb executes as the principal that called it. Its effective authority is the 
 - what the verb declared it needs (its imports and call graph),
 - what the target's policy allows.
 
-A verb therefore cannot do anything the caller could not do directly. When verbs call verbs, each callee runs with at most the caller's authority. Cost is charged to the caller.
+A verb therefore cannot do anything the caller could not do directly, unless it is deployed to run as its owner. When verbs call verbs, each callee runs with at most the caller's authority. Cost is charged to the caller.
 
-A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups` and individual token claims. That lets it key data per user or record an audit line. It cannot change them.
+A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, individual token claims, `actor` (`delegated` when a delegation bounds the call) and `subject-kind`. By default `subject` is a pairwise identifier (opaque, stable for one user towards one verb owner, different between owners) and `claim` returns nothing except operator-listed names; `subject-kind` says whether the host gives `pairwise` or `real` values. That lets it key data per user or record an audit line. To store the real subject (for a `prop:` matcher), a verb with `object` calls `set-subject`, which on a pairwise host needs the caller's token to carry the `identity:disclose` scope: the caller agrees to it. It cannot change the identity itself.
+
+[Walkthrough: one verb, two callers](../guides/caller-walkthrough.md) shows this on a running server.
 
 ### Running as the owner
 
-A verb deployed with `?runs_as=owner` is the exception. It runs with its owner's subject-only authority, like a setuid program. The execute check still runs against the real caller, and the bill still goes to the caller. Use it for a privileged operation the platform deliberately exposes, such as a write that only the owner could otherwise perform. Lifecycle hooks work the same way: they run as the principal who deployed the hook, not as the user who triggered it.
+A verb deployed with `?runs_as=owner` is the exception. It runs with its owner's subject-only authority, like a setuid program. Inside it `subject` is the owner; `invoker`, available only to a verb deployed with `?invoker=1`, returns the subject that started the call tree. The execute check still runs against the real caller, and the bill still goes to the caller. Use it for a privileged operation the platform deliberately exposes, such as a write that only the owner could otherwise perform. Lifecycle hooks work the same way: they run as the principal who deployed the hook, not as the user who triggered it.
 
 ## Policies and matchers
 
-Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions (`read`, `write`, `execute`, `manage`) to lists of matchers. A request is allowed if any matcher in the list admits the principal.
+Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`; managing a verb is always owner-only. An object `$policy` takes `read`, `write` and `delete`. A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |
 |---|---|
@@ -37,6 +39,8 @@ Verbs, individual object properties and whole objects each carry an access polic
 | `group:<g>` | principals in a group |
 | `scope:<s>` | principals whose token carries an OAuth scope |
 | `claim:<k>=<v>` | principals whose token has that claim value |
+| `prop:<name>` | the subject stored in the named property of the object (object policies and property ACLs; admits no one on an object with no data) |
+| `readers:<path>` | whoever may read the object at `<path>`, checked live (verb policies only) |
 
 A new verb defaults to `owner` for `execute`, `read` and `write`, so on a host with authentication only its deployer can run it until the policy is widened (for example `{"execute":"public"}` on `…:verb/policy`). The first writer of an object becomes its owner, and a verb's deployer owns the verb. Object-level `$policy` sets a baseline `read`, `write` and `delete` rule for an object, and property ACLs can narrow it. A property can also be declared write-once. For per-instance rules, `prop:<name>` admits the subject named by that object's own `<name>` value. The routes for editing policies are in the [HTTP API](../http-api.md).
 
@@ -55,10 +59,10 @@ A dedicated permission to create beneath an object, granted by the object's owne
 
 ## Anonymous callers
 
-Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read and invoke public actions but cannot mutate. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them. A verb's execute policy still decides whether an anonymous caller may invoke it.
+Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read and invoke public actions but cannot mutate. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them, and `GET /v1/<object>?meta=policy` answers `404`, since an anonymous caller owns nothing to set. A verb's execute policy still decides whether an anonymous caller may invoke it.
 
 With no authentication configured, the deployment is open on purpose: every caller is anonymous and therefore the owner of anything anonymous created. Do not expose such a host beyond loopback.
 
 ## Who may define a verb
 
-Replacing the code of an existing verb is governed by that verb's write policy. Defining a verb at a new route depends on the binding mode (see [Verbs, objects and routes](verbs-and-objects.md#binding-modes)): under the coupled modes you must own the object you deploy onto. On a host with auth configured, every verb at the service root or on a leading-wildcard route is limited to the operator named by `RESTACT_ADMIN_RESET`. The full rules are in [Configuration](../configuration.md#who-may-define-a-verb-where).
+Replacing the code of an existing verb is governed by that verb's write policy. Defining a verb at a new route depends on the binding mode (see [Verbs, objects and routes](verbs-and-objects.md#binding-modes)): under the coupled modes you must own the object you deploy onto. On a host with auth configured, every verb at the service root or on a leading-wildcard route is limited to an operator subject, a `sub:` entry of `RESTACT_ADMIN_RESET`. The full rules are in [Configuration](../configuration.md#who-may-define-a-verb-where).

@@ -4,8 +4,11 @@
 //! could otherwise disagree about what the body says. The rule follows I-JSON (RFC 7493
 //! section 2.3).
 //!
+//! [`from_slice`] refuses a string or member name holding U+0000 too (#863: PostgreSQL cannot store it).
+//! [`from_slice_allow_nul`] admits it, for output the host does not store.
+//!
 //! Use [`from_slice`] at every site that parses a request body the host acts on. Verb input
-//! is handed to the guest unparsed and does not come through here.
+//! is handed to the guest unparsed; a `json` property value a guest hands back does come through here.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -15,74 +18,89 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
 const DUPLICATE: &str = "duplicate member name";
+const NUL: &str = "U+0000 is not allowed in a string or member name";
 
-struct Strict(Value);
+struct Strict<const REFUSE_NUL: bool>(Value);
 
-struct StrictVisitor;
+struct StrictVisitor<const REFUSE_NUL: bool>;
 
-impl<'de> Visitor<'de> for StrictVisitor {
-    type Value = Strict;
+impl<'de, const REFUSE_NUL: bool> Visitor<'de> for StrictVisitor<REFUSE_NUL> {
+    type Value = Strict<REFUSE_NUL>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("any valid JSON value")
     }
 
-    fn visit_bool<E>(self, v: bool) -> Result<Strict, E> {
+    fn visit_bool<E>(self, v: bool) -> Result<Strict<REFUSE_NUL>, E> {
         Ok(Strict(Value::Bool(v)))
     }
-    fn visit_i64<E>(self, v: i64) -> Result<Strict, E> {
+    fn visit_i64<E>(self, v: i64) -> Result<Strict<REFUSE_NUL>, E> {
         Ok(Strict(Value::Number(v.into())))
     }
-    fn visit_u64<E>(self, v: u64) -> Result<Strict, E> {
+    fn visit_u64<E>(self, v: u64) -> Result<Strict<REFUSE_NUL>, E> {
         Ok(Strict(Value::Number(v.into())))
     }
-    fn visit_f64<E>(self, v: f64) -> Result<Strict, E> {
+    fn visit_f64<E>(self, v: f64) -> Result<Strict<REFUSE_NUL>, E> {
         Ok(Strict(Number::from_f64(v).map_or(Value::Null, Value::Number)))
     }
-    fn visit_str<E>(self, v: &str) -> Result<Strict, E> {
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Strict<REFUSE_NUL>, E> {
+        if REFUSE_NUL && v.contains('\0') {
+            return Err(E::custom(NUL));
+        }
         Ok(Strict(Value::String(v.to_owned())))
     }
-    fn visit_string<E>(self, v: String) -> Result<Strict, E> {
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Strict<REFUSE_NUL>, E> {
+        if REFUSE_NUL && v.contains('\0') {
+            return Err(E::custom(NUL));
+        }
         Ok(Strict(Value::String(v)))
     }
-    fn visit_unit<E>(self) -> Result<Strict, E> {
+    fn visit_unit<E>(self) -> Result<Strict<REFUSE_NUL>, E> {
         Ok(Strict(Value::Null))
     }
-    fn visit_none<E>(self) -> Result<Strict, E> {
+    fn visit_none<E>(self) -> Result<Strict<REFUSE_NUL>, E> {
         Ok(Strict(Value::Null))
     }
-    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Strict, D::Error> {
-        Strict::deserialize(d)
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Strict<REFUSE_NUL>, D::Error> {
+        Strict::<REFUSE_NUL>::deserialize(d)
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict<REFUSE_NUL>, A::Error> {
         let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
-        while let Some(Strict(v)) = seq.next_element()? {
+        while let Some(Strict::<REFUSE_NUL>(v)) = seq.next_element()? {
             out.push(v);
         }
         Ok(Strict(Value::Array(out)))
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict<REFUSE_NUL>, A::Error> {
         let mut out = Map::new();
         while let Some(k) = map.next_key::<String>()? {
+            if REFUSE_NUL && k.contains('\0') {
+                return Err(de::Error::custom(NUL));
+            }
             if out.contains_key(&k) {
                 return Err(duplicate(&k));
             }
-            let Strict(v) = map.next_value()?;
+            let Strict::<REFUSE_NUL>(v) = map.next_value()?;
             out.insert(k, v);
         }
         Ok(Strict(Value::Object(out)))
     }
 }
 
-impl<'de> Deserialize<'de> for Strict {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Strict, D::Error> {
-        d.deserialize_any(StrictVisitor)
+impl<'de, const REFUSE_NUL: bool> Deserialize<'de> for Strict<REFUSE_NUL> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Strict<REFUSE_NUL>, D::Error> {
+        d.deserialize_any(StrictVisitor::<REFUSE_NUL>)
     }
 }
 
 /// Parse a request body to a `Value`, refusing a repeated member name at any depth.
 pub(crate) fn from_slice(body: &[u8]) -> Result<Value, serde_json::Error> {
-    serde_json::from_slice::<Strict>(body).map(|s| s.0)
+    serde_json::from_slice::<Strict<true>>(body).map(|s| s.0)
+}
+
+/// Like [`from_slice`] but admits U+0000: the NUL refusal protects storage, and a verb's output is not stored.
+pub(crate) fn from_slice_allow_nul(body: &[u8]) -> Result<Value, serde_json::Error> {
+    serde_json::from_slice::<Strict<false>>(body).map(|s| s.0)
 }
 
 /// Validates a body without building a value: a unit-valued visitor that keeps only the
@@ -177,6 +195,13 @@ pub(crate) fn repeat_refusal(body: &[u8], instance: &str) -> Option<axum::respon
     Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {detail}"), instance))
 }
 
+/// The U+0000 refusal (400) when `body` holds U+0000 in a string or member name; any other parse
+/// error is left to the site's own parse. Lets a handler refuse before an existence check.
+pub(crate) fn nul_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
+    let e = from_slice(body).err().filter(|e| e.to_string().starts_with(NUL))?;
+    Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), instance))
+}
+
 /// The repeat message (`duplicate member name "x"`) when `body` repeats a member name.
 pub(crate) fn repeat_detail(body: &[u8]) -> Option<String> {
     let msg = serde_json::from_slice::<Check>(body).err()?.to_string();
@@ -190,6 +215,12 @@ pub(crate) fn typed_from_slice<T: serde::de::DeserializeOwned>(body: &[u8]) -> R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nul_is_refused_by_from_slice_and_admitted_by_allow_nul() {
+        assert!(super::from_slice(br#""\u0000""#).is_err());
+        assert_eq!(super::from_slice_allow_nul(br#""\u0000""#).unwrap(), serde_json::json!("\u{0}"));
+    }
+
     use super::*;
 
     #[test]

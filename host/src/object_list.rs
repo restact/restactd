@@ -106,7 +106,7 @@ pub(crate) fn list_objects_op(
             );
         }
         if prefix.contains('\0')
-            || !crate::wasm_exec::is_addressable_object_path(prefix.strip_suffix('/').unwrap_or(prefix))
+            || !crate::wasm_exec::has_addressable_shape(prefix.strip_suffix('/').unwrap_or(prefix))
         {
             return problem(
                 StatusCode::BAD_REQUEST,
@@ -140,7 +140,8 @@ pub(crate) fn list_objects_op(
                 "",
             );
         }
-        Err(crate::PageTokenError::StoreUnavailable) => {
+        // The listing passes no deadline, so DeadlinePassed cannot occur; it reads as unavailable.
+        Err(crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed) => {
             return problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -149,7 +150,7 @@ pub(crate) fn list_objects_op(
             );
         }
         Err(e) => {
-            return problem(StatusCode::INTERNAL_SERVER_ERROR, "host-error", e.to_string(), "");
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string(), "");
         }
     };
 
@@ -163,7 +164,7 @@ pub(crate) fn list_objects_op(
                 let mut values = serde_json::Map::new();
                 for name in names {
                     if let Some(v) = o.readable.get(name) {
-                        values.insert(name.clone(), serde_json::Value::String(v.clone()));
+                        values.insert(name.clone(), v.clone());
                     }
                 }
                 entry["values"] = serde_json::Value::Object(values);

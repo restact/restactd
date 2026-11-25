@@ -124,14 +124,20 @@ pub fn resolve_object_binding(
 }
 
 /// A verb's authorization policy: each action is an OR-list of canonical subject
-/// matchers ([`Subject`]). `public`/`owner` remain the common case (and the
-/// default), now generalized to the full matcher vocabulary (ADR-0007).
+/// matchers (`Subject`). `public`/`owner` are the common case and the
+/// default; any matcher in the vocabulary may appear (ADR-0007).
 #[derive(Clone, Debug)]
 pub struct Policy {
     /// The owning subject; `"anonymous"` for a verb uploaded without auth.
     pub owner: String,
+    /// Subjects allowed to read the verb's code, policy, metadata and declared properties.
+    /// Discovery lists the verb to these subjects, to `execute`'s, and to the owner (ADR-0139 D1).
     pub read: Vec<Subject>,
+    /// Subjects allowed to execute the verb.
     pub execute: Vec<Subject>,
+    /// Subjects allowed to change the verb's code (a redeploy included) and declared properties,
+    /// roll it back, and read its deployment history. Replacing its policy and removing it are
+    /// owner-only (ADR-0060 D3).
     pub write: Vec<Subject>,
 }
 
@@ -175,7 +181,7 @@ impl Policy {
     ///
     /// `readers` resolves the verb-only `readers:<path>` matcher (ADR-0108 D7)
     /// against the live object store, fresh on every call (no cache).
-    pub fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
+    pub(crate) fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
         match action {
             Action::Manage => Subject::Owner.matches(p, &self.owner),
             _ => self
@@ -183,6 +189,15 @@ impl Policy {
                 .iter()
                 .any(|s| s.matches_verb(p, &self.owner, readers)),
         }
+    }
+
+    /// ADR-0139 D1: whether discovery lists this verb to `p` -- the policy admits `p` for read or
+    /// execute, or `p` owns it. A path-scoped sub-token reaches no verb route, so it sees none.
+    pub(crate) fn visible_to(&self, p: &Principal, readers: &dyn ReadersResolver) -> bool {
+        if p.sub_scope.is_some() {
+            return false;
+        }
+        self.allows(Action::Read, p, readers) || self.allows(Action::Execute, p, readers) || self.allows(Action::Manage, p, readers)
     }
 }
 
@@ -198,7 +213,9 @@ impl Policy {
 pub enum Subject {
     /// Anyone (including anonymous).
     Public,
-    /// The resource owner (the verb's `policy.owner`).
+    /// The resource owner: the verb's `owner` in a [`Policy`]; in a [`PropAcl`] or an object
+    /// `$policy`, the object's `$owner` (the writer, on a creating write), except that a
+    /// `shared` property's ACL takes the declaring verb's owner (ADR-0112 D5).
     Owner,
     /// A specific token subject (`sub:` claim).
     Sub(String),
@@ -218,11 +235,11 @@ pub enum Subject {
     /// management path rejects it outright.
     Prop(String),
     /// `readers:<path>` (ADR-0108 D7): admits whoever may `read` the concrete
-    /// object at `<path>`. VERB POLICY ONLY, and produced only by
+    /// object at `<path>`. VERB POLICY ONLY; the parsers produce it only through
     /// [`Subject::parse_verb`] / [`Subject::try_parse_verb`] — the shared lenient
     /// [`Subject::parse`] still returns `Never` for it, so object `$policy` and
     /// property ACLs (which load through `parse_subjects`) stay deny-all.
-    /// Evaluated live, only via [`Subject::matches_verb`] at the verb-policy
+    /// Evaluated live, only via `Subject::matches_verb` at the verb-policy
     /// enforcement sites; every other evaluation path treats it as a non-match.
     Readers(String),
     /// A malformed/unknown matcher — admits no one (fail closed).
@@ -292,7 +309,7 @@ impl Subject {
     /// Verb-policy parse (ADR-0108 D7): [`Subject::parse`] plus the verb-only
     /// `readers:<path>` matcher. The prefix is case-sensitive and exact (no
     /// surrounding whitespace); the path must be a concrete object path
-    /// ([`crate::egress::valid_object_path`]) with no wildcard (`*`) or `{…}`
+    /// (`crate::egress::valid_object_path`) with no wildcard (`*`) or `{…}`
     /// segment. Anything malformed fails closed (`Never`).
     pub fn parse_verb(s: &str) -> Subject {
         match s.strip_prefix("readers:") {
@@ -346,7 +363,7 @@ impl Subject {
     /// `readers:<path>` matcher, which admits `p` exactly when `readers` says
     /// `p` can read that object right now. The ONLY evaluation path for
     /// `Subject::Readers`; object `$policy` and property ACLs never reach it.
-    pub fn matches_verb(&self, p: &Principal, owner: &str, readers: &dyn ReadersResolver) -> bool {
+    pub(crate) fn matches_verb(&self, p: &Principal, owner: &str, readers: &dyn ReadersResolver) -> bool {
         match self {
             Subject::Readers(path) => readers.principal_can_read(path, p),
             other => other.matches(p, owner),
@@ -370,7 +387,7 @@ impl Subject {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         match self {
             Subject::Public => true,
@@ -430,17 +447,23 @@ pub fn render_subjects(subs: &[Subject]) -> Vec<String> {
 
 /// Parse a `RESTACT_ADMIN_*` env value into admin-endpoint matchers (ADR-0047/
 /// ADR-0048). Admin endpoints have NO resource context, so `owner`/`prop:` are
-/// meaningless there; fail-closed: any empty, unknown, or unsupported token
+/// meaningless there; fail-closed: any empty, unknown, or unsupported token (an empty
+/// `sub:` id included, as in `parse_reown_matchers`)
 /// disables the feature entirely (`None`, with a `tracing::warn!` event on
 /// stderr, conditional on `RESTACT_LOG`) — an admin
 /// gate is never half-configured.
 pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
     let raw = std::env::var(env_key).ok().filter(|s| !s.is_empty())?;
+    parse_admin_value(env_key, &raw)
+}
+
+/// [`parse_admin_matchers`] over an already-read value; `env_key` only names it in the warning.
+pub(crate) fn parse_admin_value(env_key: &str, raw: &str) -> Option<Vec<Subject>> {
     let tokens: Vec<String> =
         raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let subs = parse_subjects(&tokens);
     let unsupported =
-        subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)));
+        subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)) || matches!(s, Subject::Sub(id) if id.is_empty()));
     if subs.is_empty() || unsupported {
         // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
         // layout constraint) — the runtime bytes are unchanged, since a
@@ -448,7 +471,7 @@ pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
         // time as the equivalent single-line literal.
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF"
+            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/an empty sub: id/unknown); the feature stays OFF"
         );
         None
     } else {
@@ -486,8 +509,8 @@ pub(crate) fn parse_reown_matchers(raw: Option<&str>, auth_configured: bool) -> 
 /// Storage scope of a declared data property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropScope {
-    /// Stored on the concrete object the verb is invoked on (default; today's
-    /// behavior). Each entity instance has independent state.
+    /// Stored on the concrete object the verb is invoked on (the default). Each entity
+    /// instance has independent state.
     Instance,
     /// Stored on the object the property is DECLARED on (the definition
     /// pattern/ancestor) — one value shared across all instances.
@@ -495,12 +518,16 @@ pub enum PropScope {
 }
 
 impl PropScope {
+    /// The wire token (`instance` or `shared`) used in declared properties.
     pub fn as_str(self) -> &'static str {
         match self {
             PropScope::Instance => "instance",
             PropScope::Shared => "shared",
         }
     }
+    /// Parse a scope token; anything other than `shared` is `Instance`.
+    // Infallible, so not the fallible `std::str::FromStr` contract.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "shared" => PropScope::Shared,
@@ -513,7 +540,9 @@ impl PropScope {
 /// principal; an empty list denies (but the defaults below grant sensibly).
 #[derive(Clone, Debug)]
 pub struct PropAcl {
+    /// Subjects allowed to read the property.
     pub read: Vec<Subject>,
+    /// Subjects allowed to write the property.
     pub write: Vec<Subject>,
 }
 
@@ -537,15 +566,17 @@ impl PropAcl {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
+    /// Whether the write ACL admits `p`; `attrs` and `owner` resolve `prop:` and `owner`
+    /// matchers as for reads.
     pub fn allows_write_ctx(
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -554,22 +585,40 @@ impl PropAcl {
 /// A declared data property on an object (data-properties profile, ADR-0020).
 #[derive(Clone, Debug)]
 pub struct PropertyDef {
+    /// The property's name, unique within the object.
     pub name: String,
+    /// Whether the value is held per object instance or once for the declaring object.
     pub scope: PropScope,
     /// Write-once: a write to an already-set value MUST fail.
     pub final_: bool,
     /// Optional declared type (advisory; e.g. "integer", "string").
     pub ty: Option<String>,
-    /// Optional default value (string-encoded). When `inherit` is set this is the
+    /// Optional default value (any JSON value but null, ADR-0136 D7). When `inherit` is set this is the
     /// base-case fallback if no ancestor holds a value (ADR-0031).
-    pub default: Option<String>,
+    pub default: Option<serde_json::Value>,
     /// Value inheritance (ADR-0031). When true, reading a concrete object that
     /// lacks this property falls back to the nearest ANCESTOR object's stored
     /// value (walking the path hierarchy), then to `default`. When false (the
-    /// default) the property never inherits a value — exactly today's behavior,
-    /// so plain REST is unaffected. Only meaningful for `instance` scope.
+    /// default) the property never inherits a value, so plain REST is unaffected.
+    /// Only meaningful for `instance` scope.
     pub inherit: bool,
+    /// Who may read and write this property, checked on top of the object's own policy.
     pub acl: PropAcl,
+}
+
+impl PropertyDef {
+    /// Whether a stored member of this declaration can be part of an instance
+    /// representation at all: `shared` state never is. The one scope clause behind
+    /// both the per-row member gate and the static ordering gate.
+    pub fn in_instance_representation(&self) -> bool {
+        self.scope != PropScope::Shared
+    }
+    /// Whether a direct read would show this member to `principal` on EVERY row it
+    /// could sit on, without consulting the row: instance scope AND a read ACL that
+    /// statically admits the caller. A column that fails this orders as absent.
+    pub fn statically_admits_member_read(&self, principal: &Principal) -> bool {
+        self.in_instance_representation() && self.acl.statically_admits_read(principal)
+    }
 }
 
 /// A baseline object-level authorization policy (ADR-0031). Gates the bare-object
@@ -608,7 +657,7 @@ impl ObjectPolicy {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -616,7 +665,7 @@ impl ObjectPolicy {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -624,14 +673,190 @@ impl ObjectPolicy {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.delete.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
 }
 
+/// One normalized principal class for the accessor read-boundary comparison: what a matcher
+/// admits, independent of any concrete caller.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReadAtom {
+    Everyone,
+    Anon,
+    Sub(String),
+    Role(String),
+    Group(String),
+    Scope(String),
+    Claim(String, String),
+}
+
+/// Normalize a matcher list to atoms. `readers:` and `never` match no one here, `owner` is the
+/// anonymous principal only for the anonymous owner (as `matches_ctx`), and `prop:` resolves
+/// against `attrs` to a named subject, or nothing.
+pub(crate) fn read_atoms(
+    subjects: &[Subject],
+    owner: &str,
+    attrs: Option<&crate::store::Attrs>,
+) -> Vec<ReadAtom> {
+    subjects
+        .iter()
+        .filter_map(|s| match s {
+            Subject::Public => Some(ReadAtom::Everyone),
+            Subject::Owner if owner == "anonymous" => Some(ReadAtom::Anon),
+            Subject::Owner => Some(ReadAtom::Sub(owner.to_string())),
+            Subject::Sub(v) => Some(ReadAtom::Sub(v.clone())),
+            Subject::Role(v) => Some(ReadAtom::Role(v.clone())),
+            Subject::Group(v) => Some(ReadAtom::Group(v.clone())),
+            Subject::Scope(v) => Some(ReadAtom::Scope(v.clone())),
+            Subject::Claim(k, v) => Some(ReadAtom::Claim(k.clone(), v.clone())),
+            Subject::Prop(n) => match attrs.and_then(|a| a.get(n)).and_then(serde_json::Value::as_str) {
+                Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
+                _ => None,
+            },
+            Subject::Readers(_) | Subject::Never => None,
+        })
+        .collect()
+}
+
+/// The read policy an object had at the instant it was deleted, as principal-independent atoms
+/// (ADR-0159 D1). It rides an `onDelete` event so every delivery gate decides without a store read.
+#[derive(Debug, Clone)]
+pub(crate) struct PreDeleteRead(Vec<ReadAtom>, std::sync::OnceLock<String>);
+
+// The memoized encoding is derived from the atoms, so equality ignores it.
+impl PartialEq for PreDeleteRead {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for PreDeleteRead {}
+
+/// The column form of one atom. A separate type keeps the stored shape independent of `ReadAtom`'s
+/// layout, and `deny_unknown_fields` makes the decoder strict.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
+enum StoredAtom {
+    Everyone,
+    Anon,
+    Sub { v: String },
+    Role { v: String },
+    Group { v: String },
+    Scope { v: String },
+    Claim { k: String, v: String },
+}
+
+impl From<&ReadAtom> for StoredAtom {
+    fn from(a: &ReadAtom) -> Self {
+        match a {
+            ReadAtom::Everyone => Self::Everyone,
+            ReadAtom::Anon => Self::Anon,
+            ReadAtom::Sub(v) => Self::Sub { v: v.clone() },
+            ReadAtom::Role(v) => Self::Role { v: v.clone() },
+            ReadAtom::Group(v) => Self::Group { v: v.clone() },
+            ReadAtom::Scope(v) => Self::Scope { v: v.clone() },
+            ReadAtom::Claim(k, v) => Self::Claim { k: k.clone(), v: v.clone() },
+        }
+    }
+}
+
+impl From<StoredAtom> for ReadAtom {
+    fn from(a: StoredAtom) -> Self {
+        match a {
+            StoredAtom::Everyone => Self::Everyone,
+            StoredAtom::Anon => Self::Anon,
+            StoredAtom::Sub { v } => Self::Sub(v),
+            StoredAtom::Role { v } => Self::Role(v),
+            StoredAtom::Group { v } => Self::Group(v),
+            StoredAtom::Scope { v } => Self::Scope(v),
+            StoredAtom::Claim { k, v } => Self::Claim(k, v),
+        }
+    }
+}
+
+impl PreDeleteRead {
+    /// The empty set: admits no one.
+    pub(crate) fn deny_all() -> Self {
+        Self(Vec::new(), Default::default())
+    }
+    /// A set over `atoms`, sorted, deduplicated and collapsed to `[Everyone]` when any atom is `Everyone`.
+    pub(crate) fn from_atoms(mut atoms: Vec<ReadAtom>) -> Self {
+        if atoms.contains(&ReadAtom::Everyone) {
+            return Self(vec![ReadAtom::Everyone], Default::default());
+        }
+        atoms.sort();
+        atoms.dedup();
+        Self(atoms, Default::default())
+    }
+    /// The atoms, in their normalized order.
+    #[cfg(test)]
+    pub(crate) fn atoms(&self) -> &[ReadAtom] {
+        &self.0
+    }
+    /// Whether some atom admits `p`; the same rules `Subject::matches_ctx` applies to the matchers
+    /// the atoms came from.
+    pub(crate) fn admits(&self, p: &Principal) -> bool {
+        self.0.iter().any(|a| match a {
+            ReadAtom::Everyone => true,
+            ReadAtom::Anon => p.subject.is_none(),
+            ReadAtom::Sub(s) => p.subject.as_deref() == Some(s.as_str()),
+            ReadAtom::Role(r) => p.roles.iter().any(|x| x == r),
+            ReadAtom::Group(g) => p.groups.iter().any(|x| x == g),
+            ReadAtom::Scope(s) => p.scopes.iter().any(|x| x == s),
+            ReadAtom::Claim(k, v) => p.claims.get(k).is_some_and(|x| x == v),
+        })
+    }
+    /// The strict JSON encoding stored in the PostgreSQL `event_log.pre_delete_read` column.
+    /// Computed once per set: the event cap check and the PostgreSQL append both need it.
+    pub(crate) fn encode(&self) -> &str {
+        self.1.get_or_init(|| {
+            let stored: Vec<StoredAtom> = self.0.iter().map(StoredAtom::from).collect();
+            serde_json::to_string(&stored).unwrap_or_else(|_| "[]".to_string())
+        })
+    }
+    /// The inverse of [`Self::encode`]; `None` for an unknown atom kind or any malformation.
+    #[cfg(any(feature = "postgres", test))]
+    pub(crate) fn decode(s: &str) -> Option<Self> {
+        let stored: Vec<StoredAtom> = serde_json::from_str(s).ok()?;
+        Some(Self::from_atoms(stored.into_iter().map(ReadAtom::from).collect()))
+    }
+}
+
+/// Whether the object-read side `r` admits a principal the execute side `e` does not. With
+/// `anonymous_only` (no authentication configured) the only principal is anonymous.
+pub(crate) fn read_gap(r: &[ReadAtom], e: &[ReadAtom], anonymous_only: bool) -> bool {
+    let e_all = e.contains(&ReadAtom::Everyone);
+    if anonymous_only {
+        let r_anon = r.iter().any(|a| matches!(a, ReadAtom::Everyone | ReadAtom::Anon));
+        return r_anon && !e_all && !e.contains(&ReadAtom::Anon);
+    }
+    !e_all && r.iter().any(|a| !e.contains(a))
+}
+
 #[cfg(test)]
 mod tests {
+    /// The one predicate behind both the ordering gate and the row filter's scope clause.
+    #[test]
+    fn statically_admits_member_read_truth_table() {
+        let def = |scope, read| PropertyDef {
+            name: "m".into(),
+            scope,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: false,
+            acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
+        };
+        let bob = principal(Some("bob"), &[], &[], &[]);
+        assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&bob));
+        assert!(!def(PropScope::Shared, Subject::Public).statically_admits_member_read(&bob), "shared is never instance-visible");
+        assert!(!def(PropScope::Instance, Subject::Owner).statically_admits_member_read(&bob), "owner needs the row");
+        assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
+        assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&anon()));
+    }
+
     #[test]
     fn readers_matches_nobody_without_a_resolver() {
         let s = Subject::Readers("ws/a".to_string());
@@ -828,7 +1053,7 @@ mod tests {
         let m = Subject::parse("prop:for");
         let bob = principal(Some("bob"), &[], &[], &[]);
         let mut attrs = BTreeMap::new();
-        attrs.insert("for".to_string(), "bob".to_string());
+        attrs.insert("for".to_string(), serde_json::Value::from("bob".to_string()));
         // The named subject matches; others (and anonymous) do not.
         assert!(m.matches_ctx(&bob, "alice", Some(&attrs)));
         assert!(!m.matches_ctx(&principal(Some("carol"), &[], &[], &[]), "alice", Some(&attrs)));
@@ -839,7 +1064,7 @@ mod tests {
         assert!(!m.matches(&bob, "alice"));
         // Exact, single-value match only: a list-ish value is not split.
         let mut multi = BTreeMap::new();
-        multi.insert("for".to_string(), "bob,carol".to_string());
+        multi.insert("for".to_string(), serde_json::Value::from("bob,carol".to_string()));
         assert!(!m.matches_ctx(&bob, "alice", Some(&multi)));
     }
 
@@ -847,7 +1072,7 @@ mod tests {
     fn prop_matcher_in_prop_acl_and_object_policy() {
         use std::collections::BTreeMap;
         let mut attrs = BTreeMap::new();
-        attrs.insert("for".to_string(), "bob".to_string());
+        attrs.insert("for".to_string(), serde_json::Value::from("bob".to_string()));
         let bob = principal(Some("bob"), &[], &[], &[]);
         let carol = principal(Some("carol"), &[], &[], &[]);
         let acl = PropAcl { read: vec![Subject::parse("prop:for")], write: vec![Subject::Owner] };
@@ -984,6 +1209,16 @@ mod tests {
         std::env::remove_var(VAR);
     }
 
+    /// An empty `sub:` id names nobody, so the admin list refuses it as `RESTACT_ADMIN_REOWN`
+    /// does; a named subject and `sub:anonymous` (which is excluded later, at root scope) parse.
+    #[test]
+    fn an_empty_sub_id_in_an_admin_list_keeps_the_feature_off() {
+        assert!(parse_admin_value("X", "sub:").is_none());
+        assert!(parse_admin_value("X", "sub:ops,sub:").is_none());
+        assert!(parse_admin_value("X", "sub:ops").is_some());
+        assert!(parse_admin_value("X", "role:admin,sub:ops").is_some());
+    }
+
     #[test]
     fn auth_predicate_is_any_of_the_three_inputs() {
         assert!(!auth_configured(false, false, false));
@@ -1011,5 +1246,229 @@ mod tests {
         assert_eq!(r(Some("Implicit"), false), (Implicit, UnrecognizedAnonymous));
         assert_eq!(r(Some("bogus"), true), (Strict, UnrecognizedAuthenticated));
         assert_eq!(r(Some("IMPLICIT"), true), (Strict, UnrecognizedAuthenticated));
+    }
+}
+
+/// Truth table for the accessor read-boundary comparison (`read_atoms`, `read_gap`).
+#[cfg(test)]
+mod read_gap_tests {
+    use super::*;
+    use ReadAtom::*;
+
+    fn s(v: &str) -> String {
+        v.to_string()
+    }
+    fn attrs(pairs: &[(&str, serde_json::Value)]) -> crate::store::Attrs {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+    fn atoms(subjects: &[Subject], owner: &str) -> Vec<ReadAtom> {
+        read_atoms(subjects, owner, None)
+    }
+
+    #[test]
+    fn normalization_maps_each_matcher_kind() {
+        let all = [
+            Subject::Public,
+            Subject::Sub(s("a")),
+            Subject::Role(s("r")),
+            Subject::Group(s("g")),
+            Subject::Scope(s("sc")),
+            Subject::Claim(s("k"), s("v")),
+        ];
+        assert_eq!(
+            atoms(&all, "alice"),
+            vec![Everyone, Sub(s("a")), Role(s("r")), Group(s("g")), Scope(s("sc")), Claim(s("k"), s("v"))]
+        );
+    }
+
+    #[test]
+    fn owner_is_anon_for_the_anonymous_owner_else_the_named_subject() {
+        assert_eq!(atoms(&[Subject::Owner], "anonymous"), vec![Anon]);
+        assert_eq!(atoms(&[Subject::Owner], "alice"), vec![Sub(s("alice"))]);
+    }
+
+    #[test]
+    fn never_and_readers_are_dropped() {
+        assert!(atoms(&[Subject::Never, Subject::Readers(s("docs/1"))], "alice").is_empty());
+    }
+
+    #[test]
+    fn prop_resolves_a_string_attribute_and_drops_the_rest() {
+        let p = [Subject::Prop(s("author"))];
+        let a = attrs(&[("author", serde_json::json!("bob"))]);
+        assert_eq!(read_atoms(&p, "alice", Some(&a)), vec![Sub(s("bob"))]);
+        let n = attrs(&[("author", serde_json::json!(7))]);
+        assert!(read_atoms(&p, "alice", Some(&n)).is_empty(), "a non-string attribute matches no one");
+        let an = attrs(&[("author", serde_json::json!("anonymous"))]);
+        assert!(read_atoms(&p, "alice", Some(&an)).is_empty(), "the reserved subject is never matched by prop:");
+        assert!(read_atoms(&p, "alice", None).is_empty(), "no attribute map: matches no one");
+        assert!(read_atoms(&p, "alice", Some(&attrs(&[]))).is_empty(), "an absent attribute matches no one");
+    }
+
+    #[test]
+    fn authenticated_universe_each_uncovered_atom_is_a_gap() {
+        let cases: Vec<(ReadAtom, ReadAtom)> = vec![
+            (Everyone, Sub(s("alice"))),
+            (Sub(s("bob")), Sub(s("alice"))),
+            (Role(s("staff")), Sub(s("alice"))),
+            (Group(s("g")), Role(s("g"))),
+            (Scope(s("x")), Sub(s("x"))),
+            (Claim(s("k"), s("v")), Claim(s("k"), s("w"))),
+            (Anon, Sub(s("alice"))),
+        ];
+        for (r, e) in cases {
+            assert!(read_gap(std::slice::from_ref(&r), std::slice::from_ref(&e), false), "{r:?} over {e:?} must warn");
+        }
+    }
+
+    #[test]
+    fn authenticated_universe_covered_atoms_are_quiet() {
+        for a in [
+            Everyone,
+            Anon,
+            Sub(s("alice")),
+            Role(s("staff")),
+            Group(s("g")),
+            Scope(s("x")),
+            Claim(s("k"), s("v")),
+        ] {
+            assert!(!read_gap(std::slice::from_ref(&a), std::slice::from_ref(&a), false), "{a:?} covers itself");
+        }
+    }
+
+    #[test]
+    fn everyone_in_execute_covers_all_reads() {
+        let r = [Everyone, Sub(s("bob")), Role(s("staff")), Anon];
+        assert!(!read_gap(&r, &[Everyone], false));
+        assert!(!read_gap(&r, &[Sub(s("alice")), Everyone], false));
+    }
+
+    #[test]
+    fn one_uncovered_atom_among_covered_ones_warns() {
+        let r = [Sub(s("alice")), Role(s("staff"))];
+        assert!(read_gap(&r, &[Sub(s("alice"))], false));
+        assert!(!read_gap(&r, &[Sub(s("alice")), Role(s("staff"))], false));
+    }
+
+    #[test]
+    fn empty_sides() {
+        assert!(!read_gap(&[], &[Sub(s("alice"))], false), "an unreadable object has nothing to leak");
+        assert!(!read_gap(&[], &[], false));
+        assert!(read_gap(&[Everyone], &[], false), "a never-executable accessor over a public read warns");
+    }
+
+    #[test]
+    fn open_host_only_anonymous_exists() {
+        // The owner of every verb is "anonymous" here, so E=[owner] holds Anon and admits all.
+        assert!(!read_gap(&[Everyone], &[Anon], true));
+        assert!(!read_gap(&[Anon], &[Anon], true));
+        assert!(!read_gap(&[Everyone], &[Everyone], true));
+        // A matcher no anonymous caller can satisfy does narrow, and is a real gap.
+        assert!(read_gap(&[Everyone], &[Role(s("x"))], true));
+        assert!(read_gap(&[Anon], &[Role(s("x"))], true));
+        // An object read no anonymous caller can satisfy leaks nothing to the anonymous universe.
+        assert!(!read_gap(&[Sub(s("bob"))], &[Role(s("x"))], true));
+        assert!(!read_gap(&[Role(s("staff"))], &[Anon], true));
+    }
+
+    #[test]
+    fn claim_aliasing_over_warns_by_design() {
+        // E names claim:sub=alice while R names sub:alice: the same principal on a real IdP,
+        // but the comparison is attribute-independent, so it warns. Pinned so a change is seen.
+        assert!(read_gap(&[Sub(s("alice"))], &[Claim(s("sub"), s("alice"))], false));
+        assert!(read_gap(&[Scope(s("x"))], &[Claim(s("scope"), s("x"))], false));
+    }
+}
+
+/// ADR-0159 D1: the set an `onDelete` carries.
+#[cfg(test)]
+mod pre_delete_read_tests {
+    use super::*;
+    use ReadAtom::*;
+
+    fn s(v: &str) -> String {
+        v.to_string()
+    }
+    fn who(subject: Option<&str>) -> Principal {
+        Principal { subject: subject.map(String::from), ..Default::default() }
+    }
+    fn every_kind() -> Vec<ReadAtom> {
+        vec![
+            Everyone,
+            Anon,
+            Sub(s("alice")),
+            Sub(s("we\"ird\\ sub\u{e9}\u{1f600}")),
+            Role(s("r")),
+            Group(s("g")),
+            Scope(s("sc")),
+            Claim(s("k"), s("v=with=equals")),
+        ]
+    }
+
+    #[test]
+    fn a_set_collapses_dedups_and_orders_its_atoms() {
+        let a = PreDeleteRead::from_atoms(vec![Sub(s("bob")), Role(s("r")), Sub(s("alice")), Sub(s("bob"))]);
+        let b = PreDeleteRead::from_atoms(vec![Role(s("r")), Sub(s("alice")), Sub(s("bob"))]);
+        assert_eq!(a, b, "order and duplicates do not matter");
+        assert_eq!(a.atoms().len(), 3, "duplicates are dropped: {:?}", a.atoms());
+        let all = PreDeleteRead::from_atoms(vec![Sub(s("bob")), Everyone, Role(s("r"))]);
+        assert_eq!(all.atoms(), [Everyone], "any Everyone collapses the set");
+        assert!(PreDeleteRead::deny_all().atoms().is_empty());
+    }
+
+    #[test]
+    fn admits_follows_each_atom_kind() {
+        let alice = who(Some("alice"));
+        let with = Principal {
+            subject: Some("dana".into()),
+            roles: vec![s("r")],
+            groups: vec![s("g")],
+            scopes: vec![s("sc")],
+            claims: [(s("k"), s("v"))].into_iter().collect(),
+            ..Default::default()
+        };
+        let anon = who(None);
+        let set = |a: ReadAtom| PreDeleteRead::from_atoms(vec![a]);
+        assert!(set(Everyone).admits(&anon) && set(Everyone).admits(&alice), "Everyone admits all");
+        assert!(set(Anon).admits(&anon) && !set(Anon).admits(&alice), "Anon admits only a principal with no subject");
+        assert!(set(Sub(s("alice"))).admits(&alice) && !set(Sub(s("alice"))).admits(&with));
+        assert!(set(Role(s("r"))).admits(&with) && !set(Role(s("r"))).admits(&alice));
+        assert!(set(Group(s("g"))).admits(&with) && !set(Group(s("g"))).admits(&alice));
+        assert!(set(Scope(s("sc"))).admits(&with) && !set(Scope(s("sc"))).admits(&alice));
+        assert!(set(Claim(s("k"), s("v"))).admits(&with) && !set(Claim(s("k"), s("w"))).admits(&with));
+        assert!(!PreDeleteRead::deny_all().admits(&anon) && !PreDeleteRead::deny_all().admits(&alice), "the empty set admits no one");
+        assert!(
+            PreDeleteRead::from_atoms(vec![Sub(s("zed")), Role(s("r"))]).admits(&with),
+            "some atom admitting is enough"
+        );
+    }
+
+    /// Every atom kind survives the column encoding.
+    #[test]
+    fn encode_decode_round_trips_every_atom_kind() {
+        for atom in every_kind() {
+            let set = PreDeleteRead::from_atoms(vec![atom.clone()]);
+            assert_eq!(PreDeleteRead::decode(set.encode()), Some(set), "{atom:?} must survive the column");
+        }
+        let mixed = PreDeleteRead::from_atoms(every_kind().into_iter().filter(|a| *a != Everyone).collect());
+        assert_eq!(PreDeleteRead::decode(mixed.encode()), Some(mixed.clone()), "a mixed set round-trips");
+        assert_eq!(mixed.encode(), PreDeleteRead::from_atoms(mixed.atoms().iter().rev().cloned().collect()).encode(), "the encoding is canonical");
+    }
+
+    /// The decoder is strict: anything it cannot place is `None`, which the gate withholds.
+    #[test]
+    fn decode_is_strict() {
+        let valid = PreDeleteRead::from_atoms(vec![Sub(s("alice"))]).encode().to_string();
+        assert!(PreDeleteRead::decode(&valid).is_some(), "control: a valid encoding decodes");
+        assert_eq!(
+            PreDeleteRead::decode("[]"),
+            Some(PreDeleteRead::deny_all()),
+            "the empty list is the deny-all set, not an absent one"
+        );
+        assert!(PreDeleteRead::decode(&valid[..valid.len() - 1]).is_none(), "truncated JSON");
+        assert!(PreDeleteRead::decode(&format!("{valid}x")).is_none(), "trailing garbage");
+        for bad in ["", "not json", "{}", "null", "42", "\"x\"", "[1]", "[null]", "[{}]", r#"[{"t":"bogus"}]"#, r#"[{"t":"bogus","v":"x"}]"#] {
+            assert!(PreDeleteRead::decode(bad).is_none(), "{bad:?} must not decode");
+        }
     }
 }

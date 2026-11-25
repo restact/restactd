@@ -2,7 +2,7 @@
 # deliberate test fixture: fake HS256 secrets, a JWT-shaped log-redaction sentinel, and test JWTs
 # whose signing keys were thrown away. Format: <commit>:<file>:<rule>:<line>, from
 # `gitleaks git --report-format json` (.Fingerprint). Add a line only for a reviewed false
-# positive, with Chris's OK; a real secret is removed and rotated, never listed here.
+# positive, with a maintainer's OK; a real secret is removed and rotated, never listed here.
 c69947a63ad24372fa5803fa48c098edb5f8d143:host/src/delegation_client_subject_tests.rs:jwt:41
 c69947a63ad24372fa5803fa48c098edb5f8d143:host/src/delegation_client_subject_tests.rs:jwt:42
 0f19301d8641e67799d198eebd313c18cd0cdaa4:host/src/spans_tests.rs:jwt:589

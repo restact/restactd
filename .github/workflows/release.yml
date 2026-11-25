@@ -1,15 +1,26 @@
 # Release restactd, the `restact` client and the conformance runner (restact#485; #727 folded in).
 #
 #   push tag v*         the whole graph; `publish` runs only here, only in a public repository.
-#   workflow_dispatch   a dry run with a `version` input: everything up to `verify`, never `publish`.
+#   workflow_dispatch   channel dry-run (the default): a dry run with a `version` input, everything up to `verify`,
+#                       never `publish`. Channel nightly: a nightly prerelease, see below.
+#   schedule            Monday 06:23 UTC: a nightly prerelease of main, skipped when main has not moved since the
+#                       newest published nightly. Only the private repository's copy of the schedule does anything.
+#
+# A nightly is a private prerelease of the conformance runner and fixtures (the x86_64 Linux assets): no
+# attestation, no images, no CHANGELOG checks. Its tag is nightly-YYYYMMDD[.N] and its version is
+# <workspace version>-nightly.YYYYMMDD[.N]. Only a run on refs/heads/main publishes it; any other ref builds and stops.
 #
 # Thin workflow, fat scripts: every step calls scripts/release/*.sh (or scripts/ci/*.sh), so a local
 # run (make release-local) executes the same code.
 #
 # Where jobs run (restact#470 routing, the cost switch described in ci.yml):
-#   preflight, verify                          routed arc-light
+#   preflight, verify, publish-nightly         routed arc-light
 #   runners, build-linux-x86_64, image         routed arc-restact
 #   build-hosted (aarch64 linux, macOS arm64)  hosted by necessity (no such ARC node); skipped in the private repository
+#   docs                                       hosted: Docker for Structurizr and the Playwright image, and public
+#                                              registries; skipped in the private repository
+#   publish-nightly                            private repository only (decided on the repository id), contents: write and
+#                                              nothing else, no environment
 #   publish                                    the literal ubuntu-latest, never a self-hosted pool; runs only
 #                                              for a v* tag push in stackumi/restactd, never the private repository
 # Routed jobs resolve to ubuntu-latest in any repository but the private one, and each starts with the
@@ -18,7 +29,9 @@
 #
 # No cache of any kind (actions/cache, a rust-cache action, buildx gha): a tag build must not read
 # what a pull request could have written. Every artifact is kept for seven days in the public repository, so a
-# re-run of a failed publish still finds them, and for one day in the private one (a dry run only).
+# re-run of a failed publish still finds them, and for one day in the private one (a dry run or a nightly).
+# The private-repository gates read the repository id, not the event payload, so they hold on every trigger
+# (publish, which runs only on a tag push, also keeps its payload check).
 #
 # The asset set is derived in scripts/release/checksums.sh; the release ritual is in plugins/README.md.
 # Verify an asset with
@@ -29,11 +42,20 @@ name: release
 on:
   push:
     tags: ['v*']
+  schedule:
+    - cron: '23 6 * * 1'
   workflow_dispatch:
     inputs:
+      channel:
+        description: dry-run rehearses a release without publishing; nightly builds and publishes a prerelease of main (private repository only)
+        type: choice
+        options:
+          - dry-run
+          - nightly
+        default: dry-run
       version:
-        description: The workspace version, or an X.Y.Z-dev label, to dry-run without publishing
-        required: true
+        description: The workspace version, or an X.Y.Z-dev label, for the dry run; a nightly ignores it
+        required: false
 
 permissions:
   contents: read
@@ -46,11 +68,16 @@ concurrency:
 jobs:
   preflight:
     name: version guard
+    # A copy of the schedule in another repository does nothing: this job and every job behind it skip.
+    if: ${{ github.event_name != 'schedule' || github.repository_id == '1255628624' }}
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       version: ${{ steps.p.outputs.version }}
       prerelease: ${{ steps.p.outputs.prerelease }}
+      channel: ${{ steps.p.outputs.channel }}
+      tag: ${{ steps.p.outputs.tag }}
+      skip: ${{ steps.p.outputs.skip }}
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: see ci.yml. Fails closed.
@@ -68,17 +95,33 @@ jobs:
           EVENT: ${{ github.event_name }}
           TAG: ${{ github.ref_name }}
           DISPATCH_VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          REPO_ID: ${{ github.repository_id }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -eu
           if [ "$EVENT" = push ]; then
             scripts/release/preflight.sh --tag "$TAG" >> "$GITHUB_OUTPUT"
+            echo "channel=release" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = schedule ] || [ "$CHANNEL" = nightly ]; then
+            if [ "$REPO_ID" != 1255628624 ]; then
+              echo "::error::nightly prereleases are built only in the private repository" >&2
+              exit 1
+            fi
+            flags=()
+            if [ "$EVENT" = schedule ]; then flags=(--skip-unchanged); fi
+            scripts/release/preflight.sh --nightly --ref "$GITHUB_REF" "${flags[@]}" >> "$GITHUB_OUTPUT"
+            echo "channel=nightly" >> "$GITHUB_OUTPUT"
           else
             scripts/release/preflight.sh --dispatch-version "$DISPATCH_VERSION" >> "$GITHUB_OUTPUT"
+            echo "channel=dry-run" >> "$GITHUB_OUTPUT"
           fi
 
   runners:
     name: runner components
     needs: preflight
+    if: ${{ needs.preflight.outputs.skip != 'true' }}
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
@@ -95,18 +138,24 @@ jobs:
       # The conformance fixtures are built once, here, and every build leg packs them: the hosted legs
       # (aarch64 Linux, macOS) have no toolchain for them.
       - run: scripts/release/build-fixtures.sh dist/fixtures
+      # The committed third-party notices must be what the generator writes now: the archives and images ship them.
+      - uses: ./.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: cargo-about@0.9.3
+      - run: make notices-verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runners
           path: dist/runners
           if-no-files-found: error
-          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fixtures
           path: dist/fixtures
           if-no-files-found: error
-          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}
 
   build-linux-x86_64:
     name: build (x86_64-unknown-linux-gnu)
@@ -134,19 +183,21 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           version: ${{ needs.preflight.outputs.version }}
+      # The notices shipped in the archive name every crate this target's graph builds.
+      - run: make notices-graph-check TARGET=x86_64-unknown-linux-gnu
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-x86_64-unknown-linux-gnu
           path: dist/*.tar.gz
           if-no-files-found: error
-          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}
 
   # No ARC node is aarch64 or macOS, so these two legs are hosted (free in a public repository). In the
   # private repository they are skipped and the dry run covers the x86_64 legs only.
   build-hosted:
     name: build (${{ matrix.target }})
     needs: [preflight, runners]
-    if: ${{ !github.event.repository.private }}
+    if: ${{ github.repository_id != '1255628624' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -173,12 +224,58 @@ jobs:
         with:
           target: ${{ matrix.target }}
           version: ${{ needs.preflight.outputs.version }}
+      # The notices shipped in the archive name every crate this target's graph builds.
+      - run: make notices-graph-check TARGET="$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
-          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}
+
+  # The built docs site as a release asset, for restact.org/docs (restact#901). Hosted for the reasons
+  # docs-site.yml's build job is: Docker (Structurizr, the Playwright image) and public registries. The
+  # private dry run skips it and checksums.sh --x86-only does not expect its files. No cache.
+  docs:
+    name: docs site
+    needs: preflight
+    if: ${{ github.repository_id != '1255628624' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The Makefile runs the Astro build in its pinned Playwright image, so no step fetches from the distro mirrors.
+    env: { DOCS_SITE_IN_IMAGE: "1" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # pnpm before the Node step. No `version:`; the action reads the packageManager field of docs-site/package.json.
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with: { package_json_file: docs-site/package.json }
+      # The release workflow never caches; the input makes that explicit instead of resting on setup-node's default.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 24, package-manager-cache: false }
+      - run: make docs-site-install
+      # The full gate (C4 drift, anchors, the embargo leak scan, structure) under the settings restact.org serves.
+      - name: docs gate, built for restact.org/docs
+        env:
+          DOCS_SITE: https://restact.org
+          DOCS_BASE: /docs
+        run: make docs-site-check
+      - name: pack the docs tarball
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -eu
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"; export SOURCE_DATE_EPOCH
+          scripts/release/docs-tarball.sh --version "v$VERSION" --dist docs-site/dist --out out --mtime "$SOURCE_DATE_EPOCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-docs
+          path: out
+          if-no-files-found: error
+          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}
 
   # Two images (slim and full) from the tarball binaries, each built twice with a fresh builder and
   # compared (the #525 ruling), then smoked from the same bytes. Nothing runs on the target platform,
@@ -187,7 +284,7 @@ jobs:
   image:
     name: release images
     needs: [preflight, runners, build-linux-x86_64, build-hosted]
-    if: ${{ !cancelled() && !failure() }}
+    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     timeout-minutes: 90
     outputs:
@@ -219,7 +316,7 @@ jobs:
       # Stages the binaries, builds each image twice, compares and smokes: scripts/release/stage-images.sh.
       - id: build
         env:
-          PRIVATE: ${{ github.event.repository.private }}
+          PRIVATE: ${{ github.repository_id == '1255628624' }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -eu
@@ -231,12 +328,12 @@ jobs:
           name: image-oci
           path: a-*.tar
           if-no-files-found: error
-          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}
 
   verify:
     name: assemble checksums and notes
-    needs: [preflight, runners, build-linux-x86_64, build-hosted, image]
-    if: ${{ !cancelled() && !failure() }}
+    needs: [preflight, runners, build-linux-x86_64, build-hosted, docs, image]
+    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.skip != 'true' }}
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
@@ -258,37 +355,54 @@ jobs:
           path: assets
           merge-multiple: true
       - run: make check-version
+      - name: the docs tarball matches its .sha256
+        if: ${{ github.repository_id != '1255628624' }}
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -eu
+          (cd assets && sha256sum -c --strict restactd-docs-v"$VERSION".tar.gz.sha256)
       - name: pack the runners and write checksums.txt (the exact asset set)
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
-          PRIVATE: ${{ github.event.repository.private }}
+          PRIVATE: ${{ github.repository_id == '1255628624' }}
         run: |
           set -eu
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"; export SOURCE_DATE_EPOCH
-          scripts/release/package.sh --product restactd-runners --version "v$VERSION" --out assets --runners runners
+          scripts/release/package.sh --product restactd-runners --version "v$VERSION" --out assets --runners runners --docs . --notices release/notices
           flag=()
           if [ "$PRIVATE" = true ]; then flag=(--x86-only); fi
           scripts/release/checksums.sh "${flag[@]}" assets "$VERSION"
           cat assets/checksums.txt
       # A dry check that the notes render for these inputs; publish writes the real ones.
       - name: release notes render
+        if: ${{ needs.preflight.outputs.channel != 'nightly' }}
         env:
           EVENT: ${{ github.event_name }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -eu
-          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --no-images)
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --wasm-runner-sums runners/wasm-runner/SHA256SUMS --no-images)
           if [ "$EVENT" != push ]; then args+=(--dispatch); fi
           scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes-check.md"
+      # The calibration tables describe one pair; a nightly warns because the pair is re-calibrated after input changes land.
+      - name: the built wasm-runner pair is the calibrated pair
+        env:
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
+        run: |
+          set -eu
+          flag=()
+          if [ "$CHANNEL" = nightly ]; then flag=(--warn); fi
+          scripts/release/check-calibrated-pair.sh --sums runners/wasm-runner/SHA256SUMS --results examples/wasm-runner/calibration/results.json "${flag[@]}"
       # The plugin bootstrap pins these checksums. All three targets exist only in a public run.
       - name: the pins updater parses checksums.txt, and its hashes are the tarballs'
-        if: ${{ !github.event.repository.private }}
+        if: ${{ github.repository_id != '1255628624' }}
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -eu
           pins="$RUNNER_TEMP/restact-pins.env"
-          plugins/tools/update-restact-pins.sh "v$VERSION" --checksums-file assets/checksums.txt --pins-file "$pins"
+          plugins/tools/update-restact-pins.sh "v$VERSION" --rev "$GITHUB_SHA" --checksums-file assets/checksums.txt --pins-file "$pins"
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
             var="SHA256_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')"
             want="$(sed -n "s/^$var=\"\([0-9a-f]*\)\"\$/\1/p" "$pins")"
@@ -300,9 +414,42 @@ jobs:
           name: release-assets
           path: assets
           if-no-files-found: error
-          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+          retention-days: ${{ github.repository_id == '1255628624' && 1 || 7 }}
 
-  # The only job that writes: it creates the release as a draft, uploads, attests, pushes the images
+  # The nightly prerelease: a tag on the built commit and a prerelease holding the x86_64 assets, nothing else. Every
+  # condition is an explicit result, because image, build-hosted and docs are skipped needs behind verify. The
+  # repository id in `if` keeps the routed runs-on on arc-light; the guard stays as defence in depth.
+  publish-nightly:
+    name: publish nightly prerelease
+    needs: [preflight, verify]
+    if: ${{ !cancelled() && github.repository_id == '1255628624' && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.verify.result == 'success' && needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.skip != 'true' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: assets
+      - name: publish the nightly prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: scripts/release/publish-nightly.sh --tag "$TAG" --version "$VERSION" --sha "$SHA" --assets assets
+
+  # The only job that writes a public release: it creates the release as a draft, uploads, attests, pushes the images
   # when a maintainer has approved publishing, and only then makes the release public. A hosted
   # literal (never a routed expression), gated by the `release` environment's required reviewers,
   # and it never runs on a dispatch or in a private repository.
@@ -367,7 +514,7 @@ jobs:
           FULL: ${{ needs.image.outputs.full }}
         run: |
           set -eu
-          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS)
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --wasm-runner-sums runners/wasm-runner/SHA256SUMS)
           if [ "$PUBLISH_APPROVED" = true ]; then
             args+=(--image-slim "$SLIM" --image-full "$FULL")
           else

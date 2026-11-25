@@ -1,0 +1,13 @@
+# zizmor config. Reviewed exceptions only; each carries its reason.
+rules:
+  # Dependabot cooldown follows the repo's supply-chain holdback: 3 days for a patch, 5 for a minor,
+  # 7 for a major (the semver-* keys in dependabot.yml). zizmor's default floor of 7 days does not
+  # fit that split, so the floor here is the patch value.
+  dependabot-cooldown:
+    config:
+      days: 3
+  # The suggested `$/` form is not valid for actionlint 1.7.12, which rejects it, so the local-action
+  # references stay `./`. They resolve against the workspace after scripts/ci/workdir.sh swaps it in,
+  # and that script checks the tree equals the PR commit before any job uses it.
+  self-repository:
+    disable: true

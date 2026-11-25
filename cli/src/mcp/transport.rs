@@ -5,11 +5,10 @@
 //!
 //! The mechanism this relies on is settled, not re-derived here: rmcp 2.1.0's
 //! `StreamableHttpService` already threads each POST's `http::request::Parts` into
-//! `RequestContext.extensions` for every `ServerHandler` call
-//! (throwaway spike research, not
-//! shipped), which is exactly what `crate::mcp::bearer::bearer_override` reads in `bridge.rs`. No
-//! axum middleware is needed for that to work — this module's whole job is just
-//! binding a listener and nesting rmcp's tower service under `/mcp`.
+//! `RequestContext.extensions` for every `ServerHandler` call, which is exactly what
+//! `crate::mcp::bearer::bearer_override` reads in `bridge.rs`. No axum middleware is
+//! needed for that to work — this module's whole job is just binding a listener and
+//! nesting rmcp's tower service under `/mcp`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,9 +32,8 @@ use restact::host::HostClient;
 /// shared instance reused across sessions: `BridgeServer` itself already documents
 /// why per-request state (like the bearer override) must never live on the struct
 /// (concurrent requests on one session would race) — this goes one step further and
-/// doesn't even share the struct across sessions, matching the spike's own "one
-/// handler per session, state arrives via `RequestContext.extensions` at call time"
-/// wiring sketch. `HostClient` is cheap to clone (an `Arc`-backed `reqwest::Client`
+/// doesn't even share the struct across sessions: one handler per session, with state
+/// arriving via `RequestContext.extensions` at call time. `HostClient` is cheap to clone (two `Arc`-backed `reqwest::Client`s
 /// plus two `String`s), so cloning the whole host list per session is not a real cost;
 /// `docs` (M5, extended M5-R2) is `LoadedDoc`'s own `Clone` (an `Arc`-backed schema map
 /// per route, plus the raw doc text/format), same story; `openapi_env_configured` is a
@@ -90,8 +88,7 @@ pub async fn serve(
         // rebinding protection) — fine for the loopback-listener case `RESTACT_MCP_
         // LISTEN` is documented for; a non-loopback bind (which needs the
         // `RESTACT_MCP_ALLOW_NONLOOPBACK` acknowledgement, see `config.rs`) would need to
-        // widen this explicitly, which isn't wired up as a separate knob (see the M4 spike
-        // report's security notes) since `RESTACT_MCP_LISTEN` has no such deployment
+        // widen this explicitly, which isn't wired up as a separate knob, since `RESTACT_MCP_LISTEN` has no such deployment
         // story yet.
         StreamableHttpServerConfig::default(),
     );

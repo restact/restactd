@@ -20,10 +20,12 @@
 //! safe for the reused blocking pool. NOTE: under `RESTACT_ISOLATION=process` the
 //! context does not cross to the worker, so Accept-negotiation by a native verb (and
 //! ADR-0083 read-set observation) is in-process for now (documented; the request
-//! would ride the worker IPC to extend it).
+//! would ride the worker IPC to extend it). The one exception is the `produces` of the definition
+//! that ran, which comes back on the worker's reply and is recorded on the parent's context.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::sync::LockExt;
@@ -42,6 +44,9 @@ use crate::sync::LockExt;
 /// (see `read_set_headers` in `invoke.rs`).
 const MAX_TRACKED_READS: usize = 4096;
 
+/// A status and the header fields to send with it.
+pub(crate) type HttpResponse = (u16, Vec<(String, String)>);
+
 /// The request's negotiation inputs + the verb's response-Content-Type channel +
 /// the ADR-0083 read-set collector.
 pub struct RequestContext {
@@ -53,6 +58,13 @@ pub struct RequestContext {
     /// capability would filter these; native verbs do not need that.)
     headers: Vec<(String, String)>,
     response_content_type: Mutex<Option<String>>,
+    /// The status and header fields an HTTP verb's root frame assembled (ADR-0161 D8).
+    http_response: Mutex<Option<HttpResponse>>,
+    /// The `produces` of the definition the request-root invocation RAN: `None` until a root run
+    /// records it, then `Some(declared type or None)`. Exactly one root records per request
+    /// context (a lifecycle hook runs through `run_tree` and never records); first-record-wins is
+    /// only a guard.
+    ran_produces: Mutex<Option<Option<String>>>,
     /// ADR-0083 half 1: every DISTINCT object path this invocation's call tree read
     /// through the `object` capability (bound `get`, `get-at`, `get-bytes`(`-at`),
     /// `shape`(`-at`), and each row a `query`/verb-object-query page returned).
@@ -66,6 +78,15 @@ pub struct RequestContext {
     /// truth — a silent under-invalidation, the exact failure ADR-0083 exists to
     /// avoid). See `read_set_headers`.
     read_paths_capped: Mutex<bool>,
+    /// The operator's listed redirect origins (ADR-0161 D11), which every frame of the tree checks a
+    /// `Location` against.
+    redirect_origins: Vec<String>,
+    /// Set when a worker that may have committed was lost without a decodable reply (ADR-0161 D21).
+    unknown_outcome: AtomicBool,
+    /// The root frame refused to run because its stored code could not be read: the route and the fault.
+    /// Set only by the host's fence check (ADR-0016), never from a guest, so an isolation worker can report it
+    /// as a typed field.
+    store_fault: Mutex<Option<(String, crate::registry::CodeFault)>>,
 }
 
 impl RequestContext {
@@ -74,9 +95,40 @@ impl RequestContext {
             method: method.into(),
             headers,
             response_content_type: Mutex::new(None),
+            http_response: Mutex::new(None),
+            ran_produces: Mutex::new(None),
             read_paths: Mutex::new(HashSet::new()),
             read_paths_capped: Mutex::new(false),
+            redirect_origins: Vec::new(),
+            unknown_outcome: AtomicBool::new(false),
+            store_fault: Mutex::new(None),
         }
+    }
+
+    /// The origins `redirects=listed-origins` may name.
+    pub(crate) fn with_redirect_origins(mut self, origins: Vec<String>) -> Self {
+        self.redirect_origins = origins;
+        self
+    }
+
+    pub(crate) fn redirect_origins(&self) -> &[String] {
+        &self.redirect_origins
+    }
+
+    pub(crate) fn mark_unknown_outcome(&self) {
+        self.unknown_outcome.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn unknown_outcome(&self) -> bool {
+        self.unknown_outcome.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_store_fault(&self, route: &str, fault: crate::registry::CodeFault) {
+        self.store_fault.lock_safe().get_or_insert_with(|| (route.to_string(), fault));
+    }
+
+    pub(crate) fn store_fault(&self) -> Option<(String, crate::registry::CodeFault)> {
+        self.store_fault.lock_safe().clone()
     }
 
     /// A request header value by name (case-insensitive), if present.
@@ -100,6 +152,27 @@ impl RequestContext {
     /// The Content-Type a verb chose this invocation, if any.
     pub fn response_content_type(&self) -> Option<String> {
         self.response_content_type.lock_safe().clone()
+    }
+
+    pub(crate) fn set_http_response(&self, status: u16, headers: Vec<(String, String)>) {
+        *self.http_response.lock_safe() = Some((status, headers));
+    }
+
+    /// The status and fields the root frame set, if it returned successfully.
+    pub(crate) fn http_response(&self) -> Option<HttpResponse> {
+        self.http_response.lock_safe().clone()
+    }
+
+    /// Record the `produces` of the definition this request's root run ran. Exactly one root
+    /// records per request context; the first record wins only as a guard.
+    pub fn record_ran_produces(&self, produces: Option<String>) {
+        self.ran_produces.lock_safe().get_or_insert(produces);
+    }
+
+    /// The `produces` of the definition that ran (`None` when the definition declares none, or
+    /// when no root run recorded one).
+    pub fn ran_produces(&self) -> Option<String> {
+        self.ran_produces.lock_safe().clone().flatten()
     }
 
     /// ADR-0083: record that this invocation's call tree read object `path` through
@@ -128,6 +201,21 @@ impl RequestContext {
         let mut v: Vec<String> = self.read_paths.lock_safe().iter().cloned().collect();
         v.sort();
         (v, *self.read_paths_capped.lock_safe())
+    }
+}
+
+/// Record on the current request that its worker's outcome is unknown: it may have committed before it
+/// was lost (ADR-0161 D21).
+pub(crate) fn mark_unknown_outcome() {
+    if let Some(c) = current() {
+        c.mark_unknown_outcome();
+    }
+}
+
+/// Record on the current request that the root frame refused to run because the code of `route` could not be read.
+pub(crate) fn mark_store_fault(route: &str, fault: crate::registry::CodeFault) {
+    if let Some(c) = current() {
+        c.mark_store_fault(route, fault);
     }
 }
 

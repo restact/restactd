@@ -5,7 +5,7 @@
 #
 # Run from the repository root with the release tarballs in dist/tarballs and the runner components in
 # dist/runners. Lays the binaries out as release/image.Dockerfile expects (dist/<flavour>/linux-<arch>/
-# bin/restactd), builds each flavour (slim, full) twice with a fresh builder, requires a byte-identical
+# bin/restactd and THIRD-PARTY-LICENSES.txt), builds each flavour (slim, full) twice with a fresh builder, requires a byte-identical
 # OCI index, then smokes the amd64 image taken from the very archive publish pushes. Leaves
 # a-<flavour>.tar (the archive to publish) and b-<flavour>.tar in the current directory.
 # stdout carries only `slim=<digest>` and `full=<digest>` (the GITHUB_OUTPUT lines); everything else
@@ -31,7 +31,8 @@ esac
 # BuildKit itself is pinned: a `docker-container` builder otherwise pulls moby/buildkit:buildx-stable-1, which floats.
 # v0.34.1 (2026-10-20); the digest is the multi-platform index's. The setup-buildx step in release.yml carries the same ref.
 BUILDKIT_IMAGE=moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
-SKOPEO=quay.io/skopeo/stable:v1.22.3@sha256:e946ec32d5b6243a3e8df383bad72b4e11bd0dfcf4690eed09b6378b4deba122
+# The -immutable tag is never overwritten upstream; a plain version tag is rebuilt daily and its old digest stops resolving.
+SKOPEO=quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
 
 exec 3>&1 1>&2   # fd 3 is the real stdout; every command below writes to stderr
 
@@ -53,7 +54,7 @@ for product in restactd restactd-full; do
   done
 done
 
-# Lay the binaries out as release/image.Dockerfile copies them.
+# Lay the binaries and the third-party notices out as release/image.Dockerfile copies them.
 for pair in slim:restactd full:restactd-full; do
   flavour="${pair%%:*}" product="${pair#*:}"
   for arch in $ARCHES; do
@@ -62,12 +63,15 @@ for pair in slim:restactd full:restactd-full; do
     dest="dist/${flavour}/linux-${goarch}"
     mkdir -p "$dest" || die "cannot create $dest"
     tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/bin/restactd" || die "cannot unpack $tarball"
+    tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/THIRD-PARTY-LICENSES.txt" 2>/dev/null \
+      && [ -s "$dest/THIRD-PARTY-LICENSES.txt" ] || die "$tarball carries no THIRD-PARTY-LICENSES.txt"
   done
 done
 
 # The image keeps the staged files' modes (release/image.Dockerfile): make them what the image wants.
 find dist/runners -type f -exec chmod 0644 {} + || die "cannot set the runner modes"
 find dist/slim dist/full -name restactd -type f -exec chmod 0755 {} + || die "cannot set the binary mode"
+find dist/slim dist/full -name THIRD-PARTY-LICENSES.txt -type f -exec chmod 0644 {} + || die "cannot set the notices mode"
 
 SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" || die "cannot read the commit time"
 export SOURCE_DATE_EPOCH

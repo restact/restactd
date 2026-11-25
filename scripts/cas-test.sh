@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Atomic conditional writes + verb-tier compare-and-swap (ADR-0061).
 #
 # The data plane already computed object ETags and honored `If-Match`, but the
@@ -39,8 +40,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-cas.log"
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init cas; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -50,7 +51,7 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -82,7 +83,7 @@ POL_CONC='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("pol/con
 # echo the resulting HTTP status codes, space-separated.
 concurrent_posts() {
   local route="$1" n="$2" tag="$3" i pids="" pid out
-  out="${TMPDIR:-/tmp}/cas-conc.$$"
+  out="$RUN_DIR/cas-conc.$$"
   rm -f "$out".*
   for i in $(seq 1 "$n"); do
     curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/v1/$route" >"$out.$i" &
@@ -97,7 +98,7 @@ matrix() {
   local p="$1"
 
   say "[$p] data-plane atomic If-Match"
-  code "[$p] initial PUT box/1"            204 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/box/1"
+  code "[$p] initial PUT box/1"            201 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/box/1"
   local et; et="$(etag_of box/1)"
   [ -n "$et" ] && ok "[$p] object carries an ETag ($et)" || bad "[$p] no ETag on object"
   code "[$p] matching If-Match commits"    204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $et" --data '{"v":"2"}' "$B/v1/box/1"
@@ -109,11 +110,37 @@ matrix() {
   local et2; et2="$(etag_of box/1)"
   code "[$p] conditional DELETE match → 204" 204 -X DELETE -H "If-Match: $et2" "$B/v1/box/1"
 
+  # ── ADR-0148 (restact#252): the object ETag covers the object's own $policy ──
+  say "[$p] ADR-0148: a \$policy write changes the ETag; a stale tag is refused and writes nothing"
+  local PA='{"read":["public"],"write":["owner"],"delete":["owner"]}' PB='{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+  local t0 t1 t2 b0 b1 hd g
+  code "[$p] seed pe/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"a":"1"}' "$B/v1/pe/1"
+  t0="$(etag_of pe/1)"; b0="$(curl -gs "$B/v1/pe/1")"
+  code "[$p] \$policy-only PUT" 204 -X PUT -H 'Content-Type: application/json' --data '{"$policy":'"$PA"'}' "$B/v1/pe/1"
+  t1="$(etag_of pe/1)"; b1="$(curl -gs "$B/v1/pe/1")"
+  [ "$b0" = "$b1" ] && ok "[$p] the body is byte-identical after a \$policy write" || bad "[$p] body changed ($b0 vs $b1)"
+  [ -n "$t0" ] && [ -n "$t1" ] && [ "$t0" != "$t1" ] && ok "[$p] ADR-0148: a \$policy write changed the ETag" || bad "[$p] ADR-0148: ETag unchanged by a \$policy write ($t0 -> $t1)"
+  code "[$p] ADR-0148: member PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t0" --data '{"a":"2"}' "$B/v1/pe/1"
+  body "[$p] the refused member write left a" '"a":"1"' "$B/v1/pe/1"
+  code "[$p] ADR-0148: \$policy PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t0" --data '{"$policy":'"$PB"'}' "$B/v1/pe/1"
+  g="$(curl -gs "$B/v1/pe/1?meta=policy&raw=1")"
+  case "$g" in *sub:bob*) bad "[$p] ADR-0148: the refused \$policy write was applied ($g)";; *'"write"'*) ok "[$p] the refused \$policy write left the policy";; *) bad "[$p] could not read the raw policy ($g)";; esac
+  code "[$p] ADR-0148: DELETE with the pre-policy tag -> 412" 412 -X DELETE -H "If-Match: $t0" "$B/v1/pe/1"
+  code "[$p] the refused DELETE left the object" 200 "$B/v1/pe/1"
+  code "[$p] member PUT with the current tag -> 204" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t1" --data '{"a":"2"}' "$B/v1/pe/1"
+  # D7: GET the object (keep its tag), GET ?meta=policy&raw=1, then PUT $policy with If-Match.
+  t2="$(etag_of pe/1)"
+  hd="$(curl -gs -o /dev/null -D - "$B/v1/pe/1?meta=policy&raw=1" | tr -d '\r')"
+  case "$hd" in *HTTP*' 200'*) ok "[$p] ?meta=policy&raw=1 answers 200";; *) bad "[$p] ?meta=policy&raw=1 did not answer 200 ($hd)";; esac
+  case "$(printf '%s' "$hd" | tr 'A-Z' 'a-z')" in *$'\netag:'*) bad "[$p] ADR-0148: ?meta=policy carries an ETag";; *) ok "[$p] ?meta=policy carries no ETag";; esac
+  code "[$p] ADR-0148: the safe sequence's \$policy PUT with If-Match -> 204" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t2" --data '{"$policy":'"$PB"'}' "$B/v1/pe/1"
+  code "[$p] ADR-0148: the same tag is stale after that \$policy write -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t2" --data '{"$policy":'"$PA"'}' "$B/v1/pe/1"
+
   say "[$p] two writers racing one ETag resolve to exactly one 204 + one 412"
-  code "[$p] seed race/1" 204 -X PUT -H 'Content-Type: application/json' --data '{"v":"0"}' "$B/v1/race/1"
+  code "[$p] seed race/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"0"}' "$B/v1/race/1"
   local ret; ret="$(etag_of race/1)"
   local c1 c2 f1 f2
-  f1="${TMPDIR:-/tmp}/cas-race1.$$"; f2="${TMPDIR:-/tmp}/cas-race2.$$"
+  f1="$RUN_DIR/cas-race1.$$"; f2="$RUN_DIR/cas-race2.$$"
   curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H "If-Match: $ret" --data '{"v":"A"}' "$B/v1/race/1" >"$f1" &
   local pid1=$!
   curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H "If-Match: $ret" --data '{"v":"B"}' "$B/v1/race/1" >"$f2" &
@@ -126,11 +153,11 @@ matrix() {
     *) bad "[$p] racing conditional writers not {204,412} — got $c1 $c2";;
   esac
 
-  say "[$p] If-None-Match: * on object PUT is create-only (restact#182); racing first-creates resolve to one 204 + the rest 412"
-  code "[$p] create-only PUT on absent → 204"   204 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"1"}' "$B/v1/co/1"
+  say "[$p] If-None-Match: * on object PUT is create-only (restact#182); racing first-creates resolve to one 201 + the rest 412"
+  code "[$p] create-only PUT on absent → 201"   201 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"1"}' "$B/v1/co/1"
   code "[$p] create-only PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"2"}' "$B/v1/co/1"
   body "[$p] refused create-only left state"    '"v":"1"' "$B/v1/co/1"
-  code "[$p] create-only blob PUT on absent → 204"   204 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'first' "$B/v1/co/blob"
+  code "[$p] create-only blob PUT on absent → 201"   201 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'first' "$B/v1/co/blob"
   code "[$p] create-only blob PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'second' "$B/v1/co/blob"
   local cn=8 cdir ci cwin=0 cref=0 cc cpids=()
   cdir="$(mktemp -d "${TMPDIR:-/tmp}/cas-co.XXXXXX")"
@@ -139,17 +166,17 @@ matrix() {
     cpids+=("$!")
   done
   wait "${cpids[@]}"
-  for ci in $(seq 1 "$cn"); do cc="$(cat "$cdir/$ci")"; case "$cc" in 204) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac; done
+  for ci in $(seq 1 "$cn"); do cc="$(cat "$cdir/$ci")"; case "$cc" in 201) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac; done
   rm -rf "$cdir"
   [ "$cwin" = 1 ] && [ "$cref" = $((cn-1)) ] \
-    && ok "[$p] $cn racing create-only PUTs: one 204, $((cn-1)) × 412" \
-    || bad "[$p] racing create-only PUTs not 1×204 + $((cn-1))×412 — got $cwin×204, $cref×412"
+    && ok "[$p] $cn racing create-only PUTs: one 201, $((cn-1)) × 412" \
+    || bad "[$p] racing create-only PUTs not 1×201 + $((cn-1))×412 — got $cwin×201, $cref×412"
 
   say "[$p] DELETE and GET join the one precondition rule (restact#182)"
-  code "[$p] seed dl/1"                                   204 -X PUT -H 'Content-Type: application/json' --data '{"v":"keep"}' "$B/v1/dl/1"
+  code "[$p] seed dl/1"                                   201 -X PUT -H 'Content-Type: application/json' --data '{"v":"keep"}' "$B/v1/dl/1"
   code "[$p] DELETE If-None-Match:* on existing → 412"    412 -X DELETE -H 'If-None-Match: *' "$B/v1/dl/1"
   body "[$p] the refused DELETE left the object"          '"v":"keep"' "$B/v1/dl/1"
-  code "[$p] seed dl/blob"                                204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'bytes' "$B/v1/dl/blob"
+  code "[$p] seed dl/blob"                                201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'bytes' "$B/v1/dl/blob"
   local bet; bet="$(etag_of dl/blob)"
   [ -n "$bet" ] && ok "[$p] binary value carries an ETag ($bet)" || bad "[$p] no ETag on binary value"
   code "[$p] DELETE with the binary GET ETag → 204"       204 -X DELETE -H "If-Match: $bet" "$B/v1/dl/blob"
@@ -209,7 +236,7 @@ matrix() {
   # not provide". `object-cas` is the verb-tier form of the same guarantee, so two
   # concurrent `setAtIf` writers of ONE property must resolve to one winner.
   local s1 s2 sp1 sp2 sc1 sc2 spair
-  s1="${TMPDIR:-/tmp}/cas-sw1.$$"; s2="${TMPDIR:-/tmp}/cas-sw2.$$"
+  s1="$RUN_DIR/cas-sw1.$$"; s2="$RUN_DIR/cas-sw2.$$"
   curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/v1/cas:swap" >"$s1" & sp1=$!
   curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/v1/cas:swap" >"$s2" & sp2=$!
   wait "$sp1"; wait "$sp2"
@@ -232,7 +259,7 @@ matrix() {
   # gate re-opened to the anonymous owner; a 404 would mean the object's state was
   # torn away. Both are failures.
   say "[$p] a concurrent write storm must not open a \$policy gate"
-  code "[$p] PUT pol/conc with delete=sub:nobody" 204 -X PUT -H 'Content-Type: application/json' --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/v1/pol/conc"
+  code "[$p] PUT pol/conc with delete=sub:nobody" 201 -X PUT -H 'Content-Type: application/json' --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/v1/pol/conc"
   code "[$p] DELETE pol/conc denied" 403 -X DELETE "$B/v1/pol/conc"
   code "[$p] deploy pol:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$POL_CONC" "$B/v1/modules?verb=pol:conc&kind=action&lang=text/javascript&$WALL"
   local pcodes pbad=0

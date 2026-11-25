@@ -40,6 +40,11 @@ package rest-act:plugin@0.1.0 {
   interface object {
     use types.{invocation-error};
 
+    variant property-value {
+      text(string),
+      json(string),
+    }
+
     record query-cursor {
       order-value: string,
       path: string,
@@ -47,8 +52,8 @@ package rest-act:plugin@0.1.0 {
 
     record query-object {
       path: string,
-      properties: list<tuple<string, string>>,
-      order-value: string,
+      properties: list<tuple<string, property-value>>,
+      order-value: property-value,
     }
 
     record query-page {
@@ -64,13 +69,13 @@ package rest-act:plugin@0.1.0 {
 
     path: func() -> option<string>;
 
-    get: func(name: string) -> option<string>;
+    get: func(name: string) -> option<property-value>;
 
-    set: func(name: string, value: string) -> result<_, invocation-error>;
+    set: func(name: string, value: property-value) -> result<_, invocation-error>;
 
-    get-at: func(path: string, name: string) -> option<string>;
+    get-at: func(path: string, name: string) -> option<property-value>;
 
-    set-at: func(path: string, name: string, value: string) -> result<_, invocation-error>;
+    set-at: func(path: string, name: string, value: property-value) -> result<_, invocation-error>;
 
     shape: func() -> object-shape;
 

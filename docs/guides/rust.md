@@ -32,6 +32,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 
 2. Implement the `Verb` trait and export it with one macro.
 
+   <!-- verb-crate:  -->
    ```rust
    // src/lib.rs
    use restact_sdk::{export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
@@ -124,7 +125,9 @@ Enable the `object` feature and bind the verb to an object route:
 restact-sdk = { path = "/path/to/restactd/sdk/rust", features = ["object"] }
 ```
 
+<!-- verb-crate: object -->
 ```rust
+use restact_sdk::object::PropertyValue;
 use restact_sdk::{caller, export_verb, object, Error, ErrorExt, Payload, Verb};
 
 struct Hits;
@@ -132,9 +135,12 @@ struct Hits;
 impl Verb for Hits {
     fn invoke(_input: Payload) -> Result<Payload, Error> {
         let who = caller::subject().unwrap_or_else(|| "anonymous".to_string());
-        let hits: u64 = object::get("hits").and_then(|h| h.parse().ok()).unwrap_or(0) + 1;
-        object::set("hits", &hits.to_string())?;
-        object::set("last", &who)?;
+        let hits: u64 = match object::get("hits") {
+            Some(PropertyValue::Text(n) | PropertyValue::Json(n)) => n.parse().unwrap_or(0),
+            _ => 0,
+        } + 1;
+        object::set("hits", PropertyValue::Json(hits.to_string()))?;
+        object::set("last", PropertyValue::Text(who.clone()))?;
         let path = object::path()
             .ok_or_else(|| Error::not_found("verb is not bound to an object"))?;
         Ok(format!("{path}: {hits} hits, last by {who}").into_bytes())
@@ -156,15 +162,16 @@ curl localhost:8080/v1/pages/about
 ```text
 pages/about: 1 hits, last by anonymous
 pages/about: 2 hits, last by anonymous
-{"hits":"2","last":"anonymous"}
+{"hits":2,"last":"anonymous"}
 ```
 
-With authentication configured, `last` holds the caller's subject. The `object` module also has `get_at`, `set_at`, `set_at_if`, `shape`, `shape_at`, `query` and `path`, and `get_bytes` for binary values; see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
+With authentication configured, `last` holds the caller's subject as a verb reads it: an opaque pairwise identifier by default (`caller::subject_kind()` returns `caller::SubjectForm::Pairwise`, or `Real` on a host that discloses). To store the caller's real subject, call `object::set_subject(name)` or `object::set_subject_at(path, name)`; an anonymous caller is refused, and so is a caller whose credential lacks the `identity:disclose` scope on a host with pairwise subjects. Both need a host that advertises `object-set-subject`, and `caller::subject_kind` needs `identity-subject-kind`; a verb built against an older SDK has no way to call them. The `object` module also has `get_at`, `set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `query` and `path`, `get_bytes` for binary values, and `set_bytes` and `set_bytes_at` to write them (they need the host feature `object-binary-write`); see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
 
 ## Compose another verb
 
 With the `compose` feature, `restact_sdk::compose(route, input)` runs another verb. The repository ships a pair you can deploy as-is: `examples/word-count-sdk` (a function) and `examples/summarize-sdk` (an action that calls it).
 
+<!-- verb-crate: compose -->
 ```rust
 use restact_sdk::{compose, export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
 
@@ -203,12 +210,12 @@ curl -gX POST --data-binary 'one two three four' localhost:8080/v1/wcsdk:summari
 words=4
 ```
 
-The `calls=` list is the declared call graph; the host refuses any edge that is not on it. See [Compose verbs](composition.md).
+The `calls=` list is the declared call graph; the host refuses any edge that is not on it, and records each edge's kind when the verb is deployed (redeploy a caller after a callee changes kind). See [Compose verbs](composition.md).
 
 ## Other ways to produce a component
 
 - `cargo-component`: an alternative, with a generated `bindings` module instead of the SDK. [`examples/word-count`](../../examples/word-count/src/lib.rs) and [`examples/summarize`](../../examples/summarize/src/lib.rs) use it, and `scripts/build-examples.sh` builds all the examples.
-- Any other language whose toolchain can emit a WebAssembly component for the `rest-act:plugin@0.1.0` world in [`wit/`](../../wit) can upload with `Content-Type: application/wasm`. The host checks the component's imports against the world, so it accepts any component that stays inside it. The repository ships and tests the Rust path; other toolchains are not covered here.
+- Any other language whose toolchain can emit a WebAssembly component for one of the `rest-act:plugin@0.1.0` worlds in [`wit/`](../../wit) can upload with `Content-Type: application/wasm`. The host checks the component's imports against the world, so it accepts any component that stays inside it. The repository ships and tests the Rust path; other toolchains are not covered here.
 - No toolchain at all: [JavaScript](javascript.md) and [Python](python.md) verbs.
 
 ## Next steps

@@ -10,7 +10,7 @@ GET  /v1/animals/dogs/fido:noise      run the function "noise" on it
 POST /v1/animals/dogs/fido:feed       run the action "feed" on it
 ```
 
-The colon separates the object from the verb. Verb names are camelCase and avoid the standard method names. A verb is itself addressable: `/v1/animals/dogs/fido:noise/code` is its source or component, `/policy` holds its owner and access policy, and `/meta` its descriptor: the kind, limits and declared capabilities.
+The colon separates the object from the verb. Verb names are camelCase and avoid the standard method names. A verb is itself addressable: `/v1/animals/dogs/fido:noise/code` is its source or component, `/policy` holds its owner and access policy, and `/meta` its descriptor: the kind, limits and declared capabilities. `/props` holds its declared data properties, `/history` its earlier versions, and a `POST` to `/rollback` reactivates one.
 
 ## Functions and actions
 
@@ -44,7 +44,7 @@ A verb can read the concrete path of the object it is bound to, so it can addres
 
 ## Object data as a plain noun
 
-A path without a verb is the object's data. It is a JSON object of string-valued properties.
+A path without a verb is the object's data. It is a JSON object of typed properties (any JSON value; a top-level `null` removes one).
 
 ```sh
 curl -X PUT -H 'Content-Type: application/json' \
@@ -72,7 +72,9 @@ In the coupled modes (`auto-create` and `strict`) you also need to own an existi
 
 ## Accessor verbs
 
-A few verb names are reserved to mediate the data plane: `get`, `list`, `create`, `update`, `set` and `delete`. If you deploy a verb with one of these names on an object, a matching request for that object's data (a `GET`, a `PUT` and so on) runs your verb instead of reading or writing the store directly. This lets an object present a computed representation, or validate and transform writes, while clients keep using plain `GET` and `PUT`. The accessor runs with the caller's authority like any verb. The lifecycle names `onCreate`, `onChange` and `onDelete` are also reserved: they run after a write or delete commits. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
+A few verb names are reserved to mediate the data plane: `get`, `list`, `create`, `update`, `set` and `delete`. If you deploy a verb with one of these names on an object, a matching request for that object's data (a `GET`, a `PUT` and so on) runs your verb instead of reading or writing the store directly. This lets an object present a computed representation, or validate and transform writes, while clients keep using plain `GET` and `PUT`. The accessor runs with the caller's authority like any verb. The lifecycle names `onCreate`, `onChange` and `onDelete` are also reserved: they run after a write or delete commits. More broadly, every name of the form `on` plus an uppercase letter (`onFoo`) is a hook name: it deploys only as an action, and as a function it is refused `400`. Discovery tags it `role: "lifecycle-hook"`, but this host fires, and gives owner authority to, only the three above. `on`, `online` and `onboardUser` are ordinary names. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
+
+An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /v1` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. The same holds for write accessors against `$policy.write` and `delete`.
 
 ## Native verbs
 

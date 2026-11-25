@@ -11,7 +11,6 @@
 //
 //   [dependencies]
 //   restactd = { path = "../restactd/host" }   # or a rev-pinned git dep; NOT on crates.io
-//   anyhow       = "1"
 //   serde_json   = "1"
 //
 // Run it exactly like the stock host — it inherits every RESTACT_* env var:
@@ -30,7 +29,7 @@ use restactd::{
     VerbKind,
 };
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     // ── a native ACTION: read + bump a `count` property on the bound object ──────────
     // NativeVerbSpec::new grants nothing; opt into the `object` capability explicitly.
     let mut counter_spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
@@ -78,5 +77,9 @@ fn main() -> anyhow::Result<()> {
     // run(builder) opens the configured backends, applies the builder, bootstraps, serves.
     // Under RESTACT_ISOLATION=process the worker re-execs this binary and rebuilds the SAME
     // builder — keep every registration deterministic (env-driven is fine; random is not).
-    restactd::run(builder)
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // The host already logged a refusal; map the error, do not return it from `main`.
+        Err(e) => e.into(),
+    }
 }

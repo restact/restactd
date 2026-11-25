@@ -17,8 +17,6 @@ class RebrandTest(unittest.TestCase):
             "wit/world.wit": "// REST/ACT plugin contract\n",
             "docs/design/restact-visual-identity.md": "REST/ACT was the old name\n",
             "bin.dat": "REST/ACT\0binary",
-            "links.md": "https://github.com/stackumi/restact/issues/1 github.com/stackumi/restact-specs "
-                        "ghcr.io/stackumi/restact:latest stackumi/restact#5\n",
             "crlf.md": "REST/ACT\r\n",
             "sdk/rust/wit/world.wit": "// REST/ACT plugin contract\n",
             "wit/object.wit": "/// See spec/concepts.md for REST/ACT\n",
@@ -26,9 +24,6 @@ class RebrandTest(unittest.TestCase):
             ".gitignore": "!/spec/concepts.md\n",
             "plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js": "// REST/ACT\n",
             "tag.md": "guest tag restact-host-error here\n",
-            "refs.md": "REPO=\"stackumi/restact\"\n/plugin marketplace add stackumi/restact\n"
-                       "gh issue create -R stackumi/restact\n[stackumi/restact] stackumi/restact-specs "
-                       "stackumi/restact-site stackumi/restact-sdk\n",
             "title.md": "title: REST/ACT: the protocol\n",
             "ref.md": "see spec/concepts.md and ../spec/draft-byrd-restact-protocol-00.md\n",
             "run.log": "REST/ACT\n",
@@ -55,6 +50,19 @@ class RebrandTest(unittest.TestCase):
         for keep in ("RESTACT_BIND", "x-restact", "restact-host"):
             self.assertIn(keep, t)
 
+    def test_check_limited_to_the_paths_given(self):
+        # A path list narrows --check to those tracked files: what the old-name self-test relies on.
+        r = self.run_tool("--set", "prose", "--check", "tag.md")
+        self.assertEqual(r.returncode, 0, r.stdout)        # no prose hit in tag.md
+        r = self.run_tool("--set", "prose", "--check", "title.md")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("title.md\t", r.stdout)
+        self.assertNotIn("README.md", r.stdout)            # outside the paths given
+        r = self.run_tool("--set", "prose", "--check", "untracked.md")
+        self.assertEqual(r.returncode, 0, r.stdout)        # untracked stays out, even when named
+        r = self.run_tool("--set", "prose", "--check")
+        self.assertIn("README.md\t", r.stdout)             # no paths: every tracked file
+
     def test_report_flags_view_for_hand_edit(self):
         self.run_tool("--set", "prose", "--apply")
         r = self.run_tool("--set", "prose", "--report")
@@ -68,15 +76,15 @@ class RebrandTest(unittest.TestCase):
         self.assertIn("restact-hosts", t)                # plural left for the report
 
     def test_wit_comments_rewritten_design_binary_untracked_excluded(self):
-        self.run_tool("--set", "prose", "--set", "crate", "--set", "urls", "--set", "specpaths", "--apply")
+        self.run_tool("--set", "prose", "--set", "crate", "--set", "specpaths", "--apply")
         self.assertEqual(self.read("wit/world.wit"), "// REST:ACT plugin contract\n")   # wit/ is rewritten like any path (f83764fa, ADR-0116)
         self.assertEqual(self.read("docs/design/restact-visual-identity.md"), "REST/ACT was the old name\n")
         self.assertEqual((self.d / "bin.dat").read_bytes(), b"REST/ACT\0binary")
         self.assertEqual(self.read("untracked.md"), "REST/ACT\n")
         # The tool does not tell comments from code, so these files are rewritten like any other.
         self.assertEqual(self.read("sdk/rust/wit/world.wit"), "// REST:ACT plugin contract\n")
-        self.assertEqual(self.read("wit/object.wit"), "/// See https://github.com/stackumi/restact-specs/blob/main/concepts.md for REST:ACT\n")
-        self.assertEqual(self.read("examples/a/src/bindings.rs"), "// REST:ACT generated https://github.com/stackumi/restact-specs/blob/main/concepts.md restactd\n")
+        self.assertEqual(self.read("wit/object.wit"), "/// See https://github.com/stackumi/restact/blob/main/concepts.md for REST:ACT\n")
+        self.assertEqual(self.read("examples/a/src/bindings.rs"), "// REST:ACT generated https://github.com/stackumi/restact/blob/main/concepts.md restactd\n")
         self.assertEqual(self.read(".gitignore"), "!/spec/concepts.md\n")   # left boundary
         self.assertEqual(self.read("run.log"), "REST/ACT\n")
         self.assertEqual(self.read("plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js"), "// REST/ACT\n")
@@ -84,23 +92,10 @@ class RebrandTest(unittest.TestCase):
     def test_specpaths_rewrites_plain_refs(self):
         self.run_tool("--set", "specpaths", "--apply")
         t = self.read("ref.md")
-        self.assertIn("restact-specs/blob/main/concepts.md", t)
-        self.assertIn("restact-specs/blob/main/draft-byrd-restact-protocol-00.md", t)
-        self.assertNotIn("https://github.com/stackumi/restact-specs/blob/main/https", t)
+        self.assertIn("github.com/stackumi/restact/blob/main/concepts.md", t)
+        self.assertIn("github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md", t)
+        self.assertNotIn("https://github.com/stackumi/restact/blob/main/https", t)
 
-    def test_urls_bare_slug(self):
-        self.run_tool("--set", "urls", "--apply")
-        t = self.read("refs.md")
-        self.assertIn('REPO="stackumi/restactd"', t)
-        self.assertIn("marketplace add stackumi/restactd\n", t)
-        self.assertIn("-R stackumi/restactd\n", t)
-        self.assertIn("[stackumi/restactd]", t)
-        for keep in ("stackumi/restact-specs", "stackumi/restact-site", "stackumi/restact-sdk"):
-            self.assertIn(keep, t)
-        self.assertNotIn("restactdd", t)
-        before = t
-        self.run_tool("--set", "urls", "--apply")
-        self.assertEqual(self.read("refs.md"), before)
 
     def test_crate_report_skips_guest_error_tag(self):
         self.run_tool("--set", "crate", "--apply")
@@ -165,13 +160,6 @@ class RebrandTest(unittest.TestCase):
         self.assertIn("TOTAL\t0\t0", r.stdout)
         self.assertEqual(self.run_tool("--set", "prose", "--check").returncode, 0)
 
-    def test_urls(self):
-        self.run_tool("--set", "urls", "--apply")
-        t = self.read("links.md")
-        self.assertIn("github.com/stackumi/restactd/issues/1", t)
-        self.assertIn("github.com/stackumi/restact-specs", t)
-        self.assertIn("ghcr.io/stackumi/restactd:latest", t)
-        self.assertIn("stackumi/restactd#5", t)
 
     def test_report_lists_residuals_only(self):
         self.run_tool("--set", "crate", "--apply")

@@ -4,7 +4,7 @@ Short answers to the questions people ask first, with a link to the page that ha
 
 ## Is restactd production ready?
 
-Not yet. There is no tagged release yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at outside adoption, the first public release or earlier if the maintainer declares it. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
+Not yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at outside adoption, the first release that is not a release candidate or earlier if a maintainer declares it. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
 
 ## What is a verb?
 
@@ -12,7 +12,7 @@ A small WebAssembly program, or a JavaScript or Python script that the host inte
 
 ## How is this different from serverless functions?
 
-A serverless platform deploys code for its operator, usually through a separate build and release pipeline, and the function runs with its own service identity. In restactd the client uploads the verb through the same HTTP API it calls, the verb is bound to a path in the object tree, and it runs as the caller: it can read and write only what the caller could. The comparison with other approaches is in the [specification repository](https://github.com/stackumi/restact-specs#compared-with-other-approaches).
+A serverless platform deploys code for its operator, usually through a separate build and release pipeline, and the function runs with its own service identity. In restactd the client uploads the verb through the same HTTP API it calls, the verb is bound to a path in the object tree, and it runs as the caller: it can read and write only what the caller could. The comparison with other approaches is in the [specification repository](https://github.com/stackumi/restact#compared-with-other-approaches).
 
 ## How is it different from Spin or wasmCloud?
 
@@ -57,7 +57,7 @@ Each call runs in a Wasmtime sandbox that can reach only the host functions its 
 
 ## What does a call cost?
 
-Every call has a budget and is metered, so cost is bounded and visible. Composed calls draw from one shared budget, and per-tenant quotas can cap invocations and compute over a window. A call that runs out returns `429` (fuel or quota), `408` (time) or `507` (memory); see [Errors and status codes](../reference/errors.md). Metrics and traces are covered in [Observability](../operate/observability.md).
+Every call has a budget and is metered, so cost is bounded and visible. Composed calls draw from one shared budget, and per-tenant quotas can cap invocations and compute over a window. A call that runs out returns `429` (fuel or quota), `504` (time) or `507` (memory); see [Errors and status codes](../reference/errors.md). Metrics and traces are covered in [Observability](../operate/observability.md).
 
 ## Does it scale horizontally?
 
@@ -81,7 +81,7 @@ Run the conformance suite against it. It reads the discovery document, checks th
 
 ## Can I run a different server that speaks REST:ACT?
 
-Yes. restactd is the reference implementation of the protocol, and the protocol is specified separately in the [Specification repository](https://github.com/stackumi/restact-specs). A client should rely only on what discovery advertises.
+Yes. restactd is the reference implementation of the protocol, and the protocol is specified separately in the [Specification repository](https://github.com/stackumi/restact). A client should rely only on what discovery advertises.
 
 ## How do I report a bug or contribute?
 

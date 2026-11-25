@@ -36,9 +36,9 @@ pub(crate) async fn healthz() -> &'static str {
 /// The shared "no resource" 404 (ADR-0106 D4): `problem+json` naming the
 /// request path, byte-for-byte what `repo_doc` already returned for any path
 /// outside its safelist. Used directly as the router's fallback when the
-/// built-in site is off (`build_router_with`, `lib.rs`), and by `repo_doc`'s
+/// built-in site is off (`build_router_with`, `server/router.rs`), and by `repo_doc`'s
 /// own refusals below, so the two can never drift.
-fn not_found_response(req_path: &str) -> Response {
+pub(crate) fn not_found_response(req_path: &str) -> Response {
     problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at {req_path}"), req_path)
 }
 
@@ -52,6 +52,11 @@ pub(crate) async fn not_found(uri: Uri) -> Response {
 /// Only the four known filenames are served, so there is no path traversal.
 pub(crate) async fn site_asset(name: &'static str, ctype: &'static str) -> Response {
     let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
+    site_asset_in(&dir, name, ctype).await
+}
+
+/// [`site_asset`] over an explicit site directory (tests call this, restact#1030).
+pub(crate) async fn site_asset_in(dir: &str, name: &'static str, ctype: &'static str) -> Response {
     match std::fs::read(format!("{dir}/{name}")) {
         Ok(bytes) => {
             let mut resp = Response::new(Body::from(bytes));
@@ -76,16 +81,17 @@ pub(crate) async fn repo_doc(uri: Uri) -> Response {
 }
 
 /// Serve a curated repository document so the static site's in-repo links
-/// resolve same-origin (the OpenAPI extension, the ADRs, the examples
-/// and conformance sources). Read-only and confined to a
-/// safelist of top-level directories, with a canonicalized containment check —
-/// a request can never escape the repo root via `..` or a symlink.
+/// resolve same-origin (the OpenAPI extension, the examples, the
+/// conformance sources and the WIT). Read-only and confined to a
+/// safelist of top-level directories, with a canonicalized containment check:
+/// a request can never leave the safelisted directory it names, or the repo
+/// root, via `..` or a symlink.
 ///
 /// `root` is the repository root: `None` is the process
 /// working directory, which is what the host serves from; `Some(root)` lets a
 /// test serve a fixture tree instead of the live repo.
 pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> Response {
-    const SAFE: &[&str] = &["spec", "openapi", "examples", "conformance", "wit", "docs"];
+    const SAFE: &[&str] = &["openapi", "examples", "conformance", "wit", "docs"];
     let req_path = uri.path();
     let rel = req_path.trim_start_matches('/');
     let first = rel.split('/').next().unwrap_or("");
@@ -98,17 +104,19 @@ pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> R
         return nope();
     }
     let rel = rel.trim_end_matches('/');
-    let (target, base) = match &root {
-        Some(r) => (r.join(rel), std::fs::canonicalize(r)),
-        None => (std::path::PathBuf::from(rel), std::env::current_dir()),
+    let (target, root_dir, base) = match &root {
+        Some(r) => (r.join(rel), std::fs::canonicalize(r), std::fs::canonicalize(r.join(first))),
+        None => (std::path::PathBuf::from(rel), std::env::current_dir(), std::fs::canonicalize(first)),
     };
     let canon = match std::fs::canonicalize(&target) {
         Ok(c) => c,
         Err(_) => return nope(),
     };
-    // The resolved path must stay inside the repo root (current working dir by default).
-    match base {
-        Ok(base) if canon.starts_with(&base) => {}
+    // The resolved path must stay inside the safelisted directory it was asked under, so a
+    // symlink there cannot reach an unlisted directory or a file at the root, and that
+    // directory must itself resolve strictly inside the root (current working dir by default).
+    match (root_dir, base) {
+        (Ok(root_dir), Ok(base)) if base.starts_with(&root_dir) && base != root_dir && canon.starts_with(&base) => {}
         _ => return nope(),
     }
     if canon.is_dir() {
@@ -154,7 +162,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 }
 
 /// A minimal dark-themed listing for a safelisted repository directory (the site
-/// links to a few directory roots, e.g. /openapi/ and /spec/decisions/).
+/// links to a few directory roots, e.g. /openapi/ and /conformance/).
 fn directory_listing(dir: &std::path::Path, req_path: &str) -> Response {
     let esc = |s: &str| {
         s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -213,13 +221,19 @@ li a:hover{{background:rgba(79,209,197,.08);color:#4fd1c5}}\
 /// validated to a bare `*.html` filename (alnum/dash/dot only), so there is no
 /// path traversal.
 pub(crate) async fn use_case_page(Path(name): Path<String>) -> Response {
+    let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
+    use_case_page_in(&dir, &name).await
+}
+
+/// [`use_case_page`] over an explicit site directory (tests call this, restact#1030).
+pub(crate) async fn use_case_page_in(dir: &str, name: &str) -> Response {
+    let name = name.to_string();
     let valid = name.ends_with(".html")
         && !name.contains("..")
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
     if !valid {
         return problem(StatusCode::NOT_FOUND, "not-found", format!("no page '{name}'"), &name);
     }
-    let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
     match std::fs::read(format!("{dir}/uses/{name}")) {
         Ok(bytes) => {
             let mut resp = Response::new(Body::from(bytes));
@@ -233,11 +247,10 @@ pub(crate) async fn use_case_page(Path(name): Path<String>) -> Response {
 }
 
 /// The built-in static site's route block (ADR-0106 D1/D3): the 10 pages,
-/// the use-case detail route, the 3 assets and the 6 example sources — moved
-/// here as ONE contiguous block, unchanged, from `lib.rs`'s former
-/// unconditional `build_router`. Merged into the main router only when
+/// the use-case detail route, the 3 assets and the 6 example sources, kept as ONE
+/// contiguous block. Merged into the main router only when
 /// [`crate::HostBuilder::with_builtin_site`] turns the switch on
-/// (`build_router_with`, `lib.rs`), BEFORE the custom-route loop, so a
+/// (`build_router_with`, `server/router.rs`), BEFORE the custom-route loop, so a
 /// site-on collision still panics at the same point it always has.
 pub(crate) fn site_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -331,7 +344,6 @@ pub(crate) fn site_routes() -> Router<Arc<AppState>> {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
-    use axum::extract::Path as AxumPath;
     use std::path::Path as FsPath;
 
     async fn body_string(resp: Response) -> String {
@@ -346,43 +358,42 @@ mod tests {
 
     #[tokio::test]
     async fn site_asset_and_use_case_page_from_site_dir() {
-        // A throwaway site dir; this is the only test that reads RESTACT_SITE_DIR.
+        // A throwaway site dir, passed explicitly: no process-environment mutation (restact#1030).
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("index.html"), b"<h1>home</h1>").unwrap();
         std::fs::create_dir_all(dir.path().join("uses")).unwrap();
         std::fs::write(dir.path().join("uses/case-1.html"), b"<h1>case</h1>").unwrap();
-        std::env::set_var("RESTACT_SITE_DIR", dir.path());
+        let sd = dir.path().to_str().unwrap();
 
         // A known asset is served with the declared content type and a
         // revalidate-before-reuse cache directive (so an edited play.js/HTML is
         // never served stale and the playground's buttons can't outrun a cached
         // script's functions).
-        let resp = site_asset("index.html", "text/html; charset=utf-8").await;
+        let resp = site_asset_in(sd, "index.html", "text/html; charset=utf-8").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
         assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-cache");
         assert!(body_string(resp).await.contains("home"));
 
         // A missing asset → 404 problem.
-        let resp = site_asset("nope.html", "text/html").await;
+        let resp = site_asset_in(sd, "nope.html", "text/html").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // A valid use-case page name → served, with the same revalidate directive.
-        let resp = use_case_page(AxumPath("case-1.html".to_string())).await;
+        let resp = use_case_page_in(sd, "case-1.html").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-cache");
         assert!(body_string(resp).await.contains("case"));
 
         // Invalid names (traversal, non-html, bad chars) → 404, never read.
         for bad in ["../secret.html", "nothtml.txt", "bad name.html", "a/b.html"] {
-            let resp = use_case_page(AxumPath(bad.to_string())).await;
+            let resp = use_case_page_in(sd, bad).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "name {bad}");
         }
         // A validly-named but absent page → 404.
-        let resp = use_case_page(AxumPath("absent.html".to_string())).await;
+        let resp = use_case_page_in(sd, "absent.html").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        std::env::remove_var("RESTACT_SITE_DIR");
     }
 
     #[tokio::test]
@@ -409,8 +420,9 @@ mod tests {
         for (path, why) in [
             ("/", "empty first segment"),
             ("/src/main.rs", "non-safelisted dir"),
-            ("/spec/../Cargo.toml", "traversal segment"),
-            ("/spec/does-not-exist.md", "missing file"),
+            ("/docs/../Cargo.toml", "traversal segment"),
+            ("/docs/does-not-exist.md", "missing file"),
+            ("/spec/decisions/README.md", "spec is not safelisted, even for a file that exists"),
         ] {
             let resp = repo_doc(path.parse().unwrap()).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{why}");
@@ -431,6 +443,95 @@ mod tests {
         assert_eq!(body_string(resp).await, "fixture");
         let resp = repo_doc_in(r, "/docs/leak.md".parse().unwrap()).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A symlink in a safelisted dir that resolves elsewhere inside the root (an unlisted
+    /// dir, or a root file) is refused: containment is per safelisted dir, not the root.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_a_symlink_out_of_its_safelisted_dir() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("spec/decisions")).unwrap();
+        std::fs::write(root.path().join("spec/decisions/0001-x.md"), "ADR-FIXTURE-CONTENT").unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "[package]").unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        std::fs::create_dir(root.path().join("wit")).unwrap();
+        std::fs::write(root.path().join("wit/w.wit"), "package x;").unwrap();
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink(root.path().join(to), root.path().join(at)).unwrap();
+        link("spec/decisions/0001-x.md", "docs/adr.md");
+        link("spec", "docs/spec");
+        link("Cargo.toml", "docs/cargo.toml");
+        link("wit/w.wit", "docs/w.wit");
+        let r = Some(root.path().to_path_buf());
+        for path in ["/docs/adr.md", "/docs/spec/decisions/0001-x.md", "/docs/spec", "/docs/cargo.toml", "/docs/w.wit"] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} escapes docs/ and must be refused");
+            assert!(!body_string(resp).await.contains("ADR-FIXTURE-CONTENT"), "{path} leaked");
+        }
+        // Control: the target itself is served through its own safelisted dir.
+        let resp = repo_doc_in(r, "/wit/w.wit".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A safelisted dir that is itself a symlink out of the root is refused whole.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_a_safelisted_dir_that_links_out_of_the_root() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.md"), "OUTSIDE-SECRET").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("docs")).unwrap();
+        let r = Some(root.path().to_path_buf());
+        for path in ["/docs/secret.md", "/docs", "/docs/"] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} leaves the root");
+            assert!(!body_string(resp).await.contains("OUTSIDE-SECRET"), "{path} leaked");
+        }
+        // A safelisted dir that resolves to the root itself would reopen every root file.
+        let flat = tempfile::tempdir().unwrap();
+        std::fs::write(flat.path().join("Cargo.toml"), "[package]").unwrap();
+        std::os::unix::fs::symlink(".", flat.path().join("docs")).unwrap();
+        let f = Some(flat.path().to_path_buf());
+        for path in ["/docs/Cargo.toml", "/docs", "/docs/"] {
+            let resp = repo_doc_in(f.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} resolves to the root");
+        }
+    }
+
+    /// A symlink that stays inside its own safelisted dir is still served.
+    #[tokio::test]
+    async fn repo_doc_in_serves_a_symlink_within_its_safelisted_dir() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("docs/sub")).unwrap();
+        std::fs::write(root.path().join("docs/sub/a.md"), "INSIDE").unwrap();
+        std::os::unix::fs::symlink("sub/a.md", root.path().join("docs/alias.md")).unwrap();
+        let resp = repo_doc_in(Some(root.path().to_path_buf()), "/docs/alias.md".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_string(resp).await, "INSIDE");
+    }
+
+    /// `spec/` is not a safelisted directory: the ADRs and board transcripts are not served
+    /// same-origin, whether or not the file exists, and its listing is refused too.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_spec_even_when_it_exists() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("spec/decisions")).unwrap();
+        std::fs::write(root.path().join("spec/decisions/0001-x.md"), "ADR-FIXTURE-CONTENT").unwrap();
+        let r = Some(root.path().to_path_buf());
+        // An empty root answers the same paths: the 404 must not differ by whether the file exists.
+        let empty = tempfile::tempdir().unwrap();
+        let e = Some(empty.path().to_path_buf());
+        for path in ["/spec/decisions/0001-x.md", "/spec", "/spec/", "/spec/decisions", "/spec/decisions/"] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} must be refused");
+            let body = body_string(resp).await;
+            assert!(!body.contains("ADR-FIXTURE-CONTENT"), "{path} leaked: {body}");
+            let absent = body_string(repo_doc_in(e.clone(), path.parse().unwrap()).await).await;
+            assert_eq!(body, absent, "{path}: the 404 must not reveal that the file exists");
+        }
+        // Control: a safelisted dir in the same root is still served.
+        std::fs::create_dir(root.path().join("wit")).unwrap();
+        std::fs::write(root.path().join("wit/w.wit"), "package x;").unwrap();
+        let resp = repo_doc_in(r, "/wit/w.wit".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[test]

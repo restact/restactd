@@ -1,6 +1,6 @@
 ---
 name: expert-board
-description: Convene the expert board to review a proposal, design, plan, or ADR — six voting experts (Architecture, Engineering, AI, REST:ACT, Developer Experience, Security) plus a non-voting Researcher review the document from both proponent and adversarial standpoints, research open questions, debate each other by name, and vote to consensus, producing a board report and an amended document. Use whenever Chris asks to run something "past the board", "past the experts", get a "consensus review", or wants a major proposal pressure-tested before adoption.
+description: Convene the expert board to review a proposal, design, plan, or ADR — six voting experts (Architecture, Engineering, AI, REST:ACT, Developer Experience, Security) plus a non-voting Researcher review the document from both proponent and adversarial standpoints, research open questions, debate each other by name, and vote to consensus, producing a board report and an amended document. Use whenever a maintainer asks to run something "past the board", "past the experts", get a "consensus review", or wants a major proposal pressure-tested before adoption.
 ---
 
 # Expert board — convene, debate, vote, conclude
@@ -8,7 +8,7 @@ description: Convene the expert board to review a proposal, design, plan, or ADR
 You (the main session) are the **facilitator**: you run the process, compile documents,
 tally votes, and synthesize — you do not vote, and you guard the process rather than any
 position. The board exists to catch what one mind misses and to force contested points into
-the open *before* Chris rules; a board that converges without friction has failed.
+the open *before* a maintainer rules; a board that converges without friction has failed.
 
 **The roster** (agents in `.claude/agents/`): six voting members — `board-architect`,
 `board-engineer`, `board-ai-expert`, `board-restact-expert`, `board-dx-expert`,
@@ -16,7 +16,8 @@ the open *before* Chris rules; a board that converges without friction has faile
 the member's lens and standing conduct rules; your dispatch briefs carry the per-phase
 protocol, reading list, and output paths. No expert is ever run on Fable (Chris's 2026-09-08 ruling:
 Fable is the main session only); the facilitator carries Fable-grade judgment itself. Every
-member runs at `effort: xhigh` (set in its agent file; Chris, 2026-09-25).
+voting expert runs at `effort: xhigh` (set in its agent file; Chris, 2026-09-25); the
+researcher runs on sonnet at the default effort (Chris, 2026-11-17).
 
 **Cost note:** a full board run is seven-plus dispatches on high model tiers. Convene it for
 documents that deserve it (a phase proposal, a new capability or feature family, an ADR with teeth, a normative spec change) — not
@@ -31,8 +32,8 @@ for routine reviews, which `code-reviewer` owns.
    prior run, `board-YYYY-MM-DD/`).
 3. Write `board/charge.md`: the target and materials list; the **motions** — the discrete
    decisions actually up for a vote (draw them from the target's key decisions and open
-   items; 5–12 motions is the workable range; number them M1, M2, …); any questions Chris
-   specifically asked; and anything explicitly *out of scope* (e.g., decisions Chris already
+   items; 5–12 motions is the workable range; number them M1, M2, …); any questions the maintainer
+   specifically asked; and anything explicitly *out of scope* (e.g., decisions a maintainer already
    ruled on — the board may comment but not re-litigate them).
 
 Motions must be votable as written — "Adopt §3.2's attribution model" is a motion; "discuss
@@ -104,7 +105,7 @@ outcomes.
 - **Consensus** = every motion resolved with **zero sustained objections** (an objection is
   resolved when its holder withdraws it in debate or a passing amendment satisfies it).
 - **No consensus** on a motion = record the majority outcome AND the dissent **verbatim**
-  (the dissenter's own words, not your summary). Dissents are a first-class output — Chris
+  (the dissenter's own words, not your summary). Dissents are a first-class output — a maintainer
   rules on them; the board does not bury them.
 - Ties and sub-⅔ majorities: the motion fails as proposed; record the split and the nearest
   variant that could pass, if the debate surfaced one.
@@ -119,7 +120,7 @@ outcomes.
 ## Vote table         <!-- members × motions -->
 ## Adopted amendments <!-- each: what changed, moved by whom, final tally -->
 ## Sustained dissents <!-- verbatim, attributed -->
-## What the board could not settle  <!-- items needing Chris's ruling, with the live options -->
+## What the board could not settle  <!-- items needing a maintainer's ruling, with the live options -->
 ## Process notes      <!-- rounds run, escalations, anything that limits confidence -->
 ```
 
@@ -127,8 +128,8 @@ outcomes.
    the board report). Amendments the board adopted are applied faithfully even where you
    disagree — note your own reservations, if any, in the report's process notes, clearly
    marked as the facilitator's and outside the vote.
-3. Present to Chris: verdict first, then adopted changes, then sustained dissents and
-   unsettled items — those are his queue. The board concludes; it does not implement.
+3. Present to the maintainer who convened the board: verdict first, then adopted changes, then
+   sustained dissents and unsettled items — those are their queue. The board concludes; it does not implement.
 
 ## Failure modes to guard against
 

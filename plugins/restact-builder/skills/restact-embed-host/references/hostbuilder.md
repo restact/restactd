@@ -1,6 +1,6 @@
 # HostBuilder — distilled API reference
 
-Verified against `docs/building-applications.md` and `host/src/lib.rs` /
+Verified against `docs/building-applications.md` and `host/src/lib.rs`, `host/src/custom_routes.rs` /
 `host/src/wasm_exec/native.rs`. This is the embedding surface (ADR-0052 Phase 3). It is a
 0.x API: `NativeVerbSpec`, `RouteContext`, `RouteResponse`, `RouteError` are all
 `#[non_exhaustive]` — construct with the provided constructor, then set fields.
@@ -11,18 +11,20 @@ Verified against `docs/building-applications.md` and `host/src/lib.rs` /
 rev-pinned `git` dep (it is **not** published to crates.io).
 
 ```rust
-restactd::run(builder: HostBuilder) -> anyhow::Result<()>   // embed: your builder
-restactd::run_default()             -> anyhow::Result<()>   // stock extension set
+restactd::run(builder: HostBuilder) -> Result<(), restactd::BootError>   // embed: your builder
+restactd::run_default()             -> Result<(), restactd::BootError>   // stock extension set
 ```
 
 `run(builder)` opens the configured backends (same `RESTACT_DATA_DIR` /
 `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies the builder,
-bootstraps, and serves. `run_default()` is `run(configure_host())`.
+bootstraps, and serves. `run_default()` is `run(configure_host())`. A refusal is logged once and
+returned as the `BootError` (`exit_code()` 1); map it with `fn main() -> ExitCode`, not by returning
+the `Result` from `main`, which prints a second `Error:` line.
 
 Public items re-exported from `restactd`:
 `HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
 `VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
-`RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `lib.rs`).
+`RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `custom_routes.rs`).
 (`InvocationError` is a recent addition — on an older checkout without it, write handlers
 as closures so the error type is inferred from the `NativeHandler` alias.)
 
@@ -34,6 +36,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
   .with_builtin_site() -> Self                     // opt-in (ADR-0106); off by default
   .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
+  .compile_child_exe(path: impl Into<PathBuf>) -> Self        // ADR-0164 D1: the binary re-executed as the compile child
 ```
 
 - `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
@@ -43,12 +46,16 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   (`/.well-known/webfinger`, `/users/{id}`). A `path` at or under `/v1` would
   shadow an object, so the host refuses to start and names it. A request carrying a credential that
   fails verification gets `401` before the handler runs.
+- `compile_child_exe(path)`: uploaded Wasm is compiled in a child that is your binary re-executed (default: the running
+  binary), so `main` must call `restactd::run` before it writes anything to stdout. A binary that cannot (a test
+  harness) names one that can, such as the stock `restactd`. The path is resolved once at boot, an unresolvable path
+  refuses boot, and a binary that gives no probe answer refuses boot.
 - `reserve_subject_prefix("agent:")` makes an OIDC or trusted-header subject that starts with the prefix
   fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
   control character, stops the host at boot. Same effect as `RESTACT_RESERVED_SUBJECT_PREFIXES`.
 - `with_builtin_site()` mounts the reference host's own demo static site (10 pages,
-  `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves six
+  `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves five
   top-level directories of the process's working directory read-only. Idempotent, no argument,
   no disabling counterpart — **off is the default**, so those paths are ordinary free
   custom-route territory unless this is called. The stock binary reads
@@ -61,7 +68,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; a native root's limits.wall_clock_ms bounds its composed subtree
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
@@ -83,13 +90,17 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 |---|---|
 | `input() -> &[u8]` | the request payload bytes |
 | `object_path() -> &str` | the bound object's path (for accessor verbs) |
-| `get(name) -> Option<String>` / `set(name, value) -> Result<(), _>` | bound-object data (`this`), buffered; commits on success |
-| `get_at(path, name)` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller) |
-| `get_bytes(path) -> Option<(String, Vec<u8>)>` | read a binary object value `(content_type, bytes)` |
+| `get(name) -> Result<Option<String>, InvocationError>` / `set(name, value) -> Result<(), _>` | bound-object data (`this`), buffered; commits on success; a non-string reads as its canonical text. `get_value`/`set_value`/`get_value_at`/`set_value_at` carry `serde_json::Value` (typed values) |
+| `get_at(path, name) -> Result<Option<String>, InvocationError>` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller); `Ok(None)` for absent or unreadable, `unavailable` on a store fault. `get_value_at` is the typed form |
+| `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |
+| `get_bytes(path) -> Result<Option<(String, Vec<u8>)>, InvocationError>` | read a binary object value `(content_type, bytes)`; `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
-| `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 object-too-large` |
-| `subject()` / `is_anonymous()` / `roles()` / `scopes()` / `groups()` / `claim(name)` | run-as-caller identity |
+| `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
+| `subject() -> Result<Option<String>, _>` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | run-as-caller identity as an uploaded verb of the same owner reads it: pairwise over the native verb's own owner by default, real when the operator discloses; `claim` passes only operator-listed names, `actor` reads `delegated` under a delegation, `invoker` is none unless `invoker_grant`; a host with no identity key fails the invocation with `internal` and refuses the frame's later writes, publishes and composes, and `block_on` returns `None` (ADR-0173 D9) |
+| `is_anonymous()` / `roles()` / `scopes()` / `groups()` | the caller's credential |
+| `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the REAL identity, server-side use only: never let it reach a verb an untrusted party wrote (its output, a property such a verb may read, an event, a composed input); `header()` is raw, so an identity-bearing header falls under the same rule |
+| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at`; on a pairwise host also the caller's consent (`identity:disclose` scope, never delegated) unless the frame is on its verb owner's own chain |
 | `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation |
 | `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
 
@@ -109,16 +120,17 @@ RouteContext {              // #[non_exhaustive]
     method: String, path: String, query: String,
     headers: Vec<(String, String)>,   // names lowercased; use rc.header("user-agent")
     body: Vec<u8>,
-}
+}                           // the body counts against the host's request-body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, and for an anonymous caller under authentication the anonymous share, `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`) while the handler runs; a full budget → `503`, a full share → `429`, before it is called; a response body over 64 KiB is charged to the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`) until the client has read it, a `GET`/`OPTIONS` that does not fit gets `503` and other methods wait
+rc.caller() -> &Principal           // the host-verified caller (anonymous with no credential)
 RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
              .with_header(name, value)                          // builder style
-RouteError::new(status: u16, detail: impl Into<String>)         // -> application/problem+json
+RouteError::new(status: u16, detail: impl Into<String>)         // -> application/problem+json, restact_code `route-error`
 ```
 
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
-public default; a federation route verifies its own signatures and picks the principal.
+public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
 
 A `(path, method)` collision with a built-in route panics at startup. On a default
 `HostBuilder` the 20 built-in-site paths (`GET /`, `/index.html`, …) are NOT built-in — they

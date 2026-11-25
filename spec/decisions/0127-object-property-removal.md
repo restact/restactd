@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [23, 33, 46]
 summary: >-
   A property can be removed: the object interface gains remove and remove-at (feature
@@ -10,16 +10,18 @@ summary: >-
 ---
 # ADR-0127 — Removing an object property (restactd #197)
 
-Proposed 2026-10-23. Chris approved the direction for restactd #197, a migration need from
-stackumi. Not implemented. Amends [ADR-0023](0023-object-data-capability.md) and
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's removals are buffered and discarded with its other writes.
+
+Accepted 2026-10-29 (proposed 2026-10-23). Driven by restactd #197, a migration need from
+stackumi. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
 [ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains two functions,
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).
 
-This ADR asks for standard changes, each needing Chris's approval: two functions added to
+This ADR asks for standard changes, each needing the maintainer's approval: two functions added to
 `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2), two feature tokens in the
 restact-specs registry and the `featureToken` enum of `openapi/x-restact-extension.schema.json`, and
-draft text listed under "Draft and registry changes".
+draft text listed under "Draft and registry changes". The restact-specs PR (#31) is still a draft.
 
 ## Context
 
@@ -79,6 +81,11 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    ([ADR-0087](0087-secrets-backend-and-mediated-mount.md) R1). Verbs stay policy-blind
    ([ADR-0062](0062-prefix-inherited-object-policy.md) R2), so no verb removes `$policy`.
    A foreign `remove-at` also refuses a `shared`-scoped property, as a foreign `set-at` does.
+   The credential's own bounds ([ADR-0092](0092-path-scoped-sub-tokens.md),
+   [ADR-0109](0109-delegated-tokens.md)) are checked here too, with that bound's own refusal. It is
+   decided from the call and the credential alone, so it is the same whether or not an object is
+   stored at the path. No bounded credential can invoke a verb today, so the host has no verb-tier
+   bounds check yet; this fixes where one goes.
 4. For an instance-scoped or undeclared name, an object is stored at the target in the invocation's
    view (committed state plus this invocation's buffered writes), else `not-found`. The target is the
    instance: `this` for `remove`, `path` for `remove-at`, never the definition object. A bound
@@ -88,8 +95,7 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    object, so neither `this` nor the shared state has to exist; a shared state that does not hold
    the name is left alone at step 7.
 5. Authority, exactly as for `set` of that name: the object's `write` grant, the property's declared
-   write ACL ([ADR-0112](0112-property-acl-only-narrows.md)), and the credential's own bounds
-   ([ADR-0092](0092-path-scoped-sub-tokens.md), [ADR-0109](0109-delegated-tokens.md)). For a
+   write ACL ([ADR-0112](0112-property-acl-only-narrows.md)). For a
    `shared`-scoped name no object grant applies, as for `set`: the declared write ACL decides, with
    `owner` meaning the declaration's owner, and a verb cannot remove another verb's shared state. A
    refused caller who may read the object gets `forbidden`. One who may not gets `not-found`, the
@@ -101,7 +107,13 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    the call still succeeds.
 
 Authority is decided before `final` and before the property's presence, so neither answer depends
-on what is stored for a caller who lacks authority.
+on what is stored for a caller who lacks authority. The credential's bounds are decided before
+existence, like every refusal that does not depend on stored state
+([ADR-0023](0023-object-data-capability.md) A4, ADR-0109 D5, and the draft's non-reader rule), so a
+bounded caller cannot use a removal to learn whether an object outside its bounds exists.
+
+The WIT doc comments land without the "ADR-0127, " prefix shown above, since `wit/` carries no
+ADR ids.
 
 **Not included: `remove-at-if`.** No consumer asked for a conditional removal, and both #197 cases
 are one-time migrations. It would be refused at `atomic-invocation` as `set-at-if` is, for the same
@@ -120,9 +132,11 @@ On a server advertising `put-null-removes`, a member whose value is JSON `null` 
 `PUT /v1/<obj>` body removes that property, the meaning a JSON merge patch gives `null`
 (RFC 7396). The other members keep today's rule: a string sets the property, anything else is `400`.
 
-- **Authority.** A `null` member is authorized exactly as a write of that member: the object's
-  `write` policy, the member's declared write ACL, the credential's bounds, and the `shared`-scope
-  refusal (`403`). A set `final` member gives `409` `property-final`. The non-reader rule applies
+- **Authority.** The credential's bounds are decided first, from the request and the credential
+  alone, as for any `PUT`. A `null` member is then authorized exactly as a write of that member: the
+  object's `write` policy, the member's declared write ACL, and the `shared`-scope refusal (`403`).
+  This holds at a free path too: a `null` for a member whose declared write ACL refuses the caller
+  is refused there, although `PUT {}` would succeed. A set `final` member gives `409` `property-final`. The non-reader rule applies
   unchanged, and authority is decided before `final` and preconditions.
 - **One write.** A `PUT` stays one write however its members mix sets and removals: one authority
   decision, one critical section, one provenance stamp, one change event, one `onChange`. Any
@@ -169,11 +183,8 @@ shows its ancestor's value only to a caller who may read that ancestor, as today
 
 A host without `object-remove` refuses a component that imports `remove` or `remove-at` at upload,
 with `403` `disallowed-import`. That is the draft's §WIT contract rule for an unsupported import,
-and the rule `llm` follows ([ADR-0095](0095-typed-connectors-llm.md) D8). The reference host checks
-imports by interface name only and does not yet refuse an unbound function
-([ADR-0116](0116-wit-freeze-scope.md) D4). restactd
-[#625](https://github.com/stackumi/restactd/issues/625) adds that refusal; until it lands, a
-reference host without the token accepts such a component, which fails at its first call.
+and the rule `llm` follows ([ADR-0095](0095-typed-connectors-llm.md) D8). The reference host refuses such a component at upload (restactd
+[#625](https://github.com/stackumi/restactd/issues/625)).
 
 A verb that declares `object-remove` in its descriptor's `requiresFeatures` is a separate case.
 Draft §Conformance and Feature Discovery has a host that cannot meet a declared requirement refuse
@@ -197,7 +208,9 @@ rewriting `$policy` needs:
   ([ADR-0062](0062-prefix-inherited-object-policy.md) Q3);
 - a marked anchor's own policy: its own owner
   ([ADR-0064](0064-manage-gated-anchor-policy-rewrite.md)). Removing it also ungoverns the anchor's
-  descendants that have no policy of their own.
+  descendants that have no policy of their own. On a host with governed creation, a marked anchor
+  that no ancestor anchor reaches gets the governed-creation refusal below, because the removal
+  would leave it without a policy; its owner can rewrite the policy to `{}` instead.
 
 The host refuses the removal where it requires an object to carry a policy of its own, because
 removal would make an object the host would not have let anyone create:
@@ -226,7 +239,9 @@ At a free path there is no policy to remove. A `PUT` whose only member is `"$pol
   (`check_creation_gate`) and the manage gates then judge the request as carrying that policy, as
   they judge `PUT {}` there. If they admit it, it creates an empty slot owned by the caller, with
   the birth policy and no value. So on the mount the answer depends on what is stored: `422` at an
-  existing slot, a create at a free one. Neither leaves a policy-less slot.
+  existing slot, a create at a free one. Neither leaves a policy-less slot. A legacy slot that holds
+  attributes but no `$owner` is judged as a creating write, as `PUT {}` is there: it gets the
+  owner-only birth policy.
 - Elsewhere it runs the creation gate with no `$policy` of its own and no manage gate, and it
   creates an empty object owned by the caller, with no policy of its own.
 
@@ -252,17 +267,23 @@ A removal joins the invocation's write set like a `set` of the same name.
   write set commits on return or is discarded on a trap, and a removal refused at commit discards
   the whole set as a refused `set-at` does. An object deleted while the verb ran is not a refusal:
   its removals have no effect.
-- **Read-your-writes.** After `remove`, `get` and `get-at` within the invocation answer as for a
-  property that was never set, including an `inherit` property's inherited value or default. Under
-  `atomic-invocation`, `get-at` sees a buffered foreign removal. `shape` and `query` treat a
-  buffered removal as they treat a buffered `set`, and a committed one as a property never set.
+- **Read-your-writes.** After `remove`, `get` within the invocation answers as for a property that
+  was never set, including an `inherit` property's inherited value or default. Under
+  `atomic-invocation`, `get-at` of another object sees a buffered foreign removal. `get-at` and
+  `set-at-if` of the verb's own object read committed state, as they do after a bound `set`.
+  `shape` and `query` read committed state: a buffered removal is invisible to them, as a buffered
+  `set` is, and a committed one reads as a property never set.
 - **Effective commits only.** A commit is stored and stamped only if it carries at least one `set`
   or one removal of a property that is present in the fresh state. A removal of a property that is
   absent at commit has no effect. If every name in a commit was dropped or had no effect, nothing is
   stored, stamped, published or hooked (#612). A `set` followed by a `remove` on an object that did
-  not exist creates no object. This depends on the #612 fix landing first: the `admitted.is_empty()`
-  early return that restactd PR #615 adds to `persist_object_data` (`host/src/wasm_exec.rs`).
-  Without it, a bound commit whose every name was dropped is still stored and stamped.
+  not exist creates no object. This relies on the `admitted.is_empty()`
+  early return in `persist_object_data` (restactd #612, `host/src/wasm_exec.rs`).
+- **Presence at a free path.** Where nothing is stored, the invocation sees an object (a later `remove`
+  does not answer `not-found`) and counts a pending create against the owner's object cap only while
+  some buffered write leaves a property or a binary value set there. A `set` then `remove` of the
+  same name leaves nothing, so the path behaves as if neither call had been made. One predicate
+  (`leaves_set`: a written name still in the overlay) decides this for the bound and foreign buffers.
 - **Size.** A removal only shrinks an object, so it never fails the size caps. A `PUT` that mixes
   sets and removals is checked on its result.
 
@@ -308,7 +329,7 @@ An effective removal is a change.
 
 ### D8. Draft and registry changes
 
-A separate restact-specs PR, after Chris approves this ADR:
+A separate restact-specs PR, after this ADR is accepted:
 
 1. `registries/feature-tokens.md`: rows for `object-remove` and `put-null-removes`.
 2. `registries/capability-interfaces.md`: the `rest-act:plugin/object` row adds `remove` and
@@ -361,8 +382,7 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 ## Consequences
 
 - stackumi's migrations can strip `secretRef` and the stale `nextLedgerSeq` once a host advertises
-  the tokens, closing both #197 cases downstream (its `connectorRegistry.ts` tolerance and the
-  `ws_budgetCharge.js` dead-copy comment).
+  the tokens, closing both #197 cases downstream.
 - `final` gains a sharper meaning: a set `final` property cannot be blanked or removed.
 - A client that sent `null` and relied on the `400` now changes data on a host with the token.
   restactd has no deployments, so no compatibility mode is kept.
@@ -372,9 +392,9 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 ## Channel reach
 
 - **HTTP API:** D2 on `PUT /v1/<obj>`, and D1 through any deployed verb.
-- **restact-mcp bridge:** `put_object` passes `value` through unchanged (`mcp/src/tools.rs:1170`),
+- **restact-mcp bridge:** `put_object` passes `value` through unchanged (`cli/src/mcp/tools.rs:1170`),
   so `null` reaches the host; its description (`:1086`, "String-valued properties") gains the rule,
-  and `mcp/src/guide/authoring-js.md` and `authoring-core.md` list the new methods.
+  and `cli/src/mcp/guide/authoring-js.md` and `authoring-core.md` list the new methods.
 - **`restact` CLI:** `put_object` (`cli/src/host.rs:869`) passes the JSON through; docs only.
 - **Plugins:** `restact-client`'s `restact-data-plane/references/objects.md` and
   `restact-publish-verbs/references/script-verb-contract.md`; `restact-builder`'s
@@ -419,7 +439,7 @@ the store and cross-node cases.
 
 Each task starts with test-engineer's failing tests and ends with code-reviewer.
 
-1. **Approval.** Chris approves this ADR, D1's WIT text, both tokens and the restact-specs PR (D8).
+1. **Approval.** The maintainer approves this ADR, D1's WIT text, both tokens and the restact-specs PR (D8).
 2. **Data plane.** `host/src/data_plane.rs` (the `PUT` loop), `write_object_props_held` in
    `host/src/wasm_exec/data.rs` (removals, D4), the `put-null-removes` token, the schema enum.
 3. **Verb tier.** `wit/object.wit`, the linker, the `ObjData` and foreign-buffer tombstones and both
@@ -434,10 +454,7 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
 1. **Accidental widening on the data plane.** A client that builds merge patches by habit can send
    `"$policy": null` and widen access, within its own authority. D4's gates bound it to callers who
    could rewrite the policy anyway; nothing stops an authorized caller from doing it by mistake.
-2. **Deploy-time gap.** Until restactd [#625](https://github.com/stackumi/restactd/issues/625)
-   lands, a component importing `remove` deploys on a reference host without `object-remove`,
-   instead of getting D3's `403`, and fails at its first call with a misleading `500`.
-3. **Script verbs and runner builds.** A script verb is not import-checked: its runner is. A
+2. **Script verbs and runner builds.** A script verb is not import-checked: its runner is. A
    JavaScript or Python verb that calls `obj.remove` deploys on any host with that tier, and if its
    runner lacks the method the call fails with a script error, not at deploy. That happens on a host
    without `object-remove`, and on a host with the token whose runner file is an older build, since
@@ -445,15 +462,15 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
    and operators rebuild both runners with the host. A verb deployed before the runner gained the
    method never calls it, because changing its source is a redeploy, which picks up the current
    runner.
-4. **Change events name no property.** A subscriber that cares which property went must re-read and
+3. **Change events name no property.** A subscriber that cares which property went must re-read and
    compare, as it already must for a set.
-5. **No `remove-at-if`.** A lease or claim that wants to clear a key conditionally must keep using a
+4. **No `remove-at-if`.** A lease or claim that wants to clear a key conditionally must keep using a
    sentinel value through `set-at-if`, which leaves a dead value stored.
 
 ## References
 
 - restactd #197, #612 (fixed by PR #615), #625; the restact-specs non-reader rule (§Refusing a
-  caller who may not read), §WIT contract and §Declared Data Properties
+  caller who may not read), §WIT contract and Objects draft §Declared Data Properties
 - ADR-0023, 0031, 0033, 0037, 0039, 0046, 0061, 0062, 0064, 0072, 0085, 0087, 0094, 0095, 0099,
   0111, 0112, 0116 and 0120, linked where the text cites them
 - RFC 7396, JSON Merge Patch

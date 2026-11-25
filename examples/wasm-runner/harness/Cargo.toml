@@ -1,0 +1,38 @@
+[package]
+name = "wasm-runner-harness"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Native test harness for the wasm-runner component pair"
+
+# Native Wasmtime hosts the two runner components and a direct (restactd-shaped) engine, so the
+# same doubles and fixtures drive both sides of every parity test.
+[dependencies]
+# gc, gc-drc, threads and pooling-allocator only so restactd's engine config calls compile; pulley so tests can cross-compile artifacts.
+wasmtime = { version = "=50.0.3", default-features = false, features = ["runtime", "cranelift", "component-model", "wat", "std", "anyhow", "gc", "gc-drc", "threads", "pulley", "pooling-allocator"] }
+wasmtime-wasi = "=50.0.3"
+# The compiler's stderr capture implements wasmtime-wasi's stream traits.
+bytes = "1"
+async-trait = "0.1"
+tokio = { version = "1", default-features = false }
+sha2 = "0.11"
+wat = "1"
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+serde_json = "1"
+# The compiled-unit count restactd shares with the runner, built here by path.
+wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model"] }
+
+[lib]
+path = "src/lib.rs"
+
+[workspace]
+
+# Cranelift compiles the 4-6 MB runner components on every test binary start; an unoptimised
+# Wasmtime makes that take minutes.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

@@ -30,19 +30,23 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | Global | What it does |
 |---|---|
 | `log(msg)` / `console.log(msg)` | structured logging |
-| `compose(verb, input?)` | call another verb by route; returns its output string; throws on a compose error (the callee must be in this verb's declared `calls`) |
-| `publish(topic, name, data?)` | publish an event; `data` is empty or a JSON object with no top-level `$` member, the name is not `onCreate`/`onChange`/`onDelete`/`gap`, and the host adds `$publisher` (this verb's route); the topic is at most 1024 bytes (`invalid-input`), and event data over 64 KiB stamped, or an invocation's published total over 4 MiB, is `413 object-too-large` |
+| `compose(verb, input?)` | call another verb by route; returns its output string; throws on a compose error (the callee must be in this verb's declared `calls`); only the code `verb-not-deployed` means nothing is deployed there, any other code is a refusal |
+| `publish(topic, name, data?)` | publish an event; `data` is empty or a JSON object with no top-level `$` member, the name is not `onCreate`/`onChange`/`onDelete`/`gap`, and the host adds `$publisher` (this verb's route); the topic is at most 1024 bytes (`invalid-input`), and event data over 64 KiB stamped, or an invocation's published total over 4 MiB, is `413 payload-too-large` |
 | `obj.get(name)` | read a property of `this` object; `undefined` if absent OR read-denied — the two cases are indistinguishable, by design (no oracle) |
 | `obj.set(name, value)` | write a property of `this`; buffered until the call commits (not visible via `obj.get`/`obj.shape` until then); throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read it throws what an absent object would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | read a property of ANOTHER object at `path` (ACL-gated as the caller) |
 | `obj.setAt(path, name, value)` | write a property of another object at `path`; unlike `obj.set`, this commits IMMEDIATELY, not buffered |
+| `obj.remove(name)` | remove a property of the bound object (buffered like `obj.set`); removing an unset property succeeds; throws `property-final` for a set `final` property |
+| `obj.removeAt(path, name)` | remove a property of another object at `path`; commits IMMEDIATELY like `obj.setAt`; throws `not-found` when no object is stored there |
 | `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |
 | `obj.shapeAt(path)` | same shape summary for another object at `path` |
-| `caller.subject()` | the caller's id, or `null` if anonymous |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | store the caller's REAL subject in a property of `this` / another object (a `set` of it, same checks); feature `object-set-subject`; refused for an anonymous caller and, on a pairwise host, unless the verb's owner started the work (directly or through a `runs_as=owner` verb, with each verb below it owned by the same principal; a verb of yours called from someone else's verb is not exempt) or the caller's own (not delegated) token carries the `identity:disclose` scope. An older runner lacks these |
+| `caller.subject()` | the caller's id, or `null` if anonymous; an opaque pairwise id (stable per user per verb owner) unless the host discloses |
+| `caller.subjectKind()` | `"pairwise"` or `"real"` (feature `identity-subject-kind`) |
 | `caller.isAnonymous()` | `true` when unauthenticated |
 | `caller.roles()` / `caller.scopes()` / `caller.groups()` | string arrays (may be empty) |
-| `caller.claim(name)` | a single scalar claim value, or `null` |
-| `caller.actor()` | feature `identity-actor`: the delegation actor's id when a delegated token bounds this frame, else `null` |
+| `caller.claim(name)` | a single scalar claim value, or `null`; `null` unless the operator lists the name or discloses |
+| `caller.actor()` | feature `identity-actor`: the string `"delegated"` when a delegated token bounds this frame (the actor's id on a host that discloses real identities), else `null` |
 
 ### Gotchas
 
