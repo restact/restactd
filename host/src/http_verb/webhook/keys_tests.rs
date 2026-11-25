@@ -835,3 +835,62 @@ async fn no_debug_output_or_error_text_carries_key_bytes() {
         assert!(!text.contains("WEBHOOK-KEY"), "part of the key in {text}");
     }
 }
+
+// ---- permit and owner slot are back before a waiter wakes ----------------------------------------------
+
+/// Records, at each verdict send, (free permits, owner slot still held).
+fn probe(cache: &Arc<KeyCache>) -> Arc<Mutex<Vec<(usize, bool)>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    cache.probe_verdicts(Arc::new(move |free, held| s.lock().unwrap().push((free, held))));
+    seen
+}
+
+fn assert_released_at_every_wake(seen: &Arc<Mutex<Vec<(usize, bool)>>>, what: &str) {
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "{what}: the probe never fired, so the cell checks nothing");
+    for (free, held) in seen {
+        assert_eq!(free, 4, "{what}: the resolve's permit was still held when the verdict woke its waiters");
+        assert!(!held, "{what}: the owner's slot was still held when the verdict woke its waiters");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successful_resolve_returns_its_permit_before_it_wakes_a_waiter() {
+    let (_be, _clk, cache) = fixture(&[("r", "key-0123456789abcdef")]);
+    let seen = probe(&cache);
+    cache.lookup(A, "r").await.expect("resolved");
+    assert_released_at_every_wake(&seen, "success");
+    assert_eq!(cache.free_permits(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter() {
+    let (be, _clk, cache) = fixture(&[("r", "key-0123456789abcdef")]);
+    be.fail("r");
+    let seen = probe(&cache);
+    assert_eq!(cache.lookup(A, "r").await.expect_err("failed"), KeyRefusal::SecretUnavailable);
+    assert_released_at_every_wake(&seen, "failure");
+    assert_eq!(cache.free_permits(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter() {
+    let (be, _clk, cache) = fixture(&[("bad", "x")]);
+    be.panic_on("bad");
+    let seen = probe(&cache);
+    assert_eq!(cache.lookup(A, "bad").await.expect_err("a panic is a failed resolve"), KeyRefusal::SecretUnavailable);
+    assert_released_at_every_wake(&seen, "panic");
+    assert_eq!(cache.free_permits(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_returns_its_permit_before_it_wakes_a_waiter() {
+    let (_be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
+    let old = cache.lookup(A, "r").await.expect("resolved");
+    clk.advance(ms(5_001));
+    let seen = probe(&cache);
+    cache.refresh(A, "r", old.resolved_at).await;
+    assert_released_at_every_wake(&seen, "refresh");
+    assert_eq!(cache.free_permits(), 4);
+}
