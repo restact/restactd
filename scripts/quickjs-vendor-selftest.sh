@@ -343,9 +343,10 @@ fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/moved.rs\nsimilarity ind
 refused "a crate patch that renames a file is refused" 1 'crate[ -]patch.*adds or removes a file'
 fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/copied.rs\nsimilarity index 100%%\ncopy from build.rs\ncopy to copied.rs')"
 refused "a crate patch that copies a file is refused" 1 'crate[ -]patch.*adds or removes a file'
-fresh; cpatch "$CPN" "$(printf 'diff --git a/../outside.txt b/../outside.txt\n--- /dev/null\n+++ b/../outside.txt\n@@ -0,0 +1 @@\n+x')"
-refused "a crate patch with a ../ path is refused, naming it" 1 'crate[ -]patch 0001-rerun'
-if [ ! -e "$TMP/m/repo/outside.txt" ] && [ ! -e "$TMP/m/outside.txt" ]; then ok "a crate patch with a ../ path writes nothing outside the crate"; else bad "a crate patch with a ../ path writes nothing outside the crate"; fi
+# three levels up from the crate root inside the script's work dir is its TMPDIR ($TMP/t), which outlives the run
+fresh; rm -f "$TMP/t/outside.txt"; cpatch "$CPN" "$(printf -- '--- /dev/null\n+++ b/../../../outside.txt\n@@ -0,0 +1 @@\n+x')"
+refused "a crate patch with a ../ path is refused as an invalid path, naming the patch" 1 'crate[ -]patch 0001-rerun.*invalid path'
+if [ ! -e "$TMP/t/outside.txt" ]; then ok "a crate patch with a ../ path writes nothing outside the crate root"; else bad "a crate patch with a ../ path writes nothing outside the crate root" "$TMP/t/outside.txt exists"; fi
 fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-fn main() {\n-    println!("cargo:rerun-if-env-changed=CC");\n-}')"
 refused "a crate patch that deletes build.rs is refused" 1 'crate[ -]patch.*adds or removes a file'
 fresh; cpatch "$CPN" "$(printf 'diff --git a/build.rs b/build.rs\n--- a/build.rs\n+++ b/build.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    println!("cargo:rerun-if-env-changed=LD");\n+    println!("cargo:rerun-if-changed=quickjs/quickjs.c");\n }')"
