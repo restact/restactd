@@ -38,6 +38,13 @@ if [ -d "$SRC/tests/bug1672" ]; then
   echo "== carried $(ls "$SRC"/tests/bug1672 | wc -l | tr -d ' ') upstream PR test(s) into tests/bug1672"
 fi
 
+# Upstream tests that assert a catchable overflow, restated for patch 0033 (see the patch's header).
+for p in "$SRC"/tests/upstream-overrides/*.patch; do
+  [ -f "$p" ] || continue
+  git -C "$u" apply "$(pwd)/$p" || { echo "quickjs-upstream-test: $(basename "$p") does not apply after the series" >&2; exit 1; }
+  echo "== applied upstream override $(basename "$p")"
+done
+
 build() { # $1 = build dir, rest = cmake flags
   local b="$1"; shift
   cmake -S "$u" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQJS_BUILD_WERROR=ON "$@" >"$W/cmake.log" 2>&1 \

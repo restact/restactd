@@ -3,8 +3,8 @@
 `rest-act:plugin@0.1.0` is the contract every ACT verb implements and the one source of truth
 for host and guest bindings. [`world.wit`](world.wit) holds the `plugin` and `plugin-compose`
 worlds; [`types.wit`](types.wit), [`host.wit`](host.wit) and [`compose.wit`](compose.wit) hold the
-interfaces they import. The package is `0.1.0` and is frozen (see
-[Versioning](#versioning)).
+interfaces they import. The package is `0.1.0`; it freezes at the first release that is not a
+release candidate (see [Versioning](#versioning)).
 
 ## The worlds
 
@@ -87,7 +87,7 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 
 ## Versioning
 
-The package is `0.1.0` and is **frozen**. `world.wit` is not edited, comments and whitespace included; `make check-wit-contract` compares its three copies byte for byte against `scripts/wit-freeze.lock`. An addition stays in `0.1.0` as a new function on an interface outside `world.wit`, a new interface, or a new file, behind its own discovery feature token, and lands as one change set with every component built against the package. A breaking change needs a new package version. Any change to a file here needs a maintainer's approval. `plugin` is the minimal world; composition is opt-in through `plugin-compose`. The
+The package is `0.1.0` and is not frozen yet. It freezes at the first release that is not a release candidate, or earlier if a maintainer declares it; a release candidate does not freeze it. Until then any change to a file here needs a maintainer's approval, and a change to an existing declaration lands as one change set with every component built against the package. After the freeze `world.wit` is not edited, comments and whitespace included, and a breaking change needs a new package version. Before and after the freeze, an addition stays in `0.1.0` as a new function on an interface outside `world.wit`, a new interface, or a new file, behind its own discovery feature token, and lands as one change set with every component built against the package. `plugin` is the minimal world; composition is opt-in through `plugin-compose`. The
 reference host binds the superset (`plugin-object-compose-event-llm-http-handler`, which transitively imports
 `host`, `compose`, `object`, the ambient `identity`, `event`, `llm`, `request` and `response`) and can
 instantiate verbs built against any world, since Wasmtime wires only the imports a component

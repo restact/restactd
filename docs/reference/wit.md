@@ -63,9 +63,9 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 
 | Function | Meaning | Feature |
 |---|---|---|
-| `get(name)` | Read a property of the bound object. `none` when absent or not readable. | `object-data-access` |
+| `get(name)` | Read a property of the bound object. `none` when absent or not readable. | `object-data-read` |
 | `set(name, value)` | Write a property of the bound object. Buffered and merged only if the invocation succeeds. | `object-data-access` |
-| `get-at(path, name)` | Read a property of another object. | `object-data-access` |
+| `get-at(path, name)` | Read a property of another object. | `object-data-read` |
 | `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
 | `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. | `object-remove` |
 | `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. | `object-remove` |

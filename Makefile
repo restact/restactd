@@ -474,7 +474,7 @@ quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
 
-check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ (self-test, then the real tree; ADR-0182)
+check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ + crate-patches/ (self-test, then the real tree; ADR-0182)
 	bash scripts/quickjs-vendor-selftest.sh
 	bash scripts/quickjs-vendor.sh --check
 
@@ -686,6 +686,10 @@ postgres-test: ## PostgreSQL active-active backend: two-node + isolation + propa
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
+
+.PHONY: bench-isolation
+bench-isolation: ## Informational isolation-startup envelope vs verb, digest and object counts, per phase (RESULTS=dir; not pass/fail)
+	./scripts/bench-isolation.sh $(or $(RESULTS),target/bench-isolation-results)
 
 .PHONY: suites
 suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included

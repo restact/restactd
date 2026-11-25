@@ -666,11 +666,18 @@ pub(crate) async fn serve(
     // fail-closed, never half-configured.
     let reset_policy = policy::parse_admin_matchers("RESTACT_ADMIN_RESET");
     match &reset_policy {
-        Some(subs) => println!(
-            "admin reset: on for [{}] (POST /admin/reset)",
-            policy::render_subjects(subs).join(", ")
-        ),
-        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset)"),
+        Some(subs) => {
+            println!(
+                "admin reset: on for [{}] (POST /admin/reset)",
+                policy::render_subjects(subs).join(", ")
+            );
+            // Only `sub:` entries hold host-wide (root-scope) authority; any other matcher
+            // admits /admin/reset alone.
+            if let Some(line) = crate::management::root_scope_operator_line(subs, auth_configured) {
+                tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
+            }
+        }
+        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset or refused)"),
     }
     // Operator reown (ADR-0111 D3): OFF unless RESTACT_ADMIN_REOWN names `sub:` matchers only
     // (no `public`/`role:`/..., no `sub:anonymous`) AND authentication is configured. A
@@ -816,6 +823,7 @@ pub(crate) async fn serve(
     let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
     let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
     let probe_send_buffer = conn_limits.send_buffer;
+    let claim_capacity = shared.claim_capacity();
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -891,6 +899,7 @@ pub(crate) async fn serve(
         secrets_backend: secrets_backend.clone(),
         webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
+        claim_limiter: Arc::new(claim_limiter::ClaimLimiter::new(claim_capacity)),
         read_limiter: Arc::new(read_limiter::ReadLimiter::new(read_limit, read_share, read_limiter::READ_WAIT)),
         body_budget,
         response_budget,

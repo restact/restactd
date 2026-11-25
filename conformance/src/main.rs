@@ -288,6 +288,27 @@ fn identity_consistency(f: &HashSet<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Each pair is (advertised token, token it implies) in the Objects draft's read tier.
+const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
+    ("object-data-access", "object-data-read"),
+    ("object-self-path", "object-data-read"),
+    ("object-binary", "object-data-read"),
+    ("verb-object-query", "object-data-read"),
+    ("object-cas", "object-data-access"),
+    ("object-remove", "object-data-access"),
+    ("object-set-subject", "object-data-access"),
+    ("object-binary-write", "object-data-access"),
+];
+
+fn read_tier_implications(features: &HashSet<String>) -> Result<(), String> {
+    for (token, implied) in READ_TIER_IMPLICATIONS {
+        if features.contains(*token) && !features.contains(*implied) {
+            return Err(format!("{token} is advertised without {implied}"));
+        }
+    }
+    Ok(())
+}
+
 /// Whether verbs read real names: a server advertising `identity-real`, or one that does not advertise
 /// `identity-subject-kind` at all (the draft: such a server gives real identity).
 fn reads_real(features: &HashSet<String>) -> bool {
@@ -1034,7 +1055,15 @@ fn setup(c: &Client) -> Option<String> {
         // Keeps `client::SETUP_ROUTES` (what a skipped setup blocks) in step with this list.
         let route = q.split('&').next().unwrap_or(q);
         debug_assert!(client::is_setup_route(&format!("/v1/{route}")), "{route} missing from SETUP_ROUTES");
-        let r = c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let send = |q: &str| c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        let mut q = q.to_string();
+        let mut r = send(&q);
+        // A compute limit is optional, so a server that enforces none refuses the declaration with 501;
+        // the fixture then goes up without it and keeps its wall-clock deadline.
+        if matches!(&r, Ok(resp) if resp.status == 501) && q.contains("&fuel=") {
+            q = q.split('&').filter(|p| !p.starts_with("fuel=")).collect::<Vec<_>>().join("&");
+            r = send(&q);
+        }
         match r {
             Ok(resp) if resp.status == 201 => {}
             Ok(resp) => {
@@ -1109,7 +1138,7 @@ fn setup(c: &Client) -> Option<String> {
         }
     }
     // A short wall-clock + huge fuel verb, so the wall-clock limit (504) fires
-    // before the compute budget (429).
+    // before the compute budget (429). A server with no compute limit gets it without the fuel.
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
     // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
@@ -2910,6 +2939,92 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // The read tier of the object capability: the tokens that imply `object-data-read` (reads) or
+    // `object-data-access` (writes) are never advertised without it. A server advertising none of them skips.
+    if READ_TIER_IMPLICATIONS.iter().any(|(t, _)| r.features.contains(*t)) {
+        let f = r.features.clone();
+        r.run("OBJ/READ-TIER-IMPLIED", Must, move |_| read_tier_implications(&f));
+    } else {
+        r.skip("OBJ/READ-TIER-IMPLIED", "the server advertises no object token that implies another");
+    }
+    // Gated on the read token, not on `object-data-access`: a read-only server runs this too. A server
+    // that cannot write the store that holds object data refuses the seed below, which skips the check.
+    if js_gate(r, disc.body.contains("text/javascript"), "OBJ/READ-TIER-GET", "object-data-read") {
+        r.run("OBJ/READ-TIER-GET", Optional("object-data-read"), |c| {
+            let route = "conf-rtier/%7Bid%7D:read";
+            dp_deploy(c, route, br#"function invoke(i){ return "got:" + obj.get("hue"); }"#)?;
+            props_exposed(c, route)?;
+            let decl = r#"{"dataProperties":[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]}"#;
+            let h = &[("content-type", "application/json")];
+            let declared = c.send("PUT", &format!("/v1/{route}/props"), h, Some(decl.as_bytes()))?;
+            if declared.status != 204 {
+                return Err(format!("{UNAVAILABLE}the server did not accept the probe's property declaration (answered {})", declared.status));
+            }
+            let seed = c.send("PUT", "/v1/conf-rtier/1", h, Some(br#"{"hue":"teal"}"#))?;
+            if ![200, 201, 204].contains(&seed.status) {
+                return Err(format!("{UNAVAILABLE}the server did not store the probe object (PUT answered {})", seed.status));
+            }
+            let got = c.send("POST", "/v1/conf-rtier/1:read", &[], None)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "got:teal"))?;
+            // The verb may read, so its descriptor lists the object interface under either token.
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str().is_some_and(|r| r.starts_with("conf-rtier/"))))
+                .ok_or("the deployed verb is missing from discovery")?;
+            let ifaces = &entry["verb"]["capabilities"]["interfaces"];
+            if ifaces.as_array().is_some_and(|a| a.iter().any(|i| i == "rest-act:plugin/object")) {
+                Ok(())
+            } else {
+                Err(format!("the descriptor's interfaces lack rest-act:plugin/object: {ifaces}"))
+            }
+        });
+    }
+    // Only a server that advertises the read tier without the write tier can show this: a script's write
+    // is denied. The upload refusal of a component importing `set` is not checked: it needs a fixture
+    // whose only out-of-tier import is `set`, and none ships.
+    const NO_COMPONENT_FIXTURE: &str = "the upload refusal for a component needs a fixture whose only out-of-tier import is `set`; none ships";
+    if !r.features.contains("object-data-read") || r.features.contains("object-data-access") {
+        r.skip("OBJ/READ-TIER-WRITE-REFUSED", "needs a server that advertises object-data-read without object-data-access");
+    } else if !disc.body.contains("text/javascript") {
+        r.skip("OBJ/READ-TIER-WRITE-REFUSED", &format!("needs a JavaScript source tier to attempt a write; {NO_COMPONENT_FIXTURE}"));
+    } else {
+        r.run("OBJ/READ-TIER-WRITE-REFUSED", Optional("object-data-read"), |c| {
+            // The script uploads, and its write is denied at invoke before any other check.
+            let hs = [("content-type", "text/javascript")];
+            let dep = c.send(
+                "POST",
+                "/v1/modules?verb=conf-rtierw:go&kind=action&lang=text/javascript&wall_ms=30000",
+                &hs,
+                Some(br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#),
+            )?;
+            status(&dep, 201)?;
+            let inv = c.send("POST", "/v1/conf-rtierw:go", &[], Some(b"x"))?;
+            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))?;
+            let mut unchecked = vec![NO_COMPONENT_FIXTURE.to_string()];
+            // A script that catches the refusal sees `forbidden`, and the stored value stays. A server that
+            // cannot write its store refuses the seed, and the probe then has no object to run against.
+            let j = &[("content-type", "application/json")];
+            let seeded = [200, 201, 204].contains(&c.send("PUT", "/v1/conf-rtierw2/1", j, Some(br#"{"k":"seed"}"#))?.status);
+            let src = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { obj.set("k","v"); return "wrote"; } catch(e) { return "caught:" + hostCode(e); } }"#;
+            if seeded {
+                dp_deploy(c, "conf-rtierw2/%7Bid%7D:probe", src)?;
+                let got = c.send("POST", "/v1/conf-rtierw2/1:probe", &[], None)?;
+                status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
+                let after = c.send("GET", "/v1/conf-rtierw2/1", &[], None)?;
+                status(&after, 200)?;
+                let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+                if v["k"] != "seed" {
+                    return Err(format!("a refused write changed the stored value: {}", after.body));
+                }
+            } else {
+                unchecked.push("the caught-error and unchanged-value probe, because the server refused its seed write".to_string());
+            }
+            Ok(Note(format!("not checked: {}", unchecked.join("; "))))
+        });
+    }
+
     // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
     // authored in the JS tier. Gated on object-remove and the JS tier.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVE-01", "object-remove") {
@@ -3175,10 +3290,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Object-binding mode advert. Draft §Object binding. The `object-binding` token names a
     // COUPLED mode (`auto-create` / `strict`): a server in a coupled mode MUST advertise it, an
     // `implicit` server MUST NOT, and the advertised mode MUST be one of the three.
+    // An absent `objectBinding` means `implicit` (the draft's default), so such a server runs the implicit checks.
     let binding_mode = serde_json::from_str::<serde_json::Value>(&disc.body)
         .ok()
         .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(String::from))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "implicit".to_string());
     let binding_token = r.features.contains("object-binding");
     {
         let mode = binding_mode.clone();
@@ -4077,7 +4193,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
                 r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -5656,6 +5772,59 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     } else {
         for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
             r.skip(id, "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
+        }
+    }
+    // Core "Verbs at Root Scope": with authentication configured, only an operator may define, replace or
+    // roll back a verb at the unbound root or a leading-wildcard route. The caller is alice, an ordinary
+    // credential. A refusal is `403` ahead of any object-binding answer, so a non-operator learns nothing
+    // of the binding mode, and it registers nothing.
+    r.run("AUTHZ/ROOT-SCOPE-DEFINE-403", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        for route in [":confrootd", "%7Bid%7D:confrootd", "%7Bid%7D/x:confrootd"] {
+            let refused = c.send("POST", &format!("/v1/modules?verb={route}&kind=action"), &aw, Some(&demo))?;
+            status(&refused, 403).and_then(|_| contains(&refused.body, "forbidden")).map_err(|e| format!("an ordinary credential defining '{route}': {e}"))?;
+        }
+        // Nothing was defined: the route does not resolve for anyone.
+        status(&c.send("GET", "/v1/:confrootd/meta", &[("authorization", ah.as_str())], None)?, 404)
+    });
+    let code_mgmt = r.features.contains("code-management");
+    let history = r.features.contains("verb-history");
+    match std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|s| !s.is_empty()) {
+        None => r.skip("AUTHZ/ROOT-SCOPE-REPLACE-403", "RESTACT_TOKEN_OPERATOR not set: no existing root verb to replace"),
+        // Opening the verb's write policy needs `code-management`; without it a `403` could be the verb's own
+        // write policy and not the root-scope rule.
+        Some(_) if !code_mgmt => r.skip("AUTHZ/ROOT-SCOPE-REPLACE-403", "needs code-management to open the verb's write policy, so a 403 is the root-scope rule and not the verb's own policy"),
+        Some(op) => {
+            let oh = format!("Bearer {op}");
+            r.run("AUTHZ/ROOT-SCOPE-REPLACE-403", Must, |c| {
+                let demo = fixture("RESTACT_FIX_DEMO")?;
+                let ow = [("authorization", oh.as_str()), ("content-type", "application/wasm")];
+                let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
+                let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+                let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+                // The operator's verb is writable by everyone, so a refusal below is the root-scope rule
+                // and not the verb's own write policy.
+                let dep = c.send("POST", "/v1/modules?verb=:confrootr&kind=action", &ow, Some(&demo))?;
+                if dep.status != 201 {
+                    return Err(format!("{UNAVAILABLE}the operator credential could not define ':confrootr' (got {})", dep.status));
+                }
+                policy_written(&c.send("PUT", "/v1/:confrootr/policy", &oj, Some(br#"{"write":["public"],"execute":["public"]}"#))?)
+                    .map_err(|e| format!("{UNAVAILABLE}the operator could not open ':confrootr' for writing: {e}"))?;
+                // An ordinary caller's re-deploy through the deployment profile, then `PUT :code`; the rollback
+                // leg runs only where `verb-history` is advertised.
+                let redeploy = c.send("POST", "/v1/modules?verb=:confrootr&kind=action", &aw, Some(&demo))?;
+                status(&redeploy, 403).and_then(|_| contains(&redeploy.body, "forbidden")).map_err(|e| format!("an ordinary credential re-deploying a root verb: {e}"))?;
+                let put = c.send("PUT", "/v1/:confrootr/code", &aw, Some(&demo))?;
+                status(&put, 403).and_then(|_| contains(&put.body, "forbidden")).map_err(|e| format!("an ordinary credential replacing the code of a root verb: {e}"))?;
+                if history {
+                    let target = br#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+                    let back = c.send("POST", "/v1/:confrootr/rollback", &aj, Some(target))?;
+                    status(&back, 403).and_then(|_| contains(&back.body, "forbidden")).map_err(|e| format!("an ordinary credential rolling back a root verb: {e}"))?;
+                }
+                let run = c.send("POST", "/v1/:confrootr", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
+                status(&run, 200).and_then(|_| contains(&run.body, "mine"))
+            });
         }
     }
     // Coupled binding modes: a stranger may not define a verb on an object another principal owns,
@@ -10376,6 +10545,26 @@ mod tests {
         let mut real = pw.to_vec();
         real.push("identity-real");
         assert!(super::identity_consistency(&set(&real)).is_ok());
+    }
+
+    #[test]
+    fn read_tier_implications_fail_on_the_first_broken_pair() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
+        assert!(super::read_tier_implications(&set(&[])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-read", "object-self-path"])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-access", "object-data-read", "object-cas"])).is_ok());
+        for broken in [
+            &["object-data-access"][..],
+            &["object-self-path"],
+            &["object-binary"],
+            &["verb-object-query"],
+            &["object-data-read", "object-cas"],
+            &["object-data-read", "object-remove"],
+            &["object-data-read", "object-set-subject"],
+            &["object-data-read", "object-binary-write"],
+        ] {
+            assert!(super::read_tier_implications(&set(broken)).is_err(), "{broken:?}");
+        }
     }
 
     #[test]

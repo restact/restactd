@@ -152,7 +152,7 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
   say "Starting throwaway postgres:16 ($PG_CONTAINER)"
   docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
     -p "127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c >/dev/null || { echo "failed to start postgres"; exit 2; }
-  for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
+  for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done
   export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}/restact"
 fi
 say "Database: $RESTACT_DATABASE_URL"
@@ -308,14 +308,24 @@ else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
 # 3a. Concurrent idempotency across nodes: each key goes to both nodes at once, several times. Each key's counter
 # must end at 1 and every answer must be the one result (200) or an in-flight refusal (409). A probabilistic smoke
 # check: two overlapping runs that both store 1 look the same, so the Rust claim tests carry the proof.
+# The burst is past one caller's share of a node's claim capacity, so a call may answer 429 + Retry-After: 1
+# (nothing was claimed); it is re-sent once after that second and its final answer is the one judged.
 irdir="$RUN_DIR/idemrace"; mkdir -p "$irdir"
+idemrace_send() { # <out file> <url> <key>
+  local out="$1" url="$2" key="$3"
+  for _ in 1 2; do
+    curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $key" \
+      -w '\n%{http_code}' "$url" >"$out" 2>/dev/null
+    [ "$(tail -n1 "$out")" = 429 ] || break
+    sleep 1
+  done
+}
 ir_pids=""
 for k in $(seq 1 12); do
   for n in A B; do
     base="$A"; [ "$n" = B ] && base="$B"
     for j in 1 2 3; do
-      curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: idemrace-$k" \
-        -w '\n%{http_code}' "$base/v1/counters/idemrace-$k:increment" >"$irdir/$k.$n.$j" 2>/dev/null &
+      idemrace_send "$irdir/$k.$n.$j" "$base/v1/counters/idemrace-$k:increment" "idemrace-$k" &
       ir_pids="$ir_pids $!"
     done
   done

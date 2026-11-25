@@ -32,7 +32,7 @@ RESTACT_FIX_HTTP=examples/http-probe/target/wasm32-wasip1/release/http_probe.was
 
 The runner calls `GET /.well-known/restact` first and exits with status 2 if it cannot reach the server. Without `RESTACT_BASE_URL` it uses `http://127.0.0.1:8080`.
 
-The runner deploys fixture verbs through `POST /v1/modules` before it checks anything. A server that deploys verbs some other way can pre-deploy the same verbs, named `conf:*`, and set `RESTACT_CONFORMANCE_NO_SETUP=1`. The `setup` function in [`conformance/src/main.rs`](../../conformance/src/main.rs) lists them.
+The runner deploys fixture verbs through `POST /v1/modules` before it checks anything. A server that deploys verbs some other way can pre-deploy the same verbs, named `conf:*`, and set `RESTACT_CONFORMANCE_NO_SETUP=1`. The `setup` function in [`conformance/src/main.rs`](../../conformance/src/main.rs) lists them. The runner declares a per-verb compute limit (`fuel`) on `conf:slow`; a server that enforces none answers that deploy `501`, and the runner deploys the verb again without the limit.
 
 | Variable | Purpose |
 |---|---|
@@ -54,7 +54,7 @@ The authorization checks need one token per subject, signed so the server accept
 | Variable | Subject |
 |---|---|
 | `RESTACT_TOKEN_ALICE`, `RESTACT_TOKEN_BOB` | `alice` and `bob`. The delegation checks need these literal subjects. |
-| `RESTACT_TOKEN_OPERATOR` | The operator named for the re-own checks. |
+| `RESTACT_TOKEN_OPERATOR` | The operator named for the re-own checks and the root-scope replace check; for the latter its subject must be a `sub:` entry of the server's `RESTACT_ADMIN_RESET`, else the check skips. |
 | `RESTACT_TOKEN_GROUPS` | Subject `gina` with a `groups` claim that includes `builders`. |
 | `RESTACT_TOKEN_CLIENT` | A subject that starts with `client:`, for the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | Alice's subject with `aud: ["restact-delegated"]`, validly signed and unexpired. `CORE/RESERVED-DELEG-AUD-01` expects a server that does not advertise `delegated-tokens` to refuse it with `401`; it skips on a server that advertises the feature, or when the variable is unset. |

@@ -22,23 +22,29 @@ use crate::policy::Policy;
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
 /// Wraps a store and counts `get_blob` calls per sha256.
-struct CountingStore {
+pub(crate) struct CountingStore {
     inner: Arc<dyn Store>,
     reads: Mutex<HashMap<String, usize>>,
+    bytes: std::sync::atomic::AtomicU64,
 }
 
 impl CountingStore {
-    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, reads: Mutex::new(HashMap::new()) })
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, reads: Mutex::new(HashMap::new()), bytes: Default::default() })
     }
-    fn reads_of(&self, sha: &str) -> usize {
+    /// Blob bytes handed back to callers since the last reset.
+    pub(crate) fn bytes_read(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(crate) fn reads_of(&self, sha: &str) -> usize {
         self.reads.lock().unwrap().get(sha).copied().unwrap_or(0)
     }
     fn snapshot(&self) -> HashMap<String, usize> {
         self.reads.lock().unwrap().clone()
     }
-    fn reset(&self) {
+    pub(crate) fn reset(&self) {
         self.reads.lock().unwrap().clear();
+        self.bytes.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -51,7 +57,11 @@ impl Store for CountingStore {
     fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
         *self.reads.lock().unwrap().entry(a.to_string()).or_insert(0) += 1;
-        self.inner.get_blob_bounded(a, max)
+        let r = self.inner.get_blob_bounded(a, max)?;
+        if let crate::store::BlobRead::Found(b) = &r {
+            self.bytes.fetch_add(b.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(r)
     }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }

@@ -86,7 +86,9 @@ applies only to the table.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
   (or refuses the changed payload with `422`); one that re-executes is skipped, since honouring it is optional.
 - **`SHOULD`:** a compute limit in a deterministic
-  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`).
+  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
+  limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture
+  again without it.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
@@ -126,7 +128,7 @@ and pass `RESTACT_CONFORMANCE_NO_SETUP=1`. `RESTACT_CONFORMANCE_REQUIRE_FEATURES
 skipped feature into a failure when the server does not advertise it. The authorization checks need
 the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delegation checks need
 their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
-checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
+checks and the root-scope replace check (which skips unless its subject is a `sub:` entry of the server's `RESTACT_ADMIN_RESET`), `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
 checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
 `CORE/RESERVED-DELEG-AUD-01`.

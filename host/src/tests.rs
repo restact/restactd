@@ -197,6 +197,8 @@ pub(crate) mod fenced_record_tests;
 pub(crate) mod registry_restore_work_tests;
 #[cfg(test)]
 pub(crate) mod blocking_offload_tests;
+#[cfg(test)]
+pub(crate) mod idem_runtime_thread_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -209,6 +211,16 @@ pub(crate) mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 pub(crate) mod dropped_write_tests;
+// restactd#1793: a refused batch on the filesystem store leaves none of its rows behind.
+#[cfg(test)]
+pub(crate) mod fs_batch_rollback_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_isolation_tests;
+// restactd#1793: an isolated worker is never killed part-way through its commit.
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_grace_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
@@ -275,6 +287,8 @@ pub(crate) mod source_validate_budget_tests;
 #[cfg(test)]
 pub(crate) mod sec_principal_tests;
 #[cfg(test)]
+pub(crate) mod root_scope_matrix_tests;
+#[cfg(test)]
 pub(crate) mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
@@ -327,6 +341,8 @@ pub(crate) mod webhook_verify_tests;
 pub(crate) mod requires_features_1159_tests;
 #[cfg(test)]
 pub(crate) mod requires_invoke_paths_tests;
+#[cfg(test)]
+pub(crate) mod object_read_tier_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -340,6 +356,9 @@ pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
+/// restactd#1816: a worker's restore reads no deployed code it does not run; every writer records the kind.
+#[cfg(test)]
+pub(crate) mod restore_blob_read_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 pub(crate) mod blob_write_tests;
