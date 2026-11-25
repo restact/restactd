@@ -115,6 +115,23 @@ The docs job's output is two release assets, `restactd-docs-vVERSION.tar.gz` and
 
 Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
 
+## Publishing the crates
+
+A maintainer publishes the crates to crates.io by hand; the release workflow does not. Do it after `publish` has created the GitHub release, from a clean checkout of the tag, logged in with `cargo login`:
+
+```sh
+make package-check                                     # and make sdk-package-check when the SDK is published
+cargo publish -p restact-cwasm
+cargo publish -p restactd
+cargo publish -p restact
+cargo publish -p restact-conformance
+cargo publish --manifest-path sdk/rust/Cargo.toml      # only when the SDK's version changed
+```
+
+`restactd` depends on `restact-cwasm` at the exact lockstep version, so `restact-cwasm` goes first: crates.io refuses `restactd` until that version is on the index. The other three depend on none of the five and can go in any order. A published version cannot be replaced, only yanked.
+
+A prerelease (`X.Y.Z-rc.N`) is published the same way. Cargo selects a prerelease only when the requirement names it: `restactd = "0.1.0-rc.1"` or `cargo install restact --locked --version 0.1.0-rc.1`. A requirement such as `"0.1"`, or a bare `cargo install restact`, skips it.
+
 ## Release steps
 
 1. Run the bump script on a branch and review `git diff`.
@@ -123,8 +140,9 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 4. Before the first release, set the repository variable `PUBLISH_APPROVED` to `true`; without it `publish` creates the release but pushes no images.
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 6. Approve the `release` environment when `publish` reaches it.
-7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
-8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one.
+7. Publish the crates (see [Publishing the crates](#publishing-the-crates)).
+8. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
+9. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one.
 
 ## The wasm-runner calibration
 
