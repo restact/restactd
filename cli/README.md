@@ -9,5 +9,6 @@ The command line and client library for [REST:ACT](https://github.com/stackumi/r
   discovery parsing, RFC 9457 problem documents and a route builder that keeps untrusted path
   segments from escaping their place.
 
-Install with `cargo install restact`. Usage and the full command list are in
+Install with `cargo install restact --version 0.1.0-rc.1` (Cargo installs a prerelease only when
+the version names it). Usage and the full command list are in
 [docs/cli.md](https://github.com/stackumi/restactd/blob/main/docs/cli.md).
