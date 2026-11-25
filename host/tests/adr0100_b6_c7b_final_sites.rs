@@ -85,7 +85,7 @@
 //! | `native.rs:221` `"restact: NativeCtx::block_on called from an async context; refusing (would panic)"` | ERROR | `TARGET_WASM` | NO | Fully static. | The requested operation did not happen (refused) -- `error` by rule 2; **flagged** (WARN defensible: it degrades to `None` instead of panicking). Worker-reachable (native verbs run in the worker). |
 //! | `quota.rs:186` `"warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"` | WARN | `TARGET_BOOT` | NO | `{raw}` the OPERATOR's env value; `MAX_WINDOW_SECS` a const -- host. | Degraded (window off). Parent-only (`serve`). **`\`-continued in source today; the pin's fragment is the FLATTENED literal (the c6/c7a convention) -- the implementer flattens it; the byte pin proves the runtime bytes do not move.** |
 //! | `quota.rs:193` `"quota: fuel={} calls={} storage_bytes={} objects={} window={}{}"` | INFO | `TARGET_BOOT` | NO | numbers/`off`/`lifetime` from operator env -- host. | Posture notice. Parent-only. |
-//! | `policy.rs:302` `"warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF"` | WARN | `TARGET_BOOT` | NO | `{env_key}` a hardcoded `"RESTACT_ADMIN_RESET"`/`"RESTACT_ADMIN_CHECKPOINT"`; `{raw}` operator env -- host. | Degraded (feature off). Parent-only. **`\`-continued today; fragment is flattened, as above.** |
+//! | `policy.rs:302` `"warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/an empty sub: id/unknown); the feature stays OFF"` | WARN | `TARGET_BOOT` | NO | `{env_key}` a hardcoded `"RESTACT_ADMIN_RESET"`/`"RESTACT_ADMIN_CHECKPOINT"`; `{raw}` operator env -- host. | Degraded (feature off). Parent-only. **`\`-continued today; fragment is flattened, as above.** |
 //!
 //! ## Worker stdout (rule 6)
 //!
@@ -551,8 +551,8 @@ fn b6c7b_json_format_quota_posture_line_is_an_info_event_on_restact_boot() {
     assert_json_line(&stderr, QUOTA_POSTURE_LINE, "restact.boot", "INFO");
 }
 
-const ADMIN_RESET_WARNING: &str = "warning: RESTACT_ADMIN_RESET='owner' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF";
-const ADMIN_CHECKPOINT_WARNING: &str = "warning: RESTACT_ADMIN_CHECKPOINT='prop:x,role:ops' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF";
+const ADMIN_RESET_WARNING: &str = "warning: RESTACT_ADMIN_RESET='owner' contains an empty/unsupported matcher (owner/prop:/an empty sub: id/unknown); the feature stays OFF";
+const ADMIN_CHECKPOINT_WARNING: &str = "warning: RESTACT_ADMIN_CHECKPOINT='prop:x,role:ops' contains an empty/unsupported matcher (owner/prop:/an empty sub: id/unknown); the feature stays OFF";
 
 #[test]
 fn b6c7b_admin_matcher_warning_byte_identical_for_both_env_keys() {
@@ -1169,7 +1169,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     // -- policy.rs (1) -- `\`-continued today; flattened fragment, as above.
     site_pin::SitePin {
         file: "src/policy.rs",
-        fragment: "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF",
+        fragment: "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/an empty sub: id/unknown); the feature stays OFF",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",

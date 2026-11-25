@@ -666,11 +666,18 @@ pub(crate) async fn serve(
     // fail-closed, never half-configured.
     let reset_policy = policy::parse_admin_matchers("RESTACT_ADMIN_RESET");
     match &reset_policy {
-        Some(subs) => println!(
-            "admin reset: on for [{}] (POST /admin/reset)",
-            policy::render_subjects(subs).join(", ")
-        ),
-        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset)"),
+        Some(subs) => {
+            println!(
+                "admin reset: on for [{}] (POST /admin/reset)",
+                policy::render_subjects(subs).join(", ")
+            );
+            // Only `sub:` entries hold host-wide (root-scope) authority; any other matcher
+            // admits /admin/reset alone.
+            if let Some(line) = crate::management::root_scope_operator_line(subs, auth_configured) {
+                tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
+            }
+        }
+        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset or refused)"),
     }
     // Operator reown (ADR-0111 D3): OFF unless RESTACT_ADMIN_REOWN names `sub:` matchers only
     // (no `public`/`role:`/..., no `sub:anonymous`) AND authentication is configured. A

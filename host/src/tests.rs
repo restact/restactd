@@ -287,6 +287,8 @@ pub(crate) mod source_validate_budget_tests;
 #[cfg(test)]
 pub(crate) mod sec_principal_tests;
 #[cfg(test)]
+pub(crate) mod root_scope_matrix_tests;
+#[cfg(test)]
 pub(crate) mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
