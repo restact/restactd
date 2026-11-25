@@ -69,7 +69,7 @@ choice.
 ### 4. Set property ACLs + object `$policy` — after the verbs exist
 
 A declared property's ACL lives on its **carrier verb**: `PUT /v1/<obj>:<verb>/props` with a JSON
-array of `{name, acl:{read:[...], write:[...]}, ...}`. Matchers are the canonical vocabulary
+object `{"dataProperties": [{name, acl:{read:[...], write:[...]}, ...}]}` (a bare array is `400`). Matchers are the canonical vocabulary
 (`public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:k=v`, and per-instance `prop:<name>`).
 An object baseline `$policy` (`{read,write,delete}`) is written on the data plane; **a `$policy`
 dimension write REPLACES that dimension's list**, so include every matcher you still want.

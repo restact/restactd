@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sun, 15 Nov 2026 01:15:29 -0600
+Subject: [PATCH] Poll for interrupts in Array fill, join, reverse, copyWithin,
+ slice, splice and sort
+
+Backport of quickjs-ng/quickjs#1756 (head 95c68fb9b28eaa73c173cdba5530dce32dee29c8)
+as it applies to 0fdea21f, so the patch can be dropped when upstream merges it.
+These Array builtins loop natively over a length a script chooses (an array-like
+can claim 2**53-1 elements), or over a long fast array, and never reached the
+interrupt handler. Each loop polls at the head of an iteration, where its
+invariants hold as at the natural exit, and an exception takes the function's
+existing exit. The fast paths poll once per JS_INTERRUPT_POLL_INTERVAL elements:
+JS_CopySubArray copies at most that many per pass, and reverse polls on a
+multiple of it. reverse's fast swap uses its own temporary because the
+exception path frees lval.
+
+Hunks taken, verbatim, and the cell that needs each:
+- JS_CopySubArray, 2 hunks: the poll at the top of each pass and the copy limited
+  to one interval (copyWithin and splice, fast and array-like cells).
+- js_array_fill: the poll in the element loop (the json_parse hot cell builds its
+  input with fill).
+- js_array_join: the poll in the element loop (the join cells).
+- js_array_reverse: both loops (the fast and array-like reverse cells).
+- js_array_slice (also splice, by its magic): the fast and generic copy loops (the slice hot cell
+  and the array-like and fast slice abort cells, and the array-like splice-all abort cell, which
+  trips in splice's copy-out of the removed elements), and splice's delete loop (the array-like
+  splice hot cell and the splice-delete abort cell).
+- js_array_sort: the gather loop (the sort cells) and the trailing delete loop
+  (the sort-over-a-long-array-like hot cell).
+Hunks left out, because no cell needs them: js_array_from, js_array_concat,
+JS_FlattenIntoArray, and the JS_INTERRUPT_POLL_INTERVAL definition (an earlier
+patch adds it). Upstream's tests/bug1672 files are not part of the crate.
+Deviation: none.
+
+Upstream: backport of https://github.com/quickjs-ng/quickjs/pull/1756 @ 95c68fb9b28eaa73c173cdba5530dce32dee29c8
+License: MIT
+---
+ quickjs.c | 32 ++++++++++++++++++++++++++++----
+ 1 file changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 8f6cf8a..e2658c4 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -43060,6 +43060,8 @@ static int JS_CopySubArray(JSContext *ctx,
+     }
+ 
+     for (i = 0; i < count; ) {
++        if (js_poll_interrupts(ctx))
++            goto exception;
+         if (dir < 0) {
+             from = from_pos + count - i - 1;
+             to = to_pos + count - i - 1;
+@@ -43073,8 +43075,10 @@ static int JS_CopySubArray(JSContext *ctx,
+             int64_t l, j;
+             /* Fast path for fast arrays. Since we don't look at the
+                prototype chain, we can optimize only the cases where
+-               all the elements are present in the array. */
+-            l = count - i;
++               all the elements are present in the array. Copy at most
++               JS_INTERRUPT_POLL_INTERVAL elements at a time so that the
++               poll above also runs for long fast arrays. */
++            l = min_int64(count - i, JS_INTERRUPT_POLL_INTERVAL);
+             if (dir < 0) {
+                 l = min_int64(l, from + 1);
+                 l = min_int64(l, to + 1);
+@@ -43836,6 +43840,8 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
+ 
+     /* XXX: should special case fast arrays */
+     while (start < end) {
++        if (js_poll_interrupts(ctx))
++            goto exception;
+         if (JS_SetPropertyInt64(ctx, obj, start, js_dup(argv[0])) < 0)
+             goto exception;
+         start++;
+@@ -44136,6 +44142,8 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
+     string_buffer_init(ctx, b, 0);
+ 
+     for(i = 0; i < n; i++) {
++        if (js_poll_interrupts(ctx))
++            goto fail;
+         if (i > 0) {
+             if (c >= 0) {
+                 string_buffer_putc8(b, c);
+@@ -44301,19 +44309,25 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
+ 
+     /* Special case fast arrays */
+     if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
++        JSValue tmp;
+         uint32_t ll, hh;
+ 
+         if (count32 > 1) {
+             for (ll = 0, hh = count32 - 1; ll < hh; ll++, hh--) {
+-                lval = arrp[ll];
++                /* tmp, not lval: the exception path frees lval */
++                if (unlikely(ll % JS_INTERRUPT_POLL_INTERVAL == 0) && js_poll_interrupts(ctx))
++                    goto exception;
++                tmp = arrp[ll];
+                 arrp[ll] = arrp[hh];
+-                arrp[hh] = lval;
++                arrp[hh] = tmp;
+             }
+         }
+         return obj;
+     }
+ 
+     for (l = 0, h = len - 1; l < h; l++, h--) {
++        if (js_poll_interrupts(ctx))
++            goto exception;
+         l_present = JS_TryGetPropertyInt64(ctx, obj, l, &lval);
+         if (l_present < 0)
+             goto exception;
+@@ -44462,12 +44476,16 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
+         js_is_fast_array(ctx, arr)) {
+         /* XXX: should share code with fast array constructor */
+         for (; k < final && k < count32; k++, n++) {
++            if (unlikely(k % JS_INTERRUPT_POLL_INTERVAL == 0) && js_poll_interrupts(ctx))
++                goto exception;
+             if (JS_CreateDataPropertyUint32Const(ctx, arr, n, arrp[k], JS_PROP_THROW) < 0)
+                 goto exception;
+         }
+     }
+     /* Copy the remaining elements if any (handle case of inherited properties) */
+     for (; k < final; k++, n++) {
++        if (js_poll_interrupts(ctx))
++            goto exception;
+         kPresent = JS_TryGetPropertyInt64(ctx, obj, k, &val);
+         if (kPresent < 0)
+             goto exception;
+@@ -44488,6 +44506,8 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
+                 goto exception;
+ 
+             for (k = len; k-- > new_len; ) {
++                if (js_poll_interrupts(ctx))
++                    goto exception;
+                 if (JS_DeletePropertyInt64(ctx, obj, k, JS_PROP_THROW) < 0)
+                     goto exception;
+             }
+@@ -44820,6 +44840,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+ 
+     /* XXX: should special case fast arrays */
+     for (i = 0; i < len; i++) {
++        if (js_poll_interrupts(ctx))
++            goto exception;
+         if (pos >= array_size) {
+             size_t new_size;
+             ValueSlot *new_array;
+@@ -44867,6 +44889,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+             goto fail;
+     }
+     for (; i < len; i++) {
++        if (js_poll_interrupts(ctx))
++            goto fail;
+         if (JS_DeletePropertyInt64(ctx, obj, i, JS_PROP_THROW) < 0)
+             goto fail;
+     }
+-- 
+2.56.0
+

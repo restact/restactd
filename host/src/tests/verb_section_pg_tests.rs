@@ -31,12 +31,13 @@ use crate::store::Store;
 struct Node {
     st: Arc<AppState>,
     store: Arc<dyn Store>,
+    backend: Arc<crate::pg::PgBackend>,
 }
 
 fn node(budget: crate::pg::test_support::Budget, url: &str, native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Node {
     let pg = crate::pg::test_support::connect_in(budget, url).expect("connect the PostgreSQL test backend");
     let st = crate::tests::anchored_definitions_tests::shared_coordinator_state_on(pg.store.clone(), pg.coordinator.clone(), native, binding);
-    Node { st, store: pg.store }
+    Node { st, store: pg.store.clone(), backend: crate::pg::test_support::node_of(&pg) }
 }
 
 /// Two nodes over one database, or `None` (skip) without a URL. Holds the shared PG guard.
@@ -316,7 +317,7 @@ async fn pg_vcr_instance_write_sees_peer_specific_definition() {
 // ---- restact#1168: property declarations are checked against the store, under a per-pattern lock ----
 
 async fn props_put(n: &Node, route: &str, tok: &str) -> (StatusCode, String) {
-    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"[{"name":"count"}]"#.to_vec()).await;
+    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"{"dataProperties":[{"name":"count"}]}"#.to_vec()).await;
     (s, b)
 }
 
@@ -564,4 +565,93 @@ async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
     let (s, _, body) = send(&b, "POST", &format!("/v1/{route}/rollback"), &bob, Some("application/json"), &[], json!({"sha256": first}).to_string().into_bytes()).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "bob's rollback after the revocation, strict: {body}");
     assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "a refused rollback changed the row");
+}
+
+// ---- a verb whose stored code is gone (ADR-0016) ----------------------------------------------------
+
+/// Remove a code blob from the shared database, as a lost backup or a manual cleanup would.
+fn drop_blob(n: &Node, sha: &str) {
+    let pool = n.backend.pool();
+    let sha = sha.to_string();
+    n.backend
+        .block(async move {
+            sqlx::query("DELETE FROM blobs WHERE sha256 = $1").bind(sha).execute(&pool).await.map_err(std::io::Error::other)?;
+            Ok(())
+        })
+        .expect("delete the blob");
+}
+
+/// Deploy `route` as alice on `a`, remove its blob, and let `b` learn the record: a reconcile fences it.
+async fn fenced_on(a: &Node, b: &Node, route: &str) -> String {
+    let (s, body) = deploy(a, route, &token("alice"), false, v1()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let sha = sha_of(&body);
+    drop_blob(a, &sha);
+    crate::executors::Executor::reload_all(b.st.exec.as_ref());
+    let (s, _, t) = send(b, "POST", &format!("/v1/{route}"), &token("alice"), None, &[], Vec::new()).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "control: the verb whose code is gone answers 503: {t}");
+    sha
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice, bob) = (route(), token("alice"), token("bob"));
+    fenced_on(&a, &b, &route).await;
+    let (s, _, t) = send(&b, "DELETE", &format!("/v1/{route}/code"), &bob, None, &[], Vec::new()).await;
+    assert!(!s.is_success(), "a non-owner deleted a fenced verb: {s} {t}");
+    assert!(a.store.deployment(&route).unwrap().is_some(), "a refused delete removed the record");
+    let (s, _, t) = send(&b, "DELETE", &format!("/v1/{route}/code"), &alice, None, &[], Vec::new()).await;
+    assert!(s.is_success(), "the owner could not delete a fenced verb on a multi-node store: {s} {t}");
+    assert!(a.store.deployment(&route).unwrap().is_none(), "the record survived the owner's delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice, bob) = (route(), token("alice"), token("bob"));
+    let sha = fenced_on(&a, &b, &route).await;
+    let (s, t) = deploy(&b, &route, &bob, false, v2()).await;
+    assert!(!s.is_success(), "a non-owner redeployed over a fenced verb: {s} {t}");
+    assert_eq!(stored(&a, &route).sha256, sha, "a refused redeploy changed the record");
+    let (s, t) = deploy(&b, &route, &alice, false, v2()).await;
+    assert_eq!(s, StatusCode::CREATED, "the owner could not redeploy over a fenced verb on a multi-node store: {t}");
+    let (s, _, t) = send(&b, "POST", &format!("/v1/{route}"), &alice, None, &[], Vec::new()).await;
+    assert!(s.is_success(), "the fence lifted with the redeploy, so the verb runs: {s} {t}");
+}
+
+/// A fenced verb on a reconcile once its code is readable again: the fence lifts with no redeploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice) = (route(), token("alice"));
+    let sha = fenced_on(&a, &b, &route).await;
+    a.store.put_blob(&sha, &v1()).expect("restore the blob");
+    crate::executors::Executor::reload_all(b.st.exec.as_ref());
+    let (s, _, t) = send(&b, "POST", &format!("/v1/{route}"), &alice, None, &[], Vec::new()).await;
+    assert!(s.is_success(), "the reconcile did not lift the fence: {s} {t}");
+}
+
+/// A server that restarts while a blob is gone still applies the verb's declared property ACLs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_blob_is_gone() {
+    let Some((_g, a, _b, mut budget)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
+    let (alice, bob, tag) = (token("alice"), token("bob"), obj());
+    let route = format!("{tag}/%7Bid%7D:open");
+    let (s, body) = deploy(&a, &route, &alice, false, v1()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let props = json!({"dataProperties": [{"name": "secret", "acl": {"read": ["owner"], "write": ["owner"]}}]});
+    let (s, _, t) = send(&a, "PUT", &format!("/v1/{route}/props"), &alice, Some("application/json"), &[], props.to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "declare: {t}");
+    let obj_body = json!({"secret": "S3CRET-1769", "note": "open", "$policy": {"read": ["public"], "write": ["public"], "delete": ["owner"]}});
+    let (s, _, t) = send(&a, "PUT", &format!("/v1/{tag}/1"), &alice, Some("application/json"), &[], obj_body.to_string().into_bytes()).await;
+    assert!(s.is_success(), "seed the object: {s} {t}");
+    drop_blob(&a, &sha_of(&body));
+    let url = std::env::var("RESTACT_DATABASE_URL").expect("the node pair already required the URL");
+    let restarted = node(budget.split(crate::pg::test_support::POOLS_WEIGHT), &url, None, crate::policy::ObjectBinding::Implicit);
+    let (s, _, t) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &bob, None, &[], Vec::new()).await;
+    assert!(s.is_success() && t.contains("open"), "control: the object is readable: {s} {t}");
+    assert!(!t.contains("S3CRET-1769"), "a restarted server served an owner-only property after the declaring blob went missing: {t}");
+    let (_, _, own) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &alice, None, &[], Vec::new()).await;
+    assert!(own.contains("S3CRET-1769"), "control: the owner still reads it: {own}");
 }

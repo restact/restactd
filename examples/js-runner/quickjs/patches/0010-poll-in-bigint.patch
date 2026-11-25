@@ -1,0 +1,534 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sun, 15 Nov 2026 15:29:18 -0600
+Subject: [PATCH] Poll for interrupts in BigInt multiply, divide, parsing and
+ printing
+
+`a * a`, `a / b`, `a ** n`, `BigInt(string)` and `toString` on a BigInt
+of up to a million bits ran the limb loops to the end without reaching
+the handler: one 480,000-bit square is 2.5 billion fuel, and a loop of
+small ones earned one unit per iteration however much each cost.
+
+The row loop of the schoolbook multiply, the quotient-limb loop of the
+division, the digit-group loops of the decimal conversions and the digit
+loops of the power-of-two radices count the limbs and digits they handle
+and charge them a window at a time (an eighth of a unit per limb step, a
+fourth per binary digit), and the handler runs if that used the tick up.
+An operation on a heap BigInt also charges the call, and a power-of-two
+radix converts in 64-bit windows so that no digit tests for a limb
+boundary. A cut-off operation frees its temporaries and answers NULL (or
+an exception for the conversion), which every caller already treats as
+an exception.
+
+A power-of-two text is parsed in a function of its own, a chunk of 2,048
+digits at a time, and each chunk is charged (the last one from 64
+digits), so that a short text runs the loop QuickJS has.
+
+js_atof scans and copies the text of a number a chunk at a time and
+polls, so a string of 300,000 digits no longer costs 24 million fuel
+before the first limb.
+
+Three exits are fixed. js_bigint_pow leaked its running result when a
+multiplication failed. `==` and the relational operators answered false
+when the interrupt handler stopped converting a string to a BigInt, so
+the script went on; the stop now reaches the caller, and any other
+failure of the conversion (a string over the size limit) keeps answering
+false. A division of a short number by a long one, which divides nothing
+but copies both operands, and the text of a number that is all spaces or
+zeros are charged too.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 275 ++++++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 228 insertions(+), 47 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index a897acb..91d1953 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8803,6 +8803,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
+ #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
+ #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
++#define JS_POLL_BIGINT_WINDOW JS_INTERRUPT_POLL_INTERVAL /* limb steps of BigInt work that build up before they are charged and polled */
++#define JS_POLL_BIGINT_CALL (JS_POLL_CALL_UNITS * JS_POLL_LIMBS_PER_UNIT) /* an operation on a heap BigInt (allocation, setup), in limb steps */
++#define JS_POLL_BIGINT_ROW         2 /* the fixed part of one row, quotient limb or digit group, in limb steps */
++#define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
++#define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
++#define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit is about 290 fuel) */
++#define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
++#define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
++#define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ 
+ /* A charge is at most one tick, so the int counter cannot overflow and a huge
+    operand cannot skip the handler. */
+@@ -8862,6 +8871,24 @@ static inline __exception int js_poll_small(JSContext *ctx, int64_t units)
+     return unlikely(ctx->interrupt_counter <= 0) ? __js_poll_interrupts(ctx) : 0;
+ }
+ 
++/* BigInt work builds up in `work` as limb steps (one multiply-add or divide step, about 30 fuel) and is charged, and the
++   handler polled, a window of them at a time (out of line, so a short operation pays an add and a compare); the
++   remainder carries to the next window. Nonzero means the handler stopped it: the caller unwinds. */
++static no_inline __exception int js_bigint_flush(JSContext *ctx, int *work)
++{
++    int w = *work;
++    *work = w % JS_POLL_LIMBS_PER_UNIT;
++    return js_poll_interrupts_n(ctx, w / JS_POLL_LIMBS_PER_UNIT);
++}
++#define JS_BIGINT_POLL(ctx, work, limbs) \
++    (((work) += (limbs)) >= JS_POLL_BIGINT_WINDOW && unlikely(js_bigint_flush(ctx, &(work))))
++
++/* The end of an operation: whole units left over are charged and polled. */
++static inline __exception int js_bigint_poll_end(JSContext *ctx, int work)
++{
++    return work >= JS_POLL_LIMBS_PER_UNIT ? js_poll_interrupts_n(ctx, work / JS_POLL_LIMBS_PER_UNIT) : 0;
++}
++
+ /* The iterations a chunked loop ran since its last poll, which comes at the head of
+    iteration CHUNK, 2*CHUNK, ...: 1..CHUNK for a loop that ran `total` iterations. */
+ #define JS_POLL_TAIL(total) ((total) > 0 ? (((total) - 1) & (JS_POLL_GENERIC_CHUNK - 1)) + 1 : 0)
+@@ -12647,19 +12674,24 @@ static js_limb_t js_mp_add_mul1(js_limb_t *tabr, const js_limb_t *taba, js_limb_
+     return l;
+ }
+ 
+-/* size of the result : op1_size + op2_size. */
+-static void js_mp_mul_basecase(js_limb_t *result,
+-                            const js_limb_t *op1, js_limb_t op1_size,
+-                            const js_limb_t *op2, js_limb_t op2_size)
++/* size of the result : op1_size + op2_size. Return -1 if the interrupt handler stopped it. */
++static int js_mp_mul_basecase(JSContext *ctx, js_limb_t *result,
++                              const js_limb_t *op1, js_limb_t op1_size,
++                              const js_limb_t *op2, js_limb_t op2_size)
+ {
+     int i;
+     js_limb_t r;
++    int work;
+ 
+     result[op1_size] = js_mp_mul1(result, op1, op1_size, op2[0], 0);
++    work = JS_POLL_BIGINT_CALL + op1_size + JS_POLL_BIGINT_ROW;
+     for(i=1;i<op2_size;i++) {
+         r = js_mp_add_mul1(result + i, op1, op1_size, op2[i]);
+         result[i + op1_size] = r;
++        if (JS_BIGINT_POLL(ctx, work, op1_size + JS_POLL_BIGINT_ROW))
++            return -1;
+     }
++    return js_bigint_poll_end(ctx, work) ? -1 : 0;
+ }
+ 
+ /* tabr[] -= taba[] * b. Return the value to substract to the high
+@@ -12738,17 +12770,20 @@ static js_limb_t js_mp_div1norm(js_limb_t *tabr, const js_limb_t *taba, js_limb_
+ /* base case division: divides taba[0..na-1] by tabb[0..nb-1]. tabb[nb
+    - 1] must be >= 1 << (JS_LIMB_BITS - 1). na - nb must be >= 0. 'taba'
+    is modified and contains the remainder (nb limbs). tabq[0..na-nb]
+-   contains the quotient with tabq[na - nb] <= 1. */
+-static void js_mp_divnorm(js_limb_t *tabq, js_limb_t *taba, js_limb_t na,
+-                       const js_limb_t *tabb, js_limb_t nb)
++   contains the quotient with tabq[na - nb] <= 1. Return -1 if the interrupt
++   handler stopped it. */
++static int js_mp_divnorm(JSContext *ctx, js_limb_t *tabq, js_limb_t *taba,
++                         js_limb_t na, const js_limb_t *tabb, js_limb_t nb)
+ {
+     js_limb_t r, a, c, q, v, b1, b1_inv, n, dummy_r;
+     int i, j;
++    int work;
+ 
+     b1 = tabb[nb - 1];
+     if (nb == 1) {
+         taba[0] = js_mp_div1norm(tabq, taba, na, b1, 0);
+-        return;
++        /* a quotient limb here costs about 120 fuel: four limb steps */
++        return js_bigint_poll_end(ctx, JS_POLL_BIGINT_CALL + 4 * na) ? -1 : 0;
+     }
+     n = na - nb;
+ 
+@@ -12770,6 +12805,7 @@ static void js_mp_divnorm(js_limb_t *tabq, js_limb_t *taba, js_limb_t na,
+     if (q) {
+         js_mp_sub(taba + n, taba + n, tabb, nb, 0);
+     }
++    work = JS_POLL_BIGINT_CALL + nb;
+ 
+     for(i = n - 1; i >= 0; i--) {
+         if (unlikely(taba[i + nb] >= b1)) {
+@@ -12803,7 +12839,10 @@ static void js_mp_divnorm(js_limb_t *tabq, js_limb_t *taba, js_limb_t na,
+             }
+         }
+         tabq[i] = q;
++        if (JS_BIGINT_POLL(ctx, work, nb + JS_POLL_BIGINT_ROW))
++            return -1;
+     }
++    return js_bigint_poll_end(ctx, work) ? -1 : 0;
+ }
+ 
+ /* 1 <= shift <= JS_LIMB_BITS - 1 */
+@@ -13094,7 +13133,10 @@ static JSBigInt *js_bigint_mul(JSContext *ctx, const JSBigInt *a,
+     r = js_bigint_new(ctx, a->len + b->len);
+     if (!r)
+         return NULL;
+-    js_mp_mul_basecase(r->tab, a->tab, a->len, b->tab, b->len);
++    if (js_mp_mul_basecase(ctx, r->tab, a->tab, a->len, b->tab, b->len)) {
++        js_free(ctx, r);
++        return NULL;
++    }
+     /* correct the result if negative operands (no overflow is
+        possible) */
+     if (js_bigint_sign(a))
+@@ -13153,6 +13195,9 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
+     if (na < nb) {
+         js_free(ctx, r);
+         js_free(ctx, tabb);
++        /* nothing to divide, but both operands were copied (4 to 28 fuel a limb) and three blocks allocated */
++        if (js_poll_interrupts_n(ctx, 2 * JS_POLL_CALL_UNITS + ((a->len + b->len) >> 4)))
++            return NULL;
+         if (is_rem) {
+             /* r = a */
+             r = js_bigint_new(ctx, a->len);
+@@ -13184,7 +13229,12 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
+ 
+     //    js_bigint_dump1(ctx, "a", r->tab, na);
+     //    js_bigint_dump1(ctx, "b", tabb, nb);
+-    js_mp_divnorm(q->tab, r->tab, na, tabb, nb);
++    if (js_mp_divnorm(ctx, q->tab, r->tab, na, tabb, nb)) {
++        js_free(ctx, q);
++        js_free(ctx, r);
++        js_free(ctx, tabb);
++        return NULL;
++    }
+     js_free(ctx, tabb);
+ 
+     if (is_rem) {
+@@ -13396,14 +13446,18 @@ static JSBigInt *js_bigint_pow(JSContext *ctx, const JSBigInt *a, JSBigInt *b)
+     memcpy(r->tab, a->tab, a->len * sizeof(a->tab[0]));
+     for(i = n_bits - 2; i >= 0; i--) {
+         r1 = js_bigint_mul(ctx, r, r);
+-        if (!r1)
++        if (!r1) {
++            js_free(ctx, r);
+             return NULL;
++        }
+         js_free(ctx, r);
+         r = r1;
+         if ((e >> i) & 1) {
+             r1 = js_bigint_mul(ctx, r, a);
+-            if (!r1)
++            if (!r1) {
++                js_free(ctx, r);
+                 return NULL;
++            }
+             js_free(ctx, r);
+             r = r1;
+         }
+@@ -13654,6 +13708,31 @@ static const js_limb_t js_pow_dec[JS_LIMB_DIGITS + 1] = {
+     1000000000U,
+ };
+ 
++/* The digits [from, to) of a power-of-two radix text into `r`, in a function of its own so that the loop a short text
++   runs is the one QuickJS has. */
++static no_inline void js_bigint_pow2_digits(JSBigInt *r, const char *p, int n_digits, int from, int to,
++                                            int log2_radix, int radix)
++{
++    unsigned int bit_pos, shift, pos;
++    js_limb_t c;
++    int i;
++
++    (void)radix; /* read only by the assert */
++    for(i = from; i < to; i++) {
++        c = js_to_digit(p[n_digits - 1 - i]);
++        assert(c < radix);
++        bit_pos = i * log2_radix;
++        shift = bit_pos & (JS_LIMB_BITS - 1);
++        pos = bit_pos / JS_LIMB_BITS;
++        r->tab[pos] |= c << shift;
++        /* if log2_radix does not divide JS_LIMB_BITS, needed an
++           additional op */
++        if (shift + log2_radix > JS_LIMB_BITS) {
++            r->tab[pos + 1] |= c >> (JS_LIMB_BITS - shift);
++        }
++    }
++}
++
+ /* syntax: [-]digits in base radix. Return NULL if memory error. radix
+    = 10, 2, 8 or 16. */
+ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+@@ -13694,6 +13773,7 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+         return NULL;
+     if (radix == 10) {
+         int digits_per_limb = JS_LIMB_DIGITS;
++        int work = 0;
+         len = 1;
+         r->tab[0] = 0;
+         for(;;) {
+@@ -13716,29 +13796,26 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+                     r->tab[len++] = h;
+                 }
+             }
++            if (JS_BIGINT_POLL(ctx, work, len + JS_POLL_BIGINT_GROUP))
++                goto interrupted;
+         }
++        if (js_bigint_poll_end(ctx, work))
++            goto interrupted;
+         /* add one extra limb to have the correct sign*/
+         if ((r->tab[len - 1] >> (JS_LIMB_BITS - 1)) != 0)
+             r->tab[len++] = 0;
+         r->len = len;
+     } else {
+-        unsigned int bit_pos, shift, pos;
+-
+         /* power of two base: no multiplication is needed */
+         r->len = n_limbs;
+         memset(r->tab, 0, sizeof(r->tab[0]) * n_limbs);
+-        for(i = 0; i < n_digits; i++) {
+-            c = js_to_digit(p[n_digits - 1 - i]);
+-            assert(c < radix);
+-            bit_pos = i * log2_radix;
+-            shift = bit_pos & (JS_LIMB_BITS - 1);
+-            pos = bit_pos / JS_LIMB_BITS;
+-            r->tab[pos] |= c << shift;
+-            /* if log2_radix does not divide JS_LIMB_BITS, needed an
+-               additional op */
+-            if (shift + log2_radix > JS_LIMB_BITS) {
+-                r->tab[pos + 1] |= c >> (JS_LIMB_BITS - shift);
+-            }
++        for(i = 0; i < n_digits; ) {
++            int start = i;
++            i = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
++            js_bigint_pow2_digits(r, p, n_digits, start, i, log2_radix, radix);
++            /* the last chunk of under 64 digits (about 4,700 fuel) is covered by JS_StringToBigInt's charge for the text */
++            if ((i < n_digits || i - start >= 64) && js_poll_interrupts_n(ctx, (i - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
++                goto interrupted;
+         }
+     }
+     r = js_bigint_normalize(ctx, r);
+@@ -13750,6 +13827,9 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+         r = r1;
+     }
+     return r;
++ interrupted:
++    js_free(ctx, r);
++    return NULL;
+ }
+ 
+ /* 2 <= base <= 36 */
+@@ -13823,6 +13903,47 @@ static const js_limb_t js_radix_base_table[JS_RADIX_MAX - 1] = {
+  0x5c13d840, 0x6d91b519, 0x81bf1000,
+ };
+ 
++/* digits [from, to) of `r` in a power-of-two radix, written backwards from q */
++static no_inline char *js_bigint_digits_pow2(const JSBigInt *r, char *q, int from, int to,
++                                             int log2_radix, int radix)
++{
++    int i, shift;
++    unsigned int bit_pos, pos, c;
++
++    if (JS_LIMB_BITS % log2_radix == 0) {
++        /* a digit never straddles two limbs */
++        for(i = from; i < to; i++) {
++            bit_pos = i * log2_radix;
++            c = (r->tab[bit_pos / JS_LIMB_BITS] >> (bit_pos % JS_LIMB_BITS)) & (radix - 1);
++            *--q = digits[c];
++        }
++        return q;
++    }
++    {
++        /* a digit may straddle two limbs: the next bits wait in a 64-bit window */
++        uint64_t acc;
++        int avail;
++        bit_pos = from * log2_radix;
++        pos = bit_pos / JS_LIMB_BITS;
++        shift = bit_pos % JS_LIMB_BITS;
++        acc = r->tab[pos] >> shift;
++        avail = JS_LIMB_BITS - shift;
++        pos++;
++        for(i = from; i < to; i++) {
++            if (avail < log2_radix) {
++                if (pos < r->len)
++                    acc |= (uint64_t)r->tab[pos] << avail;
++                pos++;
++                avail += JS_LIMB_BITS;
++            }
++            *--q = digits[acc & (radix - 1)];
++            acc >>= log2_radix;
++            avail -= log2_radix;
++        }
++    }
++    return q;
++}
++
+ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+ {
+     if (JS_VALUE_GET_TAG(val) == JS_TAG_SHORT_BIG_INT) {
+@@ -13875,6 +13996,7 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+         if (!is_binary_radix) {
+             int len;
+             js_limb_t radix_base, v;
++            int work = JS_POLL_BIGINT_CALL;
+             radix_base = js_radix_base_table[radix - 2];
+             len = r->len;
+             for(;;) {
+@@ -13890,24 +14012,22 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+                 } else {
+                     v = js_mp_div1(r->tab, r->tab, len, radix_base, 0);
+                     q = js_limb_to_a(q, v, radix, js_digits_per_limb_table[radix - 2]);
++                    if (JS_BIGINT_POLL(ctx, work, len + JS_POLL_BIGINT_GROUP))
++                        goto interrupted;
+                 }
+             }
++            if (js_bigint_poll_end(ctx, work))
++                goto interrupted;
+         } else {
+-            int i, shift;
+-            unsigned int bit_pos, pos, c;
++            int i;
+ 
+             /* radix is a power of two */
+-            for(i = 0; i < n_digits; i++) {
+-                bit_pos = i * log2_radix;
+-                pos = bit_pos / JS_LIMB_BITS;
+-                shift = bit_pos % JS_LIMB_BITS;
+-                c = r->tab[pos] >> shift;
+-                if ((shift + log2_radix) > JS_LIMB_BITS &&
+-                    (pos + 1) < r->len) {
+-                    c |= r->tab[pos + 1] << (JS_LIMB_BITS - shift);
+-                }
+-                c &= (radix - 1);
+-                *--q = digits[c];
++            for(i = 0; i < n_digits; ) {
++                int end = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
++                q = js_bigint_digits_pow2(r, q, i, end, log2_radix, radix);
++                if (js_poll_interrupts_n(ctx, (end - i) / JS_POLL_BIGINT_DIGITS_PER_UNIT + (i == 0 ? JS_POLL_CALL_UNITS : 0)))
++                    goto interrupted;
++                i = end;
+             }
+         }
+         if (is_neg)
+@@ -13916,6 +14036,10 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+         res = js_new_string8_len(ctx, q, buf_end - q);
+         js_free(ctx, buf);
+         return res;
++    interrupted:
++        js_free(ctx, tmp);
++        js_free(ctx, buf);
++        return JS_EXCEPTION;
+     }
+ }
+ 
+@@ -14031,11 +14155,31 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
+         radix = 10;
+     is_float = false;
+     p_start = p;
+-    while (js_to_digit((uint8_t)*p) < radix
+-           ||  (*p == sep && (radix != 10 ||
+-                              p != p_start + 1 || p[-1] != '0') &&
+-                js_to_digit((uint8_t)p[1]) < radix)) {
+-        p++;
++    if (atod_type == ATOD_TYPE_BIG_INT) {
++        /* a long text is scanned a chunk at a time; the stop is only compared, never dereferenced */
++        for(;;) {
++            uintptr_t stop = (uintptr_t)p + JS_POLL_ATOF_CHUNK;
++            while ((uintptr_t)p != stop &&
++                   (js_to_digit((uint8_t)*p) < radix
++                    ||  (*p == sep && (radix != 10 ||
++                                       p != p_start + 1 || p[-1] != '0') &&
++                         js_to_digit((uint8_t)p[1]) < radix))) {
++                p++;
++            }
++            if ((uintptr_t)p != stop)
++                break;
++            if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
++                val = JS_EXCEPTION;
++                goto done;
++            }
++        }
++    } else {
++        while (js_to_digit((uint8_t)*p) < radix
++               ||  (*p == sep && (radix != 10 ||
++                                  p != p_start + 1 || p[-1] != '0') &&
++                    js_to_digit((uint8_t)p[1]) < radix)) {
++            p++;
++        }
+     }
+     if (!(flags & ATOD_INT_ONLY) && radix == 10) {
+         if (*p == '.' && (p > p_start || js_to_digit((uint8_t)p[1]) < radix)) {
+@@ -14078,9 +14222,23 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
+     j = 0;
+     if (is_neg)
+         buf[j++] = '-';
+-    for (i = 0; i < len; i++) {
+-        if (p_start[i] != '_')
+-            buf[j++] = p_start[i];
++    if (len > JS_POLL_ATOF_CHUNK) {
++        for (i = 0; i < len; ) {
++            int end = min_int(len, i + JS_POLL_ATOF_CHUNK);
++            for (; i < end; i++) {
++                if (p_start[i] != '_')
++                    buf[j++] = p_start[i];
++            }
++            if (i < len && js_poll_interrupts_n(ctx, JS_POLL_ATOF_COPY_UNITS)) {
++                val = JS_EXCEPTION;
++                goto done;
++            }
++        }
++    } else {
++        for (i = 0; i < len; i++) {
++            if (p_start[i] != '_')
++                buf[j++] = p_start[i];
++        }
+     }
+     buf[j] = '\0';
+ 
+@@ -15273,6 +15431,13 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
+     JS_FreeValue(ctx, val);
+     if (!str)
+         return JS_EXCEPTION;
++    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else.
++       The count fits an int (a string is under 2^30 characters, so its UTF-8 is under 3 * 2^30 bytes and len >> 3
++       under 2^29), so the unclamped debit is safe. */
++    if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
++        JS_FreeCString(ctx, str);
++        return JS_EXCEPTION;
++    }
+     p = str;
+     p += skip_spaces(p);
+     if ((p - str) == len) {
+@@ -16195,12 +16360,20 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+               tag1 == JS_TAG_STRING))) {
+             if (tag1 == JS_TAG_STRING) {
+                 op1 = JS_StringToBigInt(ctx, op1);
++                if (JS_IsException(op1) && JS_IsUncatchableError(ctx->rt->current_exception)) {
++                    JS_FreeValue(ctx, op2);
++                    goto exception;
++                }
+                 if (JS_VALUE_GET_TAG(op1) != JS_TAG_BIG_INT &&
+                     JS_VALUE_GET_TAG(op1) != JS_TAG_SHORT_BIG_INT)
+                     goto invalid_bigint_string;
+             }
+             if (tag2 == JS_TAG_STRING) {
+                 op2 = JS_StringToBigInt(ctx, op2);
++                if (JS_IsException(op2) && JS_IsUncatchableError(ctx->rt->current_exception)) {
++                    JS_FreeValue(ctx, op1);
++                    goto exception;
++                }
+                 if (JS_VALUE_GET_TAG(op2) != JS_TAG_BIG_INT &&
+                     JS_VALUE_GET_TAG(op2) != JS_TAG_SHORT_BIG_INT) {
+                 invalid_bigint_string:
+@@ -16327,12 +16500,20 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
+             tag2 == JS_TAG_BIG_INT || tag2 == JS_TAG_SHORT_BIG_INT) {
+             if (tag_is_string(tag1)) {
+                 op1 = JS_StringToBigInt(ctx, op1);
++                if (JS_IsException(op1) && JS_IsUncatchableError(ctx->rt->current_exception)) {
++                    JS_FreeValue(ctx, op2);
++                    goto exception;
++                }
+                 if (JS_VALUE_GET_TAG(op1) != JS_TAG_BIG_INT &&
+                     JS_VALUE_GET_TAG(op1) != JS_TAG_SHORT_BIG_INT)
+                     goto invalid_bigint_string;
+             }
+             if (tag_is_string(tag2)) {
+                 op2 = JS_StringToBigInt(ctx, op2);
++                if (JS_IsException(op2) && JS_IsUncatchableError(ctx->rt->current_exception)) {
++                    JS_FreeValue(ctx, op1);
++                    goto exception;
++                }
+                 if (JS_VALUE_GET_TAG(op2) != JS_TAG_BIG_INT &&
+                     JS_VALUE_GET_TAG(op2) != JS_TAG_SHORT_BIG_INT ) {
+                 invalid_bigint_string:

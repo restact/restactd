@@ -778,6 +778,7 @@ impl WasmtimeExecutor {
             data_properties: prior_props.clone(),
             imports: imports.clone(),
             source_sha256: None,
+            component: true,
             runs_as_owner,
             invoker_grant,
             paused,
@@ -793,6 +794,9 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        if self.ctx.coordinator.spans_nodes() {
+            drop_unstored_history(&*self.store, &mut rec);
+        }
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         if let Some(wasm) = wasm {
             self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -836,6 +840,7 @@ impl WasmtimeExecutor {
                 invoker_grant,
                 elevated: rec.delegation.stamp.clone(),
                 paused,
+                code_fault: None,
                 native: None,
                 http,
             },
@@ -1094,6 +1099,7 @@ impl WasmtimeExecutor {
             kind: kind.as_str().to_string(),
             sha256: runtime.sha256.clone(),
             source_sha256: Some(source_sha.clone()),
+            component: true,
             fuel: limits.fuel,
             memory_bytes: limits.memory_bytes,
             wall_clock_ms: limits.wall_clock_ms,
@@ -1132,6 +1138,9 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        if self.ctx.coordinator.spans_nodes() {
+            drop_unstored_history(&*self.store, &mut rec);
+        }
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         crate::http_verb::stamp_record(&mut rec);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -1163,6 +1172,7 @@ impl WasmtimeExecutor {
                 invoker_grant,
                 elevated: rec.delegation.stamp.clone(),
                 paused,
+                code_fault: None,
                 native: None,
                 http,
             },
@@ -1200,7 +1210,7 @@ impl WasmtimeExecutor {
         &self,
         media_type: &str,
         wasm: &[u8],
-    ) -> std::result::Result<String, DeployError> {
+    ) -> std::result::Result<String, RunnerRegisterError> {
         let sha256 = sha256_hex(wasm);
         // Pinned before any compile, so the bound never evicts what this call writes (ADR-0172 D5).
         self.ctx.pin_runner(&sha256);
@@ -1221,7 +1231,7 @@ impl WasmtimeExecutor {
             }
             None => {
                 // A non-component upload fails in compile_code as InvalidComponent.
-                let (component, imports, charge) = self.compile_code(wasm)?;
+                let (component, imports, charge) = self.compile_runner_code(wasm)?;
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
                 // Refuse a runner that does not link before anything is stored; then warm the
                 // lazy pre-cache so the first script invocation doesn't compile.
@@ -1257,6 +1267,25 @@ fn validation_failure(e: InvokeError) -> DeployError {
     }
 }
 
+/// Drops history entries whose code is no longer stored: a rollback to one could not run, and a multi-node store
+/// refuses a record that names an absent blob, so keeping the entry would stop the owner redeploying over a verb
+/// whose code was lost (ADR-0016). The probe reads no bytes; one that errors keeps the entry.
+fn drop_unstored_history(store: &dyn crate::store::Store, rec: &mut crate::store::DeploymentRecord) {
+    use crate::store::BlobRead;
+    let gone = |sha: &str| matches!(store.get_blob_bounded(sha, 0), Ok(BlobRead::Missing));
+    let before = rec.history.len();
+    rec.history.retain(|e| !gone(&e.sha256) && !e.source_sha256.as_deref().is_some_and(gone));
+    let dropped = before - rec.history.len();
+    if dropped > 0 {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_WASM,
+            "warning: dropped {dropped} history entr{} of '{}' whose code is no longer stored",
+            if dropped == 1 { "y" } else { "ies" },
+            crate::egress::escape_field(&rec.route)
+        );
+    }
+}
+
 #[cfg(test)]
 mod runner_frame_tests;
 
@@ -1287,6 +1316,30 @@ mod tests {
             deployed_by: None,
             stamp: Default::default(),
         }
+    }
+
+    /// The operator sees one line naming the record and how many history entries went, and nothing else is logged.
+    #[test]
+    fn dropping_unstored_history_says_which_record_and_how_many() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let store = MemStore::new();
+        let kept = "aa".repeat(32);
+        store.put_blob(&kept, b"bytes").unwrap();
+        let entry = |sha: &str| serde_json::json!({ "sha256": sha, "kind": "action", "superseded_at_unix": 1 });
+        let mut rec: crate::store::DeploymentRecord = serde_json::from_value(serde_json::json!({
+            "route": "o/{id}:v", "kind": "action", "sha256": kept, "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1,
+            "history": [entry(&kept), entry(&"bb".repeat(32)), entry(&"cc".repeat(32))],
+        }))
+        .unwrap();
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || drop_unstored_history(&store, &mut rec));
+        assert_eq!(rec.history.len(), 1, "only the entry whose code is stored stays");
+        let lines: Vec<String> = layer.events().into_iter().map(|e| e.fields.get("message").cloned().unwrap_or_default()).collect();
+        assert_eq!(lines, ["warning: dropped 2 history entries of 'o/{id}:v' whose code is no longer stored"]);
+        let mut again = rec.clone();
+        let quiet = crate::telemetry::test_capture::CaptureLayer::new();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(quiet.clone()), || drop_unstored_history(&store, &mut again));
+        assert!(quiet.events().is_empty(), "nothing dropped, nothing logged");
     }
 
     /// A minimal, single-import wasm COMPONENT built from WAT: valid enough for

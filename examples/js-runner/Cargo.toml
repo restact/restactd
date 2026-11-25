@@ -33,4 +33,10 @@ world = "plugin-object-compose-event-llm-http-handler"
 opt-level = "s"
 strip = true
 
+# The vendored rquickjs-sys (pristine crate + reviewed patch series, quickjs/README.md, ADR-0182).
+[patch.crates-io]
+rquickjs-sys = { path = "quickjs/rquickjs-sys" }
+
 [workspace]
+# Third-party code must not become a member that clippy and the manifest guards lint.
+exclude = ["quickjs/rquickjs-sys"]

@@ -58,6 +58,7 @@ owner-only, `403` for others).
 | `operations-listing` | `GET /operations` |
 | `data-properties` | declared per-property ACL/scope/final profiles (`:verb/props`) |
 | `object-data-access` | verbs reading/writing object data (the `object` capability) |
+| `object-data-read` | verbs reading object data (`get`, `get-at`; the other reads under their own tokens); restactd advertises it with `object-data-access` |
 | `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
 | `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |

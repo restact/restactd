@@ -229,7 +229,7 @@ async fn vq_at_the_cap_a_replace_a_rollback_and_policy_and_props_writes_are_not_
             "alice",
             Some("application/json"),
             &[],
-            br#"[{"name":"p","acl":{"read":["public"],"write":["public"]}}]"#.to_vec(),
+            br#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#.to_vec(),
         )
         .await;
         assert_ok(&r, &format!("[{n}] props write at the cap"));
@@ -327,7 +327,7 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
             "alice",
             Some("application/json"),
             &[],
-            br#"[{"name":"p","acl":{"read":["public"],"write":["public"]}}]"#.to_vec(),
+            br#"{"dataProperties":[{"name":"p","acl":{"read":["public"],"write":["public"]}}]}"#.to_vec(),
         )
         .await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] props never creates a record, so never 429: {}", r.text);

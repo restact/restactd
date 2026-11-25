@@ -1,0 +1,451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Mon, 16 Nov 2026 13:12:49 -0600
+Subject: [PATCH] Charge a regexp match's work to the context's interrupt
+ counter
+
+lre_exec counted its backtracks and loop iterations on a private counter that
+each call started over at 10,000 and checked against the handler directly, so
+no work reached the context's counter and a match that stayed under 10,000
+steps was free: the replace fast path for an empty replacement (one exec per
+match), the match, split and replace collect loops and matchAll earned one
+unit per exec, up to 8,000 steps each, and a loop of 20,000 matches ran for
+four seconds with the handler never called. A back-reference compared the
+whole capture in a loop with no step counted at all (0.8 seconds in one
+opcode on 300,000 characters).
+
+lre_exec_charged takes steps from a count the embedder keeps between calls,
+which starts as a full window, and hands a window of 256 of them to a
+callback, which charges them to the context's counter, 2 steps to the unit,
+and calls the handler when the tick is used up. lre_exec keeps its meaning
+(the check once per 10,000 steps) for the programs that link libregexp alone.
+A back-reference to a capture of more than 64 bytes is compared a chunk of
+2,048 characters at a time, charging a step for 8 of them with a poll between,
+and the chunk that ends the compare when it mismatches or runs out of input. A
+capture of 33 to 64 bytes that matches is charged the same way, in one piece,
+so a pattern of thousands of them is charged too; a mismatch ends in a
+backtrack, which is a step. A back-reference to a capture of 32 bytes or less
+is not charged: it costs about what a few literals do, and a chain of them is a
+known residual, like a long run of literals. Each match also charges what it
+builds around the steps (the result and its captures), which a collect loop of
+many short matches paid 4,000
+fuel or more a match for nothing, and the copies of the delete fast path run a
+chunk at a time with a poll.
+
+Upstream: none yet
+License: MIT
+---
+ libregexp.c | 166 +++++++++++++++++++++++++++++++++++++++++++---------
+ libregexp.h |  10 ++++
+ quickjs.c   |  73 +++++++++++++++++++----
+ 3 files changed, 210 insertions(+), 39 deletions(-)
+
+diff --git a/libregexp.c b/libregexp.c
+index 49c474c..53d350e 100644
+--- a/libregexp.c
++++ b/libregexp.c
+@@ -74,6 +74,13 @@ typedef enum {
+ /* must be large enough to have a negligible runtime cost and small
+    enough to call the interrupt callback often. */
+ #define INTERRUPT_COUNTER_INIT 10000
++/* characters of a back-reference compared per poll, and the characters one
++   step stands for (a compare is a few instructions a character; a step is a
++   loop iteration or a backtrack, about 8 times as much) */
++#define LRE_BACKREF_CHUNK 2048
++#define LRE_BACKREF_CHARS_SHIFT 3
++#define LRE_BACKREF_SMALL 64 /* bytes of a capture compared in one piece, with no poll between */
++#define LRE_BACKREF_FREE 32 /* bytes of a matched capture that a back-reference does not charge */
+ 
+ /* unicode code points */
+ #define CP_LS   0x2028
+@@ -2787,7 +2794,9 @@ typedef struct {
+     int cbuf_type;
+     int capture_count;
+     bool is_unicode;
+-    int interrupt_counter;
++    int interrupt_counter; /* the count of an exec that reports to nobody */
++    int *pending; /* steps left in the window: the embedder's count, or interrupt_counter */
++    LREChargeFunc *charge; /* NULL: lre_check_timeout */
+     void *opaque; /* used for stack overflow check */
+ 
+     StackElem *stack_buf;
+@@ -2795,13 +2804,32 @@ typedef struct {
+     StackElem static_stack_buf[32]; /* static stack to avoid allocation in most cases */
+ } REExecContext;
+ 
+-static int lre_poll_timeout(REExecContext *s)
++/* The window of steps is used up: hand it to the embedder, or ask lre_check_timeout. Nonzero means stop. */
++static no_inline int lre_expired(REExecContext *s)
+ {
+-    if (unlikely(--s->interrupt_counter <= 0)) {
+-        s->interrupt_counter = INTERRUPT_COUNTER_INIT;
+-        if (lre_check_timeout(s->opaque))
+-            return LRE_RET_TIMEOUT;
++    int steps;
++    if (!s->charge) {
++        *s->pending = INTERRUPT_COUNTER_INIT;
++        return lre_check_timeout(s->opaque) != 0;
+     }
++    steps = LRE_STEPS_WINDOW - *s->pending;
++    *s->pending = LRE_STEPS_WINDOW;
++    return s->charge(s->opaque, steps) != 0;
++}
++
++static int lre_poll_timeout(REExecContext *s)
++{
++    if (unlikely(--*s->pending <= 0) && lre_expired(s))
++        return LRE_RET_TIMEOUT;
++    return 0;
++}
++
++/* `steps` of work done by an opcode that loops inside itself. */
++static int lre_poll_steps(REExecContext *s, int steps)
++{
++    *s->pending -= steps;
++    if (unlikely(*s->pending <= 0) && lre_expired(s))
++        return LRE_RET_TIMEOUT;
+     return 0;
+ }
+ 
+@@ -3234,10 +3262,14 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+         case REOP_backward_back_reference:
+         case REOP_backward_back_reference_i:
+             {
+-                const uint8_t *cptr1, *cptr1_end, *cptr1_start;
++                const uint8_t *cptr1, *cptr1_end, *cptr1_start, *chunk_start = NULL;
+                 const uint8_t *pc1;
+                 uint32_t c1, c2;
+                 int i, n;
++                size_t chunk_bytes = (size_t)LRE_BACKREF_CHUNK << (cbuf_type != 0);
++/* steps for the bytes of text a chunk compared: at least one for a character */
++#define BACKREF_STEPS(bytes) \
++    ((int)((((bytes) >> (cbuf_type != 0)) + (1 << LRE_BACKREF_CHARS_SHIFT) - 1) >> LRE_BACKREF_CHARS_SHIFT))
+ 
+                 n = *pc++;
+                 pc1 = pc;
+@@ -3251,41 +3283,103 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+                     cptr1_end = capture[2 * val + 1];
+                     /* test the first not empty capture */
+                     if (cptr1_start && cptr1_end) {
++                        if ((size_t)(cptr1_end - cptr1_start) <= LRE_BACKREF_SMALL) {
++                            if (opcode == REOP_back_reference ||
++                                opcode == REOP_back_reference_i) {
++                                cptr1 = cptr1_start;
++                                while (cptr1 < cptr1_end) {
++                                    if (cptr >= cbuf_end)
++                                        goto no_match;
++                                    GET_CHAR(c1, cptr1, cptr1_end, cbuf_type);
++                                    GET_CHAR(c2, cptr, cbuf_end, cbuf_type);
++                                    if (opcode == REOP_back_reference_i) {
++                                        c1 = lre_canonicalize(c1, s->is_unicode);
++                                        c2 = lre_canonicalize(c2, s->is_unicode);
++                                    }
++                                    if (c1 != c2)
++                                        goto no_match;
++                                }
++                            } else {
++                                cptr1 = cptr1_end;
++                                while (cptr1 > cptr1_start) {
++                                    if (cptr == s->cbuf)
++                                        goto no_match;
++                                    GET_PREV_CHAR(c1, cptr1, cptr1_start, cbuf_type);
++                                    GET_PREV_CHAR(c2, cptr, s->cbuf, cbuf_type);
++                                    if (opcode == REOP_backward_back_reference_i) {
++                                        c1 = lre_canonicalize(c1, s->is_unicode);
++                                        c2 = lre_canonicalize(c2, s->is_unicode);
++                                    }
++                                    if (c1 != c2)
++                                        goto no_match;
++                                }
++                            }
++                            /* A capture of more than LRE_BACKREF_FREE bytes that matched is charged like a long
++                               one, so a pattern of thousands of them is too. A mismatch ends in a backtrack, which
++                               is a step, and a shorter capture costs about what a few literals do. */
++                            if (cptr1_end - cptr1_start > LRE_BACKREF_FREE &&
++                                lre_poll_steps(s, BACKREF_STEPS(cptr1_end - cptr1_start)))
++                                return LRE_RET_TIMEOUT;
++                            break;
++                        }
+                         if (opcode == REOP_back_reference ||
+                             opcode == REOP_back_reference_i) {
+                             cptr1 = cptr1_start;
+                             while (cptr1 < cptr1_end) {
+-                                if (cptr >= cbuf_end)
+-                                    goto no_match;
+-                                GET_CHAR(c1, cptr1, cptr1_end, cbuf_type);
+-                                GET_CHAR(c2, cptr, cbuf_end, cbuf_type);
+-                                if (opcode == REOP_back_reference_i) {
+-                                    c1 = lre_canonicalize(c1, s->is_unicode);
+-                                    c2 = lre_canonicalize(c2, s->is_unicode);
++                                const uint8_t *stop = cptr1_end;
++                                if ((size_t)(cptr1_end - cptr1) > chunk_bytes)
++                                    stop = cptr1 + chunk_bytes;
++                                chunk_start = cptr1;
++                                while (cptr1 < stop) {
++                                    if (cptr >= cbuf_end)
++                                        goto back_reference_stop;
++                                    GET_CHAR(c1, cptr1, cptr1_end, cbuf_type);
++                                    GET_CHAR(c2, cptr, cbuf_end, cbuf_type);
++                                    if (opcode == REOP_back_reference_i) {
++                                        c1 = lre_canonicalize(c1, s->is_unicode);
++                                        c2 = lre_canonicalize(c2, s->is_unicode);
++                                    }
++                                    if (c1 != c2)
++                                        goto back_reference_stop;
+                                 }
+-                                if (c1 != c2)
+-                                    goto no_match;
++                                if (lre_poll_steps(s, BACKREF_STEPS(cptr1 - chunk_start)))
++                                    return LRE_RET_TIMEOUT;
+                             }
+                         } else {
+                             cptr1 = cptr1_end;
+                             while (cptr1 > cptr1_start) {
+-                                if (cptr == s->cbuf)
+-                                    goto no_match;
+-                                GET_PREV_CHAR(c1, cptr1, cptr1_start, cbuf_type);
+-                                GET_PREV_CHAR(c2, cptr, s->cbuf, cbuf_type);
+-                                if (opcode == REOP_backward_back_reference_i) {
+-                                    c1 = lre_canonicalize(c1, s->is_unicode);
+-                                    c2 = lre_canonicalize(c2, s->is_unicode);
++                                const uint8_t *stop = cptr1_start;
++                                if ((size_t)(cptr1 - cptr1_start) > chunk_bytes)
++                                    stop = cptr1 - chunk_bytes;
++                                chunk_start = cptr1;
++                                while (cptr1 > stop) {
++                                    if (cptr == s->cbuf)
++                                        goto back_reference_stop;
++                                    GET_PREV_CHAR(c1, cptr1, cptr1_start, cbuf_type);
++                                    GET_PREV_CHAR(c2, cptr, s->cbuf, cbuf_type);
++                                    if (opcode == REOP_backward_back_reference_i) {
++                                        c1 = lre_canonicalize(c1, s->is_unicode);
++                                        c2 = lre_canonicalize(c2, s->is_unicode);
++                                    }
++                                    if (c1 != c2)
++                                        goto back_reference_stop;
+                                 }
+-                                if (c1 != c2)
+-                                    goto no_match;
++                                if (lre_poll_steps(s, BACKREF_STEPS(chunk_start - cptr1)))
++                                    return LRE_RET_TIMEOUT;
+                             }
+                         }
+                         break;
+                     }
+                 }
++                break;
++            back_reference_stop:
++                /* the chunk that ended the compare: charge what it compared */
++                if (lre_poll_steps(s, BACKREF_STEPS(cptr1 > chunk_start ? cptr1 - chunk_start : chunk_start - cptr1)))
++                    return LRE_RET_TIMEOUT;
++                goto no_match;
+             }
+             break;
++#undef BACKREF_STEPS
+         case REOP_range:
+         case REOP_range_i:
+             {
+@@ -3383,9 +3477,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+ /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
+    starting position of the match and must be such as 0 <= cindex <=
+    clen. */
+-int lre_exec(uint8_t **capture,
+-             const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
+-             int cbuf_type, void *opaque)
++int lre_exec_charged(uint8_t **capture,
++                     const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
++                     int cbuf_type, void *opaque, int *pending, LREChargeFunc *charge)
+ {
+     REExecContext s_s, *s = &s_s;
+     int re_flags, i, ret;
+@@ -3399,7 +3493,13 @@ int lre_exec(uint8_t **capture,
+     s->cbuf_type = cbuf_type;
+     if (s->cbuf_type == 1 && s->is_unicode)
+         s->cbuf_type = 2;
+-    s->interrupt_counter = INTERRUPT_COUNTER_INIT;
++    if (charge) {
++        s->pending = pending;
++    } else {
++        s->interrupt_counter = INTERRUPT_COUNTER_INIT;
++        s->pending = &s->interrupt_counter;
++    }
++    s->charge = charge;
+     s->opaque = opaque;
+ 
+     s->stack_buf = s->static_stack_buf;
+@@ -3423,6 +3523,14 @@ int lre_exec(uint8_t **capture,
+     return ret;
+ }
+ 
++int lre_exec(uint8_t **capture,
++             const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
++             int cbuf_type, void *opaque)
++{
++    return lre_exec_charged(capture, bc_buf, cbuf, cindex, clen, cbuf_type,
++                            opaque, NULL, NULL);
++}
++
+ int lre_get_alloc_count(const uint8_t *bc_buf)
+ {
+     return bc_buf[RE_HEADER_CAPTURE_COUNT] * 2 +
+diff --git a/libregexp.h b/libregexp.h
+index 44eded3..56b13a7 100644
+--- a/libregexp.h
++++ b/libregexp.h
+@@ -61,6 +61,16 @@ const char *lre_get_groupnames(const uint8_t *bc_buf);
+ int lre_exec(uint8_t **capture,
+              const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
+              int cbuf_type, void *opaque);
++/* The steps an exec that reports to the embedder takes from *pending before it hands them over. */
++#define LRE_STEPS_WINDOW 256
++/* lre_exec that reports its work instead of calling lre_check_timeout once per 10,000 steps. Each loop iteration,
++   backtrack and a few compared characters take from *pending, which the embedder keeps between calls; when it runs
++   out, charge gets the steps done (a window of them) and refills it, and a non zero answer stops the match
++   (LRE_RET_TIMEOUT). */
++typedef int LREChargeFunc(void *opaque, int steps);
++int lre_exec_charged(uint8_t **capture,
++                     const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
++                     int cbuf_type, void *opaque, int *pending, LREChargeFunc *charge);
+ 
+ int lre_parse_escape(const uint8_t **pp, int allow_utf16);
+ /* lre_is_space() is provided as an inline in libunicode.h */
+diff --git a/quickjs.c b/quickjs.c
+index 6cd9c42..fb064d4 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -606,6 +606,7 @@ struct JSContext {
+ 
+     /* when the counter reaches zero, JSRutime.interrupt_handler is called */
+     int interrupt_counter;
++    int regexp_steps; /* steps of a regexp match's window not yet handed to interrupt_counter */
+ 
+     struct list_head loaded_modules; /* list of JSModuleDef.link */
+ 
+@@ -2931,6 +2932,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
+         return NULL;
+     }
+     ctx->rt = rt;
++    ctx->regexp_steps = LRE_STEPS_WINDOW;
+     list_add_tail(&ctx->link, &rt->context_list);
+     for(i = 0; i < rt->class_count; i++)
+         ctx->class_proto[i] = JS_NULL;
+@@ -8818,6 +8820,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+ #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
++#define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
++#define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
+ 
+ /* A charge is at most one tick, so the int counter cannot overflow and a huge
+    operand cannot skip the handler. */
+@@ -48360,6 +48364,36 @@ static JSValue js_string_match(JSContext *ctx, JSValueConst this_val,
+     return result;
+ }
+ 
++/* Text a replacement pattern names is copied, and the pattern scanned, in pieces that are usually a few characters. A
++   piece of 256 or more is charged (a character copied is an eighth of one scanned, about 8 fuel), one of more than a
++   chunk is copied and scanned a chunk at a time with a poll between, and the loops that call these poll every 32
++   tokens, so a debit never waits long. `work` is the charge of the chunks, in scanned characters. */
++static no_inline int js_buffer_append_big(JSContext *ctx, StringBuffer *b, JSString *p, uint32_t from, uint32_t to)
++{
++    uint32_t n;
++    int shift = b->is_wide_char ? 0 : JS_POLL_COPY_SHIFT;
++    while (to > from) {
++        n = min_uint32(to - from, JS_POLL_APPEND_CHUNK);
++        if (string_buffer_concat(b, p, from, from + n))
++            return -1;
++        from += n;
++        if (from < to) {
++            if (js_poll_interrupts_n(ctx, n >> (shift + JS_POLL_SCAN_SHIFT)))
++                return -1;
++        } else {
++            js_interrupt_debit_small(ctx, n >> (shift + JS_POLL_SCAN_SHIFT));
++        }
++    }
++    return 0;
++}
++
++static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p, uint32_t from, uint32_t to)
++{
++    if (likely(to - from - 1 < 256))
++        return string_buffer_concat(b, p, from, to);
++    return js_buffer_append_big(ctx, b, p, from, to);
++}
++
+ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
+                                            int argc, JSValueConst *argv)
+ {
+@@ -50562,6 +50596,21 @@ int lre_check_timeout(void *opaque)
+             rt->interrupt_handler(rt, rt->interrupt_opaque));
+ }
+ 
++/* A regexp match's steps (a loop iteration or backtrack, 100 to 400 fuel) are 2 to the unit on the context counter, so
++   a match does not run on a private budget that each exec resets. Nonzero stops the match; the caller raises the
++   interrupt error. */
++static int js_regexp_charge(void *opaque, int steps)
++{
++    JSContext *ctx = opaque;
++    JSRuntime *rt = ctx->rt;
++    ctx->interrupt_counter -= steps >> 1;
++    if (ctx->interrupt_counter > 0)
++        return 0;
++    ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
++    return (rt->interrupt_handler &&
++            rt->interrupt_handler(rt, rt->interrupt_opaque));
++}
++
+ void *lre_realloc(void *opaque, void *ptr, size_t size)
+ {
+     JSContext *ctx = opaque;
+@@ -50683,9 +50732,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+     if (last_index > str->len) {
+         rc = 2;
+     } else {
+-        rc = lre_exec(capture, re_bytecode,
+-                      str_buf, last_index, str->len,
+-                      shift, ctx);
++        rc = lre_exec_charged(capture, re_bytecode,
++                              str_buf, last_index, str->len,
++                              shift, ctx, &ctx->regexp_steps, js_regexp_charge);
++    }
++    if (rc == 1) {
++        /* the result and its captures, built for each match */
++        if (js_poll_small(ctx, JS_POLL_CALL_UNITS))
++            goto fail;
+     }
+     if (rc != 1) {
+         if (rc >= 0) {
+@@ -50903,8 +50957,9 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+         if (last_index > str->len)
+             break;
+ 
+-        ret = lre_exec(capture, re_bytecode,
+-                       str_buf, last_index, str->len, shift, ctx);
++        ret = lre_exec_charged(capture, re_bytecode,
++                               str_buf, last_index, str->len, shift, ctx,
++                               &ctx->regexp_steps, js_regexp_charge);
+         if (ret != 1) {
+             if (ret >= 0) {
+                 if (ret == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
+@@ -50933,10 +50988,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+         start = (capture[0] - str_buf) >> shift;
+         end = (capture[1] - str_buf) >> shift;
+         last_index = end;
+-        if (next_src_pos < start) {
+-            if (string_buffer_concat(b, str, next_src_pos, start))
+-                goto fail;
+-        }
++        if (js_buffer_append(ctx, b, str, next_src_pos, start))
++            goto fail;
+         next_src_pos = end;
+         if (!(re_flags & LRE_FLAG_GLOBAL)) {
+             if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
+@@ -50953,7 +51006,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+         }
+         last_index = end;
+     }
+-    if (string_buffer_concat(b, str, next_src_pos, str->len))
++    if (js_buffer_append(ctx, b, str, next_src_pos, str->len))
+         goto fail;
+     JS_FreeValue(ctx, str_val);
+     js_free(ctx, capture);

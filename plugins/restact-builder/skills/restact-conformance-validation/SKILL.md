@@ -60,7 +60,9 @@ A check ends in one of four outcomes:
 The exit code is non-zero on any **FAIL**. WARN and SKIP do not fail the run.
 
 For a script, `--format json` prints one `{"id","result","detail"}` object per line instead of the
-table (`detail` is `null` on a PASS). The table has no colour codes off a terminal or with `NO_COLOR` set.
+table (`detail` is `null` on a PASS, unless the check adds a note: which of several allowed outcomes
+the server gave, or a leg it did not run). The table has no colour codes off a terminal or with
+`NO_COLOR` set.
 
 ## The advertised-features gating model — the key idea
 

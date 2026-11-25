@@ -109,7 +109,7 @@ POST /v1/profiles/lin:view    <span class="p">→</span> ...lin's verb, lin's vi
         defining object instead of one per instance.</p>
       <pre><span class="c"># declaring it IS the safety: shared, global state is opt-in</span>
 PUT /v1/pages/{id}:hit/props
-    [{ "name": "count", "scope": "shared" }]
+    { "dataProperties": [{ "name": "count", "scope": "shared" }] }
 
 <span class="c"># now ONE counter, no matter which page, or who, hits it</span>
 POST /v1/pages/home:hit   <span class="p">→</span> {"count":1}

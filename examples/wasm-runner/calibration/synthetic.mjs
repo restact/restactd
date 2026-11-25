@@ -30,8 +30,9 @@ const made = [];
 process.on('exit', () => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
 export const REGIONS = ['nestingfacts', 'nesting', 'pastbound', 'budget', 'budgetfacts'];
 
-/** `crash`: also add one point that trapped with no memory marker. */
-export function build({ project = false, crash = false, workerd = false } = {}) {
+/** `crash`: also add one point that trapped with no memory marker. `rerun`: the two runs disagree on a translation_cost point
+ *  (its data is an object that holds the point list) and a third run measures it. */
+export function build({ project = false, crash = false, workerd = false, rerun = false } = {}) {
   const out = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'calibration-synthetic.'));
   made.push(out);
   const runner = join(out, 'examples/wasm-runner');
@@ -74,13 +75,27 @@ export function build({ project = false, crash = false, workerd = false } = {}) 
       writeFileSync(join(cal, 'runs', run, `${item}.json`), JSON.stringify({ item, pair, load1_start: 0, data, ...(item.startsWith('node-') ? { meta: { node: 'v22', v8: '12.4.1', jco: '1.41.0', sha256: pair } } : {}) }));
     }
   }
+  if (rerun) {
+    const at = (run, ms) => {
+      const f = join(cal, 'runs', run, 'translation_cost.json');
+      const j = JSON.parse(readFileSync(f, 'utf8'));
+      j.data.points[0].with_pool_parity.time_ms = ms;
+      writeFileSync(f, JSON.stringify(j));
+      return j;
+    };
+    at('run1', 1000); at('run2', 2000);
+    mkdirSync(join(cal, 'runs', 'run3'), { recursive: true });
+    const third = at('run2', 1050);
+    writeFileSync(join(cal, 'runs', 'run3', 'translation_cost.json'), JSON.stringify(third));
+    at('run2', 2000);
+  }
   // One workerd run: a completed point and one stopped at the maximum, which must not count as completed.
   if (workerd) {
     mkdirSync(join(cal, 'runs', 'w1'), { recursive: true });
     const row = (name, mib, extra) => ({ name, linear_bytes: mib * MIB, linear_pages: mib * 16, linear_mib: mib, ...extra });
     writeFileSync(join(cal, 'runs', 'w1', 'workerd-validate.json'), JSON.stringify({ item: 'workerd-validate', load1_start: 0, meta: { sha256: pair }, data: [row('small', 50, { accepted: true }), row('stopped', 1023, { accepted: false, refused_at_maximum: true })] }));
   }
-  execFileSync('node', [join(cal, 'assemble.mjs'), ...(workerd ? ['--workerd', 'w1'] : [])], { cwd: cal, env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
+  execFileSync('node', [join(cal, 'assemble.mjs'), ...(workerd ? ['--workerd', 'w1'] : []), ...(rerun ? ['--rerun', 'run3'] : [])], { cwd: cal, env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
   const results = JSON.parse(readFileSync(join(cal, 'results.json'), 'utf8'));
   const page = join(out, 'page.md');
   writeFileSync(page, REGIONS.map((n) => `<!-- calibration:begin ${n} -->\n<!-- calibration:end ${n} -->\n`).join('\n'));

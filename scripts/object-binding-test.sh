@@ -477,7 +477,7 @@ ancestry_guard() {
   code "[$L] bob cannot create the anchor hk"                  409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk"
   code "[$L] bob's onCreate hook has no anchor"                409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hk/{id}:onCreate&kind=action&$WALL"
   code "[$L] no hook was registered"                           404 -H "$AH" -X GET "$B/v1/hk/{id}:onCreate/code"
-  code_not2xx "[$L] a declaration on the claimed ancestor"         -H "$BH" -X PUT -H "$JA" -d '[{"name":"p"}]' "$B/v1/hk/{id}:onCreate/props"
+  code_not2xx "[$L] a declaration on the claimed ancestor"         -H "$BH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/v1/hk/{id}:onCreate/props"
 
   # --- the operator exemption: direct request, explicit signal ---------------------------------
   code "[$L] alice creates ex/a/b"                             201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a/b"
@@ -756,7 +756,7 @@ if command -v openssl >/dev/null 2>&1; then
   code "[default/auth] leading-wildcard route -> 403 for a non-operator" 403 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:x&kind=action&$WALL"
   code "[default/auth] alice creates+owns dflt/two"          201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/two"
   code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/two:v&kind=action&$WALL"
-  code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '[{"name":"p"}]' "$B/v1/dflt/two:v/props"
+  code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/v1/dflt/two:v/props"
   code "[default/auth] alice DELETEs dflt/one -> 204"        204 -H "$AH" -X DELETE "$B/v1/dflt/one"
   code "[default/auth] DELETE cascaded to dflt/one:ok -> 404" 404 -X GET "$B/v1/dflt/one:ok/code"
   # explicit implicit stays possible, with a boot warning (ruling 130 F4)

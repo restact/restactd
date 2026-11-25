@@ -2025,7 +2025,7 @@ async fn deleg_a_delegated_props_write_on_an_owner_hook_stamps_it() {
         w.must_deploy(&at, &hook, "kind=action", &hook_src(&hm))
             .await;
         let (g, dt) = w.grant(&at, &bob, false).await;
-        let props = json!([{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]);
+        let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
         let r = w
             .req("PUT", &format!("/v1/{hook}/props"), Some(&dt), Some(props))
             .await;
@@ -2130,7 +2130,7 @@ async fn deleg_a_refused_give_away_leaves_the_stamp_until_the_owner_resaves() {
             .await;
         carol_may_write(&w, &at, &route, &carol).await;
         let (_g, dt) = w.grant(&ct, &bob, false).await;
-        let props = json!([{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]);
+        let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
         let r = w
             .req("PUT", &format!("/v1/{route}/props"), Some(&dt), Some(props))
             .await;
@@ -2879,7 +2879,7 @@ async fn deleg_stamp_is_set_by_a_property_write() {
         }
         w.must_deploy(&at, &format!("{o}:act"), "kind=action&exec=public", PLAIN)
             .await;
-        let props = json!([{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]);
+        let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
         assert_eq!(
             w.req(
                 "PUT",
@@ -3071,7 +3071,7 @@ async fn deleg_only_the_subject_or_the_owner_clears_the_stamp() {
         let (_alice, at, bob, bt) = pair();
         let (carol, dave) = (uniq("carol"), uniq("dave"));
         let (ct, dt_) = (token(&carol), token(&dave));
-        let props = json!([{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]);
+        let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
         let stamp = |name: String| {
             let (at, ct, bt) = (at.clone(), ct.clone(), bt.clone());
             let (carol, dave, bob) = (carol.clone(), dave.clone(), bob.clone());
@@ -3087,7 +3087,7 @@ async fn deleg_only_the_subject_or_the_owner_clears_the_stamp() {
                 let p = w.req("PUT", &format!("/v1/{name}:act/policy"), Some(&at), Some(json!({"write": ["owner", format!("sub:{carol}"), format!("sub:{dave}")]}))).await;
                 assert_eq!(p.status, StatusCode::NO_CONTENT, "{}", p.text);
                 let (g, dt) = w.grant(&ct, &bob, false).await;
-                let pr = json!([{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]);
+                let pr = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
                 assert_eq!(
                     w.req("PUT", &format!("/v1/{name}:act/props"), Some(&dt), Some(pr))
                         .await
@@ -3234,7 +3234,7 @@ async fn deleg_a_delegated_write_never_clears_the_stamp() {
                 "PUT",
                 &format!("/v1/{a}:act/props"),
                 Some(&dt),
-                Some(json!([]))
+                Some(json!({"dataProperties": []}))
             )
             .await
             .status,

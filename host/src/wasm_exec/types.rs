@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 use crate::policy::Policy;
 
+pub use crate::compile_child::CompileLimit;
+
 /// The attenuable capability set for an invocation (Milestone E-3). `host`
 /// (logging) is always present; `compose` is the gated capability. The
 /// effective set flows DOWN a composition tree as the intersection of each
@@ -261,6 +263,28 @@ pub enum DeployError {
     /// The compile outlived the request's deadline → 504 `timeout`.
     CompileTimeout(String),
 }
+
+/// Why a trusted runner could not be registered: the deploy error, plus the compile limit that ended its compile
+/// when one did, so the boot line can name it. Only a runner registration returns it; a deploy answers with the
+/// plain [`DeployError`].
+#[derive(Debug)]
+pub struct RunnerRegisterError {
+    pub limit: Option<CompileLimit>,
+    pub error: DeployError,
+}
+
+impl From<DeployError> for RunnerRegisterError {
+    fn from(error: DeployError) -> Self {
+        RunnerRegisterError { limit: None, error }
+    }
+}
+
+impl std::fmt::Display for RunnerRegisterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
 
 /// The lead the management plane puts before an `invalid-component` detail.
 pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
@@ -642,6 +666,19 @@ impl Limits {
             memory_bytes: self.memory_bytes.min(ceiling.memory_bytes),
             wall_clock_ms: self.wall_clock_ms.min(ceiling.wall_clock_ms),
         }
+    }
+}
+
+/// The detail of the 503 a fenced verb answers when its code blob read failed.
+pub(crate) const STORE_FAULT_DETAIL: &str = "the verb's stored code could not be read; retry";
+/// The detail of the 503 a fenced verb answers when its code blob is missing.
+pub(crate) const BLOB_MISSING_DETAIL: &str = "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it";
+
+/// The refusal a fenced verb answers: a failed read is retryable, a missing blob needs an operator.
+pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError {
+    match fault {
+        crate::registry::CodeFault::ReadError => InvokeError::Busy { detail: STORE_FAULT_DETAIL.to_string(), retry_after_secs: 1 },
+        crate::registry::CodeFault::Missing => InvokeError::Unavailable(BLOB_MISSING_DETAIL.to_string()),
     }
 }
 

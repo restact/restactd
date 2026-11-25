@@ -107,12 +107,12 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 # WebAssembly execution. Default features minus `cache` (ADR-0119 D1); keep equal to wasmtime's defaults minus `cache`.
-wasmtime = { version = "50.0.2", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
+wasmtime = { version = "50.0.3", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
-wasmtime-wasi = "50.0.2"
+wasmtime-wasi = "50.0.3"
 # The census decodes Wasmtime's artifact metadata (ADR-0168); same version as wasmtime, so one copy is in the lock.
-wasmtime-environ = { version = "50.0.2", default-features = false, features = ["component-model"] }
+wasmtime-environ = { version = "50.0.3", default-features = false, features = ["component-model"] }
 # The census decodes that metadata with the same format crate Wasmtime uses.
 postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 # Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
@@ -157,9 +157,9 @@ rmcp = { version = "3.7", default-features = false, features = [
     "transport-streamable-http-server",
 ] }
 
-# `flock` for cross-process write locks (ADR-0072) through a safe wrapper; unix only, else the coordinator fails closed.
+# `flock` for cross-process write locks (ADR-0072) and `poll` for a worker's bounded wait on its parent (ADR-0183), through a safe wrapper; unix only, else the coordinator fails closed.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 
 # Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]

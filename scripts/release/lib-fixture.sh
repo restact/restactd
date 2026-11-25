@@ -107,6 +107,14 @@ dependencies = [
 ]
 LOCK
   fx_changelog_file "$d/CHANGELOG.md" "$kind"
+  # The release notes read the WIT package and the specification revision from the tree.
+  mkdir -p "$d/wit" "$d/release"
+  printf '// fixture world\n\npackage rest-act:plugin@0.1.0;\n\nworld verb {}\n' > "$d/wit/world.wit"
+  printf '// fixture types\n\ninterface types {}\n' > "$d/wit/types.wit"
+  printf '# wit\n\nNot part of the digest.\n' > "$d/wit/README.md"
+  printf 'e4d8db703deddfa01042eb0fbcce2fdedbb1bd81\n' > "$d/release/protocol-revision"
+  # preflight.sh runs `make check-notices`; the fixture's target refuses when a file named notices-fail exists.
+  printf 'check-notices:\n\t@if [ -e notices-fail ]; then echo "notices: stub refusal (release/notices is stale)" >&2; exit 1; fi\n' > "$d/Makefile"
   fx_pins_file "$d/$FX_PINS_REL" "" "" "" "" ""
   printf '[package]\nname = "restact-sdk"\nversion = "%s"\nedition = "2021"\n' "$s" > "$d/sdk/rust/Cargo.toml"
   printf '# Changelog\n\n## [Unreleased]\n\n- An SDK entry.\n' > "$d/sdk/rust/CHANGELOG.md"

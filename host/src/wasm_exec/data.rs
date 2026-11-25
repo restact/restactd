@@ -1436,6 +1436,10 @@ impl ExecCtx {
         };
         let want = if limit == 0 { usize::MAX } else { limit + 1 };
         let batch = if limit == 0 { 0 } else { want.saturating_mul(2).max(64) };
+        // A store whose ordered scan reads the whole prefix per call spends the same reads on any batch, so
+        // one call asks for every row the scan cap can still use (+1 to see the cap row) instead of
+        // repeating that scan per ACL batch (ADR-0077).
+        let one_ordered_batch = limit > 0 && order_by.is_some() && self.store.ordered_query_scans_prefix();
         let mut out: Vec<crate::store::QueryObject> = Vec::new();
         let mut cur = cursor;
         let mut scanned = 0usize;
@@ -1452,7 +1456,7 @@ impl ExecCtx {
                 order_by: order_by.map(str::to_string),
                 descending,
                 predicate: None, // applied below on READABLE attrs (ACL-safe)
-                limit: batch,
+                limit: if one_ordered_batch { max_scan.saturating_sub(scanned).saturating_add(1) } else { batch },
                 cursor: cur.clone(),
                 deadline,
             };
@@ -1497,8 +1501,13 @@ impl ExecCtx {
             if rows.is_empty() {
                 break 'fetch;
             }
-            for row in &rows {
+            for (row_index, row) in rows.iter().enumerate() {
                 wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                // The ancestor memo ends where the batched path's batches end, so the read cap stops a page at
+                // the same row on every backend.
+                if one_ordered_batch && row_index > 0 && row_index % batch == 0 {
+                    ancestor_memo_clear();
+                }
                 // restact#458: every row the store hands back spends the scan cap and
                 // advances the resume point, addressable or not (a prefix scan over
                 // host-reserved rows must not walk them for free).
@@ -5367,6 +5376,7 @@ mod tests {
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         }
     }
@@ -6987,6 +6997,232 @@ mod tests {
             "page 2 (resumed) read attrs {page2_reads} times — expected O(window) \
              (~1 batch, <= 80), not O(collection) (500 rows); the ACL loop is re-scanning"
         );
+    }
+
+    // ---- property-ordered pages over a broad prefix with sparse readable rows ----
+
+    const SPARSE_ROWS: usize = 2_000;
+    /// The ACL loop's per-call store batch for the limits these tests use: `max(2*(limit+1), 64)`.
+    const SPARSE_BATCH: usize = 64;
+
+    /// `SPARSE_ROWS` rows under `sp/` ordered by the undeclared public property `k` (distinct values, not
+    /// in path order). Every 100th row is `hit`. With `acl_sparse` only the hit rows are readable to bob
+    /// (the rest carry an owner-only `$policy`); otherwise every row is readable and the sparseness comes
+    /// from a predicate. Returns the hit rows' paths in ascending `k` order.
+    fn seed_sparse(exec: &WasmtimeExecutor, acl_sparse: bool) -> Vec<String> {
+        let open = policy_json(false, &["public"], &["owner"], &["owner"]);
+        let closed = policy_json(false, &["owner"], &["owner"], &["owner"]);
+        let mut hits: Vec<(String, String)> = Vec::new();
+        for i in 0..SPARSE_ROWS {
+            let k = format!("{:04}", (i * 7) % SPARSE_ROWS);
+            let path = format!("sp/{i:04}");
+            let hit = i % 100 == 0;
+            let policy = if acl_sparse && !hit { &closed } else { &open };
+            seed(
+                exec,
+                &path,
+                "alice",
+                &[("k", &k), ("slot", if hit { "hit" } else { "miss" }), ("$policy", policy)],
+            );
+            if hit {
+                hits.push((k, path));
+            }
+        }
+        hits.sort();
+        hits.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Walk every page of one ordered query, asserting each page's counted store reads stay within one pass
+    /// over the prefix plus two ACL batches. The ACL loop re-asks the store per batch, so a store that
+    /// re-scans and re-sorts the whole prefix on every batch spends many passes on one short page.
+    fn walk_sparse_pages(
+        label: &str,
+        exec: &WasmtimeExecutor,
+        reads: &dyn Fn() -> usize,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        expect: &[String],
+    ) {
+        let who = bob();
+        let bound = SPARSE_ROWS + 2 * SPARSE_BATCH;
+        let mut seen: Vec<String> = Vec::new();
+        let mut token: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let before = reads();
+            let (page, next) = exec
+                .ctx
+                .query_objects_capped(
+                    TokenPlane::Listing,
+                    "sp/",
+                    Some("k"),
+                    descending,
+                    predicate,
+                    limit,
+                    token.as_deref(),
+                    &who,
+                    10_000,
+                )
+                .expect("page");
+            let spent = reads() - before;
+            assert!(
+                spent <= bound,
+                "{label}: page {pages} (desc={descending}, limit={limit}) cost {spent} store reads; the bound is \
+                 one pass over the {SPARSE_ROWS}-row prefix plus two {SPARSE_BATCH}-row batches ({bound})"
+            );
+            seen.extend(page.iter().map(|o| o.path.clone()));
+            pages += 1;
+            assert!(pages <= 50, "{label}: pagination does not terminate");
+            match next {
+                Some(t) => {
+                    assert_eq!(page.len(), limit, "{label}: a token comes with a full page when no scan cap is in play");
+                    assert!(seen.len() < expect.len(), "{label}: a token was issued with no readable row left");
+                    token = Some(t);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen, expect, "{label}: the pages concatenate to the full ordered readable result");
+    }
+
+    type SparseCase = (&'static str, Arc<dyn VerbStore>, Box<dyn Fn() -> usize>);
+
+    fn sparse_workload(acl_sparse: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mem = Arc::new(MemStore::new());
+        let fs = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+        let cases: Vec<SparseCase> = vec![
+            ("mem", mem.clone(), Box::new({
+                let m = mem.clone();
+                move || m.read_calls()
+            })),
+            ("fs", fs.clone(), Box::new({
+                let f = fs.clone();
+                move || f.read_calls()
+            })),
+        ];
+        for (name, store, reads) in cases {
+            let exec = exec_on(store);
+            let asc = seed_sparse(&exec, acl_sparse);
+            let desc: Vec<String> = asc.iter().rev().cloned().collect();
+            let pred = if acl_sparse { None } else { Some(("slot", "hit")) };
+            let label = format!("{name} acl_sparse={acl_sparse}");
+            for limit in [10, 3] {
+                walk_sparse_pages(&label, &exec, &*reads, false, pred, limit, &asc);
+                walk_sparse_pages(&label, &exec, &*reads, true, pred, limit, &desc);
+            }
+        }
+    }
+
+    /// A page over rows the caller mostly cannot read costs one prefix pass, not one per ACL batch.
+    #[test]
+    fn property_ordered_page_with_sparse_readable_rows_costs_one_prefix_pass() {
+        sparse_workload(true);
+    }
+
+    /// With the scan cap at 150, every page of a `k`-ordered query ends at the 150th examined row: its
+    /// readable rows are the hits whose `k` falls in that window, and a token follows while rows remain.
+    #[test]
+    fn property_ordered_scan_cap_pages_end_at_the_last_examined_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores: Vec<(&str, Arc<dyn VerbStore>)> = vec![
+            ("mem", Arc::new(MemStore::new())),
+            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
+        ];
+        const CAP: usize = 150;
+        for (name, store) in stores {
+            let exec = exec_on(store);
+            seed_sparse(&exec, true);
+            // k = (i*7)%2000 permutes 0..2000, so a row's rank in k order is its k.
+            let hits: Vec<(usize, String)> =
+                (0..SPARSE_ROWS).step_by(100).map(|i| ((i * 7) % SPARSE_ROWS, format!("sp/{i:04}"))).collect();
+            for descending in [false, true] {
+                let mut token: Option<String> = None;
+                let mut pages = 0usize;
+                loop {
+                    let (page, next) = exec
+                        .ctx
+                        .query_objects_capped(
+                            TokenPlane::Listing, "sp/", Some("k"), descending, None, 10, token.as_deref(), &bob(), CAP,
+                        )
+                        .expect("page");
+                    let (lo, hi) = if descending {
+                        (SPARSE_ROWS.saturating_sub(CAP * (pages + 1)), SPARSE_ROWS - CAP * pages)
+                    } else {
+                        (CAP * pages, (CAP * (pages + 1)).min(SPARSE_ROWS))
+                    };
+                    let mut want: Vec<&(usize, String)> = hits.iter().filter(|(k, _)| *k >= lo && *k < hi).collect();
+                    want.sort();
+                    if descending {
+                        want.reverse();
+                    }
+                    let want: Vec<String> = want.into_iter().map(|(_, p)| p.clone()).collect();
+                    let got: Vec<String> = page.iter().map(|o| o.path.clone()).collect();
+                    assert_eq!(got, want, "{name} desc={descending} page {pages} covers k in [{lo},{hi})");
+                    let rows_remain = if descending { lo > 0 } else { hi < SPARSE_ROWS };
+                    assert_eq!(
+                        next.is_some(),
+                        rows_remain,
+                        "{name} desc={descending} page {pages}: a token while rows remain past the cap"
+                    );
+                    pages += 1;
+                    match next {
+                        Some(t) => token = Some(t),
+                        None => break,
+                    }
+                }
+                assert_eq!(pages, SPARSE_ROWS.div_ceil(CAP), "{name} desc={descending}: one page per {CAP} examined rows");
+            }
+        }
+    }
+
+    /// Rows under one owner-only anchor, read by a caller who may not read them, with an ancestor-read cap
+    /// of 3: the 64-row ACL loop re-reads the two ancestors in its second batch and ends the page at the cap
+    /// with a token. A property-ordered page, which asks the store once, ends at the same row.
+    #[test]
+    fn property_ordered_ancestor_read_cap_ends_the_page_where_path_order_does() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores: Vec<(&str, Arc<dyn VerbStore>)> = vec![
+            ("mem", Arc::new(MemStore::new())),
+            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
+        ];
+        for (name, store) in stores {
+            let exec = exec_on(store);
+            seed(&exec, "t", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+            for i in 0..100 {
+                let k = format!("{:03}", (i * 37) % 100);
+                seed(&exec, &format!("t/s/r{i:03}"), "alice", &[("k", &k)]);
+            }
+            for order in [None, Some("k")] {
+                // 100 rows: a page ends at the 65th (the second batch's first row spends the 3rd read), the
+                // next holds the last 35 and has no token. A memo cleared at any other interval changes the count.
+                let mut token: Option<String> = None;
+                let mut pages = 0usize;
+                loop {
+                    let (page, next) = exec
+                        .ctx
+                        .query_objects_until(
+                            TokenPlane::Query, "t/s/", order, false, None, 10, token.as_deref(), &bob(), 10_000, 3, None,
+                        )
+                        .expect("page");
+                    assert!(page.is_empty(), "{name} order={order:?}: the anchor denies bob");
+                    pages += 1;
+                    assert!(pages <= 10, "{name} order={order:?}: pagination does not terminate");
+                    match next {
+                        Some(t) => token = Some(t),
+                        None => break,
+                    }
+                }
+                assert_eq!(pages, 2, "{name} order={order:?}: the ancestor-read cap ends one page, the rest fits the next");
+            }
+        }
+    }
+
+    /// The same bound when a predicate, not the ACL, makes the page sparse.
+    #[test]
+    fn property_ordered_page_with_a_selective_predicate_costs_one_prefix_pass() {
+        sparse_workload(false);
     }
 
     // ---- request-scoped ancestor reads: one raw read per ancestor per listing ----

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Test stub for cargo-about: serves recorded JSON and keeps the config it was handed.
+set -u
+: "${NOTICES_FIXTURES:?}" "${NOTICES_STUB_OUT:?}" "${NOTICES_STUB_ROOT:?}" "${NOTICES_STUB_REG:?}"
+if [ "${1:-}" = --version ] || [ "${1:-}" = -V ]; then echo "cargo-about ${NOTICES_STUB_ABOUT_VERSION:-0.9.3}"; exit 0; fi
+printf 'about %s\n' "$*" >> "$NOTICES_STUB_OUT/calls.log"
+[ "${1:-}" = generate ] || { echo "cargo-about stub: unsupported command ${1:-}" >&2; exit 2; }
+shift
+mp="" feat="" nodef="" cfg="" out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m|--manifest-path) mp="$2"; shift ;;
+    -c|--config) cfg="$2"; shift ;;
+    -o|--output-file) out="$2"; shift ;;
+    --features) feat="$2"; shift ;;
+    --no-default-features) nodef=1 ;;
+  esac
+  shift
+done
+[ -n "$cfg" ] && [ -f "$cfg" ] && cp "$cfg" "$NOTICES_STUB_OUT/cfg-$(wc -l < "$NOTICES_STUB_OUT/calls.log" | tr -d ' ').toml"
+key="$(basename "$(dirname "$mp")")"
+[ -n "$feat" ] && key="$key.features"
+[ -n "$nodef" ] && key="$key.nodefault"
+f="$NOTICES_FIXTURES/about/$key.json"
+[ -f "$f" ] || f="$NOTICES_FIXTURES/about/default.json"
+body="$(sed -e "s#@ROOT@#$NOTICES_STUB_ROOT#g" -e "s#@REG@#$NOTICES_STUB_REG#g" "$f")"
+if [ -n "$out" ]; then printf '%s\n' "$body" > "$out"; else printf '%s\n' "$body"; fi

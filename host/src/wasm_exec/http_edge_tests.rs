@@ -143,6 +143,7 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         },
     );

@@ -522,11 +522,11 @@ pub(crate) enum GateDecision {
 /// creation's path and creator. The root is exempt from the object-binding ownership gate
 /// (there is no object to own), so without this check any authenticated principal
 /// could plant one and capture every read and write on the host. Whenever auth is
-/// configured, in every binding mode, only the operator (the `RESTACT_ADMIN_RESET`
-/// matcher, never a path-scoped sub-token) may create or replace a verb there; with no
-/// operator configured nobody may. An anonymous-open host (no auth) is unchanged:
+/// configured, in every binding mode, only an operator subject (a `sub:` entry of
+/// `RESTACT_ADMIN_RESET`, never a path-scoped sub-token) may create or replace a verb there;
+/// with none configured nobody may. An anonymous-open host (no auth) is unchanged:
 /// every caller is the same anonymous principal, so there is no one to protect.
-/// The detail names the reason without revealing the operator matcher.
+/// The detail names the reason without revealing the operator list.
 pub(crate) fn root_scope_gate(state: &AppState, principal: &Principal, delegated: bool, route: &str) -> Option<GateDecision> {
     root_scope_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, delegated, route)
 }
@@ -541,14 +541,44 @@ fn is_root_scope(route: &str) -> bool {
     crate::registry::concrete_ancestor(route).is_none()
 }
 
-/// The operator: the `RESTACT_ADMIN_RESET` matcher, never a path-scoped sub-token and
+/// The root-scope operator subjects: the `sub:<id>` entries of the `RESTACT_ADMIN_RESET` list,
+/// never the reserved `anonymous` or an empty id. Host-wide authority is held only by a subject named in
+/// configuration, so a role, group, scope, claim or `public` entry (which admit
+/// `/admin/reset` and nothing else) cannot confer it.
+pub(crate) fn root_scope_operator_subjects(reset: &[Subject]) -> impl Iterator<Item = &str> {
+    reset.iter().filter_map(|s| match s {
+        Subject::Sub(id) if !id.is_empty() && id != "anonymous" => Some(id.as_str()),
+        _ => None,
+    })
+}
+
+/// The boot line that says how many root-scope operators the reset list yields, or `None` on
+/// a host with no authentication, where the rule does not apply. Counts only, never subjects.
+pub(crate) fn root_scope_operator_line(reset: &[Subject], auth_configured: bool) -> Option<String> {
+    if !auth_configured {
+        return None;
+    }
+    let operators = root_scope_operator_subjects(reset).count();
+    let other = crate::policy::render_subjects(reset).len() - operators;
+    let note = match other {
+        0 => String::new(),
+        1 => "; 1 other entry admits /admin/reset only".to_string(),
+        n => format!("; {n} other entries admit /admin/reset only"),
+    };
+    Some(format!("root-scope operators: {operators} (the sub: entries of RESTACT_ADMIN_RESET){note}"))
+}
+
+/// The operator: a named root-scope operator subject, never a path-scoped sub-token and
 /// never a DELEGATED request (restact#285, ADR-0109 D7): a delegated principal carries
 /// the grant subject's identity, but host administration is not delegable, so a grant
-/// whose subject matches the operator matcher confers no operator privilege on its actor.
+/// whose subject is the operator confers no operator privilege on its actor.
 fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: bool) -> bool {
     !delegated
         && principal.sub_scope.is_none()
-        && operator.is_some_and(|subs| subs.iter().any(|s| s.matches(principal, "")))
+        && principal
+            .subject
+            .as_deref()
+            .is_some_and(|me| operator.is_some_and(|subs| root_scope_operator_subjects(subs).any(|id| id == me)))
 }
 
 /// restact#279 review C1: a route's object path must be canonical. The registry
@@ -604,10 +634,9 @@ fn root_scope_decision(
     Some(GateDecision::Reject { status: StatusCode::FORBIDDEN, code: "forbidden", detail })
 }
 
-/// restact#279 review N1 (root vector): a declared data property's ACL is
-/// resolved registry-wide, so declaring one on ANY verb at root scope would
-/// reshape every object's reads and writes. On an auth-on host only the operator
-/// may declare properties there.
+/// A declared data property's ACL is resolved registry-wide, so declaring one on ANY
+/// verb at root scope would reshape every object's reads and writes. On an auth-on
+/// host only a root-scope operator subject may declare properties there.
 fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool, route: &str) -> Option<GateDecision> {
     if !state.auth_configured()
         || !is_root_scope(route)
@@ -1509,6 +1538,13 @@ async fn upload_module_inner(
         // the existing policy verbatim rather than the fresh default this closure
         // was built with).
         let mut opts = opts;
+        // The root-scope refusal depends on the route and the credential alone, so it comes
+        // before every check that reads the stored verb.
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, deleg.is_some(), &verb)
+        {
+            return Err(GateOrDeploy::Gate { status, code, detail });
+        }
         // ADR-0060 D1: a route already registered at this EXACT key (uploaded or a
         // native default) is a REPLACEMENT — the same operation `PUT :verb/code`
         // performs through a different interface — and must satisfy that
@@ -1618,11 +1654,6 @@ async fn upload_module_inner(
                     opts.policy.execute = vec![s.clone()];
                 }
             }
-        }
-        if let Some(GateDecision::Reject { status, code, detail }) =
-            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, deleg.is_some(), &verb)
-        {
-            return Err(GateOrDeploy::Gate { status, code, detail });
         }
         let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
             GateDecision::Reject { status, code, detail } => {
@@ -2366,10 +2397,19 @@ fn property_op_locked(
     // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a
     // root deploy: operator-only on an auth host. Decided before the existence
     // lookup so a not-yet-deployed root verb is refused, not 404. DELETE and
-    // policy/props writes are not code introduction and stay as they were.
+    // policy writes are not code introduction and stay as they were.
     if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
         if let Some(GateDecision::Reject { status, code, detail }) =
             root_scope_gate(state, principal, deleg.is_some(), route)
+        {
+            return problem(status, code, detail, route);
+        }
+    }
+    // Declaring data properties at root scope reshapes every object's reads and writes, so
+    // it is refused the same way, before the existence lookup.
+    if matches!((prop, method), ("props", &Method::PUT)) {
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_props_decision(state, principal, deleg.is_some(), route)
         {
             return problem(status, code, detail, route);
         }
@@ -2422,14 +2462,6 @@ fn property_op_locked(
             | ("props", &Method::PUT)
             | ("rollback", &Method::POST)
     );
-    // restact#279 review N1 (root vector): declaring data properties at root scope.
-    if matches!((prop, method), ("props", &Method::PUT)) {
-        if let Some(GateDecision::Reject { status, code, detail }) =
-            root_props_decision(state, principal, deleg.is_some(), route)
-        {
-            return problem(status, code, detail, route);
-        }
-    }
     // restact#279 review I1: on an auth-on host the operator may remove ANY verb
     // at root scope (a planted accessor, hook or other) -- removal introduces no
     // code, and it is the only clean-up. Such a delete skips the verb's own
@@ -2841,7 +2873,7 @@ fn property_op_locked(
             }
         }
         // Declared data properties (ADR-0020). GET returns the declarations; PUT
-        // replaces them with a JSON array (or { "dataProperties": [...] }).
+        // replaces them with a { "dataProperties": [...] } object (a bare array is refused).
         ("props", &Method::GET) => {
             if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
@@ -3339,22 +3371,23 @@ const MAX_DECLARED_PROPS: usize = 256;
 /// #1204: a `default`'s size after normalization, measured as `store::value_size` (as toward `MAX_OBJECT_BYTES`).
 const MAX_PROP_DEFAULT_BYTES: usize = 64 * 1024;
 
-/// Parse the body of a `PUT …/props`: a JSON array of data-property
-/// declarations, or an object `{ "dataProperties": [...] }`.
+/// Parse the body of a `PUT …/props`: a JSON object whose only member is `dataProperties`, the
+/// array of declarations (the Objects draft's wire shape). A bare array is refused, not read.
 pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
     let v: serde_json::Value =
         crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
     // #1206: an unknown member is refused, never silently dropped (`scop`, an `acl` action `manage`).
     // Checked on the raw JSON; the record structs stay lenient so stored records still load.
     let esc = |k: &str| k.chars().flat_map(char::escape_default).take(64).collect::<String>();
-    let arr = match v.get("dataProperties") {
-        Some(a) => {
-            if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| *k != "dataProperties")) {
-                return Err(format!("unknown member '{}'; the object form has only dataProperties", esc(k)));
-            }
-            a.clone()
-        }
-        None => v,
+    const SHAPE: &str = "the body is an object {\"dataProperties\": [declarations]}";
+    let obj = v.as_object().ok_or_else(|| format!("invalid props body: {SHAPE}"))?;
+    if let Some(k) = obj.keys().find(|k| *k != "dataProperties") {
+        return Err(format!("unknown member '{}'; {SHAPE}", esc(k)));
+    }
+    let arr = match obj.get("dataProperties") {
+        Some(a) if a.is_array() => a.clone(),
+        Some(_) => return Err(format!("dataProperties must be an array of declarations; {SHAPE}")),
+        None => return Err(format!("missing dataProperties; {SHAPE}")),
     };
     for d in arr.as_array().into_iter().flatten().filter_map(|d| d.as_object()) {
         let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -3537,8 +3570,8 @@ mod parse_props_tests {
     #[test]
     fn a_dollar_prefixed_name_is_refused() {
         for body in [
-            &br#"[{"name":"$owner"}]"#[..],
-            &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+            &br#"{"dataProperties":[{"name":"$owner"}]}"#[..],
+            &br#"{"dataProperties":[{"name":"ok"},{"name":"$policy","final":true}]}"#[..],
             &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
         ] {
             let err = parse_props_body(body).expect_err(&String::from_utf8_lossy(body));
@@ -3546,9 +3579,33 @@ mod parse_props_tests {
         }
     }
 
+    /// The body is a JSON object whose only member is `dataProperties`, an array of declarations;
+    /// a bare array, any other member, a missing or non-array `dataProperties` is refused.
+    #[test]
+    fn only_the_object_form_is_accepted() {
+        for body in [
+            &br#"[{"name":"x"}]"#[..],
+            &br#"[]"#[..],
+            &br#"{}"#[..],
+            &br#"{"dataProperties":[],"extra":1}"#[..],
+            &br#"{"properties":[{"name":"x"}]}"#[..],
+            &br#"{"dataProperties":{"name":"x"}}"#[..],
+            &br#"{"dataProperties":null}"#[..],
+            &br#"{"dataProperties":"x"}"#[..],
+            &br#"null"#[..],
+            &br#"{"dataProperties":[{"scope":"shared"}]}"#[..],
+            &br#"{"dataProperties":[{}]}"#[..],
+            &br#"{"dataProperties":[{"name":"ok"},"x"]}"#[..],
+        ] {
+            assert!(parse_props_body(body).is_err(), "{}", String::from_utf8_lossy(body));
+        }
+        assert_eq!(parse_props_body(br#"{"dataProperties":[]}"#).expect("empty list").len(), 0);
+        assert_eq!(parse_props_body(br#"{"dataProperties":[{"name":"x"}]}"#).expect("one").len(), 1);
+    }
+
     #[test]
     fn ordinary_names_still_parse() {
-        let got = parse_props_body(br#"[{"name":"count","scope":"shared"},{"name":"a$b"}]"#).expect("parse");
+        let got = parse_props_body(br#"{"dataProperties":[{"name":"count","scope":"shared"},{"name":"a$b"}]}"#).expect("parse");
         assert_eq!(got.len(), 2);
     }
 }
@@ -3724,6 +3781,40 @@ mod root_scope_predicate_tests {
         }
         assert!(!is_operator(Some(&op), &plain, true));
         assert!(is_operator(Some(&op), &plain, false));
+    }
+
+    /// An empty or `anonymous` id is no operator even when a list is built without the boot
+    /// parser (an embedder, a test).
+    #[test]
+    fn an_empty_or_anonymous_sub_id_names_no_operator() {
+        let list = vec![Subject::Sub(String::new()), Subject::Sub("anonymous".into()), Subject::Sub("ops".into())];
+        assert_eq!(root_scope_operator_subjects(&list).collect::<Vec<_>>(), ["ops"]);
+        let only_empty = vec![Subject::Sub(String::new())];
+        assert_eq!(root_scope_operator_subjects(&only_empty).count(), 0);
+        assert!(!is_operator(Some(&only_empty), &principal("", None), false));
+        assert!(!is_operator(Some(&only_empty), &principal("ops", None), false));
+    }
+
+    /// The boot line counts the `sub:` entries (never `sub:anonymous`), notes the rest, names no
+    /// subject, and is absent on a host with no authentication.
+    #[test]
+    fn the_boot_line_counts_operators_only_where_authentication_applies() {
+        let list = |toks: &[&str]| crate::policy::parse_subjects(&toks.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        let line = root_scope_operator_line(&list(&["sub:ops", "sub:anonymous", "role:admin", "public"]), true).expect("line");
+        assert_eq!(
+            line,
+            "root-scope operators: 1 (the sub: entries of RESTACT_ADMIN_RESET); 3 other entries admit /admin/reset only"
+        );
+        assert!(!line.contains("sub:ops") && !line.contains("role:admin"), "{line}");
+        assert_eq!(
+            root_scope_operator_line(&list(&["sub:a", "sub:b"]), true).as_deref(),
+            Some("root-scope operators: 2 (the sub: entries of RESTACT_ADMIN_RESET)")
+        );
+        assert_eq!(
+            root_scope_operator_line(&list(&["role:admin"]), true).as_deref(),
+            Some("root-scope operators: 0 (the sub: entries of RESTACT_ADMIN_RESET); 1 other entry admits /admin/reset only")
+        );
+        assert_eq!(root_scope_operator_line(&list(&["sub:ops"]), false), None);
     }
 }
 
