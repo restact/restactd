@@ -174,6 +174,8 @@ impl BootVerb {
             input_schema,
             output_schema,
             source_sha256,
+            // Derived by the host at the write, like `imports`.
+            component: _,
             data_properties,
             runs_as_owner,
             invoker_grant,

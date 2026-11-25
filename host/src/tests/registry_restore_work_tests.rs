@@ -51,6 +51,7 @@ fn record(route: &str, sha: &str) -> DeploymentRecord {
         input_schema: None,
         output_schema: None,
         source_sha256: None,
+        component: false,
         data_properties: vec![],
         runs_as_owner: false,
         invoker_grant: false,

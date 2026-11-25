@@ -41,7 +41,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_CONFORMANCE_TOKEN` | *(unset)* | The bearer the runner itself uses for SETUP (fixture deploys, prop declarations). Required once the target host has auth configured — anonymous deploys are `401` and setup aborts. Without it, `OPT/ASYNC-01..03` SKIP when the server declines `Prefer: respond-async` for the anonymous principal. |
 | `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects (the delegation checks need them to be literally `alice` and `bob`), enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | *(unset)* | Comma-separated feature tokens (`a,b`). A named feature the server does not advertise FAILS instead of SKIPping. |
-| `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks. |
+| `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks and the root-scope replace check (which skips unless its subject is a `sub:` entry of the server's `RESTACT_ADMIN_RESET`). |
 | `RESTACT_TOKEN_GROUPS` | *(unset)* | A bearer whose subject is `gina` with a `groups` claim containing `builders`, enabling the group, delegation and subscription checks. |
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | *(unset)* | Alice with `aud: ["restact-delegated"]`, validly signed; `CORE/RESERVED-DELEG-AUD-01` expects `401` from a server that does not advertise `delegated-tokens`. |

@@ -139,7 +139,7 @@ Choose process isolation when untrusted tenants share the host. The [process-iso
 
 Details of process isolation:
 
-- The worker re-opens the same store as the parent, so composition, shared budgets and capability attenuation all behave as they do in-process. The parent debits quota and fuel and kills a worker that passes `RESTACT_WORKER_TIMEOUT_MS` (default 30000).
+- The worker re-opens the same store as the parent, so composition, shared budgets and capability attenuation all behave as they do in-process. The parent debits quota and fuel and kills a worker that passes `RESTACT_WORKER_TIMEOUT_MS` (default 30000), except that a worker writing a granted batch of object writes gets up to 10 s more, so the batch is not cut off partway.
 - The host caches compiled components on disk, and serves them to workers, so nothing recompiles on every request. The cache lives in `RESTACT_COMPILE_CACHE_DIR` (default under `$XDG_CACHE_HOME/restactd` or `$HOME/.cache/restactd`), each entry is authenticated with an HMAC before loading, and `RESTACT_COMPILE_CACHE_MAX_BYTES` (default 2 GiB) caps it while the host runs, least recently used first, keeping the runners. In a container, mount a volume there or accept a cold cache after each restart. See [Isolation](../configuration.md#isolation).
 - Workers write diagnostics to stderr only; the parent captures the response from stdout.
 
