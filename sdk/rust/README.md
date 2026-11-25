@@ -7,7 +7,7 @@ that exports the component entry point.
 
 ```toml
 [dependencies]
-restact-sdk = "0.1"
+restact-sdk = "0.1.0-rc.1"
 
 [lib]
 crate-type = ["cdylib"]

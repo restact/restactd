@@ -56,7 +56,7 @@ implements a `Verb` trait, and calls one macro — no hand-managed `bindings` mo
 
 ```toml
 [dependencies]
-restact-sdk = { path = "…/sdk/rust" }       # add features = ["compose"] to compose other verbs
+restact-sdk = "0.1.0-rc.1"       # add features = ["compose"] to compose other verbs
 [lib]
 crate-type = ["cdylib"]
 ```
@@ -108,8 +108,8 @@ from the binary's real imports, not any guest claim), so it is never a silent es
 verb crates lean to keep the manifest minimal.
 
 The crate is **self-contained**: it vendors the WIT under `sdk/rust/wit/` (kept in sync with
-the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the repo layout. Until the
-crate is on crates.io, depend on it by path from a checkout, as shown above.
+the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the repo layout. It is published on crates.io as
+`restact-sdk`.
 
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
 [`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature), plus

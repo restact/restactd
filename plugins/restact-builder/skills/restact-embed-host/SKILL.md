@@ -31,11 +31,11 @@ substrate for *user-programmable products*.
 
 ## Setup
 
-`restactd` and `restact-sdk` are **not on crates.io** — depend on the repo:
+`restactd` is on crates.io:
 
 ```toml
 [dependencies]
-restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
+restactd = "0.1.0-rc.1"
 ```
 
 Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,

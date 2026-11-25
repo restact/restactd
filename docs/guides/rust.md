@@ -6,7 +6,6 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 
 ## Prerequisites
 
-- A checkout of the restactd repository: the SDK is not published to crates.io, so a verb depends on it by path.
 - Rust 1.88 or newer with the `wasm32-wasip2` target: `rustup target add wasm32-wasip2`. The repository's [Install](../start/install.md) page covers the pinned toolchain.
 - A running restactd (`localhost:8080` below).
 
@@ -22,7 +21,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    edition = "2021"
 
    [dependencies]
-   restact-sdk = { path = "/path/to/restactd/sdk/rust" }
+   restact-sdk = "0.1.0-rc.1"
 
    [lib]
    crate-type = ["cdylib"]
@@ -122,7 +121,7 @@ Enable the `object` feature and bind the verb to an object route:
 
 ```toml
 [dependencies]
-restact-sdk = { path = "/path/to/restactd/sdk/rust", features = ["object"] }
+restact-sdk = { version = "0.1.0-rc.1", features = ["object"] }
 ```
 
 <!-- verb-crate: object -->

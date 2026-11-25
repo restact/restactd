@@ -318,8 +318,7 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 
 restactd is also a Rust library. Your own server adds native verbs and routes with
 `HostBuilder::register_native_verb` and `register_route`, calls `restactd::run(builder)`, and keeps
-the stock host's environment variables except `RESTACT_BUILTIN_SITE` and `RESTACT_DEMO_NATIVE`. The crate is not on crates.io (`publish = false`), so depend on it by
-git or path. See [Building applications](docs/building-applications.md).
+the stock host's environment variables except `RESTACT_BUILTIN_SITE` and `RESTACT_DEMO_NATIVE`. Depend on the crate from crates.io (`restactd = "0.1.0-rc.1"`). See [Building applications](docs/building-applications.md).
 
 ## Conformance
 

@@ -37,7 +37,7 @@ The host is a Rust library, `restactd`, as well as the stock `restactd` binary. 
 ```toml
 # Cargo.toml of your platform crate
 [dependencies]
-restactd = { path = "../restactd/host" }   # or a git dep; the crate is not on crates.io
+restactd = "0.1.0-rc.1"
 ```
 
 ```rust
