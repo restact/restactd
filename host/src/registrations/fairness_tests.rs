@@ -148,7 +148,7 @@ impl Fx {
             outcome: Default::default(),
         };
         self.st.regs.store.put_registration(&rec).expect("persist");
-        self.st.regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
+        self.st.regs.test_insert(rec.clone());
         rec.id
     }
 
@@ -450,7 +450,7 @@ async fn a_firing_queued_for_a_deleted_registration_does_not_run() {
     let held = fx.probe.clone();
     wait_until("the blocker holds alice's slot", 3, move || held.inflight.load(Ordering::SeqCst) == 1).await;
     // DELETE as the handler does it: store row and live entry.
-    st.regs.live.write().unwrap().remove(&victim);
+    st.regs.test_remove(&victim);
     st.regs.store.delete_registration(&victim).expect("delete");
     fx.probe.gate_open.store(true, Ordering::SeqCst);
     driver.await.unwrap();
@@ -471,7 +471,7 @@ async fn a_schedule_that_outlasts_several_sweeps_catches_up_once() {
     for now in [1_010, 1_020, 1_030] {
         assert_eq!(fx.sweep_at(now).await.unwrap(), 0, "sweep at {now} claimed a schedule that is still firing");
     }
-    assert_eq!(fx.st.regs.live.read().unwrap()[&id].last_fired_unix, 1_000, "a skipped sweep spent the claim");
+    assert_eq!(fx.st.regs.snapshot()[&id].last_fired_unix, 1_000, "a skipped sweep spent the claim");
     fx.st.regs.firings_idle().await;
     assert_eq!(fx.probe.runs_of("alice").len(), 1);
     assert_eq!(fx.sweep_at(1_040).await.unwrap(), 1, "the schedule did not catch up once the firing ended");
@@ -500,7 +500,7 @@ async fn a_full_queue_skips_before_the_claim_is_spent() {
     assert_eq!(fx.deliver(topic, 67).await.unwrap(), 0);
     assert!(fx.st.regs.sub_last_fired.lock().unwrap().is_empty(), "a skipped delivery recorded a min-gap");
     assert_eq!(fx.sweep_at(1_000).await.unwrap(), 0, "a schedule was queued past the cap");
-    assert_eq!(fx.st.regs.live.read().unwrap()[&sched].last_fired_unix, 0, "a skipped schedule spent its claim");
+    assert_eq!(fx.st.regs.snapshot()[&sched].last_fired_unix, 0, "a skipped schedule spent its claim");
     fx.probe.gate_open.store(true, Ordering::SeqCst);
     fx.st.regs.firings_idle().await;
     assert_eq!(fx.sweep_at(1_000).await.unwrap(), 1, "the skipped schedule did not stay due");

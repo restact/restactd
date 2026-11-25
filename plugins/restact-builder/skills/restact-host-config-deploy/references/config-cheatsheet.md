@@ -59,7 +59,7 @@ tokens `401`).
 | `RESTACT_COMPILE_CACHE_MAX_BYTES` | `2147483648` | Runtime size cap; least recently used entries go first, the runners stay. |
 | `RESTACT_LOADED_COMPONENTS_MAX_BYTES` | `536870912` | Bound on compiled components kept loaded in memory; dropped by fair share, oldest first, and reload from the compile cache, the script runners are pinned. Whole bytes, at least `134217728`, else boot refuses. |
 | `RESTACT_COMPILE_MAX_MEMORY_MB` | `1024` | Memory ceiling (not enforced on macOS) for one component compile (a child process; over it = `400 invalid-component`). Integer 128-65536; bad value = fatal boot. |
-| `RESTACT_COMPILE_CPU_SECONDS` | `30` | CPU limit for one compile (over it = `400 invalid-component`). Integer 1-600; bad value = fatal boot. |
+| `RESTACT_COMPILE_CPU_SECONDS` | `30` | CPU limit for one compile (over it = `400 invalid-component`); the JS and Python runners compile under it at boot, and one over it (or over the wall-clock limit, `2n+1` s) leaves its tier off with a boot line naming this variable. Integer 1-600; bad value = fatal boot. |
 | `RESTACT_COMPILE_CONCURRENCY` | `1` | Compile children at once. Deploys queue per principal: over eight waiting = `429`, no slot in time = `503` + `Retry-After`. The boot logs a `compile ceiling:` line. Integer 1-64; bad value = fatal boot. Under `RESTACT_ISOLATION=process` the pool is the host's alone; workers never compile. |
 | `RESTACT_COMPILE_ALLOW_UNENFORCED` | off | Boot though the boot probe finds the compile memory ceiling unenforced (loud warning). Never covers a fingerprint mismatch or no probe answer. 1/true/on/yes or 0/false/off/no. |
 
@@ -100,6 +100,7 @@ tokens `401`).
 | `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` | half of the budget, at least `12582912` | Under authentication only: the part of the budget that requests without a verified identity may hold. A full share → `429` `quota` + `Retry-After: 1`, nothing done. `off`/`0` removes it. Anything else refuses boot. |
 | `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` | `268435456` (256 MiB) | Per-node budget for response bodies over 64 KiB held until the client has read them. A `GET`/`OPTIONS` that does not fit → `503` `unavailable` + `Retry-After: 1`; a write waits for room (a `504` past the request deadline). Small bodies, `HEAD` and `304` are never charged. An event replay is charged at subscribe. Minimum `12582912`; `off`/`0` removes it. Anything else refuses boot. |
 | `RESTACT_MAX_BLOCKING_READS` | `64` | Per-node limit on concurrent blocking store reads: the `/v1` listing, `?meta`, `:verb` property reads, discovery, `/openapi.json`, an SSE subscribe's reads (a host topic too) and each live event's gate read on an open stream (it waits for a permit, never `503`), a webhook delivery's reads before its signature check, schedule/subscription list and item reads, a schedule or subscription create's reads, a subscription delivery's gate (waits, never refused) and the `/mcp` list tools. A read waits up to 1 s for a permit, then `503` `unavailable` + `Retry-After: 1`. `off`/zeros removes it. Anything else refuses boot. |
+| *(no variable)* claim limiter | `RESTACT_PG_POOL_SIZE`, else `16` | Separate from the read limit: bounds the store calls of an `Idempotency-Key` claim, of every `respond-async` start (keyed or not) and of a verified webhook delivery's replay claim, plus the releases outside a run. A request waits 1 s in total for its caller's slot and a permit per store step, then `503` `unavailable` + `Retry-After: 1`. One caller may start a quarter of the size at once (at least 1): past it a request waits 1 s for the caller's own earlier ones, then `429` `quota` + `Retry-After: 1`. A release is never refused. A test that fires many keyed or `respond-async` calls from one caller needs this in mind. |
 | `RESTACT_MAX_BLOCKING_READS_ANONYMOUS` | half of the limit, at least `1` | Under authentication only: the part of the limit anonymous callers may hold. A full share → `429` `quota` + `Retry-After: 1` at once. `off`/zeros removes it. Anything else refuses boot, even when the limit is `off`. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
 | `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` | `64` | Per-principal share of that cap (a quarter, min 1), covering invocations and object reads and writes; over it `429` `quota`. `0`/`off` disables. |
@@ -122,7 +123,7 @@ tokens `401`).
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max SSE stream lifetime; client reconnects with `Last-Event-ID`. |
 | `RESTACT_DISABLE_SCHEDULES` | *(on)* | Kill the schedule timer (registration → `501`). |
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Registration floor for `intervalSeconds`. |
-| `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` | `32` each | Per-tenant live-registration caps; past one, `429` `quota`. |
+| `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` | `32` each | Per-tenant live-registration caps, shared by nodes on one PostgreSQL database; past one, `429` `quota`. |
 | `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` | `4` | Schedule/subscription creates and deletes one authenticated caller may have running at once; past it, `429` `quota` + `Retry-After: 1`. `0`/`off` disables. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Min gap between two firings of one subscription. |
 | `RESTACT_LIFECYCLE_HOOKS` | on | `off`/`0`/`false` makes deployed onCreate/onChange/onDelete hooks inert. A JSON or binary PUT fires onCreate (new) or onChange (existing). |
@@ -166,7 +167,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). |
+| `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). Only its `sub:` entries are root-scope operators. |
 | `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. `restactd audit ancestry` (read-only, no lock, runs beside a live server) lists the claimed ancestors, changed same-level pattern pairs and orphan definitions a store holds (run it with the server's environment and working directory: claims and orphans are in scope only when the guard is on there, and the host's own bootstrap state shows as `host-bootstrap` and is not counted); the remedy is `POST /admin/reown`, or `restactd reown` when the server is stopped. |
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. `restactd checkpoint` calls it when a server runs, sending to one IP-literal `RESTACT_BIND` address (bearer on stdin: `restactd token mint ... \| restactd checkpoint --token-stdin`). |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot has the data directory's shape, `store/` plus `webhook-replay.log`; `restactd restore --from <snapshot>` restores one into a stopped host). |
@@ -225,7 +226,7 @@ Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster t
       verbs — do not override it with `implicit`, which does not gate verb definition on object ownership. With it set,
       every **collection root** a `{id}` route binds to (`ws` for `ws/{id}:…`) is created,
       credentialed, *before* users can reach the host — roots are first-writer-owns.
-- [ ] A verb at the service root (`:name`, or a leading wildcard `{id}:name`) is deployable only by the operator (`RESTACT_ADMIN_RESET`) when auth is on; everyone else binds verbs to objects they own.
+- [ ] A verb at the service root (`:name`, or a leading wildcard `{id}:name`) is deployable only by a `sub:` operator of `RESTACT_ADMIN_RESET` (a role, group, scope, claim or `public` entry never qualifies) when auth is on; everyone else binds verbs to objects they own.
 - [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
 - [ ] `RESTACT_ISOLATION=process`.
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set, plus `RESTACT_QUOTA_WINDOW_SECS` on a

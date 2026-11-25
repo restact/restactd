@@ -563,6 +563,10 @@ fn map_blob_write_err(e: sqlx::Error) -> io::Error {
 /// per-object locks use the one-bigint form, a different key space.
 const PATH_LOCK_CLASS: i32 = 0x0722;
 
+/// The first key of the advisory lock that serializes one owner's creates of one registration kind across
+/// nodes (`create_registration`); apart from `PATH_LOCK_CLASS` and the operations lock class in `shared.rs`.
+const REG_CREATE_LOCK_CLASS: i32 = 0x7265_6763;
+
 /// The bounded blob read: `$1` the sha, `$2` the max. `octet_length` reads the value's header without detoasting
 /// it, and `CASE` leaves an over-max row's bytes on the server, so the row's size is known and its bytes never leave.
 pub(crate) const BLOB_BOUNDED_SQL: &str = "SELECT octet_length(bytes)::bigint, \
@@ -685,6 +689,74 @@ fn warn_count_drift() {
         target: crate::telemetry::facade::TARGET_STORE_PG,
         "warning: an owner's object count was already at zero when a row was removed; the tally has drifted and a recount repairs it"
     );
+}
+
+/// A registration's columns, shared by the rewrite and the create so the two cannot drift.
+struct RegRow {
+    id: String,
+    kind: String,
+    record: serde_json::Value,
+    interval: Option<i64>,
+    last_fired: i64,
+}
+
+impl RegRow {
+    fn new(rec: &RegistrationRecord) -> io::Result<Self> {
+        let mut record = serde_json::to_value(rec).map_err(to_io)?;
+        // The outcome lives in its own columns (migration 0012), written only by
+        // `record_registration_outcome`; the jsonb never carries it, so rewriting a record can
+        // neither stale nor reset it.
+        if let Some(m) = record.as_object_mut() {
+            m.remove("outcome");
+        }
+        Ok(Self {
+            id: rec.id.clone(),
+            kind: rec.kind.clone(),
+            record,
+            // Denormalized for the schedule single-fire claim; widened to i64 (unix seconds / intervals
+            // are small positive values).
+            interval: rec.interval_seconds.map(|i| i as i64),
+            last_fired: rec.last_fired_unix as i64,
+        })
+    }
+
+    /// Insert the row and, for a subscription, its cursor at the log head in the same transaction, so
+    /// nothing published earlier is ever delivered. `upsert` rewrites an existing id (and keeps its
+    /// cursor where it is); a create is a plain insert, so an id collision is an error, never an overwrite.
+    async fn insert(&self, tx: &mut sqlx::PgConnection, upsert: bool) -> io::Result<()> {
+        let sql = if upsert {
+            "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (id) DO UPDATE SET \
+               record = EXCLUDED.record, kind = EXCLUDED.kind, \
+               interval_seconds = EXCLUDED.interval_seconds, \
+               last_fired_unix = EXCLUDED.last_fired_unix"
+        } else {
+            "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) \
+             VALUES ($1, $2, $3, $4, $5)"
+        };
+        sqlx::query(sql)
+            .bind(&self.id)
+            .bind(&self.record)
+            .bind(&self.kind)
+            .bind(self.interval)
+            .bind(self.last_fired)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+        if self.kind == "subscription" {
+            sqlx::query(concat!(
+                "INSERT INTO subscription_cursors (sub_id, seq) SELECT $1, ",
+                log_head_sql!(),
+                " ON CONFLICT (sub_id) DO NOTHING"
+            ))
+            .bind(&self.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+        }
+        Ok(())
+    }
 }
 
 impl Store for PgStore {
@@ -1338,54 +1410,46 @@ impl Store for PgStore {
 
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
         let pool = self.backend.pool();
-        let id = rec.id.clone();
-        let kind = rec.kind.clone();
-        // Denormalized for the schedule single-fire claim; widened to i64 (unix
-        // seconds / intervals are small positive values).
-        let interval = rec.interval_seconds.map(|i| i as i64);
-        let last_fired = rec.last_fired_unix as i64;
-        let mut record = serde_json::to_value(rec).map_err(to_io)?;
-        // The outcome lives in its own columns (migration 0012), written only by
-        // `record_registration_outcome`; the jsonb never carries it, so rewriting a record can
-        // neither stale nor reset it.
-        if let Some(m) = record.as_object_mut() {
-            m.remove("outcome");
-        }
+        let row = RegRow::new(rec)?;
         self.backend.block(async move {
-            // A subscription's cursor starts at the log head in the same transaction as the registration, so
-            // nothing published earlier is ever delivered; a rewrite keeps the cursor where it is.
             let mut tx = pool.begin().await.map_err(to_io)?;
-            sqlx::query(
-                "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (id) DO UPDATE SET \
-                   record = EXCLUDED.record, kind = EXCLUDED.kind, \
-                   interval_seconds = EXCLUDED.interval_seconds, \
-                   last_fired_unix = EXCLUDED.last_fired_unix",
-            )
-            .bind(&id)
-            .bind(&record)
-            .bind(&kind)
-            .bind(interval)
-            .bind(last_fired)
-            .execute(&mut *tx)
-            .await
-            .map_err(to_io)?;
-            if kind == "subscription" {
-                sqlx::query(
-                    concat!(
-                        "INSERT INTO subscription_cursors (sub_id, seq) SELECT $1, ",
-                        log_head_sql!(),
-                        " ON CONFLICT (sub_id) DO NOTHING"
-                    ),
-                )
-                .bind(&id)
+            row.insert(&mut tx, true).await?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn create_registration(&self, rec: &RegistrationRecord, cap: usize) -> io::Result<bool> {
+        let pool = self.backend.pool();
+        let row = RegRow::new(rec)?;
+        let (kind, owner) = (rec.kind.clone(), rec.owner.clone());
+        let cap = i64::try_from(cap).unwrap_or(i64::MAX);
+        self.backend.block(async move {
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            // One owner's creates of one kind run one at a time across nodes: the lock is taken before the
+            // count, so the count sees every earlier create. Without it, READ COMMITTED creators racing at
+            // the cap would each count the same rows and all insert. A hash collision only makes two
+            // unrelated creates wait for each other. Kinds are fixed words, so `kind:owner` is unambiguous.
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || ':' || $3))")
+                .bind(REG_CREATE_LOCK_CLASS)
+                .bind(&kind)
+                .bind(&owner)
                 .execute(&mut *tx)
                 .await
                 .map_err(to_io)?;
+            let held: i64 = sqlx::query_scalar("SELECT count(*) FROM registrations WHERE owner = $1 AND kind = $2")
+                .bind(&owner)
+                .bind(&kind)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            if held >= cap {
+                tx.rollback().await.map_err(to_io)?;
+                return Ok(false);
             }
+            row.insert(&mut tx, false).await?;
             tx.commit().await.map_err(to_io)?;
-            Ok(())
+            Ok(true)
         })
     }
 

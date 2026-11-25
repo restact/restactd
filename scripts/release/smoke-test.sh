@@ -2,7 +2,7 @@
 # T6 contract test for scripts/release/smoke.sh (red until it exists): argument handling and failure
 # propagation against a fake extracted-tarball whose bin/restactd is a stub. The real smoke against a
 # real build is the implementer's local R1 gate. Contract:
-#   smoke.sh <restactd tarball> --flavour slim|full [<conformance tarball>]
+#   smoke.sh <restactd tarball> --flavour slim|full [--client <restact tarball>] [<conformance tarball>]
 #   exit 2 on a usage error (no args, unknown flavour, missing tarball); non-zero on any failed check;
 #   extracts to a temp prefix, runs bin/restactd from a cwd that is neither the repo nor the prefix, with
 #   Portable to macOS: no GNU-only flags, no hard sha256sum dependency (shasum -a 256 fallback).
@@ -146,6 +146,13 @@ import os, sys, http.server, socketserver
 if len(sys.argv) > 1 and sys.argv[1] == "--version":
     print("restactd 0.1.0 commit=abc123f target=x86_64-unknown-linux-gnu profile=release features=none js-runner=$jsh py-runner=$pyh"); sys.exit(0)
 e = os.environ
+if len(sys.argv) > 2 and sys.argv[1:3] == ["token", "mint"]:
+    with open("$tmp/serve.jwt", "a") as f:
+        f.write("mint secret=%s\n" % ("set" if e.get("RESTACT_JWT_SECRET") else "unset"))
+    print("fake.token." + sys.argv[sys.argv.index("--sub") + 1]); sys.exit(0)
+if e.get("RESTACT_JWT_SECRET"):
+    with open("$tmp/serve.jwt", "a") as f:
+        f.write("boot secret=set\n")
 with open("$tmp/serve.boots", "a") as f:
     f.write("iso=%s conf=%s\n" % (e.get("RESTACT_ISOLATION", "-"), e.get("RESTACT_WORKER_CONFINEMENT", "-")))
 if e.get("RESTACT_DATABASE_URL"):
@@ -179,5 +186,98 @@ iso_row "darwin shim" off "$tmp/shim"
 iso_row "linux, explicit best-effort" best-effort "" RESTACT_WORKER_CONFINEMENT=best-effort
 iso_row "darwin shim, explicit required" required "$tmp/shim" RESTACT_WORKER_CONFINEMENT=required
 iso_row "darwin shim, explicit empty" off "$tmp/shim" RESTACT_WORKER_CONFINEMENT=
+
+serve_t="$tmp/serve.tar.gz"
+
+# --client: the restact archive. A missing file and an archive of another version are usage errors; with a stub
+# restact the smoke must drive every published command (the log is the intercept) from the neutral cwd, aimed at its own port.
+[ "$(rc "$t" --flavour slim --client "$tmp/missing-client.tar.gz")" = 2 ] && ok "a missing --client tarball exits 2" || bad "a missing --client tarball must exit 2"
+[ "$(rc "$t" --flavour slim --client)" = 2 ] && ok "--client without a value exits 2" || bad "--client without a value must exit 2"
+mkclient() { # name version [reported version] -> tarball path; a restact stub that logs argv, cwd, RESTACT_URL and RESTACT_MCP_HOST_URL
+  local n="$1" rep="${3:-$2}" top="restact-v$2-x86_64-unknown-linux-gnu"
+  mkdir -p "$tmp/$n/$top/bin"
+  cat >"$tmp/$n/$top/bin/restact" <<S
+#!/bin/sh
+{ echo "argv=\$*"; echo "cwd=\$PWD"; echo "url=\${RESTACT_URL:-}"; echo "mcpurl=\${RESTACT_MCP_HOST_URL:-}"; } >>"$tmp/$n.log"
+case "\$1" in --version) echo "restact $rep commit=abc123f target=x86_64-unknown-linux-gnu profile=release features=cli,mcp"; exit 0 ;; esac
+echo "stub: no host" >&2; exit 1
+S
+  chmod 0755 "$tmp/$n/$top/bin/restact"
+  tar -czf "$tmp/$n.tar.gz" -C "$tmp/$n" "$top"; echo "$tmp/$n.tar.gz"
+}
+tcw="$(mkclient wrongclient 9.9.9)"
+[ "$(rc "$t" --flavour slim --client "$tcw")" = 2 ] && ok "a restact archive of another version exits 2" || bad "a restact archive of another version must exit 2"
+tcl="$(mkclient goodclient 0.1.0)"
+rm -f "$tmp/serve.jwt"
+rc "$serve_t" --flavour slim --commit abc123f --client "$tcl" >/dev/null
+# The caller walkthrough boots one authenticated host and mints both tokens from the archive's restactd under the same secret;
+# every other boot stays unauthenticated. The log is a separate file so the iso_row boot rows keep matching exactly.
+[ "$(grep -c '^boot secret=set$' "$tmp/serve.jwt" 2>/dev/null || true)" = 1 ] && ok "exactly one client boot carries RESTACT_JWT_SECRET" || bad "want one boot with RESTACT_JWT_SECRET: $(tr '\n' ' ' <"$tmp/serve.jwt" 2>/dev/null)"
+[ "$(grep -c '^mint secret=set$' "$tmp/serve.jwt" 2>/dev/null || true)" = 2 ] && [ "$(grep -c '^mint secret=unset$' "$tmp/serve.jwt" 2>/dev/null || true)" = 0 ] \
+  && ok "restactd token mint ran twice, each with the secret" || bad "want two token mints under RESTACT_JWT_SECRET: $(tr '\n' ' ' <"$tmp/serve.jwt" 2>/dev/null)"
+for want in 'argv=--version' 'argv=deploy hello.js --verb greeter:hello --kind function' 'argv=call greeter:hello --query input=Ada' \
+            "argv=deploy visit.js --verb pages/{id}:visit --kind action" 'argv=call pages/home:visit' 'argv=get pages/home' \
+            'argv=discover' 'argv=discover --raw' 'argv=call greeter:spin' 'argv=ls objects' 'argv=deploy bump.js --verb counters/{id}:bump --kind action' 'argv=mcp' 'argv=get counters/a' \
+            'argv=deploy summary.js --verb library:summary --kind function --exec public --deny compose --deny event' 'argv=call library:summary' \
+            'argv=get library/book/2' 'argv=ls objects --prefix library/book/' 'argv=put library/book/3 --content-type application/json' 'argv=get library:summary/meta'; do
+  grep -qxF -- "$want" "$tmp/goodclient.log" 2>/dev/null && ok "the smoke ran restact: $want" || bad "the smoke never ran restact: $want"
+done
+grep -qxF "url=http://127.0.0.1:$RESTACT_TEST_PORT" "$tmp/goodclient.log" 2>/dev/null && ok "restact is aimed at the smoke's host through RESTACT_URL" || bad "RESTACT_URL is not http://127.0.0.1:$RESTACT_TEST_PORT: $(grep '^url=' "$tmp/goodclient.log" 2>/dev/null | sort -u | tr '\n' ' ')"
+grep -qxF "mcpurl=http://127.0.0.1:$RESTACT_TEST_PORT" "$tmp/goodclient.log" 2>/dev/null && ok "the bridge is aimed at the smoke's host through RESTACT_MCP_HOST_URL" || bad "RESTACT_MCP_HOST_URL is not http://127.0.0.1:$RESTACT_TEST_PORT"
+bad_ccwd="$(grep '^cwd=' "$tmp/goodclient.log" 2>/dev/null | grep -E "restact(/|$)|restact-v0.1.0|restactd-v0.1.0|/goodclient|/serve" || true)"
+[ -z "$bad_ccwd" ] && ok "restact runs from an unrelated cwd" || bad "restact ran from the repo or a prefix: $bad_ccwd"
+grep -q '^FAIL - restact call greeter:hello prints Hello, Ada!' "$tmp/out" && ok "the failure names the restact call cell" || bad "no 'FAIL - restact call greeter:hello' line: $(grep '^FAIL' "$tmp/out" | head -3)"
+tcb="$(mkclient badtokenclient 0.1.0 9.9.9)"
+rc "$serve_t" --flavour slim --commit abc123f --client "$tcb" >/dev/null
+grep -q '^FAIL - restact --version token' "$tmp/out" && ok "a restact that reports another version token fails the --version cell" || bad "no 'FAIL - restact --version token' line: $(grep '^FAIL' "$tmp/out" | head -3)"
+rc "$serve_t" --flavour slim --commit abc123f >/dev/null
+grep -Eq '^(ok  |FAIL) +- restact ' "$tmp/out" && bad "a run without --client mentions restact: $(grep -E "^(ok  |FAIL) +- restact " "$tmp/out" | head -2)" || ok "a run without --client skips every client cell"
+tcv="$(mkclient devclient 0.1.0-dev)"
+[ "$(rc "$serve_t" --flavour slim --client "$tcv")" = 2 ] && ok "a -dev restact archive beside a 0.1.0 restactd exits 2" || bad "mismatched client and server versions must exit 2"
+
+# The walkthrough page and the smoke run the same function, seed bodies and commands and print the same lines; a drift in
+# either is a red row here. drift PAGE [SMOKE]: 0 when PAGE's summary.js equals SMOKE's, and every seed body, answer, printed
+# line (restact errors, deployed, ls rows, /policy) and command on PAGE is also in SMOKE (default: smoke.sh).
+drift() {
+  python3 -I - "$1" "${2:-$SMOKE}" <<'PY'
+import re, sys
+page, smoke = (open(a).read() for a in sys.argv[1:3])
+smoke = smoke.replace("\\$", "$")
+a = re.search(r"cat > summary\.js <<'EOF'\n(.*?)\nEOF\n", page, re.S)
+b = re.search(r"summary\.js\" <<'JS'\n(.*?)\nJS\n", smoke, re.S)
+if not a or not b or a.group(1) != b.group(1):
+    sys.exit(1)
+answers = set(re.findall(r'^\{"books":.*\}$', page, re.M))
+bodies = re.findall(r"^echo '(.*)' \| RESTACT_TOKEN=\$\w+ restact put ", page, re.M)
+cmds = re.findall(r"^(?:RESTACT_TOKEN=\$\w+ )?(restact (?:deploy|call|get|ls) [^|\n]*)$", page, re.M)
+outs = re.findall(r"^(restact: .*|deployed .*|library/book/\d+  \d+|\{\"execute\".*)$", page, re.M)
+need = list(answers) + ["'%s'" % x for x in bodies] + outs
+missing = [x for x in need if x not in smoke] + [c for c in cmds if not re.search(re.escape(c) + r"(?:\)| 2>&1)", smoke)]
+sys.exit(0 if answers and bodies and not missing else 1)
+PY
+}
+page="$here/../../docs/guides/caller-walkthrough.md"
+if [ -f "$page" ]; then
+  drift "$page" && ok "the walkthrough's summary.js and answers match the smoke's" || bad "docs/guides/caller-walkthrough.md and smoke.sh disagree on summary.js, a seed body, a command or an expected line"
+  sed 's/page.objects.map/page.objects.filter(Boolean).map/' "$page" >"$tmp/page-js-drift.md"
+  drift "$tmp/page-js-drift.md" && bad "a changed summary.js on the page is not caught" || ok "a changed summary.js on the page is caught"
+  sed 's/"pages":667/"pages":666/' "$page" >"$tmp/page-answer-drift.md"
+  drift "$tmp/page-answer-drift.md" && bad "a changed expected answer on the page is not caught" || ok "a changed expected answer on the page is caught"
+  # each perturbation is a one-line edit of a copy, on the page side and on the smoke side
+  pd() { sed "$1" "$page" >"$tmp/page-drift.md"; drift "$tmp/page-drift.md" && bad "page drift not caught: $2" || ok "page drift caught: $2"; }
+  sd() { sed "$1" "$SMOKE" >"$tmp/smoke-drift.sh"; drift "$page" "$tmp/smoke-drift.sh" && bad "smoke drift not caught: $2" || ok "smoke drift caught: $2"; }
+  pd 's/"pages":"412"/"pages":"413"/' "a seed body"
+  pd 's/ --deny event//' "the deploy flags"
+  pd 's/no object data at/no data at/' "the 404 line"
+  pd 's/requires its owner$/requires an owner/' "the 403 line"
+  pd 's/^library\/book\/9  4$/library\/book\/9  5/' "an ls row"
+  pd 's/"read":"owner","write"/"read":"public","write"/' "the policy output"
+  pd 's/restact get library:summary\/policy/restact get library:summary\/policyx/' "a command"
+  sd 's/Number(r.properties.pages)/Number(r.properties.pagez)/' "summary.js"
+  sd 's/no object data at/no data at/' "the 404 line"
+  sd 's/"pages":"412"/"pages":"413"/' "a seed body"
+  sd 's/requires its owner"; chk/requires an owner"; chk/' "the 403 line"
+  sd 's/library:summary\/policy)/library:summary\/policyx)/' "the /policy command"
+else bad "docs/guides/caller-walkthrough.md exists"; fi
 
 [ "$fail" = 0 ] && echo "smoke-test: PASS" || { echo "smoke-test: FAIL"; exit 1; }

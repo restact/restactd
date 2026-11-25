@@ -170,7 +170,7 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     needs: classify
     if: ${{ !cancelled() }}
-    timeout-minutes: 10
+    timeout-minutes: 20  # about 8 min on the light runner, plus headroom
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -228,6 +228,8 @@ jobs:
         run: make check-static-gates
       - name: the Makefile deny recipe and the supply-chain job run the same cargo-deny legs
         run: make check-deny-legs
+      - name: the committed third-party notices are complete and consistent (offline)
+        run: make check-notices
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
       - name: the image-pin resolve check and its --list mode (offline self-test)
@@ -296,6 +298,8 @@ jobs:
         run: make otel-tests-test
       - name: QuickJS advisory watch self-test
         run: make quickjs-watch-selftest
+      - name: vendored QuickJS is the pinned crate plus its patch series (+ self-test)
+        run: make check-quickjs-vendor
       # Every scripts/release/*-test.sh but package-check-test.sh: package-test, release-runners-test, crate-metadata-test, build-target-test, ...
       - name: release tooling static tests
         run: make release-static
@@ -337,7 +341,7 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 30  # the weekly wipe makes one PR run fully cold
+    timeout-minutes: 45  # a run on an old rust-cache takes about 30; the weekly wipe makes one PR run fully cold
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -470,9 +474,9 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # ~29 min of black-box suites (serial; ~13 at 3 lanes; plugins-e2e adds about ten seconds when it runs) + ~11 min of
-    # restactd tests, plus headroom.
-    timeout-minutes: 75
+    # About 45 min of black-box suites at 3 lanes and 26 min of restactd tests on a warm cache; a lockfile change
+    # makes the builds cold and adds about 7 min. The rest is headroom.
+    timeout-minutes: 100
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -710,7 +714,7 @@ jobs:
             . -> target
             examples/js-runner -> target
             examples/obj-probe -> target
-            examples/http-probe -> target
+            examples/http-probe-gated -> target
             examples/demo -> target
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
@@ -731,9 +735,9 @@ jobs:
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: cargo-component@0.21.1
-      # The HTTP-frame cells of `pg::events::tests::pg_` in the next step install the http-probe verb.
-      - name: Build http-probe (for the HTTP-frame event tests)
-        run: cd examples/http-probe && cargo component build --release
+      # The HTTP-frame cells of `pg::events::tests::pg_` in the next step install the http-probe-gated verb.
+      - name: Build http-probe-gated (for the HTTP-frame event tests)
+        run: cd examples/http-probe-gated && cargo component build --release
       - name: grants tests against PostgreSQL (--features postgres)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
@@ -752,7 +756,7 @@ jobs:
         # `nul_863_` is the U+0000 refusal tests (restactd#863): every write surface on Mem, Fs and PostgreSQL.
         # `nul_937_` is the read-side U+0000 tests (restactd#937): `filter=`, native/verb `query` and the exchange `subject_token` answer as on Mem and Fs.
         # `pg_sf_` is the store-read-fault tests (restactd#1082): a FaultStore over PgStore, so the deploy gate and the bound snapshot answer 503, not absent.
-        # `pg::shared::tests::pg_` is the shared operations table, e.g. a cancelled op's error shape (restactd#1025).
+        # `pg::shared::tests::pg_` is the shared operations and idempotency tables, e.g. a cancelled op's error shape (restactd#1025).
         # `pg_vcr_` is the two-node create-only / policy-write cells (restactd#204): each node re-reads the route under the cluster verb lock.
         # `the_store_lists_routes` is `Store::deployment_routes` (prefix + verb route listing) on each store (restactd#1167).
         # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
@@ -762,8 +766,11 @@ jobs:
         # `process_exec::tests::pg_` is the isolation republish's database check (stub worker, so the URL is not inherited by a real one).
         # `store_children_` and `shape_cost_` run the parent-scoped children listing and shape's cost cells on PostgreSQL too.
         # `claim_race_tests` is the subscription claim's deletion check under the cursor row lock (SKIPs without the URL).
+        # `pg_reg_cap_` is the per-owner schedule and subscription cap across two PostgreSQL nodes (SKIPs without the URL).
+        # `pg_fr_` is the fenced-record cells and the isolation worker's restore read bound on PostgreSQL (restactd#1769, #1816; each makes its own scratch database).
+        # `pg_rt_` is a keyed idempotency claim waiting on a row lock and a `respond-async` operation create waiting on its owner's advisory lock, while one runtime worker serves unrelated requests.
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_rt_ pg_fr_
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:
@@ -799,7 +806,8 @@ jobs:
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
         # hook_gate_carried: the onDelete hook gate decides on the carried read set (ADR-0159 D4).
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried
+        # reg_snapshot_: the schedule loop and unrelated requests run while a registration create waits on its owner's advisory lock.
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove
@@ -1013,6 +1021,10 @@ jobs:
       # hook (.githooks/pre-commit): it catches a commit made without the hook or past it with
       # --no-verify. Same pinned version as mise.toml, sha256-verified against the release's
       # checksums file; rules in .gitleaks.toml, reviewed fixture findings in .gitleaksignore.
+      # A dependency change that adds a crate or changes a licence expression or licence file must regenerate release/notices
+      # (`make notices`); a version-only bump leaves the committed files byte-identical.
+      - name: third-party notices — licence fingerprint of every shipped graph
+        run: make notices-fingerprint-check
       - name: gitleaks — full history
         env:
           GITLEAKS_VERSION: 8.30.1

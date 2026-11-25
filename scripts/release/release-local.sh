@@ -7,7 +7,8 @@
 # The per-target build is scripts/release/build-target.sh (binaries, the four tarballs, the smoke), the same script the
 # release workflow's build legs run. Then the verify stage runs the scripts the workflow's verify job runs: checksums.sh
 # (the exact asset set, written as checksums.txt; Linux x86_64 only, the one target a local run can complete),
-# check-calibrated-pair.sh --warn (the wasm-runner pair against the calibration), notes.sh (the release notes render) and update-restact-pins.sh --checksums-file, the pins parse (only when all three targets are present, which a local run never has).
+# check-calibrated-pair.sh --warn (the wasm-runner pair against the calibration), the third-party notices (make check-notices first,
+# before anything builds; make notices-verify after packing on Linux, or the graph check on a Mac), notes.sh (the release notes render) and update-restact-pins.sh --checksums-file, the pins parse (only when all three targets are present, which a local run never has).
 #   Linux x86_64:  binaries are built in the pinned manylinux_2_28 container (needs Docker) and every ELF is
 #                  checked against the glibc 2.28 floor. Runners and fixtures come from Docker builds too.
 #   Linux aarch64: binaries are built natively in the aarch64 manylinux_2_28 container (no emulation, no cross build) with the
@@ -35,6 +36,7 @@ case "$os:$arch" in
   *) echo "release-local: unsupported build host $os $arch" >&2; exit 2 ;;
 esac
 bash scripts/release/build-target.sh --check "$T" "$V" || exit $?   # a bad VERSION fails now, not after the runners build
+make check-notices   # stale or missing third-party notices fail now, not after the builds
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"; export SOURCE_DATE_EPOCH
 step() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -61,7 +63,10 @@ export RUNNERS_DIR FIXTURES_DIR OUT
 bash scripts/release/build-target.sh "$T" "$V"
 # ---- the runners tarball (packed once, whatever the targets) ----------------------------------------
 step "runners tarball"
-bash scripts/release/package.sh --product restactd-runners --version "v$V" --out "$OUT" --runners "$RUNNERS_DIR" >/dev/null
+bash scripts/release/package.sh --product restactd-runners --version "v$V" --out "$OUT" --runners "$RUNNERS_DIR" --docs "$ROOT" --notices release/notices >/dev/null
+# The committed notices must be what the generator writes now (Linux has the toolchain; the Mac checks its graph).
+if [ "$os" = Linux ]; then step "third-party notices (regenerate and compare)"; make notices-verify
+else step "third-party notices (graph)"; make notices-graph-check TARGET="$T"; fi
 # ---- verify: the workflow's verify job, through the same scripts --------------------------------------
 step "verify"
 mkdir -p "$OUT/assets"

@@ -8,10 +8,13 @@ summary: >-
 
 Amended by [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md): verb management writes take a cluster-wide lock and re-read the committed row (the control-plane bullet below still describes convergence).
 
+Amended by [ADR-0016](0016-persistence-content-addressed-store.md) (2026-11-21 amendment): the reconcile also re-reads the code of each fenced record.
+
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
 Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the webhook replay guard joins the shared state.
+Amended by [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md) (2026-11-24): the `put_attrs_batch` contract is all or nothing on any error it returns, on every store; atomic across a crash only where the backend says so (PostgreSQL's transaction does, the filesystem store does not).
 
 Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's gap reflects only events after the topic's last deletion (no gap carries `missed` since ADR-0169).
 
@@ -221,7 +224,8 @@ driver heals on its own (sqlx's `try_recv` reports it as `Ok(None)`; `recv` woul
 every `RESTACT_PG_RESYNC_INTERVAL_SECS` (default 60, 1 to 86400; anything else, `0` included, is
 refused at startup, there is no off switch). A tick reads the deployments table once, plus one
 indexed single-row read per in-memory entry the table lacks, plus the code blob of a record whose
-code changed since the node indexed it. It also heals a failed `pg_notify` or a failed
+code changed since the node indexed it or whose entry is fenced because its code could not be read
+(ADR-0016, 2026-11-21 amendment). It also heals a failed `pg_notify` or a failed
 single-route reload.
 
 Rules that make a reconcile safe:

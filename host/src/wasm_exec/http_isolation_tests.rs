@@ -1,7 +1,7 @@
 //! HTTP-shaped verbs under `RESTACT_ISOLATION=process` (ADR-0161 D10, D13): the parent answers what the
 //! worker assembled, re-checks it against its own record, and publishes the worker's events only below 400.
 //!
-//! Every cell runs on both backends over one fixture: `examples/http-probe` stored as a deployment record
+//! Every cell runs on both backends over one fixture: `examples/http-probe-gated` stored as a deployment record
 //! in a filesystem store, so the in-process executor and a real worker process resolve the same record. The
 //! worker is the built `restactd` behind a wrapper script that fixes `RESTACT_CONSISTENCY` (the level a
 //! worker reads from its environment) and can hold the worker before it starts, which is where a redeploy
@@ -13,7 +13,7 @@
 //! `HttpOutcome` from it, never from `WireResponse.status`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::http_probe::probe_bytes;
+use super::http_probe::gated_probe_bytes;
 use super::*;
 use crate::executors::Executor;
 use crate::http_verb::frame::HttpOutcome;
@@ -151,7 +151,7 @@ impl Rig {
             None => store,
         };
         store.page_token_key(&[7u8; 32]).expect("page-token key");
-        let bytes = probe_bytes();
+        let bytes = gated_probe_bytes();
         let sha = crate::store::sha256_hex(&bytes);
         store.put_blob(&sha, &bytes).expect("probe blob");
         let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");

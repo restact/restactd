@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Smoke-test a REAL restactd release tarball (and optionally the conformance tarball), release.md 9.5.
-#   smoke.sh <restactd tarball> --flavour slim|full [--commit HEX] [<conformance tarball>]
+# Smoke-test a REAL restactd release tarball (and optionally the restact and conformance tarballs), release.md 9.5.
+#   smoke.sh <restactd tarball> --flavour slim|full [--commit HEX] [--client <restact tarball>] [<conformance tarball>]
 # Exit 0: every check passed. 1: a check failed. 2: usage error (also a busy port).
 # Extracts to a scratch prefix and runs bin/restactd from a cwd that is neither the repo nor the prefix,
 # bound to 127.0.0.1:$RESTACT_TEST_PORT (default 9351). Checks:
@@ -13,6 +13,10 @@
 #   slim on Linux: ldd lists no libpq or ssl; the conformance tarball passes in-process and under
 #   RESTACT_ISOLATION=process, where RESTACT_WORKER_CONFINEMENT is the caller's value if set, else `off` on macOS (no Landlock)
 #   and the host default (`required`) on Linux (lib/confinement-default.sh).
+#   --client: the restact archive too, on one PATH with restactd as README "Download a release" sets it: its --version token,
+#   then the published commands against a fresh host: the README's hello function, the `pages/{id}:visit` action twice and
+#   `restact get`, `restact discover`, and the agent walkthrough's `restact mcp` bridge over stdio (tools/list, the bound verb's
+#   tool called twice, get_object, invoke_verb). The archives' checksums are checked at publish (the verify stage), not here.
 # A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`; a `X.Y.Z-nightly.D[.N]` one
 # reports X.Y.Z, the crate version it was stamped with.
 # Portable to macOS: bash 3.2, POSIX tools, sha256 through python3, never pkill: only the pids started here are killed.
@@ -20,12 +24,13 @@ set -u
 # Every $0 lookup stays above the first cd: build-target.sh runs this by a relative path.
 . "$(dirname "$0")/../lib/confinement-default.sh" || { echo "smoke: cannot source lib/confinement-default.sh" >&2; exit 2; }
 
-usage() { echo "usage: smoke.sh <restactd tarball> --flavour slim|full [--commit HEX] [<conformance tarball>]" >&2; exit 2; }
-tarball=""; conf=""; flavour=""; want_commit=""
+usage() { echo "usage: smoke.sh <restactd tarball> --flavour slim|full [--commit HEX] [--client <restact tarball>] [<conformance tarball>]" >&2; exit 2; }
+tarball=""; conf=""; flavour=""; want_commit=""; client=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --flavour) [ $# -ge 2 ] || usage; flavour="$2"; shift 2 ;;
     --commit) [ $# -ge 2 ] || usage; want_commit="$2"; shift 2 ;;
+    --client) [ $# -ge 2 ] || usage; client="$2"; shift 2 ;;
     -*) usage ;;
     *) if [ -z "$tarball" ]; then tarball="$1"; elif [ -z "$conf" ]; then conf="$1"; else usage; fi; shift ;;
   esac
@@ -33,6 +38,7 @@ done
 case "$flavour" in slim|full) ;; *) usage ;; esac
 [ -n "$tarball" ] && [ -f "$tarball" ] || { echo "smoke: restactd tarball not found: ${tarball:-(none)}" >&2; exit 2; }
 if [ -n "$conf" ] && [ ! -f "$conf" ]; then echo "smoke: conformance tarball not found: $conf" >&2; exit 2; fi
+if [ -n "$client" ] && [ ! -f "$client" ]; then echo "smoke: restact tarball not found: $client" >&2; exit 2; fi
 command -v curl >/dev/null 2>&1 || { echo "smoke: curl is required" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "smoke: python3 is required" >&2; exit 2; }
 
@@ -75,6 +81,15 @@ case "$flavour:$top" in slim:restactd-full-*|full:restactd-v*) echo "smoke: --fl
 prefix="$ex/$top"
 bin="$prefix/bin/restactd"
 [ -x "$bin" ] || { echo "smoke: $top has no executable bin/restactd" >&2; exit 2; }
+cprefix=""
+if [ -n "$client" ]; then
+  mkdir -p "$work/clx"
+  tar -xzf "$client" -C "$work/clx" || { echo "smoke: cannot extract $client" >&2; exit 2; }
+  ltop="$(ls "$work/clx")"
+  if [ "$ltop" != "restact-v$version-${top#restactd*-v"$version"-}" ]; then echo "smoke: $ltop is not the restact archive matching $top" >&2; exit 2; fi
+  cprefix="$work/clx/$ltop"
+  [ -x "$cprefix/bin/restact" ] || { echo "smoke: $ltop has no executable bin/restact" >&2; exit 2; }
+fi
 cd "$work/cwd" || exit 2
 
 # ---- --version -----------------------------------------------------------------------------------
@@ -193,6 +208,199 @@ kill "$cur" 2>/dev/null; wait "$cur" 2>/dev/null; pids=""
 if [ "$flavour" = slim ] && [ "$(uname -s)" = Linux ] && command -v ldd >/dev/null 2>&1; then
   libs="$(ldd "$bin" 2>&1)"
   ! printf '%s\n' "$libs" | grep -Eqi 'libpq|libssl|libcrypto'; chk $? "ldd lists no libpq or ssl on the slim binary"
+fi
+
+# ---- the restact client archive: the published commands ------------------------------------------
+# The two archives on one PATH, as README "Download a release" sets it, from a cwd outside the repo.
+if [ -n "$client" ]; then
+  cpath="$prefix/bin:$cprefix/bin:$PATH"
+  client_run() { ( cd "$work/cwd" && PATH="$cpath" RESTACT_URL="$BASE" RESTACT_MCP_HOST_URL="$BASE" "$@" ); }
+  is "$(PATH="$cpath" command -v restact)" "$cprefix/bin/restact"; chk $? "restact resolves to the restact archive on the shared PATH"
+  is "$(PATH="$cpath" command -v restactd)" "$bin"; chk $? "restactd resolves to the restactd archive on the shared PATH"
+  cvline="$(client_run restact --version 2>&1)"
+  is "$(printf '%s\n' "$cvline" | awk '{print $2}')" "$want_tok"; chk $? "restact --version token is $want_tok ($cvline)"
+  start_host client "$prefix"
+  if wait_ready; then
+    # The verbs are the ones the README and docs/guides/agent-walkthrough.md print.
+    cat >"$work/cwd/hello.js" <<'JS'
+function invoke(input) {
+  return `Hello, ${input || "world"}!`;
+}
+JS
+    cat >"$work/cwd/visit.js" <<'JS'
+function invoke(input) {
+  const n = (obj.get("visits") ?? 0) + 1;
+  obj.set("visits", n);
+  return { visits: n };
+}
+JS
+    cat >"$work/cwd/bump.js" <<'JS'
+function invoke(input) {
+  const n = (obj.get("n") ?? 0) + 1;
+  obj.set("n", n);
+  return { n };
+}
+JS
+    # README "Deploy and call a verb".
+    is "$(client_run restact deploy hello.js --verb greeter:hello --kind function 2>&1)" "deployed greeter:hello"; chk $? "restact deploy hello.js prints deployed greeter:hello"
+    is "$(client_run restact call greeter:hello --query input=Ada 2>&1)" "Hello, Ada!"; chk $? "restact call greeter:hello prints Hello, Ada!"
+    is "$(client_run restact deploy visit.js --verb 'pages/{id}:visit' --kind action 2>&1)" "deployed pages/{id}:visit"; chk $? "restact deploy visit.js prints deployed pages/{id}:visit"
+    is "$(client_run restact call pages/home:visit 2>&1)" '{"visits":1}'; chk $? "restact call pages/home:visit the first time is {\"visits\":1}"
+    is "$(client_run restact call pages/home:visit 2>&1)" '{"visits":2}'; chk $? "restact call pages/home:visit the second time is {\"visits\":2}"
+    is "$(client_run restact get pages/home 2>&1)" '{"visits":2}'; chk $? "restact get pages/home is {\"visits\":2}"
+    dout="$(client_run restact discover 2>&1)"
+    printf '%s\n' "$dout" | grep -Eq "^url: +$BASE\$" && printf '%s\n' "$dout" | grep -Eq '^languages: .*text/javascript' \
+      && printf '%s\n' "$dout" | grep -Eq '^ +greeter:hello +function' && printf '%s\n' "$dout" | grep -Eq '^ +pages/\{id\}:visit +action'
+    chk $? "restact discover names the host, the languages and both deployed verbs"
+    client_run restact discover --raw 2>&1 | python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if "text/javascript" in d["service"]["acceptedSourceLanguages"] else 1)'
+    chk $? "restact discover --raw is the discovery document"
+    # docs/guides/agent-walkthrough.md: the bridge over stdio.
+    is "$(client_run restact deploy bump.js --verb 'counters/{id}:bump' --kind action 2>&1)" "deployed counters/{id}:bump"; chk $? "restact deploy bump.js prints deployed counters/{id}:bump"
+    # The bridge runs piped requests at once, so the calls that depend on each other go one at a time, under a deadline.
+    cat >"$work/bridge.py" <<'PY'
+import json, re, signal, subprocess, sys
+p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def expired(*_):
+    p.kill()
+    print("deadline\tthe bridge did not answer in 120 s", flush=True)
+    sys.exit(3)
+signal.signal(signal.SIGALRM, expired)
+signal.alarm(120)
+n = [0]
+changed = [0]
+def send(msg):
+    p.stdin.write(json.dumps(msg) + "\n"); p.stdin.flush()
+def rpc(method, params=None):
+    n[0] += 1
+    msg = {"jsonrpc": "2.0", "id": n[0], "method": method}
+    if params is not None:
+        msg["params"] = params
+    send(msg)
+    while True:
+        line = p.stdout.readline()
+        if not line:
+            return {"error": "bridge closed"}
+        r = json.loads(line)
+        if r.get("method") == "notifications/tools/list_changed":
+            changed[0] += 1
+        if r.get("id") == n[0]:
+            return r
+def call(name, args):
+    r = rpc("tools/call", {"name": name, "arguments": args}).get("result", {})
+    if r.get("isError"):
+        return "isError: " + json.dumps(r.get("content"))
+    return json.dumps(r.get("structuredContent"), separators=(",", ":"))
+def tools():
+    return " ".join(sorted(t["name"] for t in rpc("tools/list").get("result", {}).get("tools", []) if t["name"].startswith("counters")))
+def out(label, value):
+    print(label + "\t" + value, flush=True)
+# Walkthrough step 2: the three lines piped in at once, then stdin closes; the bridge must still answer tools/list.
+doc = "\n".join(['{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}',
+                 '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+                 '{"jsonrpc":"2.0","id":2,"method":"tools/list"}']) + "\n"
+r = subprocess.run([sys.argv[1], "mcp"], input=doc, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+out("pipe", " ".join(re.findall(r'"name":"counters[^"]*"', r.stdout)))
+rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "0"}})
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+out("tools", tools())
+out("bump1", call("counters_-id-__bump", {"__path": "counters/a"}))
+out("bump2", call("counters_-id-__bump", {"__path": "counters/a"}))
+out("get_object", call("get_object", {"path": "counters/a"}))
+out("invoke_verb", call("invoke_verb", {"route": "counters/a:bump"}))
+out("cli_get", subprocess.run([sys.argv[1], "get", "counters/a"], stdout=subprocess.PIPE, universal_newlines=True, timeout=60).stdout.strip())
+# Walkthrough step 5: the agent deploys a verb; the tool list changes and the verb answers at once.
+before = changed[0]
+deployed = call("deploy_verb", {"object": "counters/{id}", "verb": "reset", "kind": "action", "language": "text/javascript",
+                                "source": "function invoke(input) { obj.set(\"n\", 0); return { n: 0 }; }"})
+out("deploy_verb", "ok" if not deployed.startswith("isError") else deployed)
+out("tools_after", tools())
+out("list_changed", "yes" if changed[0] > before else "no")
+out("reset", call("invoke_verb", {"route": "counters/a:reset"}))
+p.stdin.close()
+try:
+    p.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    p.kill()
+PY
+    bridge="$(client_run python3 -I "$work/bridge.py" "$cprefix/bin/restact" 2>&1)"
+    bget() { printf '%s\n' "$bridge" | sed -n "s/^$1	//p"; }
+    is "$(bget pipe)" '"name":"counters_-id-__bump"'; chk $? "the walkthrough's piped tools/list prints \"name\":\"counters_-id-__bump\" (got: $(bget pipe))"
+    is "$(bget tools)" "counters_-id-__bump"; chk $? "restact mcp tools/list shows counters_-id-__bump (got: $(bget tools))"
+    is "$(bget bump1)" '{"n":1}'; chk $? "tools/call counters_-id-__bump on counters/a is {\"n\":1}"
+    is "$(bget bump2)" '{"n":2}'; chk $? "the second tools/call is {\"n\":2}"
+    is "$(bget get_object)" '{"n":2}'; chk $? "get_object counters/a is {\"n\":2}"
+    is "$(bget invoke_verb)" '{"n":3}'; chk $? "invoke_verb counters/a:bump is {\"n\":3}"
+    is "$(bget cli_get)" '{"n":3}'; chk $? "restact get counters/a is {\"n\":3} after the bridge calls"
+    is "$(bget deploy_verb)" ok; chk $? "deploy_verb counters/{id}:reset succeeds ($(bget deploy_verb))"
+    is "$(bget tools_after)" "counters_-id-__bump counters_-id-__reset"; chk $? "tools/list gains counters_-id-__reset (got: $(bget tools_after))"
+    is "$(bget list_changed)" yes; chk $? "the bridge sent notifications/tools/list_changed after deploy_verb"
+    is "$(bget reset)" '{"n":0}'; chk $? "invoke_verb counters/a:reset is {\"n\":0}"
+    is "$(client_run restact get counters/a 2>&1)" '{"n":0}'; chk $? "restact get counters/a sees the reset: {\"n\":0}"
+    # README: a verb that never returns is cut off, and the objects listing.
+    echo 'function invoke(input) { while (true) {} }' >"$work/cwd/spin.js"
+    client_run restact deploy spin.js --verb greeter:spin --kind function >/dev/null 2>&1
+    is "$(client_run restact call greeter:spin 2>&1)" "restact: cpu-budget (HTTP 429): CPU budget exhausted"; chk $? "restact call greeter:spin is refused with the cpu-budget text"
+    client_run restact ls objects 2>&1 | grep -q '^pages/home'; chk $? "restact ls objects lists pages/home"
+    if [ "$fails" != 0 ]; then echo "---- bridge output ----"; printf '%s\n' "$bridge" | head -10; fi
+  else
+    bad "the client host did not become ready"; dump_log "$curlog"
+  fi
+  stop_host
+
+  # docs/guides/caller-walkthrough.md: one function, two callers. The first client host stays unauthenticated (the README and the
+  # agent walkthrough deploy anonymously, which an authenticated host refuses); this one checks tokens against a secret.
+  # It runs on the fs store, as every host here does; the page's in-memory server answers the same.
+  secret="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  start_host client-auth "$prefix" RESTACT_JWT_SECRET="$secret"
+  if wait_ready; then
+    grep -q '^auth: HS256 bearer tokens' "$curlog"; chk $? "the authenticated client host logs auth: HS256 bearer tokens"
+    mint() { RESTACT_JWT_SECRET="$secret" client_run restactd token mint "$@"; }
+    ALICE="$(mint --sub alice --role staff)"; BOB="$(mint --sub bob)"
+    distinct=1; if [ -n "$ALICE" ] && [ -n "$BOB" ] && [ "$ALICE" != "$BOB" ]; then distinct=0; fi
+    chk "$distinct" "restactd token mint gives alice and bob distinct tokens"
+    as() { local t="$1"; shift; RESTACT_TOKEN="$t" client_run "$@" 2>&1; }
+    cat >"$work/cwd/summary.js" <<'JS'
+function invoke(input) {
+  const page = obj.query({ prefix: "library/book/" });
+  const titles = page.objects.map(r => r.properties.title);
+  const pages = page.objects.reduce((sum, r) => sum + Number(r.properties.pages), 0);
+  return { books: titles.length, pages, titles };
+}
+JS
+    seed() { printf '%s\n' "$2" | as "$ALICE" restact put "$1" --content-type application/json >/dev/null; }
+    seed library '{"name":"City Library"}'; chk $? "restact put library as alice exits 0"
+    seed library/book/1 '{"title":"Dune","pages":"412","author":"frank-herbert","series":"dune"}'; chk $? "restact put library/book/1 as alice exits 0"
+    seed library/book/2 '{"title":"Dune Messiah","pages":"256","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}'; chk $? "restact put library/book/2 (staff-only) as alice exits 0"
+    seed library/book/3 '{"title":"Children of Dune","pages":"444","author":"frank-herbert","series":"dune","$policy":{"read":["role:staff"]}}'; chk $? "restact put library/book/3 (staff-only) as alice exits 0"
+    seed library/book/9 '{"title":"Foundation","pages":"255","author":"isaac-asimov","series":"foundation"}'; chk $? "restact put library/book/9 as alice exits 0"
+    is "$(as "$ALICE" restact deploy summary.js --verb library:summary --kind function --exec public --deny compose --deny event)" "deployed library:summary"; chk $? "restact deploy summary.js as alice prints deployed library:summary"
+    is "$(as "$ALICE" restact call library:summary)" '{"books":4,"pages":1367,"titles":["Dune","Dune Messiah","Children of Dune","Foundation"]}'; chk $? "restact call library:summary as alice sees all four books"
+    bobs='{"books":2,"pages":667,"titles":["Dune","Foundation"]}'
+    is "$(as "$BOB" restact call library:summary)" "$bobs"; chk $? "restact call library:summary as bob sees the two public books"
+    is "$(client_run restact call library:summary 2>&1)" "$bobs"; chk $? "restact call library:summary with no token is bob's answer"
+    out="$(as "$BOB" restact get library/book/2)"; rcode=$?
+    is "$rcode:$out" "1:restact: not-found (HTTP 404): no object data at /v1/library/book/2"; chk $? "restact get library/book/2 as bob is not-found, exit 1 (got $rcode: $out)"
+    out="$(as "$BOB" restact ls objects --prefix library/book/)"
+    is "$out" "$(printf 'library/book/1  4\nlibrary/book/9  4')"; chk $? "restact ls objects --prefix library/book/ as bob lists only books 1 and 9"
+    out="$(printf '%s\n' '{"$policy":{"read":["role:staff"]}}' | as "$BOB" restact put library/book/1 --content-type application/json)"; rcode=$?
+    is "$rcode:$out" "4:restact: forbidden (HTTP 403): writing '\$policy' on 'library/book/1' requires its owner"; chk $? "restact put of a policy on library/book/1 as bob is refused with requires its owner, exit 4 (got $rcode: $out)"
+    printf '%s\n' '{"$policy":null}' | as "$ALICE" restact put library/book/3 --content-type application/json >/dev/null; chk $? "restact put library/book/3 with a null policy as alice exits 0"
+    is "$(as "$BOB" restact call library:summary)" '{"books":3,"pages":1111,"titles":["Dune","Children of Dune","Foundation"]}'; chk $? "restact call library:summary as bob includes book 3 once its policy is removed"
+    as "$BOB" restact discover --raw | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+v = [x for x in d["verbs"] if x["route"] == "library:summary"][0]["verb"]
+c = v["capabilities"]
+ok = c["interfaces"] == ["rest-act:plugin/host", "rest-act:plugin/object", "rest-act:plugin/identity"] and c["world"] == "plugin-object" and "runsAs" not in v
+sys.exit(0 if ok else 1)'
+    chk $? "restact discover --raw as bob shows library:summary with host, object, identity, world plugin-object and no runsAs"
+    is "$(as "$ALICE" restact get library:summary/policy)" '{"execute":"public","owner":"alice","read":"owner","write":"owner"}'; chk $? "restact get library:summary/policy as alice shows execute public, owner alice"
+    out="$(as "$ALICE" restact get library:summary/meta)"
+    case "$out" in *'"interfaces":["rest-act:plugin/host","rest-act:plugin/object","rest-act:plugin/identity"]'*) true ;; *) false ;; esac; chk $? "restact get library:summary/meta as alice shows the same interfaces"
+  else
+    bad "the authenticated client host did not become ready"; dump_log "$curlog"
+  fi
+  stop_host
 fi
 
 # ---- conformance tarball -------------------------------------------------------------------------

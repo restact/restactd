@@ -106,7 +106,7 @@ fn a_charge_report_on_a_failure_that_is_not_a_refusal_logs_nothing() {
     crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
-    let mut f = CompileFailure { class: Class::Deadline, reason: Some(Refusal::Charge), detail: String::new(), status: None, charge: Some(CEILING + 1) };
+    let mut f = CompileFailure { class: Class::Deadline, reason: Some(Refusal::Charge), detail: String::new(), status: None, charge: Some(CEILING + 1), limit: None };
     log_charge_refusal("deploy", CEILING, || "0".repeat(64), &f);
     f.class = Class::Refused;
     log_charge_refusal("deploy", CEILING, || "0".repeat(64), &f);

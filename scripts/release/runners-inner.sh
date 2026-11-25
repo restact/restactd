@@ -35,7 +35,7 @@ case "${1:-}" in
     [ "$PWD" = /src ] || { echo "runners-inner.sh: build from /src (the fixed path), not $PWD" >&2; exit 2; }
     # The build root and CARGO_HOME (/usr/local/cargo in both rust images) are mapped as scripts/build-js-runner.sh
     # maps them, so these bytes match a local build. The py runner takes neither map.
-    (cd examples/js-runner && CFLAGS_wasm32_wasip2="-ffile-prefix-map=/src=." RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" cargo component build --locked --release --target wasm32-wasip2)
+    (cd examples/js-runner && CFLAGS_wasm32_wasip2="-ffile-prefix-map=/src=." RUSTFLAGS="--remap-path-prefix=/src=. --remap-path-prefix=/usr/local/cargo=/cargo" cargo component build --locked --release --target wasm32-wasip2)
     (cd examples/py-runner && cargo component build --locked --release --target wasm32-wasip2)
     mkdir -p "$out"
     cp examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \

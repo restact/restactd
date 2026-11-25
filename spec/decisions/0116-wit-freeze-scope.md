@@ -2,16 +2,17 @@
 status: accepted
 amends: [23]
 summary: >-
-  The WIT package rest-act:plugin@0.1.0 is not frozen until outside adoption: the first public
-  release of restactd, or earlier if the maintainer declares it. Until then each change needs
-  maintainer approval and a breaking one lands as one coordinated change set. After adoption,
-  additions stay in 0.1.0 behind feature tokens, a breaking change needs a new package version, and
-  world.wit is not edited.
+  The WIT package rest-act:plugin@0.1.0 is not frozen until outside adoption: the first restactd
+  release without an -rc suffix, or earlier if a maintainer declares it. Until then each change needs
+  maintainer approval and a breaking one lands as one change set. After adoption, additions stay in
+  0.1.0 behind feature tokens, a breaking change needs a new package version, and world.wit is not
+  edited.
 ---
 # ADR-0116 — The WIT package freezes at outside adoption
 
 Decided 2026-10-17 (restactd #351).
 Revised 2026-10-23 (restactd #621).
+Revised 2026-11-24 (restactd #1795).
 
 Adoption: not yet. The date goes here when it happens.
 
@@ -177,6 +178,14 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
    other component and script verb call on the host.
 3. The draft's same-version rule and D3 disagree until #627 confirms the rule binds from adoption.
 4. How a host serves two package versions after adoption is not designed.
+
+## Amendment (2026-11-24): a release candidate does not trigger adoption
+
+Chris ruled on restactd #1795 that a public release candidate does not start the freeze. "The first
+public release" in D1 and in the alternatives above means the first tag with no `-rc` suffix. A
+candidate's release notes say the package may still change, every release's notes record the
+protocol revision, the package name, a digest of the `wit/*.wit` files and the conformance version
+(`docs/project/releasing.md`), and the maintainer's earlier-declaration option is unchanged.
 
 ## References
 

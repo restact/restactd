@@ -1,0 +1,3 @@
+fx-demo v0.1.0 (@ROOT@/examples/demo)
+bitflags v2.5.0 (proc-macro)
+bitflags v2.5.0 (proc-macro) (*)

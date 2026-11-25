@@ -379,7 +379,7 @@ agent harness's to keep.
   restact-mcp bridge over HTTP is the alternative.
 - **Embedder custom routes**: the host cannot know what they touch.
 - **Every administrative route** (`/admin/reset`, `/admin/checkpoint`, `/admin/reown`): host administration is
-  not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject matches `RESTACT_ADMIN_RESET`, at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
+  not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject is a root-scope operator (a `sub:` entry of `RESTACT_ADMIN_RESET`; amended 2026-11-24, restact#197, [ADR-0031](0031-object-policy-inheritance-accessors.md)), at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
 
 **Native verbs are not refused.** They are embedder code invoked through the ordinary verb path, so the edge's
 read-only rule refuses their actions. They gain `actor()` like any verb (D11). Under delegation

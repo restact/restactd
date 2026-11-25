@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Mon, 16 Nov 2026 13:12:49 -0600
+Subject: [PATCH] Poll for interrupts in a proxy's ownKeys checks
+
+The checks on what a proxy's ownKeys trap returns are quadratic and ran to the
+end without reaching the handler: the duplicate check compares each key with
+every one before it, and for a non-extensible target each property of the
+target is looked up among all the keys returned. 60,000 keys took 0.4 and 0.9
+seconds, and the cost grows with the square, so a few hundred thousand keys
+(memory allows them) is minutes in one call.
+
+The comparisons are counted in steps of one key, charged 32 to the unit and
+polled once a window of 2,048 has built up, and the key read from the returned
+array and the lookup of a target property count as a few keys each, whether
+the target keeps the property or not. A stop frees the keys read so far
+through the function's existing failure exit. Reflect.ownKeys, Object.keys and
+the like then make a value of each key, about 1,000 fuel for an object's and
+1,700 for a proxy's, so that loop charges them a chunk at a time for every
+object. The invariant check's scan is out of line, because inlined in this
+function its loop compiles to code a tenth slower.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 49 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 26ab13b..787c23f 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8820,6 +8820,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+ #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
++#define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
++#define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
++#define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
++#define JS_POLL_KEYS_LOOKUP_STEPS  32 /* the flags of one target property (about 800 fuel) */
++#define JS_POLL_KEYS_SCAN_SHIFT    3 /* the final pass over the keys: 8 keys a step (about 3 fuel each) */
++#define JS_POLL_NAMES_ITEM_UNITS   2 /* one name made into a value and stored by Object.keys, Reflect.ownKeys and the like (about 1,700 fuel) */
+ #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
+ #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
+ #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
+@@ -41982,6 +41988,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+         goto exception;
+     for(j = i = 0; i < len; i++) {
+         JSAtom atom = atoms[i].atom;
++        /* an object, or a proxy's ownKeys, hands back as many names as it likes, made into values here */
++        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
++            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_NAMES_ITEM_UNITS))
++            goto exception;
+         if (flags & JS_GPN_ENUM_ONLY) {
+             int desc_flags, res;
+ 
+@@ -53848,6 +53858,28 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
+     return -1;
+ }
+ 
++/* the scan of the invariant check, out of line: kept in the big function it compiles to a slower loop */
++static no_inline int find_prop_key_noinline(const JSPropertyEnum *tab, int n, JSAtom atom)
++{
++    int i;
++    for(i = 0; i < n; i++) {
++        if (tab[i].atom == atom)
++            return i;
++    }
++    return -1;
++}
++
++/* The work of ownKeys' checks is counted in steps, one key compared (about 7 fuel) or a fraction of a lookup or an
++   atom made, and charged a window of them at a time. Nonzero means the handler stopped it. */
++static no_inline __exception int js_keys_flush(JSContext *ctx, int *work)
++{
++    int w = *work;
++    *work = w & ((1 << JS_POLL_KEYS_STEP_SHIFT) - 1);
++    return js_poll_interrupts_n(ctx, w >> JS_POLL_KEYS_STEP_SHIFT);
++}
++#define JS_KEYS_POLL(ctx, work, steps) \
++    (((work) += (steps)) >= JS_POLL_KEYS_WINDOW && unlikely(js_keys_flush(ctx, &(work))))
++
+ static int js_proxy_get_own_property_names(JSContext *ctx,
+                                            JSPropertyEnum **ptab,
+                                            uint32_t *plen,
+@@ -53859,6 +53891,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+     JSPropertyEnum *tab, *tab2;
+     JSAtom atom;
+     int res, is_extensible, idx;
++    int work = 0;
+ 
+     s = get_proxy_method(ctx, &method, obj, JS_ATOM_ownKeys);
+     if (!s)
+@@ -53885,6 +53918,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+     if (js_get_length32(ctx, &target_len, prop_array))
+         goto fail;
+     for(i = 0; i < target_len; i++) {
++        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
++            JS_KEYS_POLL(ctx, work, JS_POLL_GENERIC_CHUNK * JS_POLL_KEYS_NEW_KEY_STEPS))
++            goto fail;
+         val = JS_GetPropertyUint32(ctx, prop_array, i);
+         if (JS_IsException(val))
+             goto fail;
+@@ -53926,6 +53962,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+             JS_ThrowTypeError(ctx, "proxy: duplicate property");
+             goto fail;
+         }
++        /* a scan is as long as the keys so far, which memory bounds */
++        if (JS_KEYS_POLL(ctx, work, i))
++            goto fail;
+     }
+ 
+     is_extensible = JS_IsExtensible(ctx, s->target);
+@@ -53946,14 +53985,16 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+             goto fail;
+         }
+         {
+-            int desc_flags;
++            int desc_flags, steps = JS_POLL_KEYS_LOOKUP_STEPS;
+             res = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, JS_VALUE_GET_OBJ(s->target),
+                                     tab2[i].atom);
+             if (res < 0)
+                 goto fail;
+             if (res) {  /* safety, property should be found */
+                 if (!(desc_flags & JS_PROP_CONFIGURABLE) || !is_extensible) {
+-                    idx = find_prop_key(tab, len, tab2[i].atom);
++                    idx = find_prop_key_noinline(tab, len, tab2[i].atom);
++                    /* charged after the scan, which is at most len keys: the heap bounds it */
++                    steps += idx >= 0 ? idx + 1 : len;
+                     if (idx < 0) {
+                         JS_ThrowTypeError(ctx, "proxy: target property must be present in proxy ownKeys");
+                         goto fail;
+@@ -53963,6 +54004,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+                         tab[idx].is_enumerable = true;
+                 }
+             }
++            if (JS_KEYS_POLL(ctx, work, steps))
++                goto fail;
+         }
+     }
+     if (!is_extensible) {
+@@ -53973,6 +54016,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+                 goto fail;
+             }
+         }
++        if (JS_KEYS_POLL(ctx, work, len >> JS_POLL_KEYS_SCAN_SHIFT))
++            goto fail;
+     }
+ 
+     js_free_prop_enum(ctx, tab2, len2);
