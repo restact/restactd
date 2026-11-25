@@ -862,7 +862,7 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
         create_obj(&st, "/v1/lp/1", &alice, json!({"$policy": {"read": ["public"], "write": ["owner"]}})).await;
         deploy_js(&st, "verb=lp/{id}:v&kind=action&exec=public", &mallory, NOOP_JS).await;
         // Control: the F5 API path stays closed, and mallory cannot rewrite alice's policy.
-        let r = call(&st, "PUT", "/v1/lp/{id}:v/props", Some(&mallory), Some(json!([{"name": "$policy"}]))).await;
+        let r = call(&st, "PUT", "/v1/lp/{id}:v/props", Some(&mallory), Some(json!({"dataProperties": [{"name": "$policy"}]}))).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] F5 control: {}", be.name, r.text);
         let r = call(&st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"$policy": {"write": ["public"]}}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] control: {}", be.name, r.text);
@@ -1220,10 +1220,10 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
     if !have_runner() {
         return;
     }
-    let props = json!([
+    let props = json!({"dataProperties": [
         {"name": "sec", "inherit": true, "acl": {"read": ["owner"], "write": ["owner"]}},
         {"name": "pub", "inherit": true, "acl": {"read": ["public"], "write": ["owner"]}},
-    ]);
+    ]});
     for atomic in [false, true] {
         for be in backends() {
             let tag = format!("{} atomic={atomic}", be.name);

@@ -47,7 +47,8 @@ Timestamps must be within 300 s of the host clock. Svix sends `svix-*` names by 
 | bad or missing header, stale time, wrong signature | `403 signature-invalid`, detail ends in the reason |
 | key, binding or owner read unconfirmed | `503 unavailable`, `Retry-After: 1` |
 | replay guard full | `503 unavailable`, no `Retry-After`; the detail names the variable to raise |
-| owner's webhook account spent | `429 quota` |
+| owner's webhook account spent, or its share of the claims this node is starting | `429 quota` |
+| the node's claim capacity full for 1 s | `503 unavailable`, `Retry-After: 1` |
 
 A failed run (error, status 400 or more, or a host refusal) releases the delivery, so a resend runs again. A verb that may have committed when the worker died is kept as accepted.
 

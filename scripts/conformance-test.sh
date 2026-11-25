@@ -128,7 +128,7 @@ conf() {
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,object-data-read,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" RESTACT_TOKEN_DELEGATED_AUD="$DELEG_AUD" \
     RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
@@ -199,7 +199,22 @@ run_against() {
   local label="$1"; shift
   say "Backend: $label"
   start_host "$label" "$@"
-  conf
+  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ] && [ -n "$FIX_COUNTER" ]; then
+    # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
+    # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
+    local out; out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-full.XXXXXX")"
+    conf >"$out" 2>&1
+    sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+    cat "$out"
+    # restactd refuses a repeated single-value field; the check also accepts a combined read, so only this pins the host's 400.
+    if http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out"; then
+      echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS refused 400 (a SKIP means verb-http-handler is not advertised; a combined read means the host stopped refusing a repeated field)"; RC=1
+    fi
+    grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    rm -f "$out"
+  else
+    conf
+  fi
   # The core profile (restact#811): the same host, only the checks whose defining document is the
   # core. Every result line is labelled `core §...`, none names an extension check, and the run
   # passes. Skipped on the coupled-binding legs, which pin RESTACT_CONFORMANCE_ONLY.
@@ -272,13 +287,13 @@ fi
 # require the `object-binding` token so a leg that stops advertising it fails instead of skipping.
 # strict runs in-process and auto-create under process isolation: each mode and each backend once.
 if [ -n "$ALICE" ] && leg objbind; then
-  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM' RESTACT_CONFORMANCE_NO_SETUP=1
+  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM,AUTHZ/ROOT-SCOPE' RESTACT_CONFORMANCE_NO_SETUP=1
   CONF_REQUIRE=object-binding,ancestor-creation-guard HV_REQ=
   run_against "strict binding, in-process executor" \
-    env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
   run_against "auto-create binding, process-isolation worker" \
-    env RESTACT_OBJECT_BINDING=auto-create RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    env RESTACT_OBJECT_BINDING=auto-create RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   rm -rf "$DATA"
   unset RESTACT_CONFORMANCE_ONLY RESTACT_CONFORMANCE_NO_SETUP CONF_REQUIRE HV_REQ
 fi

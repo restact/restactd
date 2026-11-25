@@ -34,7 +34,7 @@ use crate::coordinator::Coordinator;
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::quota::Quotas;
-use crate::registry::{DeployedVerb, Registry, VerbInfo};
+use crate::registry::{CodeFault, DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -393,6 +393,9 @@ pub(crate) struct ExecCtx {
     /// source-language verb doesn't re-read the store every invoke (perf-F1).
     /// Bounded; keyed by `source_sha256`.
     source_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
+    /// An isolation worker's per-invocation verdicts on the code it runs (restactd#1816): its restore skips the
+    /// code reads, so each distinct blob is read once here, on first use. `None` in every other role.
+    code_checks: Option<Arc<Mutex<lifecycle::BlobMemo>>>,
     /// Per-tenant quota ledger. Shared here (not just on `WasmtimeExecutor`) so
     /// server-initiated invocations (lifecycle hooks, ADR-0039) can charge their
     /// registrant's tenant from the engine, where only `&ExecCtx` is in hand.
@@ -620,6 +623,34 @@ impl ExecCtx {
         }
     }
 
+    /// The fault of the code `dv` runs, read on its first use in an isolation worker, whose restore skips the
+    /// read (ADR-0016 amendment). `None` in any other role, for a native entry and for healthy code.
+    fn unchecked_code_fault(&self, route: &str, dv: &DeployedVerb) -> Option<CodeFault> {
+        let memo = self.code_checks.as_ref()?;
+        if dv.native.is_some() {
+            return None;
+        }
+        let held = memo.lock_safe().cached(&dv.sha256);
+        let verdict = held.unwrap_or_else(|| {
+            let read = lifecycle::BlobMemo::read(&*self.store, &dv.sha256);
+            memo.lock_safe().remember(&dv.sha256, read.clone());
+            read
+        });
+        if matches!(verdict, Ok(Some(true))) || (matches!(verdict, Ok(Some(false))) && dv.source_sha256.is_some()) {
+            return None;
+        }
+        let route_esc = crate::egress::escape_field(route);
+        let (fault, warning) = match verdict {
+            Ok(Some(_)) => (CodeFault::Missing, format!("blob {} is not a component for '{route_esc}'", dv.sha256)),
+            Ok(None) => (CodeFault::Missing, format!("blob {} missing for '{route_esc}'", dv.sha256)),
+            Err(e) => (e.code_fault(), format!("blob read failed for '{route_esc}': {e}")),
+        };
+        if self.registry.warn_first(format!("{route}|{}", dv.sha256)) {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "warning: {warning}");
+        }
+        Some(fault)
+    }
+
     /// Fetch a source blob by hash through a bounded in-memory cache (perf-F1).
     /// Source is content-addressed and immutable, so the hash is the cache key and
     /// entries never need invalidation. Bounded so many distinct verbs can't grow
@@ -771,7 +802,13 @@ impl ExecCtx {
             Err(PreError::Other(InvokeError::Internal(detail.to_string())))
         };
         let Some(digest) = digest else { return fail(lead, "the stored component's hash is not a digest") };
-        let answer = match (ch.ask)(sha, &ch.fp) {
+        let mut ask_phase = crate::phase_timing::worker("artifact_ask");
+        let asked = (ch.ask)(sha, &ch.fp);
+        if let Ok(crate::frames::DecodedAnswer::Ok { tail, .. }) = &asked {
+            ask_phase.note(format_args!("bytes={}", tail.len()));
+        }
+        drop(ask_phase);
+        let answer = match asked {
             Ok(a) => a,
             // The production closure exits the worker on a broken exchange, so only a stand-in ask reaches this arm.
             Err(e) => {
@@ -786,9 +823,11 @@ impl ExecCtx {
         match fields.get("outcome").and_then(|o| o.as_str()) {
             Some("entry") => {
                 let admit = |c: &[u8], n: usize| self.census.admit(c, n).map(|_| ());
+                let open_phase = crate::phase_timing::worker("artifact_open");
                 let opened = restact_cwasm::open(&self.engine, &ch.boot_key, &ch.fp, &digest, &tail, admit)
                     .map_err(|e| e.to_string())
                     .and_then(|(c, sealed)| component_charge::Census::decode(&sealed).map(|census| (c, census)));
+                drop(open_phase);
                 let (component, census) = match opened {
                     Ok(x) => x,
                     Err(e) => {
@@ -1892,7 +1931,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // write-back erase every other key on the object (review M-int1). Bail instead.
     // A reload, `put_attrs` or lock failure is logged (stderr; worker-stdout is sacred;
     // conditional on `RESTACT_LOG`, which can silence the `TARGET_WASM` line) and returned
-    // as `Unavailable`, so the call never reports success for a write that did not happen.
+    // as `Unavailable`, so the call never reports success for a write that is not known to be in place.
     let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
         let mut failure: Option<InvokeError> = None;
         let locked = commit_locked(ctx, &[key], &mut || {
@@ -2302,8 +2341,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     claim.map_or(Ok(()), Err)
 }
 
-/// The failure a store fault at commit answers (restact#947): the write did not happen, so the
-/// call must not report success. The one place the status is chosen (`unavailable`, 503).
+/// The failure a store fault at commit answers (restact#947): the call must not report success, whether
+/// the write did not happen or its outcome is unknown. The one place the status is chosen (`unavailable`, 503).
 fn commit_store_failure() -> InvokeError {
     InvokeError::Unavailable("the object store failed while committing the invocation's writes".into())
 }
@@ -2370,9 +2409,9 @@ fn log_ancestry_discard(path: &str) {
 /// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
 /// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
 /// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
-/// transaction, but on FsStore a batch that fails part-way can leave earlier keys written
-/// (no journal; recorded in ADR-0046). Lifecycle reactions fire per changed OBJECT after all
-/// locks are released.
+/// transaction, and FsStore puts the rows back when a write fails (ADR-0184); a crash mid-batch
+/// can still leave part of the set on FsStore (no journal; recorded in ADR-0046). Lifecycle
+/// reactions fire per changed OBJECT after all locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
 fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
@@ -2613,11 +2652,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             staged.push((merged, created, true));
         }
-        // Phase B — commit the WHOLE write set as one unit (ADR-0050 / review C1): on
-        // PostgreSQL this is a single transaction, so the multi-key commit is atomic
-        // (all-or-nothing on a crash) and isolated (a cross-node reader never sees a
-        // torn subset); on FsStore/MemStore it is the prior per-key best-effort. The
-        // keys' write locks are held for the whole body, so no other writer interleaves.
+        // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
+        // puts every row back on any error the call returns, and a cross-node reader never
+        // sees a torn subset. Only PostgreSQL (one transaction) is also atomic across a crash.
+        // The keys' write locks are held for the whole body, so no other writer interleaves.
         let batch: Vec<(String, crate::store::Attrs)> = pending
             .iter()
             .zip(&staged)
@@ -2629,6 +2667,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
         // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
         // nothing was staged (`batch` empty): no span for a commit with no writes.
+        // An isolation worker asks its parent first, so the kill deadline cannot land inside the write within the
+        // cap (ADR-0185); a refusal or a dead channel discards the set, nothing written. A no-op elsewhere.
+        if !batch.is_empty() {
+            if let Err(e) = crate::frames::request_commit() {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: atomic-invocation commit DISCARDED (the parent gave no leave to write: {e})");
+                return Err(commit_fault("write", &std::io::Error::other(e.to_string())));
+            }
+        }
         let batch_start = std::time::Instant::now();
         let _op_span_entered = if !batch.is_empty() {
             let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
@@ -2659,9 +2705,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            // The host can't tell what a faulted batch committed, so the outcome is unknown and an edge keeps its
-            // claim (ADR-0161 D21); only a fault raised before any write is a known failure.
-            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) {
+            // A fault raised before any write, or a batch the store put back whole (ADR-0184), is a known
+            // failure. Any other fault (a rollback that failed, a PostgreSQL commit whose answer was lost)
+            // leaves the outcome unknown, so an edge keeps its claim (ADR-0161 D21).
+            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) && !crate::store::is_batch_rolled_back(&e) {
                 crate::request::mark_unknown_outcome();
             }
             return Err(commit_fault("write", &e));
@@ -5569,6 +5616,23 @@ fn invoke_core_resolved(
         });
     }
 
+    // A fenced record (ADR-0016): its code could not be read at restore, so nothing runs. After the
+    // execute check, so a caller who may not run the verb learns nothing of the store, and on the one path
+    // every invocation takes: a root, a composed call, a lifecycle hook and a schedule or subscription firing.
+    if let Some(fault) = dv.code_fault {
+        if is_root {
+            crate::request::mark_store_fault(route, fault);
+        }
+        return Err(code_fault_error(fault));
+    }
+    // An isolation worker's restore did not read the code, so this is where a missing or damaged blob fences.
+    if let Some(fault) = ctx.unchecked_code_fault(route, &dv) {
+        if is_root {
+            crate::request::mark_store_fault(route, fault);
+        }
+        return Err(code_fault_error(fault));
+    }
+
     // Required features (draft, Deployment profile): after the execute check, so a caller who may
     // not run the verb learns nothing of it, and on this one path every invocation takes: a root,
     // a composed call, a lifecycle hook and a schedule or subscription firing. The host attests the
@@ -6265,6 +6329,9 @@ fn invoke_native(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
+    /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
+    /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
+    restore_fault: std::sync::atomic::AtomicBool,
 }
 
 impl ExecCtx {
@@ -6718,16 +6785,21 @@ impl WasmtimeExecutor {
         // No reconcile may read the store between the registry clear and the wipe: it would
         // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
         // and can, on PostgreSQL only; the next resync heals it.)
-        let (_reconcile, _) = self.ctx.registry.begin_reconcile();
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
         let released = self.ctx.pre_cache.lock_safe().reset();
         drop(released);
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
         self.ctx.source_cache.lock_safe().clear();
-        self.store
-            .wipe_all()
-            .map_err(|e| InvokeError::Trap(format!("store wipe failed: {e}")))?;
+        if let Err(e) = self.store.wipe_all() {
+            // The store may still hold records, and an empty registry applies none of their declarations
+            // (ADR-0016): rebuild what is left while the reconcile guard is held.
+            self.reindex_after_failed_wipe(floor);
+            return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
+        }
+        // The store and the registry are both empty now, so they agree again.
+        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctx.event_bus.reset();
         Ok(())
     }
@@ -6785,6 +6857,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
+        if let Some(e) = self.restore_refusal() {
+            return Err(e);
+        }
         let tenant = entry.map_or_else(|| CostAccount::principal(principal.label()), |e| e.cost_account(principal.label()));
         let (object_path, verb) = split_route(route);
         // `resolve_def_route` (not `resolve`): the DEFINITION path is what the
@@ -6948,8 +7023,13 @@ impl WasmtimeExecutor {
             crate::request::with_request(ctx.clone(), || self.invoke_metered_entered(route, required, principal, input, Some(entry)));
         // with_request clears rather than restores, so the mark the commit set here is carried to the context
         // the worker reports from (ADR-0161 D21).
-        if let (Some(o), true) = (outer, ctx.unknown_outcome()) {
-            o.mark_unknown_outcome();
+        if let Some(o) = outer {
+            if ctx.unknown_outcome() {
+                o.mark_unknown_outcome();
+            }
+            if let Some((route, fault)) = ctx.store_fault() {
+                o.mark_store_fault(&route, fault);
+            }
         }
         let http = ctx.http_response().map(|(status, headers)| crate::process_exec::WireHttp {
             status,
@@ -6967,6 +7047,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
+        if let Some(e) = self.restore_refusal() {
+            return (Err(e), 0, None);
+        }
         let (object_path, verb) = split_route(route);
         let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
             Ok(r) => r,
@@ -8199,6 +8282,9 @@ mod js_tick_env_tests;
 
 #[cfg(test)]
 mod js_heap_cap_tests;
+
+#[cfg(test)]
+mod js_stack_overflow_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;

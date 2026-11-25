@@ -488,6 +488,7 @@ impl WasmtimeExecutor {
             invoker_grant: spec.invoker_grant,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: Some(handler),
         };
         self.ctx.registry.insert(object_path, verb, dv);

@@ -240,6 +240,9 @@ Several of the draft's rules meet the engine as it stands:
     frame traps or exceeds a limit, whose outcome then wins. The detail names the first refused call
     and its rule, for example "response.setHeader('x-foo'): a verb may set only content-disposition,
     cache-control, content-language and location".
+  - *(Amended 2026-11-24, [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md).)* The frame's write set
+    lands whole on every store: the filesystem store rolls a batch back on any error it returns, so only a
+    crash mid-commit, or a rollback that itself fails, can leave part of it.
   - **Compare-and-swap.** `set-at-if` (ADR-0061) commits at the call, so it can't join a commit
     that a later status may discard. In, or beneath, an HTTP frame it fails with
     `unsupported-consistency`, is never compared and writes nothing. Its detail names the HTTP frame,
@@ -564,7 +567,7 @@ Several of the draft's rules meet the engine as it stands:
     - **An unknown outcome is accepted**, and the audit line records `outcome=unknown`. That covers
       a worker killed at the deadline with no decodable response, killed by a signal, exiting with
       unreadable or over-limit stdout, lost to a wait error, or a store fault at its commit. Such a worker may have committed
-      before it died, and on Fs a kill can leave a partial commit. A fault that landed nothing is included on purpose: the host doesn't classify store errors further and fails closed.
+      before it died, and on Fs a kill can leave a partial commit. A fault that landed nothing is included on purpose: the host doesn't classify store errors further and fails closed. *(Amended 2026-11-24, [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md).)* A batch the filesystem store rolled back whole is a known failure, so it is not in this list and the claim is released; a failed rollback is, and stays unknown.
     - An `Idempotency-Key` claim follows the same rules, on every store and under both backends.
   - **Retention.** Under a timestamped scheme, an identity is kept until the signed timestamp plus
     360 seconds: the draft's 300, plus a 60-second margin for clock skew. Under `github` it is kept

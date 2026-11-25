@@ -329,7 +329,7 @@ check_header "GET props carries ETag (ADR-0108 D8)" "etag" "$B/v1/bp:pub/props"
 POL_ETAG="$(curl -gs -o /dev/null -D - "$B/v1/bp:pub/policy" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
 check_code "stale If-Match on PUT policy -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '{"execute":"public"}' "$B/v1/bp:pub/policy"
 check_code "current If-Match on PUT policy -> 204 (ADR-0108 D9)" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $POL_ETAG" --data '{"execute":"public"}' "$B/v1/bp:pub/policy"
-check_code "stale If-Match on PUT props -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '[]' "$B/v1/bp:pub/props"
+check_code "stale If-Match on PUT props -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '{"dataProperties":[]}' "$B/v1/bp:pub/props"
 # A well-formed rollback body (the head's own sha256), so this checks the precondition,
 # not the order in which a host evaluates it against body validation.
 HEAD_SHA="$(curl -gs -o /dev/null -D - "$B/v1/bp:pub/code" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r"')"
@@ -580,7 +580,7 @@ if [ -f "$RUNNER" ] && [ -f site/examples/counter.js ]; then
   Q='&kind=action&lang=text/javascript'
   # shared: one `count` across all {id} instances.
   check_code "deploy dp/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dp/{id}:bump$Q&$WALL"
-  check_code "declare count shared -> 204"  204 -X PUT -H "$JA" -d '[{"name":"count","scope":"shared"}]' "$B/v1/dp/{id}:bump/props"
+  check_code "declare count shared -> 204"  204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"count","scope":"shared"}]}' "$B/v1/dp/{id}:bump/props"
   check_body "shared dp/1 -> count 1"       '"count":1' -X POST "$B/v1/dp/1:bump"
   check_body "shared dp/2 -> count 2 (shared across ids)" '"count":2' -X POST "$B/v1/dp/2:bump"
   # instance (undeclared): independent per id (regression).
@@ -589,7 +589,7 @@ if [ -f "$RUNNER" ] && [ -f site/examples/counter.js ]; then
   check_body "instance dpi/2 -> count 1 (independent)" '"count":1' -X POST "$B/v1/dpi/2:bump"
   # final: a second write to a write-once property -> 409 property-final.
   check_code "deploy dpf/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dpf/{id}:bump$Q&$WALL"
-  check_code "declare count final -> 204"   204 -X PUT -H "$JA" -d '[{"name":"count","final":true}]' "$B/v1/dpf/{id}:bump/props"
+  check_code "declare count final -> 204"   204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"count","final":true}]}' "$B/v1/dpf/{id}:bump/props"
   check_code "final 1st bump -> 200"        200 -X POST "$B/v1/dpf/3:bump"
   check_code "final 2nd bump -> 409"        409 -X POST "$B/v1/dpf/3:bump"
   check_body "final 2nd is property-final"  'property-final' -X POST "$B/v1/dpf/3:bump"
@@ -704,13 +704,14 @@ if [ -f "$RUNNER" ]; then
   # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (504).
   check_code "deploy jb:loop (while(true))"          201 -X POST -H "$JS" --data-binary 'function invoke(i){ while(true){} }' "$M?verb=jb:loop&kind=function&lang=text/javascript"
   check_code_any "js infinite loop bounded -> 504|429" "504|429" --max-time 10 "$B/v1/jb:loop?input=x"
-  # Unbounded recursion is bounded by the stack ceiling and CONTAINED: it fails the
-  # request (a wasm StackOverflow trap -> 507 memory-limit, since QuickJS's own stack check does
-  # not reliably pre-empt the wasm guard in the wasm build; see new_runtime) without
-  # taking down the host. The security property is "bounded + host survives", which
-  # the follow-up liveness check asserts.
+  # Unbounded recursion is the verb's memory limit: the runner keeps its own stack limit, and the overflow
+  # is uncatchable, so a guest try/catch around it catches nothing and answers the same 507. The
+  # follow-up liveness check asserts the host survives.
   check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
   check_code_any "js deep recursion bounded -> 507" "507" --max-time 10 "$B/v1/jr:rec?input=x"
+  check_code "deploy jr:reccatch (recursion inside try/catch)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return "caught"; } }' "$M?verb=jr:reccatch&kind=function&lang=text/javascript&$WALL"
+  check_code_any "js recursion in try/catch is not caught -> 507" "507" --max-time 10 "$B/v1/jr:reccatch?input=x"
+  check_body "js recursion in try/catch is memory-limit" "memory-limit" --max-time 10 "$B/v1/jr:reccatch?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS heap bomb is contained and the host survives it: exhausting the engine's own 24 MiB heap is the
   # verb's memory limit, 507 `memory-limit` (ADR-0171), at the default memory, mem_mb=128 and mem_mb=16.
@@ -950,7 +951,7 @@ check_body "instance isolation (op/2)"      "<none>" -X POST --data-binary 'get 
 check_body "get-at reads another object"    "hello"  -X POST --data-binary 'getat op/1 greeting' "$B/v1/op/2:probe"
 check_body "get-at absent -> <none>"        "<none>" -X POST --data-binary 'getat op/9 greeting' "$B/v1/op/1:probe"
 # Per-property ACL (anonymous is not sub:nobody, so it is denied even as owner).
-check_code "declare ACL/final props -> 204" 204 -X PUT -H "$JA" -d '[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}},{"name":"once","final":true}]' "$B/v1/op/{id}:probe/props"
+check_code "declare ACL/final props -> 204" 204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}},{"name":"once","final":true}]}' "$B/v1/op/{id}:probe/props"
 check_code "write-ACL denied -> 403"        403 -X POST --data-binary 'set locked x' "$B/v1/op/1:probe"
 check_body "write-ACL denied is forbidden"  'forbidden' -X POST --data-binary 'set locked x' "$B/v1/op/1:probe"
 check_body "write secret (public) -> ok"    "ok"     -X POST --data-binary 'set secret hush' "$B/v1/op/1:probe"
@@ -990,7 +991,7 @@ check_body "C2 function->function compose ok"      "<none>" -X GET "$B/v1/ffn:ca
 # Review H-sec1: a shared-scoped property may not be written via the data plane,
 # but a VERB may write it (object::set) and it is visible across instances.
 check_code "deploy sh/{id}:probe"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh/{id}:probe&kind=action&$WALL"
-check_code "declare shared prop glob -> 204" 204 -X PUT -H "$JA" -d '[{"name":"glob","scope":"shared"}]' "$B/v1/sh/{id}:probe/props"
+check_code "declare shared prop glob -> 204" 204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"glob","scope":"shared"}]}' "$B/v1/sh/{id}:probe/props"
 check_code "data-plane PUT shared prop -> 403" 403 -gX PUT -H "$JA" -d '{"glob":"x"}' "$B/v1/sh/1"
 check_body "verb writes shared glob -> ok"   "ok" -gX POST --data-binary 'set glob G' "$B/v1/sh/1:probe"
 check_body "shared visible on other instance" "G" -gX POST --data-binary 'get glob' "$B/v1/sh/2:probe"
@@ -1029,8 +1030,8 @@ check_code "object=allow is accepted"                201 -X POST --data-binary @
 # different verb on the same object (deterministic ACL resolution).
 check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:a&kind=action&$WALL"
 check_code "deploy confl:b"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:b&kind=action&$WALL"
-check_code "declare tag on confl:a -> 204"  204 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:a/props"
-check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:b/props"
+check_code "declare tag on confl:a -> 204"  204 -gX PUT -H "$JA" -d '{"dataProperties":[{"name":"tag"}]}' "$B/v1/confl:a/props"
+check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '{"dataProperties":[{"name":"tag"}]}' "$B/v1/confl:b/props"
 # Review M-sec2: reserved $-prefixed names are not client-writable, EXCEPT the two
 # documented exceptions $policy (ADR-0031) and $owner, which since ADR-0111 may only
 # RESTATE the current owner (ownership is fixed; it can never be assigned).
@@ -1047,8 +1048,8 @@ check_body 'refused mixed PUT changed nothing'        '"k":"v"' -gX GET "$B/v1/a
 check_code 'ordinary + @ null member -> 400'          400 -gX PUT -H "$JA" -d '{"k":null,"@x":null}' "$B/v1/atres/1"
 check_body 'refused null PUT removed nothing'         '"k":"v"' -gX GET "$B/v1/atres/1"
 check_code 'a non-leading @ stays an ordinary name'   201 -gX PUT -H "$JA" -d '{"a@b":"1"}' "$B/v1/atres/2"
-check_code 'declare @x on confl:a -> 400'             400 -gX PUT -H "$JA" -d '[{"name":"@x"}]' "$B/v1/confl:a/props"
-check_code 'declare $x on confl:a -> 400 (control)'   400 -gX PUT -H "$JA" -d '[{"name":"$x"}]' "$B/v1/confl:a/props"
+check_code 'declare @x on confl:a -> 400'             400 -gX PUT -H "$JA" -d '{"dataProperties":[{"name":"@x"}]}' "$B/v1/confl:a/props"
+check_code 'declare $x on confl:a -> 400 (control)'   400 -gX PUT -H "$JA" -d '{"dataProperties":[{"name":"$x"}]}' "$B/v1/confl:a/props"
 # Dedicated object, so a failure here can't lock anonymous out elsewhere.
 check_code 'create xfer/1 (anonymous owns)'        201 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/xfer/1"
 check_code 'data-plane PUT $owner (give-away) -> 403' 403 -gX PUT -H "$JA" -d '{"$owner":"newowner"}' "$B/v1/xfer/1"
@@ -1099,7 +1100,7 @@ check_code "DELETE dg/1 denied -> 403"          403 -X DELETE "$B/v1/dg/1"
 #     object's unset declared properties; it must NOT make a never-created path
 #     readable (existence == has its own stored data, consistent with GET /v1) ----
 check_code "deploy cfg:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action&$WALL"
-check_code "declare inherit props on cfg -> 204" 204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"},{"name":"plain"}]' "$B/v1/cfg:init/props"
+check_code "declare inherit props on cfg -> 204" 204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"},{"name":"plain"}]}' "$B/v1/cfg:init/props"
 check_body "verb sets theme on cfg -> ok"       "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
 check_body "verb sets plain on cfg -> ok"       "ok"   -X POST --data-binary 'set plain P' "$B/v1/cfg:init"
 # A never-created instance is ABSENT even though `theme`/`lang` would inherit — an
@@ -1115,7 +1116,7 @@ check_body "child cfg/2 local override wins"    'red'  -X GET "$B/v1/cfg/2"
 check_code "PUT cfg/9 local data -> 201"        201 -X PUT -H "$JA" -d '{"own":"y"}' "$B/v1/cfg/9"
 check_body "sibling cfg/9 still inherits blue"  'blue' -X GET "$B/v1/cfg/9"
 check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh2:p&kind=action&$WALL"
-check_code "inherit on shared scope -> 400"     400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/sh2:p/props"
+check_code "inherit on shared scope -> 400"     400 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"g","scope":"shared","inherit":true}]}' "$B/v1/sh2:p/props"
 # --- Accessor dispatch (on by default): GET->get, POST->create ----------------
 check_code "GET acc/1 (no accessor, no data) -> 404" 404 -X GET "$B/v1/acc/1"
 check_code "POST acc/1 (no create accessor) -> 405"  405 -X POST -d 'x' "$B/v1/acc/1"

@@ -156,7 +156,7 @@ inherit_leg() {
   local A=(-H "Authorization: Bearer $(mint alice)")
   local BOB=(-H "Authorization: Bearer $(mint bob)")
   local JS=(-X POST -H 'Content-Type: text/javascript')
-  local PROPS='[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]'
+  local PROPS='{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}'
   say "[$m] Inherited values are gated at the holder (restact#407)"
   code "[$m] alice deploys ih:decl"        201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ return "decl"; }' "$B/v1/modules?verb=ih:decl&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$m] alice declares sec/pub"        204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d "$PROPS" "$B/v1/ih:decl/props"

@@ -141,6 +141,7 @@ pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         },
     );

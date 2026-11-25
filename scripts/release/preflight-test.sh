@@ -15,7 +15,7 @@
 # `## [X.Y.Z]` for a final).
 # The checks: the tag is well formed, equals the workspace version, `bump-version.sh --check` passes,
 # the CHANGELOG has a non-empty section (final: `## [X.Y.Z]`; candidate: `## [Unreleased]`), and the
-# tagged commit is an ancestor of origin/main, and (a tag run) the restact-client plugin pins are empty on the first v* tag
+# tagged commit is an ancestor of origin/main, `make check-notices` passes (the committed third-party notices are current), and (a tag run) the restact-client plugin pins are empty on the first v* tag
 # and filled, consistent and strictly shaped once another v* tag exists. The SDK checks of design 7.6 are out of the 0.1.0 cut.
 set -u
 export LC_ALL=C
@@ -162,6 +162,14 @@ R="$(fx_repo "$TMP" req 0.1.0 final)"
 ( cd "$R" && sed 's/version = "=0.1.0"/version = "=0.0.9"/' Cargo.toml > Cargo.toml.new && mv Cargo.toml.new Cargo.toml \
   && git -c user.name=t -c user.email=t@example.invalid commit -qam drift && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
 expect_refused "an exact internal requirement out of step is refused" "$R" 'bump-version|requires|Cargo\.toml' --tag v0.1.0
+
+# ---- refused: the committed third-party notices are stale (make check-notices) ----------------------
+R="$(fx_repo "$TMP" notices 0.1.0 final)"
+( cd "$R" && : > notices-fail && git add notices-fail && git -c user.name=t -c user.email=t@example.invalid commit -qm stale-notices \
+  && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+expect_refused "a tag with stale third-party notices is refused (make check-notices runs)" "$R" 'notices' --tag v0.1.0
+expect_refused "a dispatch rehearsal with stale third-party notices is refused" "$R" 'notices' --dispatch-version 0.1.0
+expect_refused "a nightly with stale third-party notices is refused" "$R" 'notices' --nightly --ref refs/heads/main --date 20261121
 
 # ---- refused: the commit is not on main -----------------------------------------------------------
 R="$(fx_repo "$TMP" offmain 0.1.0 final)"

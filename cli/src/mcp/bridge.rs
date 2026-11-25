@@ -4936,9 +4936,14 @@ mod m9_verb_admin_tests {
                         (204, header, Vec::new())
                     }
                     ("PUT", "props") => {
-                        let arr = body.get("dataProperties").cloned().unwrap_or(body);
-                        rec.props = arr;
-                        (204, String::new(), Vec::new())
+                        // The host takes only the object form.
+                        match body.get("dataProperties") {
+                            Some(arr) => {
+                                rec.props = arr.clone();
+                                (204, String::new(), Vec::new())
+                            }
+                            None => problem_reply(400, "props body must be {\"dataProperties\": [...]}"),
+                        }
                     }
                     _ => problem_reply(405, "method not allowed on property"),
                 };
@@ -5589,16 +5594,16 @@ mod m9_verb_admin_tests {
         let put = request_to(&host, "PUT", "/v1/demo:shout/props")
             .unwrap_or_else(|| panic!("no props PUT: {:?}", sent(&host)));
         let body: Value = serde_json::from_slice(&put.body).unwrap_or(Value::Null);
-        // the host reads either a bare array or {"dataProperties": [...]}
-        assert!(
-            body == props || body["dataProperties"] == props,
-            "the declarations must reach the host as an array: {body}"
+        assert_eq!(
+            body,
+            json!({"dataProperties": props}),
+            "the declarations must reach the host as the dataProperties object"
         );
         assert_eq!(world.lock().unwrap().verbs[ROUTE].props, props);
     }
 
-    /// The host's props body is an ARRAY of declarations; an object is a 400 there, so the
-    /// bridge refuses it up front instead of forwarding a body that can only fail.
+    /// The tool's `dataProperties` is an ARRAY of declarations; anything else is refused up front
+    /// instead of being wrapped into a body the host can only refuse.
     #[tokio::test]
     async fn set_verb_props_rejects_a_non_array_and_sends_nothing() {
         for bad in [json!({"note": "x"}), json!("note"), json!(null), json!(3)] {

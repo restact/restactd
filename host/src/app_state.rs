@@ -302,6 +302,9 @@ pub(crate) struct AppState {
     pub(crate) webhook_keys: Option<std::sync::Arc<crate::http_verb::webhook::keys::KeyCache>>,
     /// restact#1026: the per-principal in-flight wasm cap.
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
+    /// ADR-0183: the bound on the blocking hops that claim, release and settle idempotency keys and webhook
+    /// replay identities, with each principal's share of it.
+    pub(crate) claim_limiter: std::sync::Arc<crate::claim_limiter::ClaimLimiter>,
     /// ADR-0175: the bound on concurrent blocking store reads (listings, `?meta`, discovery, `/openapi.json`,
     /// `:verb` property reads, event subscribes, a webhook delivery's pre-signature reads, the facet's list tools).
     pub(crate) read_limiter: std::sync::Arc<crate::read_limiter::ReadLimiter>,

@@ -125,6 +125,15 @@ rf="$(envval "$tmp/r1.env" RUSTFLAGS)"
 case "$rf" in *-Ccaller-flag*) ok "RUSTFLAGS: the caller's value survives" ;; *) bad "RUSTFLAGS lost the caller's value: '$rf'" ;; esac
 case "$rf" in *"--remap-path-prefix=$ch="*) ok "RUSTFLAGS maps CARGO_HOME out of panic locations" ;; *) bad "RUSTFLAGS has no --remap-path-prefix=$ch=...: '$rf'" ;; esac
 canon_set="$(printf '%s' "$rf" | tr ' ' '\n' | sed -n "s|^--remap-path-prefix=$ch=||p" | head -1)"
+case "$rf" in *"--remap-path-prefix=$phys=."*) ok "RUSTFLAGS maps the checkout root out of path-crate locations" ;; *) bad "RUSTFLAGS has no --remap-path-prefix=$phys=.: '$rf'" ;; esac
+# rustc applies the last matching mapping, so the root map must come first or a CARGO_HOME inside the checkout loses its /cargo form.
+rtok="$(tokens "$rf")"
+if [ "$(printf '%s\n' "$rtok" | grep -n -- "--remap-path-prefix=$phys=\\." | cut -d: -f1)" -lt "$(printf '%s\n' "$rtok" | grep -n -- "--remap-path-prefix=$ch=/cargo" | cut -d: -f1)" ]; then ok "the root remap precedes the cargo-home remap"
+else bad "the root remap must come before the cargo-home remap: '$rf'"; fi
+mkdir -p "$tmp/sp ace" && cp -R "$sb/." "$tmp/sp ace/"
+STUB_DIR="$tmp/sp ace" stub_run "$tmp/ws.env" CARGO_HOME="$ch"
+if [ -f "$tmp/ws.env" ] && ! grep -qE '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS)=.*--remap-path-prefix=[^ ]*sp' "$tmp/ws.env" && grep -qE '^RUSTFLAGS=.*=/cargo' "$tmp/ws.env"; then ok "a root path with whitespace gets no root remap (the cargo-home remap stays)"
+else bad "a checkout path with whitespace must not be put in RUSTFLAGS: '$(envval "$tmp/ws.env" RUSTFLAGS)'"; fi
 
 stub_run "$tmp/r2.env"
 rf="$(envval "$tmp/r2.env" RUSTFLAGS)"
@@ -136,21 +145,22 @@ if [ -n "$canon_set" ] && [ "$canon_set" = "$canon_unset" ]; then ok "the cargo-
 us="$(printf '\037')"
 stub_run "$tmp/r3.env" CARGO_HOME="$ch" "CARGO_ENCODED_RUSTFLAGS=-Ccaller-enc${us}-Cother"
 enc="$(envval "$tmp/r3.env" CARGO_ENCODED_RUSTFLAGS)"
-want="$(printf '%s\n%s\n%s' "-Ccaller-enc" "-Cother" "--remap-path-prefix=$ch=/cargo")"
-if [ "$(printf '%s' "$enc" | tr '\037' '\n')" = "$want" ]; then ok "CARGO_ENCODED_RUSTFLAGS: exactly the caller's two flags then the cargo-home remap, 0x1f separated"
-else bad "CARGO_ENCODED_RUSTFLAGS must split on 0x1f into the caller's two flags and the remap; got '$(printf '%s' "$enc" | tr '\037' '|')'"; fi
+want="$(printf '%s\n%s\n%s\n%s' "-Ccaller-enc" "-Cother" "--remap-path-prefix=$phys=." "--remap-path-prefix=$ch=/cargo")"
+if [ "$(printf '%s' "$enc" | tr '\037' '\n')" = "$want" ]; then ok "CARGO_ENCODED_RUSTFLAGS: the caller's two flags, the root remap, then the cargo-home remap, 0x1f separated"
+else bad "CARGO_ENCODED_RUSTFLAGS must split on 0x1f into the caller's two flags, the root remap and the cargo-home remap; got '$(printf '%s' "$enc" | tr '\037' '|')'"; fi
 stub_run "$tmp/r3e.env" CARGO_HOME="$ch" CARGO_ENCODED_RUSTFLAGS=
 enc="$(envval "$tmp/r3e.env" CARGO_ENCODED_RUSTFLAGS)"
-if [ "$enc" = "--remap-path-prefix=$ch=/cargo" ]; then ok "set-but-empty CARGO_ENCODED_RUSTFLAGS gets the remap alone, no leading empty element"
-else bad "set-but-empty CARGO_ENCODED_RUSTFLAGS must become exactly the remap; got '$(printf '%s' "$enc" | tr '\037' '|')'"; fi
+if [ "$enc" = "--remap-path-prefix=$phys=.${us}--remap-path-prefix=$ch=/cargo" ]; then ok "set-but-empty CARGO_ENCODED_RUSTFLAGS gets the two remaps alone, no leading empty element"
+else bad "set-but-empty CARGO_ENCODED_RUSTFLAGS must become exactly the root and cargo-home remaps; got '$(printf '%s' "$enc" | tr '\037' '|')'"; fi
 
 # No HOME and no CARGO_HOME: the build still runs and simply skips the cargo-home remap.
 rm -f "$tmp/r5.env"
 NOHOME=1 stub_run "$tmp/r5.env"; rc=$?
 if [ "$rc" -eq 0 ] && [ -f "$tmp/r5.env" ]; then ok "build-js-runner.sh runs with HOME and CARGO_HOME unset"
 else bad "build-js-runner.sh must run with HOME and CARGO_HOME unset (exit $rc, build recorded: $([ -f "$tmp/r5.env" ] && echo yes || echo no))"; fi
-if [ -f "$tmp/r5.env" ] && ! grep -qE '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS)=.*--remap-path-prefix' "$tmp/r5.env"; then ok "no cargo-home remap when HOME and CARGO_HOME are unset"
-else bad "a cargo-home remap was invented (or the build never ran) with HOME and CARGO_HOME unset"; fi
+if [ -f "$tmp/r5.env" ] && ! grep -qE '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS)=.*--remap-path-prefix=[^ ]*=/cargo' "$tmp/r5.env" \
+   && grep -qE "^RUSTFLAGS=.*--remap-path-prefix=$phys=\\.( |\$)" "$tmp/r5.env"; then ok "no cargo-home remap when HOME and CARGO_HOME are unset, the root remap stays"
+else bad "with HOME and CARGO_HOME unset there must be no cargo-home remap and still the root remap (or the build never ran)"; fi
 
 # The C flags cc will use: every set form is joined, so each one the caller sets must survive exactly once.
 stub_run "$tmp/c1.env" CFLAGS_wasm32_wasip2=-DU "CFLAGS_wasm32-wasip2=-DH"
@@ -184,6 +194,7 @@ rij="$(sed -e ':a;/\\$/N;s/\\\n//;ta' "$RI")"
 js_run="$(printf '%s\n' "$rij" | grep -E '^ *\(cd examples/js-runner.*cargo component build' | head -1)"
 py_run="$(printf '%s\n' "$rij" | grep -E '^ *\(cd examples/py-runner.*cargo component build' | head -1)"
 case "$js_run" in *CFLAGS_wasm32_wasip2=*-ffile-prefix-map=/src=.*) ok "runners-inner.sh js-runner build maps its build root /src for the C compile" ;; *) bad "runners-inner.sh js-runner build must set CFLAGS_wasm32_wasip2 with -ffile-prefix-map=/src=.: '$js_run'" ;; esac
+case "$js_run" in *RUSTFLAGS=*--remap-path-prefix=/src=.*) ok "runners-inner.sh js-runner build remaps its build root /src for rustc (the vendored QuickJS is a path crate)" ;; *) bad "runners-inner.sh js-runner build must set RUSTFLAGS with --remap-path-prefix=/src=.: '$js_run'" ;; esac
 case "$js_run" in *RUSTFLAGS=*--remap-path-prefix=/usr/local/cargo=*) ok "runners-inner.sh js-runner build remaps /usr/local/cargo" ;; *) bad "runners-inner.sh js-runner build must set RUSTFLAGS with --remap-path-prefix=/usr/local/cargo=...: '$js_run'" ;; esac
 case "$py_run" in ''|*CFLAGS_wasm32_wasip2*|*RUSTFLAGS*|*prefix-map*) bad "runners-inner.sh py-runner build must exist and carry neither map: '$py_run'" ;; *) ok "runners-inner.sh py-runner build carries neither map" ;; esac
 for f in "$DF" "$R/Dockerfile"; do

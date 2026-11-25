@@ -447,17 +447,23 @@ pub fn render_subjects(subs: &[Subject]) -> Vec<String> {
 
 /// Parse a `RESTACT_ADMIN_*` env value into admin-endpoint matchers (ADR-0047/
 /// ADR-0048). Admin endpoints have NO resource context, so `owner`/`prop:` are
-/// meaningless there; fail-closed: any empty, unknown, or unsupported token
+/// meaningless there; fail-closed: any empty, unknown, or unsupported token (an empty
+/// `sub:` id included, as in `parse_reown_matchers`)
 /// disables the feature entirely (`None`, with a `tracing::warn!` event on
 /// stderr, conditional on `RESTACT_LOG`) — an admin
 /// gate is never half-configured.
 pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
     let raw = std::env::var(env_key).ok().filter(|s| !s.is_empty())?;
+    parse_admin_value(env_key, &raw)
+}
+
+/// [`parse_admin_matchers`] over an already-read value; `env_key` only names it in the warning.
+pub(crate) fn parse_admin_value(env_key: &str, raw: &str) -> Option<Vec<Subject>> {
     let tokens: Vec<String> =
         raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let subs = parse_subjects(&tokens);
     let unsupported =
-        subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)));
+        subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)) || matches!(s, Subject::Sub(id) if id.is_empty()));
     if subs.is_empty() || unsupported {
         // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
         // layout constraint) — the runtime bytes are unchanged, since a
@@ -465,7 +471,7 @@ pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
         // time as the equivalent single-line literal.
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF"
+            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/an empty sub: id/unknown); the feature stays OFF"
         );
         None
     } else {
@@ -1201,6 +1207,16 @@ mod tests {
         std::env::set_var(VAR, "sub:alice,readers:x");
         assert!(parse_admin_matchers(VAR).is_none());
         std::env::remove_var(VAR);
+    }
+
+    /// An empty `sub:` id names nobody, so the admin list refuses it as `RESTACT_ADMIN_REOWN`
+    /// does; a named subject and `sub:anonymous` (which is excluded later, at root scope) parse.
+    #[test]
+    fn an_empty_sub_id_in_an_admin_list_keeps_the_feature_off() {
+        assert!(parse_admin_value("X", "sub:").is_none());
+        assert!(parse_admin_value("X", "sub:ops,sub:").is_none());
+        assert!(parse_admin_value("X", "sub:ops").is_some());
+        assert!(parse_admin_value("X", "role:admin,sub:ops").is_some());
     }
 
     #[test]

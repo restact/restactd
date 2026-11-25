@@ -80,7 +80,7 @@ deploy() {
   code "deploy $route" 201 -H "Authorization: Bearer $tok" -X POST -H 'Content-Type: text/javascript' \
     --data-binary "$src" "$B/v1/modules?verb=$route&kind=$kind&exec=public&lang=text/javascript&$WALL$extra"
   code "declare $route props" 204 -H "Authorization: Bearer $tok" -X PUT -H 'Content-Type: application/json' \
-    --data "$props" "$B/v1/$route/props"
+    --data "{\"dataProperties\":$props}" "$B/v1/$route/props"
 }
 
 P448='[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]'

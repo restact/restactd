@@ -38,7 +38,7 @@ type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>);
 /// The class key of `op_create`'s per-owner advisory lock (`pg_advisory_xact_lock(class,
 /// hashtext(owner))`). The two-key space never overlaps the single-key locks the coordinator,
 /// grants and the prune leader take.
-const OP_CREATE_LOCK_CLASS: i32 = 0x6f70_6331;
+pub(crate) const OP_CREATE_LOCK_CLASS: i32 = 0x6f70_6331;
 
 pub struct PgSharedState {
     backend: Arc<PgBackend>,
@@ -196,39 +196,56 @@ fn ck_key(ck: &str) -> String {
 }
 
 impl SharedState for PgSharedState {
+    fn claim_capacity(&self) -> usize {
+        self.backend.pool().options().get_max_connections().max(1) as usize
+    }
+
     fn idem_claim(&self, ck: &str) -> IdemOutcome {
         let pool = self.backend.pool();
         let ck_s = ck_key(ck);
         let owner = ck_owner(ck).to_string();
         let now = crate::store::now_unix() as i64;
         let outcome: io::Result<IdemOutcome> = self.backend.block(async move {
-            // ONE round-trip claim-or-read (review 4A-M4): the CTE atomically
-            // INSERTs … ON CONFLICT DO NOTHING; the outer SELECT reports whether we won
-            // (`inserted`) and the row's current state either way, so a conflict (the
-            // contended double-submit path) costs one statement, not two.
-            let row: Option<(bool, String, Option<Vec<u8>>)> = sqlx::query_as(
-                "WITH ins AS ( \
-                     INSERT INTO idempotency (ck, state, owner, created_at) \
-                     VALUES ($1, 'pending', $2, $3) ON CONFLICT (ck) DO NOTHING RETURNING 1 \
-                 ) \
-                 SELECT EXISTS (SELECT 1 FROM ins) AS inserted, i.state, i.result \
-                 FROM idempotency i WHERE i.ck = $1",
-            )
-            .bind(&ck_s)
-            .bind(&owner)
-            .bind(now)
-            .fetch_optional(&pool)
-            .await
-            .map_err(to_io)?;
-            Ok(match row {
-                Some((true, _, _)) => IdemOutcome::Claimed,
-                Some((false, state, result)) if state == "done" => {
-                    IdemOutcome::Replay(result.unwrap_or_default())
+            // Only a proven insert grants the claim. `inserted` is read from the CTE, which is the only
+            // place that sees this statement's own insert; the row subqueries run on the statement's
+            // snapshot, so they miss both that insert and a conflicting one another node committed after
+            // the snapshot was taken (the insert found it at its conflict check and did nothing). A missed row therefore
+            // is not an absent one: it is read again in a new statement, which takes a fresh snapshot.
+            for _ in 0..3 {
+                let (inserted, state, result): (bool, Option<String>, Option<Vec<u8>>) = sqlx::query_as(
+                    "WITH ins AS ( \
+                         INSERT INTO idempotency (ck, state, owner, created_at) \
+                         VALUES ($1, 'pending', $2, $3) ON CONFLICT (ck) DO NOTHING RETURNING 1 \
+                     ) \
+                     SELECT EXISTS (SELECT 1 FROM ins), \
+                            (SELECT i.state FROM idempotency i WHERE i.ck = $1), \
+                            (SELECT i.result FROM idempotency i WHERE i.ck = $1)",
+                )
+                .bind(&ck_s)
+                .bind(&owner)
+                .bind(now)
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)?;
+                if inserted {
+                    return Ok(IdemOutcome::Claimed);
                 }
-                Some((false, _, _)) => IdemOutcome::InProgress,
-                // The row vanished (a racing release in the same instant) — fresh claim.
-                None => IdemOutcome::Claimed,
-            })
+                let seen = match state {
+                    Some(state) => Some((state, result)),
+                    None => sqlx::query_as::<_, (String, Option<Vec<u8>>)>("SELECT state, result FROM idempotency WHERE ck = $1")
+                        .bind(&ck_s)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(to_io)?,
+                };
+                match seen {
+                    Some((state, result)) if state == "done" => return Ok(IdemOutcome::Replay(result.unwrap_or_default())),
+                    Some(_) => return Ok(IdemOutcome::InProgress),
+                    // A release or the prune removed the row between the two statements; claim again.
+                    None => {}
+                }
+            }
+            Ok(IdemOutcome::InProgress)
         });
         outcome.unwrap_or_else(|e| {
             // Fail CLOSED (review SEC-H3): a DB error must NOT silently grant the claim —
@@ -1417,6 +1434,197 @@ mod tests {
             assert!(sizes.len() >= 3, "3000 rows need at least 3 statements, saw {sizes:?}");
             assert_eq!(sizes.iter().sum::<i64>(), 3000, "the whole backlog drains: {sizes:?}");
             assert_eq!(left, ["recent"], "only the recent key survives");
+        })
+        .await;
+    }
+
+    // ---- an idempotency claim that waits on another node's uncommitted row ----------------------------
+
+    /// How the other node's transaction ends while this node's claim waits on its row.
+    #[derive(Clone, Copy)]
+    enum OtherNode {
+        CommitPending,
+        CommitDone,
+        Rollback,
+    }
+
+    fn idem_shape(o: &IdemOutcome) -> String {
+        match o {
+            IdemOutcome::Claimed => "Claimed".into(),
+            IdemOutcome::Replay(b) => format!("Replay({})", String::from_utf8_lossy(b)),
+            IdemOutcome::InProgress => "InProgress".into(),
+            IdemOutcome::Saturated => "Saturated".into(),
+            IdemOutcome::PrincipalSaturated => "PrincipalSaturated".into(),
+        }
+    }
+
+    /// A backend is blocked by `conn`'s own transaction. `pg_locks` and `pg_blocking_pids` are live, unlike
+    /// `pg_stat_activity`, which a transaction reads once and then reuses.
+    const BLOCKED_BY_THIS_CONNECTION: &str =
+        "SELECT count(*) FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid))";
+
+    /// Poll `sql` (a single count) on `conn` until it is above zero; fail, not hang, after 20 s or when the claim
+    /// thread ends first.
+    async fn wait_until(conn: &mut sqlx::PgConnection, sql: &str, what: &str, claim_finished: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string())).fetch_one(&mut *conn).await.expect("wait poll");
+            if n > 0 {
+                return;
+            }
+            assert!(Instant::now() < deadline && !claim_finished(), "timed out or the claim ended before {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Another node inserts the key and holds its transaction open; this node's claim blocks on that tuple (seen
+    /// as a blocked lock request, not a sleep); the other node then ends its transaction as `how`.
+    /// Returns the claim's outcome and the state of the stored row afterwards.
+    async fn claim_against_open_row(url: &str, ck: &str, how: OtherNode) -> (String, Option<String>) {
+        // Connecting the backend first migrates the scratch database; the claim runs on it too.
+        let claimer = PgSharedState::new(op_backend(url));
+        let mut other = crate::pg::test_support::raw_connect(url).await.expect("other node connection");
+        let key = ck_key(ck);
+        sqlx::query("BEGIN").execute(&mut other).await.expect("begin");
+        let (state, result): (&str, Option<&[u8]>) = match how {
+            OtherNode::CommitDone => ("done", Some(b"first-result")),
+            _ => ("pending", None),
+        };
+        sqlx::query("INSERT INTO idempotency (ck, state, result, owner, created_at) VALUES ($1, $2, $3, 'alice', $4)")
+            .bind(&key)
+            .bind(state)
+            .bind(result)
+            .bind(crate::store::now_unix() as i64)
+            .execute(&mut other)
+            .await
+            .expect("other node insert");
+
+        let ck_owned = ck.to_string();
+        let handle = std::thread::spawn(move || claimer.idem_claim(&ck_owned));
+
+        wait_until(&mut other, BLOCKED_BY_THIS_CONNECTION, "the claim to wait on the other node's row", || handle.is_finished()).await;
+
+        let end = if matches!(how, OtherNode::Rollback) { "ROLLBACK" } else { "COMMIT" };
+        sqlx::query(end).execute(&mut other).await.expect("end other transaction");
+        let outcome = tokio::task::spawn_blocking(move || handle.join().expect("claim thread"))
+            .await
+            .expect("join");
+        let stored: Option<String> = sqlx::query_scalar("SELECT state FROM idempotency WHERE ck = $1")
+            .bind(&key)
+            .fetch_optional(&mut other)
+            .await
+            .expect("read row");
+        (idem_shape(&outcome), stored)
+    }
+
+    /// Another node committed `pending` for the key while this claim waited on it: the key is in flight
+    /// elsewhere, so this claim must refuse (the HTTP layer answers 409), never grant a second execution.
+    /// Kills: reading the conflicting row with the statement's old snapshot and mapping "no row" to a claim.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_waiting_on_a_committed_pending_row_is_in_progress() {
+        with_scratch("pg_idem_claim_waiting_on_a_committed_pending_row_is_in_progress", None, |url| async move {
+            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-pending", OtherNode::CommitPending).await;
+            assert_eq!(got, "InProgress", "a second node must not be granted the claim");
+            assert_eq!(stored.as_deref(), Some("pending"));
+        })
+        .await;
+    }
+
+    /// Another node committed `done` with its result while this claim waited: replay that result.
+    /// Kills: the same stale read, which would re-run the action instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_waiting_on_a_committed_done_row_replays_its_result() {
+        with_scratch("pg_idem_claim_waiting_on_a_committed_done_row_replays_its_result", None, |url| async move {
+            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-done", OtherNode::CommitDone).await;
+            assert_eq!(got, "Replay(first-result)");
+            assert_eq!(stored.as_deref(), Some("done"));
+        })
+        .await;
+    }
+
+    /// Positive control: the other node rolled back, so this claim's own insert proceeds and wins.
+    /// Kills: a fix that refuses whenever it had to wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_waiting_on_a_rolled_back_row_is_claimed() {
+        with_scratch("pg_idem_claim_waiting_on_a_rolled_back_row_is_claimed", None, |url| async move {
+            let (got, stored) = claim_against_open_row(&url, "alice\0POST /v1/c/x:inc\0k-rollback", OtherNode::Rollback).await;
+            assert_eq!(got, "Claimed");
+            assert_eq!(stored.as_deref(), Some("pending"), "the claim's own row exists");
+        })
+        .await;
+    }
+
+    /// The ordinary path over two nodes sharing one database: claim, refuse while pending, replay once done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_two_nodes_claim_refuse_then_replay() {
+        with_scratch("pg_idem_claim_two_nodes_claim_refuse_then_replay", None, |url| async move {
+            // Two states over one backend: the scratch scope reserves one backend's connections.
+            let backend = op_backend(&url);
+            let (a, b) = (PgSharedState::new(backend.clone()), PgSharedState::new(backend));
+            let ck = "alice\0POST /v1/c/x:inc\0k-seq";
+            let outcomes = tokio::task::spawn_blocking(move || {
+                let r1 = idem_shape(&a.idem_claim(ck));
+                let r2 = idem_shape(&b.idem_claim(ck));
+                a.idem_commit(ck, b"result-1".to_vec());
+                let r3 = idem_shape(&b.idem_claim(ck));
+                (r1, r2, r3)
+            })
+            .await
+            .expect("join");
+            assert_eq!(outcomes, ("Claimed".into(), "InProgress".into(), "Replay(result-1)".into()));
+        })
+        .await;
+    }
+
+    /// Another node's row commits while this claim waits on it, then is deleted (a release or the prune) before the
+    /// claim reads it again: the claim retries and is granted only with its own row.
+    /// Kills: granting the claim when the fresh read finds no row, and giving up after one attempt.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_whose_conflicting_row_vanishes_is_claimed_with_its_own_row() {
+        with_scratch("pg_idem_claim_whose_conflicting_row_vanishes_is_claimed_with_its_own_row", None, |url| async move {
+            let claimer = PgSharedState::new(op_backend(&url));
+            let mut other = crate::pg::test_support::raw_connect(&url).await.expect("other node connection");
+            let mut deleter = crate::pg::test_support::raw_connect(&url).await.expect("deleter connection");
+            let ck = "alice\0POST /v1/c/x:inc\0k-vanish";
+            let key = ck_key(ck);
+            sqlx::query("BEGIN").execute(&mut other).await.expect("begin");
+            sqlx::query("INSERT INTO idempotency (ck, state, owner, created_at) VALUES ($1, 'pending', 'alice', $2)")
+                .bind(&key)
+                .bind(crate::store::now_unix() as i64)
+                .execute(&mut other)
+                .await
+                .expect("other node insert");
+            let handle = std::thread::spawn(move || claimer.idem_claim(ck));
+            wait_until(&mut other, BLOCKED_BY_THIS_CONNECTION, "the claim to wait on the other node's row", || handle.is_finished()).await;
+
+            // Queued now, the lock is granted when the claim's first statement ends; the claim's fresh read then
+            // waits behind it until the row is gone.
+            let locker = tokio::spawn(async move {
+                sqlx::query("BEGIN").execute(&mut deleter).await.expect("begin");
+                sqlx::query("LOCK TABLE idempotency IN ACCESS EXCLUSIVE MODE").execute(&mut deleter).await.expect("lock");
+                deleter
+            });
+            wait_until(
+                &mut other,
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'relation' \
+                 AND mode = 'AccessExclusiveLock' AND relation = 'idempotency'::regclass",
+                "the table lock to queue",
+                || handle.is_finished(),
+            )
+            .await;
+            sqlx::query("COMMIT").execute(&mut other).await.expect("commit other node");
+            let mut deleter = locker.await.expect("lock granted");
+            sqlx::query("DELETE FROM idempotency WHERE ck = $1").bind(&key).execute(&mut deleter).await.expect("delete");
+            sqlx::query("COMMIT").execute(&mut deleter).await.expect("commit delete");
+
+            let outcome = tokio::task::spawn_blocking(move || handle.join().expect("claim thread")).await.expect("join");
+            assert_eq!(idem_shape(&outcome), "Claimed");
+            let stored: Option<String> = sqlx::query_scalar("SELECT state FROM idempotency WHERE ck = $1")
+                .bind(&key)
+                .fetch_optional(&mut other)
+                .await
+                .expect("read row");
+            assert_eq!(stored.as_deref(), Some("pending"), "the grant came with the claim's own row");
         })
         .await;
     }
