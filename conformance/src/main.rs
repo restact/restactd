@@ -288,6 +288,27 @@ fn identity_consistency(f: &HashSet<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Each pair is (advertised token, token it implies) in the Objects draft's read tier.
+const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
+    ("object-data-access", "object-data-read"),
+    ("object-self-path", "object-data-read"),
+    ("object-binary", "object-data-read"),
+    ("verb-object-query", "object-data-read"),
+    ("object-cas", "object-data-access"),
+    ("object-remove", "object-data-access"),
+    ("object-set-subject", "object-data-access"),
+    ("object-binary-write", "object-data-access"),
+];
+
+fn read_tier_implications(features: &HashSet<String>) -> Result<(), String> {
+    for (token, implied) in READ_TIER_IMPLICATIONS {
+        if features.contains(*token) && !features.contains(*implied) {
+            return Err(format!("{token} is advertised without {implied}"));
+        }
+    }
+    Ok(())
+}
+
 /// Whether verbs read real names: a server advertising `identity-real`, or one that does not advertise
 /// `identity-subject-kind` at all (the draft: such a server gives real identity).
 fn reads_real(features: &HashSet<String>) -> bool {
@@ -2915,6 +2936,92 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(&dep, 201)?;
             let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
+        });
+    }
+
+    // The read tier of the object capability: the tokens that imply `object-data-read` (reads) or
+    // `object-data-access` (writes) are never advertised without it. A server advertising none of them skips.
+    if READ_TIER_IMPLICATIONS.iter().any(|(t, _)| r.features.contains(*t)) {
+        let f = r.features.clone();
+        r.run("OBJ/READ-TIER-IMPLIED", Must, move |_| read_tier_implications(&f));
+    } else {
+        r.skip("OBJ/READ-TIER-IMPLIED", "the server advertises no object token that implies another");
+    }
+    // Gated on the read token, not on `object-data-access`: a read-only server runs this too. A server
+    // that cannot write the store that holds object data refuses the seed below, which skips the check.
+    if js_gate(r, disc.body.contains("text/javascript"), "OBJ/READ-TIER-GET", "object-data-read") {
+        r.run("OBJ/READ-TIER-GET", Optional("object-data-read"), |c| {
+            let route = "conf-rtier/%7Bid%7D:read";
+            dp_deploy(c, route, br#"function invoke(i){ return "got:" + obj.get("hue"); }"#)?;
+            props_exposed(c, route)?;
+            let decl = r#"{"dataProperties":[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]}"#;
+            let h = &[("content-type", "application/json")];
+            let declared = c.send("PUT", &format!("/v1/{route}/props"), h, Some(decl.as_bytes()))?;
+            if declared.status != 204 {
+                return Err(format!("{UNAVAILABLE}the server did not accept the probe's property declaration (answered {})", declared.status));
+            }
+            let seed = c.send("PUT", "/v1/conf-rtier/1", h, Some(br#"{"hue":"teal"}"#))?;
+            if ![200, 201, 204].contains(&seed.status) {
+                return Err(format!("{UNAVAILABLE}the server did not store the probe object (PUT answered {})", seed.status));
+            }
+            let got = c.send("POST", "/v1/conf-rtier/1:read", &[], None)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "got:teal"))?;
+            // The verb may read, so its descriptor lists the object interface under either token.
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str().is_some_and(|r| r.starts_with("conf-rtier/"))))
+                .ok_or("the deployed verb is missing from discovery")?;
+            let ifaces = &entry["verb"]["capabilities"]["interfaces"];
+            if ifaces.as_array().is_some_and(|a| a.iter().any(|i| i == "rest-act:plugin/object")) {
+                Ok(())
+            } else {
+                Err(format!("the descriptor's interfaces lack rest-act:plugin/object: {ifaces}"))
+            }
+        });
+    }
+    // Only a server that advertises the read tier without the write tier can show this: a script's write
+    // is denied. The upload refusal of a component importing `set` is not checked: it needs a fixture
+    // whose only out-of-tier import is `set`, and none ships.
+    const NO_COMPONENT_FIXTURE: &str = "the upload refusal for a component needs a fixture whose only out-of-tier import is `set`; none ships";
+    if !r.features.contains("object-data-read") || r.features.contains("object-data-access") {
+        r.skip("OBJ/READ-TIER-WRITE-REFUSED", "needs a server that advertises object-data-read without object-data-access");
+    } else if !disc.body.contains("text/javascript") {
+        r.skip("OBJ/READ-TIER-WRITE-REFUSED", &format!("needs a JavaScript source tier to attempt a write; {NO_COMPONENT_FIXTURE}"));
+    } else {
+        r.run("OBJ/READ-TIER-WRITE-REFUSED", Optional("object-data-read"), |c| {
+            // The script uploads, and its write is denied at invoke before any other check.
+            let hs = [("content-type", "text/javascript")];
+            let dep = c.send(
+                "POST",
+                "/v1/modules?verb=conf-rtierw:go&kind=action&lang=text/javascript&wall_ms=30000",
+                &hs,
+                Some(br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#),
+            )?;
+            status(&dep, 201)?;
+            let inv = c.send("POST", "/v1/conf-rtierw:go", &[], Some(b"x"))?;
+            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))?;
+            let mut unchecked = vec![NO_COMPONENT_FIXTURE.to_string()];
+            // A script that catches the refusal sees `forbidden`, and the stored value stays. A server that
+            // cannot write its store refuses the seed, and the probe then has no object to run against.
+            let j = &[("content-type", "application/json")];
+            let seeded = [200, 201, 204].contains(&c.send("PUT", "/v1/conf-rtierw2/1", j, Some(br#"{"k":"seed"}"#))?.status);
+            let src = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { obj.set("k","v"); return "wrote"; } catch(e) { return "caught:" + hostCode(e); } }"#;
+            if seeded {
+                dp_deploy(c, "conf-rtierw2/%7Bid%7D:probe", src)?;
+                let got = c.send("POST", "/v1/conf-rtierw2/1:probe", &[], None)?;
+                status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
+                let after = c.send("GET", "/v1/conf-rtierw2/1", &[], None)?;
+                status(&after, 200)?;
+                let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+                if v["k"] != "seed" {
+                    return Err(format!("a refused write changed the stored value: {}", after.body));
+                }
+            } else {
+                unchecked.push("the caught-error and unchanged-value probe, because the server refused its seed write".to_string());
+            }
+            Ok(Note(format!("not checked: {}", unchecked.join("; "))))
         });
     }
 
@@ -10438,6 +10545,26 @@ mod tests {
         let mut real = pw.to_vec();
         real.push("identity-real");
         assert!(super::identity_consistency(&set(&real)).is_ok());
+    }
+
+    #[test]
+    fn read_tier_implications_fail_on_the_first_broken_pair() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
+        assert!(super::read_tier_implications(&set(&[])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-read", "object-self-path"])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-access", "object-data-read", "object-cas"])).is_ok());
+        for broken in [
+            &["object-data-access"][..],
+            &["object-self-path"],
+            &["object-binary"],
+            &["verb-object-query"],
+            &["object-data-read", "object-cas"],
+            &["object-data-read", "object-remove"],
+            &["object-data-read", "object-set-subject"],
+            &["object-data-read", "object-binary-write"],
+        ] {
+            assert!(super::read_tier_implications(&set(broken)).is_err(), "{broken:?}");
+        }
     }
 
     #[test]

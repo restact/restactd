@@ -678,6 +678,7 @@ async fn discovery_advertises_features_and_default_caps() {
         "composition",
         "code-management",
         "object-data-access",
+        "object-data-read",
         "object-listing",
         "object-listing-prefix",
         "caller-identity",
