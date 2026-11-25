@@ -2667,6 +2667,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
         // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
         // nothing was staged (`batch` empty): no span for a commit with no writes.
+        // An isolation worker asks its parent first, so the kill deadline cannot land inside the write within the
+        // cap (ADR-0185); a refusal or a dead channel discards the set, nothing written. A no-op elsewhere.
+        if !batch.is_empty() {
+            if let Err(e) = crate::frames::request_commit() {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: atomic-invocation commit DISCARDED (the parent gave no leave to write: {e})");
+                return Err(commit_fault("write", &std::io::Error::other(e.to_string())));
+            }
+        }
         let batch_start = std::time::Instant::now();
         let _op_span_entered = if !batch.is_empty() {
             let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
@@ -8274,6 +8282,9 @@ mod js_tick_env_tests;
 
 #[cfg(test)]
 mod js_heap_cap_tests;
+
+#[cfg(test)]
+mod js_stack_overflow_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;

@@ -4619,6 +4619,9 @@ impl FsStore {
                 break;
             }
             written += 1;
+            if written == 1 {
+                test_pause("RESTACT_TEST_FS_BATCH_PAUSE_DIR");
+            }
         }
         if failure.is_none() {
             failure = publish().err();
