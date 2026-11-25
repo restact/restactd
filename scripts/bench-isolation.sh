@@ -39,6 +39,14 @@
 #         BENCH_PG_BIN=<restactd built --features postgres>
 #         BENCH_WASM=<component>  the verb every route runs (default examples/word-count-sdk, build it first)
 #         BENCH_KEEP=1          keep each point's data dir and host log
+#         BENCH_STORE=<dir>     seed each point once and reuse it: filesystem points keep their store under <dir>,
+#                               PostgreSQL points keep their database in the docker volume the script names; a later
+#                               run with the same <dir> measures the stored point without seeding it again. Unset
+#                               (the default), every point is seeded into a temporary store and deleted after.
+#                               A reused store can start colder than a fresh seed; the warm-up absorbs most of it.
+#                               Remove a store with rm -rf <dir> and docker volume rm <the volume the script printed>.
+#         BENCH_SEED_ONLY=1     with BENCH_STORE, seed the points and stop without measuring, so a large seed can
+#                               run outside a quiet window and the measured runs inside it
 # Output: RESULTS_DIR/points.jsonl (one JSON line per point), summary.txt, env.json.
 # One axis alone, for example the distinct-digest axis, on the filesystem store and then on both stores:
 #   BENCH_AXES=digests ./scripts/bench-isolation.sh target/bench-digests
@@ -74,11 +82,22 @@ if [ -n "${BENCH_BIN:-}" ]; then BIN="$BENCH_BIN"
 elif [ -x "$ROOT/target/release/restactd" ]; then BIN="$ROOT/target/release/restactd"
 else BIN="$ROOT/target/debug/restactd"; fi
 PG_BIN="${BENCH_PG_BIN:-}"
+STORE="${BENCH_STORE:-}"
+SEED_ONLY="${BENCH_SEED_ONLY:-}"
 PG_IMAGE='postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c'
 
 [ -x "$BIN" ] || { echo "no host binary at $BIN (cargo build --release -p restactd, or set BENCH_BIN)"; exit 2; }
 [ -f "$WASM" ] || { echo "no component at $WASM (cd examples/word-count-sdk && cargo build --release --target wasm32-wasip2, or set BENCH_WASM)"; exit 2; }
 case "$WORK" in /tmp|/tmp/*) echo "BENCH_WORKDIR must not be under /tmp (the per-user quota is small): $WORK"; exit 2 ;; esac
+[ -z "$SEED_ONLY" ] || [ -n "$STORE" ] || { echo "BENCH_SEED_ONLY needs BENCH_STORE"; exit 2; }
+PG_VOLUME=''
+if [ -n "$STORE" ]; then
+  case "$STORE" in /tmp|/tmp/*) echo "BENCH_STORE must not be under /tmp (the per-user quota is small): $STORE"; exit 2 ;; esac
+  mkdir -p "$STORE" || exit 2
+  STORE="$(cd "$STORE" && pwd)"
+  # One volume per store directory, so two stores never share a database cluster.
+  PG_VOLUME="restact-bench-store-$(printf '%s' "$STORE" | sha256sum | cut -c1-12)"
+fi
 case " $BACKENDS " in *" pg "*)
   [ -x "$PG_BIN" ] || { echo "the pg backend needs BENCH_PG_BIN (a restactd built with --features postgres)"; exit 2; }
   command -v docker >/dev/null 2>&1 || { echo "the pg backend needs docker"; exit 2; } ;;
@@ -152,10 +171,15 @@ pg_sql() { docker exec -i -e PGOPTIONS="-c client_min_messages=warning" "$PG_CON
 make_pg_template() {
   PG_CONTAINER="restact-bench-pg-$$"
   say "starting $PG_CONTAINER on 127.0.0.1:$PG_PORT"
-  docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -p "127.0.0.1:$PG_PORT:5432" "$PG_IMAGE" >/dev/null \
+  local vol=()
+  [ -z "$PG_VOLUME" ] || { vol=(-v "$PG_VOLUME:/var/lib/postgresql/data"); say "PostgreSQL store: docker volume $PG_VOLUME"; }
+  docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -p "127.0.0.1:$PG_PORT:5432" "${vol[@]}" "$PG_IMAGE" >/dev/null \
     || { echo "could not start postgres"; exit 2; }
   local i
-  for i in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
+  # Over TCP: the unix socket answers while initdb's temporary server runs, and that server then shuts down.
+  for i in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done
+  # A reused volume already holds the template.
+  [ "$(pg_sql -d postgres -c "SELECT count(*) FROM pg_database WHERE datname = 'bench_tmpl'")" = 1 ] && return 0
   pg_sql -c 'CREATE DATABASE bench_tmpl' >/dev/null || exit 2
   start_host "$PG_BIN" "" "$(pg_url bench_tmpl)" "$RUN/pgtemplate" inproc
   wait_ready "$(PY now)" >/dev/null || { echo "pg template host did not start"; sed -n '1,20p' "$RUN/pgtemplate.err"; exit 2; }
@@ -175,20 +199,39 @@ run_point() {
   local pdir="$RUN/p-$label" bin="$BIN" data='' url='' db=''
   say "point $label"
   mkdir -p "$pdir" || exit 2
-  local t0 t1 seed seed_s=0 ok=1 why=''
+  local t0 t1 seed seed_s=0 ok=1 why='' sdir='' reused=false
+  # With BENCH_STORE a point's store outlives the run; its seed.json marks a finished seed.
+  [ -z "$STORE" ] || sdir="$STORE/$backend-v$verbs-d$digests-o$objects"
   t0="$(PY now)"
   if [ "$backend" = fs ]; then
-    mkdir -p "$pdir/data" && cp -R "$RUN/template/data/." "$pdir/data/" || exit 2
-    data="$pdir/data"
-    seed="$(PY seed-fs --data "$data" --verbs "$verbs" --digests "$digests" --objects "$objects")" || { seed='{}'; ok=0; why=seed; }
+    if [ -n "$sdir" ]; then data="$sdir/data"; else data="$pdir/data"; fi
+    if [ -n "$sdir" ] && [ -f "$sdir/seed.json" ]; then
+      seed="$(cat "$sdir/seed.json")"; reused=true
+    else
+      rm -rf -- "$data"
+      mkdir -p "$data" && cp -R "$RUN/template/data/." "$data/" || exit 2
+      seed="$(PY seed-fs --data "$data" --verbs "$verbs" --digests "$digests" --objects "$objects")" || { seed='{}'; ok=0; why=seed; }
+    fi
   else
     bin="$PG_BIN"
-    db="bench_p"
-    pg_sql -d postgres -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db TEMPLATE bench_tmpl" >/dev/null || exit 2
-    url="$(pg_url $db)"
-    seed="$(PY seed-pg --container "$PG_CONTAINER" --db "$db" --verbs "$verbs" --digests "$digests" --objects "$objects")" || { seed='{}'; ok=0; why=seed; }
+    if [ -n "$sdir" ]; then db="bench_s_${verbs}_${digests}_${objects}"; else db="bench_p"; fi
+    url="$(pg_url "$db")"
+    if [ -n "$sdir" ] && [ -f "$sdir/seed.json" ] \
+      && [ "$(pg_sql -d postgres -c "SELECT count(*) FROM pg_database WHERE datname = '$db'")" = 1 ]; then
+      seed="$(cat "$sdir/seed.json")"; reused=true
+    else
+      pg_sql -d postgres -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db TEMPLATE bench_tmpl" >/dev/null || exit 2
+      seed="$(PY seed-pg --container "$PG_CONTAINER" --db "$db" --verbs "$verbs" --digests "$digests" --objects "$objects")" || { seed='{}'; ok=0; why=seed; }
+    fi
+  fi
+  if [ -n "$sdir" ] && [ "$ok" = 1 ] && [ "$reused" = false ]; then
+    mkdir -p "$sdir" && printf '%s\n' "$seed" > "$sdir/seed.json" || exit 2
   fi
   t1="$(PY now)"
+  if [ -n "$SEED_ONLY" ]; then
+    say "  seeded into $sdir (reused=$reused)"
+    return 0
+  fi
   seed_s="$(python3 -I -c "print(round($t1 - $t0, 3))")"
   local boot_json='{}' load_json='{}' phases_json='{}' rss_json='{}' boot_rss_json='{}' cold_ms=''
   if [ "$ok" = 1 ]; then
@@ -228,11 +271,12 @@ b=json.loads(sys.argv[1]); a=json.loads(sys.argv[2])
 print(json.dumps({'boot_rss_kb': b.get('parent_rss_kb'), **a}))" "$boot_rss_json" "$rss_json")"
   PY record --file "$RESULTS/points.jsonl" --merge "$seed" --merge "$boot_json" --merge "$load_json" --merge "$phases_json" --merge "$rss_merge" \
     "axis=\"$axis\"" "backend=\"$backend\"" "verbs=$verbs" "digests=$digests" "objects=$objects" "seed_s=$seed_s" \
-    "data_mb=${data_mb:-null}" "cold_call_ms=${cold_ms:-null}" "measured=$([ "$ok" = 1 ] && echo true || echo false)" "why=\"$why\""
+    "data_mb=${data_mb:-null}" "cold_call_ms=${cold_ms:-null}" "seed_reused=$reused" "measured=$([ "$ok" = 1 ] && echo true || echo false)" "why=\"$why\""
   if [ "$ok" != 1 ]; then say "  not measured: $why"; fi
   if [ -n "${BENCH_KEEP:-}" ]; then :; else
     case "$pdir" in "$RUN"/p-*) rm -rf -- "$pdir" ;; esac
-    [ -z "$db" ] || pg_sql -d postgres -c "DROP DATABASE IF EXISTS $db" >/dev/null 2>&1
+    # A BENCH_STORE point keeps its database for the next run.
+    [ -z "$db" ] || [ -n "$sdir" ] || pg_sql -d postgres -c "DROP DATABASE IF EXISTS $db" >/dev/null 2>&1
   fi
 }
 
@@ -257,6 +301,10 @@ for backend in $BACKENDS; do
   done
 done
 
+if [ -n "$SEED_ONLY" ]; then
+  echo "seeded under $STORE${PG_VOLUME:+ and docker volume $PG_VOLUME}; nothing was measured"
+  exit 0
+fi
 PY table --file "$RESULTS/points.jsonl" > "$RESULTS/summary.txt"
 cat "$RESULTS/summary.txt"
 echo
