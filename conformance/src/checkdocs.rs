@@ -292,6 +292,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "IDENT/REQUIRES-REAL-PY" Core "Caller Identity";
     "IDENT/SUBJECT-KIND" Core "Caller Identity";
     "IDENT/SUBJECT-KIND-PY" Core "Caller Identity";
+    "OBJ/READ-TIER-GET" Objects "The read tier";
+    "OBJ/READ-TIER-IMPLIED" Objects "The read tier";
+    "OBJ/READ-TIER-WRITE-REFUSED" Objects "The read tier";
     "OBJ/SET-SUBJECT" Objects "Object Data Access";
     "OBJ/SET-SUBJECT-PY" Objects "Object Data Access";
     "OPENAPI/FILTERED" Core "Discovery";

@@ -336,6 +336,8 @@ pub(crate) mod webhook_verify_tests;
 pub(crate) mod requires_features_1159_tests;
 #[cfg(test)]
 pub(crate) mod requires_invoke_paths_tests;
+#[cfg(test)]
+pub(crate) mod object_read_tier_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
