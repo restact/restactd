@@ -52,9 +52,11 @@ reruns it, and rebuilds `libquickjs.a`, whenever one of them changes, for every 
 2. In a quickjs-ng clone, `git am` the series onto the new commit, drop patches upstream has merged, resolve the rest,
    and regenerate with `git format-patch`.
    Re-read upstream's `build.rs` for compile inputs outside `source_files` and `header_files` (a new file, a new
-   variable that picks the compiler or its flags) and name them in the crate patch. A crate patch is a plain diff at the
-   crate root (`git diff --no-index` against a copy of the new pristine `build.rs`), not `git format-patch` in a
-   quickjs-ng clone; give it the same `Upstream:` and `License: MIT` trailers.
+   variable that picks the compiler or its flags) and name them in the crate patch.
+   A crate patch is not `git format-patch` output from a quickjs-ng clone. Make it in a scratch directory holding
+   `a/build.rs` (the new pristine file) and `b/build.rs` (your edit) with `git diff --no-index --no-prefix a b`, which
+   `git apply` takes at the crate root, and put the commit-message header with the `Upstream:` and `License: MIT`
+   trailers above the diff, as in `crate-patches/0001`.
 3. `scripts/quickjs-vendor.sh --write`, then `--check`. Refresh `Cargo.lock` so `rquickjs-sys` is the path crate at the
    new version.
    Regenerate the T5a goldens from the pristine build (`UPDATE=1 make quickjs-differential`, which records them
