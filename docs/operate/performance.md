@@ -45,13 +45,13 @@ Every route runs the same small Rust verb (`word-count-sdk`, a component of abou
 | 100 | 1 | 0 | 13.4 ms | 14.3 ms | 296 | 31 MB | 23 MB |
 | 1,000 | 1 | 0 | 24.3 ms | 31.1 ms | 155 | 41 MB | 30 MB |
 | 10,000 | 1 | 0 | 170 ms | 184 ms | 23 | 115 MB | 101 MB |
-| 100 | 100 | 0 | 18.4 ms | 19.1 ms | 217 | 32 MB | 23 MB |
-| 1,000 | 1,000 | 0 | 73.9 ms | 76.4 ms | 55 | 42 MB | 30 MB |
-| 10,000 | 10,000 | 0 | 630 ms | 642 ms | 6.3 | 119 MB | 104 MB |
+| 100 | 100 | 0 | 13.5 ms | 14.2 ms | 296 | 49 MB | 22 MB |
+| 1,000 | 1,000 | 0 | 30.0 ms | 32.6 ms | 138 | 59 MB | 29 MB |
+| 10,000 | 10,000 | 0 | 193 ms | 224 ms | 20.6 | 147 MB | 101 MB |
 | 1 | 1 | 10,000 | 14.5 ms | 15.6 ms | 275 | 33 MB | 23 MB |
 | 1 | 1 | 100,000 | 38.1 ms | 44.0 ms | 100 | 49 MB | 30 MB |
 | 1 | 1 | 1,000,000 | 319 ms | 328 ms | 12.5 | 209 MB | 106 MB |
-| 10,000 | 10,000 | 1,000,000 | 903 ms | 917 ms | 4.4 | 292 MB | 182 MB |
+| 10,000 | 10,000 | 1,000,000 | 475 ms | 514 ms | 8.4 | 319 MB | 181 MB |
 
 #### PostgreSQL
 
@@ -63,13 +63,13 @@ The one-route, empty-store point was measured in two windows, at 18.6 and 19.6 m
 | 100 | 1 | 0 | 20.5 ms | 29.2 ms | 191 | 40 MB | 28 MB |
 | 1,000 | 1 | 0 | 36.8 ms | 47.4 ms | 107 | 55 MB | 35 MB |
 | 10,000 | 1 | 0 | 199 ms | 214 ms | 20 | 204 MB | 109 MB |
-| 100 | 100 | 0 | 61.1 ms | 69.2 ms | 65 | 40 MB | 28 MB |
-| 1,000 | 1,000 | 0 | 409 ms | 421 ms | 9.8 | 56 MB | 35 MB |
-| 10,000 | 10,000 | 0 | 4.0 s | 4.3 s | 1.0 | 262 MB | 112 MB |
+| 100 | 100 | 0 | 21.3 ms | 22.8 ms | 187 | 72 MB | 26 MB |
+| 1,000 | 1,000 | 0 | 38.9 ms | 46.9 ms | 101 | 81 MB | 33 MB |
+| 10,000 | 10,000 | 0 | 219 ms | 234 ms | 18.1 | 273 MB | 111 MB |
 | 1 | 1 | 10,000 | 19.5 ms | 20.5 ms | 205 | 39 MB | 27 MB |
 | 1 | 1 | 100,000 | 19.6 ms | 20.4 ms | 205 | 39 MB | 27 MB |
 | 1 | 1 | 1,000,000 | 19.6 ms | 24.8 ms | 203 | 39 MB | 27 MB |
-| 10,000 | 10,000 | 1,000,000 | 4.1 s | 4.5 s | 0.9 | 261 MB | 112 MB |
+| 10,000 | 10,000 | 1,000,000 | 237 ms | 262 ms | 16.8 | 226 MB | 111 MB |
 
 #### Where one call spends its time
 
@@ -84,7 +84,7 @@ This is the smallest point on the filesystem store (one route, no objects): 12.4
 | Build the executor | 3.31 ms | Partly, as below |
 | &nbsp;&nbsp;Open the store (manifests, object index, page-token key) | 0.27 ms | The store's contents |
 | &nbsp;&nbsp;Wasmtime engine and instance pool set-up | 2.86 ms | Nothing |
-| &nbsp;&nbsp;Registry restore (list deployments, read their blobs) | 0.11 ms | The deployment set |
+| &nbsp;&nbsp;Registry restore (list deployments) | 0.11 ms | The deployment set |
 | Invoke | 1.57 ms | The request |
 | &nbsp;&nbsp;Ask the server for the compiled component | 0.65 ms | The verb called |
 | &nbsp;&nbsp;Open it | 0.35 ms | The verb called |
@@ -101,7 +101,7 @@ The worker reads every deployment record and rebuilds the verb registry on every
 
 ##### Distinct deployed components
 
-On top of that, the worker reads every distinct deployed component on every call, so the cost follows the number of distinct components, not the number of routes. With 10,000 distinct components a call takes about 630 ms on the filesystem store and about 4 s on PostgreSQL, where each read is a round trip to the database. With 1,000 it is about 74 ms and 410 ms. On the filesystem store, 10,000 routes on 10,000 components cost about 630 ms against 170 ms for 10,000 routes on one component.
+The worker does not read the deployed components when it rebuilds the registry. It reads only the code of the verb it runs, when it runs it, so distinct components cost about what the same number of routes on one component costs. With 10,000 distinct components a call takes about 190 ms on the filesystem store and about 220 ms on PostgreSQL, and with 1,000 about 30 and 39 ms.
 
 ##### Stored objects
 
@@ -115,9 +115,9 @@ Memory grows the same way. At 10,000 routes the parent held 115 MB (filesystem) 
 
 #### Sizing with process isolation
 
-- Count the distinct deployed components, not only the routes. Many routes on one component cost far less than the same number of different components, and the gap is widest on PostgreSQL.
+- Count the deployed routes. The call cost follows them whether they share one component or each has its own.
 - On the filesystem store, a large object count adds to every isolated call. Past about 100,000 objects, consider PostgreSQL, whose call time did not change with the object count in these runs.
-- With 100 routes or 100 components a call stayed under about 65 ms at p50 (70 ms at p99) on either store. A deployment of thousands calls for running the benchmark against your own verbs first.
+- With 100 routes or 100 components a call stayed under about 22 ms at p50 (30 ms at p99) on either store. A deployment of thousands calls for running the benchmark against your own verbs first.
 
 ### Cold start
 
