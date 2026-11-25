@@ -322,7 +322,7 @@ host-doc: ## cargo doc for the restactd library with every optional feature, war
 	RUSTDOCFLAGS='-D warnings' cargo doc -p restactd --no-deps --features postgres,otel,openbao
 
 .PHONY: check-wit-contract
-check-wit-contract: ## Fail on any wit/ declaration change (re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update) and on any byte change to a world.wit copy; the PENDING lock and the adoption placeholder fail until the flip step runs --freeze
+check-wit-contract: ## Fail on any wit/ declaration change (re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update) and on any byte change to a world.wit copy; the PENDING lock and the adoption placeholder fail until the freeze step at the 0.1.0 tag runs --freeze
 	./scripts/check-wit-contract-selftest.sh
 	./scripts/check-wit-contract.sh
 

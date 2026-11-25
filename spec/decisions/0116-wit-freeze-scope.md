@@ -14,7 +14,7 @@ Decided 2026-10-17 (restactd #351).
 Revised 2026-10-23 (restactd #621).
 Revised 2026-11-24 (restactd #1795).
 
-Adoption: <flip date>
+Adoption: <date of the 0.1.0 tag>
 
 ## Context
 

@@ -11,7 +11,7 @@
 #   sha256 of that file itself (the single pin a JavaScript host uses) print under "Runner hashes".
 #   The notes also carry a `## Compatibility baseline` section between Downloads and Verify: the specification revision from
 #   <root>/release/protocol-revision (required: one line, 40 lowercase hex), the WIT package from <root>/wit/world.wit and a
-#   digest of <root>/wit/*.wit, the conformance version and the WIT status (`frozen.` for a final tag, `not frozen; ...` for a prerelease).
+#   digest of <root>/wit/*.wit, the conformance version and the WIT status (`frozen.` for every tag, a release candidate included; ADR-0116).
 #   Failure: exit 1, `notes: <reason>` on stderr, nothing on stdout; usage: exit 2.
 # r1 review: `--dispatch` (a boolean flag, no value) marks a workflow_dispatch rehearsal: the notes then
 # come from `## [X.Y.Z]` when it exists and else from `## [Unreleased]`; without it a tag stays strict.
@@ -236,8 +236,8 @@ notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --i
 if has "- WIT digest: sha256:$(digest_of "$R")"; then ok "files that are not .wit are outside the digest"; else bad "files that are not .wit are outside the digest"; fi
 R="$(fx_repo "$TMP" base-rc 0.1.0-rc.1 rc)"
 notes "$R" --tag v0.1.0-rc.1 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
-want    "a candidate's WIT is not frozen" "- WIT status: not frozen; it may still change before the final release."
-wantnot "a candidate never says frozen" "WIT status: frozen"
+want    "a candidate after the freeze says frozen" "- WIT status: frozen."
+wantnot "a candidate never says not frozen" "not frozen"
 want    "a candidate's conformance version is the tag version" "- Conformance: restact-conformance 0.1.0-rc.1"
 R="$(fx_repo "$TMP" base-nopin 0.1.0 final)"
 rm "$R/release/protocol-revision"

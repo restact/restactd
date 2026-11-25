@@ -6,7 +6,7 @@
 #   2. The ADR-0116 `Adoption: YYYY-MM-DD` line must hold a real calendar date.
 #   3. The byte freeze: scripts/wit-freeze.lock holds the raw sha256 of wit/world.wit, host/wit/world.wit
 #      and sdk/rust/wit/world.wit; any byte change in any copy fails, comments and whitespace included.
-# The flip step fills in the adoption date (the date of the first tag without `-rc`) and runs `scripts/check-wit-contract.sh --freeze` to write the
+# The freeze step, at the 0.1.0 tag (the first tag without `-rc`), fills in the adoption date and runs `scripts/check-wit-contract.sh --freeze` to write the
 # lock. Until then checks 2 and 3 fail on purpose, which is the merge guard for the freeze change.
 # Overrides: WIT_DIR, WIT_BASELINE, WIT_ADR (the ADR file), WIT_FREEZE_LOCK, WIT_FREEZE_ROOT (the root the
 # lock's repo-relative paths resolve against, default the repo root).
@@ -77,9 +77,9 @@ else
 fi
 
 # ---- adoption line ----
-flipmsg="Until the flip step runs this gate fails on purpose (the merge guard), so the freeze change cannot merge early. The flip step sets the ADR-0116 line to \`Adoption: YYYY-MM-DD\` and runs: scripts/check-wit-contract.sh --freeze"
+freezemsg="Until the freeze step runs this gate fails on purpose (the merge guard), so the freeze change cannot merge before the 0.1.0 tag. The freeze step sets the ADR-0116 line to \`Adoption: YYYY-MM-DD\` and runs: scripts/check-wit-contract.sh --freeze"
 line="$(grep -E '^Adoption: ' "$adr" 2>/dev/null | head -1 || true)"
-[ -n "$line" ] || { echo "ERROR: $adr has no \`Adoption: YYYY-MM-DD\` line. $flipmsg"; exit 1; }
+[ -n "$line" ] || { echo "ERROR: $adr has no \`Adoption: YYYY-MM-DD\` line. $freezemsg"; exit 1; }
 d="${line#Adoption: }"
 valid_date() { # YYYY-MM-DD, a real calendar date (pure shell, no GNU date)
   case "$1" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) return 1;; esac
@@ -94,7 +94,7 @@ valid_date() { # YYYY-MM-DD, a real calendar date (pure shell, no GNU date)
   [ "$dd" -le "$max" ]
 }
 if ! valid_date "$d"; then
-  echo "ERROR: the adoption line in $adr is \"$line\", not a real \`Adoption: YYYY-MM-DD\` date. $flipmsg"
+  echo "ERROR: the adoption line in $adr is \"$line\", not a real \`Adoption: YYYY-MM-DD\` date. $freezemsg"
   exit 1
 fi
 

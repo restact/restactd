@@ -8,7 +8,7 @@
 #   WIT_ADR=<file>          the ADR whose `Adoption:` line is checked
 #   WIT_FREEZE_LOCK=<file>  the lock (default scripts/wit-freeze.lock)
 #   WIT_FREEZE_ROOT=<dir>   the root the lock's repo-relative paths resolve against (default the repo root)
-#   adoption placeholder / "not yet"    -> fails, naming the flip step
+#   adoption placeholder / "not yet"    -> fails, naming the freeze step
 #   missing or placeholder lock         -> fails
 #   any byte change in any of the three world.wit copies -> fails, naming the file
 #   --freeze then the check             -> passes; the lock lists exactly the three paths
@@ -22,7 +22,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/check-wit-contract-selftest.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
-ph='PENDING: run scripts/check-wit-contract.sh --freeze at the flip (ADR-0116)'
+ph='PENDING: run scripts/check-wit-contract.sh --freeze at the 0.1.0 tag (ADR-0116)'
 ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fail=1; }
 
@@ -90,10 +90,10 @@ for f in $three; do
 done
 [ "$(cut -c1-64 "$tmp/fr.lock" | head -1)" = "$(sha < "$tmp/fr/wit/world.wit")" ] && ok "lock hash is the file's raw sha256" || bad "lock hash is not the raw sha256 of wit/world.wit"
 
-printf '# ADR\n\nAdoption: <flip date>\n' > "$adr"; fr
-want "the placeholder adoption line fails, naming the flip step" 'flip step runs this gate fails on purpose'
+printf '# ADR\n\nAdoption: <date of the 0.1.0 tag>\n' > "$adr"; fr
+want "the placeholder adoption line fails, naming the freeze step" 'freeze step runs this gate fails on purpose'
 printf '# ADR\n\nAdoption: not yet. The date goes here when it happens.\n' > "$adr"; fr
-want "the old \"not yet\" adoption line fails, naming the flip step" 'flip step runs this gate fails on purpose'
+want "the old \"not yet\" adoption line fails, naming the freeze step" 'freeze step runs this gate fails on purpose'
 printf '# ADR\n\nAdoption: 2026-13-45\n' > "$adr"; fr
 [ $rc -ne 0 ] && ok "an impossible date fails" || bad "Adoption: 2026-13-45 must fail"
 printf '# ADR\n\nno adoption line at all\n' > "$adr"; fr

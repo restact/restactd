@@ -111,7 +111,8 @@ WIT_LISTING="$(cd "$ROOT/wit" && export LC_ALL=C && "${SHA[@]}" -- *.wit 2>/dev/
 WIT_DIGEST="$(printf '%s\n' "$WIT_LISTING" | "${SHA[@]}")"
 WIT_DIGEST="${WIT_DIGEST%% *}"
 [[ "$WIT_DIGEST" =~ ^[0-9a-f]{64}$ ]] || die "the WIT digest is not a sha256 hex string"
-if [ "$PRE" = 1 ]; then WIT_STATUS="not frozen; it may still change before the final release."; else WIT_STATUS="frozen."; fi
+# The package froze at the 0.1.0 tag (ADR-0116), so a later release candidate is frozen too.
+WIT_STATUS="frozen."
 
 TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin"
 {
