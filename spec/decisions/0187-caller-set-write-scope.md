@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 summary: >-
   A caller may send Restact-Write-Scope, a list of object path prefixes, on a request that can run a verb. Every
   write made as that caller anywhere in the invocation tree must fall inside a prefix or is refused 403. It is
@@ -7,9 +7,9 @@ summary: >-
 ---
 # ADR-0187 — A caller-set write scope for one invocation (feature `invocation-write-scope`)
 
-**Status.** Proposed 2026-11-29. Nathan Byrd chose R1 to R6 on 2026-11-29; see "Rulings". Not yet reviewed by
-a second maintainer · **Feature token:**
-`invocation-write-scope` (new; name open) · **Relates to:** ADR-0008, ADR-0033, ADR-0044, ADR-0084, ADR-0092, ADR-0109,
+**Status.** Accepted 2026-11-29 by Nathan Byrd (maintainer), who also chose R1 to R6; see "Rulings". Not
+implemented: the draft text, registry row and code follow · **Feature token:**
+`invocation-write-scope` (new) · **Relates to:** ADR-0008, ADR-0033, ADR-0044, ADR-0084, ADR-0092, ADR-0109,
 ADR-0118, restactd#312, restactd#390. No `wit/` change.
 
 ## Context
