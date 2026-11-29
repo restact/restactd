@@ -445,6 +445,10 @@ pub(crate) mod set_subject_tests;
 pub(crate) mod read_limiter_tests;
 pub(crate) mod sse_event_gate_tests;
 
+/// ADR-0187: the invocation write scope across the isolation worker, an async operation and an idempotent replay.
+#[cfg(test)]
+pub(crate) mod write_scope_wire_tests;
+
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]
 pub(crate) mod frames_tests;

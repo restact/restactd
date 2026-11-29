@@ -49,6 +49,10 @@ pub struct WireRequest {
     /// without it is an undelegated request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// ADR-0187: the call tree's write scope as its canonical text, or absent. The worker re-parses it onto its root
+    /// frame; text it cannot read runs nothing. An older payload without it is an unscoped request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<String>,
     /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1047,6 +1051,7 @@ impl ProcessExecutor {
             groups: principal.groups.clone(),
             claims: principal.claims.clone(),
             actor: crate::delegation::invoke_actor(),
+            write_scope: crate::write_scope::invoke_write_scope().map(|s| s.wire_text()),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
@@ -2444,6 +2449,7 @@ mod tests {
             groups: vec!["platform".to_string(), "oncall".to_string()],
             claims,
             actor: None,
+            write_scope: None,
             artifact_key_b64: None,
             artifact_answer_cap: 0,
             identity_key_b64: None,
@@ -2475,6 +2481,38 @@ mod tests {
         let back: WireRequest = serde_json::from_str(legacy).unwrap();
         assert!(back.groups.is_empty());
         assert!(back.egress_connector_prefix.is_none() && back.secrets_mount_pattern.is_none());
+    }
+
+    /// ADR-0187: the call tree's write scope rides the request as its canonical text, and a request without one
+    /// stays byte-identical to what the parent sent before the feature.
+    #[test]
+    fn the_worker_request_carries_the_write_scope_when_there_is_one() {
+        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+        let req: WireRequest = serde_json::from_str(bare).unwrap();
+        assert_eq!(req.write_scope, None, "an older or unscoped payload has no scope");
+        assert!(serde_json::to_value(&req).unwrap().get("write_scope").is_none(), "an unscoped request names no member");
+
+        let scoped = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},"write_scope":"\"ws/1\", \"ws/2\""}"#;
+        let req: WireRequest = serde_json::from_str(scoped).unwrap();
+        assert_eq!(req.write_scope.as_deref(), Some(r#""ws/1", "ws/2""#));
+        let again: WireRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+        assert_eq!(again.write_scope, req.write_scope, "the text survives a round trip");
+    }
+
+    /// The parent fills the member from the scope the invoke on this thread carries, beside the actor.
+    #[test]
+    fn the_parent_fills_the_wire_scope_from_the_invoke_it_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let wire = |pe: &ProcessExecutor| pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "").write_scope;
+        assert_eq!(wire(&pe), None, "no scope on the thread, none on the wire");
+        let ws = Arc::new(crate::write_scope::WriteScope::parse_value(r#""ws/1", "ws/2""#).unwrap());
+        assert_eq!(crate::write_scope::with_invoke_write_scope(Some(ws), || wire(&pe)).as_deref(), Some(r#""ws/1", "ws/2""#));
+        let none = Arc::new(crate::write_scope::WriteScope::parse_value("none").unwrap());
+        assert_eq!(crate::write_scope::with_invoke_write_scope(Some(none), || wire(&pe)).as_deref(), Some("none"));
+        assert_eq!(wire(&pe), None, "the scope does not outlive the invoke");
     }
 
     /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own

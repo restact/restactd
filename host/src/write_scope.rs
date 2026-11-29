@@ -154,6 +154,11 @@ impl WriteScope {
         Ok(WriteScope { members: Members::Prefixes(decoded), echo })
     }
 
+    /// The text the scope crosses to a worker and into a stored record as; [`from_wire`] reads it back.
+    pub(crate) fn wire_text(&self) -> String {
+        String::from_utf8_lossy(self.echo.as_bytes()).into_owned()
+    }
+
     /// Does the scope admit a write whose target is `path`? Segment-boundary prefix match, the one predicate a path-scoped
     /// sub-token uses (ADR-0092 D4).
     pub(crate) fn contains(&self, path: &str) -> bool {
@@ -212,6 +217,12 @@ fn decode_member(raw: &str) -> Option<String> {
     (concrete && crate::wasm_exec::is_addressable_object_path(&decoded)).then(|| decoded.into_owned())
 }
 
+/// The scope a parent sent a worker, or one a stored record holds: absent, a scope, or text that is no scope. The reader
+/// that gets the last refuses to run, so a caller's bound is never dropped for want of a parse.
+pub(crate) fn from_wire(text: Option<&str>) -> Result<Option<Arc<WriteScope>>, &'static str> {
+    text.map(|t| WriteScope::parse_value(t).map(Arc::new)).transpose()
+}
+
 /// Read the field from a request's headers: absent, a scope, or a refusal.
 pub(crate) fn parse_headers(headers: &HeaderMap) -> Parsed {
     let mut lines = headers.get_all(FIELD).iter();
@@ -253,6 +264,11 @@ impl RequestWriteScope {
         }
     }
 }
+
+/// On a response replayed for an `Idempotency-Key`: the scope the original ran under (`None`: it ran unscoped). The echo
+/// layer sends it in place of the replaying request's own, and sends it whether or not that request carried the field.
+#[derive(Clone)]
+pub(crate) struct ReplayedScope(pub(crate) Option<HeaderValue>);
 
 /// Filled when a scope is applied; read by the outermost [`echo_layer`] once the response exists.
 #[derive(Clone, Default)]
@@ -303,16 +319,28 @@ pub(crate) async fn gate_layer(mut req: axum::extract::Request, next: axum::midd
 /// Outermost: stamps the applied scope on the response, and a `Vary` on a cacheable read that carries it. Present twice (the
 /// router and the server stack); the outer one makes the slot, so a `504` built outside the router still echoes.
 pub(crate) async fn echo_layer(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    // Only a request that carries the field can fill a slot, so the rest pay nothing.
-    if req.extensions().get::<EchoSlot>().is_some() || !req.headers().contains_key(FIELD) {
+    // Only a request that carries the field can fill a slot; the rest still meet a replayed record's scope below.
+    if req.extensions().get::<EchoSlot>().is_some() {
         return next.run(req).await;
     }
-    let slot = EchoSlot::default();
-    req.extensions_mut().insert(slot.clone());
+    let slot = req.headers().contains_key(FIELD).then(|| {
+        let slot = EchoSlot::default();
+        req.extensions_mut().insert(slot.clone());
+        slot
+    });
     let safe_read = matches!(*req.method(), Method::GET | Method::HEAD);
     let mut resp = next.run(req).await;
-    if let Some(v) = slot.0.get() {
-        resp.headers_mut().insert(FIELD, v.clone());
+    // A replay speaks for the original: its scope, or none, whatever the replaying request said.
+    let applied = match resp.extensions().get::<ReplayedScope>() {
+        Some(ReplayedScope(None)) => {
+            resp.headers_mut().remove(FIELD);
+            return resp;
+        }
+        Some(ReplayedScope(Some(v))) => Some(v.clone()),
+        None => slot.and_then(|s| s.0.get().cloned()),
+    };
+    if let Some(v) = applied {
+        resp.headers_mut().insert(FIELD, v);
         if safe_read && !no_store(resp.headers()) {
             vary_on_field(resp.headers_mut());
         }
