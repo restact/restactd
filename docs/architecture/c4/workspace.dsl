@@ -38,6 +38,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                     sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
                     unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
+                    write_scope = component "write_scope" "The invocation write scope: the Restact-Write-Scope request field bounds what one request may write." "Rust module" "Component"
                 }
                 group "Execution engine" {
                     identity = component "identity" "Pairwise caller identity: the keyed derivation a verb sees in place of a real subject, the key id that…" "Rust module" "Component"
@@ -456,6 +457,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_webhook_replay_fs_webhook_replay = restactd.host.webhook_replay_fs -> restactd.host.webhook_replay "uses" "" "Minor"
         r_worker_confine = restactd.host.worker -> restactd.host.confine "uses" "" "Minor"
         r_worker_lib = restactd.host.worker -> restactd.host.lib "uses" "" "Minor"
+        r_write_scope_lib = restactd.host.write_scope -> restactd.host.lib "uses" "" "Minor"
         cli.core.client -> cli.core.exit "uses"
         cli.core.client -> cli.core.output "uses"
         cli.core.client -> cli.core.problem "uses"
@@ -635,6 +637,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.store
             include restactd.host.unread_body
             include restactd.host.wasm_exec
+            include restactd.host.write_scope
             exclude r_compile_cache_wasm_exec
             exclude r_lib_app_state
             exclude r_lib_policy

@@ -1135,6 +1135,9 @@ pub(crate) async fn serve(
     // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
     // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
     let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));
+    // ADR-0187: outside the deadline and slot layers too, so a 504 built there after dispatch applied the scope still echoes it;
+    // a 408 or a refusal before dispatch has applied none and carries none.
+    let app = app.layer(axum::middleware::from_fn(crate::write_scope::echo_layer));
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.

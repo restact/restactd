@@ -8,6 +8,9 @@ pub(crate) mod listen_hyper_cap_tests;
 pub(crate) mod listen_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_http_tests;
+/// ADR-0187: the invocation write scope's parser, layers and the request's own write.
+#[cfg(test)]
+pub(crate) mod write_scope_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
