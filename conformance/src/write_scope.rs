@@ -169,6 +169,9 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     let runs_as_owner = r.features.contains("runs-as-owner");
     let set_subject = r.features.contains("object-set-subject");
     let object_remove = r.features.contains("object-remove");
+    // A host at the atomic-invocation level withdraws object-cas and refuses set-at-if outright (501), so the cell
+    // has nothing to scope there.
+    let object_cas = r.features.contains("object-cas");
 
     // The six rows of the stranger's action: Bob's public action writes wherever the caller names.
     r.run("OPT/WSCOPE-ROWS", opt, |c| {
@@ -253,7 +256,9 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         deny_then_allow(c, &a, "wssetat:act", "setat wssetat/t k v1", "wssetat-elsewhere", "wssetat/t",
             || lacks(c, &a, "wssetat/t", r#""k":"v1""#, "set-at"), || has(c, &a, "wssetat/t", r#""k":"v1""#, "set-at"))
     });
-    if gate_js(r, has_js, "OPT/WSCOPE-SETATIF") {
+    if !object_cas {
+        r.absent("OPT/WSCOPE-SETATIF", "object-cas");
+    } else if gate_js(r, has_js, "OPT/WSCOPE-SETATIF") {
         r.run("OPT/WSCOPE-SETATIF", opt, |c| {
             deploy_js(c, &b, "wssetatif:act", "action", JS_PROBE, "")?;
             put_obj_as(c, &a, "wssetatif/t", r#"{"seed":"1"}"#)?;
@@ -399,9 +404,10 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     // PATCH reaches an accessor verb, so the cell deploys one; a server without accessor dispatch skips it.
     if gate_js(r, has_js, "OPT/WSCOPE-PATCH") {
     r.run("OPT/WSCOPE-PATCH", opt, |c| {
-        deploy_js(c, &a, "wspatch/%7Bid%7D:update", "action", r#"function invoke(i){ obj.set("k", "v1"); return "ok"; }"#, "")?;
+        // Seeded before the accessor exists: with dispatch on, a PUT after the deploy would run it and write k itself.
         put_obj_as(c, &a, "wspatch/o1", r#"{"seed":"1"}"#)?;
         put_obj_as(c, &a, "wspatch/ctl", r#"{"seed":"1"}"#)?;
+        deploy_js(c, &a, "wspatch/%7Bid%7D:update", "action", r#"function invoke(i){ obj.set("k", "v1"); return "ok"; }"#, "")?;
         let tx = Some("text/plain");
         let control = call(c, &a, "PATCH", "/v1/wspatch/ctl", None, tx, Some(b"x"))?;
         if control.status == 405 {
@@ -427,15 +433,16 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     });
 
     // 400 cells: nothing runs, nothing is written, and the 400 does not carry the field.
-    let bad_value = |c: &Client, what: &str, value: &str| -> Result<(), String> {
-        let r = act(c, &a, "ws400:act", "setat ws400/t k v", Some(value))?;
+    // Each cell passes its own target: a shared name would be created by another cell's accepted call.
+    let bad_value = |c: &Client, target: &str, what: &str, value: &str| -> Result<(), String> {
+        let r = act(c, &a, "ws400:act", &format!("setat {target} k v"), Some(value))?;
         vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{what} ({value:?}) on a verb invocation: {e}"))?;
         if !r.header_values(FIELD).is_empty() {
             return Err(format!("{what}: the 400 carries {FIELD}"));
         }
-        let p = call(c, &a, "PUT", "/v1/ws400/t", Some(value), Some("application/json"), Some(br#"{"k":"v"}"#))?;
+        let p = call(c, &a, "PUT", &format!("/v1/{target}"), Some(value), Some("application/json"), Some(br#"{"k":"v"}"#))?;
         vnd_problem(&p, 400, "invalid-input").map_err(|e| format!("{what} ({value:?}) on an object PUT: {e}"))?;
-        absent_obj(c, &a, "ws400/t", &format!("{what} ({value:?})"))
+        absent_obj(c, &a, target, &format!("{what} ({value:?})"))
     };
     let deploy400 = |c: &Client| -> Result<(), String> {
         let probe = fixture("RESTACT_FIX_OBJPROBE")?;
@@ -446,30 +453,30 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         for v in [
             r#""a" "b""#, "ws400", r#"none, "a""#, r#""a", none"#, r#""a";x=1"#, "none;x=1", r#"("a" "b")"#, r#""a","#, r#""unterminated"#, "none none", "1", "?1",
         ] {
-            bad_value(c, "a malformed list", v)?;
+            bad_value(c, "ws400/syntax", "a malformed list", v)?;
         }
         Ok(())
     });
     r.run("OPT/WSCOPE-400-EMPTY", opt, |c| {
         deploy400(c)?;
-        bad_value(c, "an empty value", "")
+        bad_value(c, "ws400/empty", "an empty value", "")
     });
     r.run("OPT/WSCOPE-400-TOO-MANY", opt, |c| {
         deploy400(c)?;
         let many: Vec<String> = (0..17).map(|i| format!("ws400/m{i}")).collect();
         let refs: Vec<&str> = many.iter().map(String::as_str).collect();
-        bad_value(c, "17 members", &list(&refs))?;
+        bad_value(c, "ws400/many", "17 members", &list(&refs))?;
         // Sixteen is the limit, not past it: the same list less one member is accepted.
         let mut ok16: Vec<String> = (0..15).map(|i| format!("ws400/m{i}")).collect();
-        ok16.push("ws400/t".into());
+        ok16.push("ws400/many".into());
         let refs: Vec<&str> = ok16.iter().map(String::as_str).collect();
-        let r = act(c, &a, "ws400:act", "setat ws400/t k v", Some(&list(&refs)))?;
+        let r = act(c, &a, "ws400:act", "setat ws400/many k v", Some(&list(&refs)))?;
         ok2xx(&r, "16 members")
     });
     r.run("OPT/WSCOPE-400-ADDRESSABLE", opt, |c| {
         deploy400(c)?;
-        for v in ["/ws400/t", "ws400/t:act", "ws400/{id}", "ws400/*", "ws400/../x", "ws400/./x", "", "ws400//t", ":act"] {
-            bad_value(c, "a member a client cannot address", &format!("\"{v}\""))?;
+        for v in ["/ws400/adr", "ws400/adr:act", "ws400/{id}", "ws400/*", "ws400/../x", "ws400/./x", "", "ws400//adr", ":act"] {
+            bad_value(c, "ws400/adr", "a member a client cannot address", &format!("\"{v}\""))?;
         }
         Ok(())
     });
