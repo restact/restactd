@@ -372,14 +372,25 @@ all_legs() {
 
 [ -x ./target/debug/restactd ] || { echo "build first: cargo build -p restactd -p restact-conformance" >&2; exit 1; }
 
+# RESTACT_WRITE_SCOPE_LEGS narrows a run to some of: inproc isolation atomic isoatomic.
+leg() { case " ${RESTACT_WRITE_SCOPE_LEGS:-inproc isolation atomic isoatomic} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+if leg inproc; then
 say "In-process"
 all_legs inproc && extras inproc && connector_cells inproc
+fi
+if leg isolation; then
 say "Under process isolation"
 all_legs isolation RESTACT_ISOLATION=process && extras isolation && connector_cells isolation
+fi
+if leg atomic; then
 say "Atomic invocation, in-process"
 all_legs atomic RESTACT_CONSISTENCY=atomic-invocation
+fi
+if leg isoatomic; then
 say "Atomic invocation, under process isolation"
 all_legs isoatomic RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process
+fi
 
 say "Results: $PASS passed, $FAIL failed"
 # A run that asserted next to nothing (a leg that never booted) must not read as a pass.

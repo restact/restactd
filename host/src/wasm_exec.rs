@@ -1888,7 +1888,31 @@ const MAX_FOREIGN_PATHS: usize = 32;
 /// drive a commit and read the store.
 #[cfg(test)]
 fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
-    let _ = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation);
+    let _ = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, None);
+}
+
+/// Every object a frame's buffer holds a write for lies inside the scope that bound the frame, before any lock is taken.
+fn recheck_write_scope(
+    d: &ObjData,
+    principal: &Principal,
+    scope: Option<&crate::write_scope::TreeWriteScope>,
+) -> std::result::Result<(), InvokeError> {
+    if scope.is_none() {
+        return Ok(());
+    }
+    let check = |target: &str| data::write_scope_refusal(scope, principal, target);
+    if !d.wrote_instance.is_empty() {
+        check(&d.object_path)?;
+    }
+    if !d.wrote_shared.is_empty() {
+        check(&d.def_path)?;
+    }
+    for (path, buf) in &d.foreign {
+        if !buf.wrote.is_empty() {
+            check(path)?;
+        }
+    }
+    d.blob_holds.keys().try_for_each(|path| check(path))
 }
 
 /// Defence in depth for the capability layer's refusal (restact#784): every buffered tombstone
@@ -1920,7 +1944,15 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// A refusal discards the invocation's writes and the caller receives it. The policy drops at
 /// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
 /// governing policy cannot be resolved fails the commit with `Unavailable`.
-fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal, atomic: bool) -> std::result::Result<(), InvokeError> {
+fn persist_object_data_checked(
+    ctx: &ExecCtx,
+    d: &ObjData,
+    principal: &Principal,
+    atomic: bool,
+    scope: Option<&crate::write_scope::TreeWriteScope>,
+) -> std::result::Result<(), InvokeError> {
+    // The call-time checks decided every write; this is the backstop for a site that missed one (ADR-0187).
+    recheck_write_scope(d, principal, scope)?;
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
     refuse_reserved_tombstones(d)?;
@@ -2926,6 +2958,21 @@ impl HostState {
         Ok(())
     }
 
+    /// The invocation write scope (ADR-0187), asked of every write BEFORE anything stored at `target` is read.
+    fn scope_refusal(&self, target: &str) -> std::result::Result<(), InvocationError> {
+        data::write_scope_refusal(self.write_scope.as_deref(), &self.principal, target).map_err(invoke_error_to_ie)
+    }
+
+    /// The object a write of `name` on the bound object lands on: the definition object for a `shared`-scoped member
+    /// (the registry says, no stored state is read), else the bound object. An unbound frame has none, which no scope holds.
+    fn bound_write_target(&self, name: &str) -> String {
+        let Some(d) = self.data.as_ref() else { return String::new() };
+        match self.ctx.registry.resolve_property(&d.object_path, name) {
+            Some((p, _, def)) if p.scope == PropScope::Shared => def,
+            _ => d.object_path.clone(),
+        }
+    }
+
     /// ADR-0181: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
     /// owner started the work, directly or through `runs_as=owner`); decided from per-frame state only, never from
     /// anything a verb controls. Runs after the refusals above and before any store access.
@@ -3272,6 +3319,7 @@ impl HostState {
         // Refused before any buffering.
         self.write_refusal()?;
         refuse_nul(None, &name, &[&value])?;
+        self.scope_refusal(&self.bound_write_target(&name))?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
         let decision = {
@@ -3387,6 +3435,7 @@ impl HostState {
         if is_bound {
             return self.set_value(name, value, check_only);
         }
+        self.scope_refusal(&path)?;
         // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
         // write set (bound + foreign) commits together at frame success, and a
         // trap discards everything. The write-check runs NOW against the buffered
@@ -3472,6 +3521,7 @@ impl HostState {
         // under the target's write lock, an explicit external effect that is not
         // rolled back if the invocation later traps. Gated exactly as `set-at`
         // (cross-object write-policy intersection).
+        self.scope_refusal(&path)?;
         self.ctx
             .object_set_at_if(&path, &name, value, expected, &self.principal)
             .map_err(object_write_error_to_ie)
@@ -3521,6 +3571,7 @@ impl HostState {
             (None, Some(b)) if !b.is_empty() => b.clone(),
             _ => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
+        self.scope_refusal(&target)?;
         let ctx = self.ctx.clone();
         let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
         ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
@@ -4082,6 +4133,8 @@ impl rest_act::plugin::object::Host for HostState {
         if is_reserved_property(&name) {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
+        // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
+        self.scope_refusal(&self.bound_write_target(&name))?;
         let decision = {
             let d = match self.data.as_ref() {
                 Some(d) => d,
@@ -4217,6 +4270,7 @@ impl rest_act::plugin::object::Host for HostState {
         if is_bound {
             return self.remove(name);
         }
+        self.scope_refusal(&path)?;
         if self.atomic() {
             return self.buffer_foreign_remove(path, name);
         }
@@ -4440,6 +4494,8 @@ impl rest_act::plugin::event::Host for HostState {
                 "this event name is reserved for the server".to_string(),
             ));
         }
+        // Before the payload is charged, retained, buffered or delivered: a refused event leaves no trace.
+        self.scope_refusal(&topic)?;
         let publisher = crate::events::verb_publisher(&self.route_pattern);
         // The payload plus the stamp it will carry is already a floor on the stored size, so an
         // oversized payload is refused before it is parsed or copied.
@@ -5910,7 +5966,7 @@ fn invoke_core_resolved(
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() && !discarded {
                     if let Some(d) = store.data().data.as_ref() {
-                        if let Err(e) = persist_object_data_checked(ctx, d, principal, frame_atomic(ctx, store.data().http.as_ref())) {
+                        if let Err(e) = persist_object_data_checked(ctx, d, principal, frame_atomic(ctx, store.data().http.as_ref()), write_scope.as_deref()) {
                             r = Err(e);
                         }
                     }
@@ -6314,7 +6370,7 @@ fn invoke_native(
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
-                if let Err(e) = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation) {
+                if let Err(e) = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, write_scope.as_deref()) {
                     result = Err(match e {
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
@@ -8262,6 +8318,9 @@ mod set_at_if_non_reader_tests;
 
 #[cfg(test)]
 mod write_scope_tests;
+
+#[cfg(test)]
+mod write_scope_site_tests;
 
 #[cfg(test)]
 mod component_charge_tests;

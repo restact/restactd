@@ -263,3 +263,39 @@ fn the_switch_is_refused_before_the_stamp_is_read() {
     let scoped = run(&e, "ws/1:act", &who("alice"), Some(scope("\"ws/1\"")));
     assert!(matches!(&scoped, Err(InvokeError::Forbidden(m)) if m == SWITCH_REFUSAL), "decided before the stamp is read: {scoped:?}");
 }
+
+#[test]
+fn the_switch_refusal_comes_after_the_execute_check() {
+    let e = exec();
+    let handler: NativeHandler = Arc::new(|_| Ok(b"ran".to_vec()));
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::owner_only("bob"));
+    spec.runs_as_owner = true;
+    e.register_native_verb("wx/{id}:act", spec, handler);
+    // A caller who may not run the verb learns only that, never that it would switch owners.
+    let alice = run(&e, "wx/1:act", &who("alice"), Some(scope("\"wx/1\"")));
+    match alice {
+        Err(InvokeError::Forbidden(m)) => assert_ne!(m, SWITCH_REFUSAL, "the execute refusal answers first"),
+        other => panic!("expected the execute refusal: {other:?}"),
+    }
+    let anon = run(&e, "wx/1:act", &Principal::anonymous(), Some(scope("\"wx/1\"")));
+    assert!(matches!(anon, Err(InvokeError::Unauthorized)), "{anon:?}");
+    // The owner may run it, and a scope naming her own object admits the switch.
+    run(&e, "wx/1:act", &who("bob"), Some(scope("\"wx/1\""))).expect("the owner's own verb runs under her scope");
+}
+
+#[test]
+fn a_delegated_root_is_scoped_as_the_grants_subject() {
+    let e = exec();
+    let seen: Seen = Default::default();
+    register(&e, "wo/{id}:own", "own", "alice", true, None, &seen);
+    register(&e, "wb/{id}:act", "theirs", "bob", true, None, &seen);
+    let delegated = |route: &str| {
+        crate::delegation::with_invoke_actor(Some("agent".to_string()), || run(&e, route, &who("alice"), Some(scope("\"x\""))))
+    };
+    // The delegated principal's subject is the grant's (alice), so alice's own switch is admitted and bound.
+    delegated("wo/1:own").expect("the grant's own runs_as=owner verb runs under the scope");
+    assert_eq!(seen.lock().unwrap()[0].2.as_deref(), Some("alice"));
+    // Another owner's is refused, however the root was reached.
+    assert!(matches!(delegated("wb/1:act"), Err(InvokeError::Forbidden(m)) if m == SWITCH_REFUSAL));
+    assert_eq!(seen.lock().unwrap().len(), 1, "the refused verb never ran");
+}

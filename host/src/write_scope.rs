@@ -42,8 +42,6 @@ pub(crate) struct WriteScope {
 /// never reachable by a guest, so no verb can widen, replace or drop it.
 #[derive(Debug)]
 pub(crate) struct TreeWriteScope {
-    /// Read by the write sites.
-    #[allow(dead_code)]
     pub(crate) scope: Arc<WriteScope>,
     /// The scoping caller: the tree's root principal's REAL subject, never a pairwise one (ADR-0173).
     subject: Option<String>,
@@ -54,9 +52,21 @@ impl TreeWriteScope {
         Self { scope, subject: root.subject.clone() }
     }
 
-    /// May a frame run with `owner`'s authority? Only the scoping caller's own.
+    /// May a frame run with `owner`'s authority? Only the scoping caller's own. An anonymous scoped root has no
+    /// subject, so it admits no owner (a verb's owner is never anonymous); it is still bound ([`Self::binds`]).
     pub(crate) fn admits_owner(&self, owner: &str) -> bool {
         self.subject.as_deref() == Some(owner)
+    }
+
+    /// Is a frame running as `frame` bound by the scope? Its REAL subject is the scoping caller's. An anonymous root
+    /// scopes the anonymous frames under it (`None` equals `None`), so a scoped anonymous caller is bounded as any other.
+    pub(crate) fn binds(&self, frame: &crate::auth::Principal) -> bool {
+        frame.subject == self.subject
+    }
+
+    /// Does the scope admit a write whose target is `path`?
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.scope.contains(path)
     }
 }
 
