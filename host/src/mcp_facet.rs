@@ -766,9 +766,9 @@ impl RestactMcpServer {
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             if kind == VerbKind::Function {
-                crate::invoke::invoke_http_function(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("GET"), principal, body, crate::Preconditions::default(), Vec::new(), actor, deadline).await
+                crate::invoke::invoke_http_function(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("GET"), principal, body, crate::Preconditions::default(), Vec::new(), actor, None, deadline).await
             } else {
-                crate::invoke::invoke_http_action(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("POST"), principal, None, body, Vec::new(), actor, deadline).await
+                crate::invoke::invoke_http_action(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("POST"), principal, None, body, Vec::new(), actor, None, deadline).await
             }
         } else if kind == VerbKind::Function {
             invoke_op(
@@ -780,11 +780,12 @@ impl RestactMcpServer {
                 crate::Preconditions::default(),
                 crate::collect_request_headers(&headers, &deleg),
                 deleg.as_ref().map(|d| d.actor.clone()),
+                None,
                 deadline,
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline).await
+            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), None, deadline).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }

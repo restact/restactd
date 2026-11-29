@@ -896,6 +896,7 @@ impl WasmtimeExecutor {
             owner: "anonymous".to_string(),
             owner_chain: false,
             actor: None,
+            write_scope: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
             http: None,
             invoker_granted: false,

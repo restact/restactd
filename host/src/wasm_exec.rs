@@ -1495,7 +1495,7 @@ pub(crate) fn fire_hook(
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, resolved, None);
+    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None);
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
     // worker's response, and the parent debits it, so the charge is the same on both backends.
@@ -1763,6 +1763,9 @@ struct HostState {
     /// The delegation record on this frame (ADR-0109 D6 a): the actor whose grant
     /// bounds the work, or `None`. Beside `invoker`; see `invoke_core`.
     actor: Option<String>,
+    /// The write scope of the request this tree serves (ADR-0187), or `None`. One value per tree, set once by
+    /// `run_tree` and passed down unchanged, so a composed or `runs_as=owner` frame cannot drop or widen it.
+    write_scope: Option<Arc<crate::write_scope::TreeWriteScope>>,
     /// Whether THIS frame's verb was deployed with the invoker grant
     /// (`?invoker=1`, ADR-0084) — evaluated per-frame from the resolved verb's
     /// own `invoker_grant`, not inherited down the tree. Deny-by-default:
@@ -3201,6 +3204,7 @@ impl HostState {
             &self.principal,
             &self.invoker,
             &self.actor,
+            &self.write_scope,
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
@@ -5501,12 +5505,13 @@ fn invoke_core(
     principal: &Principal,
     invoker: &Principal,
     actor: &Option<String>,
+    write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     caller: CallerCtx,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, verb) = split_route(route);
     let resolved = resolve_route_def(&ctx.registry, object_path, verb)?;
     let result = invoke_core_resolved(
-        ctx, route, input, pool, llm_calls, tree_deadline, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved, None,
+        ctx, route, input, pool, llm_calls, tree_deadline, delegation_refusal, call_stack, principal, invoker, actor, write_scope, caller, resolved, None,
     )
     .map_err(rewrite_not_deployed);
     // A composed child is judged at its own boundary, so its caller never reads a forged code.
@@ -5541,6 +5546,9 @@ fn invoke_core_resolved(
     // actor), and never re-derived from anything but the caller's own frame --
     // except that a switch into STAMPED code takes the stamp's actor (D6 c).
     actor: &Option<String>,
+    // The request's write scope (ADR-0187), beside `actor`: set once by `run_tree`, passed down unchanged through every
+    // hop and across a `runs_as=owner` switch, and `None` for a tree no request scoped (a hook, a firing).
+    write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     caller: CallerCtx,
     // Resolved by `invoke_core`, or by the root before `run_tree` (the ancestor walk, draft §Resolution): the DEFINITION, its
     // definition path (the pattern, e.g. `counters/{id}`, which a `shared` data property's single
@@ -5663,6 +5671,14 @@ fn invoke_core_resolved(
     let owner_authority;
     let mut frame_actor: Option<String> = actor.clone();
     let principal: &Principal = if dv.runs_as_owner {
+        // ADR-0187 R2: a scoped tree does not run with another owner's authority, whoever started it and whether this is
+        // the root or a composed call. Decided from the record alone, before the stamp read below, so the answer does
+        // not depend on stored state.
+        if let Some(ws) = write_scope {
+            if !ws.admits_owner(&dv.policy.owner) {
+                return Err(InvokeError::Forbidden(crate::write_scope::SWITCH_REFUSAL.to_string()));
+            }
+        }
         // ADR-0109 D6 c, stamp-check site 1 of 3: every authority switch into a
         // stamped verb, whoever the caller and whatever the path (a direct
         // request, a composition hop, a registration firing, an anonymous GET of
@@ -5727,6 +5743,7 @@ fn invoke_core_resolved(
             principal,
             invoker,
             &frame_actor,
+            write_scope,
             owner_chain,
             effective,
             native_fn,
@@ -5850,6 +5867,7 @@ fn invoke_core_resolved(
                 owner: dv.policy.owner.clone(),
                 owner_chain,
                 actor: frame_actor.clone(),
+                write_scope: write_scope.clone(),
                 invoker_granted: dv.invoker_grant,
                 effective,
                 fan_out: 0,
@@ -6197,6 +6215,7 @@ fn invoke_native(
     principal: &Principal,
     invoker: &Principal,
     actor: &Option<String>,
+    write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     owner_chain: bool,
     effective: CapSet,
     native_fn: NativeHandler,
@@ -6264,6 +6283,7 @@ fn invoke_native(
         owner: dv.policy.owner.clone(),
         owner_chain,
         actor: actor.clone(),
+        write_scope: write_scope.clone(),
         invoker_granted: dv.invoker_grant,
         effective,
         fan_out: 0,
@@ -6971,6 +6991,7 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
+            crate::write_scope::invoke_write_scope(),
             resolved,
             entry,
         );
@@ -7070,6 +7091,7 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
+            crate::write_scope::invoke_write_scope(),
             resolved,
             entry,
         );
@@ -7093,6 +7115,8 @@ fn run_tree(
     principal: &Principal,
     // ADR-0109 D6 a: the delegation actor of this tree's root frame, or `None`.
     actor: Option<String>,
+    // ADR-0187: the request's write scope, or `None` (a hook, a firing, an unscoped request). Bound to the root principal here.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
     resolved: (Arc<DeployedVerb>, String, String),
     entry: Option<&crate::http_verb::frame::HttpEntry>,
@@ -7132,8 +7156,9 @@ fn run_tree(
         under_http: false,
         owner_chain: false,
     };
+    let write_scope = write_scope.map(|s| Arc::new(crate::write_scope::TreeWriteScope::new(s, principal)));
     let result = invoke_core_resolved(
-        ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
+        ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, &write_scope, root, resolved, entry,
     )
     .map_err(rewrite_not_deployed);
     let result = gate_guest_codes(result, &delegation_refusal);
@@ -7658,6 +7683,7 @@ mod llm_call_site_tests {
             owner: "alice".to_string(),
             owner_chain: true,
             actor: None,
+            write_scope: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
@@ -7870,6 +7896,7 @@ mod script_blob_read_tests {
             owner: who.to_string(),
             owner_chain: true,
             actor: None,
+            write_scope: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,
@@ -8232,6 +8259,9 @@ pub(crate) mod store_read_fault_tests;
 
 #[cfg(test)]
 mod set_at_if_non_reader_tests;
+
+#[cfg(test)]
+mod write_scope_tests;
 
 #[cfg(test)]
 mod component_charge_tests;

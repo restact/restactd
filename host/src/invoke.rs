@@ -220,6 +220,8 @@ pub(crate) async fn invoke_op(
     headers: Vec<(String, String)>,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
@@ -247,7 +249,9 @@ pub(crate) async fn invoke_op(
         crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke(&route2, Some(required), &principal, input))
+                    crate::write_scope::with_invoke_write_scope(write_scope, || {
+                        crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke(&route2, Some(required), &principal, input))
+                    })
                 })
             })
         })
@@ -579,6 +583,8 @@ pub(crate) async fn invoke_action(
     headers: Vec<(String, String)>,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     deadline: Option<std::time::Instant>,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
@@ -586,7 +592,7 @@ pub(crate) async fn invoke_action(
     // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
     // skip another's action. So an anonymous request ignores the key and just runs.
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
-        return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor, deadline).await;
+        return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor, write_scope, deadline).await;
     };
     // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
     // verb runs.
@@ -610,8 +616,10 @@ pub(crate) async fn invoke_action(
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    crate::wasm_exec::with_request_deadline(deadline, || {
-                        claim.state.exec.invoke(&route2, Some(VerbKind::Action), &principal, input)
+                    crate::write_scope::with_invoke_write_scope(write_scope, || {
+                        crate::wasm_exec::with_request_deadline(deadline, || {
+                            claim.state.exec.invoke(&route2, Some(VerbKind::Action), &principal, input)
+                        })
                     })
                 })
             })
@@ -856,6 +864,8 @@ async fn run_http_verb(
     body: Bytes,
     headers: Vec<(String, String)>,
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     mut claim: Option<IdemClaim>,
     mut webhook: Option<WebhookRun>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
@@ -895,7 +905,9 @@ async fn run_http_verb(
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke_http(&route2, Some(kind), &principal, input, entry))
+                    crate::write_scope::with_invoke_write_scope(write_scope, || {
+                        crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke_http(&route2, Some(kind), &principal, input, entry))
+                    })
                 })
             })
         });
@@ -1002,10 +1014,12 @@ pub(crate) async fn invoke_http_function(
     pre: Preconditions,
     headers: Vec<(String, String)>,
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
-    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, None, None, deadline).await {
+    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, write_scope, None, None, deadline).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Function, run, &reqctx, &who, Some(&pre)),
         Err(resp) => *resp,
     }
@@ -1024,6 +1038,8 @@ pub(crate) async fn invoke_http_action(
     body: Bytes,
     headers: Vec<(String, String)>,
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
@@ -1051,7 +1067,7 @@ pub(crate) async fn invoke_http_action(
         }
         None => None,
     };
-    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, claim, webhook, deadline).await {
+    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, write_scope, claim, webhook, deadline).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, &who, None),
         Err(resp) => *resp,
     }

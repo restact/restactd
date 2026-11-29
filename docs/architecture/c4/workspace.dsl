@@ -453,6 +453,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
         r_wasm_exec_telemetry = restactd.host.wasm_exec -> restactd.host.telemetry "uses"
         r_wasm_exec_wasi_limits = restactd.host.wasm_exec -> restactd.host.wasi_limits "uses" "" "Minor"
+        r_wasm_exec_write_scope = restactd.host.wasm_exec -> restactd.host.write_scope "uses" "" "Minor"
         r_webhook_replay_fs_store = restactd.host.webhook_replay_fs -> restactd.host.store "uses" "" "Minor"
         r_webhook_replay_fs_webhook_replay = restactd.host.webhook_replay_fs -> restactd.host.webhook_replay "uses" "" "Minor"
         r_worker_confine = restactd.host.worker -> restactd.host.confine "uses" "" "Minor"
@@ -650,6 +651,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_wasm_exec_app_state
             exclude r_wasm_exec_management
             exclude r_wasm_exec_replay_floor
+            exclude r_wasm_exec_write_scope
             autoLayout tb
         }
         component restactd.host "HostExecutionEngine" {

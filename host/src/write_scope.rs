@@ -18,6 +18,9 @@ pub(crate) const MAX_MEMBERS: usize = 16;
 /// The detail of every refusal; it names no stored value, so the answer is the same whatever is at the target.
 pub(crate) const REFUSAL: &str = "outside this request's write scope";
 
+/// The detail of the refusal to enter a frame that would run as another owner; fixed, so it names no stored value.
+pub(crate) const SWITCH_REFUSAL: &str = "a scoped request does not enter a verb that runs with another owner's authority";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Members {
     /// The Token `none`: no write is admitted.
@@ -32,6 +35,54 @@ pub(crate) struct WriteScope {
     members: Members,
     /// The canonical text of the members as received; the response echoes it and a worker re-parses it.
     pub(crate) echo: HeaderValue,
+}
+
+/// The scope one call tree runs under: what the frames beside it carry (ADR-0187). Computed once per tree from the
+/// request's field and its root principal, never a field of `Principal` (a `runs_as=owner` switch builds a new one) and
+/// never reachable by a guest, so no verb can widen, replace or drop it.
+#[derive(Debug)]
+pub(crate) struct TreeWriteScope {
+    /// Read by the write sites.
+    #[allow(dead_code)]
+    pub(crate) scope: Arc<WriteScope>,
+    /// The scoping caller: the tree's root principal's REAL subject, never a pairwise one (ADR-0173).
+    subject: Option<String>,
+}
+
+impl TreeWriteScope {
+    pub(crate) fn new(scope: Arc<WriteScope>, root: &crate::auth::Principal) -> Self {
+        Self { scope, subject: root.subject.clone() }
+    }
+
+    /// May a frame run with `owner`'s authority? Only the scoping caller's own.
+    pub(crate) fn admits_owner(&self, owner: &str) -> bool {
+        self.subject.as_deref() == Some(owner)
+    }
+}
+
+thread_local! {
+    /// The scope of the root frame the next `Executor::invoke` on this thread starts.
+    static INVOKE_WRITE_SCOPE: std::cell::RefCell<Option<Arc<WriteScope>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (a synchronous `Executor::invoke`) so that the tree it starts carries `scope`. The `Executor` trait takes a
+/// `Principal` only, so the scope reaches the executor on this thread, set and restored around the one invoke, as the
+/// delegation actor does (ADR-0109 D4). `run_tree` reads it once into the root frame; every later frame, hook and worker
+/// takes it from the frame it descends from, never from here.
+pub(crate) fn with_invoke_write_scope<R>(scope: Option<Arc<WriteScope>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<WriteScope>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INVOKE_WRITE_SCOPE.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(INVOKE_WRITE_SCOPE.with(|c| c.replace(scope)));
+    f()
+}
+
+/// The scope the root frame of the invoke now starting on this thread carries.
+pub(crate) fn invoke_write_scope() -> Option<Arc<WriteScope>> {
+    INVOKE_WRITE_SCOPE.with(|c| c.borrow().clone())
 }
 
 /// What the request's field lines said.
