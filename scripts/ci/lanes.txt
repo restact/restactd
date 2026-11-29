@@ -31,6 +31,7 @@ A|replay-floor|RESTACT_REQUIRE_JS=1 ./scripts/replay-floor-test.sh
 A|remove|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
 A|path-cap|./scripts/path-cap-test.sh
 A|attested-codes|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/attested-codes-test.sh
+A|write-scope|RESTACT_REQUIRE_JS=1 ./scripts/write-scope-test.sh
 A|reset|./scripts/reset-test.sh
 A|checkpoint|./scripts/checkpoint-test.sh
 A|pairwise-identity|RESTACT_REQUIRE_JS=1 ./scripts/pairwise-identity-test.sh
