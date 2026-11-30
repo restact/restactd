@@ -562,3 +562,19 @@ async fn the_facet_route_passes_the_field_through_the_gate() {
         }
     }
 }
+
+/// The probe listener has no `/v1` route, so the field is refused there as on any other route, and an ordinary probe
+/// is unchanged.
+#[tokio::test]
+async fn the_probe_router_refuses_the_field_and_answers_a_plain_probe() {
+    let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+    let app = crate::server::router::build_probe_router(st, std::time::Duration::from_secs(5));
+    for v in ["none", r#""a""#] {
+        let req = Request::builder().uri("/healthz").header(FIELD, v).body(Body::empty()).expect("request");
+        let resp = app.clone().oneshot(req).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "/healthz with {v:?}");
+    }
+    let req = Request::builder().uri("/healthz").body(Body::empty()).expect("request");
+    assert_eq!(app.oneshot(req).await.expect("response").status(), StatusCode::OK);
+}

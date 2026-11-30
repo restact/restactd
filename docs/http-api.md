@@ -764,7 +764,7 @@ token carries. The design is in ADR-0187; discovery advertises the
 feature token `invocation-write-scope`.
 
 ```sh
-curl -X POST -H 'Authorization: Bearer $TOKEN' -H 'Restact-Write-Scope: "ws/1", "ws/2/notes"' \
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Restact-Write-Scope: "ws/1", "ws/2/notes"' \
      --data-binary '...' localhost:8080/v1/ws/1:summarize
 curl -X POST -H 'Restact-Write-Scope: none' localhost:8080/v1/ws/1:summarize   # writes nothing
 ```

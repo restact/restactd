@@ -12,6 +12,8 @@ pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::tim
         .route("/healthz", probe_routes(get(healthz)))
         .route("/readyz", probe_routes(get(readyz)))
         .with_state(state)
+        // ADR-0187: a probe takes no write scope, so the field is refused `400` here as on any other route.
+        .layer(axum::middleware::from_fn(crate::write_scope::gate_layer))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
         // ADR-0165 D11: outermost, as in `serve()`.
         .layer(axum::middleware::from_fn(crate::unread_body::layer))

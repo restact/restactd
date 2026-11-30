@@ -524,17 +524,23 @@ fn dispatch(
             ),
         ));
     }
-    // ADR-0187: one read of the owner, shared with the budget step below. A scoped call goes only through a connector the
-    // scoping caller owns, decided here, after the read checks (a non-reader learns no owner) and before any quota, slot,
-    // budget or send.
-    let stored_owner = ctx.object_owner(&req.connector).map_err(|_| {
+    // A store fault reading the owner refuses the call (fail closed) as `unavailable`; it is not an unowned connector.
+    let owner_unreadable = || {
         EgressError::new("unavailable", "the connector's record could not be read from the object store".to_string())
-    })?;
-    if let Some(s) = scope {
-        if !stored_owner.as_deref().is_some_and(|o| s.admits_owner(o)) {
-            return Err(EgressError::new("forbidden", crate::write_scope::CONNECTOR_REFUSAL.to_string()));
+    };
+    // ADR-0187: a scoped call goes only through a connector the scoping caller owns, decided here, after the read checks
+    // (a non-reader learns no owner) and before any quota, slot, budget or send. An unscoped call reads the owner at the
+    // budget step, as before.
+    let early_owner = match scope {
+        Some(s) => {
+            let owner = ctx.object_owner(&req.connector).map_err(|_| owner_unreadable())?;
+            if !owner.as_deref().is_some_and(|o| s.admits_owner(o)) {
+                return Err(EgressError::new("forbidden", crate::write_scope::CONNECTOR_REFUSAL.to_string()));
+            }
+            Some(owner)
         }
-    }
+        None => None,
+    };
     let parsed = validate_llm_record(&req.connector, &record)?;
     // The metering label: set only once the record names a registered provider.
     out.provider = Some(parsed.provider);
@@ -614,6 +620,10 @@ fn dispatch(
     // point (secret resolution, splice, send) is confined to what's left once
     // a reservation IS open, so a budget-exhausted call never reaches the
     // credential.
+    let stored_owner = match early_owner {
+        Some(owner) => owner,
+        None => ctx.object_owner(&req.connector).map_err(|_| owner_unreadable())?,
+    };
     let connector_owner = stored_owner
         .filter(|o| o != crate::store::UNMATCHABLE_OWNER)
         .ok_or_else(|| {
