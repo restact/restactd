@@ -7854,8 +7854,9 @@ mod llm_call_site_tests {
     }
 
     /// ADR-0187: a frame the write scope binds goes only through a connector the scoping caller owns, and a frame
-    /// it does not bind is unaffected. The connector here is alice's, so a scope rooted at bob refuses a bound bob frame
-    /// before any send, and admits alice's own frame under a scope rooted at alice.
+    /// it does not bind is unaffected. The connector here is alice's: a bound bob frame (scope rooted at bob) is refused
+    /// before any send even though bob may read the connector, alice's own frame is admitted under a scope rooted at
+    /// alice, and alice's frame under a scope rooted at bob is not bound.
     #[test]
     fn a_bound_frame_calls_only_a_connector_its_scoping_caller_owns() {
         let scope_of = |root: &Principal| {
@@ -7876,6 +7877,25 @@ mod llm_call_site_tests {
         let mut state = frame(&exec, VerbKind::Action, true);
         state.write_scope = Some(scope_of(&bob));
         state.complete_inner(false, one_message_req()).expect("an unbound frame is not gated");
+        assert_eq!(listener.connections(), 1);
+        // Bob's frame under a scope rooted at bob, over a connector bob can read but alice owns: refused, nothing sent.
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        for path in [CONN, SECRET, "ws/1/budgets/default/state"] {
+            let mut open = exec.ctx().store.get_attrs(path).expect("read the object");
+            open.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#.to_string()));
+            exec.ctx().store.put_attrs(path, &open).expect("open the object to readers");
+        }
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.principal = bob.clone();
+        state.invoker = bob.clone();
+        state.write_scope = Some(scope_of(&bob));
+        let err = state.complete_inner(false, one_message_req()).expect_err("a bound frame may not use a connector its scoping caller does not own");
+        assert_eq!(err.code, "forbidden");
+        assert_eq!(listener.connections(), 0, "the refused call reached no provider");
+        // Control: the same bob frame with no scope reaches the stub, so the refusal above was the scope's.
+        state.write_scope = None;
+        state.complete_inner(false, one_message_req()).expect("an unscoped bob frame may use a connector he can read");
         assert_eq!(listener.connections(), 1);
     }
 

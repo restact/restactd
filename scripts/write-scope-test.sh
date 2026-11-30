@@ -282,6 +282,15 @@ extras() {
   req -H "$AH" -H 'Idempotency-Key: ws-idem-1' -X POST --data-binary "setat $P/idem-t k 1" "$B/v1/$P-x:act"
   want_2xx "[$p] the replay"
   [ "$(echo_of)" = "$S" ] && ok "[$p] ...carries the scope the original ran under" || bad "[$p] the replay echoed '$(echo_of)' (wanted $S)"
+  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -H 'Idempotency-Key: ws-idem-1' -X POST --data-binary "setat $P/idem-t k 1" "$B/v1/$P-x:act"
+  want_2xx "[$p] the replay under a different scope"
+  [ "$(echo_of)" = "$S" ] && ok "[$p] ...still carries the original's scope" || bad "[$p] the replay under another scope echoed '$(echo_of)' (wanted $S)"
+  req -H "$AH" -H 'Idempotency-Key: ws-idem-2' -X POST --data-binary "setat $P/idem-u k 1" "$B/v1/$P-x:act"
+  want_2xx "[$p] an unscoped keyed call"
+  [ -z "$(echo_of)" ] && ok "[$p] ...echoes no scope" || bad "[$p] the unscoped keyed call echoed '$(echo_of)'"
+  req -H "$AH" -H "$FIELD: \"elsewhere/x\"" -H 'Idempotency-Key: ws-idem-2' -X POST --data-binary "setat $P/idem-u k 1" "$B/v1/$P-x:act"
+  want_2xx "[$p] the unscoped original's replay sent with a scope"
+  [ -z "$(echo_of)" ] && ok "[$p] ...carries no scope field" || bad "[$p] an unscoped original's replay echoed '$(echo_of)'"
 
   say "[$p] /mcp: invoke_verb reads the field, another tool refuses it"
   put_obj "$AH" "$P/mcp-t" '{"seed":"1"}'
@@ -385,11 +394,12 @@ leg() { case " ${RESTACT_WRITE_SCOPE_LEGS:-inproc isolation atomic isoatomic} " 
 
 if leg inproc; then
 say "In-process"
+# Connector cells run in-process only: the llm capability is refused under process isolation (ADR-0095 D7).
 all_legs inproc && extras inproc && connector_cells inproc
 fi
 if leg isolation; then
 say "Under process isolation"
-all_legs isolation RESTACT_ISOLATION=process && extras isolation && connector_cells isolation
+all_legs isolation RESTACT_ISOLATION=process && extras isolation
 fi
 if leg atomic; then
 say "Atomic invocation, in-process"

@@ -22,6 +22,7 @@ use crate::wasm_exec::WasmtimeExecutor;
 
 const FIELD: &str = "restact-write-scope";
 const PROBE_REL: &str = "../examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm";
+const HTTP_PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
 
 struct Out {
     status: StatusCode,
@@ -99,8 +100,12 @@ impl World {
         };
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
+        st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
         let tag: String = uniq("w").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-        let w = World { st: Arc::new(st), alice: token(&uniq("alice")), bob: token(&uniq("bob")), route: format!("{tag}-x:act"), p: tag, patch, _dir: dir };
+        let st = Arc::new(st);
+        // The deploy gate grants `request`/`response` only to a host that advertises `verb-http-handler`.
+        crate::discovery::refresh_advertised_features(&st);
+        let w = World { st, alice: token(&uniq("alice")), bob: token(&uniq("bob")), route: format!("{tag}-x:act"), p: tag, patch, _dir: dir };
         let q = format!("modules?verb={}&kind=action&exec=public&object=allow&wall_ms=30000", w.route);
         let r = w.send("POST", &format!("/v1/{q}"), Some(&w.bob), &[("content-type", "application/wasm")], wasm).await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy obj-probe-sdk: rebuild it with scripts/build-examples.sh ({})", r.text);
@@ -119,6 +124,28 @@ impl World {
         let (parts, body) = resp.into_parts();
         let bytes = axum::body::to_bytes(body, usize::MAX).await.expect("body");
         Out { status: parts.status, headers: parts.headers, text: String::from_utf8_lossy(&bytes).to_string() }
+    }
+
+    /// Bob's `http-probe` deployed as a public HTTP action; its route. The probe runs the JSON ops it is sent.
+    async fn deploy_http(&self) -> Option<String> {
+        let wasm = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(HTTP_PROBE_REL)).ok();
+        let Some(wasm) = wasm else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "http_probe.wasm");
+            return None;
+        };
+        let route = format!("{}-h:act", self.p);
+        let q = format!("modules?verb={route}&kind=action&exec=public&http=true&object=allow&wall_ms=30000");
+        let r = self.send("POST", &format!("/v1/{q}"), Some(&self.bob), &[("content-type", "application/wasm")], wasm).await;
+        assert_eq!(r.status, StatusCode::CREATED, "deploy http-probe: rebuild it with scripts/build-examples.sh ({})", r.text);
+        Some(route)
+    }
+
+    /// Alice sets the property `value` of her object `hv` through bob's HTTP verb.
+    async fn http_call(&self, route: &str, v: &str, extra: &[(&str, &str)]) -> Out {
+        let ops = json!([{"op":"set-at","path":self.path("hv"),"value":v},{"op":"body","value":"ran"}]).to_string().into_bytes();
+        let mut h = vec![("content-type", "application/json")];
+        h.extend_from_slice(extra);
+        self.send("POST", &format!("/v1/{route}"), Some(&self.alice), &h, ops).await
     }
 
     fn path(&self, rest: &str) -> String {
@@ -347,5 +374,45 @@ async fn write_scope_wire_a_replay_carries_the_scope_the_original_ran_under() {
         assert_eq!(r2.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some(loc.as_str()), "[{leg}] the replay is the original's operation");
         assert_eq!(r2.echo().as_deref(), Some(s1.as_str()), "[{leg}] the replayed 202 carries the original's scope");
         w.await_op(&loc).await;
+    }
+}
+
+
+/// The HTTP-verb commit sites store the scope too: a keyed, scoped HTTP-verb action's replay, whatever scope it carries,
+/// answers the original's; an unscoped original's replay carries none.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_scope_wire_an_http_verb_replay_carries_the_scope_the_original_ran_under() {
+    for (leg, cfg) in [LEGS[0], LEGS[2]] {
+        let Some(w) = World::build(cfg).await else { return };
+        let Some(route) = w.deploy_http().await else { return };
+        w.seed(&w.alice, "hv", false).await;
+        // The probe runs these ops as alice: it sets the property `value` of alice's own object.
+        let value = || async {
+            let r = w.send("GET", &format!("/v1/{}", w.path("hv")), Some(&w.alice), &[], Vec::new()).await;
+            serde_json::from_str::<Value>(&r.text).ok().and_then(|v| v["value"].as_str().map(str::to_string)).unwrap_or_default()
+        };
+        let s1 = q(&w.path("hv"));
+
+        let r = w.http_call(&route, "1", &[("Idempotency-Key", "h-scoped"), ("Restact-Write-Scope", &s1)]).await;
+        assert_eq!(r.status, StatusCode::OK, "[{leg}] {}", r.text);
+        assert_eq!(r.echo().as_deref(), Some(s1.as_str()), "[{leg}] control: the original echoes its scope");
+        assert_eq!(value().await, "1", "[{leg}] control: the in-scope write landed");
+        for (what, extra) in [("a different scope", vec![("Restact-Write-Scope", "\"other/x\"")]), ("no scope", vec![]), ("none", vec![("Restact-Write-Scope", "none")])] {
+            let mut h = vec![("Idempotency-Key", "h-scoped")];
+            h.extend(extra);
+            let r = w.http_call(&route, "9", &h).await;
+            assert_eq!(r.status, StatusCode::OK, "[{leg}] the replay with {what}: {}", r.text);
+            assert!(r.text.contains("ran"), "[{leg}] the replay is the stored response: {}", r.text);
+            assert_eq!(r.echo().as_deref(), Some(s1.as_str()), "[{leg}] the HTTP-verb replay with {what} carries the original's scope");
+        }
+        assert_eq!(value().await, "1", "[{leg}] the replays ran nothing");
+
+        // An unscoped original, replayed under a scope: no field.
+        let r = w.http_call(&route, "2", &[("Idempotency-Key", "h-plain")]).await;
+        assert_eq!(r.status, StatusCode::OK, "[{leg}] {}", r.text);
+        assert_eq!(r.echo(), None);
+        let r = w.http_call(&route, "9", &[("Idempotency-Key", "h-plain"), ("Restact-Write-Scope", "\"other/x\"")]).await;
+        assert_eq!(r.status, StatusCode::OK, "[{leg}] {}", r.text);
+        assert_eq!(r.echo(), None, "[{leg}] an unscoped HTTP-verb original's replay carries no scope");
     }
 }

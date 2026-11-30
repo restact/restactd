@@ -479,6 +479,16 @@ fn a_refused_set_bytes_writes_no_blob() {
             matches!(f.store.get_blob_bounded(&sha, 100).unwrap(), crate::store::BlobRead::Missing),
             "atomic={atomic}: a refused set-bytes stored no blob"
         );
+
+        // Control: the same bytes through an admitted in-scope call are stored under their sha256, so the check above can fail.
+        let g = fx(atomic);
+        g.seed_all();
+        let mut inside = g.alice(Some("\"ws/in\""));
+        trapped(inside.set_bytes_at("ws/in/doc".to_string(), "image/png".into(), vec![1, 2, 3])).unwrap_or_else(|e| panic!("atomic={atomic}: inside the scope: {e:?}"));
+        assert!(
+            matches!(g.store.get_blob_bounded(&sha, 100).unwrap(), crate::store::BlobRead::Found(_)),
+            "atomic={atomic}: control: an admitted set-bytes-at stores its blob"
+        );
     }
 }
 
