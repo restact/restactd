@@ -127,7 +127,8 @@
         "object-provenance",
         "verb-schemas",
         "verb-http-handler",
-        "webhook-verification"
+        "webhook-verification",
+        "invocation-write-scope"
       ]
     },
     "httpVerb": {

@@ -10,7 +10,7 @@
 # RESTACT_ISOLATION=process) and under RESTACT_CONSISTENCY=atomic-invocation it covers: the six two-user rows, the
 # segment boundary, one answer whatever is at the target, none, the 400 cases, the echo and Vary, a function, the
 # request's own PUT and DELETE, a composed frame, runs_as=owner (own, another owner's, and composed), and then runs the
-# conformance group OPT/WSCOPE-* (forced past the discovery gate) for one cell per write function. On the two plain legs it
+# conformance group OPT/WSCOPE-* (gated on the advertised token) for one cell per write function. On the two plain legs it
 # also covers an async operation keeping its scope, an Idempotency-Key replay echoing the original's scope, /mcp
 # (invoke_verb reads the field, another tool refuses it 400), and a typed connector call refused unless the caller owns it.
 set -u
@@ -219,18 +219,18 @@ matrix() {
   fi
 }
 
-# The conformance group, forced past the discovery gate: one cell per write function, both user rows, the 400 cases.
+# The conformance group, gated on the advertised token: one cell per write function, both user rows, the 400 cases.
 conformance_group() {
   local p="$1" rc n
   [ -x ./target/debug/restact-conformance ] || { bad "[$p] ./target/debug/restact-conformance is not built"; return; }
   RESTACT_BASE_URL="http://$B" RESTACT_CONFORMANCE_TOKEN="$A" RESTACT_TOKEN_ALICE="$A" RESTACT_TOKEN_BOB="$BT" \
     RESTACT_FIX_OBJPROBE="$PROBE" RESTACT_FIX_BYTES="$BYTES" \
-    RESTACT_CONFORMANCE_FORCE_FEATURES=invocation-write-scope RESTACT_CONFORMANCE_ONLY=OPT/WSCOPE RESTACT_CONFORMANCE_NO_SETUP=1 \
+    RESTACT_CONFORMANCE_ONLY=OPT/WSCOPE RESTACT_CONFORMANCE_NO_SETUP=1 \
     ./target/debug/restact-conformance >"$CONF_OUT" 2>&1; rc=$?
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$CONF_OUT"; rm -f "$CONF_OUT.bak"
   n="$(grep -cE '^ +(PASS|FAIL) OPT/WSCOPE-' "$CONF_OUT")"
-  # A run that executed nothing proves nothing: the forced group must really run its cells.
-  [ "$n" -ge 20 ] && ok "[$p] the forced conformance group ran $n cells" || bad "[$p] the forced conformance group ran only $n cells"
+  # A run that executed nothing proves nothing: the group must really run its cells, not skip on a missing token.
+  [ "$n" -ge 20 ] && ok "[$p] the conformance group ran $n cells" || bad "[$p] the conformance group ran only $n cells"
   if [ "$rc" = 0 ]; then ok "[$p] every OPT/WSCOPE conformance cell passes"; else bad "[$p] OPT/WSCOPE conformance cells failed:"; grep -E '^ +FAIL ' "$CONF_OUT" | cut -c1-300; fi
 }
 
@@ -376,7 +376,7 @@ S((info[4][0], port), H).serve_forever()
   kill "$ORIGIN_PID" 2>/dev/null; ORIGIN_PID=; rm -rf "$sec"
 }
 
-# One backend and consistency level: boot, then the direct cells and the forced conformance group.
+# One backend and consistency level: boot, then the direct cells and the conformance group.
 all_legs() {
   local p="$1"; shift
   start_host "$@" || return 1
