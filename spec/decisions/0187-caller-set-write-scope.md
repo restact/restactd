@@ -8,8 +8,8 @@ summary: >-
 # ADR-0187 — A caller-set write scope for one invocation (feature `invocation-write-scope`)
 
 **Status.** Accepted 2026-11-29 by Nathan Byrd (maintainer), who also chose R1 to R6; see "Rulings". Amended
-2026-11-29 to match the normative text (stackumi/restact#227): D1, D2, D4a, D9 and R1. Not
-implemented: the draft text, registry row and code follow · **Feature token:**
+2026-11-29 to match the normative text (stackumi/restact#227): D1, D2, D4a, D9 and R1. Implemented
+in restactd#1847 (see "Decided in the implementation"); the registry row flip is pending · **Feature token:**
 `invocation-write-scope` (new) · **Relates to:** ADR-0008, ADR-0033, ADR-0044, ADR-0084, ADR-0092, ADR-0109,
 ADR-0118, restactd#312, restactd#390. No `wit/` change.
 
@@ -141,6 +141,40 @@ fresh principal, so the delegation record rides on the frame instead.
 - **R6. The MCP facet.** The facet's tool schemas are fixed, so the scope cannot be a tool argument. A header on
   the `POST` to `/mcp` is set by the harness, not by the model, which is the property wanted. The MCP draft
   needs one sentence saying the facet honours it. **Chosen 2026-11-29 (Nathan Byrd):** the facet honours the header.
+
+## Decided in the implementation
+
+Recorded 2026-11-30 from restactd#1847. Each item settles a point D1 to D12 and R1 to R6 left open or read two ways.
+
+- **No off switch.** There is no `RESTACT_WRITE_SCOPE` variable: the token is advertised whenever the host runs, so a
+  client that sees it can rely on it.
+- **R2 applies to functions.** The core text says a function writes nothing, so the field changes nothing for one, and
+  also that a scoped tree must not enter a frame that runs with another principal's authority. The second wins: a scoped
+  call of another owner's `runs_as=owner` function is `403 forbidden`. Relaxing it later is additive.
+- **`/mcp` messages.** The literal reading holds: any message other than a `tools/call` that carries the field (an
+  `initialize`, a notification, a list, a ping, a batch, a `GET` or `DELETE`) is HTTP `400 invalid-input`, and so is a
+  `tools/call` with no `id`. A `tools/call` of an unknown tool, or of any tool but `invoke_verb`, is a `400` tool error.
+- **Members.** A member is percent-decoded once and must then be concrete: no `:`, `*`, `{` or `}`, and no empty,
+  `.`, `..` or `@` segment. The parser is hand-written for the one SF subset the field uses (no new dependency).
+- **The request's own data-plane write** (`PUT`, `PATCH`, `DELETE`) is refused from the path alone, after
+  authentication and before accessor dispatch, so an accessor verb never runs for it.
+- **"Applied" begins at dispatch.** A response echoes the scope once the route that reads the field has started, so a
+  `504` built after dispatch echoes it; a `408`, or any refusal before dispatch (the Host guard, a malformed field,
+  the in-flight cap), carries no echo because nothing was applied.
+- **Order of refusals.** `set-bytes` and `set-bytes-at` answer `403` before `413` or `415`; `event.publish` checks the
+  scope before it validates the topic.
+- **Anonymous root.** A scoped anonymous request is bound: the frames under it, which have no subject, are bounded like
+  any other. It admits no owner for the `runs_as` switch or a connector call, since an anonymous caller owns nothing.
+- **Idempotency records.** A scoped result is stored in a wrapper (`ENVELOPE_SCOPED = 4`) that names its scope; a
+  replay answers with the original's scope, or none, whatever the replaying request sent. An older record reads as
+  unscoped. A node of an older version in a mixed PostgreSQL cluster does not know the wrapper and answers `500` to a
+  replay of a scoped record: safe, nothing re-runs.
+- **Worker wire.** The worker re-parses the scope's canonical text. Text it cannot parse is an `internal` `500` and the
+  verb never runs.
+- **Connectors.** Under `RESTACT_ISOLATION=process` `llm` is refused for every caller (ADR-0095 D7), and that refusal
+  comes before the scope gate, so the "owner may call" half is testable in process only. The webhook connector does not
+  exist in the host yet; a future one must call the same owner gate as `llm`. The per-tree `llm_calls` counter counts a
+  scope-refused attempt, since it caps attempts.
 
 ## Alternatives considered
 
