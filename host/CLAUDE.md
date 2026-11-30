@@ -146,14 +146,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   grants if any match), with `public`/`owner` the defaults; the stored record accepts a single
   string or an array (backward-compatible). `auth.rs` = the identity
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
-  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 11 on its pure-Rust `rust_crypto` backend
+  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 12 on its pure-Rust `rust_crypto` backend
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
   injectable seam; the fetch runs detached on the blocking pool, and a request waits for it on the async side, holding no thread).
-  **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
-  Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
-  decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
-  it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
-  a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
   `quota.rs` = per-tenant quotas, including the per-owner object-count cap and the per-owner storage residency cap (`RESTACT_QUOTA_STORAGE_BYTES`, bytes held), both carried by the store (`Store::object_cap`, `storage_cap`).
   The Fs store's files live in `<data-dir>/store/` (`fs_store_root` in `store.rs`, the only data-dir path a worker opens, format `restact-fsstore/2`); parent-only files (`locks/data-dir.lock`, `webhook-replay.log`, `snapshots/`, `identity.key`) stay at the data-dir root, and a data dir with the old top-level layout is refused at start.
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`

@@ -129,7 +129,7 @@ hmac = "0.13"
 base64 = "0.23"
 # CSPRNG so async-operation ids are unguessable; already in the tree, adds no crate.
 getrandom = "0.4"
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip"] }
 # ChaCha20-Poly1305 for sealed page tokens (ADR-0071); already in the tree, adds no crate.
 ring = "0.17"
