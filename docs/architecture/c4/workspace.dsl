@@ -342,6 +342,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_mcp_facet_invoke = restactd.host.mcp_facet -> restactd.host.invoke "uses" "" "Minor"
         r_mcp_facet_object_list = restactd.host.mcp_facet -> restactd.host.object_list "uses" "" "Minor"
         r_mcp_facet_wasm_exec = restactd.host.mcp_facet -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_mcp_facet_write_scope = restactd.host.mcp_facet -> restactd.host.write_scope "uses" "" "Minor"
         r_object_list_lib = restactd.host.object_list -> restactd.host.lib "uses" "" "Minor"
         r_oidc_auth = restactd.host.oidc -> restactd.host.auth "uses" "" "Minor"
         r_openapi_doc_discovery = restactd.host.openapi_doc -> restactd.host.discovery "uses" "" "Minor"

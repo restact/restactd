@@ -260,6 +260,11 @@ pub(crate) struct RequestWriteScope {
 }
 
 impl RequestWriteScope {
+    /// A scope the `/mcp` facet read from a `tools/call`, echoing through the request's slot (none outside a router).
+    pub(crate) fn new(scope: Arc<WriteScope>, slot: Option<EchoSlot>) -> Self {
+        Self { scope, slot }
+    }
+
     /// The route reads the field: the response to this request carries the echo from here on. Called before any
     /// outcome that is not the field's own `400`, so a `401`, `404` or `403` echoes too.
     pub(crate) fn applied(&self) {
