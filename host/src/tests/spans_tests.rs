@@ -3930,8 +3930,8 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_consta
 /// general D6/D4 prefix exclusion for a `restact.guest.auth` target this
 /// cluster's own `auth: OIDC rejected token: {e}` site could have needed
 /// had rule 8 applied to it (the pin file's header table traces why it does
-/// not — `OidcError`'s `Display` never echoes claims/iss/aud/kid/token
-/// bytes), paired with the real `TARGET_AUTH` host sibling as a live
+/// not — `OidcError`'s `Display` never echoes claims/iss/aud/kid, and of
+/// the token at most one base64url signature character), paired with the real `TARGET_AUTH` host sibling as a live
 /// control (same shape as cluster 5's own
 /// `export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_
 /// host_sibling`).
