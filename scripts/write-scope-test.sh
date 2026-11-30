@@ -311,11 +311,12 @@ connector_cells() {
   local origin_log="$RUN_DIR/origin.log"; : >"$origin_log"
   port="$(python3 - <<'PY'
 import socket
-s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()
+info = socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)[0]
+s = socket.socket(info[0]); s.bind(info[4]); print(s.getsockname()[1]); s.close()
 PY
 )"
   python3 -c '
-import http.server, socketserver, sys
+import http.server, socketserver, socket, sys
 log, port = sys.argv[1], int(sys.argv[2])
 class H(http.server.BaseHTTPRequestHandler):
     def _go(self):
@@ -325,24 +326,30 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     do_GET = do_POST = _go
     def log_message(self, *a): pass
+# Bind the family the host resolves localhost to first; the host refuses an address-literal destination.
+info = socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)[0]
 class S(socketserver.TCPServer):
+    address_family = info[0]
     allow_reuse_address = True
     def verify_request(self, request, client_address):
         open(log, "a").write("connection\n")
         return True
-S(("127.0.0.1", port), H).serve_forever()
+S((info[4][0], port), H).serve_forever()
 ' "$origin_log" "$port" &
   ORIGIN_PID=$!
   sleep 0.5
-  start_host RESTACT_EGRESS_ALLOW="127.0.0.1:$port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
+  start_host RESTACT_EGRESS_ALLOW="localhost:$port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
     RESTACT_SECRETS_URL="file:$sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || return
   local who ah n
   for who in alice:1 bob:2; do
     ah="Authorization: Bearer $(mint "${who%%:*}")"; n="${who##*:}"
-    put_obj "$ah" "ws/$n/budget" '{"limit":"1000"}'
-    curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"value":"sk-test-0123456789-abcdef"}' "$B/v1/ws/$n/secrets/key"
-    curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d "{\"connectors\":\"[\\\"ws/$n/connectors/llm\\\"]\"}" "$B/v1/ws/$n/secrets/key"
-    req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"127.0.0.1\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/$n/secrets/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/v1/ws/$n/connectors/llm"
+    put_obj "$ah" "ws/$n/budget/state" '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]},"totals":"{\"periodStart\":\"0\",\"nextLedgerSeq\":\"1\"}"}'
+    # Both connectors use alice's one secret: a secret another owner cannot read would refuse the call before the scope gate is reached.
+    if [ "$n" = 1 ]; then
+      curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"value":"sk-test-0123456789-abcdef"}' "$B/v1/ws/1/secrets/key"
+      curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"connectors":"[\"ws/1/connectors/llm\",\"ws/2/connectors/llm\"]"}' "$B/v1/ws/1/secrets/key"
+    fi
+    req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"localhost\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/1/secrets/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/v1/ws/$n/connectors/llm"
     case "$ST" in 20?) ok "[$p] the connector ws/$n/connectors/llm exists" ;; *) bad "[$p] connector ws/$n/connectors/llm: $ST $BODY" ;; esac
   done
   dep js "$BH" "$P-llm:act" action 'function invoke(i){ var r = llm.complete({connector: i, messages: [{role: "user", content: "hi"}]}); return String(r.text); }'
@@ -350,6 +357,7 @@ S(("127.0.0.1", port), H).serve_forever()
   act "$AH" "$P-llm:act" "ws/2/connectors/llm"; ctl="$ST"
   [ "$ctl" != 403 ] && ok "[$p] control: another owner's connector is reachable with no scope (status $ctl)" || bad "[$p] control: another owner's connector is already refused with no scope: $BODY"
   hits0="$(wc -l <"$origin_log")"
+  [ "$hits0" -gt 0 ] && ok "[$p] control: the unscoped call reached the origin ($hits0 lines)" || bad "[$p] control: the unscoped call never reached the origin, so the cells below prove nothing"
   act "$AH" "$P-llm:act" "ws/2/connectors/llm" "$S"; want_forbidden "[$p] a call through another owner's connector under a scope"
   [ "$(wc -l <"$origin_log")" = "$hits0" ] && ok "[$p] ...and nothing was sent to its destination" || bad "[$p] the refused connector call still reached the origin"
   act "$AH" "$P-llm:act" "ws/1/connectors/llm"; ctl="$ST"
