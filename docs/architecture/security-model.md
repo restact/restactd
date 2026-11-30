@@ -29,6 +29,8 @@ Fuel, a wall-clock deadline and a memory cap bound every invocation, on both exe
 
 A verb executes with the caller's authority, never more. Verbs that call verbs pass down at most the same authority. A verb can opt into running as its owner, but the execute check still runs against the real caller first, and cost still goes to the caller. Lifecycle hooks run as the principal who deployed them, so the user who triggers a hook does not lend it their authority. See [Identity and authority](../concepts/identity-and-authority.md).
 
+A caller can also narrow what one call writes. A request that sends `Restact-Write-Scope` (feature `invocation-write-scope`) is refused `403` for any write its call tree makes as the caller outside the listed path prefixes, including through composed verbs and asynchronous operations, and for entering another owner's `runs_as=owner` verb or calling a connector the caller does not own. It is the answer to a confused deputy: calling a stranger's verb no longer lets it write to a place the caller did not name. It is deny-only, does not limit reads, and does not bound writes inside the prefixes. See [Write scope](../http-api.md#write-scope-invocation-write-scope).
+
 ### Anonymous mutation
 
 Once any authentication is configured, anonymous callers can read and invoke public actions but cannot mutate. Deploys, management writes and data-plane writes return `401`. With no authentication configured, the server is open by design and meant for loopback only. A non-loopback bind with no authentication refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set.
