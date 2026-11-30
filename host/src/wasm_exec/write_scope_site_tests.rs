@@ -463,6 +463,25 @@ fn a_frame_the_scope_does_not_bind_is_not_refused() {
     assert!(data::write_scope_refusal(None, &alice, "ws/out").is_ok());
 }
 
+#[test]
+fn a_refused_set_bytes_writes_no_blob() {
+    let sha = crate::store::sha256_hex(&[1, 2, 3]);
+    for atomic in [false, true] {
+        let f = fx(atomic);
+        f.seed_all();
+        let mut st = f.alice(Some("\"ws/in\""));
+        for t in OUTSIDE {
+            refused(trapped(st.set_bytes_at(t.to_string(), "image/png".into(), vec![1, 2, 3])), &format!("set-bytes-at {t} atomic={atomic}"));
+        }
+        st.data = Some(bound("ws/out/theirs", "ws/out/theirs", &[("$owner", "bob"), ("k", "v")], false));
+        refused(trapped(st.set_bytes("image/png".into(), vec![1, 2, 3])), &format!("set-bytes atomic={atomic}"));
+        assert!(
+            matches!(f.store.get_blob_bounded(&sha, 100).unwrap(), crate::store::BlobRead::Missing),
+            "atomic={atomic}: a refused set-bytes stored no blob"
+        );
+    }
+}
+
 // ---- native verbs, hooks -------------------------------------------------------------------------------------
 
 type Outcomes = Arc<Mutex<Vec<(String, String)>>>;
@@ -503,7 +522,7 @@ fn a_native_verbs_writes_are_scoped_like_a_guests() {
     // The scope holds the bound object and nothing else: its own writes land, every write elsewhere is refused.
     go(Some("\"nv/1\"")).expect("the verb runs");
     for label in ["set", "set-value", "remove", "set-subject"] {
-        assert!(!outcome(label).starts_with("forbidden: outside"), "{label}: a write to the bound object inside the scope: {}", outcome(label));
+        assert_eq!(outcome(label), "ok", "{label}: a write to the bound object inside the scope");
     }
     for label in ["set-at", "set-value-at", "remove-at", "set-subject-at", "publish"] {
         assert_eq!(outcome(label), format!("forbidden: {REFUSAL}"), "{label}");
@@ -523,6 +542,49 @@ fn a_native_verbs_writes_are_scoped_like_a_guests() {
     assert_eq!(outcome("set-at"), "ok");
     assert_eq!(outcome("publish"), "ok");
     assert!(invoke_write_scope().is_none());
+}
+
+#[test]
+fn a_strangers_verb_composing_the_callers_own_runs_as_owner_verb_is_refused_at_the_write() {
+    let f = fx(false);
+    f.seed_all();
+    let out: Outcomes = Default::default();
+    // Alice's own runs_as=owner verb: entering it is admitted, so the write it makes is what the scope decides.
+    let o = out.clone();
+    let own: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+        o.lock().unwrap().push(("own".to_string(), code_of(ctx.set_at("ws/out/open", "k", "w"))));
+        Ok(b"done".to_vec())
+    });
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
+    spec.granted_data = true;
+    spec.runs_as_owner = true;
+    f.exec.register_native_verb("al/{id}:own", spec, own);
+    // Bob's verb, which runs as its caller and composes alice's.
+    let o = out.clone();
+    let stranger: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+        let r = ctx.compose("al/1:own", Vec::new()).map(|_| ()).map_err(|e| InvocationError { code: e.code, message: e.message });
+        o.lock().unwrap().push(("compose".to_string(), code_of(r)));
+        Ok(b"done".to_vec())
+    });
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("bob"));
+    spec.granted_compose = true;
+    // Grants attenuate down a composition, so the caller's verb holds the object grant its callee needs.
+    spec.granted_data = true;
+    spec.allowed_calls.insert("*:own".to_string());
+    f.exec.register_native_verb("st/{id}:go", spec, stranger);
+    let go = |sc: Option<&str>| with_invoke_write_scope(sc.map(scope), || f.exec.invoke("st/1:go", Some(VerbKind::Action), &principal("alice"), Vec::new()));
+    let outcome = |label: &str| out.lock().unwrap().iter().find(|(l, _)| l == label).map(|(_, c)| c.clone()).unwrap();
+
+    go(Some("\"ws/in\"")).expect("the stranger's verb runs");
+    assert_eq!(outcome("own"), format!("forbidden: {REFUSAL}"), "the write is refused although alice owns the verb");
+    assert_eq!(outcome("compose"), "ok", "entering the caller's own runs_as=owner verb is admitted");
+    assert_eq!(f.store.get_attrs("ws/out/open").unwrap().get("k"), Some(&json!("v")), "nothing outside changed");
+
+    // Control: with no scope the same chain writes bob's public-write object.
+    out.lock().unwrap().clear();
+    go(None).expect("the stranger's verb runs");
+    assert_eq!(outcome("own"), "ok");
+    assert_eq!(f.store.get_attrs("ws/out/open").unwrap().get("k"), Some(&json!("w")));
 }
 
 #[test]

@@ -18,6 +18,9 @@ pub(crate) const MAX_MEMBERS: usize = 16;
 /// The detail of every refusal; it names no stored value, so the answer is the same whatever is at the target.
 pub(crate) const REFUSAL: &str = "outside this request's write scope";
 
+/// The detail of the refusal of a typed connector call through a connector another owner holds; fixed, so it names no stored value.
+pub(crate) const CONNECTOR_REFUSAL: &str = "a scoped request calls only a connector its caller owns";
+
 /// The detail of the refusal to enter a frame that would run as another owner; fixed, so it names no stored value.
 pub(crate) const SWITCH_REFUSAL: &str = "a scoped request does not enter a verb that runs with another owner's authority";
 
@@ -53,7 +56,8 @@ impl TreeWriteScope {
     }
 
     /// May a frame run with `owner`'s authority? Only the scoping caller's own. An anonymous scoped root has no
-    /// subject, so it admits no owner (a verb's owner is never anonymous); it is still bound ([`Self::binds`]).
+    /// subject, so it admits no owner (refuse-only: a host with no auth stores owner "anonymous", which a scoped
+    /// anonymous caller still may not enter); it is still bound ([`Self::binds`], where `None` equals `None`).
     pub(crate) fn admits_owner(&self, owner: &str) -> bool {
         self.subject.as_deref() == Some(owner)
     }

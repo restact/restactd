@@ -2963,6 +2963,14 @@ impl HostState {
         data::write_scope_refusal(self.write_scope.as_deref(), &self.principal, target).map_err(invoke_error_to_ie)
     }
 
+    /// [`Self::scope_refusal`] for a write of `name` on the bound object; the target is resolved only when a scope applies.
+    fn bound_scope_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
+        if self.write_scope.is_none() {
+            return Ok(());
+        }
+        self.scope_refusal(&self.bound_write_target(name))
+    }
+
     /// The object a write of `name` on the bound object lands on: the definition object for a `shared`-scoped member
     /// (the registry says, no stored state is read), else the bound object. An unbound frame has none, which no scope holds.
     fn bound_write_target(&self, name: &str) -> String {
@@ -3319,7 +3327,7 @@ impl HostState {
         // Refused before any buffering.
         self.write_refusal()?;
         refuse_nul(None, &name, &[&value])?;
-        self.scope_refusal(&self.bound_write_target(&name))?;
+        self.bound_scope_refusal(&name)?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
         let decision = {
@@ -4134,7 +4142,7 @@ impl rest_act::plugin::object::Host for HostState {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
         // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
-        self.scope_refusal(&self.bound_write_target(&name))?;
+        self.bound_scope_refusal(&name)?;
         let decision = {
             let d = match self.data.as_ref() {
                 Some(d) => d,
@@ -4465,6 +4473,9 @@ impl rest_act::plugin::event::Host for HostState {
                 format!("function '{}' may not publish events", self.verb),
             ));
         }
+        // Before the topic is validated and before the payload is charged, retained, buffered or delivered, as for
+        // `set-at`: a refused event leaves no trace.
+        self.scope_refusal(&topic)?;
         if topic.len() > crate::events::MAX_TOPIC_BYTES {
             return Err(ie(
                 "invalid-input",
@@ -4494,8 +4505,6 @@ impl rest_act::plugin::event::Host for HostState {
                 "this event name is reserved for the server".to_string(),
             ));
         }
-        // Before the payload is charged, retained, buffered or delivered: a refused event leaves no trace.
-        self.scope_refusal(&topic)?;
         let publisher = crate::events::verb_publisher(&self.route_pattern);
         // The payload plus the stamp it will carry is already a floor on the stored size, so an
         // oversized payload is refused before it is parsed or copied.
@@ -4825,6 +4834,7 @@ impl HostState {
             &self.call_stack.billing(&self.invoker),
             &self.verb,
             converted,
+            self.write_scope.as_deref().filter(|s| s.binds(&self.principal)),
         ) {
             Ok(resp) => Ok(rest_act::plugin::llm::Completion {
                 text: resp.text,
@@ -7841,6 +7851,32 @@ mod llm_call_site_tests {
             .expect("an admitted frame must complete");
         assert_eq!(listener.connections(), 1, "the admitted call must reach the stub");
         assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// ADR-0187: a frame the write scope binds goes only through a connector the scoping caller owns, and a frame
+    /// it does not bind is unaffected. The connector here is alice's, so a scope rooted at bob refuses a bound bob frame
+    /// before any send, and admits alice's own frame under a scope rooted at alice.
+    #[test]
+    fn a_bound_frame_calls_only_a_connector_its_scoping_caller_owns() {
+        let scope_of = |root: &Principal| {
+            let s = crate::write_scope::WriteScope::parse_value("\"ws/9\"").expect("a valid scope");
+            Arc::new(crate::write_scope::TreeWriteScope::new(Arc::new(s), root))
+        };
+        let bob = Principal { subject: Some("bob".into()), ..Default::default() };
+        // Alice's frame, scope rooted at alice, alice's connector: admitted.
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.write_scope = Some(scope_of(&alice()));
+        state.complete_inner(false, one_message_req()).expect("the caller's own connector is admitted");
+        assert_eq!(listener.connections(), 1);
+        // Alice's frame under a scope rooted at bob does not bind it: unchanged.
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.write_scope = Some(scope_of(&bob));
+        state.complete_inner(false, one_message_req()).expect("an unbound frame is not gated");
+        assert_eq!(listener.connections(), 1);
     }
 
     /// A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label
