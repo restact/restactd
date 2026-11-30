@@ -178,9 +178,10 @@ fn refuse_scope_off_a_tool_call() -> axum::response::Response {
     crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", "only a tools/call takes Restact-Write-Scope".into(), "")
 }
 
-/// Is `body` one JSON-RPC `tools/call` request (not a batch)? Which tool, and whether the value is well formed, is the tool's to judge.
+/// Is `body` one JSON-RPC `tools/call` request (a string or number `id`, not a notification or batch)? Which tool, and whether the value is well formed, is the tool's to judge.
 fn is_single_tool_call(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body).is_ok_and(|v| v.get("method").and_then(Value::as_str) == Some("tools/call"))
+    serde_json::from_slice::<Value>(body)
+        .is_ok_and(|v| v.get("method").and_then(Value::as_str) == Some("tools/call") && v.get("id").is_some_and(|id| id.is_string() || id.is_number()))
 }
 
 /// The facet's rmcp transport config. `StreamableHttpServerConfig` is `#[non_exhaustive]`
@@ -205,6 +206,8 @@ pub(crate) fn mcp_server_config(hosts: &crate::origin_guard::HostAllowlist) -> S
         // available — prefer it over an SSE stream for a one-shot MCP call
         // (still falls back to SSE automatically if that assumption is ever
         // violated; see the field's own doc comment upstream).
+        // The write-scope echo (ADR-0187) depends on it: the JSON head is built after the handler's first message, whereas
+        // SSE or a legacy session sends the head first and the echo is lost (invoke_verb_applies_a_scope_and_the_http_response_carries_it).
         .with_json_response(true)
         .with_max_request_body_bytes(MCP_MAX_BODY_BYTES);
     match hosts.rmcp_hosts() {
@@ -230,12 +233,12 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
         .unwrap_or_default()
 }
 
-/// What a cancelled `tools/call` answers. rmcp has already dropped the transport, so nobody reads it.
 /// The `400 invalid-input` tool error of a `Restact-Write-Scope` the call may not carry or that is malformed (ADR-0187).
 fn scope_refusal(detail: &'static str) -> CallToolResult {
     CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), ""))
 }
 
+/// What a cancelled `tools/call` answers. rmcp has already dropped the transport, so nobody reads it.
 fn cancelled() -> McpError {
     McpError::internal_error("the request was cancelled", None)
 }
@@ -658,10 +661,8 @@ impl RestactMcpServer {
             return Err(cancelled());
         }
 
-        // ADR-0187: only `invoke_verb` reads the write scope. On any other tool, and on a malformed value, the call is a
-        // `400 invalid-input` tool error that runs nothing, decided before authentication as the gate does on `/v1`
-        // (the HTTP gate cannot judge a message; a malformed value on `invoke_verb` is refused here, not as an HTTP 400,
-        // because the facet's answer to one call is its tool result). An applied scope is echoed on the HTTP response.
+        // ADR-0187: only `invoke_verb` takes a write scope; another tool or a malformed value is a `400 invalid-input` tool
+        // error that runs nothing, before authentication. An applied scope is echoed on the HTTP response.
         let name = params.name.as_ref();
         let write_scope = match crate::write_scope::parse_headers(&headers) {
             Parsed::Absent => None,
@@ -2118,6 +2119,8 @@ mod tests {
             ("notification", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
             ("batch", json!([call.clone()])),
             ("not a message", json!("hello")),
+            ("tools/call with no id", json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": "wr:go"}}})),
+            ("tools/call with a null id", json!({"jsonrpc": "2.0", "id": null, "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": "wr:go"}}})),
         ];
         for (what, body) in messages {
             for scope in [r#""ws/elsewhere""#, "none", "bare words"] {
