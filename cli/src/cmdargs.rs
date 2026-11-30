@@ -287,42 +287,32 @@ pub const MAX_WRITE_SCOPE_MEMBERS: usize = 16;
 /// The most bytes of an object path a host addresses.
 const MAX_SCOPE_PATH_BYTES: usize = 1024;
 
-/// One write-scope member under the host's rules: an object path as written after `/v1/`, with concrete
-/// segments and no verb. A single trailing `/` is dropped, as the other path arguments do.
+/// One write-scope member: an object path as written after `/v1/`, in the plain form every other PATH
+/// argument takes, with concrete segments and no verb. It is percent-encoded like `put`'s path, so the
+/// header holds printable ASCII and the host's one decode yields the path the user named. A trailing `/`
+/// is refused, not dropped: the host refuses it, and dropping it would widen the scope to the object itself.
 pub fn write_scope_member(raw: &str) -> Result<String, String> {
     let bad = |why: &str| format!("a --write-scope path ({raw:?}) {why}; nothing was sent");
-    let m = raw.strip_suffix('/').unwrap_or(raw);
-    if !m.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@/".contains(&c)) {
-        return Err(bad("holds a character an object path does not"));
+    if raw.is_empty() {
+        return Err(bad("is empty"));
     }
-    let decoded = percent_decode(m).ok_or_else(|| bad("holds a bad percent-escape"))?;
-    if decoded.contains([':', '*', '{', '}', '\0']) {
-        return Err(bad("must name concrete objects: no verb, '*' or '{...}'"));
+    check_data_path("--write-scope", raw, PATH_HINT)?;
+    if raw.contains(['*', '{', '}']) {
+        return Err(bad("must name concrete objects: no '*' or '{...}'"));
     }
-    if decoded.is_empty()
-        || decoded.len() > MAX_SCOPE_PATH_BYTES
-        || decoded.split('/').any(|s| s.is_empty() || s.starts_with('@') || s == "." || s == "..")
-    {
-        return Err(bad("is not an object path (no leading '/', no empty, '.', '..' or '@' segment)"));
+    if raw.len() > MAX_SCOPE_PATH_BYTES {
+        return Err(bad("is longer than 1024 bytes"));
     }
-    Ok(m.to_string())
-}
-
-fn percent_decode(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
+    if raw.ends_with('/') {
+        let suggested = raw.trim_end_matches('/');
+        return Err(bad(&format!(
+            "ends with '/', which the host refuses; a scope is a prefix by segment already, so write {suggested:?}"
+        )));
     }
-    String::from_utf8(out).ok()
+    if raw.split('/').any(|s| s.is_empty() || s.starts_with('@')) {
+        return Err(bad("is not an object path (no leading '/', no empty or '@' segment)"));
+    }
+    Ok(encode_path(raw))
 }
 
 /// The `Restact-Write-Scope` value: an RFC 9651 List of Strings, or the Token `none`. `None` when no

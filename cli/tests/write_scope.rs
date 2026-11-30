@@ -93,7 +93,7 @@ fn data_requests(h: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         .collect()
 }
 
-/// The one data request the run sent, with the option unknown to clap turned into a loud failure.
+/// The one data request the run sent.
 fn only_request(h: &MockHost, run: &Run) -> restact::testing::CapturedRequest {
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
     let mut reqs = data_requests(h);
@@ -211,7 +211,8 @@ async fn none_and_a_path_are_exclusive() {
 async fn members_the_host_would_refuse_are_refused_locally() {
     let bad = [
         "", "/ws/1", "ws//a", "ws/./a", "ws/../a", "ws/{id}", "ws/*", "demo:store", "ws/a:b",
-        "ws/\"q", "ws\\a", "ws/a b", "ws/a\tb",
+        "ws\\a", "ws/a\tb", "ws/%41", "ws/%2e%2e", "ws/1/", "ws/1//", "ws/@a", "ws/@", " ws/1",
+        "ws/1 ",
     ];
     for member in bad {
         // The same call with a valid member reaches the host, so a refusal below is the member's.
@@ -286,4 +287,97 @@ async fn an_unscoped_call_never_warns_about_the_echo() {
     let run = restact(&h.url, &["call", "demo:store"]).await;
     only_request(&h, &run);
     assert!(!run.stderr.to_ascii_lowercase().contains(FIELD), "{}", run.stderr);
+}
+
+#[tokio::test]
+async fn members_go_out_in_the_plain_form_percent_encoded_like_put() {
+    for (member, wire) in [
+        ("my docs/a", "\"my%20docs/a\""),
+        ("caf\u{e9}/1", "\"caf%C3%A9/1\""),
+        ("ws/a\"q", "\"ws/a%22q\""),
+        ("a,b/1", "\"a%2Cb/1\""),
+    ] {
+        let h = echoing_host().await;
+        let run = restact(&h.url, &["call", "--write-scope", member, "demo:store"]).await;
+        let req = only_request(&h, &run);
+        assert_eq!(req.header(FIELD), Some(wire), "member {member:?}");
+        assert!(req.header(FIELD).unwrap().is_ascii());
+    }
+}
+
+#[tokio::test]
+async fn a_trailing_slash_is_refused_naming_the_form_without_it() {
+    let h = echoing_host().await;
+    let run = restact(&h.url, &["call", "--write-scope", "ws/1/", "demo:store"]).await;
+    assert_eq!(run.code, Some(2), "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("\"ws/1\""), "suggests the plain form: {}", run.stderr);
+    assert!(data_requests(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a_member_of_1024_bytes_is_sent_and_one_more_is_refused() {
+    let ok = format!("{}/{}", "a".repeat(511), "b".repeat(512));
+    assert_eq!(ok.len(), 1024);
+    let h = echoing_host().await;
+    let req = only_request(&h, &restact(&h.url, &["call", "--write-scope", &ok, "demo:store"]).await);
+    assert_eq!(req.header(FIELD), Some(format!("\"{ok}\"").as_str()));
+
+    let over = format!("{ok}c");
+    let h = echoing_host().await;
+    let run = restact(&h.url, &["call", "--write-scope", &over, "demo:store"]).await;
+    assert_eq!(run.code, Some(2), "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("1024"), "{}", run.stderr);
+    assert!(data_requests(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a_verb_route_refuses_the_scope_on_put_and_rm_and_sends_nothing() {
+    for args in [
+        vec!["put", "--write-scope", "ws/1", "demo:store", "doc.json"],
+        vec!["put", "--write-scope-none", "demo:store/policy", "doc.json"],
+        vec!["rm", "--yes", "--write-scope", "ws/1", "demo:store"],
+        vec!["rm", "--yes", "--write-scope-none", "demo:store"],
+    ] {
+        let h = echoing_host().await;
+        let run = restact(&h.url, &args).await;
+        assert_eq!(run.code, Some(2), "{args:?}; stderr: {}", run.stderr);
+        assert!(!unknown_option(&run), "{args:?}: {}", run.stderr);
+        assert!(data_requests(&h).is_empty(), "{args:?} reached the host");
+    }
+}
+
+#[tokio::test]
+async fn the_header_option_cannot_set_the_scope_field() {
+    for (name, extra) in [("Restact-Write-Scope", "x"), ("restact-write-scope", "none")] {
+        let h = echoing_host().await;
+        let kv = format!("{name}={extra}");
+        let run = restact(&h.url, &["call", "--header", &kv, "demo:store"]).await;
+        assert_eq!(run.code, Some(2), "stderr: {}", run.stderr);
+        assert!(run.stderr.contains("--write-scope"), "{}", run.stderr);
+        assert!(data_requests(&h).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn discovery_is_read_once_for_a_scoped_call() {
+    let h = echoing_host().await;
+    let run = restact(&h.url, &["call", "--write-scope", "ws/1", "demo:store"]).await;
+    only_request(&h, &run);
+    let reads = h.requests().iter().filter(|r| r.path.starts_with("/.well-known/restact")).count();
+    assert_eq!(reads, 1);
+}
+
+#[tokio::test]
+async fn a_different_echo_warns_naming_the_applied_scope() {
+    let h = host(&[TOKEN], |_| {
+        (
+            200,
+            format!("content-type: application/json\r\n{FIELD}: \"other/1\"\r\n"),
+            json!({"ok": true}).to_string().into_bytes(),
+        )
+    })
+    .await;
+    let run = restact(&h.url, &["call", "--write-scope", "ws/1", "demo:store"]).await;
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("warning") && run.stderr.contains("other/1"), "{}", run.stderr);
 }

@@ -137,30 +137,19 @@ pub struct WriteScopeArgs {
     pub write_scope_none: bool,
 }
 
-/// The header value to send, after the local checks and the host's advertisement of the feature.
-async fn write_scope_header(
-    cx: &Ctx<'_>,
-    w: &WriteScopeArgs,
-    doc: Option<&DiscoveryDoc>,
-) -> Result<Option<String>, CliError> {
-    let Some(v) = write_scope_value(&w.write_scope, w.write_scope_none).map_err(CliError::usage)?
-    else {
-        return Ok(None);
-    };
-    let fetched;
-    let doc = match doc {
-        Some(d) => d,
-        None => {
-            fetched = read_discovery(cx.client).await?;
-            &fetched
-        }
-    };
-    if !doc.service.has_feature("invocation-write-scope") {
-        return Err(unsupported(
-            "this server does not advertise invocation-write-scope, so --write-scope and --write-scope-none are not available; nothing was sent",
-        ));
+/// The header value to send after the local checks, so a bad option fails before any prompt, read or request.
+fn scope_value(w: &WriteScopeArgs) -> Result<Option<String>, CliError> {
+    write_scope_value(&w.write_scope, w.write_scope_none).map_err(CliError::usage)
+}
+
+/// A host that does not advertise the feature ignores the field, so the call is refused rather than sent unbounded.
+fn require_scope_feature(doc: &DiscoveryDoc) -> Result<(), CliError> {
+    if doc.service.has_feature("invocation-write-scope") {
+        return Ok(());
     }
-    Ok(Some(v))
+    Err(unsupported(
+        "this server does not advertise invocation-write-scope, so --write-scope and --write-scope-none are not available; nothing was sent",
+    ))
 }
 
 /// `put` and `rm` read the field on object-data routes only; a verb-property path is refused here, as the host refuses it.
@@ -169,20 +158,32 @@ async fn scope_for_object(
     w: &WriteScopeArgs,
     path: &str,
 ) -> Result<Option<String>, CliError> {
-    if path.contains(':') && (!w.write_scope.is_empty() || w.write_scope_none) {
+    let Some(v) = scope_value(w)? else {
+        return Ok(None);
+    };
+    if path.contains(':') {
         return Err(CliError::usage(
             "--write-scope applies to object paths, not to a verb or a verb property; nothing was sent",
         ));
     }
-    write_scope_header(cx, w, None).await
+    require_scope_feature(&read_discovery(cx.client).await?)?;
+    Ok(Some(v))
 }
 
-/// A scoped request whose answer does not echo the scope was not necessarily bounded by it.
+/// A scoped request's answer should echo the scope it ran under; a missing or different echo means the
+/// bound may not be the one asked for (an `Idempotency-Key` replay carries its original's scope).
 fn warn_missing_echo(reply: &Reply, sent: &Option<String>) {
-    if sent.is_some() && reply.write_scope.is_none() {
-        eprintln!(
+    let Some(sent) = sent else { return };
+    match reply.write_scope.as_deref() {
+        None => eprintln!(
             "warning: the server did not echo Restact-Write-Scope, so the write scope may not have been applied"
-        );
+        ),
+        Some(applied) if applied.trim() != sent => eprintln!(
+            "warning: the server applied a different Restact-Write-Scope ({}) than the one sent ({}); the call ran under the applied scope",
+            sanitize_line(applied),
+            sanitize_line(sent)
+        ),
+        Some(_) => {}
     }
 }
 
@@ -765,7 +766,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         header_ok("--idempotency-key", v)?;
         headers.push(("Idempotency-Key", v.clone()));
     }
-    let scope = write_scope_header(cx, &a.scope, None).await?;
+    let scope = scope_value(&a.scope)?;
     if let Some(v) = &scope {
         headers.push(("Restact-Write-Scope", v.clone()));
     }
@@ -791,6 +792,12 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             )));
         }
         let lower = name.to_ascii_lowercase();
+        if lower == "restact-write-scope" {
+            return Err(CliError::usage(format!(
+                "--header cannot set {}; use --write-scope or --write-scope-none",
+                sanitize_line(name)
+            )));
+        }
         if [
             "content-length", "transfer-encoding", "host", "connection", "te", "upgrade", "expect",
             "trailer",
@@ -820,13 +827,20 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
     }
     let mut doc: Option<DiscoveryDoc> = None;
     let kind = if a.get || a.post {
-        if !extra_headers.is_empty() {
-            doc = Some(read_discovery(cx.client).await?);
+        if !extra_headers.is_empty() || scope.is_some() {
+            let d = read_discovery(cx.client).await?;
+            if scope.is_some() {
+                require_scope_feature(&d)?;
+            }
+            doc = Some(d);
         }
         None
     } else {
         let d = read_discovery(cx.client).await?;
         let doc = doc.insert(d);
+        if scope.is_some() {
+            require_scope_feature(doc)?;
+        }
         let entries: Vec<CatalogEntry> = doc
             .verbs
             .iter()
@@ -1214,6 +1228,7 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
     if let Some(v) = &a.if_match {
         header_ok("--if-match", v)?;
     }
+    let scope = scope_for_object(cx, &a.scope, &a.path).await?;
     let (body, ct) = match a.file.as_deref() {
         None | Some("-") => (
             read_stdin(cx.max_bytes)?,
@@ -1228,7 +1243,6 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
     if let Some(t) = &a.if_match {
         headers.push(("If-Match", t.clone()));
     }
-    let scope = scope_for_object(cx, &a.scope, &a.path).await?;
     if let Some(v) = &scope {
         headers.push(("Restact-Write-Scope", v.clone()));
     }
@@ -1328,6 +1342,7 @@ pub(crate) fn ask(prompt: &str, declined: &str) -> Result<(), CliError> {
 
 pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
     let path = rm_url_path(&a.path).map_err(CliError::usage)?;
+    let scope = scope_for_object(cx, &a.scope, &a.path).await?;
     if !a.yes {
         need_terminal(format!(
             "refusing to remove {} without confirmation: pass --yes when stdin is not a terminal",
@@ -1338,7 +1353,6 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
             "not confirmed; nothing was removed",
         )?;
     }
-    let scope = scope_for_object(cx, &a.scope, &a.path).await?;
     let headers = scope
         .iter()
         .map(|v| ("Restact-Write-Scope", v.clone()))
