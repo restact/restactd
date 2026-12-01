@@ -261,11 +261,14 @@ New text:
 > it advertises a feature token whose defining text admits that kind of credential at `/mcp` and states how each
 > tool is confined. This document defines one such token, for delegated tokens ({{mcp-delegated}}).
 
-**(b) MCP draft, a new paragraph after "Write scope": the token's defining text.**
+**(b) MCP draft, a new subsection at the end of the facet section: the token's defining text.** The drafts anchor
+only headings, so it is a subsection headed "Delegated tokens (OPTIONAL, feature `mcp-delegated-tokens`)" with the
+anchor `{#mcp-delegated}`.
 
-> **Delegated tokens (OPTIONAL, feature `mcp-delegated-tokens`).** A server that advertises `mcp-facet` and
-> `delegated-tokens` ({{RESTACT-DELEGATION}}) MAY admit a delegated token at `/mcp`. It then advertises
-> `mcp-delegated-tokens`, and it MUST NOT advertise that token without the other two. It authenticates the token on
+> A server that advertises `mcp-facet` and
+> `delegated-tokens` ({{RESTACT-DELEGATION}}) MAY admit a delegated token at `/mcp`, and then advertises
+> `mcp-delegated-tokens`. A server that advertises `mcp-delegated-tokens` MUST also advertise `mcp-facet` and
+> `delegated-tokens`. It authenticates the token on
 > each call as it does on an HTTP request. Each tool's outcome is that of the equivalent HTTP request the "Tools"
 > paragraph defines, made with the same token, the delegation's bounds included: for `invoke_verb` the `GET` or
 > `POST` that the kind of the resolved route selects, for `list_verbs` the caller's discovery document, for
@@ -274,20 +277,24 @@ New text:
 > MUST refuse an action with a tool error carrying the `403` (`delegation-bound`) problem the `POST` would
 > receive, decided once the route resolves and before any policy is consulted, and it invokes a function as `GET`
 > would. The work a call causes carries the delegation as the work of the equivalent HTTP request does (the
-> "Delegated tokens" section of {{RESTACT-DELEGATION}}). A path-scoped sub-token is refused as the "Requests"
+> "Delegated tokens (OPTIONAL, feature `delegated-tokens`)" section of {{RESTACT-DELEGATION}}). A path-scoped sub-token is refused as the "Requests"
 > paragraph says, whether or not the server advertises this token.
 
-The editor places the `{#mcp-delegated}` anchor where the draft's markup allows one.
+**(c) MCP draft, "Security Considerations"**, a new paragraph, merged with the one stackumi/restact#224 asks for:
 
-**(c) MCP draft, "Security Considerations"**, a new paragraph:
-
-> A delegated token admitted under `mcp-delegated-tokens` reaches nothing at `/mcp` that it does not reach over
+> A facet client holds the whole authority of its credential; only the credential itself or a field of the request
+> narrows it. A full credential gives it its principal's full authority, and `invoke_verb` runs actions that other
+> principals deployed, whose descriptions reach the model through `list_verbs`. A client can hold a narrower
+> credential, where the server admits one, and the program that runs the model can set a write scope (the "Write
+> scope" paragraph of {{mcp-facet}}) on the calls it sends, on a server that advertises `invocation-write-scope`. A
+> delegated token admitted under `mcp-delegated-tokens` reaches nothing at `/mcp` that it does not reach over
 > HTTP: each tool has the outcome of an equivalent HTTP request, and the work a call causes carries the delegation.
 > A read-only grant bounds changes only. An agent holding one can still read whatever its subject can read,
 > including verb output and object values that other principals wrote, and `list_verbs` lists actions the grant
 > refuses.
 
-"IANA Considerations" then requests two registrations, `mcp-facet` and `mcp-delegated-tokens`.
+"IANA Considerations" then requests two registrations, `mcp-facet` and `mcp-delegated-tokens`. The relationship
+section says the draft binds a server that advertises either token, and the decision-records line cites ADR-0188.
 
 **(d) Delegation draft, two sentences.** Both are worded like (a): they name no token, so a later token that admits
 delegated tokens at the facet needs no further change here.
