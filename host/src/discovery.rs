@@ -497,6 +497,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.mcp_enabled {
         features.push("mcp-facet");
     }
+    // The facet admits a delegated token exactly when its router recognises delegation, the
+    // predicate that pushes `delegated-tokens` above (ADR-0188 D1).
+    if state.mcp_enabled && delegation_on {
+        features.push("mcp-delegated-tokens");
+    }
     // Mediated outbound calls (ADR-0094 D8): advertised ONLY when the feature
     // actually exists — `state.egress` is the SAME captured configuration
     // `RouteContext::mediated_call` itself reads, so this token can never

@@ -125,10 +125,7 @@ const SPAN_VERB_ROLLBACK: &str = "restact.verb.rollback";
 const SPAN_OBJECT_DELETE: &str = "restact.object.delete";
 const SPAN_SCHEDULE_FIRE: &str = "restact.schedule.fire";
 const SPAN_SUBSCRIPTION_DELIVER: &str = "restact.subscription.deliver";
-/// Widened to `pub(crate)` (ADR-0100 C.8): the log appender's ONLY spelling
-/// of the `restact.mcp.call_tool` span name, used to carry `enduser.id` onto
-/// its own extension (MCP has no dedicated `restact.auth` child span).
-pub(crate) const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
+const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
 
 // ── enduser.id / restact.caller.kind (D4's one function per plane) ───────
 
@@ -521,27 +518,17 @@ pub(crate) fn record_auth_success(
     // `restact.caller.kind` is ALSO a declared field of
     // `restact.invoke` (`invoke_span` above). This function writes onto
     // whatever span its caller passes as `current()` — today that is one of:
-    // `restact.auth` (the `/v1/{*path}` dispatch path and `upload_module`,
-    // each of which mints its own); `http.server` (B3 made it ROUTER-WIDE, so
-    // it is ambient-current for every embedder-registered custom/native
-    // route's `authenticate_request` call in `custom_routes.rs`'s generic `on(...)`
-    // wrapper — a route with no dedicated `restact.auth` span, exactly the
-    // "static/custom route" case this comment originally described as
-    // `Span::none()`); `restact.mcp.call_tool` (`mcp_facet.rs`'s `call_tool`
-    // enters this span BEFORE `call_tool_impl` runs its own
-    // `authenticate_request` call — the MCP transport is owned by the `rmcp`
-    // SDK, which calls our `call_tool` trait method directly, so there is no
-    // seam to hoist auth out of the span the way `upload_module` was fixed
-    // to do); or the disabled `Span::none()` itself (recording off
-    // entirely). `http_server_span`/`mcp_call_tool_span` each declare NO
-    // auth-overlapping field, so `.record()`ing onto either is a documented
-    // no-op, same as `None` — widening this allowlist to include them does
-    // not weaken the guard. Found live: BEFORE `restact.mcp.call_tool` was
-    // added here, this assert fired inside a tokio task the `rmcp` SDK
-    // spawns per tool call; the panic never propagated to the test's own
-    // task, so the symptom was an indefinite HANG (the caller waiting on a
-    // response the panicked task never sent), not a `FAILED` — a
-    // `debug_assert!` panic's visibility depends on which task it unwinds.
+    // `restact.auth` (every authenticating call site, the MCP facet's included);
+    // `http.server` (it is ROUTER-WIDE, so it is ambient-current for every
+    // embedder-registered custom/native route's `authenticate_request` call in
+    // `custom_routes.rs`'s generic `on(...)` wrapper, a route with no dedicated
+    // `restact.auth` span); or the disabled `Span::none()` itself (recording off
+    // entirely). `http_server_span` declares NO auth-overlapping field, so
+    // `.record()`ing onto it is a documented no-op, same as `None`.
+    // A call site that authenticates directly under the facet's `restact.mcp.call_tool`
+    // fails this assertion, and in a tool call the panic unwinds inside a task rmcp
+    // spawns, so it shows as a hang rather than a failure; the structural pin in
+    // `spans_tests.rs` is the check that reports it.
     // A FUTURE call site that authenticates while an `restact.invoke` (or
     // `restact.verb.deploy`/`.property`/`.rollback`) span is current would
     // silently overwrite THAT span's `restact.caller.kind` instead — this
@@ -552,15 +539,12 @@ pub(crate) fn record_auth_success(
         match span.metadata() {
             None => true,
             Some(m) => {
-                m.name() == SPAN_AUTH
-                    || m.name() == SPAN_HTTP_SERVER
-                    || m.name() == SPAN_MCP_CALL_TOOL
+                m.name() == SPAN_AUTH || m.name() == SPAN_HTTP_SERVER
             }
         },
         "record_auth_success must be called with the restact.auth span current, the router-wide \
-         http.server span current, the restact.mcp.call_tool span current (none of which declare \
-         an auth-overlapping field, so recording onto them is a no-op), or no span current — got \
-         {:?}",
+         http.server span current (which declares no auth-overlapping field, so recording onto it \
+         is a no-op), or no span current — got {:?}",
         span.metadata().map(|m| m.name())
     );
     if let Some(m) = mechanism {
@@ -912,14 +896,11 @@ pub(crate) fn worker_root_span() -> tracing::Span {
 }
 
 /// `restact.mcp.call_tool` (D4): wraps the MCP facet's tool call — arguments
-/// and result never recorded (D4's never-list: verb inputs/results).
-/// ADR-0100 D4: declares `enduser.id` so
-/// `record_auth_success`'s call onto this span (MCP authenticates directly
-/// under it, with no dedicated `restact.auth` child) actually lands —
-/// previously the field did not exist here, so the `.record()` was a
-/// documented no-op.
+/// and result never recorded (D4's never-list: verb inputs/results). It declares no
+/// field: the call authenticates in a `restact.auth` child, which records the
+/// subject, actor and grant (ADR-0188 D8).
 pub(crate) fn mcp_call_tool_span() -> tracing::Span {
-    tracing::info_span!(SPAN_MCP_CALL_TOOL, { ENDUSER_ID } = tracing::field::Empty)
+    tracing::info_span!(SPAN_MCP_CALL_TOOL)
 }
 
 // ── D5 metrics (C.9): instrument NAMES + label-key names live HERE; MINTING
