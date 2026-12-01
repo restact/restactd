@@ -52,6 +52,10 @@ build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, wor
 build-js-runner: ## Build the trusted QuickJS runner (text/javascript tier, ADR-0024)
 	./scripts/build-js-runner.sh
 
+.PHONY: js-gap-figures
+js-gap-figures: build-js-runner ## Measure the largest fuel between two clock reads per class on the built JS runner and rewrite the table in examples/js-runner/README.md
+	RESTACT_REQUIRE_JS=1 RESTACT_JS_GAP_README=$(CURDIR)/examples/js-runner/README.md cargo test -p restactd --test js_runner_gap_figures -- --ignored
+
 .PHONY: build-py-runner
 build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025)
 	./scripts/build-py-runner.sh
