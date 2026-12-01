@@ -80,8 +80,48 @@ pub(crate) fn inert_capabilities(capabilities: Option<&Value>) -> bool {
 struct Route {
     entry: CatalogEntry,
     owned: bool,
+    /// The verb imports `compose` or declares a call graph: its callees resolve at call time and
+    /// can be another principal's shadow, so it is not provably the caller's whatever the marker.
+    composes: bool,
     inert: bool,
     runs_as_owner: bool,
+}
+
+impl Route {
+    /// The one predicate that decides "the caller's own".
+    fn provably_own(&self) -> bool {
+        self.owned && !self.composes
+    }
+}
+
+fn composes(capabilities: Option<&Value>, call_graph: Option<&Value>) -> bool {
+    let imports = capabilities
+        .and_then(|c| c.get("interfaces"))
+        .and_then(Value::as_array)
+        .is_some_and(|i| {
+            i.iter().any(|x| {
+                x.as_str()
+                    .and_then(|s| s.strip_prefix(INTERFACE_PREFIX))
+                    .is_some_and(|s| s.split('@').next() == Some("compose"))
+            })
+        });
+    let graph = match call_graph {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        Some(_) => true,
+    };
+    imports || graph
+}
+
+/// A key equal for entries the host ranks equally: parameter names do not matter.
+fn shape(route: &str) -> (Vec<String>, String) {
+    let (segments, verb) = restact::route::route_segments(route);
+    let segs = segments
+        .iter()
+        .map(|s| if restact::route::is_param_segment(s) { "{}".to_string() } else { (*s).to_string() })
+        .collect();
+    (segs, verb.to_string())
 }
 
 /// What the gate knows of each host's listing for the caller that fetched it.
@@ -122,6 +162,7 @@ impl ForeignIndex {
                         declared_output_schema: false,
                     },
                     owned: marker && e.extra.get(OWNED_MEMBER).and_then(Value::as_bool) == Some(true),
+                    composes: composes(e.verb.capabilities.as_ref(), e.verb.call_graph.as_ref()),
                     inert: inert_capabilities(e.verb.capabilities.as_ref()),
                     runs_as_owner: e.verb.runs_as.as_deref() == Some("owner"),
                 });
@@ -147,14 +188,33 @@ impl ForeignIndex {
     /// The verdict on the listing entry that serves `route`, or `None` when none does (or two
     /// disagree on kind): an inherited or unlisted route.
     pub fn listed_verdict(&self, host: usize, route: &str) -> Option<Verdict> {
+        // The host decodes percent-encoding before it matches; the bridge does not, so such a route
+        // selects nothing here rather than a different entry than the host's.
+        if route.contains('%') {
+            return None;
+        }
         let RouteMatch::Entry(entry) = resolve_route_entry(self.routes.iter().map(|r| &r.entry), host, route)
         else {
             return None;
         };
         let r = self.routes.iter().find(|r| std::ptr::eq(&r.entry, entry))?;
+        // Two entries the host ranks equally (a duplicate route) leave the owner unknown.
+        let key = shape(&r.entry.route);
+        let tied = self
+            .routes
+            .iter()
+            .filter(|o| {
+                o.entry.host == host
+                    && (o.entry.route == route || restact::route::route_matches_template(route, &o.entry.route))
+                    && shape(&o.entry.route) == key
+            })
+            .count();
+        if tied > 1 {
+            return None;
+        }
         Some(if r.entry.kind == VerbKind::Function || r.inert {
             Verdict::Free
-        } else if r.owned {
+        } else if r.provably_own() {
             Verdict::Own
         } else {
             Verdict::Foreign { runs_as_owner: r.runs_as_owner }
@@ -299,5 +359,94 @@ pub fn registration_refusal(
             if mode == ForeignActions::Refuse { "refuse" } else { "read-only" },
         )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod classifier_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn index(verbs: Vec<Value>) -> ForeignIndex {
+        let doc: restact::discovery::DiscoveryDoc = serde_json::from_value(json!({
+            "service": {"features": [OWNED_FEATURE, WRITE_SCOPE_FEATURE]},
+            "verbs": verbs,
+        }))
+        .unwrap();
+        ForeignIndex::from_docs(&[HostDiscovery { host: 0, name: "default", doc: &doc, schemas: None }])
+    }
+
+    fn entry(route: &str, owned: Value) -> Value {
+        let mut e = json!({
+            "route": route,
+            "verb": {"name": "go", "kind": "action", "capabilities": {"interfaces": ["rest-act:plugin/object@0.1.0"]}},
+        });
+        if !owned.is_null() || owned == Value::Null {
+            e[OWNED_MEMBER] = owned;
+        }
+        e
+    }
+
+    fn composing(route: &str, interfaces: Value, call_graph: Option<Value>) -> Value {
+        let mut e = json!({
+            "route": route,
+            OWNED_MEMBER: true,
+            "verb": {"name": "go", "kind": "action", "capabilities": {"interfaces": interfaces}},
+        });
+        if let Some(g) = call_graph {
+            e["verb"]["callGraph"] = g;
+        }
+        e
+    }
+
+    const FOREIGN: Verdict = Verdict::Foreign { runs_as_owner: false };
+
+    #[test]
+    fn a_route_with_a_percent_encoded_octet_selects_no_entry() {
+        let i = index(vec![entry("docs/a1:go", json!(true)), entry("docs/{id}:go", json!(true))]);
+        assert_eq!(i.verdict(0, "docs/a1:go", None), Verdict::Own);
+        for route in ["docs/a%31:go", "docs/%61%31:go", "docs/a1%3Ago", "docs/a%2F1:go"] {
+            assert_eq!(i.listed_verdict(0, route), None, "{route}");
+            assert_eq!(i.verdict(0, route, Some(VerbKind::Action)), FOREIGN, "{route}");
+        }
+    }
+
+    #[test]
+    fn a_duplicated_route_is_foreign_even_when_every_copy_is_marked_own() {
+        let i = index(vec![entry("docs/a1:go", json!(true)), entry("docs/a1:go", json!(true))]);
+        assert_eq!(i.verdict(0, "docs/a1:go", None), FOREIGN);
+        let t = index(vec![entry("docs/{id}:go", json!(true)), entry("docs/{x}:go", json!(true))]);
+        assert_eq!(t.verdict(0, "docs/a1:go", None), FOREIGN, "identically shaped templates tie");
+        let one = index(vec![entry("docs/{id}:go", json!(true)), entry("docs/a1:go", json!(true))]);
+        assert_eq!(one.verdict(0, "docs/a1:go", None), Verdict::Own, "an exact entry outranks a template, no tie");
+    }
+
+    #[test]
+    fn the_marker_counts_only_as_the_json_value_true() {
+        for owned in [json!("true"), json!(1), json!(null), json!("yes"), json!([true]), json!({"a": true}), json!(false)] {
+            let i = index(vec![entry("demo:go", owned.clone())]);
+            assert_eq!(i.verdict(0, "demo:go", None), FOREIGN, "{owned}");
+        }
+        let absent = index(vec![json!({"route": "demo:go", "verb": {"name": "go", "kind": "action"}})]);
+        assert_eq!(absent.verdict(0, "demo:go", None), FOREIGN);
+        assert_eq!(index(vec![entry("demo:go", json!(true))]).verdict(0, "demo:go", None), Verdict::Own);
+    }
+
+    #[test]
+    fn an_own_action_that_composes_is_not_provably_the_callers() {
+        let object = "rest-act:plugin/object@0.1.0";
+        let compose = "rest-act:plugin/compose@0.1.0";
+        let foreign = [
+            composing("a:go", json!([object, compose]), None),
+            composing("a:go", json!([object]), Some(json!(["other:fn"]))),
+            composing("a:go", json!([object]), Some(json!({"calls": ["other:fn"]}))),
+        ];
+        for e in foreign {
+            assert_eq!(index(vec![e.clone()]).verdict(0, "a:go", None), FOREIGN, "{e}");
+        }
+        for graph in [None, Some(json!(null)), Some(json!([])), Some(json!({}))] {
+            let e = composing("a:go", json!([object]), graph.clone());
+            assert_eq!(index(vec![e]).verdict(0, "a:go", None), Verdict::Own, "{graph:?}");
+        }
     }
 }
