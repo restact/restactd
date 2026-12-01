@@ -388,10 +388,12 @@ members beside `value` are still refused, and the owner can widen the policy aft
 
 Owner-only is judged by what the stored record would grant: `read`, `write` and `delete` each admit only
 `owner`. An `inherit` mark is not judged: it widens no access to the reference itself. A list left out or
-empty falls back to the object default, so a record without a `read` list grants public read and is broader.
-The refusal names the rule and no principal. The
-engine decides it in `write_object_props_held`, under the object's write lock and after the authorization
-gates, from the stored state it just read, so a concurrent first write cannot turn a create into an update.
-A caller who may not read a stored reference is answered as at an empty path, by the same refusal, so a
-broader policy is `400` whether or not the name exists, and an owner-only one stays `404`. The verb tier cannot reach it: `$policy` is reserved there.
+empty falls back to the object default, so a record without a `read` list grants public read and is
+broader. R4's own stamp stays unmarked; a caller's owner-only policy carrying an `inherit` mark stands.
+
+The refusal names the rule and no principal. The engine decides it in `write_object_props_held`, under the
+object's write lock and after the authorization gates, from the stored state it just read, so a concurrent
+first write cannot turn a create into an update. A caller who may not read a stored reference is answered as
+at an empty path, by the same refusal, so a broader policy is `400` whether or not the name exists, and an
+owner-only one stays `404`. The verb tier cannot reach it: `$policy` is reserved there.
 Conformance covers it as `OPT/SECRETS-BIRTH-POLICY`, gated on `secrets-management`.

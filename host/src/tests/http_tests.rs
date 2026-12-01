@@ -16886,6 +16886,7 @@ async fn secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_re
         assert_eq!(s_stored, StatusCode::BAD_REQUEST, "{label}, stored: {text_stored}");
         assert_eq!(s_absent, StatusCode::BAD_REQUEST, "{label}, absent: {text_absent}");
         assert!(text_stored.contains("invalid-input"), "{label}: {text_stored}");
+        assert!(text_absent.contains("invalid-input"), "{label}: {text_absent}");
     }
     let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_body(&st, &uri, &bob, owner_only).await.0, StatusCode::NOT_FOUND, "an owner-only write at a stored reference");

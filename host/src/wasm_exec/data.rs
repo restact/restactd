@@ -2081,10 +2081,8 @@ impl ExecCtx {
                 detail: e.detail,
             });
         }
-        // ADR-0087 R1: a reference is born owner-only, so a creating write's own broader `$policy` is
-        // refused. After the authority gates; a writer who may not read a stored reference gets the same
-        // answer from `free_path_answer`, so it does not reveal which names exist. `mount_birth` was
-        // read under this lock, so a race cannot turn a create into an update.
+        // ADR-0087 R1 (2026-11-29 amendment): a reference is born owner-only. `mount_birth` was read
+        // under this lock; `free_path_answer` gives a non-reader the same answer.
         if mount_birth {
             if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
                 return Err(InvokeError::BadRequest(detail));

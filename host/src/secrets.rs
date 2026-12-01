@@ -876,8 +876,8 @@ pub(crate) fn birth_policy_json() -> String {
 
 /// ADR-0087 R1 (amended): the refusal detail for a creating write at the mount whose own `$policy`
 /// grants more than the owner, or `None` when it is owner-only. Judged by what the stored record would
-/// grant: an omitted or empty list falls back to the object default (public read), so it is broader
-/// too; an unparseable value fails closed. An `inherit` mark widens no access to the reference itself.
+/// grant: an omitted or empty `read` list falls back to the object default (public read), so it is
+/// broader too; an unparseable value fails closed. An `inherit` mark widens no access to the reference itself.
 /// The detail names the rule, never a principal.
 pub(crate) fn birth_policy_refusal(raw: Option<&str>) -> Option<String> {
     use crate::policy::Subject;
