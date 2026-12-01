@@ -1212,7 +1212,11 @@ pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard),
     let oidc = build_oidc_config()?;
     let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
     let auth = policy::auth_configured(secret.is_some(), oidc.is_some(), trusted);
-    let (binding, _) = policy::resolve_object_binding(env_opt("RESTACT_OBJECT_BINDING").as_deref(), auth);
+    let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    if let Some(msg) = policy::removed_binding_value(raw_binding.as_deref()) {
+        return Err(msg.to_string());
+    }
+    let (binding, _) = policy::resolve_object_binding(raw_binding.as_deref(), auth);
     let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
     Ok((auth, guard))
 }

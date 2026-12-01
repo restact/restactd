@@ -35,16 +35,12 @@ pub enum Action {
 /// - `Implicit` (default): verbs and object data are independent planes — deploy
 ///   neither requires nor creates the object (today's behavior, the FaaS-style
 ///   model the protocol has always allowed).
-/// - `AutoCreate`: the object is the primary entity that owns its verbs; deploying
-///   a verb on a not-yet-existing object *materializes* an empty, caller-owned
-///   object record.
-/// - `Strict`: same coupling, but deploying a verb on a missing object is *refused*.
-///
-/// In both coupled modes deleting the object cascades to the verbs bound to it.
+/// - `Strict`: the object is the primary entity that owns its verbs; deploying a
+///   verb on a missing object is *refused*, and deleting the object cascades to the
+///   verbs bound to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectBinding {
     Implicit,
-    AutoCreate,
     Strict,
 }
 
@@ -55,7 +51,6 @@ impl ObjectBinding {
     #[cfg(test)]
     pub fn from_env_str(s: Option<&str>) -> Self {
         match s.map(str::trim) {
-            Some("auto-create") => ObjectBinding::AutoCreate,
             Some("strict") => ObjectBinding::Strict,
             _ => ObjectBinding::Implicit,
         }
@@ -64,14 +59,13 @@ impl ObjectBinding {
     pub fn as_str(self) -> &'static str {
         match self {
             ObjectBinding::Implicit => "implicit",
-            ObjectBinding::AutoCreate => "auto-create",
             ObjectBinding::Strict => "strict",
         }
     }
-    /// Coupled modes treat the object as the entity that owns its verbs: the
+    /// The coupled mode treats the object as the entity that owns its verbs: the
     /// deploy-time gate applies and object DELETE cascades to bound verbs.
     pub fn is_coupled(self) -> bool {
-        matches!(self, ObjectBinding::AutoCreate | ObjectBinding::Strict)
+        matches!(self, ObjectBinding::Strict)
     }
 }
 
@@ -103,9 +97,9 @@ pub fn auth_configured(jwt_secret: bool, oidc: bool, trusted_header: bool) -> bo
 /// Resolve `RESTACT_OBJECT_BINDING` (read once at boot, server process only) against
 /// whether authentication is configured (restact#282):
 /// unset/empty -> `strict` when authenticated, else `implicit`; an explicit
-/// `implicit` is honored (the caller warns when authenticated); `auto-create` and
-/// `strict` as given; an unrecognized value -> `strict` when authenticated (a typo is
-/// not an explicit choice), else `implicit`.
+/// `implicit` is honored (the caller warns when authenticated); `strict` as given
+/// ([`removed_binding_value`] refuses the removed `auto-create` first); an unrecognized value
+/// -> `strict` when authenticated (a typo is not an explicit choice), else `implicit`.
 pub fn resolve_object_binding(
     raw: Option<&str>,
     auth_configured: bool,
@@ -114,12 +108,22 @@ pub fn resolve_object_binding(
         None if auth_configured => (ObjectBinding::Strict, BindingReason::UnsetAuthenticated),
         None => (ObjectBinding::Implicit, BindingReason::UnsetAnonymous),
         Some("implicit") => (ObjectBinding::Implicit, BindingReason::Explicit),
-        Some("auto-create") => (ObjectBinding::AutoCreate, BindingReason::Explicit),
         Some("strict") => (ObjectBinding::Strict, BindingReason::Explicit),
         Some(_) if auth_configured => {
             (ObjectBinding::Strict, BindingReason::UnrecognizedAuthenticated)
         }
         Some(_) => (ObjectBinding::Implicit, BindingReason::UnrecognizedAnonymous),
+    }
+}
+
+/// The refusal for `RESTACT_OBJECT_BINDING=auto-create`, a removed mode: mapping it to a fallback
+/// would silently uncouple a host whose operator asked for coupling (ADR-0189).
+pub fn removed_binding_value(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some("auto-create") => Some(
+            "RESTACT_OBJECT_BINDING=auto-create was removed; use strict (create the object, then deploy) or implicit",
+        ),
+        _ => None,
     }
 }
 

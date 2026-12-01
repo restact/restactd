@@ -20,7 +20,7 @@ pub const SETUP_ROUTES: &[&str] = &[
     "conf:c6", "conf:c7", "conf:c8", "dp-default:carry", ":rootping",
 ];
 
-/// The server advertises a coupled objectBinding (`strict` or `auto-create`): a deploy needs the object its route
+/// The server advertises a coupled objectBinding (`strict`): a deploy needs the object its route
 /// hangs from to exist first.
 pub static COUPLED_BINDING: AtomicBool = AtomicBool::new(false);
 

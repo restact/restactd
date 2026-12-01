@@ -318,7 +318,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if !langs.is_empty() {
         features.push("source-languages");
     }
-    // A coupled binding mode (`auto-create` / `strict`) is in effect: deploying a verb
+    // A coupled binding mode (`strict`) is in effect: deploying a verb
     // relates to its object's existence and `DELETE` cascades. Not under `implicit`.
     if state.object_binding != crate::policy::ObjectBinding::Implicit {
         features.push("object-binding");
@@ -546,7 +546,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "version": EXT_VERSION,
         "consistency": crate::wasm_exec::consistency_from_env(),
         // How deploying a verb relates to the object it binds to (ADR-0030):
-        // implicit (independent planes), auto-create, or strict.
+        // implicit (independent planes) or strict.
         "objectBinding": state.object_binding.as_str(),
         // Whether a bare-object CRUD request dispatches to a defined accessor
         // verb (ADR-0031). When false, CRUD always serves stored object data.

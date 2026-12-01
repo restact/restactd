@@ -496,17 +496,13 @@ fn prepared_from(
 
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
-/// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
+/// `spawn_blocking`.
 #[derive(Debug)]
 pub(crate) enum GateDecision {
     /// Allowed (exempt, or the object exists and the caller owns it).
     Proceed,
     /// Refused; the caller renders these as an RFC 9457 problem.
     Reject { status: StatusCode, code: &'static str, detail: String },
-    /// `auto-create` mode, the object is absent: the caller should create this
-    /// (empty, caller-owned) object — AFTER its own operation succeeds, so a
-    /// rejected upload leaves no orphan (SEC-3).
-    AutoCreate(String),
     /// The object exists, the caller neither owns nor may read it: the answer is the one
     /// the same request gets for an absent object (the inner decision). The span still
     /// records the true reason (`policy`); the caller renders the inner decision.
@@ -659,8 +655,7 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// verb-property writes (`PUT/DELETE :verb/{code,policy,props}`), which can each
 /// define, replace, or remove a verb on the specific object in the path. In a
 /// coupled mode the object owns its verbs, so the verb's deepest concrete-ancestor
-/// object must exist (`strict`: refuse; `auto-create`: caller materializes it on
-/// success), and when it already exists the caller must OWN it AND be allowed to
+/// object must exist (`strict`: refuse), and when it already exists the caller must OWN it AND be allowed to
 /// write it (the object's effective `$policy.write`, never a path-confined
 /// credential), as a data-plane write would decide. This keeps every verb on an
 /// object within the authority of an owner who may still write it, so it cannot be
@@ -718,7 +713,7 @@ pub(crate) fn object_binding_gate(
     let _entered = span.enter();
     let decision = object_binding_gate_decide(binding, exec, principal, route, enforce_ancestor_ownership);
     match &decision {
-        GateDecision::Proceed | GateDecision::AutoCreate(_) => {
+        GateDecision::Proceed => {
             crate::telemetry::facade::record_policy_allow(&span);
         }
         GateDecision::Hidden(_) => {
@@ -754,7 +749,6 @@ fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) ->
                  deploying a verb on it (strict object-binding)"
             ),
         },
-        crate::policy::ObjectBinding::AutoCreate => GateDecision::AutoCreate(obj),
         crate::policy::ObjectBinding::Implicit => GateDecision::Proceed,
     }
 }
@@ -817,7 +811,7 @@ fn object_binding_gate_decide(
         },
         // A non-owner who may not read the object is answered as for an absent one.
         // One read decides it: a fault in that read is not "cannot read". Answering it as absent
-        // would let auto-create attempt a create over an object that exists.
+        // would answer an object that exists as an absent one.
         Some(_) => match exec.object_directly_readable_checked(&obj, principal) {
             Err(_) => binding_gate_unavailable(),
             Ok(false) => GateDecision::Hidden(Box::new(absent_object_decision(binding, obj))),
@@ -854,7 +848,7 @@ enum GateOrDeploy {
     Deploy(DeployError),
     /// The host is busy compiling: 503 with `Retry-After`.
     Busy(String),
-    /// A refusal by the engine (the auto-create materialization), rendered by its own code.
+    /// A refusal by the engine, rendered by its own code.
     Invoke(InvokeError),
     /// The verb-count read for `RESTACT_QUOTA_VERBS` failed; answered as a store error.
     CountFailed(String),
@@ -1440,16 +1434,13 @@ async fn upload_module_inner(
         Ok(s) => s,
         Err(r) => return r,
     };
-    // Object-binding gate (ADR-0030) + deploy + (auto-create on success), all OFF
+    // Object-binding gate (ADR-0030) + deploy, all OFF
     // the async reactor in one `spawn_blocking` (PERF-1). The gate is a pure
     // decision (no I/O on the reactor); a `strict`/wildcard/ownership rejection
-    // short-circuits before the component is compiled. `auto-create` materializes
-    // the backing object only AFTER a successful deploy — so a rejected upload
-    // leaves no orphan object (SEC-3) — and meters it like a data-plane write.
+    // short-circuits before the component is compiled.
     let exec = state.exec.clone();
     let verb = p.verb.clone();
     let who = principal.clone();
-    let tenant = principal.label().to_string();
     let binding = state.object_binding;
     let coordinator = state.coordinator.clone();
     // restact#279: the root-accessor check needs the operator matcher, which lives
@@ -1467,8 +1458,6 @@ async fn upload_module_inner(
     // capture layer) without carrying both explicitly.
     let carry_span = tracing::Span::current();
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-    // The ancestor-creation guard's origin: a direct operator request may be exempt.
-    let create_origin = crate::ancestry_guard::operator_origin(&state, &headers, &principal, deleg.is_some());
     let advisory_on = state.accessor_dispatch;
     // ADR-0164 D4: one charge for the whole deploy, armed by the work it costs the host.
     let charge = {
@@ -1518,8 +1507,8 @@ async fn upload_module_inner(
         // inside the verb's critical section, in both the owner and non-owner branches.
         // A definition is anchored at the object its route hangs from. Under a coupled
         // object-binding mode its deploy takes that object's lock (the one a DELETE of the
-        // object holds while it lists the definitions to remove) around the gate, the
-        // auto-create of a missing object and the write, then the verb key: the order is
+        // object holds while it lists the definitions to remove) around the gate
+        // and the write, then the verb key: the order is
         // always object lock, then verb key. So a deploy and a DELETE of its anchor
         // serialize, and no other writer takes the anchor between the gate and the write.
         // The slow half of the deploy (compile, validate, import check) runs here, before
@@ -1668,17 +1657,12 @@ async fn upload_module_inner(
                 }
             }
         }
-        let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
+        match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
             GateDecision::Reject { status, code, detail } => {
                 return Err(GateOrDeploy::Gate { status, code, detail })
             }
-            // The reserved delegation namespace is never materialized as an object
-            // (ADR-0109 D12, N4): the verb still deploys, exactly as under `implicit`.
-            GateDecision::AutoCreate(obj) if crate::grants::is_reserved_object_path(&obj) => None,
-            GateDecision::AutoCreate(obj) => Some(obj),
-            GateDecision::Proceed => None,
-            // A hidden object under strict answers as an absent one; under auto-create
-            // the upload is refused as not found, with nothing registered or created.
+            GateDecision::Proceed => {}
+            // A hidden object answers as an absent one: the decision the same request gets for it.
             GateDecision::Hidden(inner) => match *inner {
                 GateDecision::Reject { status, code, detail } => {
                     return Err(GateOrDeploy::Gate { status, code, detail })
@@ -1691,7 +1675,7 @@ async fn upload_module_inner(
                     })
                 }
             },
-        };
+        }
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
         if let Some(detail) = bad_precondition {
@@ -1731,98 +1715,19 @@ async fn upload_module_inner(
             }
             Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::CountFailed(d)),
         }
-        // Minting a NEW backing object (auto-create) must respect quota too, so an
-        // object can't be squatted unbounded even via valid components (review
-        // SEC-3/R-1). This is a defensive re-check inside the blocking task; the mint
-        // itself needs no separate debit — an auto-create IS a deploy, already metered
-        // by the per-request validation debit (MOD-D1), so charging again here would
-        // double-count it against the call quota.
-        if auto_obj.is_some() && exec.quota_exceeded(&tenant).is_some() {
-            return Err(GateOrDeploy::Gate {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                code: "quota",
-                detail: "per-tenant quota exhausted".to_string(),
-            });
-        }
-        // ADR-0109 D9: the auto-created object's `onCreate` is a write the delegated
-        // request itself made, so it carries the actor like any data-plane write.
-        let req_actor = opts.stamp.via.as_ref().map(|v| v.actor.clone());
         let prepared = match prepared {
             Some(done) => done?,
             None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
         };
-        // Auto-create: the backing object is created HERE, inside the same critical
-        // section as the deployment (the anchor's lock is held by the caller), so no other
-        // writer can take the object between the gate's "absent" and this create. If the
-        // deployment then fails, the object made for it is removed again.
-        let mut created: Option<String> = None;
-        if let Some(obj) = &auto_obj {
-            let (put, cause) = crate::wasm_exec::capture_store_fault(|| {
-                crate::delegation::with_request_actor(req_actor.clone(), || exec.object_create_held_origin(obj, &who, create_origin))
-            });
-            match put {
-                Ok(true) => created = Some(obj.clone()),
-                Ok(false) => {}
-                Err(err) => {
-                    let e = &err;
-                    // ADR-0100 D10:
-                    // `obj` is the DEPLOYER's own route's object path
-                    // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
-                    // newline (F-1 class). It is escaped for the outer `'{obj}'`
-                    // quoting, but under `RESTACT_GOVERNED_CREATION=1` the SAME
-                    // raw path reaches this line a SECOND time, unescaped,
-                    // inside `{e}`'s own `check_creation_gate` text -- a
-                    // targeted replace of `obj` alone never named that second
-                    // occurrence. Escape the WHOLE rendered `e` once instead
-                    // (`escape_for_audit`, never `.to_string()` echoed raw) so
-                    // every embedded newline anywhere in it is closed.
-                    let obj = crate::egress::escape_field(obj);
-                    // restact#205: the store-fault cause (operators need it) rides this one record.
-                    let e = match cause {
-                        Some(c) => format!("{e}: {c}"),
-                        None => e.to_string(),
-                    };
-                    let e = crate::egress::escape_for_audit(&e).into_owned();
-                    // A governed-creation refusal names no principal, so the line does.
-                    let principal_field = if matches!(err, InvokeError::Forbidden(_)) {
-                        format!(" principal='{}'", crate::egress::escape_field(who.label()))
-                    } else {
-                        String::new()
-                    };
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_MGMT,
-                        "warning: auto-create object '{obj}' failed: {e}{principal_field}"
-                    );
-                    // The backing object could not be materialized: nothing is deployed.
-                    return Err(GateOrDeploy::Invoke(err));
-                }
-            }
-        }
         match exec.commit_deploy(&verb, &bytes, prepared, opts) {
-            Ok(info) => {
-                // Recorded inside the section, once the deploy committed (ADR-0156).
-                if let Some(obj) = &created {
-                    crate::delegation::with_request_actor(req_actor.clone(), || exec.object_publish_created(obj, &who));
-                }
-                Ok((info, created, req_actor, DeployExtras { warnings, http: effective_http }))
-            }
-            Err(e) => {
-                if let Some(obj) = &created {
-                    exec.object_discard_created(obj);
-                }
-                Err(GateOrDeploy::Deploy(e))
-            }
+            Ok(info) => Ok((info, DeployExtras { warnings, http: effective_http })),
+            Err(e) => Err(GateOrDeploy::Deploy(e)),
         }
         };
         let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
         let deployed = verb_section(&*coordinator, Some(&*exec), anchor.as_deref().as_slice(), &verb, run)
             .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
-        let (info, created, req_actor, extras) = deployed?;
-        // The created object's lifecycle reaction fires only now, with both locks released
-        // (a hook that writes the same object takes the lock again).
-        if let Some(obj) = created {
-            crate::delegation::with_request_actor(req_actor, || exec.object_fire_created(&obj, &who));
-        }
+        let (info, extras) = deployed?;
         // Advisory only, after the write committed and every lock is released.
         let advisory = advisory_on.then(|| exec.accessor_read_advisory(&verb, &who, !root_gate_auth)).flatten();
         Ok((info, advisory, extras))
@@ -2447,9 +2352,7 @@ fn property_op_locked(
     // an object the caller doesn't own, bypassing the deploy gate. Only the real
     // mutating (prop, method) pairs are gated — reads and non-existent method/prop
     // combos fall through to their read/404/405 path with no side effect (SEC-5).
-    // Unlike a deploy, an update does NOT auto-create the backing object (deploy via
-    // POST /v1/modules is the only materializing path), so a missing object is
-    // refused rather than created.
+    // A missing object is refused, never created.
     // `rollback` (ADR-0089 D4) rebinds a verb's code exactly like `PUT :verb/code`
     // does — through `deploy`/`deploy_source`, `registry.insert`, and
     // `notify_registry_change` — so it MUST join this list (D4's own text: "an
@@ -2496,30 +2399,8 @@ fn property_op_locked(
             GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
             GateDecision::Hidden(inner) => match *inner {
                 GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
-                GateDecision::AutoCreate(obj) => {
-                    return problem(
-                        StatusCode::CONFLICT,
-                        "object-binding",
-                        format!(
-                            "object '{obj}' does not exist; deploy the verb via POST /v1/modules \
-                             to create it (object binding)"
-                        ),
-                        route,
-                    )
-                }
                 GateDecision::Proceed | GateDecision::Hidden(_) => {}
             },
-            GateDecision::AutoCreate(obj) => {
-                return problem(
-                    StatusCode::CONFLICT,
-                    "object-binding",
-                    format!(
-                        "object '{obj}' does not exist; deploy the verb via POST /v1/modules \
-                         to create it (object binding)"
-                    ),
-                    route,
-                )
-            }
             GateDecision::Proceed => {}
         }
     }
