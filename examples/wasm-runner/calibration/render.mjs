@@ -127,6 +127,17 @@ const regions = {
       ['Time', val(d.native), val(d.node), val(d.workerd)],
       ['Completes, echoes 12 MiB', n.ok ? 'yes' : 'no', nd.ok ? 'yes' : 'no', wd.ok ? 'yes' : 'no']]);
   },
+  bulk() {
+    const b = R.bulk_ops ?? {};
+    const label = { fill_512mib: 'memory.fill, 512 MiB', copy_512mib: 'memory.copy, 512 MiB less 64 KiB, overlapping', grow_to_512mib: 'memory.grow, 1 page to 512 MiB in one operation', instantiate_512mib: 'instantiating a 512 MiB memory' };
+    return table(['Operation', 'Native', 'Node', 'workerd'], ['l', 'r', 'r', 'r'], Object.entries(label).map(([item, l]) => [l, ...['native', 'node', 'workerd'].map((leg) => val(b[leg]?.[item]?.ms))]));
+  },
+  bulkfuel() {
+    const b = R.bulk_ops ?? {};
+    const label = { fill_512mib: 'memory.fill', copy_512mib: 'memory.copy', grow_to_512mib: 'memory.grow', instantiate_512mib: 'instantiation' };
+    const charged = Object.entries(label).map(([item, l]) => [l, (b.native ?? b.node)?.[item]?.fuel_charged]).filter(([, f]) => f != null);
+    return charged.length ? `The inner fuel each operation was charged, after it ran (\`bulk_ops.<leg>.<item>.fuel_charged\`): ${charged.map(([l, f]) => `${l} ${n0(f)}`).join(', ')}.` : '';
+  },
   budget() {
     const rows = R.budget_pairs.validate_accepted_points.map((b) => {
       const last = b.pairs[b.pairs.length - 1], same = b.pairs.every((p) => p.size_cap_bytes === last.size_cap_bytes);

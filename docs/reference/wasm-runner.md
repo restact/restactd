@@ -452,6 +452,21 @@ Inner fuel per second (`published.fuel_per_second`): of the two verbs measured, 
 | arithmetic, load, store | 6.46e8 | 4.44e8 | 5.58e8 |
 <!-- calibration:end fuel -->
 
+Wasmtime charges fuel for a bulk memory operation after it runs, so one operation runs to completion with no fuel check (H6). The time of one such operation at the inner memory cap is the stretch of work the host cannot stop (`bulk_ops`). Each row is one operation in one RUN frame, the quickest of five samples in a run and the median of the runs. A frame's time includes instantiating its memory, so the fill, the copy and the instantiation rows each include the instantiation of the 512 MiB memory they start with, which the last row shows alone; the grow starts at one page.
+
+<!-- calibration:begin bulk -->
+| Operation | Native | Node | workerd |
+|---|---:|---:|---:|
+| memory.fill, 512 MiB |  |  |  |
+| memory.copy, 512 MiB less 64 KiB, overlapping |  |  |  |
+| memory.grow, 1 page to 512 MiB in one operation |  |  |  |
+| instantiating a 512 MiB memory |  |  |  |
+<!-- calibration:end bulk -->
+
+<!-- calibration:begin bulkfuel -->
+
+<!-- calibration:end bulkfuel -->
+
 The RUN case at a 32 MiB inner memory cap, a 12 MiB input and a 1 MiB component, an echo verb (`d13_case`, `workerd.d13_case`):
 
 <!-- calibration:begin d13 -->
