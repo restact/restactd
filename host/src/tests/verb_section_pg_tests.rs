@@ -132,8 +132,8 @@ fn v2() -> Vec<u8> {
     verb_component("(core module)")
 }
 
-/// A component no other test deploys. Blobs are content-addressed, so a test that removes or rewrites its
-/// verb's blob must not use `v1()`: the same sha is the code of every verb the other tests deploy from it.
+/// A component no other test deploys. Blobs are content-addressed and the database is shared, so a test that removes
+/// its verb's blob must not use `v1()`: that sha is the code of every verb the other tests deploy from it.
 fn unique_component() -> Vec<u8> {
     verb_component(&format!("(@custom \"fixture\" \"{}\")", obj()))
 }
@@ -575,9 +575,12 @@ async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
 
 // ---- a verb whose stored code is gone (ADR-0016) ----------------------------------------------------
 
-/// Remove a code blob from the shared database, as a lost backup or a manual cleanup would. The sha must be one
-/// only the caller deployed ([`unique_component`]); a shared one takes other tests' verbs' code with it (#1876).
+/// Remove a code blob from the shared database, as a lost backup or a manual cleanup would ([`unique_component`]).
 fn drop_blob(n: &Node, sha: &str) {
+    assert!(
+        sha != crate::store::sha256_hex(&v1()) && sha != crate::store::sha256_hex(&v2()),
+        "drop_blob on a shared fixture blob takes other tests' code (#1876)"
+    );
     let pool = n.backend.pool();
     let sha = sha.to_string();
     n.backend
@@ -602,8 +605,7 @@ async fn fenced_on(a: &Node, b: &Node, route: &str) -> (String, Vec<u8>) {
     (sha, code)
 }
 
-/// #1876: blobs are content-addressed and the database is shared, so a fixture that removes its blob must deploy bytes
-/// of its own. A verb deployed beforehand still takes a props write after a peer fixture fences its own verb.
+/// A verb deployed beforehand still takes a props write after a peer fixture fences its own verb (#1876).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_a_fixture_removing_its_blob_leaves_another_verbs_props_write_alone() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
