@@ -117,5 +117,6 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `admin-reown` | `POST /admin/reown` moves what one owner holds to another. | opt-in: `RESTACT_ADMIN_REOWN` with `sub:` matchers, and authentication configured | [Production checklist](../operate/production.md) |
 | `admin-checkpoint` | Durable checkpoints, by `POST /admin/checkpoint`, an interval, or both. | opt-in: `RESTACT_ADMIN_CHECKPOINT` or `RESTACT_CHECKPOINT_INTERVAL_SECS`; not on the PostgreSQL store | [Storage and scaling](../operate/storage.md) |
 | `mcp-facet` | A Model Context Protocol server is mounted at `/mcp`. | opt-in: `RESTACT_MCP=1` | [Use restactd from AI agents](../guides/ai-agents.md) |
+| `mcp-delegated-tokens` | The `/mcp` facet admits a delegated token, bounded as over HTTP; a read-only grant refuses actions. | with `mcp-facet` and `delegated-tokens` | [Use restactd from AI agents](../guides/ai-agents.md) |
 
 Every environment variable above is described in [Configuration](../configuration.md).

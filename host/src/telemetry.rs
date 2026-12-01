@@ -3430,16 +3430,11 @@ mod otlp {
     }
 
     /// The nearest ancestor of `span` (self included) named `http.server` —
-    /// the request-root span shape the access log's `enduser.id` must
-    /// survive onto once its own `restact.auth` span has closed (§6-6: "the
-    /// extension must carry it onto the request span when auth records
-    /// it"). `restact.auth` is minted only on the `/v1/{*path}` dispatch
-    /// path and by `upload_module`, both of which nest under `http.server` —
-    /// review C.7b m-2: this no longer also matches
-    /// `restact.mcp.call_tool`, because `restact.auth` is never minted
-    /// under it (MCP authenticates directly on the call-tool span itself),
-    /// so that branch never matched anything; see the `on_record` comment
-    /// below for the full scope note (carried to C.8).
+    /// the request-root span the access log's `enduser.id`, actor and grant id
+    /// must survive onto once their `restact.auth` span has closed (§6-6: "the
+    /// extension must carry it onto the request span when auth records it").
+    /// `restact.auth` nests under it on every path, a facet tool call included
+    /// (`restact.mcp.call_tool` is a child of `http.server` too).
     fn find_request_root<'a, S>(
         span: &tracing_subscriber::registry::SpanRef<'a, S>,
     ) -> Option<tracing_subscriber::registry::SpanRef<'a, S>>
@@ -3569,25 +3564,6 @@ mod otlp {
             // closes before the access-log event fires), carried onto the
             // nearest request-root ancestor (self included) so it outlives
             // the span that first recorded it (§6-6).
-            //
-            // Review C.7b m-2 (2026-09-25): this used to also match
-            // `SPAN_HTTP_SERVER` and `SPAN_MCP_CALL_TOOL`, for
-            // `record_auth_success`'s other two "current span" shapes — the
-            // router-wide ambient `http.server` case (a static/custom route
-            // with no dedicated `restact.auth` span) and the MCP transport
-            // (which authenticates directly on `restact.mcp.call_tool`,
-            // again with no dedicated `restact.auth` span). Both arms were
-            // DEAD: neither `http_server_span` nor `mcp_call_tool_span`
-            // (facade.rs) declares an `ENDUSER_ID` field, so
-            // `record_auth_success`'s `span.record(ENDUSER_ID, ..)` on
-            // either is a documented no-op (facade.rs's own comment on that
-            // function), and this hook's `NamedFieldVisitor` never saw a
-            // value from them. Removed rather than fixed here: an MCP tool
-            // call or a static/custom route's access-log records carry no
-            // `enduser.id` in this change. C.8, which owns those
-            // authenticate call sites, carries the fix (declare the field
-            // on those spans, or hoist auth through a dedicated
-            // `restact.auth` span the way `upload_module` already was).
             if name == facade::SPAN_AUTH {
                 let mut v = NamedFieldVisitor::new(facade::ENDUSER_ID);
                 values.record(&mut v);
@@ -3626,28 +3602,6 @@ mod otlp {
                                 rs.auth_grant_id = grant.value;
                             }
                         }
-                    }
-                }
-            }
-
-            // ADR-0100 D4: MCP authenticates
-            // DIRECTLY under `restact.mcp.call_tool` (no dedicated
-            // `restact.auth` child to carry FROM), so `record_auth_success`'s
-            // `enduser.id` lands on THIS span itself — recorded onto its OWN
-            // extension (never an ancestor walk; this span already outlives
-            // every log event inside the tool call).
-            if name == facade::SPAN_MCP_CALL_TOOL {
-                let mut v = NamedFieldVisitor::new(facade::ENDUSER_ID);
-                values.record(&mut v);
-                if let Some(value) = v.value {
-                    let mut ext = span.extensions_mut();
-                    if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
-                        rs.enduser_id = Some(value);
-                    } else {
-                        ext.insert(RouteSubjectExt {
-                            enduser_id: Some(value),
-                            ..Default::default()
-                        });
                     }
                 }
             }

@@ -199,6 +199,9 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/DELEG-CLIENT",
     "AUTHZ/DELEG-CLIENT-SUBJECT",
     "AUTHZ/DELEG-ELEVATED-DOOR",
+    "AUTHZ/DELEG-MCP-READONLY",
+    "AUTHZ/DELEG-MCP-REVOKE",
+    "AUTHZ/DELEG-MCP-WRITE",
     "AUTHZ/DELEG-ELEVATED-DOOR-POLICY",
     "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE",
     "AUTHZ/DELEG-EVENT-ACTOR-FRAMES",
@@ -229,6 +232,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/JS-COMPOSE-CALLER",
     "AUTHZ/JS-OTHER-403",
     "AUTHZ/KEEP-ON-REPLACE",
+    "AUTHZ/MCP-SUBTOKEN-REFUSED",
     "AUTHZ/OBJLIST-FILTER",
     "AUTHZ/OBJLIST-PREFIX",
     "AUTHZ/NONREADER-PRECONDITION",
@@ -647,7 +651,7 @@ fn event_reserved_names_is_core_grammar() {
 #[test]
 fn the_delegation_checks_map_to_delegation_sections() {
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
-    assert_eq!(deleg.len(), 31, "the base has 31 AUTHZ/DELEG-* checks");
+    assert_eq!(deleg.len(), 34, "the base has 34 AUTHZ/DELEG-* checks");
     for id in deleg {
         let want = match id {
             "AUTHZ/DELEG-CLIENT" | "AUTHZ/DELEG-CLIENT-SUBJECT" => "Client actors",
@@ -662,6 +666,7 @@ fn the_delegation_checks_map_to_delegation_sections() {
         ("OPT/ADMIN-REOWN-01", "Operator ownership recovery"),
         ("OPT/ADMIN-REOWN-02", "Operator ownership recovery"),
         ("DISCOVERY/SUBTOKEN-EMPTY", "Path-scoped sub-tokens"),
+        ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Path-scoped sub-tokens"),
     ] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Delegation, want), "{id}");

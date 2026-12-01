@@ -303,6 +303,8 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   Either this session's delegated grant does not allow the action, or the call reached a verb
   installed under a delegation that is now paused. The host's detail says which, and what ends it
   (for a paused stamp, its owner re-saving it).
+  The host's own `/mcp` facet admits the same delegated token where the host advertises
+  `mcp-delegated-tokens`.
 - **A tool call returns a tool error naming an HTTP status from discovery.** The host answered the
   discovery fetch with a failure (a `401` or `503`, say). A problem body comes back as the problem; a
   non-problem body as an `HTTP <status>` problem line. This covers every tool, including
