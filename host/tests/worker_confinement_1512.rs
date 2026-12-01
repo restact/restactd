@@ -8,9 +8,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+#[path = "support/bound_port.rs"]
+mod bound_port;
 
 const VAR: &str = "RESTACT_WORKER_CONFINEMENT";
 const FORCE_UNAVAILABLE: (&str, &str) = ("RESTACT_TEST_CONFINEMENT_UNAVAILABLE", "1");
@@ -27,28 +32,25 @@ impl Drop for Host {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-fn spawn(env: &[(&str, &str)]) -> (Child, u16, std::path::PathBuf, tempfile::TempDir) {
-    let port = free_port();
+/// Binds `:0`; a host that gets as far as binding reports the port the OS chose on its boot line, so no
+/// port is reserved here and handed over after a window in which a parallel test could take it.
+fn spawn(env: &[(&str, &str)]) -> (Child, std::path::PathBuf, tempfile::TempDir) {
     let td = tempfile::tempdir().unwrap();
     let dir = td.path().to_path_buf();
     let log = dir.join("host.log");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", dir.join("data"))
         .env("RESTACT_JWT_SECRET", "confine-1512-secret-padding-to-32-bytes!!")
         .env("RESTACT_COMPILE_CACHE_DIR", dir.join("cc"))
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(std::fs::File::create(&log).unwrap());
     for (k, v) in env {
         cmd.env(k, v);
     }
-    (cmd.spawn().expect("spawn restactd"), port, log, td)
+    (cmd.spawn().expect("spawn restactd"), log, td)
 }
 
 fn healthz(port: u16) -> bool {
@@ -63,8 +65,10 @@ fn healthz(port: u16) -> bool {
 }
 
 fn start(env: &[(&str, &str)]) -> (Host, String) {
-    let (child, port, log, dir) = spawn(env);
+    let (child, log, dir) = spawn(env);
     let mut h = Host { child, _dir: dir };
+    let (stdout, _reader) = bound_port::spawn_reader(h.child.stdout.take().unwrap());
+    let port = bound_port::wait_for_bound_port_logged(&mut h.child, &stdout, &log, Duration::from_secs(60));
     let end = Instant::now() + Duration::from_secs(60);
     while Instant::now() < end {
         if let Some(st) = h.child.try_wait().unwrap() {
@@ -86,7 +90,7 @@ fn refuses(env: &[(&str, &str)], needle: &str) {
 
 /// [`refuses`] with several needles, all of which the log must carry.
 fn refuses_all(env: &[(&str, &str)], needles: &[&str]) {
-    let (mut child, _port, log, _dir) = spawn(env);
+    let (mut child, log, _dir) = spawn(env);
     let end = Instant::now() + Duration::from_secs(20);
     let st = loop {
         if let Some(st) = child.try_wait().unwrap() {
