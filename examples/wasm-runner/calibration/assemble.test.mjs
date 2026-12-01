@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { build, writeBulkRun, REGIONS, PAIR, BULK_ITEMS, BULK_LEGS, BULK_MEDIAN_MS, BULK_FUEL, BULK_RUN_OFFSETS } from './synthetic.mjs';
+import { build, writeBulkRun, GIT_ENV, REGIONS, PAIR, BULK_ITEMS, BULK_LEGS, BULK_MEDIAN_MS, BULK_FUEL, BULK_RUN_OFFSETS } from './synthetic.mjs';
 import { mibN } from './trapped.mjs';
 
 const MIB = 1024 * 1024;
@@ -95,7 +95,7 @@ test('a third run settles a point whose item keeps its points under a key', () =
   assert.equal(R[0].agrees, true);
 });
 
-// Bulk operations (#1864): one Wasm bulk op runs to completion with no fuel check, so each leg records what one op costs in time.
+// Bulk operations (ADR-0162 H6): one Wasm bulk op runs to completion with no fuel check, so each leg records what one op costs in time.
 // A run carries `{ name, time_ms, fuel_charged? }` per item in bulk_ops.json (native), node-bulk.json and workerd-bulk.json;
 // results.json carries `bulk_ops.<leg>.<item> = { ms, fuel_charged, pair_sha256 }`, ms the median over every run joined.
 const ms = (leg, item) => BULK_MEDIAN_MS[leg][BULK_ITEMS.indexOf(item)];
@@ -216,4 +216,59 @@ test('a bulk item a leg lacks renders as a blank cell, not as 0 ms', () => {
   const cells = row.split('|').map((c) => c.trim());
   assert.doesNotMatch(row, /\b0 ms/);
   assert.equal(cells[3], '');
+});
+
+test('a bulk item records the runs it joined and each one\'s time, so a slow run stays visible', () => {
+  const { bulk_ops: b } = build({ bulk: true }).results;
+  BULK_ITEMS.forEach((item) => {
+    assert.deepEqual(b.native[item].run_ids, ['run1', 'run2', 'run3'], `native/${item}`);
+    assert.deepEqual(b.native[item].runs_ms, BULK_RUN_OFFSETS.map((o) => ms('native', item) + o), `native/${item}`);
+    assert.deepEqual(b.workerd[item].run_ids, ['w1'], `workerd/${item}`);
+    assert.equal(b.native[item].runs, 3);
+  });
+});
+
+test('a full assemble refuses a bulk file of another pair, naming the run, and writes nothing', () => {
+  const { cal } = build({ bulk: true });
+  const before = readFileSync(resultsPath(cal), 'utf8');
+  writeBulkRun(cal, 'run3', { legs: ['node'], pair: { compiler: 'c'.repeat(64), runner: 'd'.repeat(64) } });
+  const r = spawnSync('node', [join(cal, 'assemble.mjs'), '--workerd', 'w1', '--rerun', 'run3'], { cwd: cal, env: GIT_ENV, encoding: 'utf8' });
+  assert.notEqual(r.status, 0, 'the assemble must refuse');
+  assert.match(r.stderr, /did not all measure one pair/);
+  assert.match(r.stderr, /run3 on cccccccc/);
+  assert.equal(readFileSync(resultsPath(cal), 'utf8'), before);
+});
+
+test('a folded bulk time is rounded to a microsecond, as are the per-run times', () => {
+  const cal = tracked();
+  writeBulkRun(cal, 'frac', { offset: 1 / 3 });
+  assert.equal(fold(cal, 'frac').status, 0);
+  const i = JSON.parse(readFileSync(resultsPath(cal), 'utf8')).bulk_ops.native.fill_512mib;
+  assert.equal(i.ms, +(ms('native', 'fill_512mib') + 1 / 3).toFixed(3));
+  assert.deepEqual(i.runs_ms, [i.ms]);
+  assert.notEqual(i.ms, ms('native', 'fill_512mib') + 1 / 3);
+});
+
+test('the bulk fuel sentence gives each frame\'s charge and says instantiating is charged nothing', () => {
+  const { regions } = build({ bulk: true });
+  const s = regions.bulkfuel;
+  assert.match(s, /whole frame/);
+  [0, 1, 2].forEach((i) => assert.ok(s.includes(BULK_FUEL[i].toLocaleString('en-US')), `${BULK_ITEMS[i]}: ${s}`));
+  assert.match(s, /instantiating a memory is charged nothing/);
+  assert.doesNotMatch(s, /instantiation \d/, 'the instantiation frame is the baseline, not an operation that was charged');
+});
+
+test('the bulk fuel sentence refuses a native and a Node figure that disagree', () => {
+  const cal = tracked();
+  writeBulkRun(cal, 'one', {});
+  const nodeFile = join(cal, 'runs', 'one', 'node-bulk.json');
+  const doc = JSON.parse(readFileSync(nodeFile, 'utf8'));
+  doc.data[0].fuel_charged += 1;
+  writeFileSync(nodeFile, JSON.stringify(doc));
+  assert.equal(fold(cal, 'one').status, 0);
+  const page = join(cal, 'page.md');
+  writeFileSync(page, '<!-- calibration:begin bulkfuel -->\n<!-- calibration:end bulkfuel -->\n');
+  const r = spawnSync('node', [join(cal, 'render.mjs'), page], { cwd: cal, encoding: 'utf8' });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /native and Node charged different fuel/);
 });

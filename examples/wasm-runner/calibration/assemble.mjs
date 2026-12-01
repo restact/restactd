@@ -74,7 +74,7 @@ function anchorsAgreement({ local, release }) {
   return { agreement: { local_matches_a: vsA(local), release_matches_a: vsA(release), local_vs_release: { all_peaks_equal: rows.every((x) => x.peaks_equal_to_page), all_times_agree: rows.every((x) => x.times_agree), points: rows } } };
 }
 
-// Bulk operations (#1864): one Wasm bulk op runs to completion with no fuel check, so each leg records what one costs in time.
+// Bulk operations (ADR-0162 H6): one Wasm bulk op runs to completion with no fuel check, so each leg records what one costs in time.
 // A run file carries `{ name, time_ms, fuel_charged? }` per item; the join is the median of the runs given (the lower of the two
 // middle values when there are two, as the other timings keep the lower of two runs), and an item no run has is reported, not zeroed.
 const BULK_ITEMS = ['fill_512mib', 'copy_512mib', 'grow_to_512mib', 'instantiate_512mib'];
@@ -92,13 +92,13 @@ function joinBulk(byLeg) {
       if (!rows.length) { missing.push(`${leg}/${item}`); continue; }
       const fuel = [...new Set(rows.map((x) => x.row.fuel_charged).filter(Number.isFinite))];
       if (fuel.length > 1) throw new Error(`${leg}/${item}: the runs charged different fuel (${fuel.join(', ')}), so they did not run the same pair`);
-      (bulk_ops[leg] ??= {})[item] = { ms: +lowerMedian(rows.map((x) => x.row.time_ms)).toFixed(3), fuel_charged: fuel[0] ?? null, pair_sha256: pairOfRun(rows[0].doc), runs: rows.length, load1_start: Math.max(...rows.map((x) => x.doc.load1_start)) };
+      (bulk_ops[leg] ??= {})[item] = { ms: +lowerMedian(rows.map((x) => x.row.time_ms)).toFixed(3), fuel_charged: fuel[0] ?? null, pair_sha256: pairOfRun(rows[0].doc), runs: rows.length, run_ids: rows.map((x) => x.doc.run), runs_ms: rows.map((x) => +x.row.time_ms.toFixed(3)), load1_start: Math.max(...rows.map((x) => x.doc.load1_start)) };
     }
   }
   return { bulk_ops, bulk_ops_missing: missing };
 }
-/** The bulk run documents of `runs`, by leg (a leg's file is read when the run has it). */
-function bulkDocs(runs, legs = { native: runs, node: runs, workerd: runs }) {
+/** The bulk run documents of `legs` (leg to run ids), by leg; a leg's file is read when the run has it. */
+function bulkDocs(legs) {
   const byLeg = {};
   for (const leg of BULK_LEGS) {
     byLeg[leg] = (legs[leg] ?? []).flatMap((r) => { const doc = tryJson(join(here, 'runs', r, `${BULK_FILE[leg]}.json`)); return doc ? [{ ...doc, run: r }] : []; });
@@ -129,7 +129,7 @@ if (foldBulkArg) {
   const want = tracked.pair_sha256;
   const refuse = (message) => { console.error(message); process.exit(1); };
   if (!want) refuse('results.json records no pair_sha256 for a bulk run to be compared with');
-  const byLeg = bulkDocs(runs);
+  const byLeg = bulkDocs({ native: runs, node: runs, workerd: runs });
   const bad = BULK_LEGS.flatMap((leg) => byLeg[leg].map((doc) => [doc, pairOfRun(doc)]).filter(([, p]) => !p || p.compiler !== want.compiler || p.runner !== want.runner)
     .map(([doc, p]) => `${doc.run}/${BULK_FILE[leg]} measured ${p ? `${p.compiler.slice(0, 8)}/${p.runner.slice(0, 8)}` : 'no recorded pair'}`));
   if (bad.length) refuse(`a bulk run did not measure the tracked pair ${want.compiler.slice(0, 8)}/${want.runner.slice(0, 8)}: ${bad.join('; ')}`);
@@ -421,7 +421,7 @@ const pastBound = (() => {
   return Object.values(by).filter((x) => x.bytes_per_byte > bPeak.v).sort((x, y) => y.bytes_per_byte - x.bytes_per_byte);
 })();
 
-const bulk = joinBulk(bulkDocs(null, { native: [r1, r2, rerunId].filter(Boolean), node: [r1, r2, rerunId].filter(Boolean), workerd: [w1, w2].filter(Boolean) }));
+const bulk = joinBulk(bulkDocs({ native: [r1, r2, rerunId].filter(Boolean), node: [r1, r2, rerunId].filter(Boolean), workerd: [w1, w2].filter(Boolean) }));
 
 const results = {
   generated: new Date().toISOString().slice(0, 10),

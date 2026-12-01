@@ -135,8 +135,15 @@ const regions = {
   bulkfuel() {
     const b = R.bulk_ops ?? {};
     const label = { fill_512mib: 'memory.fill', copy_512mib: 'memory.copy', grow_to_512mib: 'memory.grow', instantiate_512mib: 'instantiation' };
-    const charged = Object.entries(label).map(([item, l]) => [l, (b.native ?? b.node)?.[item]?.fuel_charged]).filter(([, f]) => f != null);
-    return charged.length ? `The inner fuel each operation was charged, after it ran (\`bulk_ops.<leg>.<item>.fuel_charged\`): ${charged.map(([l, f]) => `${l} ${n0(f)}`).join(', ')}.` : '';
+    // The legs that read fuel must agree: the same pair charges the same.
+    const charged = Object.entries(label).map(([item, l]) => {
+      const seen = [...new Set(['native', 'node'].map((leg) => b[leg]?.[item]?.fuel_charged).filter((f) => f != null))];
+      if (seen.length > 1) throw new Error(`bulk_ops ${item}: native and Node charged different fuel (${seen.join(', ')})`);
+      return [l, seen[0]];
+    }).filter(([, f]) => f != null);
+    if (!charged.length) return '';
+    const base = charged.find(([l]) => l === 'instantiation')?.[1];
+    return `Fuel charged to each whole frame, after it ran (\`bulk_ops.<leg>.<item>.fuel_charged\`, the same on native and Node; workerd reports none): ${charged.filter(([l]) => l !== 'instantiation').map(([l, f]) => `${l} ${n0(f)}`).join(', ')}.${base != null ? ` Every frame includes the fixture's own ${n0(base)} fuel, which the instantiation frame shows alone: instantiating a memory is charged nothing.` : ''}`;
   },
   budget() {
     const rows = R.budget_pairs.validate_accepted_points.map((b) => {

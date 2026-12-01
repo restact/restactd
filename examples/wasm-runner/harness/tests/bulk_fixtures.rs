@@ -5,6 +5,8 @@
 //! The pair under test is the built one (`WASM_RUNNER_DIR`, else `target/wasm-runner`).
 use wasm_runner_harness::calibration_shapes::{self as shapes, Bulk};
 use wasm_runner_harness::fixtures::{repo_root, FUEL};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use wasm_runner_harness::{Doubles, Pair};
 use wasmparser::{Parser, Payload};
 
@@ -75,4 +77,34 @@ fn every_bulk_fixture_returns_under_a_fuel_grant_that_covers_it() {
             panic!("the {name} fixture did not return with fuel to spare: {}: {}", e.code, e.message);
         }
     }
+}
+
+/// The fuel one frame of `op` was charged: the grant less what the runner settled with.
+fn charged(pair: &Pair, op: Bulk) -> u64 {
+    let env = pair.validate(&shapes::bulk(op)).unwrap_or_else(|e| panic!("VALIDATE refused: {}: {}", e.code, e.message));
+    let left = Arc::new(AtomicU64::new(u64::MAX));
+    let into = left.clone();
+    let reply = pair.run_envelope(&env, FUEL, cap_bytes(), b"", Doubles::default().with_settle(move |n| into.store(n, Ordering::Relaxed)));
+    if let Err(e) = &reply.result {
+        panic!("the fixture did not return: {}: {}", e.code, e.message);
+    }
+    let left = left.load(Ordering::Relaxed);
+    assert_ne!(left, u64::MAX, "the frame never settled");
+    FUEL - left
+}
+
+/// Wasmtime charges a fill or copy one fuel per byte after it runs and a grow one per page, so a frame charged less than the
+/// bytes (pages) it worked on did not do the operation; instantiating is charged nothing, so that frame stays tiny.
+#[test]
+fn every_bulk_fixture_does_its_operation() {
+    let pair = Pair::get();
+    let cap = cap_bytes();
+    let slack = 4096;
+    assert!(charged(pair, Bulk::Fill) >= cap - slack, "the fill frame was charged less than the cap's bytes");
+    assert!(charged(pair, Bulk::Copy) >= cap - PAGE - slack, "the copy frame was charged less than the cap less one page");
+    let grow = charged(pair, Bulk::Grow);
+    assert!(grow >= cap / PAGE - slack / 64, "the grow frame was charged less than the cap's pages: {grow}");
+    assert!(grow < cap / 2, "the grow frame was charged per byte: {grow}");
+    let inst = charged(pair, Bulk::Instantiate);
+    assert!(inst < 1024, "instantiating was charged {inst} fuel, so the frame ran more than its own few instructions");
 }

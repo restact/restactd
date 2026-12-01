@@ -24,7 +24,7 @@ for frame mode `0x03`, in which the runtime build runs an HTTP verb (ADR-0161), 
 Consequences and Residual risk that depend on them (requested by Nathan Byrd in restactd#1494 and
 restactd#1498; approved by Christopher Byrd, 2026-11-17).
 
-**Amended** on 2026-12-01: Consequences, and the host contract's H6 in the reference page, state what the runner reads during a run. It reads no clock, so on a host that cannot preempt it fuel is the only bound. Fuel is charged after a bulk memory or table operation, and `memory.grow` zeroes its new region for a flat charge, so one operation at the inner memory cap runs between fuel checks. The Consequences give its measured time on each host. No decision changes.
+**Amended** on 2026-12-01: Consequences, and the host contract's H6 in the reference page, state what the runner reads during a run. It reads no clock, so on a host that cannot preempt it fuel is the only bound. Fuel is charged after a bulk memory or table operation, `memory.grow` is charged one fuel per page while it zeroes its new region, and instantiating a memory is charged nothing, so a frame runs zeroing the inner memory cap and then one operation between fuel checks. The Consequences give its measured time on each host. No decision changes.
 
 **Amended** on 2026-11-17: D1, D2, D6, D7 and the host contract's H5 and H11, with H18 and H19 new,
 so a host keeps one fuel budget for a composition tree. H19: a host may advertise `maxComputeUnits` only
@@ -461,12 +461,11 @@ says so.
   VALIDATE and traps at RUN.
 - The wasm-runner reads no clock during a run, and fuel exhaustion is a trap. A host that cannot preempt
   it stops a run only by the fuel cap. Wasmtime charges a bulk memory or table operation after it runs,
-  and `memory.grow` zeroes its new region for a flat charge, so the longest stretch between fuel checks
-  is one such operation at the inner memory cap (512 MiB). That host sizes its platform CPU limit for it
-  (H6). On the release pair a RUN frame doing one such operation took 66 to 104 ms natively, 76 to 119 ms
-  on Node and 69 to 111 ms on workerd, of which instantiating the 512 MiB memory is 66, 76 and 69 ms, with
-  no fuel charged for it; a fill or copy of the whole cap is charged about 5.4e8 fuel, and a grow to the cap 8,209
-  (`calibration/results.json` `bulk_ops`).
+  and `memory.grow` one fuel per 64 KiB page while it zeroes its new region, and it charges instantiating a
+  memory nothing, so a frame runs beyond its fuel by zeroing the inner memory cap (512 MiB) once and then one
+  bulk operation. That host sizes its platform CPU limit for it (H6). On the release pair zeroing 512 MiB takes
+  66 ms natively, 76 ms on Node and 69 ms on workerd, and zeroing it then copying it takes 104, 119 and 111 ms;
+  a fill or copy of the cap is charged about 5.4e8 fuel (`calibration/results.json` `bulk_ops`).
 
 ## Channel reach
 

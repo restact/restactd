@@ -16,7 +16,7 @@ const VALIDATE = new Set(['validate_code_heavy', 'per_function', 'adversarial_sh
 const MEMORY = 'compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)';
 // The outer repo's git variables must not leak into the scratch repo (this also runs from a git hook).
 const OUTER = ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE', 'GIT_COMMON_DIR'];
-const GIT_ENV = {
+export const GIT_ENV = {
   ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !OUTER.includes(k))),
   GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
   GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
@@ -134,10 +134,10 @@ export function build({ project = false, crash = false, workerd = false, rerun =
   execFileSync('node', [join(cal, 'assemble.mjs'), ...(withWorkerd ? ['--workerd', 'w1'] : []), ...(withRerun ? ['--rerun', 'run3'] : [])], { cwd: cal, env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
   const results = JSON.parse(readFileSync(join(cal, 'results.json'), 'utf8'));
   const page = join(out, 'page.md');
-  const regionNames = bulk ? [...REGIONS, 'bulk'] : REGIONS;
+  const regionNames = bulk ? [...REGIONS, 'bulk', 'bulkfuel'] : REGIONS;
   writeFileSync(page, regionNames.map((n) => `<!-- calibration:begin ${n} -->\n<!-- calibration:end ${n} -->\n`).join('\n'));
   execFileSync('node', [join(cal, 'render.mjs'), page], { cwd: cal, stdio: ['ignore', 'ignore', 'ignore'] });
   const text = readFileSync(page, 'utf8');
-  const regions = Object.fromEntries(regionNames.map((n) => [n, text.match(new RegExp(`<!-- calibration:begin ${n} -->\\n([\\s\\S]*?)\\n<!-- calibration:end ${n} -->`))?.[1] ?? '']));
+  const regions = Object.fromEntries(regionNames.map((n) => [n, text.match(new RegExp(`<!-- calibration:begin ${n} -->\\n([\\s\\S]*?)\\n<!-- calibration:end ${n} -->`))?.[1] ?? (n.startsWith('bulk') ? '' : undefined)]));
   return { results, regions, projected: [...new Set(projected)], items, cal };
 }
