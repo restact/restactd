@@ -593,6 +593,20 @@ async fn fenced_on(a: &Node, b: &Node, route: &str) -> String {
     sha
 }
 
+/// restact#1876: the blob `fenced_on` removes is content-addressed, and `v1()` is the same bytes every test in this
+/// file deploys, so the removal also takes the code of every other verb deployed from `v1()` in the database.
+/// A verb deployed beforehand must still take a props write once a peer fixture has fenced its own verb.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_a_fixture_removing_its_blob_leaves_another_verbs_props_write_alone() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    let bystander = format!("{}:a", obj());
+    assert_eq!(deploy(&a, &bystander, &alice, false, v1()).await.0, StatusCode::CREATED);
+    fenced_on(&a, &b, &route()).await;
+    let (s, body) = props_put(&a, &bystander, &alice).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "a props write on a verb whose own code was never removed: {body}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
