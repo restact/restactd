@@ -966,6 +966,56 @@ static void finalizer_alloc_finalizer(JSRuntime *rt, JSValueConst val)
     finalizer_alloc.depth--;
 }
 
+/* Reading the pending exception when none is pending (build_backtrace saves it around the stack trace limit) must not
+ * make one up: an error built by the Error constructor, Error.captureStackTrace or JS_NewError leaves nothing pending. */
+static void cfad2647_building_an_error_leaves_nothing_pending(void)
+{
+    static const char *const sources[] = {
+        "new Error('x')", "Error.captureStackTrace({})", "new TypeError('x', { cause: 1 })",
+    };
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret;
+    size_t i;
+    for (i = 0; i < countof(sources); i++) {
+        ret = eval(ctx, sources[i]);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        assert(!JS_HasException(ctx));
+    }
+    ret = JS_NewError(ctx);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    assert(!JS_HasException(ctx));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* what runs after an error was built is ordinary script: eval, new Function and a caught parse failure */
+static void cfad2647_script_runs_after_an_error_is_built(void)
+{
+    static const char *const sources[] = {
+        "var a = new Error('x'); eval('1+1') === 2",
+        "var b = new Error('x'); new Function('return 7')() === 7",
+        "var c = new Error('x'); try { JSON.parse('{'); false } catch (e) { e instanceof SyntaxError }",
+        "var d = new Error('x'); try { null.x; false } catch (e) { e instanceof TypeError }",
+        "Error.captureStackTrace({}); try { eval('('); false } catch (e) { e instanceof SyntaxError }",
+    };
+    size_t i;
+    for (i = 0; i < countof(sources); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, sources[i]);
+        if (JS_IsException(ret) || JS_ToBool(ctx, ret) != 1) {
+            fprintf(stderr, "source %zu: ended or answered wrongly: %s\n", i, sources[i]);
+            exit(1);
+        }
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static void c81226e0_finalizer_allocation_runs_no_gc(void)
 {
     JSClassDef def = (JSClassDef){ .class_name = "FinalizerAlloc", .finalizer = finalizer_alloc_finalizer };
@@ -1022,6 +1072,8 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cfad2647_marker_never_reaches_a_handler),
     CELL(cfad2647_uncatchable_error_runs_no_handler),
     CELL(c4d92d1a_eval_failure_is_catchable_out_of_memory),
+    CELL(cfad2647_building_an_error_leaves_nothing_pending),
+    CELL(cfad2647_script_runs_after_an_error_is_built),
     CELL(c81226e0_finalizer_allocation_runs_no_gc),
 };
 

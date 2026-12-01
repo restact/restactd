@@ -82,6 +82,17 @@ fn cecf8a87_normalize_out_of_memory_never_hands_script_the_marker() {
     assert_marker_never_seen(&sweep(script, 1200 * KIB, 4800 * KIB, 40 * KIB));
 }
 
+/// fad2647: building an error reads the pending exception to save it; with none pending that read made one up, and the
+/// next eval, `new Function` or failed parse ended the call as `script-error: exception without a value`.
+#[test]
+fn cfad2647_script_keeps_running_after_an_error_is_built() {
+    let script = "function invoke(i){ var a = new Error('x'); Error.captureStackTrace({}); \
+        var b = eval('1+1'); var c = new Function('return 3')(); \
+        try { JSON.parse('{'); } catch (e) { return 'ok:' + b + c + (e instanceof SyntaxError); } return 'no throw'; }";
+    let out = run_with_heap(script.as_bytes(), b"", 24 * 1024 * 1024).expect("the script ran to its end");
+    assert_eq!(String::from_utf8_lossy(&out), "ok:23true");
+}
+
 /// ae8e980: an atom that cannot be allocated returned the marker with nothing thrown. Red until the atom-allocation fix,
 /// ported with the out-of-memory GC fix, is in this tree.
 #[test]

@@ -1138,7 +1138,7 @@ struct JSObject {
     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
-    uint8_t is_missing_exception_error : 1; /* read only with is_uncatchable_error, which resets it */
+    uint8_t is_missing_exception_error : 1; /* with is_uncatchable_error: made by js_throw_missing_exception */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -6394,6 +6394,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->is_uncatchable_error = 0;
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
+    p->is_missing_exception_error = 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
@@ -8481,7 +8482,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     uncatchable = JS_IsUncatchableError(error_val);
 
     // Save exception because conversion to double may fail.
-    saved_exception = JS_GetException(ctx);
+    saved_exception = rt->current_exception;
+    rt->current_exception = JS_UNINITIALIZED;
 
     // Extract stack trace limit.
     // Ignore error since it sets d to NAN anyway.
@@ -8518,7 +8520,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     }
 
     if (has_prepare) {
-        saved_exception = JS_GetException(ctx);
+        saved_exception = rt->current_exception;
+        rt->current_exception = JS_UNINITIALIZED;
         if (stack_trace_limit == 0)
             goto done;
         if (filename)
@@ -12855,10 +12858,8 @@ static void js_set_uncatchable_error(JSContext *ctx, JSValueConst val, bool flag
     if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
         return;
     p = JS_VALUE_GET_OBJ(val);
-    if (p->class_id == JS_CLASS_ERROR) {
+    if (p->class_id == JS_CLASS_ERROR)
         p->is_uncatchable_error = flag;
-        p->is_missing_exception_error = 0;
-    }
 }
 
 void JS_SetUncatchableError(JSContext *ctx, JSValueConst val)

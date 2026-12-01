@@ -27,7 +27,7 @@ quickjs-ng/quickjs#1917 under "under a memory limit", for a script that fills th
 One patch is one fork commit (or two that touch the same lines) and its header names the commit and the author. Out of memory
 stays a catchable `InternalError` here (ADR-0171); the fork's change that makes it uncatchable is not ported. The one guard that
 differs is the backstop for a native that returns an exception with nothing thrown: it throws an error marked uncatchable, as
-patch 0002 does for an interrupt, so the marker never reaches script. It runs where an exception is read (`JS_GetException`, the
+patch 0002 does for an interrupt, so a returned marker never reaches script as an error (a native that stores the marker as a property value is the case the cd4a9d4c skip leaves open). It runs where an exception is read (`JS_GetException`, the
 catch decision in `JS_CallInternal`), and the promise paths that would run a handler stop on it instead. Async generators and
 async-from-sync iterators still reject with that error as an ordinary object. Two fork changes are left out because they cost more
 than the 2% budget of `make quickjs-differential`: the catch-all refusal of the marker in the property stores (3 to 7% of
