@@ -306,8 +306,10 @@ pub fn append_note(result: &mut CallToolResult, note: String) {
     result.content.push(ContentBlock::text(note));
 }
 
-/// A Structured Fields String of `path`, the scope that allows writing only that object.
+/// A Structured Fields String of `path`, the scope that allows writing only that object. The member
+/// is the path with its empty segments dropped, the form the draft's grammar accepts.
 pub fn path_scope(path: &str) -> String {
+    let path = restact::route::drop_empty_segments(path);
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -495,5 +497,12 @@ mod classifier_tests {
     fn a_scope_string_escapes_a_quote_and_a_backslash() {
         assert_eq!(path_scope("a/b"), "\"a/b\"");
         assert_eq!(path_scope("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn a_scope_member_has_no_empty_segment() {
+        for (path, member) in [("/docs/a1", "docs/a1"), ("ws/", "ws"), ("a//b", "a/b")] {
+            assert_eq!(path_scope(path), format!("\"{member}\""), "{path}");
+        }
     }
 }

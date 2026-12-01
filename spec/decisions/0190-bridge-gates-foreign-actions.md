@@ -48,6 +48,7 @@ Two paths reach foreign code without a verb tool, and both are covered (ruling 4
 - **`put_object` and `delete_object`** can dispatch an `:update` or `:delete` accessor that runs with the caller's authority
   (ADR-0031, ADR-0037). A data request names no verb, so on a host with the token the request is always scoped to its own target
   path and the paths under it, whoever owns the accessor that resolves. A plain `PUT` is unaffected, since its own write is inside the scope.
+  Under `refuse` a listed foreign accessor is refused even on a host with the token, since `refuse` means refuse.
   Without the token, the bridge refuses only when a listed foreign accessor matches; an inherited one stays residual, because refusing
   every write would end the data tools.
 - **`create_schedule` and `create_subscription`** (off by default) register a verb that later fires as the caller, with no

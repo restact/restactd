@@ -27,7 +27,7 @@ process, so it refuses to start with either unless acknowledged). There are NO i
 
 The HTTP client itself is the `restact` library core in `cli/src/`: `HostClient`
 (`cli/src/host.rs`), the discovery model (`cli/src/discovery.rs`), RFC 9457 parsing
-(`cli/src/problem.rs`), whose error an HTTP verb's answer is and the discovery lookup behind it (`cli/src/http_verb.rs`), the route rules and `resolve_route_kind` (`cli/src/route.rs`). `cli/src/mcp/` keeps the
+(`cli/src/problem.rs`), whose error an HTTP verb's answer is and the discovery lookup behind it (`cli/src/http_verb.rs`), the route rules, `resolve_route_kind` and `resolve_route_entry` (`cli/src/route.rs`). `cli/src/mcp/` keeps the
 rmcp half, in the same crate.
 
 The mapping: MCP `tools/list` ← the host's discovery document (`cli/src/host.rs` `discover`,

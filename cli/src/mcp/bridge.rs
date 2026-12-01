@@ -10894,6 +10894,31 @@ mod foreign_action_tests {
     // ---- non-canonical routes ----
 
     #[tokio::test]
+    async fn a_templated_route_with_an_empty_path_segment_is_never_the_callers_own() {
+        // invoke_verb canonicalises its route first, so only a templated tool's __path reaches the
+        // empty-segment check in listed_verdict.
+        let host = host_of(WITH_SCOPE, vec![entry("notes/{id}:go", "action", Some(STATEFUL), Some(true))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let _ = call_route(&srv, "notes/{id}:go", json!({"__path": "notes/"}), Some("bob")).await;
+        assert!(
+            scope_sent(&host).iter().all(|s| s.as_deref() == Some("none")),
+            "an empty segment is never the caller's own: {:?}",
+            scope_sent(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn refuse_still_refuses_a_listed_foreign_accessor_on_a_host_with_the_token() {
+        let host = host_of(WITH_SCOPE, vec![entry("docs/{id}:update", "action", Some(STATEFUL), Some(false))]).await;
+        let srv = server(&host, ForeignActions::Refuse, None);
+        let r = put(&srv, "docs/a1", Some("bob")).await;
+        assert!(refused(&r), "{}", said(&r));
+        assert!(acted(&host).is_empty(), "nothing was sent: {:?}", acted(&host));
+    }
+
+    // invoke_verb canonicalises a route before the check, so this case reaches the host's own
+    // rules; the templated-tool test above is the one that exercises the empty-segment check.
+    #[tokio::test]
     async fn a_route_with_an_empty_segment_never_runs_as_the_callers_own() {
         let host = host_of(
             WITH_SCOPE,

@@ -65,7 +65,7 @@ Run from the **workspace root** unless noted:
 
 - `cargo build -p restact` — build the CLI with the bridge (or `cargo build --workspace` for everything)
 - `cargo test -p restact` — unit and integration tests (run a single test with `cargo test -p restact <name>`; the `mcp_*` integration tests need the `mcp` feature)
-- `make mcp-black-box` — the eighteen milestone suites in `cli/scripts/mcp/m<N>-*.sh` (`m0-bridge` … `m8-invoke`, `m9-admin`, `m9-blobs`, `m9-registrations`, `m10-provenance`, `m11-context`, `m12-listen`, `m13-prefix`, `m14-http-verbs`, `m15-bearer-per-host`; the suites bind `RESTACT_TEST_PORT` (default 8080), so on a box where something else holds it set `RESTACT_TEST_PORT=<free port>`; m4 also needs `HTTP_PORT` (18080) and port+1 free); folded into `make suites`
+- `make mcp-black-box` — the nineteen milestone suites in `cli/scripts/mcp/m<N>-*.sh` (`m0-bridge` … `m8-invoke`, `m9-admin`, `m9-blobs`, `m9-registrations`, `m10-provenance`, `m11-context`, `m12-listen`, `m13-prefix`, `m14-http-verbs`, `m15-bearer-per-host`, `m16-foreign-actions`; the suites bind `RESTACT_TEST_PORT` (default 8080), so on a box where something else holds it set `RESTACT_TEST_PORT=<free port>`; m4 also needs `HTTP_PORT` (18080) and port+1 free); folded into `make suites`
 - `cargo clippy -p restact --all-targets -- -D warnings` — must pass clean (or `make clippy` for the whole workspace), and the same with `--no-default-features --features cli`
 - `cargo run -p restact -- mcp` — start the bridge on stdio against `$RESTACT_MCP_HOST_URL`, else the selected context
 

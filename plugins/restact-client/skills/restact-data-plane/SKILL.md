@@ -17,7 +17,7 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 > a path with `?`, `#` or `:` (a verb facet or `?meta=policy`); use
 > `get_policy` for an object's policy, `get_provenance` for who last changed it
 > and when (needs `object-provenance`), and `get_verb`/`invoke_verb` for verbs.
-> `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) also scopes them: on a host
+> `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) also scopes them, with a token (under `read-only` or `refuse`): on a host
 > with `invocation-write-scope` each write is limited to its own path and the
 > paths under it, so an accessor verb dispatched by it writes only there; on
 > a host without it the write is refused when a listed accessor is another
