@@ -5851,7 +5851,6 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     });
     // Coupled binding modes need write authority over an existing object to define, replace or remove a
     // verb on it, not only ownership: an owner whose own `$policy.write` leaves her out is refused.
-    let code_mgmt = r.features.contains("code-management");
     r.run("AUTHZ/WRITE-AUTHORITY-OWNER-403", Level::Optional("object-binding"), |c| {
         let o = format!("wacobj-{}", run_uid());
         let demo = fixture("RESTACT_FIX_DEMO")?;
