@@ -1,10 +1,10 @@
 ---
 status: accepted
 summary: >-
-  A server-wide `RESTACT_OBJECT_BINDING` mode (advertised as `service.objectBinding`) couples verbs to
-  objects: `implicit` (independent planes), `auto-create` (deploy mints a caller-owned object) or `strict`
-  (deploy on a missing object is `409`). Default: `strict` with authentication configured, else `implicit`.
-  Coupled modes require owning the object, and `DELETE /v1/<obj>` cascades fail-closed.
+  A server-wide `RESTACT_OBJECT_BINDING` mode (`service.objectBinding`) couples verbs to objects:
+  `implicit` (independent planes), `auto-create` (deploy mints a caller-owned object) or `strict`
+  (a missing object is `409`). Default: `strict` with authentication, else `implicit`.
+  Coupled modes require owning and being authorized to write the object, and `DELETE /v1/<obj>` cascades fail-closed.
 ---
 # ADR-0030 — Server-configurable object-binding modes
 
@@ -157,3 +157,18 @@ The fail-closed precheck asks for `manage` on each anchored definition, the owne
 [ADR-0060](0060-verb-redeploy-write-acl.md) D3 puts on a direct `DELETE :verb/code`. Asking for `write`
 let a `write` grantee of a verb remove it by deleting the object, which direct removal refuses. The
 design point above is corrected to `manage`.
+
+## Amendment (2026-11-30, restactd#1834): ownership and the object's write decision
+
+Approved by Chris Byrd, 2026-11-30.
+
+A coupled mode now requires two things before a verb is defined, replaced or removed on an existing
+object: the caller owns the object, and the caller may write it. The write decision is the one the
+data plane makes for a write of that object: the effective `$policy.write`, a governing anchor's
+under [ADR-0062](0062-prefix-inherited-object-policy.md), and the principal's path-scope confinement. The
+two differ when an owner's own `$policy` leaves the owner out of `write`, or when a reduced
+credential for the owner's subject does not cover writing the object. Either one is refused `403`
+`forbidden`, without naming the owner, as the Objects draft requires. A fault reading the policy
+is `503`, like a fault reading the owner. Rollback keeps its exemption from the ownership
+requirement ([ADR-0089](0089-verb-deployment-history.md)) and gets no write check either: it can only
+rebind code already recorded in the route's history.
