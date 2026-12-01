@@ -124,6 +124,7 @@ The common settings:
 | `RESTACT_MCP_ALLOW_DEPLOY` | Set a false value (`0`, `false`, `off` or `no`) to hide the deploy, rollback and delete tools and give the agent a read and invoke bridge only. |
 | `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object` and to refuse `get_blob` with `overwrite: true`. |
 | `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. A true value (`1`, `true`, `on` or `yes`) adds tools to set verb policy and to create schedules and subscriptions. |
+| `RESTACT_MCP_FOREIGN_ACTIONS` | `refuse`, `read-only` (default) or `allow`. A stateful action that is not provably the caller's own, such as another principal's, runs with no write access under `read-only`, is refused under `refuse`, and runs as the caller under `allow`. A host that does not mark the caller's own verbs makes every stateful action foreign. |
 | `RESTACT_MCP_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
 | `RESTACT_MCP_ALLOW_SHARED_LISTENER` | Needed to listen with `RESTACT_MCP_BEARER` (or another fallback token) or `RESTACT_MCP_FILE_ROOT` set. Takes `1`/`true`/`on`/`yes`. |
 

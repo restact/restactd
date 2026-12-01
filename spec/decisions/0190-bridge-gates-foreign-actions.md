@@ -85,15 +85,24 @@ Foreign means a false or absent marker, no matching entry (the `invoke_verb` OPT
 inherited verb or a root verb is reached, ADR-0118 H5), or a kind conflict.
 
 **The marker (ruling 2)** is a per-route boolean on the discovery verb entry with its own feature token. It is not per object, since a
-document that lists routes cannot hold that, and not on `$verbs`. Its name and token are not fixed (stackumi/restact#222). The bridge
-uses the member `owned` and the token `verb-owned` provisionally, each defined once as a constant so a rename is one line. The
-marker tells a caller one bit about itself and names no one.
+document that lists routes cannot hold that, and not on `$verbs`. Its name and token come from stackumi/restact#222: the member
+`ownedByCaller` and the token `verb-owned-by-caller`, each defined once as a constant. The marker tells a caller one bit about
+itself and names no one. The bridge counts it only as the JSON value `true`; a string, a number or `null` is absent.
 
 **No marker fails closed.** Older restactd, restact-js before it adopts the marker, and any other server get every stateful
 action treated as foreign. Failing open ships nothing. A probe does not hold up: `:verb/meta` and `/policy` answer `403` to an
 execute-only caller but `200` to anyone granted `read`, so readable is not owned; the policy body names an owner, but the bridge
 cannot reliably learn its own subject (opaque or OIDC tokens, no who-am-I route); and each probe costs a blocking-read permit
 (ADR-0175) and has the same race.
+
+**Own actions that compose are foreign.** A composed callee resolves at call time by name and can be another principal's shadow, so a
+caller's own action that imports `compose` (the interface, or a non-empty `callGraph`) is not provably the caller's code end to
+end. Under `read-only` it is scoped to none, or refused where the token is absent; under `refuse` it is refused; `allow` is the
+escape. One predicate decides it: owned and not composing.
+
+**Rules that fail closed on an uncertain match.** A route containing `%` selects no entry and is foreign, because the host decodes
+it and the bridge cannot say which route it names. Two entries of the same host and shape that match one route (a duplicate or an
+equal-rank tie) make it foreign, since the bridge cannot tell which entry the host would run.
 
 **Shadowing (ADR-0118 D9).** A shadow the caller may execute is its own listed route, and the exact entry beats the template, so a
 per-route marker catches it as long as the bridge matches the concrete route and never the template the tool was built from.
