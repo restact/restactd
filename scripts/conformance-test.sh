@@ -320,6 +320,7 @@ strict_leg() {
     sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
     grep -E '^ +FAIL ' "$out"
     if grep -qE '^ +FAIL ' "$out"; then RC=1; fi
+    echo "  strict $label $run: $(grep -E '^[0-9]+ passed' "$out")"
     case "$run" in
       http-verbs) grep -qE '^ +PASS OPT/HTTPV-' "$out" || { echo "FAIL ($label strict $run): no OPT/HTTPV-* check passed (all skipped proves nothing)"; RC=1; } ;;
       read-tier) grep -qE '^ +PASS OBJ/READ-TIER-GET ' "$out" || { echo "FAIL ($label strict $run): OBJ/READ-TIER-GET must PASS"; RC=1; } ;;
