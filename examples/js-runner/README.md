@@ -75,7 +75,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `c64a30b4c0a11b366b1cd74a082e948ec28a576004f20d9db441b58960349bb8`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `3c4a7103c9a808780515792a2b5c82d25e14612bf86242f477b936477c2816dc`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -123,8 +123,13 @@ Runner sha256 `c64a30b4c0a11b366b1cd74a082e948ec28a576004f20d9db441b58960349bb8`
 | JSON.parse text | #1874 | text of 300 strings of 4,096 chars (1.2 Mi chars), the source converted to UTF-8 | 8.0M | 1.4 ms |
 | JSON.parse text | #1874 | text of 300 strings of 4,096 Latin-1 chars (1.2 Mi chars), two bytes each in UTF-8 | 8.0M | 1.4 ms |
 | JSON.parse text | #1874 | text of 300 strings of 4,096 wide chars (1.2 Mi chars) | 7.7M | 1.4 ms |
-| JSON.parse text | #1874 | one object of 200k integer-named properties (2.7 Mi chars), the result kept | 8.8M | 1.6 ms |
+| JSON.parse text | #1874 | one object of 200k integer-named properties (2.7 Mi chars), the result kept | 8.7M | 1.6 ms |
 | huge free | #1489 | drop the object JSON.parse returned for 200k integer-named properties | 15.6M | 2.8 ms |
+| JSON.parse string literal | #1874 | one ASCII string literal of 1 Mi characters | 8.0M | 1.4 ms |
+| JSON.parse string literal | #1874 | one Latin-1 string literal of 1 Mi characters, two bytes each in UTF-8 | 8.0M | 1.4 ms |
+| JSON.parse string literal | #1874 | one wide string literal of 1 Mi characters | 8.7M | 1.6 ms |
+| JSON.parse text | #1874 | one object of 100k string-named properties (1.1 Mi chars), the result kept | 9.5M | 1.7 ms |
+| huge free | #1489 | drop the object JSON.parse returned for 100k string-named properties | 33.7M | 6.1 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 5,000 elements | 5.8M | 1.0 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 50,000 elements | 8.8M | 1.6 ms |
 | JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 6.9M | 1.2 ms |
