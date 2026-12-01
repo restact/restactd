@@ -1,4 +1,4 @@
-//! The clock-import trap contract: the JS runner reads the monotonic clock only in its interrupt handler, so a
+//! The clock-import trap contract: the JS runner reads the monotonic clock in every interrupt-handler call, so a
 //! host with no fuel ends a script by trapping there, and that trap ends the instance wherever the handler runs:
 //! inside script callbacks a builtin makes, inside `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, after a
 //! swallowed tick-cap trip, past a swallowed stack overflow and after the heap cap refuses. A script has no way to
@@ -185,6 +185,7 @@ fn trap_after_the_heap_cap_refused_an_allocation() {
     let src = "function invoke(i){ var a = []; try { for (;;) a.push(new Array(100000).fill(1)); } catch (e) { a = null; log('hot'); } SPIN; log('after-heap'); return 'done'; }";
     let Some(c) = control(src, Opts { fuel: 4_000_000_000, ..Opts::default() }) else { return };
     assert!(c.marker.is_some(), "control: the heap cap never refused ({:?}, logs {:?})", c.outcome, c.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
+    assert!(matches!(c.outcome, Outcome::Returned(_)) && c.logged("after-heap"), "control: the script must run on after the refusal and return ({:?})", c.outcome);
     trapped("heap cap", src, Opts { fuel: 4_000_000_000, ..Opts::default() }, &["after-heap"]);
 }
 
@@ -233,6 +234,7 @@ fn a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once() {
         r.reads_after_marker()
     );
     assert!(!r.logged("caught"), "the script caught the overflow");
+    assert!(r.reentry_refused, "the instance accepted a second call after the trap");
     let from = if pre > 0 { r.reads[m + pre - 1] } else { r.logs.iter().find(|l| l.0 == "hot").unwrap().1 };
     let to = *r.reads.last().unwrap();
     assert!(from - to <= MAX_GAP_FUEL, "{} fuel between the last read before the overflow and the trap", from - to);
