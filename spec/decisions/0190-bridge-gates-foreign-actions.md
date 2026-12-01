@@ -8,16 +8,16 @@ summary: >-
 # ADR-0190 — The `restact mcp` bridge gates another principal's actions (restactd#1844)
 
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), who ruled on all seven points in "Rulings".
-**Amends:** nothing in the host. **Feature token:** none of its own; it reads `invocation-write-scope` (ADR-0187) and the
-ownership marker of stackumi/restact#222, whose member and token names are provisional (D3). **Driven by:** restactd#1844.
-**Relates to:** ADR-0187 (the write scope), ADR-0188 (delegated tokens), ADR-0118 (D9 shadowing, H5 inherited verbs),
+**Amends:** nothing in the host. **Feature token:** none of its own; it reads the `invocation-write-scope` discovery feature and the
+ownership marker of stackumi/restact#222 (member and token names in D3). **Driven by:** restactd#1844.
+**Relates to:** ADR-0188 (delegated tokens), ADR-0118 (D9 shadowing, H5 inherited verbs),
 ADR-0031 and ADR-0037 (accessor dispatch), ADR-0175 (blocking reads), the bridge's `DESIGN.md` D22 (the gate layers; this adds D34).
 
 ## Context
 
 A verb runs as its caller, so another principal's action can change every data property the caller may write
-(ADR-0187 Context). The bridge hands an agent every deployed action as a tool, including ones another principal wrote, and an
-agent cannot tell whose code a tool runs. ADR-0187 gives the caller a way to bound one invocation: `Restact-Write-Scope`, where
+(the write scope's own motivation). The bridge hands an agent every deployed action as a tool, including ones another principal wrote, and an
+agent cannot tell whose code a tool runs. The invocation write scope gives the caller a way to bound one invocation: `Restact-Write-Scope`, where
 `none` allows no writes. The bridge is the place that can apply it for the agent, because it holds the bearer, reads the
 discovery document on every call (`refresh_catalog_for_tool`) and already gates other tools the way D22 describes. The host
 cannot do it: a host cannot know that the caller means to treat this verb as someone else's.
@@ -28,8 +28,8 @@ cannot do it: a host cannot know that the caller means to treat this verb as som
 
 A call is gated when all four hold:
 
-1. **It is an action.** A function cannot write, publish or call `llm` (ADR-0095), a scope does nothing for it (ADR-0187 D10), and
-   a scoped call of another owner's `runs_as=owner` function is refused anyway (ADR-0187 R2). The bridge never gates a function
+1. **It is an action.** A function cannot write, publish or call `llm` (ADR-0095), a scope does nothing for it, and
+   a scoped call of another owner's `runs_as=owner` function is refused anyway. The bridge never gates a function
    and never sends it the header.
 2. **It carries a bearer**, the environment's or the HTTP caller's. An anonymous call borrows no authority: whatever it does
    through a stranger's verb, the stranger can do directly. Gating it would only break the unauthenticated local setup.
@@ -46,9 +46,9 @@ its owner, so it is gated too. Under `read-only` the bridge refuses it locally, 
 Two paths reach foreign code without a verb tool, and both are covered (ruling 4):
 
 - **`put_object` and `delete_object`** can dispatch an `:update` or `:delete` accessor that runs with the caller's authority
-  (ADR-0031, ADR-0037). Under `read-only` on a host with the token, the request is scoped to its own target path unless the
-  listing shows the resolving accessor is the caller's. A plain `PUT` is unaffected, since its own write is inside the scope. Without the
-  token, the bridge refuses only when a listed foreign accessor matches; an inherited one stays residual, because refusing
+  (ADR-0031, ADR-0037). A data request names no verb, so on a host with the token the request is always scoped to its own target
+  path and the paths under it, whoever owns the accessor that resolves. A plain `PUT` is unaffected, since its own write is inside the scope.
+  Without the token, the bridge refuses only when a listed foreign accessor matches; an inherited one stays residual, because refusing
   every write would end the data tools.
 - **`create_schedule` and `create_subscription`** (off by default) register a verb that later fires as the caller, with no
   header to carry a scope. Under `refuse` and `read-only` a foreign stateful target is refused at registration.
@@ -69,24 +69,24 @@ bearer, so the marker, the interfaces and the token are fresh and are the caller
 client list is caught at call time, and on the HTTP transport `tools/list` fans out with each host's own token, which need not be the
 caller's. `invoke_verb` has only the call-time layer.
 
-After a scoped call the bridge checks the echo (ADR-0187 D9). A missing echo adds a warning; it arrives after the fact and
+After a scoped call the bridge checks the echo. A missing echo adds a warning; it arrives after the fact and
 exposes only a server that breaks the draft. A `403` under a scope gets a note naming the variable, worded as "may be the
-scope", because the refusal has no code of its own (ADR-0187 R3).
+scope", because the refusal has no code of its own.
 
-The scope sent is `none`. With ADR-0187 R2 and D4a also refusing other owners' `runs_as` frames and connectors, the action can read
-and return a value, and only the covert channels ADR-0187 lists remain. Without a scope the only safe default is refusal, which is
+The scope sent is `none`. With the host also refusing other owners' `runs_as` frames and connectors under a scope, the action can read
+and return a value, and only the covert channels the write scope names remain. Without a scope the only safe default is refusal, which is
 why a host with the token defaults to `read-only` rather than `refuse`.
 
 ### D3. Whose verb it is
 
-The bridge matches the concrete route it will send against the caller's fresh listing in the host's order (`resolve_route_kind`:
+The bridge matches the concrete route it will send against the caller's fresh listing in the host's order (`resolve_route_entry`:
 exact entry first, then the leftmost literal). The verb is the caller's only when the matched entry's ownership marker says so.
 Foreign means a false or absent marker, no matching entry (the `invoke_verb` OPTIONS fallback, which is how an ancestor's
 inherited verb or a root verb is reached, ADR-0118 H5), or a kind conflict.
 
 **The marker (ruling 2)** is a per-route boolean on the discovery verb entry with its own feature token. It is not per object, since a
 document that lists routes cannot hold that, and not on `$verbs`. Its name and token come from stackumi/restact#222: the member
-`ownedByCaller` and the token `verb-owned-by-caller`, each defined once as a constant. The marker tells a caller one bit about
+`ownedByCaller` and the token `verb-owned-by-caller` (merged in the draft), each defined once as a constant. The marker tells a caller one bit about
 itself and names no one. The bridge counts it only as the JSON value `true`; a string, a number or `null` is absent.
 
 **No marker fails closed.** Older restactd, restact-js before it adopts the marker, and any other server get every stateful
@@ -102,7 +102,9 @@ escape. One predicate decides it: owned and not composing.
 
 **Rules that fail closed on an uncertain match.** A route containing `%` selects no entry and is foreign, because the host decodes
 it and the bridge cannot say which route it names. Two entries of the same host and shape that match one route (a duplicate or an
-equal-rank tie) make it foreign, since the bridge cannot tell which entry the host would run.
+equal-rank tie) make it foreign, since the bridge cannot tell which entry the host would run. A route whose object part has an empty
+segment (a leading `/`, a `//`, or a `/` just before the `:`) selects no entry and is foreign: the host drops empty segments, so
+the bridge would match a template the host resolves elsewhere. The bridge does not canonicalise the route to rescue it.
 
 **Shadowing (ADR-0118 D9).** A shadow the caller may execute is its own listed route, and the exact entry beats the template, so a
 per-route marker catches it as long as the bridge matches the concrete route and never the template the tool was built from.
@@ -110,8 +112,7 @@ per-route marker catches it as long as the bridge matches the concrete route and
 ### D4. Delegated bearers
 
 The bridge parses no token and needs no change. The host computes the marker for the grant's subject and the gate applies. A
-write grant reaches everything its subject can, so the gate still matters, and the scope and the grant both apply (ADR-0187 D5,
-ADR-0188 D3). Under a read-only grant the host refuses every action `delegation-bound` before it runs; the gate adds nothing there and
+write grant reaches everything its subject can, so the gate still matters, and the scope and the grant both apply (ADR-0188 D3). Under a read-only grant the host refuses every action `delegation-bound` before it runs; the gate adds nothing there and
 does no harm.
 
 ## Rulings
@@ -132,8 +133,8 @@ Christopher Byrd ruled on 2026-12-01, each as recommended:
 - **Probe the policy or meta routes for the owner.** Rejected in D3: readable is not owned, the bridge cannot learn its own
   subject, each probe costs a permit and the race remains.
 - **Scope to the bound object only** (`docs/42` for `docs/42:render`). Rejected: if that object is the verb owner's and grants the
-  caller write, the verb reads the caller's data (reads are unscoped, ADR-0187 D12) and writes it there for its owner.
-- **Take the scope from a tool argument.** Rejected: ADR-0187 R6 keeps the header with the harness, not the model.
+  caller write, the verb reads the caller's data (reads are unscoped) and writes it there for its owner.
+- **Take the scope from a tool argument.** Rejected: the header stays with the harness, not the model.
 - **An operator prefix list** (`RESTACT_MCP_FOREIGN_SCOPE`). Deferred; it can come later if `read-only` proves too tight.
 - **Fail open without the marker.** Rejected: it would ship a gate that gates nothing on every server that predates the marker.
 - **`confirm` (elicitation) now.** Deferred (ruling 6). It needs rmcp's `elicitation` feature on 2025-06-18 and 2025-11-25 sessions,
@@ -160,8 +161,8 @@ Christopher Byrd ruled on 2026-12-01, each as recommended:
 
 - **The `restact mcp` bridge:** the whole change, including `tools/list`, `invoke_verb`, the data tools and registration.
 - **HTTP API and host:** unchanged by this ADR. The marker is a separate standard change (stackumi/restact#222).
-- **The `/mcp` facet:** unaffected; its harness sets the header itself (ADR-0187 R6).
-- **`plugins/` skills and cheat-sheets:** the `restact-data-plane` skill and its vendored references describe the variable.
+- **The `/mcp` facet:** unaffected; its harness sets the header itself.
+- **`plugins/` skills and cheat-sheets:** `restact-client`'s README (bearer setup) and the `restact-data-plane` skill describe the variable and the effect of its default.
 
 ## Residual risk
 
@@ -169,10 +170,10 @@ Christopher Byrd ruled on 2026-12-01, each as recommended:
   host's statement about the caller's own verbs.
 - The inert list is a closed set of interfaces. A new ambient interface added to the WIT world is stateful here until the list
   is extended.
-- Reads are never scoped (ADR-0187 D12), so a foreign action under `read-only` can still read what the caller can and return it.
+- Reads are never scoped, so a foreign action under `read-only` can still read what the caller can and return it.
 
 ## References
 
 - restactd#1844, #1845, #1851, #390; stackumi/restact#222.
-- ADR-0031, ADR-0037, ADR-0043, ADR-0095, ADR-0118 (D9, H5), ADR-0175, ADR-0187 (D5, D9, D10, D12, R2, R3, R6), ADR-0188 (D3).
+- ADR-0031, ADR-0037, ADR-0043, ADR-0095, ADR-0118 (D9, H5), ADR-0175, ADR-0188 (D3).
 - `cli/docs/mcp/DESIGN.md` D22, new D34; `cli/src/mcp/`.

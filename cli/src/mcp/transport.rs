@@ -74,11 +74,11 @@ pub async fn serve(
                 page_size,
                 docs.clone(),
                 openapi_env_configured.clone(),
+                foreign_actions,
             )
             .with_opt_in(opt_in.0, opt_in.1, opt_in.2)
             .with_max_source_bytes(max_source_bytes)
             .with_max_blob_bytes(max_blob_bytes)
-            .with_foreign_actions(foreign_actions)
             .with_listeners(Arc::clone(&listeners));
             Ok(match file_root.clone() {
                 Some(root) => server.with_file_root(root),

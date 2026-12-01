@@ -303,7 +303,7 @@ tell "the verb did not say" from "the verb said opaque bytes".
 **Interim workaround:** the bridge classifies both by content: JSON, then UTF-8 text, then a base64 blob typed
 `application/octet-stream`. It is lossless either way: the text block is the exact body, and a blob carries the exact bytes.
 
-## (m) No way for a caller to learn which verbs are its own — PENDING (stackumi/restact#241, #222)
+## (m) No way for a caller to learn which verbs are its own — PENDING (the restactd host side, #222; the draft merged in stackumi/restact#241)
 
 **Needed.** `RESTACT_MCP_FOREIGN_ACTIONS` must tell the caller's own stateful actions from another principal's. Discovery lists both alike, and probing `:verb/meta` or the policy answers `200` to anyone granted read.
 

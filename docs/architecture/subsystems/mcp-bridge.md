@@ -12,6 +12,7 @@ sources:
   - path: cli/src/mcp/resources.rs
   - path: cli/src/mcp/strict_json.rs
   - path: cli/src/mcp/forge.rs
+  - path: cli/src/mcp/foreign.rs
   - path: cli/CLAUDE.md
   - path: cli/docs/mcp/SPEC-GAPS.md
 ---
@@ -42,6 +43,8 @@ A successful host body reaches the caller byte-exact up to the cap (`RESTACT_MCP
 `tools::classify_body`, decides JSON, text or binary for every verb tool, `get_object` and `resources/read`.
 It parses JSON with `strict_json.rs`, which refuses a repeated member name, so a tool's text block and its
 `structuredContent` never disagree.
+
+`cli/src/mcp/foreign.rs` is the gate on another principal's stateful actions (`RESTACT_MCP_FOREIGN_ACTIONS`, ADR-0190, D34). Every call re-reads the addressed host's discovery with the call's own bearer and classifies the concrete route as the host would match it (`resolve_route_entry`): only an entry the host marks `ownedByCaller` that does not compose is the caller's, and anything uncertain is foreign. A foreign action is refused or sent with `Restact-Write-Scope: none`; `put_object`/`delete_object` are scoped to their own path, and a foreign registration target is refused. `tools/list` only advises.
 
 A verb whose discovery entry carries `httpVerb` is rendered as a `{status, location?, body?}` result envelope with its own error provenance, not by this classifier alone (D32 in `cli/docs/mcp/DESIGN.md`); one gated by `httpVerb.verify` is no tool and has no recipe (D33).
 

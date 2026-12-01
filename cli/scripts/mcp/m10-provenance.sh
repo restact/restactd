@@ -266,8 +266,8 @@ run_delegation_round() {
   fi
   mcp_stop
 
-  # restact#266: a VERB that merely throws the reserved code is not the host's refusal. The host
   # These cells test the host's own refusals; the host here sends no ownership marker, so the bridge's default would refuse first.
+  # restact#266: a VERB that merely throws the reserved code is not the host's refusal. The host
   # re-codes it to an ordinary 422, so the delegation wording never appears for a forgery.
   deploy_js "demo:forge" action "" "$ALICE" 'function invoke(i){ throw new Error("\u0001restact-host-error\u0001delegation-bound\u0001FORGED"); }'
   is_2xx || bad "deploy demo:forge ($RC): $BODY"

@@ -2002,11 +2002,12 @@ from the discovery fetched for that call with the call's own bearer.
 - **Gated** are actions with a bearer that are stateful (an interface outside `host`, `identity`, `request`, `response`, or no
   `capabilities`) and not provably the caller's. Functions, inert actions and anonymous calls are never gated.
 - **Provably the caller's** is the discovery entry's `ownedByCaller` being JSON `true` (feature `verb-owned-by-caller`) and the
-  action not composing. No marker, a percent-encoded route, a duplicate or tied entry, or no entry at all is foreign.
+  action not composing. No marker (or an unadvertised token), a percent-encoded route, a route with an empty object segment, a duplicate or tied entry, or no entry at all is foreign.
 - **`refuse`** refuses the call and hides the tool. **`read-only`** sends the call with `Restact-Write-Scope: none` when the host
   advertises `invocation-write-scope`, listing the tool with a note; without the token it refuses and hides. A foreign
-  `runs_as=owner` action is refused locally. `put_object` and `delete_object` are scoped to their own target path, and
-  registrations of a foreign target are refused.
-- The write-scope echo is checked as ADR-0187 D9 says: a missing echo adds a warning, a 403 under a scope adds a note.
-- The marker names are provisional until stackumi/restact#241 merges; they are two constants. The shadow race and an inherited
+  `runs_as=owner` action is refused locally. On a host with the token `put_object` and `delete_object` are always scoped to their own
+  target path and the paths under it (a data request names no verb); without it they are refused only when a listed foreign
+  accessor resolves. Registrations of a foreign target are refused.
+- The write-scope echo is checked: a missing echo adds a warning, a 403 under a scope adds a note.
+- The marker names are the draft's (stackumi/restact#241) and are two constants. The shadow race and an inherited
   verb's false positive wait for the host's pin (#390); an inherited accessor with no token is not refused.

@@ -225,6 +225,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.page_size,
                 docs,
                 openapi_env_configured,
+                config.foreign_actions,
             )
             .with_opt_in(
                 config.allow_verb_admin,
@@ -232,8 +233,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.file_root.is_some(),
             )
             .with_max_source_bytes(config.max_source_bytes)
-            .with_max_blob_bytes(config.max_blob_bytes)
-            .with_foreign_actions(config.foreign_actions);
+            .with_max_blob_bytes(config.max_blob_bytes);
             let server = match config.file_root.clone() {
                 Some(root) => server.with_file_root(root),
                 None => server,

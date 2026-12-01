@@ -87,6 +87,10 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 - A binary write (`PUT` or a verb's `set-bytes`) fires the same lifecycle hooks and events as a JSON write (`onCreate` new, `onChange` existing), payload unchanged and without the bytes; a refused write fires nothing.
 - A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
+- **Through the MCP bridge, `put_object` and `delete_object`** can dispatch an `:update` or `:delete` accessor that runs as you.
+  `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) limits such a write to its own path and the paths under it on a host with
+  `invocation-write-scope`, and refuses it on a host without that feature when a listed accessor is another principal's; `allow` turns
+  this off.
 - **Through the MCP bridge** (when the operator set `RESTACT_MCP_FILE_ROOT`; needs
   `binary-values`): `put_blob {path, file, content_type}` uploads a file and
   `get_blob {path, file, overwrite?, inline?}` saves one, returning

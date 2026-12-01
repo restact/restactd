@@ -2,7 +2,7 @@
 # M16 - the bridge's gate on another principal's stateful actions (ADR-0190, restactd#1844).
 # alice deploys a public action that writes to a path from its input; bob's bridge calls it. Under
 # RESTACT_MCP_FOREIGN_ACTIONS=refuse it is hidden and refused, under read-only it runs with
-# Restact-Write-Scope: none (ADR-0187) or, on a host without invocation-write-scope, is hidden and
+# Restact-Write-Scope: none or, on a host without invocation-write-scope, is hidden and
 # refused, and under allow it writes. Functions, inert actions and calls with no bearer are never gated.
 #
 # Cases that need the host to honour the scope and to emit the ownership marker skip with a message

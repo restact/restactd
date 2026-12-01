@@ -16,11 +16,10 @@ use crate::mcp::tools::HostDiscovery;
 
 /// `RESTACT_MCP_FOREIGN_ACTIONS`: what the bridge does with a stateful action it cannot show is the
 /// caller's own.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForeignActions {
     Refuse,
     ReadOnly,
-    #[default]
     Allow,
 }
 
@@ -41,10 +40,9 @@ impl ForeignActions {
 
 #[cfg(test)]
 pub use restact::host::WRITE_SCOPE_HEADER;
-/// The discovery feature token of ADR-0187.
+/// The discovery feature token of the invocation write scope.
 pub const WRITE_SCOPE_FEATURE: &str = "invocation-write-scope";
-/// The per-route boolean on a discovery verb entry: the caller's own verb. Provisional until
-/// stackumi/restact#241 settles the name; a rename is these two constants.
+/// The per-route boolean on a discovery verb entry: the caller's own verb.
 pub const OWNED_MEMBER: &str = "ownedByCaller";
 /// The feature token that advertises [`OWNED_MEMBER`].
 pub const OWNED_FEATURE: &str = "verb-owned-by-caller";
@@ -193,6 +191,13 @@ impl ForeignIndex {
         if route.contains('%') {
             return None;
         }
+        // The host drops empty segments (`notes/:go` is `notes:go`, `a//b` is `a/b`) and the bridge
+        // does not, so a template could match here what the host resolves to another entry.
+        if let Some((object, _)) = route.rsplit_once(':') {
+            if !object.is_empty() && object.split('/').any(str::is_empty) {
+                return None;
+            }
+        }
         let RouteMatch::Entry(entry) = resolve_route_entry(self.routes.iter().map(|r| &r.entry), host, route)
         else {
             return None;
@@ -284,7 +289,7 @@ pub fn scope_note(invocation: &restact::host::Invocation) -> Option<String> {
             let confirmed = write_scope.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(SCOPE_NONE));
             (!confirmed).then(|| {
                 "Warning: the host's answer does not confirm the write scope (no Restact-Write-Scope: none \
-                 echo), so this call may have run without it (ADR-0187 D9)."
+                 echo), so this call may have run without it."
                     .to_string()
             })
         }
@@ -306,8 +311,9 @@ pub fn path_scope(path: &str) -> String {
     format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Whether the bridge scopes an object write to its own path, runs it as is, or refuses it, given
-/// the verdict on the accessor (`:update` or `:delete`) its path would resolve to.
+/// Whether the bridge scopes an object write to its own path, runs it as is, or refuses it. A data
+/// request names no verb, so on a host with `invocation-write-scope` the scope is always sent;
+/// without it, the accessor (`:update` or `:delete`) its path would resolve to decides.
 pub fn decide_object_write(
     mode: ForeignActions,
     index: &ForeignIndex,
@@ -321,23 +327,26 @@ pub fn decide_object_write(
         return Decision::Run;
     }
     let scope = index.has_scope(host);
-    match index.listed_verdict(host, &format!("{path}:{accessor}")) {
-        Some(Verdict::Free | Verdict::Own) => Decision::Run,
-        Some(Verdict::Foreign { .. }) if mode == ForeignActions::Refuse || !scope => {
-            let why = if scope {
-                String::new()
-            } else {
-                format!(" here, because host '{host_name}' does not advertise `{WRITE_SCOPE_FEATURE}`")
-            };
-            Decision::Refuse(format!(
-                "writing '{path}' would run another principal's `{accessor}` accessor, and {VARIABLE}={} \
-                 does not run it{why}. Nothing was sent. Set {VARIABLE}=allow to write as before",
-                if mode == ForeignActions::Refuse { "refuse" } else { "read-only" },
-            ))
-        }
-        _ if scope => Decision::Scoped(path_scope(path)),
-        _ => Decision::Run,
+    let foreign = matches!(
+        index.listed_verdict(host, &format!("{path}:{accessor}")),
+        Some(Verdict::Foreign { .. })
+    );
+    if scope && !(foreign && mode == ForeignActions::Refuse) {
+        return Decision::Scoped(path_scope(path));
     }
+    if !foreign {
+        return Decision::Run;
+    }
+    let why = if scope {
+        String::new()
+    } else {
+        format!(" here, because host '{host_name}' does not advertise `{WRITE_SCOPE_FEATURE}`")
+    };
+    Decision::Refuse(format!(
+        "writing '{path}' would run another principal's `{accessor}` accessor, and {VARIABLE}={} \
+         does not run it{why}. Nothing was sent. Set {VARIABLE}=allow to write as before",
+        if mode == ForeignActions::Refuse { "refuse" } else { "read-only" },
+    ))
 }
 
 /// The refusal for registering a verb that is not provably the caller's, or `None`.
@@ -381,9 +390,7 @@ mod classifier_tests {
             "route": route,
             "verb": {"name": "go", "kind": "action", "capabilities": {"interfaces": ["rest-act:plugin/object@0.1.0"]}},
         });
-        if !owned.is_null() || owned == Value::Null {
-            e[OWNED_MEMBER] = owned;
-        }
+        e[OWNED_MEMBER] = owned;
         e
     }
 
@@ -448,5 +455,45 @@ mod classifier_tests {
             let e = composing("a:go", json!([object]), graph.clone());
             assert_eq!(index(vec![e]).verdict(0, "a:go", None), Verdict::Own, "{graph:?}");
         }
+    }
+
+    #[test]
+    fn a_route_with_an_empty_object_segment_selects_no_entry() {
+        let i = index(vec![
+            entry("notes/{id}:go", json!(true)),
+            entry("docs/{x}/{y}:go", json!(true)),
+            entry("{id}:go", json!(true)),
+        ]);
+        assert_eq!(i.verdict(0, "notes/a:go", None), Verdict::Own);
+        for route in ["notes/:go", "/notes:go", "docs//a1:go", "/:go", "//:go"] {
+            assert_eq!(i.listed_verdict(0, route), None, "{route}");
+            assert_eq!(i.verdict(0, route, Some(VerbKind::Action)), FOREIGN, "{route}");
+        }
+    }
+
+    #[test]
+    fn a_marker_without_the_advertised_token_is_foreign() {
+        let doc: restact::discovery::DiscoveryDoc = serde_json::from_value(json!({
+            "service": {"features": [WRITE_SCOPE_FEATURE]},
+            "verbs": [entry("demo:go", json!(true))],
+        }))
+        .unwrap();
+        let i = ForeignIndex::from_docs(&[HostDiscovery { host: 0, name: "default", doc: &doc, schemas: None }]);
+        assert_eq!(i.verdict(0, "demo:go", None), FOREIGN);
+    }
+
+    #[test]
+    fn a_scalar_call_graph_counts_as_composing() {
+        let object = "rest-act:plugin/object@0.1.0";
+        for graph in [json!("other:fn"), json!(true), json!(3)] {
+            let e = composing("a:go", json!([object]), Some(graph.clone()));
+            assert_eq!(index(vec![e]).verdict(0, "a:go", None), FOREIGN, "{graph}");
+        }
+    }
+
+    #[test]
+    fn a_scope_string_escapes_a_quote_and_a_backslash() {
+        assert_eq!(path_scope("a/b"), "\"a/b\"");
+        assert_eq!(path_scope("a\"b\\c"), "\"a\\\"b\\\\c\"");
     }
 }

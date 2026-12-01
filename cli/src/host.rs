@@ -211,7 +211,7 @@ pub const DISCOVERY_BODY_CAP: usize = 8 * 1024 * 1024;
 /// bound with `HostCall::with_max_body`; the bridge's data paths pass `RESTACT_MCP_MAX_BLOB_BYTES`.
 pub const DEFAULT_SUCCESS_BODY_CAP: usize = 25 * 1024 * 1024;
 
-/// The request header that bounds what an invocation may write (ADR-0187 D1); lowercase, as an
+/// The request header that bounds what an invocation may write; lowercase, as an
 /// HTTP/2 peer and the mock host see it.
 pub const WRITE_SCOPE_HEADER: &str = "restact-write-scope";
 
@@ -346,7 +346,7 @@ pub enum Invocation {
         /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
         location: Option<String>,
         /// The response's `Restact-Write-Scope` header, verbatim: the host's echo of the scope it
-        /// applied (ADR-0187 D9).
+        /// applied.
         write_scope: Option<String>,
     },
     Problem(Problem),
@@ -1095,7 +1095,7 @@ struct CallCtx<'a> {
     options: &'a RequestOptions,
     /// The most bytes of a 2xx body to buffer.
     max_body: usize,
-    /// The `Restact-Write-Scope` value to send (ADR-0187).
+    /// The `Restact-Write-Scope` value to send.
     write_scope: Option<&'a str>,
 }
 
@@ -1112,7 +1112,7 @@ impl<'a> HostCall<'a> {
         self
     }
 
-    /// Send `Restact-Write-Scope: <scope>` on every request this view issues (ADR-0187); the caller
+    /// Send `Restact-Write-Scope: <scope>` on every request this view issues; the caller
     /// has checked the host advertises `invocation-write-scope`.
     pub fn with_write_scope(mut self, scope: impl Into<String>) -> HostCall<'a> {
         self.write_scope = Some(scope.into());

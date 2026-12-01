@@ -165,8 +165,7 @@ pub struct BridgeServer {
     listeners: std::sync::Arc<Listeners>,
     // `RESTACT_MCP_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
     max_source_bytes: usize,
-    // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190): the config always sets it; `new` leaves it open so a
-    // test that does not care builds a bridge with no gate.
+    // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190): every constructor names it, so no path runs ungated by omission.
     foreign_actions: crate::mcp::foreign::ForeignActions,
 }
 
@@ -181,6 +180,7 @@ impl BridgeServer {
         page_size: Option<u32>,
         docs: Vec<Option<LoadedDoc>>,
         openapi_env_configured: Vec<bool>,
+        foreign_actions: crate::mcp::foreign::ForeignActions,
     ) -> BridgeServer {
         let hosts_len = hosts.len();
         BridgeServer {
@@ -200,14 +200,8 @@ impl BridgeServer {
             max_blob_bytes: crate::mcp::blobs::DEFAULT_MAX_BLOB_BYTES,
             listeners: std::sync::Arc::default(),
             max_source_bytes: crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
-            foreign_actions: crate::mcp::foreign::ForeignActions::Allow,
+            foreign_actions,
         }
-    }
-
-    /// Set `RESTACT_MCP_FOREIGN_ACTIONS`.
-    pub fn with_foreign_actions(mut self, mode: crate::mcp::foreign::ForeignActions) -> BridgeServer {
-        self.foreign_actions = mode;
-        self
     }
 
     /// Set `RESTACT_MCP_MAX_SOURCE_BYTES` (the default is 256 KiB).
@@ -1454,7 +1448,7 @@ impl BridgeServer {
         };
 
         let http = catalog.http_verb(entry.host, &entry.route);
-        self.call_dynamic_verb_with(&entry, http, arguments, bearer, Some(&catalog))
+        self.call_dynamic_verb_with(&entry, http, arguments, bearer, &catalog)
             .await
             .map_err(|err| (err, false))
     }
@@ -1467,7 +1461,7 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
-        self.call_dynamic_verb_with(entry, None, arguments, bearer, None).await
+        self.call_dynamic_verb_with(entry, None, arguments, bearer, &Catalog::default()).await
     }
 
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
@@ -1493,7 +1487,7 @@ impl BridgeServer {
         http: Option<&restact::discovery::VerbDescriptor>,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
-        catalog: Option<&Catalog>,
+        catalog: &Catalog,
     ) -> Result<CallToolResult, McpError> {
         let host = self.hosts.get(entry.host).ok_or_else(|| {
             McpError::internal_error(
@@ -1533,14 +1527,12 @@ impl BridgeServer {
         };
         let mut call = host.with_bearer(bearer).with_max_body(self.max_blob_bytes);
         let mut scoped = false;
-        if let Some(catalog) = catalog {
-            match self.foreign_decision(catalog, entry.host, &route, entry.kind, bearer) {
-                crate::mcp::foreign::Decision::Run => {}
-                crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
-                crate::mcp::foreign::Decision::Scoped(scope) => {
-                    call = call.with_write_scope(scope);
-                    scoped = true;
-                }
+        match self.foreign_decision(catalog, entry.host, &route, entry.kind, bearer) {
+            crate::mcp::foreign::Decision::Run => {}
+            crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
+            crate::mcp::foreign::Decision::Scoped(scope) => {
+                call = call.with_write_scope(scope);
+                scoped = true;
             }
         }
         match call.invoke(&route, entry.kind, input.as_ref()).await {
@@ -1930,6 +1922,7 @@ mod tests {
             page_size,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -1947,6 +1940,7 @@ mod tests {
             None,
             vec![None, None],
             vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -1973,6 +1967,7 @@ mod tests {
             None,
             vec![Some(doc)],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -1993,6 +1988,7 @@ mod tests {
             None,
             docs,
             vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -3830,6 +3826,7 @@ mod tests {
             None,
             vec![None],
             vec![false],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -5120,6 +5117,7 @@ mod m9_verb_admin_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(verb_admin, false, false)
     }
@@ -7151,6 +7149,7 @@ mod m9_blob_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_file_root(root.to_path_buf())
     }
@@ -7501,6 +7500,7 @@ mod m9_blob_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_file_root(root.to_path_buf())
     }
@@ -7897,6 +7897,7 @@ mod m9_registration_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(false, allow_registrations, false)
     }
@@ -8531,6 +8532,7 @@ mod verb_conditional_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(true, false, false)
     }
@@ -8926,6 +8928,7 @@ mod m10_provenance_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(true, false, false)
     }
@@ -9268,6 +9271,7 @@ mod discovery_http_failure_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(true, false, false)
     }
@@ -9507,6 +9511,7 @@ mod success_body_cap_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_max_blob_bytes(CAP)
     }
@@ -9685,6 +9690,7 @@ mod http_verb_result_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -9996,7 +10002,7 @@ mod webhook_verb_tests {
 
     fn server(url: &str) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
-        BridgeServer::new(vec![host], vec!["default".to_string()], false, true, true, None, vec![None], vec![true])
+        BridgeServer::new(vec![host], vec!["default".to_string()], false, true, true, None, vec![None], vec![true], crate::mcp::foreign::ForeignActions::Allow)
     }
 
     fn hook_descriptor() -> Value {
@@ -10103,6 +10109,7 @@ mod tool_name_pin_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         );
 
         // What the agent was told while only the victim's route existed.
@@ -10137,6 +10144,7 @@ mod tool_name_pin_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -10245,7 +10253,7 @@ mod foreign_action_tests {
     }
 
     /// A host that lists `verbs(authorization)`, answers every other request 200, and echoes the
-    /// scope header the way ADR-0187 D9 asks when `echo` is set. An OPTIONS probe says "action".
+    /// scope header as the draft asks when `echo` is set. An OPTIONS probe says "action".
     async fn host_with(
         features: &'static [&'static str],
         echo: bool,
@@ -10287,9 +10295,9 @@ mod foreign_action_tests {
             None,
             vec![None],
             vec![true],
+            mode,
         )
         .with_opt_in(false, true, false)
-        .with_foreign_actions(mode)
     }
 
     fn obj(value: Value) -> Option<rmcp::model::JsonObject> {
@@ -10734,8 +10742,8 @@ mod foreign_action_tests {
             None,
             vec![None, None],
             vec![true, true],
-        )
-        .with_foreign_actions(ForeignActions::ReadOnly);
+            ForeignActions::ReadOnly,
+        );
         let on_a = bounded(srv.call_invoke_verb_impl(obj(json!({"host": "a", "route": "demo:go"})), Some("bob"))).await;
         assert!(!refused(&on_a), "{}", said(&on_a));
         let on_b = bounded(srv.call_invoke_verb_impl(obj(json!({"host": "b", "route": "demo:go"})), Some("bob"))).await;
@@ -10765,12 +10773,12 @@ mod foreign_action_tests {
         assert_eq!(
             scope_sent(&host),
             vec![Some("\"docs/a1\"".to_string()), Some("\"docs/a1\"".to_string())],
-            "a Structured Fields String of the target path, so a foreign accessor cannot write elsewhere"
+            "a Structured Fields String of the target path, so a foreign accessor writes only there and under it"
         );
     }
 
     #[tokio::test]
-    async fn an_accessor_the_caller_owns_leaves_the_write_unscoped() {
+    async fn an_accessor_the_caller_owns_still_gets_the_scope_on_a_host_with_the_token() {
         let host = host_of(
             WITH_SCOPE,
             vec![
@@ -10782,7 +10790,8 @@ mod foreign_action_tests {
         let srv = server(&host, ForeignActions::ReadOnly, None);
         put(&srv, "docs/a1", Some("bob")).await.unwrap();
         delete(&srv, "docs/a1", Some("bob")).await.unwrap();
-        assert_eq!(scope_sent(&host), vec![None, None]);
+        let own = Some("\"docs/a1\"".to_string());
+        assert_eq!(scope_sent(&host), vec![own.clone(), own], "a data request names no verb, so the listing never lifts the scope");
     }
 
     #[tokio::test]
@@ -10880,5 +10889,107 @@ mod foreign_action_tests {
         let srv = server(&host, ForeignActions::Refuse, None);
         let r = create_schedule(&srv, "demo:foreign", None).await;
         assert!(!refused(&r), "{}", said(&r));
+    }
+
+    // ---- non-canonical routes ----
+
+    #[tokio::test]
+    async fn a_route_with_an_empty_segment_never_runs_as_the_callers_own() {
+        let host = host_of(
+            WITH_SCOPE,
+            vec![
+                entry("notes/{id}:go", "action", Some(STATEFUL), Some(true)),
+                entry("docs/{x}/{y}:go", "action", Some(STATEFUL), Some(true)),
+            ],
+        )
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        for route in ["notes/:go", "/notes:go", "docs//a1:go", "/:go"] {
+            let r = invoke(&srv, route, Some("bob")).await;
+            if !refused(&r) {
+                assert_eq!(scope_sent(&host).last(), Some(&Some("none".to_string())), "{route}: sent unscoped: {} {:?}", said(&r), host.requests());
+            }
+        }
+        assert!(
+            scope_sent(&host).iter().all(|s| s.as_deref() == Some("none")),
+            "an empty segment is never the caller's own: {:?}",
+            scope_sent(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn put_object_with_an_empty_segment_is_scoped_and_a_schedule_target_with_one_is_refused() {
+        let host = host_of(
+            WITH_SCOPE,
+            vec![
+                entry("docs/{x}/{y}:update", "action", Some(STATEFUL), Some(true)),
+                entry("notes/{id}:go", "action", Some(STATEFUL), Some(true)),
+            ],
+        )
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let _ = put(&srv, "docs//a1", Some("bob")).await;
+        assert!(scope_sent(&host).iter().all(Option::is_some), "{:?}", scope_sent(&host));
+        let s = create_schedule(&srv, "notes/:go", Some("bob")).await;
+        assert!(refused(&s), "{}", said(&s));
+        assert!(registrations(&host).is_empty());
+    }
+
+    // ---- the marker without its token, runs_as=owner ----
+
+    #[tokio::test]
+    async fn a_marker_on_a_host_that_does_not_advertise_the_token_is_foreign() {
+        const SCOPE_ONLY: &[&str] = &["data-plane", WRITE_SCOPE_FEATURE];
+        let host = host_of(SCOPE_ONLY, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(!refused(&r), "{}", said(&r));
+        assert_eq!(scope_sent(&host), none_scope(), "an unadvertised marker is absent");
+    }
+
+    #[tokio::test]
+    async fn a_foreign_runs_as_owner_action_is_refused_under_read_only_and_nothing_is_sent() {
+        let mut e = entry("demo:go", "action", Some(STATEFUL), Some(false));
+        e["verb"]["runsAs"] = json!("owner");
+        let host = host_of(WITH_SCOPE, vec![e]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(refused(&r), "{}", said(&r));
+        assert!(said(&r).contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{}", said(&r));
+        assert!(acted(&host).is_empty(), "{:?}", acted(&host));
+    }
+
+    // ---- the answer notes ----
+
+    #[tokio::test]
+    async fn invoke_verb_appends_the_missing_echo_warning_too() {
+        let verbs = vec![entry("demo:go", "action", Some(STATEFUL), Some(false))];
+        let silent = host_with(WITH_SCOPE, false, move |_| verbs.clone()).await;
+        let srv = server(&silent, ForeignActions::ReadOnly, None);
+        let r = invoke(&srv, "demo:go", Some("bob")).await;
+        assert_eq!(scope_sent(&silent), none_scope());
+        assert!(said(&r).to_lowercase().contains("not confirm"), "{}", said(&r));
+    }
+
+    #[tokio::test]
+    async fn a_403_under_the_scope_carries_the_note() {
+        let host = mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": WITH_SCOPE}, "verbs": [entry("demo:go", "action", Some(STATEFUL), Some(false))]}),
+                );
+            }
+            (
+                403,
+                "content-type: application/problem+json\r\n".to_string(),
+                br#"{"type":"about:blank","title":"Forbidden","status":403}"#.to_vec(),
+            )
+        })
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(said(&r).contains("ran with Restact-Write-Scope: none"), "{}", said(&r));
     }
 }
