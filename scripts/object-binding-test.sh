@@ -299,8 +299,8 @@ store_fault_gate() {
   code "[$L] the damaged object reads 503"         503 -H "$AH" -X GET "$B/v1/sf/one"
   code "[$L] bob's deploy on the faulted object -> 503"   503 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
   code "[$L] alice's (owner) deploy on it -> 503"          503 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
-  body "[$L] bob's 503 is the gate's own (ownership cannot be checked)"   'ownership cannot be checked' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
-  body "[$L] alice's 503 is the gate's own (ownership cannot be checked)" 'ownership cannot be checked' -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
+  body "[$L] bob's 503 is the gate's own (authority cannot be checked)"   'authority over the object cannot be checked' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  body "[$L] alice's 503 is the gate's own (authority cannot be checked)" 'authority over the object cannot be checked' -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
   nbody "[$L] the 503 does not quote the stored bytes"     'this is not json' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
   cp "$f.keep" "$f"
   code "[$L] nothing was registered (evil) -> 404" 404 -X GET "$B/v1/sf/one:evil/code"
@@ -338,6 +338,55 @@ empty_write_authority() {
   nbody "[$L] ew/priv provenance never names bob"        '"bob"' -H "$AH" -X GET "$B/v1/ew/priv?meta=provenance"
   nbody "[$L] ew/pub provenance never names bob"         '"bob"' -H "$AH" -X GET "$B/v1/ew/pub?meta=provenance"
   code "[$L] the owner's empty write still proceeds"     204 -H "$AH" -X PUT -H "$JA" -d '{}' "$B/v1/ew/pub"
+  stop_host
+}
+
+# write_authority_gate <mode> <label> [extra KEY=VAL env...] — a verb definition on an existing
+# object needs WRITE authority over the object, not only ownership of it. alice owns wa/obj and
+# narrows its $policy.write to a role she does not hold: the data plane then refuses her own data
+# write, and every way of defining, replacing or removing a verb on it must refuse her too, with a
+# 403 that names no principal, leaving the verb as it was. A control object whose policy admits her
+# proves the refusals are not blanket, and a path-scoped sub-token for her subject defines nothing.
+write_authority_gate() {
+  local m="$1" L="$2"; shift 2
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host "$m" RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH SUB SH before after
+  AH="Authorization: Bearer $(mint alice)"
+  local CLOSED='{"t":"a","$policy":{"write":["role:editor"]}}'
+  local ADMIT='{"t":"a","$policy":{"write":["owner","role:editor"]}}'
+  local U="$B/v1/modules?verb=wa/obj:v&kind=action&$WALL"
+  # alice deploys first (default policy), then closes the object to herself.
+  code "[$L] alice creates wa/obj"                       201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/wa/obj"
+  code "[$L] alice deploys wa/obj:v"                     201 -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  code "[$L] alice narrows \$policy.write to role:editor" 204 -H "$AH" -X PUT -H "$JA" -d "$CLOSED" "$B/v1/wa/obj"
+  # Intercept: the data plane itself refuses the owner now, so a 403 below is the write rule.
+  code "[$L] premise: the owner may not PUT the object"   403 -H "$AH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/wa/obj"
+  before="$(curl -gs -H "$AH" "$B/v1/wa/obj:v/meta")"
+  code "[$L] POST /v1/modules (replace) -> 403"          403 -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  body "[$L] ... with the forbidden code"                '"restact_code":"forbidden"' -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  nbody "[$L] ... naming no principal"                   'alice' -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  code "[$L] PUT :v/code -> 403"                         403 -H "$AH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/wa/obj:v/code"
+  code "[$L] PUT :v/policy -> 403"                       403 -H "$AH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/wa/obj:v/policy"
+  code "[$L] PUT :v/props -> 403"                        403 -H "$AH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/v1/wa/obj:v/props"
+  code "[$L] DELETE :v/code -> 403"                      403 -H "$AH" -X DELETE "$B/v1/wa/obj:v/code"
+  code "[$L] a fresh verb on the closed object -> 403"   403 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wa/obj:w&kind=action&$WALL"
+  code "[$L] ... and nothing was registered"             404 -H "$AH" -X GET "$B/v1/wa/obj:w/meta"
+  after="$(curl -gs -H "$AH" "$B/v1/wa/obj:v/meta")"
+  [ -n "$before" ] && [ "$before" = "$after" ] && ok "[$L] the verb is unchanged after every refusal" || bad "[$L] the verb changed: '$before' vs '$after'"
+
+  # Controls: an owner the object policy admits manages the verb; a sub-token never does.
+  code "[$L] control: alice creates wa/open (she may write)" 201 -H "$AH" -X PUT -H "$JA" -d "$ADMIT" "$B/v1/wa/open"
+  code "[$L] control: deploy on wa/open -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wa/open:v&kind=action&$WALL"
+  code "[$L] control: PUT :v/code on wa/open -> 204"     204 -H "$AH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/wa/open:v/code"
+  SUB="$(curl -gs -H "$AH" -X POST -H "$JA" -d '{"prefix":"wa/open"}' "$B/v1/tokens/sub" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+  if [ -z "$SUB" ]; then bad "[$L] could not mint a sub-token"; else
+    SH="Authorization: Bearer $SUB"
+    code "[$L] control: the sub-token reads in its prefix" 200 -H "$SH" -X GET "$B/v1/wa/open"
+    code "[$L] sub-token PUT :v/code -> 403"             403 -H "$SH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/wa/open:v/code"
+    code "[$L] sub-token POST /v1/modules -> 403"        403 -H "$SH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wa/open:v&kind=action&$WALL"
+    code "[$L] sub-token DELETE :v/code -> 403"          403 -H "$SH" -X DELETE "$B/v1/wa/open:v/code"
+  fi
   stop_host
 }
 
@@ -719,6 +768,9 @@ store_fault_gate auto-create "auto-create/store-fault"
 say "Hidden objects under auto-create, two principals"
 auto_create_hidden_gate "auto-create/auth"
 
+say "A verb definition needs write authority over the object, not only ownership"
+write_authority_gate strict "strict/write-authority"
+write_authority_gate auto-create "auto-create/write-authority"
 say "Definitions never outlive their anchor, three principals (restact#373)"
 anchored_definitions "strict/auth"
 say "An empty-body write needs write authority (restact#612)"
@@ -806,6 +858,9 @@ auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
 cascade_manage_gate "cascade-manage/iso" RESTACT_ISOLATION=process
 say "Store-fault gate under process isolation"
 store_fault_gate strict "strict/store-fault/iso" RESTACT_ISOLATION=process
+say "Write authority for verb definitions under process isolation"
+write_authority_gate strict "strict/write-authority/iso" RESTACT_ISOLATION=process
+write_authority_gate auto-create "auto-create/write-authority/iso" RESTACT_ISOLATION=process
 say "Anchored definitions under process isolation"
 anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
 say "Empty-body write authority under process isolation"

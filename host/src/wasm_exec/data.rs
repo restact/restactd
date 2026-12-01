@@ -206,6 +206,15 @@ impl WasmtimeExecutor {
         self.ctx.object_directly_readable_checked(path, principal)
     }
 
+    /// See [`ExecCtx::object_write_allowed_checked`].
+    pub(crate) fn object_write_allowed_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.ctx.object_write_allowed_checked(path, principal)
+    }
+
     /// The `readers:<path>` resolver entry (ADR-0108 D7); see `ExecCtx::readers_can_read`.
     pub fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
         self.ctx.readers_can_read(path, principal)
@@ -4265,6 +4274,33 @@ impl ExecCtx {
             crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
         }
         Ok(allowed)
+    }
+
+    /// May `principal` write the existing object at `path` as a data-plane write would: the
+    /// effective `$policy.write` (own, inherited or default) on an owned object, and never a
+    /// path-confined credential, which is read-only. `Ok(false)` for an absent object (nothing to
+    /// write to; creation has its own gate). `Err` is a store fault or a governance walk that
+    /// failed closed (`Unavailable`), never a denial. The deploy gate asks this of an owner.
+    pub(crate) fn object_write_allowed_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !is_addressable_object_path(path) {
+            return Ok(false);
+        }
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        if attrs.is_empty() {
+            return Ok(false);
+        }
+        if principal.sub_scope.is_some() {
+            return Ok(false);
+        }
+        let eff = self
+            .effective_object_policy_checked(path, &attrs)
+            .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
+        eff.require_resolved()?;
+        Ok(data_member_object_grant(&attrs, Some(&eff), principal, &mut None))
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read

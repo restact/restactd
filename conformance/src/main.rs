@@ -98,7 +98,7 @@ impl Runner {
     fn anchoring(id: &str) -> bool {
         // Mirrors the coupled-binding leg's RESTACT_CONFORMANCE_ONLY list in scripts/conformance-test.sh; a shell list
         // cannot share this constant, so a change to one is made to both.
-        const BINDING_CHECKS: &[&str] = &["OPT/OBJBIND", "AUTHZ/FRESHKEY", "AUTHZ/CASCADE", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ROOT-SCOPE"];
+        const BINDING_CHECKS: &[&str] = &["OPT/OBJBIND", "AUTHZ/FRESHKEY", "AUTHZ/WRITE-AUTHORITY", "AUTHZ/CASCADE", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ROOT-SCOPE"];
         client::coupled() && !BINDING_CHECKS.iter().any(|p| id.starts_with(p))
     }
 
@@ -4224,7 +4224,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/WRITE-AUTHORITY-OWNER-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
                 r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -5879,6 +5879,34 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:a&kind=action", &aw, Some(&demo))?, 201)?;
         // A wildcard verb under a root bob does not own.
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:b&kind=action", &bw, Some(&demo))?, 403)
+    });
+    // Coupled binding modes need write authority over an existing object to define, replace or remove a
+    // verb on it, not only ownership: an owner whose own `$policy.write` leaves her out is refused.
+    r.run("AUTHZ/WRITE-AUTHORITY-OWNER-403", Level::Optional("object-binding"), |c| {
+        let o = format!("wacobj-{}", run_uid());
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        stored(&c.send("PUT", &format!("/v1/{o}"), &aj, Some(br#"{"k":"v"}"#))?)?;
+        status(&c.send("POST", &format!("/v1/modules?verb={o}:a&kind=action"), &aw, Some(&demo))?, 201)?;
+        // Close the object's write to a role the owner does not hold; the data plane then refuses her too.
+        let close = c.send("PUT", &format!("/v1/{o}"), &aj, Some(br#"{"$policy":{"write":["role:editor"]}}"#))?;
+        if !(200..300).contains(&close.status) {
+            return Err(format!("{UNAVAILABLE}the owner could not narrow the object's write policy (got {})", close.status));
+        }
+        status(&c.send("PUT", &format!("/v1/{o}"), &aj, Some(br#"{"k":"w"}"#))?, 403)
+            .map_err(|e| format!("{UNAVAILABLE}the object's write policy does not refuse its owner: {e}"))?;
+        let redeploy = c.send("POST", &format!("/v1/modules?verb={o}:a&kind=action"), &aw, Some(&demo))?;
+        status(&redeploy, 403).and_then(|_| contains(&redeploy.body, "forbidden")).map_err(|e| format!("re-deploying a verb: {e}"))?;
+        // The three management legs need `code-management`, as OPT/CODE-02 and ROOT-SCOPE-REPLACE do.
+        if code_mgmt {
+            status(&c.send("PUT", &format!("/v1/{o}:a/code"), &aw, Some(&demo))?, 403).map_err(|e| format!("replacing the code: {e}"))?;
+            status(&c.send("PUT", &format!("/v1/{o}:a/policy"), &aj, Some(br#"{"execute":["public"]}"#))?, 403).map_err(|e| format!("writing the verb's policy: {e}"))?;
+            status(&c.send("DELETE", &format!("/v1/{o}:a/code"), &[("authorization", ah.as_str())], None)?, 403).map_err(|e| format!("removing the verb: {e}"))?;
+        }
+        status(&c.send("POST", &format!("/v1/modules?verb={o}:b&kind=action"), &aw, Some(&demo))?, 403).map_err(|e| format!("a fresh verb: {e}"))?;
+        status(&c.send("GET", &format!("/v1/{o}:b/meta"), &[("authorization", ah.as_str())], None)?, 404)
+            .map_err(|e| format!("the refused definition registered nothing: {e}"))
     });
     // ADR-0118 D1: a create of X is refused 409 `ancestor-claim` when an object another principal owns
     // lies below X. Gated on the discovery token; the refusal changes nothing, and the descendant's owner
