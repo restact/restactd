@@ -3299,7 +3299,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     return Err("a trapping invocation must not return 200".into());
                 }
                 let g0 = c.send("GET", "/v1/constore", &[], None)?;
-                if (g0.status, &g0.body) != (before.status, &before.body) {
+                // Bodies are compared only for a stored object: a problem body may carry a per-request id.
+                let changed = g0.status != before.status || (g0.status == 200 && g0.body != before.body);
+                if changed {
                     return Err(format!(
                         "the trap must discard the bound write; GET constore answered {} {} before and {} {} after",
                         before.status, truncate(&before.body), g0.status, truncate(&g0.body)
