@@ -179,14 +179,16 @@ The interrupt handler's stack-overflow branch returned before the clock read, so
 stack and then swallowed the abort ran on without a read, and a clock trap meant to end it was never reached
 (restactd#1843). The handler now reads `wasi:clocks/monotonic-clock.now` on every call, before the overflow check.
 The overflow behaviour is unchanged: no tick is counted, the call ends `memory-limit`, and the overflow backstop
-is the same.
+is the same. On the costliest simple loop measured the handler runs about every 7.8M fuel (under a millisecond), and
+the read costs well under 1%.
 
 The runner's README states the contract a fuel-less embedder relies on:
 
 - every handler call reads the clock;
 - a trap in the import ends the instance wherever the read happens (script callbacks, `Error.prepareStackTrace`,
   after a tick-cap trip, after a heap-cap refusal, after a stack overflow), and script cannot catch it;
-- an embedder whose import suspends (JSPI) and then throws gets the same end;
+- an embedder whose import suspends (JSPI) and then throws should get the same end, since the runner has no
+  exception-handling instructions to catch it; no test here runs a JSPI host;
 - the instance is not reused after a trap;
 - the largest fuel between reads, per class, is a table regenerated per build by `make js-gap-figures`.
 

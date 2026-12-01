@@ -51,18 +51,22 @@ wall-clock bound for them.
 A host with no fuel or epochs ends a call by making `wasi:clocks/monotonic-clock.now` trap at its deadline, so what
 the runner does around that import is part of its interface.
 
-- Every interrupt-handler call reads `monotonic-clock.now`, the one that follows a stack overflow included.
+- Every interrupt-handler call reads `monotonic-clock.now`, the one that follows a stack overflow included. The
+  reads a script makes itself (creating the context, `performance.now()`) only add read points.
 - A trap in that import ends the instance wherever the read happens: in script callbacks a builtin makes, in
   `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, after a swallowed tick-cap trip, after the heap cap
   refused an allocation, and after a stack overflow.
 - Script cannot catch it, run on after it, or call back into the instance.
-- An embedder whose import suspends (JSPI) and then throws gets the same end.
+- An embedder whose import suspends (JSPI) and then throws should get the same end: the runner has no
+  exception-handling instructions (`wasm-tools print` shows no `try_table`, `catch` or `throw`), so nothing in it
+  can catch an exception thrown at the import. No test here runs a JSPI host.
 - The instance must not be reused after a trap. QuickJS has been interrupted mid-operation, so its state is not
   one a later call can rely on.
 - The largest fuel between two reads, per class of work, is in the table below, regenerated for each build with
   `make js-gap-figures`.
 
-`host/tests/js_runner_clock_trap.rs` pins each of the places above, and `host/tests/js_runner_clock_poll.rs` pins the reads.
+`host/tests/js_runner_clock_trap.rs` pins each of those places under a Wasmtime trap in the import, and
+`host/tests/js_runner_clock_poll.rs` pins the reads.
 
 ### Largest gaps between clock reads
 
@@ -71,7 +75,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `44d32e414eb5f1d5461e97659e05e8544a033aed39f342bc8b764cf9de8475e8`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch.
+Runner sha256 `bd6d7f6dc191fa16b8636d47580ea9f95da9dd17dce8700fef7c9b12e63888c4`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -88,11 +92,12 @@ Runner sha256 `44d32e414eb5f1d5461e97659e05e8544a033aed39f342bc8b764cf9de8475e8`
 | string_buffer_widen | #1489 | unescape('a' x 4 Mi + '%u0100') | 138.4M | 24.9 ms |
 | long flat compare | #1489 | two equal 8 Mi narrow strings | 18.9M | 3.4 ms |
 | huge free | #1489 | drop an array of 256k split pieces | 59.2M | 10.7 ms |
+| huge free at teardown | #1489 | return with an array of 256k split pieces live, to the next call's first read | 61.2M | 11.0 ms |
 | script compile | #1648 | new Function of 200k statements (1.6 MB) | 1884.2M | 339.2 ms |
 | regexp compile | #1648 | 16,000 forward named back-references | 18.9M | 3.4 ms |
 | hash chain | #1674 | 2,988 crafted 4-char keys of one hash: add them, then look up an absent one | 737.4M | 132.7 ms |
-| prototype chain | #1676 | read a missing property through a chain of 100k objects | 65.0M | 11.7 ms |
-| prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 65.1M | 11.7 ms |
+| prototype chain | #1676 | read a missing property through a chain of 100k objects | 5.5M | 991 us |
+| prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 2.5M | 452 us |
 | TypedArray sort tail | #1675 | Float64Array of 512 Ki, already sorted | 422.5M | 76.0 ms |
 
 The Cloudflare column assumes the issue's scale: one tick costs about 90 us there and the empty loop makes a tick every 0.5M fuel. It is an estimate, not a measurement on Cloudflare.
