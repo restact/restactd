@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:00:40 +0400
+Subject: [PATCH] Copy a string slice instead of interning it as an atom
+
+js_sub_string() returns a slice (a parent pointer and an offset) for a
+substring longer than 1024 bytes. __JS_NewAtom() turned any string that was
+not an atom yet into the atom in place, slices included, and its other
+branch copied len + 1 bytes, so for a slice the copy took the next
+character of the parent instead of a terminator. JS_ToCStringLen2() hands
+such a string out without copying, and js_atof() and every other consumer
+of a C string read past the allocation: a substring over 1024 characters
+used as a key and passed to Symbol(), then parseFloat(), is enough, with
+no memory pressure. A slice atom also never dropped its parent reference.
+
+Only a string of normal kind is converted in place now. Any other is
+copied into a new normal string that writes its own terminator.
+
+Backported from TelegramMessenger/quickjs bd35e59 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/bd35e59e7ec5219ca6216f521710ca0dbd986ad5
+License: MIT
+---
+ quickjs.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index b81552b..f08aa03 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -3712,7 +3712,7 @@ static inline __attribute__((always_inline)) JSAtom __JS_NewAtomCore(JSRuntime *
+     }
+ 
+     if (str) {
+-        if (str->atom_type == 0) {
++        if (str->atom_type == 0 && str->kind == JS_STRING_KIND_NORMAL) {
+             p = str;
+             p->atom_type = atom_type;
+         } else {
+@@ -3728,8 +3728,9 @@ static inline __attribute__((always_inline)) JSAtom __JS_NewAtomCore(JSRuntime *
+ #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+             list_add_tail(&p->link, &rt->string_list);
+ #endif
+-            memcpy(str8(p), str8(str), (str->len << str->is_wide_char) +
+-                   1 - str->is_wide_char);
++            memcpy(str8(p), str8(str), str->len << str->is_wide_char);
++            if (!str->is_wide_char)
++                str8(p)[str->len] = '\0';
+             js_free_string(rt, str);
+         }
+     } else {
