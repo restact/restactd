@@ -98,7 +98,7 @@ impl Runner {
     fn anchoring(id: &str) -> bool {
         // Mirrors the coupled-binding leg's RESTACT_CONFORMANCE_ONLY list in scripts/conformance-test.sh; a shell list
         // cannot share this constant, so a change to one is made to both.
-        const BINDING_CHECKS: &[&str] = &["OPT/OBJBIND", "AUTHZ/FRESHKEY", "AUTHZ/CASCADE", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ROOT-SCOPE"];
+        const BINDING_CHECKS: &[&str] = &["OPT/OBJBIND", "AUTHZ/FRESHKEY", "AUTHZ/WRITE-AUTHORITY", "AUTHZ/CASCADE", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ROOT-SCOPE"];
         client::coupled() && !BINDING_CHECKS.iter().any(|p| id.starts_with(p))
     }
 
