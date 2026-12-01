@@ -24529,6 +24529,47 @@ static inline int json_lex_poll(JSParseState *s, const uint8_t *p)
 /* The significant digits the compacted number keeps: past 768 only whether a later digit is nonzero can change the rounding,
    and that is kept as one more digit. */
 #define JS_POLL_JSON_NUMBER_DIGITS 800
+/* What strtod costs beyond the token's bytes, as an upper bound over the measured shapes. It scales the digits by a power of ten
+   through big-number arithmetic, which costs only while the number's decimal magnitude (the exponent plus the integer digits
+   less one) is between about -1,200 and 540; past either end it returns infinity or zero at once, about 135 fuel a digit.
+   Inside, it costs up to 2,800 fuel a digit past 16 (an integer of 300 digits costs 850k, of 600 digits and e-100 1.3M)
+   and 1,800 a unit of the exponent's magnitude past 10 (1e500 costs 800k), which stops counting at 1000, and the two
+   together reach 1.6M at the most. Where the integer part
+   is zero the leading zeros of the fraction lower the magnitude by an amount not counted, so there the upper end does not apply.
+   One charge stops at 2M, which is inside the 2M the ceiling leaves over a tick. */
+#define JS_POLL_FUEL_NUMBER_DIGIT 2800
+#define JS_POLL_FUEL_NUMBER_DIGIT_FAST 200
+#define JS_POLL_FUEL_NUMBER_EXP   1800
+#define JS_POLL_JSON_NUMBER_PLAIN_DIGITS 16
+#define JS_POLL_JSON_NUMBER_PLAIN_EXP 10
+#define JS_POLL_JSON_NUMBER_EXP_MAX 1000
+#define JS_POLL_JSON_NUMBER_MAGNITUDE_MAX 600
+#define JS_POLL_JSON_NUMBER_MAGNITUDE_MIN (-1300)
+#define JS_POLL_FUEL_NUMBER_MAX 2000000
+
+/* The fuel of converting a number of 'digits' digits, 'int_digits' of them before the point, and a decimal exponent of 'exp'
+   (either sign, its magnitude capped by the caller at a few thousand); 'zero_int' says the integer part is 0. */
+static int64_t json_number_fuel(int64_t digits, int64_t int_digits, int64_t exp, int zero_int)
+{
+    int64_t fuel = 0, magnitude = exp + int_digits - 1;
+    if (digits > JS_POLL_JSON_NUMBER_DIGITS + 1)
+        digits = JS_POLL_JSON_NUMBER_DIGITS + 1; /* the compaction of a long token keeps no more */
+    if (digits <= JS_POLL_JSON_NUMBER_PLAIN_DIGITS)
+        digits = 0;
+    else
+        digits -= JS_POLL_JSON_NUMBER_PLAIN_DIGITS;
+    if (magnitude < JS_POLL_JSON_NUMBER_MAGNITUDE_MIN ||
+        (magnitude > JS_POLL_JSON_NUMBER_MAGNITUDE_MAX && !zero_int))
+        return digits * JS_POLL_FUEL_NUMBER_DIGIT_FAST;
+    if (exp < 0)
+        exp = -exp;
+    if (exp > JS_POLL_JSON_NUMBER_EXP_MAX)
+        exp = JS_POLL_JSON_NUMBER_EXP_MAX;
+    fuel = digits * JS_POLL_FUEL_NUMBER_DIGIT;
+    if (exp > JS_POLL_JSON_NUMBER_PLAIN_EXP)
+        fuel += (exp - JS_POLL_JSON_NUMBER_PLAIN_EXP) * JS_POLL_FUEL_NUMBER_EXP;
+    return fuel < JS_POLL_FUEL_NUMBER_MAX ? fuel : JS_POLL_FUEL_NUMBER_MAX;
+}
 
 /* The value of the long number token [p, end), whose integer digits end at int_end, from at most JS_POLL_JSON_NUMBER_DIGITS + 1
    significant digits and a decimal exponent, with a poll after every chunk of the token. Nonzero means the handler stopped it. */
@@ -24600,6 +24641,27 @@ static no_inline int json_long_number(JSParseState *s, const uint8_t *p, const u
     snprintf(out, sizeof(out), "%s%se%d", neg ? "-" : "", digits, (int)e);
     *pd = strtod(out, NULL);
     return 0;
+}
+
+/* Skips the digits of an exponent at *pp as json_skip_digits does and reads their value, which stops growing past what
+   json_number_fuel counts. */
+static int json_parse_exponent(JSParseState *s, const uint8_t **pp, int64_t *pv)
+{
+    const uint8_t *p = *pp;
+    int64_t v = 0;
+    int ret = 0;
+    while (is_digit(*p)) {
+        if (v < JS_POLL_JSON_NUMBER_EXP_MAX)
+            v = v * 10 + (*p - '0');
+        p++;
+        if (json_lex_poll(s, p)) {
+            ret = -1;
+            break;
+        }
+    }
+    *pp = p;
+    *pv = v;
+    return ret;
 }
 
 /* Skips the digits at *pp, polling inside the run; nonzero means the handler stopped it. */
@@ -24718,11 +24780,36 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     return -1;
 }
 
+/* Finishes a number that is not plain (a token over 16 characters, or one with an exponent): the conversion is charged first,
+   by the digits the mantissa has (the token's characters less the sign and the point) and the exponent, and a long token's
+   compaction reads at most the digits the charge counts. */
+static no_inline int json_number_finish(JSParseState *s, const uint8_t **pp, const uint8_t *p_start,
+                                        const uint8_t *int_end, const uint8_t *mantissa_end, const uint8_t *end, int64_t exp)
+{
+    const uint8_t *digits_start = p_start + (*p_start == '+' || *p_start == '-');
+    int64_t fuel = json_number_fuel((mantissa_end - digits_start) - (mantissa_end > int_end), int_end - digits_start, exp,
+                                    *digits_start == '0');
+    double d;
+
+    if (fuel && js_poll_work(s->ctx, fuel))
+        return -1;
+    if (end - p_start > JS_POLL_JSON_NUMBER_LONG) {
+        if (json_long_number(s, p_start, int_end, end, &d))
+            return -1;
+    } else {
+        d = strtod((const char *)p_start, NULL);
+    }
+    s->token.u.num.val = js_float64(d);
+    s->token.val = TOK_NUMBER;
+    *pp = end;
+    return 0;
+}
+
 static int json_parse_number(JSParseState *s, const uint8_t **pp)
 {
     const uint8_t *p = *pp;
     const uint8_t *p_start = p;
-    const uint8_t *int_end;
+    const uint8_t *int_end, *mantissa_end;
 
     if (*p == '+' || *p == '-')
         p++;
@@ -24745,22 +24832,22 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
             return -1;
     }
     if (*p == 'e' || *p == 'E') {
+        int64_t exp_val;
+        int exp_neg = 0;
+
+        mantissa_end = p;
         p++;
         if (*p == '+' || *p == '-')
-            p++;
+            exp_neg = *p++ == '-';
         if (!is_digit(*p))
             return json_parse_error(s, p, "Exponent part is missing a number");
-        if (json_skip_digits(s, &p))
+        if (json_parse_exponent(s, &p, &exp_val))
             return -1;
+        return json_number_finish(s, pp, p_start, int_end, mantissa_end, p, exp_neg ? -exp_val : exp_val);
     }
-    if (p - p_start > JS_POLL_JSON_NUMBER_LONG) {
-        double d;
-        if (json_long_number(s, p_start, int_end, p, &d))
-            return -1;
-        s->token.u.num.val = js_float64(d);
-    } else {
-        s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
-    }
+    if (unlikely(p - p_start > JS_POLL_JSON_NUMBER_PLAIN_DIGITS))
+        return json_number_finish(s, pp, p_start, int_end, p, p, 0);
+    s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
     s->token.val = TOK_NUMBER;
     *pp = p;
     return 0;

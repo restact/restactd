@@ -2199,6 +2199,20 @@ hot_setup_cases! {
     json_parse_syntax_error_after_4mi_of_newlines_in_a_loop => r#"var t = '\n'.repeat(1 << 22) + 'x'; t.charCodeAt(0);"#, r#"for (;;) { try { JSON.parse(t); } catch (e) {} }"#;
 }
 
+// strtod's time follows the digits it reads and the exponent it scales by, not the token's length: a number of 17 digits and an
+// exponent of 300 costs 380k fuel, one of 600 digits 1.3M, so a text of many of them runs far past what its bytes are charged.
+hot_setup_cases! {
+    json_parse_100k_numbers_of_17_digits_and_e300_in_a_loop => r#"var n = '1.2345678901234567e300', t = '[' + Array(100000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_100k_numbers_of_e_minus_300_in_a_loop => r#"var t = '[' + Array(100000).fill('1e-300').join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_100k_numbers_of_e500_in_a_loop => r#"var t = '[' + Array(100000).fill('1e500').join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_5k_integers_of_600_digits_and_e_minus_100_in_a_loop => r#"var n = '1234567890'.repeat(60) + 'e-100', t = '[' + Array(5000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_5k_integers_of_800_digits_and_e_minus_300_in_a_loop => r#"var n = '1234567890'.repeat(80) + 'e-300', t = '[' + Array(5000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_5k_integers_of_300_digits_in_a_loop => r#"var n = '1234567890'.repeat(30), t = '[' + Array(5000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_3k_integers_of_1100_digits_and_e_minus_900_in_a_loop => r#"var n = '1234567890'.repeat(110) + 'e-900', t = '[' + Array(3000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_5k_fractions_of_800_digits_and_e300_in_a_loop => r#"var n = '1.' + '1234567890'.repeat(80) + 'e300', t = '[' + Array(5000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_3k_fractions_of_1000_leading_zeros_in_a_loop => r#"var n = '0.' + '0'.repeat(1000) + '1', t = '[' + Array(3000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+}
+
 // The parse records a reviver walk builds are freed after the walk, one per value and nested like the value, and a reviver that
 // replaces a value leaves the record holding the last reference to the original.
 hot_setup_cases! {

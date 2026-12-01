@@ -75,7 +75,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `c986f3b9a280778e0dd2b7f7683045742b9a6203ce5534f743701d8b77bd7e0a`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `ce60babd6e2e258e0997557e336b967a8fcf777a0ff6363dd4ca5017c41540fc`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -140,6 +140,11 @@ Runner sha256 `c986f3b9a280778e0dd2b7f7683045742b9a6203ce5534f743701d8b77bd7e0a`
 | JSON.parse text | #1874 | 4 Mi spaces inside an array | 8.0M | 1.4 ms |
 | JSON.parse text | #1874 | a number of 1 Mi digits | 8.0M | 1.4 ms |
 | JSON.parse text | #1874 | a number of 1 Mi fraction digits | 8.0M | 1.4 ms |
+| JSON.parse numbers | #1874 | 10,000 numbers of 17 digits and an exponent of 300 | 6.5M | 1.2 ms |
+| JSON.parse numbers | #1874 | 30,000 numbers 1e-300 | 4.1M | 744 us |
+| JSON.parse numbers | #1874 | 5,000 numbers 1e500 | 8.0M | 1.4 ms |
+| JSON.parse numbers | #1874 | 2,000 integers of 600 digits and an exponent of -100 | 8.0M | 1.4 ms |
+| JSON.parse numbers | #1874 | 2,000 integers of 800 digits and an exponent of -300 | 8.0M | 1.4 ms |
 | JSON.parse text | #1874 | a name of 1 Mi characters, a syntax error | 8.0M | 1.4 ms |
 | JSON.parse text | #1874 | 4 Mi newlines before a syntax error, whose message names its line | 8.0M | 1.4 ms |
 | huge free | #1489 | reviver replacing each of 20,000 objects, the parse records released and the replaced result freed as the call returns | 13.4M | 2.4 ms |

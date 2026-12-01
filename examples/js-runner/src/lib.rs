@@ -3114,6 +3114,39 @@ mod builtin_abort_tests {
         a_call_cut_off_in_its_last_ticks_leaves_nothing_behind(INTEGER_KEYS, "JSON.stringify(o)", "JSON.stringify of integer keys, near its end", 16);
     }
 
+    /// A copy of the properties, a seal and a freeze, and the descriptor object of each property, cut off mid-loop free what they
+    /// hold: the half-filled target, and the descriptors already made. A Proxy takes the same loops with its own, dearer, charge.
+    #[test]
+    fn an_aborted_property_loop_of_spread_assign_freeze_seal_and_descriptors_frees_what_it_holds() {
+        const PROXY_KEYS: &str = "var o = {}; for (var k = 0; k < 30000; k++) o['k' + k] = 1; var p = new Proxy(o, {}); p.k0;";
+        for (setup, script, what) in [
+            (STRING_KEYS, "({ ...o })", "object spread"),
+            (STRING_KEYS, "Object.assign({}, o)", "Object.assign"),
+            (STRING_KEYS, "Object.freeze(o)", "Object.freeze"),
+            (STRING_KEYS, "Object.seal(o)", "Object.seal"),
+            (STRING_KEYS, "Object.getOwnPropertyDescriptors(o)", "Object.getOwnPropertyDescriptors"),
+            (PROXY_KEYS, "({ ...p })", "object spread of a Proxy"),
+            (PROXY_KEYS, "Object.assign({}, p)", "Object.assign of a Proxy"),
+            (PROXY_KEYS, "Object.freeze(p)", "Object.freeze of a Proxy"),
+            (PROXY_KEYS, "Object.getOwnPropertyDescriptors(p)", "Object.getOwnPropertyDescriptors of a Proxy"),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, 40, 3, "");
+        }
+    }
+
+    /// A text of many numbers that each cost strtod a charge of their own is cut off between them.
+    #[test]
+    fn an_aborted_json_parse_of_heavy_numbers_frees_what_it_holds() {
+        a_call_cut_off_at_every_tick_leaves_nothing_behind(
+            "var n = '1234567890'.repeat(60) + 'e-100', t = '[' + Array(3000).fill(n).join(',') + ']'; t.charCodeAt(0);",
+            "JSON.parse(t)",
+            "JSON.parse of heavy numbers",
+            60,
+            3,
+            "",
+        );
+    }
+
     /// The names of a fast array and of a String object are made from its indices, and a long list of a prototype's names is
     /// released before for-in turns to its slow path; the 200,000 names of that prototype are cut at every tick, since the
     /// release is a short part of the call, and the prototype is dropped afterwards because a reference leaked to it frees
@@ -3168,8 +3201,9 @@ mod builtin_abort_tests {
         );
     }
 
-    /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent, and must round the
-    /// way `Number` does, including at an exact halfway point and when a lone digit far beyond the kept ones decides it.
+    /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent and must round correctly.
+    /// The random cases compare with `Number`, which rounds them right; an exact halfway point and a lone digit far beyond the
+    /// kept ones decide a rounding `Number` gets wrong, so those name the correctly rounded value.
     #[test]
     fn json_parse_of_long_numbers_matches_number() {
         expect_ok_at(
