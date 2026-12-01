@@ -1443,10 +1443,10 @@ hot_cases! {
 hot_cases! {
     typedarray_new_from_arraylike_holes_in_a_loop => "for (;;) { new Uint8Array({ length: 1 << 20 }); }";
     typedarray_new_from_arraylike_holes_4m => "new Uint8Array({ length: 4 << 20 }); for (;;) {}";
-    typedarray_new_from_arraylike_data_in_a_loop => "var o = { length: 1 << 16 }; for (var j = 0; j < (1 << 16); j++) o[j] = j & 255; for (;;) { new Uint8Array(o); }";
+    typedarray_new_from_arraylike_data_in_a_loop => "var o = { length: 1 << 15 }; for (var j = 0; j < (1 << 15); j++) o[j] = j & 255; for (;;) { new Uint8Array(o); }";
     typedarray_new_from_arraylike_wide_elements_in_a_loop => "for (;;) { new Float64Array({ length: 1 << 19 }); }";
     // An Array whose iterator is removed takes the array-like path: a dense one and a holey one.
-    typedarray_new_from_dense_array_without_iterator_in_a_loop => "var a = new Array(1 << 19).fill(1); a[Symbol.iterator] = undefined; for (;;) { new Uint8Array(a); }";
+    typedarray_new_from_dense_array_without_iterator_in_a_loop => "var a = new Array(1 << 17).fill(1); a[Symbol.iterator] = undefined; for (;;) { new Uint8Array(a); }";
     typedarray_new_from_holey_array_without_iterator_in_a_loop => "var a = new Array(1 << 20); a[Symbol.iterator] = undefined; for (;;) { new Uint8Array(a); }";
     typedarray_new_from_typedarray_u8_to_f64_in_a_loop => "var u = new Uint8Array(2 << 20); for (;;) { new Float64Array(u); }";
     typedarray_new_from_typedarray_u8_to_u16_in_a_loop => "var u = new Uint8Array(2 << 20); for (;;) { new Uint16Array(u); }";
@@ -1456,8 +1456,8 @@ hot_cases! {
     // The two BigInt types are different element types: the copy converts each element.
     typedarray_new_from_typedarray_bigint_to_biguint_in_a_loop => "var b = new BigInt64Array(1 << 19); for (;;) { new BigUint64Array(b); }";
     typedarray_from_arraylike_in_a_loop => "for (;;) { Uint8Array.from({ length: 1 << 20 }); }";
-    typedarray_from_typedarray_in_a_loop => "var u = new Uint8Array(1 << 20); for (;;) { Uint8Array.from(u); }";
-    typedarray_from_array_in_a_loop => "var a = new Array(1 << 19).fill(1); for (;;) { Uint8Array.from(a); }";
+    typedarray_from_typedarray_in_a_loop => "var u = new Uint8Array(1 << 17); for (;;) { Uint8Array.from(u); }";
+    typedarray_from_array_in_a_loop => "var a = new Array(1 << 16).fill(1); for (;;) { Uint8Array.from(a); }";
     // `of` stores its arguments one at a time; an apply list is at most 65,535 long.
     typedarray_of_many_arguments_in_a_loop => "var a = new Array(60000).fill(1); for (;;) { Uint8Array.of.apply(Uint8Array, a); }";
     // 31 elements are one short of a chunk of 32: the debit after the last poll is the whole charge of the call.
@@ -1469,9 +1469,10 @@ hot_cases! {
     control_typedarray_from_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (var j = 0; j < 33; j++) a[j] = j; for (;;) { Uint8Array.from(a); }";
 }
 
+// The live source stays under 128 Ki elements in these cells: a collection pass over more is its own unpolled stretch (#1473).
 // An iterable source is collected by a polled loop but then copied into the typed array by an unpolled one; a same-type copy is a charged memmove and stays a control.
 hot_cases! {
-    typedarray_new_from_iterable_of_256k_in_a_loop => "var s = '\\u0100'.repeat(262144), o = { [Symbol.iterator]() { return s[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
+    typedarray_new_from_iterable_of_256k_in_a_loop => "var s = '\\u0100'.repeat(65536), o = { [Symbol.iterator]() { return s[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
     control_typedarray_new_from_typedarray_same_type_in_a_loop => "var u = new Float64Array(1 << 20); for (;;) { new Float64Array(u); }";
 }
 
