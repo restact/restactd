@@ -46,6 +46,63 @@ wall-clock bound for them.
 - restactd keeps running a deployed JS verb on the runner it was deployed with (ADR-0172 D5), so it needs no
   action; redeploying a verb moves it to the new runner.
 
+### The clock-trap contract
+
+A host with no fuel or epochs ends a call by making `wasi:clocks/monotonic-clock.now` trap at its deadline, so what
+the runner does around that import is part of its interface.
+
+- Every interrupt-handler call reads `monotonic-clock.now`, the one that follows a stack overflow included. The
+  reads a script makes itself through `performance.now()` only add read points.
+- A trap in that import ends the instance wherever the read happens: in script callbacks a builtin makes, in
+  `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, after a swallowed tick-cap trip, after the heap cap
+  refused an allocation, and after a stack overflow.
+- Script cannot catch it, run on after it, or call back into the instance.
+- An embedder whose import suspends (JSPI) and then throws should get the same end: the runner has no
+  exception-handling instructions (`wasm-tools print` shows no `try_table`, `catch` or `throw`), so nothing in it
+  can catch an exception thrown at the import. No test here runs a JSPI host.
+- The instance must not be reused after a trap. QuickJS has been interrupted mid-operation, so its state is not
+  one a later call can rely on.
+- The largest fuel between two reads, per class of work, is in the table below, regenerated for each build with
+  `make js-gap-figures`.
+
+`host/tests/js_runner_clock_trap.rs` pins each of those places under a Wasmtime trap in the import, and
+`host/tests/js_runner_clock_poll.rs` pins the reads.
+
+### Largest gaps between clock reads
+
+An embedder that polls its deadline every K interrupt ticks needs the most fuel the runner can spend between two
+reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measures it on the built runner and rewrites
+this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
+
+<!-- js-gap-figures:begin -->
+Runner sha256 `bd6d7f6dc191fa16b8636d47580ea9f95da9dd17dce8700fef7c9b12e63888c4`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch.
+
+| Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
+|---|---|---|---:|---:|
+| control | - | arithmetic loop, 5M iterations | 5.3M | 950 us |
+| allocating interpreted loop | #1490 | {a:1} per iteration | 11.6M | 2.1 ms |
+| allocating interpreted loop | #1490 | [1,2] per iteration | 9.9M | 1.8 ms |
+| allocating interpreted loop | #1490 | 'a'.split('ab') per iteration | 11.2M | 2.0 ms |
+| flat concatenation | #1490 | 4,000 chars + 1 narrow char, 20k times | 29.5M | 5.3 ms |
+| flat concatenation | #1490 | 4,000 chars + 1 wide char, 20k times | 349.1M | 62.8 ms |
+| typed array from array-like | #1474 | new Uint8Array({length: 4 << 20}) | 1468.8M | 264.4 ms |
+| typed array from typed array | #1474 | new Float64Array(u8), u8 of 2 Mi | 383.9M | 69.1 ms |
+| JSON.stringify property loop | #1474 | one object of 200k properties | 98.5M | 17.7 ms |
+| rope flatten | #1489 | mixed-width rope of 512 Ki chars, one flatten | 18.9M | 3.4 ms |
+| string_buffer_widen | #1489 | unescape('a' x 4 Mi + '%u0100') | 138.4M | 24.9 ms |
+| long flat compare | #1489 | two equal 8 Mi narrow strings | 18.9M | 3.4 ms |
+| huge free | #1489 | drop an array of 256k split pieces | 59.2M | 10.7 ms |
+| huge free at teardown | #1489 | return with an array of 256k split pieces live, to the next call's first read | 61.2M | 11.0 ms |
+| script compile | #1648 | new Function of 200k statements (1.6 MB) | 1884.2M | 339.2 ms |
+| regexp compile | #1648 | 16,000 forward named back-references | 18.9M | 3.4 ms |
+| hash chain | #1674 | 2,988 crafted 4-char keys of one hash: add them, then look up an absent one | 737.4M | 132.7 ms |
+| prototype chain | #1676 | read a missing property through a chain of 100k objects | 5.5M | 991 us |
+| prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 2.5M | 452 us |
+| TypedArray sort tail | #1675 | Float64Array of 512 Ki, already sorted | 422.5M | 76.0 ms |
+
+The Cloudflare column assumes the issue's scale: one tick costs about 90 us there and the empty loop makes a tick every 0.5M fuel. It is an estimate, not a measurement on Cloudflare.
+<!-- js-gap-figures:end -->
+
 ### A per-call heap cap
 
 The runner's QuickJS heap is 24 MiB. A host that serves many verbs from one instance and has no memory limiter
