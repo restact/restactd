@@ -67,7 +67,8 @@ done
 CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
 # Named exceptions, each the measured figure rounded up; the cause of each row is its own, listed here:
 # - proxy_own_keys_non_extensible/16 (+2.91%): the ownKeys checks charge each key, and each key's atom pays the hash check
-#   (+2.63%); 0035 adds the returned list's charge, its chunked release and the sort's compare count, which a list of 16 names does not amortise.
+#   (+2.63%); 0035 adds a flag test and an item-weight choice to every call, and the returned
+#   list's charge and chunked release, which a list of 16 names does not amortise. No sort runs: the keys are not integers.
 # - map_has_short_keys/2047 and /2049 (+4.06%): 0024's check, 3 fuel a call as at /16, 64 from 0005 to 0008 and 0020, and a
 #   step of 1,831 that arrives with 0018 and that its code does not explain (it touches no Map, hash or string
 #   comparison); the rest of the figure is runner-source layout (ADR-0186 D8).

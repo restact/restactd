@@ -9046,6 +9046,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_NAMES_FILL   350 /* and the atom it adds to the list, or an index of a fast array made into one (about 350 fuel) */
 #define JS_POLL_FUEL_NAMES_SORT   140 /* a step of the sort of the array-index names, per name and per level of the sort (about 140 fuel) */
 #define JS_POLL_FUEL_NAMES_FREE    60 /* an atom of the name list released, which the list's owner does once it has used the names (about 55 fuel) */
+#define JS_POLL_FUEL_NAMES_STRING 240 /* a name of that array that is a string of its own, an integer index made into one, freed whole (about 230 fuel) */
 #define JS_POLL_FUEL_NAMES_RESULT  80 /* a name of the array Object.keys and its kin return, freed when the caller drops it (about 78 fuel) */
 #define JS_POLL_FUEL_FOR_IN_FREE  200 /* a name of the iterator for-in builds, freed when the loop ends (about 190 fuel) */
 #define JS_POLL_FUEL_FOR_IN_KEY   600 /* a name for-in stores in the iterator's own property table (about 580 fuel) */
@@ -53498,6 +53499,41 @@ exception:
     return JS_EXCEPTION;
 }
 
+/* Releases the leading names of the array js_object_keys made for JSON.stringify that are strings of their own. Integer-index names
+   come first in it, and each is a string made for the array, freed whole at about three times what a name shared with the atom
+   table costs, so they are freed a chunk at a time with a poll between chunks: freeing the array in one stretch is as long as
+   the array. The rest, shared names that cost a decrement each, is charged together and freed with the array. The array is held
+   only by the caller. 0, or -1 if the handler stopped the script; what is left is freed with the array. */
+static no_inline int js_json_free_keys_poll(JSContext *ctx, JSValueConst tab)
+{
+    JSObject *p;
+    JSValue v;
+    uint32_t i, n;
+    int64_t work = 0;
+
+    if (JS_VALUE_GET_TAG(tab) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(tab);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array)
+        return 0;
+    n = p->u.array.count;
+    for (i = 0; i < n; i++) {
+        v = p->u.array.u.values[i];
+        if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING || JS_REF_COUNT(JS_VALUE_GET_STRING(v)) != 1)
+            break;
+        p->u.array.u.values[i] = JS_UNDEFINED;
+        JS_FreeValue(ctx, v);
+        work += JS_POLL_FUEL_NAMES_STRING;
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == JS_POLL_GENERIC_CHUNK - 1) {
+            if (js_poll_work(ctx, work))
+                return -1;
+            work = 0;
+        }
+    }
+    js_interrupt_debit_small(ctx, (work + (int64_t)(n - i) * JS_POLL_FUEL_NAMES_RESULT) / JS_POLL_FUEL_PER_UNIT);
+    return 0;
+}
+
 static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                           JSValueConst holder, JSValue val,
                           JSValueConst indent)
@@ -53654,9 +53690,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 string_buffer_concat_value(jsc->b, indent);
             }
             string_buffer_putc8(jsc->b, '}');
-            /* the key array js_object_keys made is freed below in one stretch */
-            if (JS_IsUndefined(jsc->property_list))
-                js_interrupt_debit_small(ctx, len * JS_POLL_FUEL_NAMES_RESULT / JS_POLL_FUEL_PER_UNIT);
+            /* the key array js_object_keys made is released here with polls; the replacer's list is the caller's */
+            if (JS_IsUndefined(jsc->property_list) && js_json_free_keys_poll(ctx, tab))
+                goto exception;
         }
         if (check_exception_free(ctx, js_array_pop(ctx, jsc->stack, 0, NULL, 0)))
             goto exception;

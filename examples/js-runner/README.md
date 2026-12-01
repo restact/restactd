@@ -75,7 +75,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `84d311f9d56965134d8fa2bdb29a397b70a3c46719c9e5f8466c908371e9c506`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `9f50cf4a3cc053ca3ee137f789f4f4cf776e080f5d73ce606accd0a84d1dd1c9`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -107,6 +107,8 @@ Runner sha256 `84d311f9d56965134d8fa2bdb29a397b70a3c46719c9e5f8466c908371e9c506`
 | GC over a large live source | #1473 | one for-in over an object of 200k properties, up to its iterator's free at the loop's end | 23.1M | 4.2 ms |
 | GC over a large live source | #1473 | JSON.stringify of one object of 200k properties | 22.9M | 4.1 ms |
 | huge free | #1489 | drop the array Object.keys returned for 200k properties | 10.8M | 1.9 ms |
+| huge free | #1489 | drop the array Object.keys returned for 200k integer keys | 44.6M | 8.0 ms |
+| GC over a large live source | #1473 | JSON.stringify of one object of 200k integer keys | 19.4M | 3.5 ms |
 | rope flatten | #1489 | mixed-width rope of 512 Ki chars, one flatten | 18.9M | 3.4 ms |
 | string_buffer_widen | #1489 | unescape('a' x 4 Mi + '%u0100') | 138.4M | 24.9 ms |
 | long flat compare | #1489 | two equal 8 Mi narrow strings | 18.9M | 3.4 ms |
