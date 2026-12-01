@@ -24,6 +24,8 @@ for frame mode `0x03`, in which the runtime build runs an HTTP verb (ADR-0161), 
 Consequences and Residual risk that depend on them (requested by Nathan Byrd in restactd#1494 and
 restactd#1498; approved by Christopher Byrd, 2026-11-17).
 
+**Amended** on 2026-12-01: Consequences, and the host contract's H6 in the reference page, state what the runner reads during a run. It reads no clock, so on a host that cannot preempt it fuel is the only bound. Fuel is charged after a bulk memory or table operation, and `memory.grow` zeroes its new region for a flat charge, so one operation at the inner memory cap runs between fuel checks. No decision changes.
+
 **Amended** on 2026-11-17: D1, D2, D6, D7 and the host contract's H5 and H11, with H18 and H19 new,
 so a host keeps one fuel budget for a composition tree. H19: a host may advertise `maxComputeUnits` only
 while it runs the H18 ledger and every frame that can join the tree draws from that one pool in one unit.
@@ -457,6 +459,11 @@ says so.
   world (for example a webhook interface) is not picked up on its own: it needs a line in that world,
   a forwarder in `forward.rs`, a link in `run.rs`, and a vector verdict, or a verb using it passes
   VALIDATE and traps at RUN.
+- The wasm-runner reads no clock during a run, and fuel exhaustion is a trap. A host that cannot preempt
+  it stops a run only by the fuel cap. Wasmtime charges a bulk memory or table operation after it runs,
+  and `memory.grow` zeroes its new region for a flat charge, so the longest stretch between fuel checks
+  is one such operation at the inner memory cap (512 MiB). That host sizes its platform CPU limit for it
+  (H6). Not yet measured on workerd.
 
 ## Channel reach
 
