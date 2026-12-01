@@ -250,6 +250,59 @@ fn hot_checked(name: &str, body: &str, floor: u64, ceiling: bool) {
     );
 }
 
+/// `hot`, for a victim whose build is interpreted code of its own: the build's gaps are the interpreter's, not the
+/// builtin's, so the ceiling and the floor are read from the reads after the `log('hot')` marker, with the build before it.
+fn hot_after_setup(name: &str, setup: &str, body: &str) {
+    let Some(sh) = shared() else { return };
+    let r = run(sh, &format!("function invoke(i){{ {WARMUP}{setup} log('hot'); {body} }}"), None);
+    assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
+    assert!(
+        matches!(r.outcome, Outcome::OutOfFuel),
+        "{name}: expected the script to run until the fuel safety net, got: {}",
+        r.outcome
+    );
+    let mut gaps = steady_gaps(&r);
+    if let Some(last) = r.reads.last() {
+        gaps.push(*last);
+    }
+    let gap = gaps.iter().max().copied().unwrap_or(0);
+    eprintln!("gaps {name}: min {} max {gap} over {} reads", gaps.iter().min().copied().unwrap_or(0), r.reads.len());
+    assert!(
+        gap <= MAX_GAP_FUEL,
+        "{name}: max gap {gap} fuel between clock reads exceeds {MAX_GAP_FUEL} ({} reads, {})",
+        r.reads.len(),
+        r.outcome
+    );
+    assert!(gaps.len() >= MIN_STEADY_GAPS, "{name}: only {} steady-state gaps, too few to check the floor", gaps.len());
+    let low = gaps[..gaps.len() - 1].iter().min().copied().unwrap_or(0);
+    assert!(low >= MIN_FUEL_PER_TICK, "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor");
+}
+
+macro_rules! hot_setup_cases {
+    ($($name:ident => $setup:expr, $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_after_setup(stringify!($name), $setup, $body); }
+    )*};
+}
+
+// These build their object before the measured loop: the build's own gaps are 14 to 36M whatever the call does (the same build
+// with no call reads the same maximum; the interpreter's property adds are charged below what they cost), so they are not
+// the call's gap.
+hot_setup_cases! {
+    json_stringify_200k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_replacer_array_of_32k_keys_in_a_loop => "var o = {}, ks = []; for (var k = 0; k < 32768; k++) { o['k' + k] = 1; ks.push('k' + k); }", "for (;;) { JSON.stringify(o, ks); }";
+    json_stringify_getters_in_a_loop => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true });", "for (;;) { JSON.stringify(o); }";
+    json_stringify_to_json_members_in_a_loop => "var o = {}, t = { toJSON: function () { return 1; } }; for (var k = 0; k < 50000; k++) o['k' + k] = t;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_with_indent_in_a_loop => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", "for (;;) { JSON.stringify(o, null, 2); }";
+}
+
+// The name list is one stretch of tens of millions of fuel at 200k properties; what stays above the ceiling there is the free of
+// the dropped result array or iterator, one stretch of a huge object (#1489), so the cells stop at the size the free fits in.
+hot_setup_cases! {
+    object_keys_50k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 50000; k++) o['k' + k] = 1;", "for (;;) { Object.keys(o); }";
+    for_in_30k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o['k' + k] = 1;", "for (;;) { for (var q in o) {} }";
+}
+
 fn deadline(name: &str, body: &str) {
     let Some(sh) = shared() else { return };
     let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), Some(DEADLINE_READS));
@@ -1629,11 +1682,6 @@ hot_cases! {
     typedarray_to_locale_string_in_a_loop => "var u = new Uint8Array(1 << 16); for (;;) { u.toLocaleString(); }";
     typedarray_slice_species_of_another_type_in_a_loop => "var u = new Uint8Array(1 << 19); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
     typedarray_slice_species_of_a_shorter_view_in_a_loop => "var u = new Uint8Array(1 << 19); u.constructor = { [Symbol.species]: function (n) { return new Uint8Array(n); } }; for (;;) { u.slice(); }";
-    json_stringify_200k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1; for (;;) { JSON.stringify(o); }";
-    json_stringify_replacer_array_of_32k_keys_in_a_loop => "var o = {}, ks = []; for (var k = 0; k < 32768; k++) { o['k' + k] = 1; ks.push('k' + k); } for (;;) { JSON.stringify(o, ks); }";
-    json_stringify_getters_in_a_loop => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true }); for (;;) { JSON.stringify(o); }";
-    json_stringify_to_json_members_in_a_loop => "var o = {}, t = { toJSON: function () { return 1; } }; for (var k = 0; k < 50000; k++) o['k' + k] = t; for (;;) { JSON.stringify(o); }";
-    json_stringify_with_indent_in_a_loop => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1; for (;;) { JSON.stringify(o, null, 2); }";
 }
 
 // A loop of 31 stays under one chunk of 32 and a loop of 33 polls once inside the call: the 33 stays a control, the 31 is
