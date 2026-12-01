@@ -165,7 +165,8 @@ pub struct BridgeServer {
     listeners: std::sync::Arc<Listeners>,
     // `RESTACT_MCP_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
     max_source_bytes: usize,
-    #[allow(dead_code)]
+    // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190): the config always sets it; `new` leaves it open so a
+    // test that does not care builds a bridge with no gate.
     foreign_actions: crate::mcp::foreign::ForeignActions,
 }
 
@@ -591,7 +592,33 @@ impl BridgeServer {
                 schemas: mine.as_ref().or_else(|| docs[*idx].as_ref().map(|d| &d.schemas)),
             })
             .collect();
-        tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates())
+        let mut catalog = tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates());
+        catalog.apply_foreign_listing(self.foreign_actions, |idx| {
+            self.hosts.get(idx).is_some_and(|h| h.with_bearer(bearer).bearer().is_some())
+        });
+        catalog
+    }
+
+    /// The foreign-action decision for an action `route` on host `idx`, from the discovery this
+    /// call fetched (ADR-0190).
+    fn foreign_decision(
+        &self,
+        catalog: &Catalog,
+        idx: usize,
+        route: &str,
+        kind: VerbKind,
+        bearer: Option<&str>,
+    ) -> crate::mcp::foreign::Decision {
+        let has_bearer = self.hosts.get(idx).is_some_and(|h| h.with_bearer(bearer).bearer().is_some());
+        crate::mcp::foreign::decide(
+            self.foreign_actions,
+            &catalog.foreign,
+            idx,
+            self.host_names.get(idx).map_or("", String::as_str),
+            route,
+            kind,
+            has_bearer,
+        )
     }
 
     /// The host a dynamic tool name belongs to: the one whose `<name>--` prefix it carries, or
@@ -1080,11 +1107,56 @@ impl BridgeServer {
             tools::get_object_impl(&call.with_max_body(self.max_blob_bytes), args).await
         } else if name == tools::PUT_OBJECT_TOOL_NAME {
             let args = tools::parse_put_object_args(arguments)?;
+            let call = match self.scope_object_write(call, host_idx, &args.path, "update", bearer).await? {
+                Ok(call) => call,
+                Err(refused) => return Ok(refused),
+            };
             tools::put_object_impl(&call, args).await
         } else {
             let args = tools::parse_object_path_args(arguments, name)?;
+            let call = match self.scope_object_write(call, host_idx, &args.path, "delete", bearer).await? {
+                Ok(call) => call,
+                Err(refused) => return Ok(refused),
+            };
             tools::delete_object_impl(&call, args).await
         }
+    }
+
+    /// A `put_object`/`delete_object` can dispatch an `:update`/`:delete` accessor that runs as the
+    /// caller (ADR-0031, ADR-0037): scope the write to its own path, or refuse it, unless the
+    /// listing shows the accessor is the caller's (ADR-0190 D1). The discovery read is made only
+    /// when the gate is on and the call has a bearer.
+    async fn scope_object_write<'a>(
+        &self,
+        call: restact::host::HostCall<'a>,
+        host_idx: usize,
+        path: &str,
+        accessor: &str,
+        bearer: Option<&str>,
+    ) -> Result<Result<restact::host::HostCall<'a>, CallToolResult>, McpError> {
+        use crate::mcp::foreign::{Decision, ForeignActions};
+        if self.foreign_actions == ForeignActions::Allow || call.bearer().is_none() {
+            return Ok(Ok(call));
+        }
+        let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(Err(result)),
+        };
+        Ok(
+            match crate::mcp::foreign::decide_object_write(
+                self.foreign_actions,
+                &catalog.foreign,
+                host_idx,
+                self.host_names.get(host_idx).map_or("", String::as_str),
+                path,
+                accessor,
+                true,
+            ) {
+                Decision::Run => Ok(call),
+                Decision::Scoped(scope) => Ok(call.with_write_scope(scope)),
+                Decision::Refuse(why) => Err(crate::mcp::foreign::refusal(why)),
+            },
+        )
     }
 
     /// Dispatch for the M9 tools in `admin_tools` (D22), called by `call_tool` before the
@@ -1123,6 +1195,26 @@ impl BridgeServer {
         }
         if name == admin_tools::PUT_BLOB || name == admin_tools::GET_BLOB {
             return crate::mcp::blobs::call(self, name, arguments, host, bearer).await;
+        }
+        if matches!(name, admin_tools::CREATE_SCHEDULE | admin_tools::CREATE_SUBSCRIPTION)
+            && self.foreign_actions != crate::mcp::foreign::ForeignActions::Allow
+            && host.with_bearer(bearer).bearer().is_some()
+        {
+            if let Some(target) = arguments.as_ref().and_then(|a| a.get("target")).and_then(serde_json::Value::as_str) {
+                let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
+                    Ok(catalog) => catalog,
+                    Err(result) => return Ok(result),
+                };
+                if let Some(why) = crate::mcp::foreign::registration_refusal(
+                    self.foreign_actions,
+                    &catalog.foreign,
+                    host_idx,
+                    target,
+                    true,
+                ) {
+                    return Ok(crate::mcp::foreign::refusal(why));
+                }
+            }
         }
         if matches!(
             name,
@@ -1259,19 +1351,25 @@ impl BridgeServer {
             VerbKind::Action => Self::request_options(raw_arguments.as_ref())?,
             VerbKind::Function => RequestOptions::default(),
         };
-        match host
-            .with_bearer(bearer)
-            .with_options(options)
-            .with_max_body(self.max_blob_bytes)
-            .invoke(&args.route, kind, input.as_ref())
-            .await
-        {
+        let mut call = host.with_bearer(bearer).with_options(options).with_max_body(self.max_blob_bytes);
+        let mut scoped = false;
+        match self.foreign_decision(&catalog, host_idx, &args.route, kind, bearer) {
+            crate::mcp::foreign::Decision::Run => {}
+            crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
+            crate::mcp::foreign::Decision::Scoped(scope) => {
+                call = call.with_write_scope(scope);
+                scoped = true;
+            }
+        }
+        match call.invoke(&args.route, kind, input.as_ref()).await {
             // Identical success/problem shaping to a discovered verb's own tool
             // (`call_tool`'s dynamic path) — same `body_result`, same
             // problem-to-tool-error mapping — so an agent switching between the two
             // surfaces sees the same result shapes, except that a tool with a declared
             // object outputSchema also turns a non-object body into a tool error.
-            Ok(invocation) => Ok(match http {
+            Ok(invocation) => {
+                let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
+                let mut result = match http {
                 Some(verb) => tools::http_verb_result(verb, &args.route, host.base_url(), invocation),
                 None => match invocation {
                     Invocation::Ok { bytes, content_type, .. } => {
@@ -1281,7 +1379,12 @@ impl BridgeServer {
                     Invocation::Problem(problem) => tools::redirect_success(&problem, host.base_url())
                         .unwrap_or_else(|| problem.into_tool_error()),
                 },
-            }),
+                };
+                if let Some(note) = note {
+                    crate::mcp::foreign::append_note(&mut result, note);
+                }
+                Ok(result)
+            }
             Err(err) => tools::inline_failure(err, false),
         }
     }
@@ -1351,7 +1454,7 @@ impl BridgeServer {
         };
 
         let http = catalog.http_verb(entry.host, &entry.route);
-        self.call_dynamic_verb_with(&entry, http, arguments, bearer)
+        self.call_dynamic_verb_with(&entry, http, arguments, bearer, Some(&catalog))
             .await
             .map_err(|err| (err, false))
     }
@@ -1364,7 +1467,7 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
-        self.call_dynamic_verb_with(entry, None, arguments, bearer).await
+        self.call_dynamic_verb_with(entry, None, arguments, bearer, None).await
     }
 
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
@@ -1390,6 +1493,7 @@ impl BridgeServer {
         http: Option<&restact::discovery::VerbDescriptor>,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
+        catalog: Option<&Catalog>,
     ) -> Result<CallToolResult, McpError> {
         let host = self.hosts.get(entry.host).ok_or_else(|| {
             McpError::internal_error(
@@ -1427,16 +1531,25 @@ impl BridgeServer {
         } else {
             arguments.map(serde_json::Value::Object)
         };
-        match host
-            .with_bearer(bearer)
-            .with_max_body(self.max_blob_bytes)
-            .invoke(&route, entry.kind, input.as_ref())
-            .await
-        {
+        let mut call = host.with_bearer(bearer).with_max_body(self.max_blob_bytes);
+        let mut scoped = false;
+        if let Some(catalog) = catalog {
+            match self.foreign_decision(catalog, entry.host, &route, entry.kind, bearer) {
+                crate::mcp::foreign::Decision::Run => {}
+                crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
+                crate::mcp::foreign::Decision::Scoped(scope) => {
+                    call = call.with_write_scope(scope);
+                    scoped = true;
+                }
+            }
+        }
+        match call.invoke(&route, entry.kind, input.as_ref()).await {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
             // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
-            Ok(invocation) => Ok(match (http, invocation) {
+            Ok(invocation) => {
+                let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
+                let mut result = match (http, invocation) {
                 (Some(verb), invocation) => tools::http_verb_result(verb, &route, host.base_url(), invocation),
                 (None, Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
                     tools::object_output_result(&bytes, content_type.as_deref(), &entry.route)
@@ -1449,7 +1562,12 @@ impl BridgeServer {
                 // caller should see, not a protocol error (see `ServerHandler::call_tool`).
                 (None, Invocation::Problem(problem)) => tools::redirect_success(&problem, host.base_url())
                     .unwrap_or_else(|| problem.into_tool_error()),
-            }),
+                };
+                if let Some(note) = note {
+                    crate::mcp::foreign::append_note(&mut result, note);
+                }
+                Ok(result)
+            }
             Err(err) => tools::inline_failure(err, false),
         }
     }

@@ -258,6 +258,10 @@ impl Config {
                 ),
             },
         };
+        let foreign_actions = match get(crate::mcp::foreign::VARIABLE) {
+            None => crate::mcp::foreign::ForeignActions::ReadOnly,
+            Some(raw) => crate::mcp::foreign::ForeignActions::parse(&raw).map_err(anyhow::Error::msg)?,
+        };
         let max_source_bytes = match get("RESTACT_MCP_MAX_SOURCE_BYTES") {
             None => crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             Some(raw) if raw.is_empty() => crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
@@ -429,7 +433,7 @@ impl Config {
             request_timeout_secs,
             max_source_bytes,
             shared_listener,
-            foreign_actions: crate::mcp::foreign::ForeignActions::Allow,
+            foreign_actions,
         })
     }
 }

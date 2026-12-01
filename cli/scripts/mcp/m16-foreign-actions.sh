@@ -6,7 +6,7 @@
 # refused, and under allow it writes. Functions, inert actions and calls with no bearer are never gated.
 #
 # Cases that need the host to honour the scope and to emit the ownership marker skip with a message
-# while discovery lacks invocation-write-scope or verb-owned; the marker-absent fail-closed cases run
+# while discovery lacks invocation-write-scope or verb-owned-by-caller; the marker-absent fail-closed cases run
 # today. Run it a second time with RESTACT_ISOLATION=process for the isolating backend.
 #
 # Ports: RESTACT_TEST_PORT (the host), +1 (a stub host that never advertises the scope).
@@ -79,9 +79,9 @@ seed() {
   features=$(printf '%s' "$BODY" | jq -c '.service.features')
   HAS_SCOPE=0; HAS_OWNED=0; HAS_DELEG=0
   printf '%s' "$features" | jq -e 'index("invocation-write-scope") != null' >/dev/null 2>&1 && HAS_SCOPE=1
-  printf '%s' "$features" | jq -e 'index("verb-owned") != null' >/dev/null 2>&1 && HAS_OWNED=1
+  printf '%s' "$features" | jq -e 'index("verb-owned-by-caller") != null' >/dev/null 2>&1 && HAS_OWNED=1
   printf '%s' "$features" | jq -e 'index("delegated-tokens") != null' >/dev/null 2>&1 && HAS_DELEG=1
-  echo "host features: invocation-write-scope=$HAS_SCOPE verb-owned=$HAS_OWNED delegated-tokens=$HAS_DELEG"
+  echo "host features: invocation-write-scope=$HAS_SCOPE verb-owned-by-caller=$HAS_OWNED delegated-tokens=$HAS_DELEG"
 }
 
 start_bob() { mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" "$VAR=$1"; }
@@ -89,7 +89,7 @@ start_bob() { mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" "
 # gated <what> succeeds when the host honours the scope and emits the marker; else it says what skips.
 gated() {
   [ "$HAS_SCOPE" = 1 ] && [ "$HAS_OWNED" = 1 ] && return 0
-  echo "  skip : $1 (discovery lacks invocation-write-scope and/or verb-owned)"
+  echo "  skip : $1 (discovery lacks invocation-write-scope and/or verb-owned-by-caller)"
   return 1
 }
 
@@ -249,7 +249,7 @@ start_stub() {
 import http.server, json, sys
 port, log, feats = int(sys.argv[1]), sys.argv[2], sys.argv[3].split(",")
 def disc(owned):
-    return json.dumps({"service": {"features": feats}, "verbs": [{"route": "stub:go", "owned": owned, "verb": {"name": "go", "kind": "action", "capabilities": {"interfaces": ["rest-act:plugin/object@0.1.0"]}}}]}).encode()
+    return json.dumps({"service": {"features": feats}, "verbs": [{"route": "stub:go", "ownedByCaller": owned, "verb": {"name": "go", "kind": "action", "capabilities": {"interfaces": ["rest-act:plugin/object@0.1.0"]}}}]}).encode()
 class H(http.server.BaseHTTPRequestHandler):
     def _rec(self):
         with open(log, "a") as f:
@@ -269,7 +269,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 
 say "M16 - a second host that never advertises the scope: its stateful action is refused, nothing is sent"
 STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/restact-m16.XXXXXX")
-start_stub "$STUB_PORT" "$STUB_LOG" data-plane,verb-owned
+start_stub "$STUB_PORT" "$STUB_LOG" data-plane,verb-owned-by-caller
 mcp_start RESTACT_MCP_HOSTS="a=$BASE,b=http://127.0.0.1:$STUB_PORT" RESTACT_MCP_BEARER_A="$BOB" RESTACT_MCP_BEARER_B="$BOB" "$VAR=read-only"
 call invoke_verb '{"host":"b","route":"stub:go"}'
 refused_call && ok "[two hosts] the stub's action is refused under read-only" || bad "[two hosts] the stub's action ran: $(call_text)"
@@ -282,7 +282,7 @@ SCOPE_PORT=$((RESTACT_TEST_PORT + 2))
 LISTEN_PORT=$((RESTACT_TEST_PORT + 3))
 LURL="http://127.0.0.1:$LISTEN_PORT/mcp"
 SCOPE_LOG=$(mktemp "${TMPDIR:-/tmp}/restact-m16.XXXXXX"); STUB_LOGS="$STUB_LOGS $SCOPE_LOG"
-start_stub "$SCOPE_PORT" "$SCOPE_LOG" data-plane,verb-owned,invocation-write-scope
+start_stub "$SCOPE_PORT" "$SCOPE_LOG" data-plane,verb-owned-by-caller,invocation-write-scope
 CLIENT_TOK=""
 h_post() { # <json> [sid] -> RC, BODY, HDRS, with the current CLIENT_TOK as the caller's bearer
   local hdr args out

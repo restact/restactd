@@ -1,31 +1,303 @@
-//! The bridge's gate on another principal's stateful actions (ADR-0190). Declarations only: the
-//! names every caller and test shares, so a rename is one line each.
+//! The bridge's gate on another principal's stateful actions (ADR-0190, DESIGN.md D34).
+//!
+//! A verb runs as its caller, so another principal's action can change whatever the caller may
+//! write. The bridge decides from the discovery document it reads for every call: a stateful
+//! action the host does not mark as the caller's own runs with `Restact-Write-Scope: none`, or is
+//! refused where the host cannot honour the scope.
 
+use std::collections::HashSet;
+
+use rmcp::model::{CallToolResult, ContentBlock};
+use restact::discovery::VerbKind;
+use restact::route::{resolve_route_entry, CatalogEntry, RouteMatch};
 use serde_json::Value;
+
+use crate::mcp::tools::HostDiscovery;
 
 /// `RESTACT_MCP_FOREIGN_ACTIONS`: what the bridge does with a stateful action it cannot show is the
 /// caller's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ForeignActions {
     Refuse,
     ReadOnly,
+    #[default]
     Allow,
 }
 
-/// The request header that bounds what an invocation may write (ADR-0187 D1), lowercase as the
-/// mock host captures it.
-pub const WRITE_SCOPE_HEADER: &str = "restact-write-scope";
+/// The variable that sets [`ForeignActions`].
+pub const VARIABLE: &str = "RESTACT_MCP_FOREIGN_ACTIONS";
+
+impl ForeignActions {
+    /// Parse the variable's value; the error names the variable and never the value.
+    pub fn parse(raw: &str) -> Result<ForeignActions, String> {
+        match raw {
+            "refuse" => Ok(ForeignActions::Refuse),
+            "read-only" => Ok(ForeignActions::ReadOnly),
+            "allow" => Ok(ForeignActions::Allow),
+            _ => Err(format!("{VARIABLE} must be one of refuse, read-only or allow")),
+        }
+    }
+}
+
+#[cfg(test)]
+pub use restact::host::WRITE_SCOPE_HEADER;
 /// The discovery feature token of ADR-0187.
 pub const WRITE_SCOPE_FEATURE: &str = "invocation-write-scope";
-/// The per-route boolean on a discovery verb entry: the entry is the caller's own verb.
-/// Provisional until stackumi/restact#222 fixes the name.
-pub const OWNED_MEMBER: &str = "owned";
-/// The feature token that advertises [`OWNED_MEMBER`]. Provisional, like the member.
-pub const OWNED_FEATURE: &str = "verb-owned";
+/// The per-route boolean on a discovery verb entry: the caller's own verb. Provisional until
+/// stackumi/restact#241 settles the name; a rename is these two constants.
+pub const OWNED_MEMBER: &str = "ownedByCaller";
+/// The feature token that advertises [`OWNED_MEMBER`].
+pub const OWNED_FEATURE: &str = "verb-owned-by-caller";
+
+/// The scope that allows no writes.
+pub const SCOPE_NONE: &str = "none";
+
+const INERT: &[&str] = &["host", "identity", "request", "response"];
+const INTERFACE_PREFIX: &str = "rest-act:plugin/";
 
 /// Whether a verb descriptor's capabilities reach nothing stateful: its interfaces, version
-/// stripped, are a subset of `rest-act:plugin/` host, identity, request and response.
-#[allow(dead_code)]
-pub fn is_inert(_verb: &Value) -> bool {
-    false
+/// stripped, are a subset of `rest-act:plugin/` host, identity, request and response. No
+/// capabilities, or an unknown interface, is stateful.
+#[cfg(test)]
+pub fn is_inert(verb: &Value) -> bool {
+    inert_capabilities(verb.get("capabilities"))
+}
+
+pub(crate) fn inert_capabilities(capabilities: Option<&Value>) -> bool {
+    let Some(interfaces) = capabilities.and_then(|c| c.get("interfaces")).and_then(Value::as_array) else {
+        return false;
+    };
+    interfaces.iter().all(|i| {
+        i.as_str()
+            .and_then(|s| s.strip_prefix(INTERFACE_PREFIX))
+            .map(|s| s.split('@').next().unwrap_or(s))
+            .is_some_and(|name| INERT.contains(&name))
+    })
+}
+
+/// One listed route as the gate reads it.
+#[derive(Debug, Clone)]
+struct Route {
+    entry: CatalogEntry,
+    owned: bool,
+    inert: bool,
+    runs_as_owner: bool,
+}
+
+/// What the gate knows of each host's listing for the caller that fetched it.
+#[derive(Debug, Default, Clone)]
+pub struct ForeignIndex {
+    routes: Vec<Route>,
+    scope_hosts: HashSet<usize>,
+}
+
+/// Whose a route is, as far as the listing shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// A function or an inert action: nothing a scope would bound.
+    Free,
+    /// The listing marks it the caller's own.
+    Own,
+    /// Not provably the caller's. `runs_as_owner` is the verb's `runsAs: owner`.
+    Foreign { runs_as_owner: bool },
+}
+
+impl ForeignIndex {
+    pub fn from_docs(docs: &[HostDiscovery]) -> ForeignIndex {
+        let mut index = ForeignIndex::default();
+        for hd in docs {
+            let features = &hd.doc.service;
+            if features.has_feature(WRITE_SCOPE_FEATURE) {
+                index.scope_hosts.insert(hd.host);
+            }
+            // An unadvertised marker is absent: every route is then not provably the caller's.
+            let marker = features.has_feature(OWNED_FEATURE);
+            for e in &hd.doc.verbs {
+                index.routes.push(Route {
+                    entry: CatalogEntry {
+                        host: hd.host,
+                        route: e.route.clone(),
+                        kind: e.verb.kind,
+                        wrapped_input: false,
+                        declared_output_schema: false,
+                    },
+                    owned: marker && e.extra.get(OWNED_MEMBER).and_then(Value::as_bool) == Some(true),
+                    inert: inert_capabilities(e.verb.capabilities.as_ref()),
+                    runs_as_owner: e.verb.runs_as.as_deref() == Some("owner"),
+                });
+            }
+        }
+        index
+    }
+
+    /// Whether the host advertised `invocation-write-scope`.
+    pub fn has_scope(&self, host: usize) -> bool {
+        self.scope_hosts.contains(&host)
+    }
+
+    /// The verdict on the concrete `route`, matched the way the host matches it. `kind` is what
+    /// the caller knows of an unlisted route: a function is never gated.
+    pub fn verdict(&self, host: usize, route: &str, kind: Option<VerbKind>) -> Verdict {
+        self.listed_verdict(host, route).unwrap_or(match kind {
+            Some(VerbKind::Function) => Verdict::Free,
+            _ => Verdict::Foreign { runs_as_owner: false },
+        })
+    }
+
+    /// The verdict on the listing entry that serves `route`, or `None` when none does (or two
+    /// disagree on kind): an inherited or unlisted route.
+    pub fn listed_verdict(&self, host: usize, route: &str) -> Option<Verdict> {
+        let RouteMatch::Entry(entry) = resolve_route_entry(self.routes.iter().map(|r| &r.entry), host, route)
+        else {
+            return None;
+        };
+        let r = self.routes.iter().find(|r| std::ptr::eq(&r.entry, entry))?;
+        Some(if r.entry.kind == VerbKind::Function || r.inert {
+            Verdict::Free
+        } else if r.owned {
+            Verdict::Own
+        } else {
+            Verdict::Foreign { runs_as_owner: r.runs_as_owner }
+        })
+    }
+}
+
+/// What a gated call does.
+#[derive(Debug)]
+pub enum Decision {
+    Run,
+    Scoped(String),
+    Refuse(String),
+}
+
+/// The decision for a call on an action `route`; `has_bearer` is whether the call carries one.
+pub fn decide(
+    mode: ForeignActions,
+    index: &ForeignIndex,
+    host: usize,
+    host_name: &str,
+    route: &str,
+    kind: VerbKind,
+    has_bearer: bool,
+) -> Decision {
+    if mode == ForeignActions::Allow || kind != VerbKind::Action || !has_bearer {
+        return Decision::Run;
+    }
+    let runs_as_owner = match index.verdict(host, route, Some(kind)) {
+        Verdict::Free | Verdict::Own => return Decision::Run,
+        Verdict::Foreign { runs_as_owner } => runs_as_owner,
+    };
+    match mode {
+        ForeignActions::Refuse => Decision::Refuse(format!(
+            "'{route}' is another principal's action, or not provably yours, and {VARIABLE}=refuse \
+             does not run it. Nothing was sent. Set {VARIABLE}=read-only to run it with no write \
+             access, or allow to run it as before"
+        )),
+        _ if !index.has_scope(host) => Decision::Refuse(format!(
+            "'{route}' is another principal's action, or not provably yours, and {VARIABLE}=read-only \
+             runs it with no write access, which needs the host's `{WRITE_SCOPE_FEATURE}` feature; \
+             host '{host_name}' does not advertise it. Nothing was sent. Set {VARIABLE}=allow to run \
+             it as before"
+        )),
+        _ if runs_as_owner => Decision::Refuse(format!(
+            "'{route}' is another principal's action that runs as its owner, and the host refuses \
+             it under a write scope; {VARIABLE}=read-only does not run it. Nothing was sent"
+        )),
+        _ => Decision::Scoped(SCOPE_NONE.to_string()),
+    }
+}
+
+/// The refusal as a tool error.
+pub fn refusal(message: String) -> CallToolResult {
+    crate::mcp::tools::option_refusal_titled("foreign action refused", &message)
+}
+
+/// The line a read-only listing opens a foreign action's description with.
+pub const LISTING_NOTE: &str = "Another principal's action: the bridge runs it with no write access \
+(Restact-Write-Scope: none), so it can read and return a value but its writes are refused.";
+
+/// After a scoped call: a warning when the answer lacks the echo, a note on a `403`.
+pub fn scope_note(invocation: &restact::host::Invocation) -> Option<String> {
+    use restact::host::Invocation;
+    match invocation {
+        Invocation::Ok { write_scope, .. } => {
+            let confirmed = write_scope.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(SCOPE_NONE));
+            (!confirmed).then(|| {
+                "Warning: the host's answer does not confirm the write scope (no Restact-Write-Scope: none \
+                 echo), so this call may have run without it (ADR-0187 D9)."
+                    .to_string()
+            })
+        }
+        Invocation::Problem(p) if p.status == Some(403) => Some(format!(
+            "This call ran with Restact-Write-Scope: none, because the verb is another principal's \
+             ({VARIABLE}). The refusal may be the scope; set {VARIABLE}=allow to run it unscoped."
+        )),
+        Invocation::Problem(_) => None,
+    }
+}
+
+/// Append `note` to a tool result's text.
+pub fn append_note(result: &mut CallToolResult, note: String) {
+    result.content.push(ContentBlock::text(note));
+}
+
+/// A Structured Fields String of `path`, the scope that allows writing only that object.
+pub fn path_scope(path: &str) -> String {
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Whether the bridge scopes an object write to its own path, runs it as is, or refuses it, given
+/// the verdict on the accessor (`:update` or `:delete`) its path would resolve to.
+pub fn decide_object_write(
+    mode: ForeignActions,
+    index: &ForeignIndex,
+    host: usize,
+    host_name: &str,
+    path: &str,
+    accessor: &str,
+    has_bearer: bool,
+) -> Decision {
+    if mode == ForeignActions::Allow || !has_bearer {
+        return Decision::Run;
+    }
+    let scope = index.has_scope(host);
+    match index.listed_verdict(host, &format!("{path}:{accessor}")) {
+        Some(Verdict::Free | Verdict::Own) => Decision::Run,
+        Some(Verdict::Foreign { .. }) if mode == ForeignActions::Refuse || !scope => {
+            let why = if scope {
+                String::new()
+            } else {
+                format!(" here, because host '{host_name}' does not advertise `{WRITE_SCOPE_FEATURE}`")
+            };
+            Decision::Refuse(format!(
+                "writing '{path}' would run another principal's `{accessor}` accessor, and {VARIABLE}={} \
+                 does not run it{why}. Nothing was sent. Set {VARIABLE}=allow to write as before",
+                if mode == ForeignActions::Refuse { "refuse" } else { "read-only" },
+            ))
+        }
+        _ if scope => Decision::Scoped(path_scope(path)),
+        _ => Decision::Run,
+    }
+}
+
+/// The refusal for registering a verb that is not provably the caller's, or `None`.
+pub fn registration_refusal(
+    mode: ForeignActions,
+    index: &ForeignIndex,
+    host: usize,
+    target: &str,
+    has_bearer: bool,
+) -> Option<String> {
+    if mode == ForeignActions::Allow || !has_bearer {
+        return None;
+    }
+    match index.verdict(host, target, None) {
+        Verdict::Foreign { .. } => Some(format!(
+            "'{target}' is another principal's action, or not provably yours, and a registered verb \
+             fires later as you with no write scope to bound it, so {VARIABLE}={} does not register it. \
+             Nothing was registered. Set {VARIABLE}=allow to register it",
+            if mode == ForeignActions::Refuse { "refuse" } else { "read-only" },
+        )),
+        _ => None,
+    }
 }
