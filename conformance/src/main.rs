@@ -9042,7 +9042,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                         rb["sourceSha256"] = s.clone();
                         rb["sourceMediaType"] = e["sourceMediaType"].clone();
                     }
-                    // The owner is the grant's subject here, so her own rollback is her "keep this" and re-stamps nothing
+                    // Under a coupled mode the owner is the grant's subject, so her own rollback is her "keep this" and re-stamps nothing
                     // (ADR-0109 D6 c); the stamp is measured on the delegate's rollback while the grant lives.
                     let hj = [("authorization", if coupled { dt.as_str() } else { ah }), ("content-type", "application/json")];
                     status(
