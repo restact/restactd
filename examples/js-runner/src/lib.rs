@@ -3153,6 +3153,52 @@ mod builtin_abort_tests {
         }
     }
 
+    /// The record the parse keeps for the reviver is freed in chunks that poll, so a cut off in that free, after the walk
+    /// has finished, leaves the parse result, the record and the revived value freed too. The sweep starts at the cap the
+    /// plain parse fits under.
+    #[test]
+    fn an_aborted_json_parse_record_free_frees_what_it_holds() {
+        const RV: &str = "var rv = function (k, v) { return typeof v === 'object' && !Array.isArray(v) ? {} : v; };";
+        a_walk_cut_off_at_every_tick_leaves_nothing_behind(
+            &format!("{RV} var t = '[' + '{{}},'.repeat(9999) + '{{}}]';"),
+            "JSON.parse(t)",
+            "JSON.parse(t, rv)",
+            "reviver replacing objects",
+            60,
+        );
+    }
+
+    /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent, and must round the
+    /// way `Number` does, including at an exact halfway point and when a lone digit far beyond the kept ones decides it.
+    #[test]
+    fn json_parse_of_long_numbers_matches_number() {
+        expect_ok_at(
+            "long numbers",
+            "function invoke(i){ \
+               var seed = 12345; function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; } \
+               function digits(n) { var s = ''; for (var k = 0; k < n; k++) s += rnd(10); return s; } \
+               function check(t, want) { var a = JSON.parse(t), b = arguments.length > 1 ? want : Number(t); if (!Object.is(a, b)) throw new Error(t.length + ' chars: ' + a + ' vs ' + b + ' for ' + t.slice(0, 40)); } \
+               for (var c = 0; c < 24; c++) { \
+                 var sign = rnd(3) === 0 ? '-' : '', n = 1030 + rnd(500), t; \
+                 switch (c % 4) { \
+                   case 0: t = sign + (1 + rnd(9)) + digits(n) + 'e-' + (n - 5 + rnd(10)); break; \
+                   case 1: t = sign + '0.' + '0'.repeat(rnd(300)) + (1 + rnd(9)) + digits(n); break; \
+                   case 2: t = sign + (1 + rnd(9)) + '.' + digits(n) + 'E' + (rnd(2) ? '+' : '-') + rnd(200); break; \
+                   default: t = sign + '0.' + digits(n) + 'e' + (rnd(2) ? '+' : '-') + rnd(300); \
+                 } \
+                 check(t); \
+               } \
+               var half = '9007199254740993' + '0'.repeat(1100); \
+               check(half + 'e-1100', 9007199254740992); check(half + '1e-1101', 9007199254740994); \
+               check('-' + half + 'e-1100', -9007199254740992); check('-' + half + '1e-1101', -9007199254740994); \
+               check('0.' + '0'.repeat(1500), 0); check('-0.' + '0'.repeat(1500), -0); check('0.' + '0'.repeat(1100) + '1', 0); \
+               check('1' + '0'.repeat(1500) + 'e-1500', 1); check('1' + '0'.repeat(1500) + 'e-1501', 0.1); check('1e' + '0'.repeat(1500) + '5', 100000); \
+               check('1.5e-' + '0'.repeat(1500) + '400', 0); check('1' + '0'.repeat(400) + 'e-999999999999999', 0); \
+               return 'done'; }",
+            100,
+        );
+    }
+
     /// Each localized string is a fresh flat copy of 40,000 characters (a slice shares its source and a repeat spends the
     /// cut on its own copy), so the append that is cut off is the last holder of it and a leak is over the harness's margin.
     #[test]
@@ -3195,6 +3241,12 @@ mod builtin_abort_tests {
         an_aborted_json_parse_of_a_long_escaped_literal_frees_what_it_holds => "var s = '\\\\n'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
         an_aborted_json_parse_of_a_long_wide_literal_frees_what_it_holds => "var s = String.fromCharCode(256); while (s.length < (1 << 17)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
         an_aborted_json_parse_of_a_long_latin1_literal_frees_what_it_holds => "var s = String.fromCharCode(233); while (s.length < (1 << 17)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_long_whitespace_frees_what_it_holds => "var s = ' '; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + '1]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_long_newlines_frees_what_it_holds => "var s = '\\n'; while (s.length < (1 << 19)) s = s + s; var t = '{\"a\":[' + s + '1]}'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_number_frees_what_it_holds => "var s = '7'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + ']'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_fraction_frees_what_it_holds => "var s = '7'; while (s.length < (1 << 19)) s = s + s; var t = '[1.' + s + 'e5]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_identifier_frees_what_it_holds => "var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + ']'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_error_scan_frees_what_it_holds => "var s = '\\n'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + '-]'; t.charCodeAt(0);", "JSON.parse(t)";
         an_aborted_typedarray_slice_into_another_type_frees_what_it_holds => "var u = new Uint8Array(1 << 20); u[0] = 1; u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } };", "u.slice()";
     }
 

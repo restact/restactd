@@ -8982,7 +8982,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_WIDE_CHARS_SHIFT   3 /* characters widened one at a time: 8 per unit */
 #define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
 #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
-#define JS_POLL_JSON_STRING_CHUNK 4096 /* bytes of one string literal between polls: the literal is one token, so no value boundary falls inside it */
+#define JS_POLL_JSON_STRING_CHUNK 4096 /* bytes of one JSON token between polls (a string literal, a run of white space, digits or name characters, or the scan for an error's line): no value boundary falls inside one */
 #define JS_POLL_CONVERT_UNITS      16 /* making the string of a number (about 4k fuel for a double) */
 #define JS_POLL_CONVERT_EXP_SHIFT   2 /* a double's string costs one more unit per 4 binary exponents from 0 */
 #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
@@ -9054,6 +9054,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_ROPE_TEXT_UNITS   64 /* a rope text of this many units of characters is charged before it is flattened */
 #define JS_POLL_FUEL_PROXY_DESC  5000 /* a Proxy's getOwnPropertyDescriptor trap called for a name, with its descriptor read and freed (about 5,200 fuel) */
 #define JS_POLL_FUEL_REVIVE      5000 /* a value the JSON.parse reviver walk visits: its property read, context object, name string and call, beside the reviver's own work (4,700 to 5,400 fuel measured) */
+#define JS_POLL_FUEL_COPY_PROP    1100 /* a property spread, rest or Object.assign copies: its read and its write on the target (1,000 to 1,200 fuel measured) */
+#define JS_POLL_FUEL_COPY_PROP_PROXY 4300 /* the same from a Proxy, beside its descriptor trap's: the get through the proxy and its checks (9,200 fuel a name in all) */
+#define JS_POLL_FUEL_DESC_OBJECT  7800 /* a descriptor Object.getOwnPropertyDescriptors builds and defines: the object and its four properties */
+#define JS_POLL_FUEL_DESC_OBJECT_PROXY 9000 /* the same for a Proxy, beside its descriptor trap's: the checks of the trap's answer (14,200 fuel a name in all) */
+#define JS_POLL_FUEL_SEAL_PROP     600 /* a property Object.freeze or Object.seal redefines, with the flag read of freeze (560 measured) */
+#define JS_POLL_FUEL_SEAL_PROP_PROXY 2600 /* the same on a Proxy, beside its descriptor trap's: the checks of the trap's answer (8,100 fuel a name in all) */
+#define JS_POLL_FUEL_SEALED_PROP   300 /* a property Object.isSealed or Object.isFrozen tests (260 measured) */
+#define JS_POLL_FUEL_SEALED_PROP_PROXY 2300 /* the same on a Proxy, beside its descriptor trap's (7,500 fuel a name in all) */
+#define JS_POLL_FUEL_PARSE_RECORD 1100 /* a parse record the reviver walk frees: its table and atoms, and the value a replacing reviver left only it holding (290 to 1,080 fuel measured) */
 #define JS_POLL_FUEL_TEXT_SCAN     16 /* a character of a JSON text counted for non-ASCII bytes (about 16 fuel) */
 #define JS_POLL_FUEL_TEXT_COPY     48 /* and, when one is not ASCII, copied into the UTF-8 buffer (about 46 fuel) */
 #define JS_POLL_FUEL_TEXT_WIDE     60 /* a 16-bit character converted to UTF-8 (about 57 fuel) */
@@ -18344,6 +18353,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
     int ret, gpn_flags;
     int desc_flags;
     bool is_enumerable;
+    int64_t copy_fuel;
 
     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT)
         return 0;
@@ -18352,6 +18362,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         pexcl = JS_VALUE_GET_OBJ(excluded);
 
     p = JS_VALUE_GET_OBJ(source);
+    copy_fuel = p->class_id == JS_CLASS_PROXY ? JS_POLL_FUEL_COPY_PROP_PROXY : JS_POLL_FUEL_COPY_PROP;
 
     gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
     if (p->is_exotic) {
@@ -18367,6 +18378,10 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         return -1;
 
     for (i = 0; i < tab_atom_count; i++) {
+        /* an object, or a proxy's ownKeys, hands back as many names as it likes */
+        if (i != 0 && (i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * copy_fuel))
+            goto exception;
         if (pexcl) {
             ret = JS_GetOwnPropertyInternal(ctx, NULL, pexcl, tab_atom[i].atom);
             if (ret) {
@@ -18379,6 +18394,9 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
             /* test if the property is enumerable */
             ret = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, tab_atom[i].atom);
             if (ret < 0)
+                goto exception;
+            /* a Proxy's trap call is script and costs about 5k fuel; the other exotics read a flag */
+            if (unlikely(js_poll_proxy_desc(ctx, p)))
                 goto exception;
             if (!ret)
                 continue;
@@ -18397,6 +18415,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         if (ret < 0)
             goto exception;
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(tab_atom_count) * copy_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
     js_free_prop_enum(ctx, tab_atom, tab_atom_count);
     return 0;
  exception:
@@ -24471,10 +24490,17 @@ static __exception int next_token(JSParseState *s)
 
 static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
 {
-    const uint8_t *p, *line_start;
+    const uint8_t *p, *line_start, *poll_at;
     int position = curp - s->buf_start;
     int line = 1;
+    poll_at = s->buf_start + JS_POLL_JSON_STRING_CHUNK;
     for (line_start = p = s->buf_start; p < curp; p++) {
+        /* the scan is linear in the text and runs before the error is raised; a stop is the error */
+        if (unlikely(p >= poll_at)) {
+            if (js_poll_interrupts_n(s->ctx, JS_POLL_JSON_STRING_CHUNK / JS_POLL_JSON_BYTES_PER_UNIT))
+                return -1;
+            poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+        }
         /* column count does not account for TABs nor wide characters */
         if (*p == '\r' || *p == '\n') {
             p += 1 + (p[0] == '\r' && p[1] == '\n');
@@ -24487,6 +24513,110 @@ static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *ms
 }
 
 static no_inline int json_poll(JSParseState *s);
+
+/* A token of the text can be arbitrarily long (a run of white space, digits or name characters) and holds no value boundary
+   to poll at, so its loops compare against the mark the values lower. */
+static inline int json_lex_poll(JSParseState *s, const uint8_t *p)
+{
+    if (likely((uintptr_t)p < s->json_poll_at))
+        return 0;
+    s->buf_ptr = p;
+    return json_poll(s);
+}
+
+/* A number token longer than this is compacted before strtod, whose time grows with the digits it reads. */
+#define JS_POLL_JSON_NUMBER_LONG 1024
+/* The significant digits the compacted number keeps: past 768 only whether a later digit is nonzero can change the rounding,
+   and that is kept as one more digit. */
+#define JS_POLL_JSON_NUMBER_DIGITS 800
+
+/* The value of the long number token [p, end), whose integer digits end at int_end, from at most JS_POLL_JSON_NUMBER_DIGITS + 1
+   significant digits and a decimal exponent, with a poll after every chunk of the token. Nonzero means the handler stopped it. */
+static no_inline int json_long_number(JSParseState *s, const uint8_t *p, const uint8_t *int_end,
+                                      const uint8_t *end, double *pd)
+{
+    char digits[JS_POLL_JSON_NUMBER_DIGITS + 2], out[JS_POLL_JSON_NUMBER_DIGITS + 32];
+    const uint8_t *poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+    int64_t first_exp = 0, exp_val = 0, e, frac_zeros = 0;
+    int n = 0, neg = 0, started = 0, in_frac = 0, sticky = 0, exp_neg = 0;
+    int c;
+
+    if (*p == '-') {
+        neg = 1;
+        p++;
+    }
+    for (; p < end; p++) {
+        c = *p;
+        if (unlikely(p >= poll_at)) {
+            if (js_poll_interrupts_n(s->ctx, JS_POLL_JSON_STRING_CHUNK / JS_POLL_JSON_BYTES_PER_UNIT))
+                return -1;
+            poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+        }
+        if (c == 'e' || c == 'E')
+            break;
+        if (c == '.') {
+            in_frac = 1;
+            continue;
+        }
+        if (!started) {
+            if (c == '0') {
+                frac_zeros += in_frac;
+                continue;
+            }
+            started = 1;
+            first_exp = in_frac ? -(frac_zeros + 1) : (int_end - p) - 1;
+        }
+        if (n < JS_POLL_JSON_NUMBER_DIGITS)
+            digits[n++] = c;
+        else if (c != '0')
+            sticky = 1;
+    }
+    if (p < end) {
+        p++;
+        if (*p == '-' || *p == '+')
+            exp_neg = *p++ == '-';
+        for (; p < end; p++) {
+            if (unlikely(p >= poll_at)) {
+                if (js_poll_interrupts_n(s->ctx, JS_POLL_JSON_STRING_CHUNK / JS_POLL_JSON_BYTES_PER_UNIT))
+                    return -1;
+                poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+            }
+            if (exp_val < ((int64_t)1 << 40))
+                exp_val = exp_val * 10 + (*p - '0');
+        }
+    }
+    if (!started) {
+        *pd = neg ? -0.0 : 0.0;
+        return 0;
+    }
+    if (sticky)
+        digits[n++] = '1';
+    e = first_exp - (n - 1) + (exp_neg ? -exp_val : exp_val);
+    if (e > 999999999)
+        e = 999999999;
+    else if (e < -999999999)
+        e = -999999999;
+    digits[n] = '\0';
+    snprintf(out, sizeof(out), "%s%se%d", neg ? "-" : "", digits, (int)e);
+    *pd = strtod(out, NULL);
+    return 0;
+}
+
+/* Skips the digits at *pp, polling inside the run; nonzero means the handler stopped it. */
+static int json_skip_digits(JSParseState *s, const uint8_t **pp)
+{
+    const uint8_t *p = *pp;
+    int ret = 0;
+    while (is_digit(*p)) {
+        p++;
+        if (json_lex_poll(s, p)) {
+            ret = -1;
+            break;
+        }
+    }
+    *pp = p;
+    return ret;
+}
 
 static int json_parse_string(JSParseState *s, const uint8_t **pp)
 {
@@ -24592,6 +24722,7 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
 {
     const uint8_t *p = *pp;
     const uint8_t *p_start = p;
+    const uint8_t *int_end;
 
     if (*p == '+' || *p == '-')
         p++;
@@ -24602,15 +24733,16 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
     if (p[0] == '0' && is_digit(p[1]))
         return json_parse_error(s, p, "Unexpected number");
 
-    while (is_digit(*p))
-        p++;
+    if (json_skip_digits(s, &p))
+        return -1;
+    int_end = p;
 
     if (*p == '.') {
         p++;
         if (!is_digit(*p))
             return json_parse_error(s, p, "Unterminated fractional number");
-        while (is_digit(*p))
-            p++;
+        if (json_skip_digits(s, &p))
+            return -1;
     }
     if (*p == 'e' || *p == 'E') {
         p++;
@@ -24618,11 +24750,18 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
             p++;
         if (!is_digit(*p))
             return json_parse_error(s, p, "Exponent part is missing a number");
-        while (is_digit(*p))
-            p++;
+        if (json_skip_digits(s, &p))
+            return -1;
+    }
+    if (p - p_start > JS_POLL_JSON_NUMBER_LONG) {
+        double d;
+        if (json_long_number(s, p_start, int_end, p, &d))
+            return -1;
+        s->token.u.num.val = js_float64(d);
+    } else {
+        s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
     }
     s->token.val = TOK_NUMBER;
-    s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
     *pp = p;
     return 0;
 }
@@ -24646,6 +24785,10 @@ static JSAtom json_parse_ident(JSParseState *s, const uint8_t **pp, int c)
             !((lre_id_continue_table_ascii[c >> 5] >> (c & 31)) & 1))
             break;
         p++;
+        if (json_lex_poll(s, p)) {
+            atom = JS_ATOM_NULL;
+            goto done;
+        }
         if (unlikely(ident_pos >= ident_size - UTF8_CHAR_LEN_MAX)) {
             if (ident_realloc(s->ctx, &buf, &ident_size, ident_buf)) {
                 atom = JS_ATOM_NULL;
@@ -24653,8 +24796,9 @@ static JSAtom json_parse_ident(JSParseState *s, const uint8_t **pp, int c)
             }
         }
     }
-    /* buf contains pure ASCII */
-    atom = JS_NewAtomLen(s->ctx, buf, ident_pos);
+    /* buf contains pure ASCII. Only true, false and null are valid, so a longer name takes no atom of its own (its hash
+       and copy would run over the whole name) and is the same error under any spelling. */
+    atom = ident_pos <= 5 ? JS_NewAtomLen(s->ctx, buf, ident_pos) : JS_ATOM_empty_string;
  done:
     if (unlikely(buf != ident_buf))
         js_free(s->ctx, buf);
@@ -24709,6 +24853,8 @@ static __exception int json_next_token(JSParseState *s)
         s->eol = p++;
         s->line_start = p;
         s->mark = p;
+        if (json_lex_poll(s, p))
+            goto fail;
         goto redo;
     case '\f':
     case '\v':
@@ -24718,6 +24864,8 @@ static __exception int json_next_token(JSParseState *s)
     case '\t':
         p++;
         s->mark = p;
+        if (json_lex_poll(s, p))
+            goto fail;
         goto redo;
     case '/':
         /* JSON does not accept comments */
@@ -42442,6 +42590,7 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
     JSObject *p;
     JSPropertyEnum *props;
     uint32_t len, i;
+    int64_t desc_fuel;
 
     r = JS_UNDEFINED;
     obj = JS_ToObject(ctx, argv[0]);
@@ -42449,6 +42598,7 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
         return JS_EXCEPTION;
 
     p = JS_VALUE_GET_OBJ(obj);
+    desc_fuel = p->class_id == JS_CLASS_PROXY ? JS_POLL_FUEL_DESC_OBJECT_PROXY : JS_POLL_FUEL_DESC_OBJECT;
     if (JS_GetOwnPropertyNamesInternal(ctx, &props, &len, p,
                                JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK))
         goto exception;
@@ -42459,6 +42609,12 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
         JSValue atomValue, desc;
         JSValueConst args[2];
 
+        /* a Proxy's trap call is script and costs about 5k fuel, beside the descriptor it builds */
+        if (i != 0 && (i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * desc_fuel))
+            goto exception;
+        if (unlikely(js_poll_proxy_desc(ctx, p)))
+            goto exception;
         atomValue = JS_AtomToValue(ctx, props[i].atom);
         if (JS_IsException(atomValue))
             goto exception;
@@ -42474,6 +42630,7 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
                 goto exception;
         }
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * desc_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
     js_free_prop_enum(ctx, props, len);
     JS_FreeValue(ctx, obj);
     return r;
@@ -42902,11 +43059,13 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
     JSPropertyEnum *props;
     uint32_t len, i;
     int flags, desc_flags, res;
+    int64_t seal_fuel;
 
     if (!JS_IsObject(obj))
         return js_dup(obj);
 
     p = JS_VALUE_GET_OBJ(obj);
+    seal_fuel = p->class_id == JS_CLASS_PROXY ? JS_POLL_FUEL_SEAL_PROP_PROXY : JS_POLL_FUEL_SEAL_PROP;
     if (p->class_id == JS_CLASS_MODULE_NS) {
         return JS_ThrowTypeError(ctx, "cannot %s module namespace",
                                  freeze_flag ? "freeze" : "seal");
@@ -42934,10 +43093,15 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
         int prop_flags;
         JSAtom prop = props[i].atom;
 
+        if (i != 0 && (i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * seal_fuel))
+            goto exception;
         desc_flags = JS_PROP_THROW | JS_PROP_HAS_CONFIGURABLE;
         if (freeze_flag) {
             res = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, p, prop);
             if (res < 0)
+                goto exception;
+            if (unlikely(js_poll_proxy_desc(ctx, p)))
                 goto exception;
             if (res) {
                 if (prop_flags & JS_PROP_WRITABLE)
@@ -42948,6 +43112,7 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
                               JS_UNDEFINED, JS_UNDEFINED, desc_flags) < 0)
             goto exception;
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * seal_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
     js_free_prop_enum(ctx, props, len);
     return js_dup(obj);
 
@@ -42964,11 +43129,13 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
     JSPropertyEnum *props;
     uint32_t len, i;
     int flags, res;
+    int64_t sealed_fuel;
 
     if (!JS_IsObject(obj))
         return JS_TRUE;
 
     p = JS_VALUE_GET_OBJ(obj);
+    sealed_fuel = p->class_id == JS_CLASS_PROXY ? JS_POLL_FUEL_SEALED_PROP_PROXY : JS_POLL_FUEL_SEALED_PROP;
     flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;
     if (JS_GetOwnPropertyNamesInternal(ctx, &props, &len, p, flags))
         return JS_EXCEPTION;
@@ -42977,8 +43144,13 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
         int prop_flags;
         JSAtom prop = props[i].atom;
 
+        if (i != 0 && (i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * sealed_fuel))
+            goto exception;
         res = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, p, prop);
         if (res < 0)
+            goto exception;
+        if (unlikely(js_poll_proxy_desc(ctx, p)))
             goto exception;
         if (res) {
             if ((prop_flags & JS_PROP_CONFIGURABLE)
@@ -42988,6 +43160,7 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
             }
         }
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * sealed_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
     res = JS_IsExtensible(ctx, obj);
     if (res < 0)
         return JS_EXCEPTION;
@@ -52958,7 +53131,12 @@ static JSONParseRecord *json_parse_record_find(JSONParseRecord *pr, JSAtom key)
     return NULL;
 }
 
-static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
+typedef struct {
+    uint32_t count; /* records freed so far */
+    int stopped;
+} JSONParseRecordFree;
+
+static void json_free_parse_record_walk(JSContext *ctx, JSONParseRecord *pr, JSONParseRecordFree *fs)
 {
     int i;
     if (!pr)
@@ -52966,13 +53144,13 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
     if (JS_IsObject(pr->value)) {
         if (js_is_array(ctx, pr->value)) {
             for(i = 0; i < pr->u.array.count; i++) {
-                json_free_parse_record(ctx, &pr->u.array.elements[i]);
+                json_free_parse_record_walk(ctx, &pr->u.array.elements[i], fs);
             }
             js_free(ctx, pr->u.array.elements);
         } else {
             for(i = 0; i < pr->u.obj.count; i++) {
                 JS_FreeAtom(ctx, pr->u.obj.entries[i].atom);
-                json_free_parse_record(ctx, &pr->u.obj.entries[i].parse_record);
+                json_free_parse_record_walk(ctx, &pr->u.obj.entries[i].parse_record, fs);
             }
             js_free(ctx, pr->u.obj.entries);
             js_free(ctx, pr->u.obj.hash_table);
@@ -52980,6 +53158,18 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
     }
     JS_FreeValue(ctx, pr->value);
     pr->value = JS_UNDEFINED; /* fail safe */
+    if (++fs->count % JS_POLL_GENERIC_CHUNK == 0 && !fs->stopped)
+        fs->stopped = js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_PARSE_RECORD) != 0;
+}
+
+/* Frees the records, polling after every chunk of them: the walk builds one per value. It always frees all of them;
+   nonzero means the handler stopped it and the rest was freed without a poll. 'pr' can be NULL. */
+static int json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
+{
+    JSONParseRecordFree fs = { 0, 0 };
+    json_free_parse_record_walk(ctx, pr, &fs);
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(fs.count) * JS_POLL_FUEL_PARSE_RECORD / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
+    return fs.stopped;
 }
 
 /* 'pr' can be NULL */
@@ -53187,8 +53377,9 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
         if (s->token.val == TOK_EOF) {
             js_parse_error(s, "Unexpected end of JSON input");
         } else {
+            /* the message holds 255 characters, so a longer token is not measured to its end */
             js_parse_error(s, "unexpected token: '%.*s'",
-                           (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
+                           s->buf_ptr - s->token.ptr > 256 ? 256 : (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
         }
         goto fail;
     }
@@ -53481,7 +53672,10 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
 
         obj = internalize_json_property(ctx, root, JS_ATOM_empty_string,
                                         reviver, str, pr);
-        json_free_parse_record(ctx, pr);
+        if (json_free_parse_record(ctx, pr) && !JS_IsException(obj)) {
+            JS_FreeValue(ctx, obj);
+            obj = JS_EXCEPTION;
+        }
         JS_FreeValue(ctx, root);
     } else {
         obj = JS_ParseJSON_internal(ctx, str, len, "<input>", NULL);
