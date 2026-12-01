@@ -322,6 +322,10 @@ pub(crate) async fn serve(
         }
     };
     let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    if let Some(msg) = policy::removed_binding_value(raw_binding.as_deref()) {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+        return Err(BootError::refused(msg));
+    }
     // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the
     // reown parse) decides the posture default; the resolver returns the mode AND
     // why, so the boot lines below key on the reason, never on the raw string.
@@ -598,9 +602,8 @@ pub(crate) async fn serve(
         if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" }
     );
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
-    // existing object is a no-op (`implicit`, the backward-compatible default),
-    // creates an empty caller-owned object (`auto-create`), or is refused
-    // (`strict`). Advertised in discovery; drives the deploy gate + DELETE cascade.
+    // existing object is a no-op (`implicit`) or is refused (`strict`).
+    // Advertised in discovery; drives the deploy gate + DELETE cascade.
     match binding_reason {
         policy::BindingReason::Explicit if object_binding == ObjectBinding::Implicit && auth_configured => {
             // Stderr via tracing (worker stdout is sacred; this block is server-only).
@@ -614,12 +617,12 @@ pub(crate) async fn serve(
             if binding_reason == policy::BindingReason::UnrecognizedAuthenticated {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using strict (the default for an authenticated host)"
+                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|strict); using strict (the default for an authenticated host)"
                 );
             } else {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using implicit"
+                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|strict); using implicit"
                 );
             }
         }

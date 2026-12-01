@@ -3729,27 +3729,26 @@ mod tests {
         let (store, exec) = setup_on(oc_store(&url, None));
         exec.object_put(&obj, &principal("alice"), [("k".to_string(), serde_json::json!("v"))].into_iter().collect(), None)
             .expect("seed on postgres");
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
-            // Control: healthy, a non-owner is refused 403 and the owner proceeds.
-            match object_binding_gate(binding, &*exec, &principal("bob"), &route, true) {
-                GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),
-                other => panic!("{binding:?} control: {other:?}"),
-            }
-            assert!(matches!(object_binding_gate(binding, &*exec, &principal("alice"), &route, true), GateDecision::Proceed));
-            store.fail_get_attrs(&obj);
-            let before = store.injected();
-            for who in ["bob", "alice"] {
-                match object_binding_gate(binding, &*exec, &principal(who), &route, true) {
-                    GateDecision::Reject { status, detail, .. } => {
-                        assert_eq!(status.as_u16(), 503, "{binding:?} {who}: {detail}");
-                        assert!(!detail.contains("injected"), "the store error text must not reach the client: {detail}");
-                    }
-                    other => panic!("{binding:?} {who}: a store read error must refuse 503, got {other:?}"),
-                }
-            }
-            assert!(store.injected() > before, "{binding:?}: the injected get_attrs fault never fired");
-            store.heal();
+        let binding = ObjectBinding::Strict;
+        // Control: healthy, a non-owner is refused 403 and the owner proceeds.
+        match object_binding_gate(binding, &*exec, &principal("bob"), &route, true) {
+            GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "control"),
+            other => panic!("control: {other:?}"),
         }
+        assert!(matches!(object_binding_gate(binding, &*exec, &principal("alice"), &route, true), GateDecision::Proceed));
+        store.fail_get_attrs(&obj);
+        let before = store.injected();
+        for who in ["bob", "alice"] {
+            match object_binding_gate(binding, &*exec, &principal(who), &route, true) {
+                GateDecision::Reject { status, detail, .. } => {
+                    assert_eq!(status.as_u16(), 503, "{who}: {detail}");
+                    assert!(!detail.contains("injected"), "the store error text must not reach the client: {detail}");
+                }
+                other => panic!("{who}: a store read error must refuse 503, got {other:?}"),
+            }
+        }
+        assert!(store.injected() > before, "the injected get_attrs fault never fired");
+        store.heal();
         let a = store.get_attrs(&obj).expect("healed read");
         assert_eq!(a.get("$owner").and_then(|v| v.as_str()), Some("alice"), "ownership intact, nothing re-created");
     }

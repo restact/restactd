@@ -11,6 +11,8 @@ summary: >-
 
 Amended by [ADR-0152](0152-residency-storage-quota.md): the per-owner tally gains a bytes dimension.
 
+Amended by [ADR-0189](0189-remove-auto-create-binding.md): a deploy never creates an object, so the "auto-create at deploy" creation site and D4's deploy case no longer apply.
+
 Accepted 2026-10-27. Driven by restact#391. The scope: an
 object count, one environment variable, checked when an object is created, shipped before the
 open-source release; the byte ledger (restact#183) comes after the release. The design decisions:

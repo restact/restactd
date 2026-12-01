@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0030 — Server-configurable object-binding modes
 
+Amended by [ADR-0189](0189-remove-auto-create-binding.md): the `auto-create` mode is removed, so the modes are `implicit` and `strict`, "coupled" means `strict`, and the first-deploy exemption and the `404` for an upload no longer apply.
+
 ## Context
 
 A verb and the object it binds to live in two **independent planes**. Deploying `zzz:yyy` indexes a
