@@ -30,9 +30,37 @@ const made = [];
 process.on('exit', () => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
 export const REGIONS = ['nestingfacts', 'nesting', 'pastbound', 'budget', 'budgetfacts'];
 
-/** `crash`: also add one point that trapped with no memory marker. `rerun`: the two runs disagree on a translation_cost point
+// The bulk-operation items, by leg: the run file each leg writes (native: bulk_ops; Node and workerd: <leg>-bulk) and the median
+// each item must come out at. A leg's run carries `{ name, time_ms, fuel_charged? }` per item; workerd cannot read fuel.
+export const PAIR = { compiler: 'a'.repeat(64), runner: 'b'.repeat(64) };
+export const BULK_ITEMS = ['fill_512mib', 'copy_512mib', 'grow_to_512mib', 'instantiate_512mib'];
+export const BULK_LEGS = ['native', 'node', 'workerd'];
+export const BULK_FILE = { native: 'bulk_ops', node: 'node-bulk', workerd: 'workerd-bulk' };
+export const BULK_MEDIAN_MS = { native: [32, 39, 65, 65], node: [90, 95, 130, 120], workerd: [70, 75, 140, 135] };
+export const BULK_FUEL = [536870917, 536805381, 8194, 0];
+// Three runs of one leg at these offsets from the median: the median is not the mean or the minimum, and no pair of
+// runs is over 2 ms apart, so the full assemble's disagreement rule leaves them alone.
+export const BULK_RUN_OFFSETS = [-2, 0, 0];
+
+/** Writes the bulk items of every leg into `runs/<run>/`, `offset` ms from each median. `omit` is a list of `leg/item`
+ *  left out; `pair` is the sha256 pair the run records. */
+export function writeBulkRun(cal, run, { offset = 0, omit = [], pair = PAIR, legs = BULK_LEGS } = {}) {
+  mkdirSync(join(cal, 'runs', run), { recursive: true });
+  for (const leg of legs) {
+    const data = BULK_ITEMS.filter((n) => !omit.includes(`${leg}/${n}`)).map((name) => {
+      const i = BULK_ITEMS.indexOf(name);
+      return { name, time_ms: BULK_MEDIAN_MS[leg][i] + offset, ...(leg !== 'workerd' && { fuel_charged: BULK_FUEL[i] }) };
+    });
+    const sha = leg === 'native' ? { pair } : { meta: { sha256: pair, ...(leg === 'node' && { node: 'v22', v8: '12.4.1', jco: '1.41.0' }) } };
+    writeFileSync(join(cal, 'runs', run, `${BULK_FILE[leg]}.json`), JSON.stringify({ item: BULK_FILE[leg], load1_start: 0, ...sha, data }));
+  }
+}
+
+/** `bulk`: also write the bulk-operation items of all three legs into run1, run2, run3 (every run joined) and w1 (offsets in
+ *  BULK_RUN_OFFSETS from each median; workerd's single run is at its median); `bulkOmit` leaves `leg/item` out of every run.
+ *  `crash`: also add one point that trapped with no memory marker. `rerun`: the two runs disagree on a translation_cost point
  *  (its data is an object that holds the point list) and a third run measures it. */
-export function build({ project = false, crash = false, workerd = false, rerun = false } = {}) {
+export function build({ project = false, crash = false, workerd = false, rerun = false, bulk = false, bulkOmit = [] } = {}) {
   const out = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'calibration-synthetic.'));
   made.push(out);
   const runner = join(out, 'examples/wasm-runner');
@@ -55,7 +83,7 @@ export function build({ project = false, crash = false, workerd = false, rerun =
   git('add', '-A');
   git('commit', '-q', '-m', 'inputs');
   const items = JSON.parse(readFileSync(join(here, 'fixtures/items.json'), 'utf8'));
-  const pair = { compiler: 'a'.repeat(64), runner: 'b'.repeat(64) };
+  const pair = PAIR;
   const projected = [];
   const proj = (item, p) => {
     if (!project || !VALIDATE.has(item) || !(p.peak_bytes > MAX)) return p;
@@ -95,12 +123,21 @@ export function build({ project = false, crash = false, workerd = false, rerun =
     const row = (name, mib, extra) => ({ name, linear_bytes: mib * MIB, linear_pages: mib * 16, linear_mib: mib, ...extra });
     writeFileSync(join(cal, 'runs', 'w1', 'workerd-validate.json'), JSON.stringify({ item: 'workerd-validate', load1_start: 0, meta: { sha256: pair }, data: [row('small', 50, { accepted: true }), row('stopped', 1023, { accepted: false, refused_at_maximum: true })] }));
   }
-  execFileSync('node', [join(cal, 'assemble.mjs'), ...(workerd ? ['--workerd', 'w1'] : []), ...(rerun ? ['--rerun', 'run3'] : [])], { cwd: cal, env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
+  if (bulk) {
+    mkdirSync(join(cal, 'runs', 'run3'), { recursive: true });
+    ['run1', 'run2', 'run3'].forEach((run, i) => writeBulkRun(cal, run, { offset: BULK_RUN_OFFSETS[i], omit: bulkOmit, legs: ['native', 'node'] }));
+    mkdirSync(join(cal, 'runs', 'w1'), { recursive: true });
+    writeBulkRun(cal, 'w1', { omit: bulkOmit, legs: ['workerd'] });
+  }
+  const withWorkerd = workerd || bulk;
+  const withRerun = rerun || bulk;
+  execFileSync('node', [join(cal, 'assemble.mjs'), ...(withWorkerd ? ['--workerd', 'w1'] : []), ...(withRerun ? ['--rerun', 'run3'] : [])], { cwd: cal, env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
   const results = JSON.parse(readFileSync(join(cal, 'results.json'), 'utf8'));
   const page = join(out, 'page.md');
-  writeFileSync(page, REGIONS.map((n) => `<!-- calibration:begin ${n} -->\n<!-- calibration:end ${n} -->\n`).join('\n'));
+  const regionNames = bulk ? [...REGIONS, 'bulk'] : REGIONS;
+  writeFileSync(page, regionNames.map((n) => `<!-- calibration:begin ${n} -->\n<!-- calibration:end ${n} -->\n`).join('\n'));
   execFileSync('node', [join(cal, 'render.mjs'), page], { cwd: cal, stdio: ['ignore', 'ignore', 'ignore'] });
   const text = readFileSync(page, 'utf8');
-  const regions = Object.fromEntries(REGIONS.map((n) => [n, text.match(new RegExp(`<!-- calibration:begin ${n} -->\\n([\\s\\S]*?)\\n<!-- calibration:end ${n} -->`))[1]]));
-  return { results, regions, projected: [...new Set(projected)], items };
+  const regions = Object.fromEntries(regionNames.map((n) => [n, text.match(new RegExp(`<!-- calibration:begin ${n} -->\\n([\\s\\S]*?)\\n<!-- calibration:end ${n} -->`))?.[1] ?? '']));
+  return { results, regions, projected: [...new Set(projected)], items, cal };
 }
