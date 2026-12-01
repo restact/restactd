@@ -41,7 +41,8 @@ pub(crate) fn bound(route_for_problem: &str, detail: &str) -> Response {
 }
 
 /// A surface refused under delegation outright (D7): SSE, embedder custom
-/// routes, the administrative routes, the grants API and the sub-token mint. `None` for a request that is not delegated.
+/// routes, the administrative routes, the grants API and the sub-token mint.
+/// `None` for a request that is not delegated.
 pub(crate) fn deny_surface(d: &Option<Delegation>, route_for_problem: &str) -> Option<Response> {
     d.as_ref().map(|_| {
         bound(

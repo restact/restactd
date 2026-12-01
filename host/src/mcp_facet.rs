@@ -685,9 +685,6 @@ impl RestactMcpServer {
         }
 
         let name = params.name.as_ref();
-        if tool_class(name).is_none() {
-            return Err(McpError::invalid_params(format!("unknown tool '{name}'"), None));
-        }
         // ADR-0100 D10: at least one exported LOG record must
         // exist in an MCP call's trace (previously none did — the facet
         // emitted no access line and no `restact.*` event fires inside a
@@ -701,19 +698,19 @@ impl RestactMcpServer {
         if ct.is_cancelled() {
             return Err(cancelled());
         }
-        match name {
-            INVOKE_VERB_TOOL => {
+        // A tool with no class, or an arm whose class differs from the tool's, is refused (ADR-0188 D9).
+        let unknown = || McpError::invalid_params(format!("unknown tool '{name}'"), None);
+        let Some(class) = tool_class(name) else { return Err(unknown()) };
+        match (class, name) {
+            (ToolClass::Invocation, INVOKE_VERB_TOOL) => {
                 let origin = request_origin(&headers);
                 // `ct` is not passed on: an invocation that has started runs to its own end.
                 self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, deadline).await
             }
-            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&headers), ct).await),
-            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
-            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, deleg.as_ref(), version.as_ref(), &request_origin(&headers), ct).await),
-            other => Err(McpError::invalid_params(
-                format!("unknown tool '{other}'"),
-                None,
-            )),
+            (ToolClass::Read, LIST_VERBS_TOOL) => Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&headers), ct).await),
+            (ToolClass::Read, LIST_OBJECTS_TOOL) => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
+            (ToolClass::Read, GET_OBJECT_TOOL) => Ok(self.get_object(args, &principal, deleg.as_ref(), version.as_ref(), &request_origin(&headers), ct).await),
+            _ => Err(unknown()),
         }
     }
 
