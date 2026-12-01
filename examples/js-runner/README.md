@@ -75,7 +75,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `9f50cf4a3cc053ca3ee137f789f4f4cf776e080f5d73ce606accd0a84d1dd1c9`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `c64a30b4c0a11b366b1cd74a082e948ec28a576004f20d9db441b58960349bb8`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -120,6 +120,18 @@ Runner sha256 `9f50cf4a3cc053ca3ee137f789f4f4cf776e080f5d73ce606accd0a84d1dd1c9`
 | prototype chain | #1676 | read a missing property through a chain of 100k objects | 5.5M | 991 us |
 | prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 2.5M | 452 us |
 | TypedArray sort tail | #1675 | Float64Array of 512 Ki, already sorted | 422.5M | 76.0 ms |
+| JSON.parse text | #1874 | text of 300 strings of 4,096 chars (1.2 Mi chars), the source converted to UTF-8 | 8.0M | 1.4 ms |
+| JSON.parse text | #1874 | text of 300 strings of 4,096 Latin-1 chars (1.2 Mi chars), two bytes each in UTF-8 | 8.0M | 1.4 ms |
+| JSON.parse text | #1874 | text of 300 strings of 4,096 wide chars (1.2 Mi chars) | 7.7M | 1.4 ms |
+| JSON.parse text | #1874 | one object of 200k integer-named properties (2.7 Mi chars), the result kept | 8.8M | 1.6 ms |
+| huge free | #1489 | drop the object JSON.parse returned for 200k integer-named properties | 15.6M | 2.8 ms |
+| JSON.parse reviver | #1874 | reviver over an array of 5,000 elements | 5.8M | 1.0 ms |
+| JSON.parse reviver | #1874 | reviver over an array of 50,000 elements | 8.8M | 1.6 ms |
+| JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 6.9M | 1.2 ms |
+| JSON.parse reviver | #1874 | reviver over an object of 5,000 integer-named properties | 7.0M | 1.3 ms |
+| Proxy own keys | #1874 | Object.keys of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 7.9M | 1.4 ms |
+| Proxy own keys | #1874 | JSON.stringify of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 7.9M | 1.4 ms |
+| Proxy own keys | #1874 | Reflect.ownKeys of a Proxy of 5,000 keys (no descriptor reads) | 4.8M | 872 us |
 
 The Cloudflare column assumes the issue's scale: one tick costs about 90 us there and the empty loop makes a tick every 0.5M fuel. It is an estimate, not a measurement on Cloudflare.
 <!-- js-gap-figures:end -->
