@@ -993,12 +993,14 @@ impl Registry {
             .collect()
     }
 
-    /// Verb descriptors for the discovery document, sorted by route.
+    /// Verb descriptors for the discovery document, sorted by route. One per route: an upload
+    /// that shadows a native default at the same key is the definition that runs, so the default is
+    /// left out (ADR-0191 D2).
     pub fn descriptors(&self) -> Vec<VerbInfo> {
-        let mut v: Vec<VerbInfo> = self
-            .inner
-            .read_safe()
+        let r = self.inner.read_safe();
+        let mut v: Vec<VerbInfo> = r
             .iter()
+            .filter(|e| !(e.is_native && r.get(&e.path, &e.verb, false).is_some()))
             .map(|e| {
                 let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
                 calls.sort();

@@ -33,7 +33,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(permit, move || {
         visible_descriptors(&st, &pr)
             .iter()
-            .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(vi) }))
+            .map(|vi| verb_entry_json(vi, &pr))
             .collect()
     })
     .await
@@ -52,6 +52,15 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
         "verbs": verbs,
     }));
     with_identity_headers(&state, body.into_response(), principal.subject.is_some())
+}
+
+/// One entry of the discovery `verbs` array, shared by discovery and the `/mcp` facet's `list_verbs` so
+/// the two cannot drift (ADR-0191 D3). `ownedByCaller` sits beside `route` and `verb`, never inside the
+/// descriptor, so `meta`, `/openapi.json` and `$verbs` do not carry it. It compares the caller with the
+/// stored owner record and names no principal (ADR-0173); the anonymous principal is never an owner.
+pub(crate) fn verb_entry_json(vi: &crate::registry::VerbInfo, principal: &Principal) -> serde_json::Value {
+    let owned = principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
+    serde_json::json!({ "route": vi.route, "ownedByCaller": owned, "verb": verb_descriptor_redacted(vi) })
 }
 
 /// A memoizing `readers:<path>` resolver: asks the wrapped resolver once per distinct path and
@@ -229,6 +238,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "typed-values",
         // Declared input/output JSON Schemas on a verb (ADR-0137). Always on; documentation only.
         "verb-schemas",
+        // Each discovery entry carries `ownedByCaller` (ADR-0191). Always on: it carries no authority.
+        "verb-owned-by-caller",
         // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.
