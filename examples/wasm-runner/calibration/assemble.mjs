@@ -92,7 +92,7 @@ function joinBulk(byLeg) {
       if (!rows.length) { missing.push(`${leg}/${item}`); continue; }
       const fuel = [...new Set(rows.map((x) => x.row.fuel_charged).filter(Number.isFinite))];
       if (fuel.length > 1) throw new Error(`${leg}/${item}: the runs charged different fuel (${fuel.join(', ')}), so they did not run the same pair`);
-      (bulk_ops[leg] ??= {})[item] = { ms: lowerMedian(rows.map((x) => x.row.time_ms)), fuel_charged: fuel[0] ?? null, pair_sha256: pairOfRun(rows[0].doc), runs: rows.length, load1_start: Math.max(...rows.map((x) => x.doc.load1_start)) };
+      (bulk_ops[leg] ??= {})[item] = { ms: +lowerMedian(rows.map((x) => x.row.time_ms)).toFixed(3), fuel_charged: fuel[0] ?? null, pair_sha256: pairOfRun(rows[0].doc), runs: rows.length, load1_start: Math.max(...rows.map((x) => x.doc.load1_start)) };
     }
   }
   return { bulk_ops, bulk_ops_missing: missing };
