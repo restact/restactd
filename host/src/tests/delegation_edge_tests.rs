@@ -76,7 +76,7 @@ fn native_probes(exec: &WasmtimeExecutor) {
     // (action) of the bare object `acc`.
     // An action only its owner may run, for the refusal-ordering cases.
     let theirs: NativeHandler = Arc::new(|_ctx| Ok(json!({"poked": "carol"}).to_string().into_bytes()));
-    let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("carol"));
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::owner_only("carol"));
     spec.produces = Some("application/json".into());
     exec.register_native_verb("carols:poke", spec, theirs);
     for (route, kind) in [
