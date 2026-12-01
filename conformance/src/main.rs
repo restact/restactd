@@ -7726,7 +7726,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
-    secrets_birth_checks(r, &ah);
+    secrets_birth_checks(r, &ah, &bh);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
     pairwise_identity_checks(r, &ah, &bh, has_js, has_py);
@@ -9295,7 +9295,7 @@ fn own_owner_auth(env: &str, shared: &str) -> String {
 // A reference born at the secrets mount is owner-only: a creating write whose own `$policy` is broader is
 // refused, with or without `value`, and creates nothing. The harness names a path under the mount in
 // RESTACT_CONFORMANCE_SECRETS_PATH (discovery does not advertise it).
-fn secrets_birth_checks(r: &mut Runner, ah: &str) {
+fn secrets_birth_checks(r: &mut Runner, ah: &str, bh: &str) {
     let Some(path) = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty()) else {
         r.skip("OPT/SECRETS-BIRTH-POLICY", "needs RESTACT_CONFORMANCE_SECRETS_PATH");
         return;
@@ -9338,6 +9338,8 @@ fn secrets_birth_checks(r: &mut Runner, ah: &str) {
                 made.push(p.clone());
                 stored(&c.send("PUT", &format!("/v1/{p}"), &hj, Some(body.as_bytes()))?)
                     .map_err(|e| format!("control: an owner-only creating write is refused: {e}"))?;
+                status(&c.send("GET", &format!("/v1/{p}"), &[("authorization", bh)], None)?, 404)
+                    .map_err(|e| format!("control: the reference is not owner-only, another caller finds it: {e}"))?;
             }
             Ok(())
         })();

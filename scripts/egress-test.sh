@@ -283,6 +283,16 @@ for ISO in "" "process"; do
   chk "$LABEL: control: a create with no policy is admitted" "$code" "201"
   code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "Authorization: Bearer $BOB")
   chk "$LABEL: ... and is born owner-only" "$code" "404"
+  # A caller who may not read a stored reference gets the answer an empty path gives: the same 400 for a
+  # broader policy, and 404 for an owner-only one, so the refusal does not tell which names exist.
+  BRD='{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  OWN='{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "$JA" -H "Authorization: Bearer $BOB" -d "$BRD")
+  chk "$LABEL: a non-reader's broader policy at a stored reference is 400" "$code" "400"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-oracle-absent" -H "$JA" -H "Authorization: Bearer $BOB" -d "$BRD")
+  chk "$LABEL: ... the same as at an absent path" "$code" "400"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "$JA" -H "Authorization: Bearer $BOB" -d "$OWN")
+  chk "$LABEL: a non-reader's owner-only policy at a stored reference is 404" "$code" "404"
   code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/plain/bp-open" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}')
   chk "$LABEL: control: the same broader policy outside the mount is ordinary" "$code" "201"
