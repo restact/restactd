@@ -1,23 +1,33 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: restactd maintainers <noreply@stackumi.invalid>
-Date: Tue, 1 Dec 2026 07:30:00 -0600
-Subject: [PATCH] Throw out of memory when an atom cannot be allocated
+From bf2670372b10c3d147109328e3278058d2cfcf8f Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:41:15 +0400
+Subject: [PATCH 38/38] Throw out of memory when an atom cannot be allocated
 
-__JS_NewAtom has no context: when the atom array cannot grow or the copy
-of the string cannot be allocated it returns JS_ATOM_NULL and throws
-nothing. JS_NewAtomStr, JS_NewAtomStrPoll, JS_NewAtomUInt32 and
-JS_NewAtomInt64 passed that on, so their callers returned JS_EXCEPTION
-with no exception pending: a catch clause then received the internal "no
-exception" marker (typeof 'unknown') and reading e.name faulted.
+__JS_NewAtom() has no context: when the atom array cannot grow or the
+copy of the string cannot be allocated it returns JS_ATOM_NULL and throws
+nothing. JS_NewAtomStr(), under a comment that said it should generate an
+exception, JS_NewAtomUInt32() and JS_NewAtomInt64() passed that on, and
+their callers returned JS_EXCEPTION with no exception pending.
 
-The atom functions now throw the out-of-memory error, and the three
-callers that ignored a null atom return the failure: emit_push_const,
-set_array_length and js_new_function_def.
+Under a memory limit a script gets there with enough new property keys or
+identifiers to make the atom array grow on a nearly full heap, for example
+new Function() of a class with 65535 private fields. The result was an out
+of memory error that try/catch could swallow, unlike every other one, and
+whose value was the internal "no exception" marker JS_UNINITIALIZED: the
+catch clause received a value of type "unknown".
 
-Backported from TelegramMessenger/quickjs ae8e980 (quickjs-ng#1917),
-adapted to JS_NewAtomStrPoll.
+JS_NewAtomStr() throws the usual uncatchable out of memory error now and
+the two integer variants go through it. Three callers did not look at the
+result and are made to: emit_push_const() fell back to the constant pool,
+set_array_length() went on to the next index without deleting the element
+and js_new_function_def() kept a function without a file name.
 
-Upstream: https://github.com/TelegramMessenger/quickjs/commit/ae8e980711dd592ca939c7484dd04b4d73c16be9
+Backport of the quickjs.c part of ae8e980 by John Preston, applied to this
+series: JS_NewAtomStrPoll throws the same error for a refused atom, and
+out of memory is catchable here (an InternalError), not uncatchable as in
+the fork. The fork's api-test.c cell is not taken.
+
+Upstream: backport of https://github.com/TelegramMessenger/quickjs/commit/ae8e980711dd592ca939c7484dd04b4d73c16be9 (not in quickjs-ng; quickjs-ng#1917)
 License: MIT
 ---
  quickjs.c | 31 +++++++++++++++++++++++--------

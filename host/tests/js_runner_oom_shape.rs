@@ -1,11 +1,12 @@
-//! A script whose object outgrows the heap cap gets a catchable out-of-memory, and the runner stays sound
-//! afterwards: the failing shape realloc used to leave the GC object list corrupt, so the instance trapped
-//! (out-of-bounds memory access) in the collector or at teardown (stackumi/restactd#1878).
+//! A refused allocation while the heap is full is a catchable out-of-memory error and the runner stays sound
+//! afterwards: a failing shape realloc must leave the GC object list intact, and a refused atom-table growth or
+//! bytecode-atom read must leave the catch clause an error object, not the internal "no exception" marker
+//! (stackumi/restactd#1878).
 //!
-//! Which allocation is refused depends on the heap in use, so each script holds a filler string of a chosen
-//! size first. The ranges sit inside windows measured on the real runner where the unfixed runner traps (the
-//! `assign` windows are about 1.2 MB wide, the `json` ones 0.55 MB), so a refusal landing elsewhere can't
-//! turn these into passes by luck. Skipped when the runner is not built; a panic under `RESTACT_REQUIRE_JS=1`.
+//! Which allocation is refused depends on the heap in use, so each script holds a filler string of a chosen size
+//! first (or the caller's input carries the padding). Each range is a sweep that brackets a window measured on the
+//! real runner without the matching fix, so a shift in allocation sizes cannot make a cell pass without
+//! reaching the refusal. Skipped when the runner is not built; a panic under `RESTACT_REQUIRE_JS=1`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod js_runner_support;
 use js_runner_support::{run, shared, Opts, Outcome};
@@ -30,37 +31,74 @@ fn json_parse(filler: usize) -> String {
     )
 }
 
-/// Grows one object to 400k keys through plain stores and answers 'ok' only when the catch clause got an object (typeof is the one read that allocates nothing on a full heap).
+/// Grows one object to 400k keys through plain stores and answers 'ok' only when the catch clause got an object.
+/// `typeof` and the null test are the reads that allocate nothing on a full heap.
 fn assign_catch_value(filler: usize) -> String {
     format!(
         "function invoke(i){{ var f='x'.repeat({filler}); var o={{}}; \
-         try {{ for(var j=0;j<400000;j++) o['k'+j]=j; return 'filled'; }} catch(e) {{ return typeof e === 'object' ? 'ok' : 'no'; }} }}"
+         try {{ for(var j=0;j<400000;j++) o['k'+j]=j; return 'filled'; }} \
+         catch(e) {{ return e !== null && typeof e === 'object' ? 'ok' : 'no'; }} }}"
     )
 }
 
-fn assert_clean(name: &str, fillers: impl Iterator<Item = usize>, make: fn(usize) -> String) {
+/// Fills the heap until a growth is refused and caught, then loads a lazy bytecode builtin on the still-full
+/// heap: it must load or throw an error object.
+fn lazy_builtin(builtin: &str, filler: usize) -> String {
+    format!(
+        "function invoke(i){{ var f='x'.repeat({filler}); var o={{}}; \
+         try {{ for(var j=0;j<400000;j++) o['k'+j]=j; }} catch(e) {{}} \
+         try {{ {builtin}; return 'ok'; }} catch(e2) {{ return e2 !== null && typeof e2 === 'object' ? 'ok' : 'no'; }} }}"
+    )
+}
+
+/// A verb that only parses its input: the heap is filled by the caller's request, not by the script.
+const PARSE_INPUT: &str =
+    "function invoke(i){ try { JSON.parse(i); return 'ok'; } catch(e) { return e !== null && typeof e === 'object' ? 'ok' : 'no'; } }";
+
+/// `["x" * pad, {200k keys}]`: the padding moves the heap level at which the object's tables outgrow the heap.
+fn padded_object_input(pad: usize) -> Vec<u8> {
+    let mut s = String::with_capacity(pad + 200_000 * 12 + 16);
+    s.push_str("[\"");
+    s.extend(std::iter::repeat_n('x', pad));
+    s.push_str("\",{");
+    for k in 0..200_000 {
+        s.push_str(&format!("\"k{k}\":1,"));
+    }
+    s.push_str("\"z\":1}]");
+    s.into_bytes()
+}
+
+fn assert_clean(name: &str, fillers: impl Iterator<Item = usize>, make: impl Fn(usize) -> String, input: impl Fn(usize) -> Vec<u8>) {
     let Some(sh) = shared() else { return };
-    let opts = Opts { fuel: 40_000_000_000, ..Opts::default() };
     let bad: Vec<String> = fillers
-        .filter_map(|k| match run(sh, &make(k), &opts).outcome {
-            Outcome::Returned(s) if s.contains("U8(111), U8(107)") => None,
-            other => {
-                let text = format!("{other:?}");
-                Some(format!("filler {k}: {}", text.rsplit("Caused by:").next().unwrap_or_default().replace("\\n", " ")))
+        .filter_map(|k| {
+            let opts = Opts { fuel: 40_000_000_000, input: input(k), ..Opts::default() };
+            match run(sh, &make(k), &opts).outcome {
+                Outcome::Returned(s) if s.contains("U8(111), U8(107)") => None,
+                other => {
+                    let text = format!("{other:?}");
+                    Some(format!("step {k}: {}", text.rsplit("Caused by:").next().unwrap_or_default().replace("\n", " ")))
+                }
             }
         })
         .collect();
-    assert!(bad.is_empty(), "{name}: the runner must survive a refused property-table growth: {bad:#?}");
+    assert!(bad.is_empty(), "{name}: the runner must survive a refused allocation: {bad:#?}");
 }
 
+fn no_input(_: usize) -> Vec<u8> {
+    Vec::new()
+}
+
+/// Measured without the shape fix: every filler from 0 to 1.2 MB faults.
 #[test]
 fn plain_stores_that_outgrow_the_heap_leave_the_runner_sound() {
-    assert_clean("assign", (0..=1_000_000).step_by(200_000), assign);
+    assert_clean("assign", (0..=SWEEP_A).step_by(100_000), assign, no_input);
 }
 
+/// Measured without the shape fix: every filler from 4.8 to 5.2 MB faults.
 #[test]
 fn json_parse_that_outgrows_the_heap_leaves_the_runner_sound() {
-    assert_clean("json", (4_800_000..=5_200_000).step_by(100_000), json_parse);
+    assert_clean("json", (SWEEP_J.0..=SWEEP_J.1).step_by(100_000), json_parse, no_input);
 }
 
 /// Guard: the harness and scripts are sound where nothing is refused, so a red above is the refusal, not the script.
@@ -71,6 +109,7 @@ fn the_same_scripts_with_room_to_spare_return_ok() {
     for (name, s) in [
         ("assign", assign(0).replace("400000", "1000")),
         ("json", json_parse(0).replace("b<2000", "b<10")),
+        ("lazy builtin", lazy_builtin("Iterator.zip([[1]])", 0).replace("400000", "1000")),
     ] {
         let r = run(sh, &s, &opts);
         assert!(matches!(&r.outcome, Outcome::Returned(o) if o.contains("U8(111), U8(107)")), "{name}: {:?}", r.outcome);
@@ -78,9 +117,31 @@ fn the_same_scripts_with_room_to_spare_return_ok() {
 }
 
 /// A refused atom-table growth threw nothing, so the catch clause got the internal "no exception" marker and
-/// the runner answered `memory-limit` for a script that handled the error. Measured on the unfixed runner:
-/// every filler from 2.5 to 3.1 MB.
+/// the runner answered `memory-limit` for a script that handled the error. Measured without the atom fix: every filler
+/// from 2.5 to 3.1 MB.
 #[test]
 fn a_refused_atom_table_growth_reaches_the_catch_clause_as_an_error() {
-    assert_clean("assign, catch value", (2_600_000..=3_000_000).step_by(200_000), assign_catch_value);
+    assert_clean("assign, catch value", (SWEEP_C.0..=SWEEP_C.1).step_by(100_000), assign_catch_value, no_input);
 }
+
+/// Array.fromAsync, Iterator.zip and Iterator.zipKeyed load from bytecode on first use, and the load reads
+/// atoms with an allocator that cannot throw. Measured without the reader fix: every filler from 2.5 to 5.0 MB.
+#[test]
+fn a_lazy_builtin_that_cannot_load_for_want_of_heap_throws_an_error() {
+    for builtin in ["Iterator.zip([[1]])", "Iterator.zipKeyed({a:[1]})", "Array.fromAsync([1])"] {
+        assert_clean(builtin, (SWEEP_R.0..=SWEEP_R.1).step_by(100_000), |k| lazy_builtin(builtin, k), no_input);
+    }
+}
+
+/// The caller's input alone reaches both the shape fault (padding of 2.4 to 2.6 MB) and the atom growth (2.95 to 3.05 MB)
+/// in a verb that only parses it.
+#[test]
+fn a_verb_that_parses_its_input_survives_a_heap_filled_by_the_input() {
+    assert_clean("parse input", (SWEEP_I.0..=SWEEP_I.1).step_by(50_000), |_| PARSE_INPUT.to_string(), padded_object_input);
+}
+
+const SWEEP_A: usize = 1_300_000;
+const SWEEP_J: (usize, usize) = (4_700_000, 5_300_000);
+const SWEEP_C: (usize, usize) = (2_400_000, 3_200_000);
+const SWEEP_R: (usize, usize) = (2_400_000, 5_100_000);
+const SWEEP_I: (usize, usize) = (2_300_000, 3_100_000);

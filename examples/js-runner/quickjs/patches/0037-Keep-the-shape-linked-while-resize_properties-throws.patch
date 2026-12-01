@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 1349279c79d79ab868c1a3c4c3f6abd4bd0db381 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 1 Dec 2026 07:30:00 -0600
-Subject: [PATCH] Keep the shape linked while resize_properties throws out of
- memory
+Subject: [PATCH 37/38] Keep the shape linked while resize_properties throws
+ out of memory
 
 resize_properties unlinked a shape from the GC object list, then grew it
 with js_realloc, which throws on refusal. Building the out-of-memory
@@ -13,7 +13,10 @@ the object list pointing at freed memory.
 The shape is now grown with js_realloc_rt, put back on the list, and only
 then is the error thrown. Nothing else changes.
 
-Upstream: none yet
+The same change as TelegramMessenger/quickjs fe1216f (John Preston),
+found independently; not in quickjs-ng (quickjs-ng#1917).
+
+Upstream: none yet in quickjs-ng; same change as https://github.com/TelegramMessenger/quickjs/commit/fe1216f6c426f2fc53d331babad79c051240a29d
 License: MIT
 ---
  quickjs.c | 9 ++++++---
