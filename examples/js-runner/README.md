@@ -75,7 +75,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `b865338e1646987335d248909e316358a7e9afc1b4084af255ec8ff72b58f51d`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch.
+Runner sha256 `a425e71fa1daf039010ab4b9fba67317874bc17083c6f0c4d54c231e4b743276`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -85,13 +85,15 @@ Runner sha256 `b865338e1646987335d248909e316358a7e9afc1b4084af255ec8ff72b58f51d`
 | allocating interpreted loop | #1490 | 'a'.split('ab') per iteration | 11.2M | 2.0 ms |
 | flat concatenation | #1490 | 4,000 chars + 1 narrow char, 20k times | 29.5M | 5.3 ms |
 | flat concatenation | #1490 | 4,000 chars + 1 wide char, 20k times | 349.1M | 62.8 ms |
-| typed array from array-like | #1474 | new Uint8Array({length: 4 << 20}) | 7.0M | 1.3 ms |
-| typed array from typed array | #1474 | new Float64Array(u8), u8 of 2 Mi | 8.4M | 1.5 ms |
-| typed array from array-like | #1871 | new Float64Array(a), a an Array of 512 Ki with no iterator | 25.8M | 4.6 ms |
+| typed array from array-like | #1871 | new Uint8Array({length: 4 << 20}) | 7.0M | 1.3 ms |
+| typed array from typed array | #1871 | new Float64Array(u8), u8 of 2 Mi | 8.4M | 1.5 ms |
+| typed array from array-like | #1871 | new Float64Array(a), a an Array of 128 Ki with no iterator | 9.1M | 1.6 ms |
 | typed array from typed array | #1871 | new BigUint64Array(b), b a BigInt64Array of 512 Ki | 8.0M | 1.4 ms |
 | TypedArray.from | #1871 | Uint8Array.from({length: 4 << 20}) | 7.3M | 1.3 ms |
-| TypedArray.from | #1871 | Uint8Array.from(u8), u8 of 2 Mi | 88.8M | 16.0 ms |
-| JSON.stringify property loop | #1474 | one object of 200k properties | 98.5M | 17.7 ms |
+| TypedArray.from | #1871 | Uint8Array.from(u8), u8 of 128 Ki | 9.2M | 1.7 ms |
+| GC over a large live source | #1473 | new Float64Array(a), a an Array of 512 Ki with no iterator | 25.8M | 4.6 ms |
+| GC over a large live source | #1473 | Uint8Array.from(u8), u8 of 2 Mi | 88.8M | 16.0 ms |
+| JSON.stringify property loop | #1872 | one object of 200k properties | 98.5M | 17.7 ms |
 | rope flatten | #1489 | mixed-width rope of 512 Ki chars, one flatten | 18.9M | 3.4 ms |
 | string_buffer_widen | #1489 | unescape('a' x 4 Mi + '%u0100') | 138.4M | 24.9 ms |
 | long flat compare | #1489 | two equal 8 Mi narrow strings | 18.9M | 3.4 ms |

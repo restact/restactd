@@ -41,13 +41,15 @@ const CLASSES: &[Class] = &[
     Class { class: "allocating interpreted loop", issue: "#1490", workload: "'a'.split('ab') per iteration", setup: "", hot: "var x; for (var n = 0; n < 200000; n++) { x = 'a'.split('ab'); }", teardown: false },
     Class { class: "flat concatenation", issue: "#1490", workload: "4,000 chars + 1 narrow char, 20k times", setup: "var a = 'a'.repeat(4000);", hot: "var x; for (var n = 0; n < 20000; n++) { x = a + 'y'; }", teardown: false },
     Class { class: "flat concatenation", issue: "#1490", workload: "4,000 chars + 1 wide char, 20k times", setup: "var a = 'a'.repeat(4000), w = WIDE;", hot: "var x; for (var n = 0; n < 20000; n++) { x = a + w; }", teardown: false },
-    Class { class: "typed array from array-like", issue: "#1474", workload: "new Uint8Array({length: 4 << 20})", setup: "", hot: "new Uint8Array({ length: 4 << 20 });", teardown: false },
-    Class { class: "typed array from typed array", issue: "#1474", workload: "new Float64Array(u8), u8 of 2 Mi", setup: "var u8 = new Uint8Array(2 << 20);", hot: "new Float64Array(u8);", teardown: false },
-    Class { class: "typed array from array-like", issue: "#1871", workload: "new Float64Array(a), a an Array of 512 Ki with no iterator", setup: "var a = new Array(1 << 19).fill(1); a[Symbol.iterator] = undefined;", hot: "new Float64Array(a);", teardown: false },
+    Class { class: "typed array from array-like", issue: "#1871", workload: "new Uint8Array({length: 4 << 20})", setup: "", hot: "new Uint8Array({ length: 4 << 20 });", teardown: false },
+    Class { class: "typed array from typed array", issue: "#1871", workload: "new Float64Array(u8), u8 of 2 Mi", setup: "var u8 = new Uint8Array(2 << 20);", hot: "new Float64Array(u8);", teardown: false },
+    Class { class: "typed array from array-like", issue: "#1871", workload: "new Float64Array(a), a an Array of 128 Ki with no iterator", setup: "var a = new Array(1 << 17).fill(1); a[Symbol.iterator] = undefined;", hot: "new Float64Array(a);", teardown: false },
     Class { class: "typed array from typed array", issue: "#1871", workload: "new BigUint64Array(b), b a BigInt64Array of 512 Ki", setup: "var b = new BigInt64Array(1 << 19);", hot: "new BigUint64Array(b);", teardown: false },
     Class { class: "TypedArray.from", issue: "#1871", workload: "Uint8Array.from({length: 4 << 20})", setup: "", hot: "Uint8Array.from({ length: 4 << 20 });", teardown: false },
-    Class { class: "TypedArray.from", issue: "#1871", workload: "Uint8Array.from(u8), u8 of 2 Mi", setup: "var u8 = new Uint8Array(2 << 20);", hot: "Uint8Array.from(u8);", teardown: false },
-    Class { class: "JSON.stringify property loop", issue: "#1474", workload: "one object of 200k properties", setup: "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1;", hot: "JSON.stringify(o);", teardown: false },
+    Class { class: "TypedArray.from", issue: "#1871", workload: "Uint8Array.from(u8), u8 of 128 Ki", setup: "var u8 = new Uint8Array(1 << 17);", hot: "Uint8Array.from(u8);", teardown: false },
+    Class { class: "GC over a large live source", issue: "#1473", workload: "new Float64Array(a), a an Array of 512 Ki with no iterator", setup: "var a = new Array(1 << 19).fill(1); a[Symbol.iterator] = undefined;", hot: "new Float64Array(a);", teardown: false },
+    Class { class: "GC over a large live source", issue: "#1473", workload: "Uint8Array.from(u8), u8 of 2 Mi", setup: "var u8 = new Uint8Array(2 << 20);", hot: "Uint8Array.from(u8);", teardown: false },
+    Class { class: "JSON.stringify property loop", issue: "#1872", workload: "one object of 200k properties", setup: "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1;", hot: "JSON.stringify(o);", teardown: false },
     Class { class: "rope flatten", issue: "#1489", workload: "mixed-width rope of 512 Ki chars, one flatten", setup: "var r = 'a'; for (var k = 0; k < 19; k++) r = r + r; r = r + WIDE;", hot: "r.charCodeAt(5);", teardown: false },
     Class { class: "string_buffer_widen", issue: "#1489", workload: "unescape('a' x 4 Mi + '%u0100')", setup: "var s = 'a'.repeat(4 << 20) + '%u0100';", hot: "unescape(s);", teardown: false },
     Class { class: "long flat compare", issue: "#1489", workload: "two equal 8 Mi narrow strings", setup: "var p = 'a'.repeat(8 << 20), q = 'a'.repeat(8 << 20);", hot: "p === q;", teardown: false },
@@ -129,7 +131,7 @@ fn fmt_m(f: u64) -> String {
 
 fn table(rows: &[Row], sha: &str) -> String {
     let mut s = format!(
-        "Runner sha256 `{sha}`, measured {}. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch.\n\n\
+        "Runner sha256 `{sha}`, measured {}. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.\n\n\
          | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |\n|---|---|---|---:|---:|\n",
         civil_date()
     );
