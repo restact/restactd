@@ -75,7 +75,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `bd6d7f6dc191fa16b8636d47580ea9f95da9dd17dce8700fef7c9b12e63888c4`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch.
+Runner sha256 `9f50cf4a3cc053ca3ee137f789f4f4cf776e080f5d73ce606accd0a84d1dd1c9`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -85,9 +85,30 @@ Runner sha256 `bd6d7f6dc191fa16b8636d47580ea9f95da9dd17dce8700fef7c9b12e63888c4`
 | allocating interpreted loop | #1490 | 'a'.split('ab') per iteration | 11.2M | 2.0 ms |
 | flat concatenation | #1490 | 4,000 chars + 1 narrow char, 20k times | 29.5M | 5.3 ms |
 | flat concatenation | #1490 | 4,000 chars + 1 wide char, 20k times | 349.1M | 62.8 ms |
-| typed array from array-like | #1474 | new Uint8Array({length: 4 << 20}) | 1468.8M | 264.4 ms |
-| typed array from typed array | #1474 | new Float64Array(u8), u8 of 2 Mi | 383.9M | 69.1 ms |
-| JSON.stringify property loop | #1474 | one object of 200k properties | 98.5M | 17.7 ms |
+| typed array from array-like | #1871 | new Uint8Array({length: 4 << 20}) | 7.0M | 1.3 ms |
+| typed array from typed array | #1871 | new Float64Array(u8), u8 of 2 Mi | 8.4M | 1.5 ms |
+| typed array from array-like | #1871 | new Float64Array(a), a an Array of 128 Ki with no iterator | 9.1M | 1.6 ms |
+| typed array from typed array | #1871 | new BigUint64Array(b), b a BigInt64Array of 512 Ki | 8.0M | 1.4 ms |
+| TypedArray.from | #1871 | Uint8Array.from({length: 4 << 20}) | 7.3M | 1.3 ms |
+| TypedArray.from | #1871 | Uint8Array.from(u8), u8 of 128 Ki | 9.2M | 1.7 ms |
+| GC over a large live source | #1473 | new Float64Array(a), a an Array of 512 Ki with no iterator | 25.8M | 4.6 ms |
+| GC over a large live source | #1473 | Uint8Array.from(u8), u8 of 2 Mi | 88.8M | 16.0 ms |
+| Array with | #1872 | with on an array-like of 64 Ki indices | 7.0M | 1.3 ms |
+| GC over a large live source | #1473 | with on a dense array of 512 Ki | 30.1M | 5.4 ms |
+| Array toSpliced | #1872 | toSpliced on an array-like of 64 Ki indices | 7.0M | 1.3 ms |
+| GC over a large live source | #1473 | toSpliced on a dense array of 512 Ki | 30.1M | 5.4 ms |
+| Array toSorted | #1872 | toSorted on an array-like of 64 Ki indices | 4.7M | 853 us |
+| string_buffer_realloc | #1578 | String.raw of an array-like of 1 Mi indices, a 9 Mi char result | 13.5M | 2.4 ms |
+| String.raw | #1872 | String.raw of 60,000 indices and as many substitutions | 7.7M | 1.4 ms |
+| TypedArray join | #1872 | join of a Uint8Array of 2 Mi | 9.2M | 1.7 ms |
+| TypedArray join | #1872 | join of a Float64Array of 512 Ki | 2.9M | 526 us |
+| TypedArray slice | #1872 | slice of 1 Mi into a Float64Array through a species | 6.3M | 1.1 ms |
+| GC over a large live source | #1473 | Object.keys of one object of 200k properties, the call JSON.stringify opens with | 22.9M | 4.1 ms |
+| GC over a large live source | #1473 | one for-in over an object of 200k properties, up to its iterator's free at the loop's end | 23.1M | 4.2 ms |
+| GC over a large live source | #1473 | JSON.stringify of one object of 200k properties | 22.9M | 4.1 ms |
+| huge free | #1489 | drop the array Object.keys returned for 200k properties | 10.8M | 1.9 ms |
+| huge free | #1489 | drop the array Object.keys returned for 200k integer keys | 44.6M | 8.0 ms |
+| GC over a large live source | #1473 | JSON.stringify of one object of 200k integer keys | 19.4M | 3.5 ms |
 | rope flatten | #1489 | mixed-width rope of 512 Ki chars, one flatten | 18.9M | 3.4 ms |
 | string_buffer_widen | #1489 | unescape('a' x 4 Mi + '%u0100') | 138.4M | 24.9 ms |
 | long flat compare | #1489 | two equal 8 Mi narrow strings | 18.9M | 3.4 ms |
