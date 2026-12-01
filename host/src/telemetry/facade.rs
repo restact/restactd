@@ -1739,10 +1739,10 @@ pub(crate) const TARGET_CONNECTIONS: &str = "restact.connections";
 /// body; `UnsupportedKey(m)` Debug-printed the JWKS-sourced JWK's own
 /// parameters (e.g. an `oct` JWK's `k`). The one CALLER-chosen content
 /// anywhere on this line is `Verify`'s base64 case, which renders one
-/// invalid signature byte as a DECIMAL NUMBER plus its offset (`base64`
-/// 0.22's own `Invalid symbol N, offset M` wording) — never the byte's own
-/// text/character form. So this line never echoes the rejected token's raw
-/// claims/`iss`/`aud`/`kid` bytes, or any other caller-chosen TEXT, and
+/// invalid signature byte as a number plus its offset and, for a bad last
+/// symbol, that one base64url character. So this line never echoes the
+/// rejected token's raw claims/`iss`/`aud`/`kid` bytes, or more than one
+/// caller-chosen character from the signature alphabet, and
 /// does not need the `restact.guest.` prefix (rule 8 does not apply) — but,
 /// unlike the rest of this crate's `restact.boot`-family diagnostics, it is
 /// not "host/library text only" either. It carries the full
