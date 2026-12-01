@@ -145,7 +145,7 @@ assert(c.b.v, 2);
 assert(c.c instanceof K);
 "##.to_string());
 
-// ports TelegramMessenger/quickjs@08a83c9's test
+// ports TelegramMessenger/quickjs@08a83c9's test; it passes on an unfixed engine too, so it only pins the fix
 fork_case!(finally_blocks_return_to_the_address_their_gosub_pushed, r##"
 var log = [];
 function run(f) { log = []; var r; try { r = f(); } catch (e) { r = "threw " + e; } return r + ":" + log.join(); }
@@ -629,7 +629,7 @@ assert(typeof compile(65535, "...[x]"), "function", "a rest parameter takes no s
 assert((0, eval)("(function (a, [b], {c}) { return a + b + c; })")(1, [2], {c: 3}), 6);
 "##.to_string());
 
-// ports TelegramMessenger/quickjs@e18e8f5's test: the script half; its allocator-failure half needs a failing allocator
+// ports TelegramMessenger/quickjs@e18e8f5's test: the script half; its allocator-failure half over-reads only, which shows under ASan alone
 fork_case!(a_function_that_needs_an_implicit_binding_with_no_slot_left_is_a_syntax_error, r##"
 var names = [];
 for (var i = 0; i < 65535; i++) names.push("_" + i.toString(36));
