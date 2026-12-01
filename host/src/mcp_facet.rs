@@ -21,8 +21,8 @@
 //! `405 Method Not Allowed` — no bespoke handling needed here for that half of D2.
 //!
 //! Authentication (D3) is the host's OWN identity chain, run per call inside
-//! [`RestactMcpServer::call_tool_core`] via `authenticate_request` — the exact
-//! function `handle_v1`'s HTTP dispatch calls for every `/v1` request — over
+//! [`RestactMcpServer::call_tool_core`] via `authenticate_in_span` (a `restact.auth`
+//! span around the `authenticate_request` every `/v1` request runs) over
 //! headers recovered from the HTTP request `rmcp` threads into
 //! `RequestContext::extensions` (`extract_headers`). Path-scoped sub-tokens
 //! (ADR-0092) are refused centrally, before any tool dispatch, per D3/D6: this
@@ -81,6 +81,24 @@ pub(crate) const INVOKE_VERB_TOOL: &str = "invoke_verb";
 pub(crate) const LIST_VERBS_TOOL: &str = "list_verbs";
 pub(crate) const LIST_OBJECTS_TOOL: &str = "list_objects";
 pub(crate) const GET_OBJECT_TOOL: &str = "get_object";
+
+/// What a tool may do under a read-only delegated token (ADR-0188 D9). A tool with no class is
+/// refused, so a tool added later is admitted under delegation only after someone decides its class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolClass {
+    /// Reads through the HTTP plane's read operation; a read-only grant admits it.
+    Read,
+    /// Invokes a verb; a read-only grant refuses an action (`delegation::deny_change`) and admits a function.
+    Invocation,
+}
+
+fn tool_class(name: &str) -> Option<ToolClass> {
+    match name {
+        LIST_VERBS_TOOL | LIST_OBJECTS_TOOL | GET_OBJECT_TOOL => Some(ToolClass::Read),
+        INVOKE_VERB_TOOL => Some(ToolClass::Invocation),
+        _ => None,
+    }
+}
 
 /// Mount the facet at `/mcp` when `state.mcp_enabled` — else return `router`
 /// unchanged (no route, no discovery token, no dependency on `rmcp` at runtime
@@ -636,10 +654,12 @@ impl RestactMcpServer {
 
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
-        // as it would on any `/v1` request.
+        // as it would on any `/v1` request. It runs in a `restact.auth` span, as
+        // discovery's does, so a delegated call records its actor and grant id
+        // (ADR-0188 D8).
         let (principal, deleg) = match crate::with_delegation_recognised(
             self.recognises_delegation,
-            crate::authenticate_request(&self.state, &headers),
+            crate::authenticate_in_span(&self.state, &headers),
         )
         .await
         {
@@ -647,13 +667,10 @@ impl RestactMcpServer {
             Err(resp) => return Ok(response_to_tool_result(resp, version.as_ref(), &format!("{}/mcp", request_origin(&headers))).await),
         };
 
-        // ADR-0109 D7: the remote MCP facet is refused under delegation, for
-        // every tool, whatever the grant (the consumer's agents use the
-        // `restact mcp` bridge over HTTP instead).
-        if let Some(resp) = crate::delegation::deny_surface(&deleg, "") {
-            return Ok(response_to_tool_result(resp, version.as_ref(), &format!("{}/mcp", request_origin(&headers))).await);
-        }
-
+        // A delegated principal is admitted: the router recognises delegation exactly when the host
+        // advertises `mcp-delegated-tokens`, so no refusal belongs here (ADR-0188 D2). Each tool
+        // reaches its work through the HTTP plane's operations, and `invoke_verb` makes the one
+        // refusal the HTTP verb arm makes in a handler (D3).
         // D3/D6: a path-scoped sub-token (ADR-0092) is refused centrally, for
         // EVERY tool, before any dispatch — never re-derived per tool the way
         // the HTTP plane's two different per-arm rules are.
@@ -668,13 +685,16 @@ impl RestactMcpServer {
         }
 
         let name = params.name.as_ref();
+        if tool_class(name).is_none() {
+            return Err(McpError::invalid_params(format!("unknown tool '{name}'"), None));
+        }
         // ADR-0100 D10: at least one exported LOG record must
         // exist in an MCP call's trace (previously none did — the facet
         // emitted no access line and no `restact.*` event fires inside a
         // tool call). Reuses the SAME `restact.access` target/gate
         // (`RESTACT_ACCESS_LOG`) the `/v1` plane uses, never a second
-        // mechanism; `enduser.id` (declared on `mcp_call_tool_span`, C.8)
-        // carries onto it via the log appender's own extension walk.
+        // mechanism; the `restact.auth` span's `enduser.id`, actor and grant id
+        // carry onto it via the log appender's request-root walk.
         crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
         // The refusals above can await, so look again before the first tool runs.
@@ -689,7 +709,7 @@ impl RestactMcpServer {
             }
             LIST_VERBS_TOOL => Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&headers), ct).await),
             LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
-            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
+            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, deleg.as_ref(), version.as_ref(), &request_origin(&headers), ct).await),
             other => Err(McpError::invalid_params(
                 format!("unknown tool '{other}'"),
                 None,
@@ -758,9 +778,14 @@ impl RestactMcpServer {
             Some(v) => Bytes::from(serde_json::to_vec(v).unwrap_or_default()),
             None => Bytes::new(),
         };
-        // `deleg` is always `None` here today (D7 refuses the facet under delegation
-        // above); it is threaded so that relaxing that refusal (#265, the single
-        // /mcp program) cannot hand a native verb the raw delegated bearer.
+        // A read-only grant refuses an action here, once the route has resolved and before policy,
+        // as the HTTP verb arm refuses `POST` (ADR-0188 D3). A function proceeds as `GET` would.
+        if kind == VerbKind::Action {
+            if let Some(resp) = crate::delegation::deny_change(&deleg, &Method::POST, &route) {
+                return Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await);
+            }
+        }
+        // `deleg` withholds the raw delegated bearer from a native verb's header fields.
         // An HTTP verb runs through its own path and sees none of this request's header fields: the
         // synthetic request carries only the kind's method (ADR-0161 D15).
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
@@ -883,7 +908,7 @@ impl RestactMcpServer {
         }
     }
 
-    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str, ct: &tokio_util::sync::CancellationToken) -> CallToolResult {
+    async fn get_object(&self, args: JsonObject, principal: &Principal, deleg: Option<&crate::delegation::Delegation>, version: Option<&ProtocolVersion>, origin: &str, ct: &tokio_util::sync::CancellationToken) -> CallToolResult {
         let Some(path) = args.get("path").and_then(Value::as_str) else {
             return CallToolResult::structured_error(problem_value(
                 StatusCode::BAD_REQUEST,
@@ -900,23 +925,28 @@ impl RestactMcpServer {
             Err(resp) => return response_to_tool_result(resp, version, &route_uri).await,
         };
         let (st, p, pr) = (self.state.clone(), path.to_string(), principal.clone());
+        // The data-plane arm's delegation arguments, so a later data-plane change that reads them cannot miss the facet.
+        let delegated = deleg.is_some();
+        let actor = deleg.map(|d| d.actor.clone());
         // Only the wait for the permit ends on cancellation; a taken permit runs its read to the end.
         let Some(permit) = crate::invoke::acquire_wasm_permit_cancellable(&self.state.wasm_limiter, ct).await else {
             return cancelled_result();
         };
         let resp = crate::invoke::run_with_permit(permit, move || {
             let _slot = slot;
-            data_plane_op(
-                &st,
-                &p,
-                &Method::GET,
-                &pr,
-                Bytes::new(),
-                crate::Preconditions::default(),
-                None,
-                false,
-                crate::ancestry_guard::CreateOrigin::REQUEST,
-            )
+            crate::delegation::with_request_actor(actor, || {
+                data_plane_op(
+                    &st,
+                    &p,
+                    &Method::GET,
+                    &pr,
+                    Bytes::new(),
+                    crate::Preconditions::default(),
+                    None,
+                    delegated,
+                    crate::ancestry_guard::CreateOrigin::REQUEST,
+                )
+            })
         })
         .await
         .unwrap_or_else(|j| {
@@ -1937,6 +1967,15 @@ mod tests {
         let r = crate::executors::Executor::invoke(&exec, "kind:act", Some(VerbKind::Function), &crate::auth::Principal::anonymous(), Vec::new());
         assert!(matches!(r, Err(crate::wasm_exec::InvokeError::MethodMismatch(VerbKind::Action))), "got {r:?}");
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "the action's handler ran for a function request");
+    }
+
+    /// Every tool the catalog lists has a class (ADR-0188 D9), so a tool added to the catalog fails here
+    /// until its class is decided.
+    #[test]
+    fn every_catalog_tool_has_a_class() {
+        for tool in super::tool_catalog() {
+            assert!(super::tool_class(tool.name.as_ref()).is_some(), "tool {} has no ToolClass", tool.name);
+        }
     }
 
     /// A call whose token is already cancelled does not dispatch: no store read, no permit taken. An rmcp

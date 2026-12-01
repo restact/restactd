@@ -1,9 +1,8 @@
 //! ADR-0188: the MCP facet admits a delegated token (`mcp-delegated-tokens`) and runs it
 //! exactly as the HTTP verb route does. A write grant's action runs with the same provenance
 //! actor and the same `caller.actor()`; a read-only grant's action invocation (plain or HTTP
-//! verb) is the HTTP POST's refusal; a revoked grant is a `401` at the facet, never a tool
-//! result. The native-verb cases (reads, ordering, the tool classification) are in
-//! `delegation_edge_tests.rs`.
+//! verb) is the HTTP POST's refusal; a revoked grant is a `401` tool error at the facet. The
+//! native-verb cases (reads, ordering, the tool classification) are in `delegation_edge_tests.rs`.
 //!
 //! Compiled as a child of [`super`] (`delegation_stamp_tests`), reusing its world. Every test
 //! name starts with `mcpd_`. Both executor backends: in-process over mem/fs/PostgreSQL via
@@ -189,7 +188,8 @@ async fn mcpd_read_only_grant_cannot_invoke_an_action_through_the_facet_under_pr
 }
 
 /// A revoked grant is refused `401` at the facet on the next call, like every other surface
-/// (ADR-0188 D1); before the revoke the same token is admitted.
+/// (ADR-0188 D1); before the revoke the same token is admitted. The facet authenticates inside
+/// the tool call, so the refusal is a tool error, as for any bearer it refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn mcpd_revoked_grant_is_401_at_the_facet() {
     for b in bk() {
@@ -201,8 +201,11 @@ async fn mcpd_revoked_grant_is_401_at_the_facet() {
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] control: a live grant is admitted: {}", r.text);
         w.kill(&at, &gid).await;
         let r = mcp(&w, &dt, "list_verbs", json!({})).await;
-        // A 401 as the HTTP status or as the tool error.
-        let tool_401 = r.json["result"]["isError"] == json!(true) && r.json["result"]["structuredContent"]["restact_code"] == json!("unauthorized");
-        assert!(r.status == StatusCode::UNAUTHORIZED || tool_401, "[{n}] a revoked grant: {} {}", r.status, r.text);
+        // The facet authenticates inside the tool call, so the `401` is a tool error, as for any
+        // refused bearer at the facet; the HTTP status stays `200`.
+        assert_eq!(r.status, StatusCode::OK, "[{n}] a revoked grant: {}", r.text);
+        assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] a revoked grant: {}", r.text);
+        assert_eq!(r.json["result"]["structuredContent"]["restact_code"], json!("unauthorized"), "[{n}] a revoked grant: {}", r.text);
+        assert_eq!(r.json["result"]["structuredContent"]["status"], json!(401), "[{n}] a revoked grant: {}", r.text);
     }
 }

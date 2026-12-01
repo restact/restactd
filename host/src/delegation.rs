@@ -10,7 +10,8 @@
 //!   read-only AND a write grant;
 //! - [`deny_change`]: a request that is a change, refused for a read-only grant
 //!   (D5), decided from the method and the grant alone, before policy or
-//!   existence, so it is no existence oracle.
+//!   existence, so it is no existence oracle. The MCP facet has no method until its
+//!   route resolves, so it calls this then, still before policy (ADR-0188 D3).
 //!
 //! Both answer `403` with the `delegation-bound` code.
 
@@ -39,9 +40,8 @@ pub(crate) fn bound(route_for_problem: &str, detail: &str) -> Response {
     )
 }
 
-/// A surface refused under delegation outright (D7): SSE, the MCP facet,
-/// embedder custom routes, the administrative routes, the grants API and the
-/// sub-token mint. `None` for a request that is not delegated.
+/// A surface refused under delegation outright (D7): SSE, embedder custom
+/// routes, the administrative routes, the grants API and the sub-token mint. `None` for a request that is not delegated.
 pub(crate) fn deny_surface(d: &Option<Delegation>, route_for_problem: &str) -> Option<Response> {
     d.as_ref().map(|_| {
         bound(
