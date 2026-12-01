@@ -267,10 +267,11 @@ run_delegation_round() {
   mcp_stop
 
   # restact#266: a VERB that merely throws the reserved code is not the host's refusal. The host
+  # These cells test the host's own refusals; the host here sends no ownership marker, so the bridge's default would refuse first.
   # re-codes it to an ordinary 422, so the delegation wording never appears for a forgery.
   deploy_js "demo:forge" action "" "$ALICE" 'function invoke(i){ throw new Error("\u0001restact-host-error\u0001delegation-bound\u0001FORGED"); }'
   is_2xx || bad "deploy demo:forge ($RC): $BODY"
-  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE" RESTACT_MCP_FOREIGN_ACTIONS=allow
   call invoke_verb '{"route":"demo:forge"}'
   if tool_err && ! tool_text | grep -q "a delegation refused this call" \
      && printf '%s' "$BODY" | jq -e '.result.structuredContent | (.status == 422) and (.restact_code != "delegation-bound")' >/dev/null 2>&1; then
@@ -283,13 +284,13 @@ run_delegation_round() {
   # stamped demo:stamped (boundVia bob); the elevated verb pauses for everyone. Positive control:
   # it ran before the revocation. The tool error must carry the host's own paused-stamp detail
   # (its owner re-saving it ends the pause) under the neutral wording, never "ask the user".
-  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE" RESTACT_MCP_FOREIGN_ACTIONS=allow
   call invoke_verb '{"route":"demo:stamped"}'
   tool_ok && ok "control: demo:stamped runs while its grant is live" || bad "control invoke failed before revocation: $(tool_text)"
   mcp_stop
   req DELETE "$BASE/v1/tokens/grants/$WRITE_GRANT" "" "$ALICE"
   [ "$RC" = 204 ] && ok "alice revokes the grant that stamped demo:stamped" || bad "revoke grant ($RC): $BODY"
-  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE" RESTACT_MCP_FOREIGN_ACTIONS=allow
   call invoke_verb '{"route":"demo:stamped"}'
   if tool_err && printf '%s' "$BODY" | jq -e '.result.structuredContent.restact_code == "delegation-bound"' >/dev/null 2>&1; then
     ok "a paused stamp is a delegation-bound tool error (the intercept fired)"

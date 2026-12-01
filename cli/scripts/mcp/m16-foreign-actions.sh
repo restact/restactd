@@ -67,9 +67,9 @@ seed() {
   # Strict object binding: a verb's object exists before the verb is deployed on it.
   put_obj alice "$ALICE"; put_obj bob "$BOB"
   deploy "$ALICE" "alice:poke&kind=action&exec=public&object=allow" "$POKE"
-  deploy "$ALICE" "alice:ping&kind=action&exec=public" "$PING"
+  deploy "$ALICE" "alice:ping&kind=action&exec=public&object=deny&compose=deny&event=deny" "$PING"
   deploy "$ALICE" "alice:peek&kind=function&exec=public" "$PEEK"
-  deploy "$BOB" "bob:own&kind=action&exec=public&object=allow" "$POKE"
+  deploy "$BOB" "bob:own&kind=action&exec=public&object=allow&compose=deny" "$POKE"
   # Accessors write bob's object from fixed code: the write outside the target is what a scope must stop.
   put_obj bob/acc "$BOB"
   deploy "$ALICE" "alice:set&kind=action&exec=public&object=allow" "$ACC"
@@ -132,9 +132,10 @@ for mode in refuse read-only allow; do
     hit "bob/t_$mode" && bad "[$mode] another principal's action wrote bob's object" || ok "[$mode] bob's object is unchanged"
     call invoke_verb "{\"route\":\"alice:poke\",\"input\":{\"path\":\"bob/t_$mode\"}}"
     refused_call && ok "[$mode] invoke_verb is refused or fails under the scope" || bad "[$mode] invoke_verb ran: $(call_text)"
+    REFUSAL=$(call_msg)
     hit "bob/t_$mode" && bad "[$mode] invoke_verb wrote bob's object" || ok "[$mode] still unchanged after invoke_verb"
     if [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
-      call_msg | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $(call_msg)"
+      printf '%s' "$REFUSAL" | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $REFUSAL"
     fi
   fi
   mcp_stop
@@ -155,7 +156,7 @@ for mode in refuse read-only allow; do
   start_bob "$mode"
   put_obj "bob/forge_$mode" "$BOB"
   FV="forged$(printf '%s' "$mode" | tr -d '-' | sed 's/^./\U&/')"
-  call deploy_verb "$(jq -nc --arg s "$POKE" --arg v "$FV" '{object:"bob",verb:$v,kind:"action",source:$s}')"
+  call deploy_verb "$(jq -nc --arg s "$POKE" --arg v "$FV" '{object:"bob",verb:$v,kind:"action",compose:"deny",source:$s}')"
   refused_call && bad "[$mode] deploy_verb of bob's own action failed: $(call_msg)" || ok "[$mode] bob deployed an action through deploy_verb"
   call invoke_verb "$(jq -nc --arg r "bob:$FV" --arg p "bob/forge_$mode" '{route:$r,input:{path:$p}}')"
   if [ "$HAS_OWNED" = 1 ] || [ "$mode" = allow ]; then
@@ -184,8 +185,9 @@ for mode in refuse read-only allow; do
       || echo "  skip : [$mode] bob may not PUT alice, so the accessor never ran: $(call_msg)"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ] || [ "$HAS_OWNED" != 1 ]; then
     refused_call && ok "[$mode] put_object on alice's accessor is refused" || bad "[$mode] put_object ran through a foreign accessor: $(call_text)"
+    REFUSAL=$(call_msg)
     hit bob/acc && bad "[$mode] the accessor wrote bob's object" || ok "[$mode] bob's object is unchanged"
-    call_msg | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $(call_msg)"
+    printf '%s' "$REFUSAL" | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $REFUSAL"
   fi
   mcp_stop
 done
@@ -230,8 +232,14 @@ if [ "$HAS_DELEG" = 1 ]; then
       mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$DTOK" "$VAR=$mode"
       call invoke_verb "$(jq -nc --arg p "alice/dg_$mode" '{route:"alice:poke",input:{path:$p}}')"
       refused_call && ok "[$mode] a read-only delegated token's action is refused" || bad "[$mode] a delegated read-only token ran an action: $(call_text)"
-      printf '%s' "$BODY" | jq -e '.result.structuredContent.restact_code == "delegation-bound"' >/dev/null 2>&1 \
-        && ok "[$mode] the host's delegation-bound refusal is what the caller sees" || bad "[$mode] not delegation-bound: $(call_msg)"
+      # The bridge parses no token, so where it refuses locally (refuse, or read-only on a host without
+      # the scope) the call never reaches the host; the host's wording is seen wherever the call is sent.
+      if [ "$mode" = refuse ] || { [ "$mode" = read-only ] && [ "$HAS_SCOPE" != 1 ]; }; then
+        call_msg | grep -q "$VAR" && ok "[$mode] refused locally, naming $VAR" || bad "[$mode] not the bridge's refusal: $(call_msg)"
+      else
+        printf '%s' "$BODY" | jq -e '.result.structuredContent.restact_code == "delegation-bound"' >/dev/null 2>&1 \
+          && ok "[$mode] the host's delegation-bound refusal is what the caller sees" || bad "[$mode] not delegation-bound: $(call_msg)"
+      fi
       hit "alice/dg_$mode" "$ALICE" && bad "[$mode] the delegated token wrote" || ok "[$mode] nothing was written"
       mcp_stop
     done

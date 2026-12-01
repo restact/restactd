@@ -279,6 +279,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.max_source_bytes,
                 config.max_blob_bytes,
                 config.file_root.clone(),
+                config.foreign_actions,
             )
             .await?;
         }
