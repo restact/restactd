@@ -66,6 +66,13 @@ call. A shadow the caller may execute (ADR-0118 D9) is therefore its own listed 
 routes (deeper level first, then leftmost literal) selects it. The only listed-nothing case is the sub-token. This is
 tested, not assumed: the shadow case in D6.
 
+**One entry per route.** The MUST also bounds the listing from above: a route lists at most once, as the definition that
+runs. An upload that shadows a native default at one key is that definition (ADR-0052: resolution ranks the upload over
+the default whatever the policies say), so `Registry::descriptors` leaves the shadowed default out. When the upload is
+owner-only and the default public, a caller other than the owner is refused the upload whatever it sends, so the route is
+not listed to that caller at all: the native default is not listed in its place, because it does not run there. The owner
+sees one entry, the upload, with `ownedByCaller: true`.
+
 ### D3 — One entry builder
 
 `discovery.rs` gains one `pub(crate)` builder from a verb and the principal to `{route, ownedByCaller, verb}`. `discovery()`

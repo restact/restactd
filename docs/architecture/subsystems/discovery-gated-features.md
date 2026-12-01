@@ -4,6 +4,7 @@ name: 'Discovery-gated optional features: small core + advertised extensions'
 sources:
   - path: host/src/discovery.rs
   - path: host/src/openapi_doc.rs
+  - path: host/src/mcp_facet.rs
   - path: host/src/verb_schema.rs
   - path: conformance/src/main.rs
   - path: conformance/src/checkdocs.rs
@@ -36,6 +37,11 @@ advertised features (an unadvertised optional feature is skipped, not failed;
 serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
 never reveals more than discovery shows the same caller. Both list only the verbs the caller may read, invoke or manage, and answer `401` to a bad credential. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of
 it treat unadvertised features as absent too.
+
+Each entry of the discovery `verbs` array is built by one function, `verb_entry_json`, which both discovery and the `/mcp`
+facet's `list_verbs` call. It adds `ownedByCaller` (feature `verb-owned-by-caller`, ADR-0191) beside `route` and
+`verb`: the caller compared with the stored owner, false for anonymous, never inside the descriptor that `meta` and
+`/openapi.json` reuse. `Registry::descriptors` yields one entry per route (an upload over a native default).
 
 Every check id maps to the specification document and section that define it
 (`conformance/src/checkdocs.rs`), and the report label comes from that table. `--profile core`

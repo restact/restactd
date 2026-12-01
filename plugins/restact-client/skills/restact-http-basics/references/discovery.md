@@ -21,7 +21,7 @@ advertises.
     "defaultCapabilities": { "world": "…", "interfaces": ["…"], "networkAccess": "none", "…": "…" }
   },
   "verbs": [
-    { "route": "docs:wordCount", "verb": { "name": "wordCount", "kind": "function",
+    { "route": "docs:wordCount", "ownedByCaller": false, "verb": { "name": "wordCount", "kind": "function",
         "binding": "collection", "capabilities": {"…": "…"}, "callGraph": [], "…": "…" } }
   ]
 }
@@ -29,7 +29,10 @@ advertises.
 
 Discovery lists only the verbs the caller may read or invoke (or owns), so two
 callers can see different lists; a bad credential gets `401`. Responses vary on
-the identity headers. Descriptors are redacted (per-property `default`/`acl`
+the identity headers. With `verb-owned-by-caller`, each entry carries `ownedByCaller`
+(beside `route` and `verb`, never inside `verb`): `true` when the caller owns the
+definition at that route, `false` otherwise and always for the anonymous caller. It is
+advice, not authority; with the token absent, treat every verb as another principal's. Descriptors are redacted (per-property `default`/`acl`
 stripped); an authenticated read of `…:<verb>/meta` that the verb's `read`
 policy admits serves the full descriptor (a born-private verb's `meta` is
 owner-only, `403` for others).
@@ -93,6 +96,7 @@ owner-only, `403` for others).
 | `query-input` | function input via `?input=`; a core rule, so every function path takes it and the token is always advertised |
 | `openapi-document` | `GET /openapi.json` — a generated OpenAPI 3.1 description of the live surface (always advertised on the reference host); merged with an operator-supplied base document when `RESTACT_OPENAPI_SPEC` is set (ADR-0055) |
 | `verb-schemas` | a deploy may declare `input_schema`/`output_schema` (JSON Schema 2020-12, ≤ 8 KiB each, advisory, never enforced); they appear as `inputSchema`/`outputSchema` in the verb's discovery entry and `meta`, and type `/openapi.json` and `restact mcp` tools (for an HTTP verb the declared output types `body`, not the whole tool result). Send the parameters only when this token is present |
+| `verb-owned-by-caller` | every discovery entry carries a boolean `ownedByCaller` (always advertised; ADR-0191). Absent member or token: another principal's code |
 | `verb-http-handler` | `http=true` deploys (with `request_headers`, `http_produces`, `redirects`): the verb sets its own status, `Location`, header fields and content type. `service.httpVerbs.requestHeaders` lists the request-header ceiling. An HTTP verb's descriptor carries `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) and lists `rest-act:plugin/request` and `/response` in `interfaces`. Send the parameters only when the token is present |
 | `webhook-verification` | `verify=<scheme>` and `verify_secret=<ref>` deploys: the host checks a webhook's signature and replay before the verb runs. `service.httpVerbs.webhookSchemes` lists the schemes (`github`, `stripe`, `slack`, `standard-webhooks`). Send the parameters only when the token is present; see `restact-publish-verbs/references/verifiers.md` |
 

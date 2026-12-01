@@ -703,6 +703,14 @@ manage, so two callers can see different lists; a credential that fails is refus
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and one computed for a signed-in caller is `Cache-Control: private, no-cache`.
 
+Each entry of `verbs` is `{ "route", "ownedByCaller", "verb" }` (feature `verb-owned-by-caller`, always advertised).
+`ownedByCaller` is `true` when the caller owns the definition at that route, `false` otherwise, and always `false` for
+the anonymous caller, even on an open host. For a delegated token it is the grant's subject's answer. It is on every
+entry, not inside `verb`, so `:verb/meta`, `/openapi.json` and `$verbs` do not carry it. It names no principal
+and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it
+for no decision. A route with a native default and an upload lists once, as the upload that runs, and a definition the
+caller may not run is not listed. The `/mcp` facet's `list_verbs` returns the same entries.
+
 `service.acceptedSourceLanguages` lists the upload `Content-Type`s the host accepts — always
 `["application/wasm"]`, plus each source language with a registered runtime (e.g.
 `"text/javascript"`). When a non-wasm language is available the host also advertises the
