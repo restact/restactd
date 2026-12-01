@@ -786,6 +786,19 @@ fn the_victim_builders_finish_under_the_tick_cap() {
     }
 }
 
+/// The victims of the reviver reentrancy cells parse under the cap on their own, so those cells end in the walk.
+#[test]
+fn the_reviver_victims_parse_under_the_tick_cap() {
+    let Some(sh) = shared() else { return };
+    for (name, victim) in [
+        ("array text", r#"'[' + '1,'.repeat(1499) + '1]'"#),
+        ("object text", r#"(function () { var p = []; for (var i = 0; i < 600; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#),
+    ] {
+        let r = run_with_ticks(sh, &format!("var v = {victim}; function invoke(i){{ JSON.parse(v); return 'done'; }}"), None, Some(3));
+        assert!(builder_ok(&r), "the {name} does not parse under the 3-tick cap: {}", r.answer);
+    }
+}
+
 /// A list the cap stops while it is built never reaches its callee: 65,535 holes cost 4 ticks of reads, so a 3-tick cap
 /// ends the call inside the list, and the callee (which logs `cb` when it runs) is not called.
 #[test]
@@ -2005,4 +2018,130 @@ fn json_stringify_agrees_with_a_manual_build_for_every_property_count_around_a_c
     if !a.is_empty() {
         assert_eq!(a, "ok:", "JSON.stringify differs from a manual build for these property counts");
     }
+}
+
+// JSON.parse converts its source to UTF-8 in one call that nothing polls (the length is charged before and after it), so a
+// source of a million characters is one stretch of 15 to 70M fuel. The sources are flat strings before the marker, so the
+// rope's flatten is not part of the call, and their results are small or cheap to free.
+hot_setup_cases! {
+    json_parse_text_of_300_long_strings_in_a_loop => r#"var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 300; i++) p.push('"' + x + '"'); var t = '[' + p.join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_text_of_300_long_wide_strings_in_a_loop => r#"var x = String.fromCharCode(256).repeat(4096), p = []; for (var i = 0; i < 300; i++) p.push('"' + x + '"'); var t = '[' + p.join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_text_of_200k_integer_keys_in_a_loop => r#"var t = '{'; for (var b = 0; b < 2000; b++) { var p = []; for (var j = 0; j < 100; j++) p.push('"' + (b * 100 + j) + '":1'); t += p.join(',') + ','; } t += '"z":1}'; var p = null; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    // A text of about 600k characters converts in one stretch under the ceiling; the pieces a fix cuts the conversion into
+    // must not charge it twice.
+    control_json_parse_text_of_150_long_strings_in_a_loop => r#"var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 150; i++) p.push('"' + x + '"'); var t = '[' + p.join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+}
+
+// The text length at which the conversion starts to be charged is 1,024 characters.
+hot_cases! {
+    control_json_parse_text_of_1023_chars_in_a_loop => r#"var t = '[' + '1,'.repeat(510) + '1]'; for (;;) { JSON.parse(t); }"#;
+    control_json_parse_text_of_1025_chars_in_a_loop => r#"var t = '[' + '1,'.repeat(511) + '1]'; for (;;) { JSON.parse(t); }"#;
+}
+
+// The reviver walk (internalize_json_property) calls the reviver for every value, with a fresh context object and an atom per
+// index or name: about 5k fuel an element, and a call into script from C ticks the interrupt counter only once per 10k calls, so
+// a walk of any length over 10k elements is a stretch of about 47M fuel and a shorter one is the whole walk.
+hot_setup_cases! {
+    json_parse_reviver_over_array_of_5k_in_a_loop => r#"var t = '[' + '1,'.repeat(4999) + '1]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_over_array_of_50k_in_a_loop => r#"var t = '[' + '1,'.repeat(49999) + '1]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_over_object_of_5k_properties_in_a_loop => r#"var p = []; for (var i = 0; i < 5000; i++) p.push('"k' + i + '":1'); var t = '{' + p.join(',') + '}', rv = function (k, v) { return v; }; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_over_object_of_5k_integer_keys_in_a_loop => r#"var p = []; for (var i = 0; i < 5000; i++) p.push('"' + i + '":1'); var t = '{' + p.join(',') + '}', rv = function (k, v) { return v; }; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_that_deletes_over_array_of_5k_in_a_loop => r#"var t = '[' + '1,'.repeat(4999) + '1]', rv = function (k, v) { return k === '' ? v : undefined; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_over_nested_arrays_in_a_loop => r#"var t = '[' + '[1,2],'.repeat(1999) + '[1,2]]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+}
+
+// A walk of 31 values stays under one chunk of 32 and a walk of 33 polls once inside it: the 33 stays a control, the 31 is
+// charged only by the debit after the walk.
+hot_setup_cases! {
+    json_parse_reviver_over_31_element_array_in_a_loop => r#"var t = '[' + '1,'.repeat(30) + '1]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    control_json_parse_reviver_over_33_element_array_in_a_loop => r#"var t = '[' + '1,'.repeat(32) + '1]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+}
+
+// A tiny source with a reviver: a charge for work not done would show as a tick that costs too little fuel (ADR-0182 D3's floor).
+floor_cases! {
+    json_parse_reviver_tiny_in_a_loop => r#"var rv = function (k, v) { return v; }; for (;;) { JSON.parse('[1]', rv); }"#;
+    json_parse_reviver_tiny_object_in_a_loop => r#"var rv = function (k, v) { return v; }; for (;;) { JSON.parse('{"a":1}', rv); }"#;
+}
+
+// A Proxy's own-key list is read through its ownKeys trap, then each key's descriptor through getOwnPropertyDescriptor for
+// the readers that keep enumerable names only: one call into script from C per key, about 5k fuel each, with no poll between
+// them (Reflect.ownKeys makes no such call and stays under the ceiling). The group is named so it can be dropped as one.
+hot_setup_cases! {
+    proxy_own_keys_object_keys_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Object.keys(px); }"#;
+    proxy_own_keys_json_stringify_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { JSON.stringify(px); }"#;
+    proxy_own_keys_object_entries_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Object.entries(px); }"#;
+    proxy_own_keys_for_in_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { for (var q in px) {} }"#;
+    control_proxy_own_keys_reflect_own_keys_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Reflect.ownKeys(px); }"#;
+}
+
+// What the walk and the key reads answer does not depend on where they are polled: a reviver that throws, deletes the
+// holder's other members or shortens it mid-walk, and a trap that throws or reports fewer keys on a later call.
+#[test]
+fn json_parse_reviver_that_throws_mid_walk() {
+    let body = r#"var n = 0, t = '[' + '1,'.repeat(299) + '1]'; JSON.parse(t, function (k, v) { if (++n === 200) throw new RangeError('stop'); return v; }); return 'ok:no throw';"#;
+    let a = script_answer("reviver throws", body);
+    assert_one_of("reviver throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn json_parse_reviver_that_shortens_the_array_it_walks() {
+    let body = r#"var t = '[' + '1,'.repeat(99) + '1]', seen = 0; var r = JSON.parse(t, function (k, v) { if (k === '10') this.length = 5; if (k !== '') seen++; return v; }); return 'ok:' + r.length + ',' + seen;"#;
+    let a = script_answer("reviver shortens the array", body);
+    assert_one_of("reviver shortens the array", &a, &["ok:11,100"]);
+}
+
+#[test]
+fn json_parse_reviver_that_deletes_the_members_not_yet_walked() {
+    let body = r#"var p = []; for (var i = 0; i < 100; i++) p.push('"k' + i + '":' + i); var seen = []; var r = JSON.parse('{' + p.join(',') + '}', function (k, v) { if (k === 'k3') { for (var j = 4; j < 100; j++) delete this['k' + j]; } if (k !== '') seen.push(k); return v; }); return 'ok:' + Object.keys(r).length + ',' + seen.length;"#;
+    let a = script_answer("reviver deletes the rest", body);
+    assert_one_of("reviver deletes the rest", &a, &["ok:4,100"]);
+}
+
+#[test]
+fn json_parse_reviver_over_a_large_array_returns_what_it_is_given_and_what_it_replaces() {
+    let body = r#"var t = '[' + '1,'.repeat(9999) + '1]'; var a = JSON.parse(t, function (k, v) { return k === '' ? v : v + 1; }); var b = JSON.parse(t, function (k, v) { return k === '' || Number(k) % 2 ? v : undefined; }); var c = 0; for (var i = 0; i < a.length; i++) c += a[i]; return 'ok:' + a.length + ',' + c + ',' + (b.length) + ',' + (0 in b);"#;
+    let a = script_answer("reviver result", body);
+    assert_one_of("reviver result", &a, &["ok:10000,20000,10000,false"]);
+}
+
+#[test]
+fn json_parse_reviver_over_a_large_object_keeps_the_member_order() {
+    let body = r#"var p = []; for (var i = 0; i < 3000; i++) p.push('"k' + i + '":' + i); var order = []; var r = JSON.parse('{' + p.join(',') + '}', function (k, v) { if (k !== '') order.push(k); return k === 'k7' ? undefined : v; }); var bad = 0; for (var i = 0; i < 3000; i++) if (order[i] !== 'k' + i) bad++; return 'ok:' + bad + ',' + order.length + ',' + Object.keys(r).length + ',' + ('k7' in r);"#;
+    let a = script_answer("reviver order", body);
+    assert_one_of("reviver order", &a, &["ok:0,3000,2999,false"]);
+}
+
+#[test]
+fn proxy_own_keys_trap_that_throws_in_the_descriptor_read_mid_list() {
+    let body = r#"var n = 0, ks = []; for (var i = 0; i < 300; i++) ks.push('k' + i); var p = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { if (++n === 200) throw new RangeError('stop'); return { value: 1, enumerable: true, configurable: true }; } }); Object.keys(p); return 'ok:no throw';"#;
+    let a = script_answer("descriptor trap throws", body);
+    assert_one_of("descriptor trap throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn proxy_own_keys_list_shortened_by_a_descriptor_trap_mid_list() {
+    let body = r#"var ks = []; for (var i = 0; i < 300; i++) ks.push('k' + i); var p = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function (t, k) { if (k === 'k10') ks.length = 0; return { value: 1, enumerable: true, configurable: true }; } }); return 'ok:' + Object.keys(p).length;"#;
+    let a = script_answer("descriptor trap shortens the list", body);
+    assert_one_of("descriptor trap shortens the list", &a, &["ok:300"]);
+}
+
+// Past a depth the parser answers with a catchable error; it must not run the wasm stack out (a trap no script can catch).
+#[test]
+fn json_parse_nesting_depth_3000_is_a_catchable_error_or_a_value() {
+    let body = r#"var t = '['.repeat(3000) + ']'.repeat(3000); JSON.parse(t); return 'ok:parsed';"#;
+    let a = script_answer("nested arrays", body);
+    assert_one_of("nested arrays", &a, &["ok:parsed", "threw:"]);
+}
+
+#[test]
+fn json_parse_object_nesting_depth_3000_is_a_catchable_error_or_a_value() {
+    let body = r#"var t = '{"a":'.repeat(3000) + '1' + '}'.repeat(3000); JSON.parse(t); return 'ok:parsed';"#;
+    let a = script_answer("nested objects", body);
+    assert_one_of("nested objects", &a, &["ok:parsed", "threw:"]);
+}
+
+// A reviver's hooks, as for every builtin that calls script: the interrupt error runs none, and the call answers cpu-budget.
+reentrancy_cases! {
+    reentrancy_json_parse_reviver_over_array => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; return '[' + '1,'.repeat(1499) + '1]'; })()"#, "h.length = 0", "JSON.parse(v, rv)";
+    reentrancy_json_parse_reviver_over_object => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; var p = []; for (var i = 0; i < 600; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#, "for (var q in h) delete h[q]", "JSON.parse(v, rv)";
 }

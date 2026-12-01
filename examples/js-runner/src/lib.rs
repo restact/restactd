@@ -2991,15 +2991,21 @@ mod builtin_abort_tests {
     /// least that lets `setup` finish, so the abort lands in each phase of the call, and the memory in use after each is what
     /// it was before (the result is dropped by the statement).
     fn a_call_cut_off_at_every_tick_leaves_nothing_behind(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str) {
-        sweep_cuts(setup, script, what, span, step, release, false);
+        sweep_cuts(setup, script, what, span, step, release, false, "");
+    }
+
+    /// The same sweep from the first cap at which `plain` (the call without its callback) finishes, so every cut it counts
+    /// lies in the work the callback adds.
+    fn a_walk_cut_off_at_every_tick_leaves_nothing_behind(setup: &str, plain: &str, script: &str, what: &str, span: u32) {
+        sweep_cuts(setup, script, what, span, 1, "", false, plain);
     }
 
     /// The same sweep over the last `span` ticks before the call finishes, for a stage that comes after a long build.
     fn a_call_cut_off_in_its_last_ticks_leaves_nothing_behind(setup: &str, script: &str, what: &str, span: u32) {
-        sweep_cuts(setup, script, what, span, 1, "", true);
+        sweep_cuts(setup, script, what, span, 1, "", true, "");
     }
 
-    fn sweep_cuts(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str, from_end: bool) {
+    fn sweep_cuts(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str, from_end: bool, plain: &str) {
         let ready = |cap: u32| {
             let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
             let ctx = rquickjs::Context::full(&rt).unwrap();
@@ -3025,6 +3031,21 @@ mod builtin_abort_tests {
             done.saturating_sub(span).max(first)
         } else {
             first
+        };
+        let first = if plain.is_empty() {
+            first
+        } else {
+            (first..)
+                .find(|cap| {
+                    let (_, rt, ctx) = ready(*cap);
+                    let _ = &rt;
+                    ctx.with(|c| {
+                        let ok = c.eval::<(), _>(plain).is_ok();
+                        let _ = c.catch();
+                        ok
+                    })
+                })
+                .unwrap()
         };
         // A reference leaked to an object the script still holds frees nothing until the script lets go of it, so `release`
         // drops the script's own references and the memory is compared with a run that never made the call.
@@ -3114,6 +3135,22 @@ mod builtin_abort_tests {
         }
     }
 
+    /// A reviver walk cut off at any tick frees the parse record, the property names it listed, the context object and the
+    /// value it holds. The sweep starts at a cap the plain parse fits under, so every cut it counts lies in the walk.
+    #[test]
+    fn an_aborted_json_parse_reviver_walk_frees_what_it_holds() {
+        const RV: &str = "var rv = function (k, v) { return v; }, rvdel = function (k, v) { return k === '' ? v : undefined; };";
+        for (setup, script, what) in [
+            ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rv)", "reviver over an array"),
+            ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rvdel)", "deleting reviver over an array"),
+            ("var t = '[' + '[1,2],'.repeat(399) + '[1,2]]';", "JSON.parse(t, rv)", "reviver over nested arrays"),
+            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":\"v' + i + '\"'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rv)", "reviver over an object of strings"),
+            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":{}'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rvdel)", "deleting reviver over integer keys"),
+        ] {
+            a_walk_cut_off_at_every_tick_leaves_nothing_behind(&format!("{RV} {setup}"), "JSON.parse(t)", script, what, 40);
+        }
+    }
+
     /// Each localized string is a fresh flat copy of 40,000 characters (a slice shares its source and a repeat spends the
     /// cut on its own copy), so the append that is cut off is the last holder of it and a leak is over the harness's margin.
     #[test]
@@ -3199,6 +3236,32 @@ mod builtin_abort_tests {
     #[test]
     fn regexp_forward_named_back_references_finish_under_the_cap() {
         expect_ok("forward back-references", "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }");
+    }
+
+    // JSON.parse's reviver walk calls the reviver for every value with a context object of its own, about 4,700 fuel a value,
+    // and nothing in the walk is charged: a walk of 1,500 values is over the cap of 30,000 units and under the 10,000 calls
+    // that make the interpreter's counter tick. The text is parsed (about a tick) before the walk starts.
+    abort_cases! {
+        json_parse_reviver_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return v; })";
+        json_parse_reviver_over_object => "var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_over_integer_keys => "var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_that_deletes_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return k === '' ? v : undefined; })";
+        json_parse_reviver_over_nested_arrays => "var t = '[' + '[1,2],'.repeat(399) + '[1,2]]'; JSON.parse(t, function (k, v) { return v; })";
+    }
+
+    /// The texts of the reviver cells parse under the cap on their own, so those cells end in the walk.
+    #[test]
+    fn the_reviver_victims_parse_under_the_cap() {
+        expect_ok("array text", "function invoke(i){ var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t); return 'done'; }");
+        expect_ok("object text", "function invoke(i){ var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("integer-key text", "function invoke(i){ var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("nested text", "function invoke(i){ var t = '[' + '[1,2],'.repeat(399) + '[1,2]]'; JSON.parse(t); return 'done'; }");
+    }
+
+    /// A long source is charged before its UTF-8 conversion, so a cap stops the call without converting it.
+    #[test]
+    fn json_parse_of_a_long_text_is_cut_off_before_its_conversion() {
+        expect_abort("long text", &format!("function invoke(i){{ var s = {}; JSON.parse('\"' + s + '\"'); return 'done'; }}", big!(21)));
     }
 
     /// The victim builders must themselves finish under the cap their cell runs under, or a cell would end in its builder
