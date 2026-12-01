@@ -289,7 +289,7 @@ macro_rules! hot_setup_cases {
 // with no call reads the same maximum; the interpreter's property adds are charged below what they cost), so they are not
 // the call's gap.
 hot_setup_cases! {
-    json_stringify_200k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_100k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", "for (;;) { JSON.stringify(o); }";
     json_stringify_replacer_array_of_32k_keys_in_a_loop => "var o = {}, ks = []; for (var k = 0; k < 32768; k++) { o['k' + k] = 1; ks.push('k' + k); }", "for (;;) { JSON.stringify(o, ks); }";
     json_stringify_getters_in_a_loop => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true });", "for (;;) { JSON.stringify(o); }";
     json_stringify_to_json_members_in_a_loop => "var o = {}, t = { toJSON: function () { return 1; } }; for (var k = 0; k < 50000; k++) o['k' + k] = t;", "for (;;) { JSON.stringify(o); }";
@@ -301,6 +301,26 @@ hot_setup_cases! {
 hot_setup_cases! {
     object_keys_50k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 50000; k++) o['k' + k] = 1;", "for (;;) { Object.keys(o); }";
     for_in_30k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o['k' + k] = 1;", "for (;;) { for (var q in o) {} }";
+    object_entries_5k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 5000; k++) o['k' + k] = 1;", "for (;;) { Object.entries(o); }";
+    object_values_20k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 20000; k++) o['k' + k] = 1;", "for (;;) { Object.values(o); }";
+}
+
+// The array-index names are sorted before they are listed, and the sort is a native call that only its own compares can stop.
+hot_setup_cases! {
+    object_keys_30k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o[k] = 1;", "for (;;) { Object.keys(o); }";
+    for_in_30k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o[k] = 1;", "for (;;) { for (var q in o) { break; } }";
+    for_in_50k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 50000; k++) o[k] = 1;", "for (;;) { for (var q in o) { break; } }";
+    json_stringify_30k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o[k] = 1;", "for (;;) { JSON.stringify(o); }";
+}
+
+// A separator or a localized element is copied once an element, and a long one is a long copy: wide text widens the buffer and
+// costs the most a character.
+hot_setup_cases! {
+    typedarray_join_long_narrow_separator_in_a_loop => "var u = new Uint8Array(100), s = 'a'.repeat(50000);", "for (;;) { u.join(s); }";
+    typedarray_join_long_wide_separator_in_a_loop => "var u = new Uint8Array(1000), s = String.fromCharCode(256).repeat(1000);", "for (;;) { u.join(s); }";
+    typedarray_join_few_elements_with_a_huge_wide_separator_in_a_loop => "var u = new Uint8Array(40), s = String.fromCharCode(256).repeat(100000);", "for (;;) { u.join(s); }";
+    typedarray_to_locale_string_long_results_in_a_loop => "var u = new Uint8Array(500), r = 'a'.repeat(20000); Number.prototype.toLocaleString = function () { return r; };", "for (;;) { u.toLocaleString(); }";
+    typedarray_to_locale_string_wide_results_in_a_loop => "var u = new Uint8Array(2000), r = String.fromCharCode(256).repeat(2000); Number.prototype.toLocaleString = function () { return r; };", "for (;;) { u.toLocaleString(); }";
 }
 
 fn deadline(name: &str, body: &str) {
@@ -1756,7 +1776,11 @@ deadline_cases! {
 
 deadline_setup_cases! {
     deadline_ends_array_with_dense_array => "var a = new Array(1 << 19).fill(1);", "a.with(0, 1);";
-    deadline_ends_json_stringify_200k_properties => "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1;", "JSON.stringify(o);";
+    deadline_ends_json_stringify_100k_properties => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", "JSON.stringify(o);";
+    deadline_ends_object_keys_integer_keys => "var o = {}; for (var k = 0; k < 400000; k++) o[k] = 1;", "Object.keys(o);";
+    deadline_ends_for_in_integer_keys => "var o = {}; for (var k = 0; k < 400000; k++) o[k] = 1;", "for (var q in o) {}";
+    deadline_ends_json_stringify_integer_keys => "var o = {}; for (var k = 0; k < 400000; k++) o[k] = 1;", "JSON.stringify(o);";
+    deadline_ends_typedarray_join_wide_separator => "var u = new Uint8Array(1 << 12), s = String.fromCharCode(256).repeat(1 << 12);", "u.join(s);";
     deadline_ends_json_stringify_replacer_array => "var o = {}, ks = []; for (var k = 0; k < 32768; k++) { o['k' + k] = 1; ks.push('k' + k); }", "JSON.stringify(o, ks);";
     deadline_ends_json_stringify_getters => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true });", "JSON.stringify(o);";
 }

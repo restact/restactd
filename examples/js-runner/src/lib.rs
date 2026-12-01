@@ -2986,6 +2986,91 @@ mod builtin_abort_tests {
         }
     }
 
+    /// A name list or an iterator cut off at any point of its build, its sort, its release or the array it fills frees what it
+    /// holds. The cap is raised one tick at a time from the least that lets `setup` finish, so the abort lands in each phase of
+    /// the call, and the memory in use after each is what it was before (the result is dropped by the statement).
+    fn a_name_list_cut_off_anywhere_leaves_nothing_behind(setup: &str, script: &str, what: &str, span: u32, step: usize) {
+        let ready = |cap: u32| {
+            let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
+            let ctx = rquickjs::Context::full(&rt).unwrap();
+            let ok = ctx.with(|c| {
+                let ok = c.eval::<(), _>(setup).is_ok();
+                let _ = c.catch();
+                ok
+            });
+            (ok, rt, ctx)
+        };
+        let first = (1u32..).find(|cap| ready(*cap).0).unwrap();
+        let mut cut = 0;
+        for cap in (first..first + span).step_by(step) {
+            let (ok, rt, ctx) = ready(cap);
+            assert!(ok, "{what}: the setup is cut off at {cap} ticks but not at {first}");
+            rt.run_gc();
+            let before = rt.memory_usage().malloc_size;
+            ctx.with(|c| {
+                if c.eval::<(), _>(script).is_err() {
+                    cut += 1;
+                }
+                let _ = c.catch();
+            });
+            rt.run_gc();
+            let after = rt.memory_usage().malloc_size;
+            assert!(after < before + (1 << 14), "{what} cut off at {cap} ticks left {} bytes behind", after.saturating_sub(before));
+        }
+        assert!(cut > 0, "{what} was never cut off over {span} ticks past the setup");
+    }
+
+    const STRING_KEYS: &str = "var o = {}; for (var k = 0; k < 60000; k++) o['k' + k] = 1; o.k0;";
+    const INTEGER_KEYS: &str = "var o = {}; for (var k = 0; k < 60000; k++) o[k] = 1; o[0];";
+
+    /// A list of 60,000 names of each kind, through each reader of it: the count and fill passes, the sort of the integer
+    /// names, the array of values, the iterator's own table, and the release of the list.
+    #[test]
+    fn an_aborted_name_list_of_string_keys_frees_what_it_holds() {
+        for (script, what) in [
+            ("Object.keys(o)", "Object.keys"),
+            ("Object.values(o)", "Object.values"),
+            ("Object.entries(o)", "Object.entries"),
+            ("JSON.stringify(o)", "JSON.stringify"),
+            ("for (var q in o) {}", "for-in"),
+            ("Reflect.ownKeys(o)", "Reflect.ownKeys"),
+        ] {
+            a_name_list_cut_off_anywhere_leaves_nothing_behind(STRING_KEYS, script, what, 40, 3);
+        }
+    }
+
+    #[test]
+    fn an_aborted_name_list_of_integer_keys_frees_what_it_holds() {
+        for (script, what) in [
+            ("Object.keys(o)", "Object.keys of integer keys"),
+            ("Object.entries(o)", "Object.entries of integer keys"),
+            ("JSON.stringify(o)", "JSON.stringify of integer keys"),
+            ("for (var q in o) {}", "for-in over integer keys"),
+        ] {
+            a_name_list_cut_off_anywhere_leaves_nothing_behind(INTEGER_KEYS, script, what, 60, 3);
+        }
+    }
+
+    /// The names of a fast array and of a String object are made from its indices, and a long list of a prototype's names is
+    /// released before for-in turns to its slow path.
+    #[test]
+    fn an_aborted_name_list_of_an_array_a_string_object_and_a_prototype_frees_what_it_holds() {
+        for (setup, script, what) in [
+            ("var a = new Array(200000).fill(0); a.length;", "Object.keys(a)", "Object.keys of a fast array"),
+            ("var a = new Array(200000).fill(0); a.length;", "for (var q in a) {}", "for-in over a fast array"),
+            ("var a = new Array(200000).fill(0); a.length;", "JSON.stringify(Object.keys(a))", "JSON.stringify of the keys of a fast array"),
+            ("var s = new String('a'.repeat(200000)); s.length;", "Object.keys(s)", "Object.keys of a String object"),
+            ("var s = new String('a'.repeat(200000)); s.length;", "for (var q in s) {}", "for-in over a String object"),
+            (
+                "var p = {}; for (var k = 0; k < 60000; k++) p['k' + k] = 1; var o = Object.create(p); o.x = 1; p.k0;",
+                "for (var q in o) {}",
+                "for-in over an object whose prototype holds many enumerable names",
+            ),
+        ] {
+            a_name_list_cut_off_anywhere_leaves_nothing_behind(setup, script, what, 40, 3);
+        }
+    }
+
     /// One test per operation, so a failure names the builtin that left memory behind.
     macro_rules! leak_cases {
         ($($name:ident => $setup:expr, $script:expr;)*) => {$(
@@ -3006,6 +3091,9 @@ mod builtin_abort_tests {
         an_aborted_string_raw_of_a_long_template_frees_what_it_holds => "var o = { raw: { length: 1 << 19 } }; o.raw.length;", "String.raw(o)";
         an_aborted_typedarray_join_frees_what_it_holds => "var u = new Uint8Array(1 << 21); u[0] = 1;", "u.join()";
         an_aborted_wide_typedarray_join_frees_what_it_holds => "var u = new Float64Array(1 << 19); u[0] = 1;", "u.join(', ')";
+        an_aborted_typedarray_join_with_a_long_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 14), s = 'a'.repeat(1 << 12); u[0] = 1;", "u.join(s)";
+        an_aborted_typedarray_join_with_a_long_wide_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 12), s = String.fromCharCode(256).repeat(1 << 12); u[0] = 1;", "u.join(s)";
+        an_aborted_typedarray_to_locale_string_of_long_results_frees_what_it_holds => "var u = new Uint8Array(1 << 12), r = 'a'.repeat(1 << 12); Number.prototype.toLocaleString = function () { return r; }; u[0] = 1;", "u.toLocaleString()";
         an_aborted_typedarray_slice_into_another_type_frees_what_it_holds => "var u = new Uint8Array(1 << 20); u[0] = 1; u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } };", "u.slice()";
     }
 
