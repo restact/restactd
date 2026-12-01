@@ -167,7 +167,19 @@ pub fn wait_for_bound_port(
     }
 }
 
-fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+/// [`wait_for_bound_port`] for a child whose stderr goes straight to a log file (a test reads that file back,
+/// so a drain thread must not sit between the child and the file): the file's text joins the panic.
+pub fn wait_for_bound_port_logged(child: &mut Child, stdout_log: &Arc<Mutex<Vec<u8>>>, stderr_path: &std::path::Path, timeout: Duration) -> u16 {
+    let none = Arc::new(Mutex::new(Vec::new()));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_for_bound_port(child, stdout_log, &none, timeout))).unwrap_or_else(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("no boot line; stderr log:\n{}", std::fs::read_to_string(stderr_path).unwrap_or_default())
+    })
+}
+
+/// Drain a child's piped stream into a shared buffer so the child never blocks on a full pipe.
+pub fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
     let h = std::thread::spawn(move || {
