@@ -3005,6 +3005,8 @@ mod builtin_abort_tests {
         sweep_cuts(setup, script, what, span, 1, "", true, "");
     }
 
+    // The sweeps differ in a few independent knobs, and every wrapper above fixes most of them.
+    #[allow(clippy::too_many_arguments)]
     fn sweep_cuts(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str, from_end: bool, plain: &str) {
         let ready = |cap: u32| {
             let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
@@ -3187,6 +3189,8 @@ mod builtin_abort_tests {
         an_aborted_wide_typedarray_join_frees_what_it_holds => "var u = new Float64Array(1 << 19); u[0] = 1;", "u.join(', ')";
         an_aborted_typedarray_join_with_a_long_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 14), s = 'a'.repeat(1 << 12); u[0] = 1;", "u.join(s)";
         an_aborted_typedarray_join_with_a_long_wide_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 12), s = String.fromCharCode(256).repeat(1 << 12); u[0] = 1;", "u.join(s)";
+        an_aborted_json_parse_of_a_long_wide_text_frees_what_it_holds => "var s = String.fromCharCode(256); while (s.length < (1 << 20)) s = s + s; s.length;", "JSON.parse('\"' + s + '\"')";
+        an_aborted_json_parse_of_a_long_latin1_text_frees_what_it_holds => "var s = String.fromCharCode(233); while (s.length < (1 << 21)) s = s + s; s.length;", "JSON.parse('\"' + s + '\"')";
         an_aborted_typedarray_slice_into_another_type_frees_what_it_holds => "var u = new Uint8Array(1 << 20); u[0] = 1; u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } };", "u.slice()";
     }
 
@@ -3238,29 +3242,29 @@ mod builtin_abort_tests {
         expect_ok("forward back-references", "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }");
     }
 
-    // JSON.parse's reviver walk calls the reviver for every value with a context object of its own, about 4,700 fuel a value,
-    // and nothing in the walk is charged: a walk of 1,500 values is over the cap of 30,000 units and under the 10,000 calls
-    // that make the interpreter's counter tick. The text is parsed (about a tick) before the walk starts.
+    // JSON.parse's reviver walk costs about 5,000 fuel a value (a call and a context object of its own) and polls 7 units at
+    // each. The victims hold enough values for the walk to pass the cap while the text parses under it (the cells below
+    // check that), so the cut lands in the walk.
     abort_cases! {
         json_parse_reviver_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return v; })";
-        json_parse_reviver_over_object => "var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
-        json_parse_reviver_over_integer_keys => "var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_over_object => "var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_over_integer_keys => "var p = []; for (var i = 0; i < 1000; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
         json_parse_reviver_that_deletes_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return k === '' ? v : undefined; })";
-        json_parse_reviver_over_nested_arrays => "var t = '[' + '[1,2],'.repeat(399) + '[1,2]]'; JSON.parse(t, function (k, v) { return v; })";
+        json_parse_reviver_over_nested_arrays => "var t = '[' + '[1,2],'.repeat(519) + '[1,2]]'; JSON.parse(t, function (k, v) { return v; })";
     }
 
     /// The texts of the reviver cells parse under the cap on their own, so those cells end in the walk.
     #[test]
     fn the_reviver_victims_parse_under_the_cap() {
         expect_ok("array text", "function invoke(i){ var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t); return 'done'; }");
-        expect_ok("object text", "function invoke(i){ var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
-        expect_ok("integer-key text", "function invoke(i){ var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
-        expect_ok("nested text", "function invoke(i){ var t = '[' + '[1,2],'.repeat(399) + '[1,2]]'; JSON.parse(t); return 'done'; }");
+        expect_ok("object text", "function invoke(i){ var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("integer-key text", "function invoke(i){ var p = []; for (var i = 0; i < 1000; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("nested text", "function invoke(i){ var t = '[' + '[1,2],'.repeat(519) + '[1,2]]'; JSON.parse(t); return 'done'; }");
     }
 
-    /// A long source is charged before its UTF-8 conversion, so a cap stops the call without converting it.
+    /// A long source is cut off by the cap while it is converted, not after: the conversion polls every chunk.
     #[test]
-    fn json_parse_of_a_long_text_is_cut_off_before_its_conversion() {
+    fn json_parse_of_a_long_text_is_cut_off_in_its_conversion() {
         expect_abort("long text", &format!("function invoke(i){{ var s = {}; JSON.parse('\"' + s + '\"'); return 'done'; }}", big!(21)));
     }
 
