@@ -3728,6 +3728,10 @@ mod rdt;
 #[path = "delegation_bound_gate_tests.rs"]
 mod d266;
 
+// ADR-0188: the MCP facet admits a delegated token (child module).
+#[path = "delegation_mcp_tests.rs"]
+mod mcpd;
+
 // restactd#737: a route that resolves to no verb answers `verb-not-deployed`; a verb that ran never passes it up.
 #[path = "verb_not_deployed_tests.rs"]
 mod vnd;

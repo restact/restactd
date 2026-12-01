@@ -7695,6 +7695,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
+    deleg_mcp_checks(r, &ah, &bh, latency_secs, has_js);
     pairwise_identity_checks(r, &ah, &bh, has_js, has_py);
     deleg_actor_py_checks(r, &ah, &bh, has_py);
 }
@@ -9257,12 +9258,14 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     let wait = || std::thread::sleep(std::time::Duration::from_secs(latency_secs));
     let groups = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()).map(|g| format!("Bearer {g}"));
     let feat = |t: &str| r.features.contains(t);
+    // A server that admits delegated tokens at /mcp (ADR-0188) is held to AUTHZ/DELEG-MCP-* instead of the refusal.
+    let mcp_refuses_delegated = feat("mcp-facet") && !feat("mcp-delegated-tokens");
     let (has_hist, has_sched, has_subs, has_sse, has_mcp, has_hooks, has_ti, has_secrets, has_ro) = (
         feat("verb-history"),
         feat("schedules"),
         feat("verb-subscriptions"),
         feat("event-subscriptions"),
-        feat("mcp-facet"),
+        mcp_refuses_delegated,
         feat("lifecycle-hooks"),
         feat("targeted-invalidation"),
         feat("secrets-management"),
@@ -9810,6 +9813,259 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         });
     } else {
         r.skip("AUTHZ/DELEG-EVENT-ACTOR-FRAMES", "needs delegated-tokens, a JS tier, targeted-invalidation and lifecycle-hooks");
+    }
+}
+
+// ---- ADR-0188: the MCP facet admits a delegated token ---------------------------------
+//
+// AUTHZ/DELEG-MCP-* are gated on `mcp-delegated-tokens`, which a server advertises only with both
+// `mcp-facet` and `delegated-tokens`. A server without it keeps the refusal AUTHZ/DELEG-REFUSED-SURFACES
+// pins. AUTHZ/MCP-SUBTOKEN-REFUSED holds on every server with the facet and sub-tokens.
+
+/// One `tools/call` at `/mcp` as `auth` (a full `Bearer ...` value).
+fn mcp_tool_call(c: &Client, auth: &str, tool: &str, args: serde_json::Value) -> Result<Resp, String> {
+    let req = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+    let h = [
+        ("authorization", auth),
+        ("content-type", "application/json"),
+        ("accept", "application/json, text/event-stream"),
+        ("mcp-protocol-version", "2025-11-25"),
+    ];
+    c.anonymous().send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))
+}
+
+/// The tool result of a call the server answered `200`.
+fn mcp_tool_result(r: &Resp) -> Result<serde_json::Value, String> {
+    status(r, 200)?;
+    httpv_mcp_result(r)
+}
+
+fn mcp_is_error(v: &serde_json::Value) -> bool {
+    v["isError"].as_bool() == Some(true)
+}
+
+/// The first text block of a tool result.
+fn mcp_text(v: &serde_json::Value) -> String {
+    v["content"].as_array().and_then(|c| c.iter().find_map(|b| b["text"].as_str())).unwrap_or("").to_string()
+}
+
+/// The tool result is a tool error whose structured content is exactly `http`'s JSON problem.
+fn mcp_matches_problem(v: &serde_json::Value, http: &Resp, what: &str) -> Result<(), String> {
+    if !mcp_is_error(v) || v["structuredContent"] != json_of(http) {
+        return Err(format!("{what}: the facet's tool error must carry the problem the HTTP call got; facet {v}, http {}", truncate(&http.body)));
+    }
+    Ok(())
+}
+
+fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
+    let feat = |t: &str| r.features.contains(t);
+    let (has_mcp_deleg, has_mcp, has_psc) = (feat("mcp-delegated-tokens"), feat("mcp-facet"), feat("path-scoped-tokens"));
+    let (has_prov, has_actor, has_hooks, has_ti) = (feat("object-provenance"), feat("identity-actor"), feat("lifecycle-hooks"), feat("targeted-invalidation"));
+    let any = |c: &Client| c.anonymous();
+    let opt = Level::Optional("mcp-delegated-tokens");
+
+    if has_mcp_deleg && has_js {
+        r.run("AUTHZ/DELEG-MCP-READONLY", opt, |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                let u = run_uid();
+                let (obj, act, func, private, nope) = (format!("dgmr{u}/o"), format!("dgmr{u}:act"), format!("dgmr{u}:fn"), format!("dgmrp{u}:act"), format!("dgmr{u}:nope"));
+                put_obj_as(c, ah, &obj, r#"{"s":"v"}"#)?;
+                let writer = format!(r#"function invoke(i){{ obj.setAt("{obj}","k","1"); return "wrote"; }}"#);
+                status(&deploy_kind(c, ah, &act, "action", "&exec=public", writer.as_bytes())?, 201)?;
+                status(&deploy_kind(c, ah, &func, "function", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+                // An action only bob may run: alice's delegated token fails policy, but the refusal comes first.
+                status(&deploy_kind(c, bh, &private, "action", "", PLAIN_SRC_RO)?, 201)?;
+                let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+                let h = [("authorization", dt.as_str())];
+
+                // Reads: what the same token's HTTP reads answer.
+                let http = any(c).send("GET", &format!("/v1/{obj}"), &h, None)?;
+                status(&http, 200)?;
+                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "get_object", serde_json::json!({"path": obj}))?)?;
+                if mcp_is_error(&v) || v["structuredContent"] != json_of(&http) {
+                    return Err(format!("get_object must return what GET returns for the same token; facet {v}, http {}", truncate(&http.body)));
+                }
+                let prefix = obj.split('/').next().unwrap_or("");
+                let listed = any(c).send("GET", &format!("/v1?prefix={prefix}/"), &h, None)?;
+                status(&listed, 200)?;
+                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "list_objects", serde_json::json!({"prefix": format!("{prefix}/")}))?)?;
+                if mcp_is_error(&v) || !v.to_string().contains(&obj) || !listed.body.contains(&obj) {
+                    return Err(format!("list_objects must list what GET /v1?prefix= lists ({obj}); facet {v}, http {}", truncate(&listed.body)));
+                }
+                let disc = any(c).send("GET", "/.well-known/restact", &h, None)?;
+                status(&disc, 200)?;
+                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "list_verbs", serde_json::json!({}))?)?;
+                let held = v.to_string();
+                if mcp_is_error(&v) {
+                    return Err(format!("list_verbs must be admitted: {held}"));
+                }
+                for route in listed_routes(&disc) {
+                    if !held.contains(&route) {
+                        return Err(format!("list_verbs must hold every route discovery holds for the token; missing {route}"));
+                    }
+                }
+                let hv = any(c).send("GET", &format!("/v1/{func}"), &h, None)?;
+                status(&hv, 200)?;
+                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": func}))?)?;
+                if mcp_is_error(&v) || !mcp_text(&v).contains("plain") || !hv.body.contains("plain") {
+                    return Err(format!("invoke_verb of a function must return what GET returns; facet {v}, http {}", truncate(&hv.body)));
+                }
+
+                // An action: the HTTP POST's refusal, and the object it would write is unchanged.
+                for route in [&act, &private] {
+                    let post = any(c).send("POST", &format!("/v1/{route}"), &h, Some(b"x"))?;
+                    is_delegation_bound(&post)?;
+                    let v = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": route}))?)?;
+                    mcp_matches_problem(&v, &post, route)?;
+                }
+                let after = any(c).send("GET", &format!("/v1/{obj}"), &[("authorization", ah)], None)?;
+                if json_of(&after).get("k").is_some() {
+                    return Err(format!("the refused action wrote the object: {}", truncate(&after.body)));
+                }
+
+                // An undeployed route: the 404 the subject's own token gets.
+                let own = mcp_tool_result(&mcp_tool_call(c, ah, "invoke_verb", serde_json::json!({"route": nope}))?)?;
+                let via = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": nope}))?)?;
+                if !mcp_is_error(&own) || own["structuredContent"]["restact_code"] == serde_json::json!("delegation-bound") {
+                    return Err(format!("control: the subject's own call to an undeployed route: {own}"));
+                }
+                if via["structuredContent"] != own["structuredContent"] {
+                    return Err(format!("an undeployed route must answer the delegated token as it answers the subject; own {own}, delegated {via}"));
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+
+        r.run("AUTHZ/DELEG-MCP-WRITE", opt, |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                let u = run_uid();
+                let (act_h, act_m, tgt_h, tgt_m) = (format!("dgmw{u}/h"), format!("dgmw{u}/m"), format!("dgmw{u}/th"), format!("dgmw{u}/tm"));
+                for o in [&act_h, &act_m, &tgt_h, &tgt_m] {
+                    put_obj_as(c, ah, o, r#"{"v":"1"}"#)?;
+                }
+                let writer = |tgt: &str| {
+                    format!(
+                        r#"function invoke(i){{ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.setAt("{tgt}","k",String(n)); return JSON.stringify({{a: (typeof caller.actor==="function" ? (caller.actor() || null) : null)}}); }}"#
+                    )
+                };
+                status(&deploy_kind(c, ah, &format!("{act_h}:run"), "action", "&exec=public", writer(&tgt_h).as_bytes())?, 201)?;
+                status(&deploy_kind(c, ah, &format!("{act_m}:run"), "action", "&exec=public", writer(&tgt_m).as_bytes())?, 201)?;
+                let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                let h = [("authorization", dt.as_str())];
+                let http = any(c).send("POST", &format!("/v1/{act_h}:run"), &h, Some(b"x"))?;
+                status(&http, 200)?;
+                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": format!("{act_m}:run")}))?)?;
+                if mcp_is_error(&v) {
+                    return Err(format!("a write grant's action must run through the facet: {v}"));
+                }
+                if has_actor {
+                    let (hb, mb): (serde_json::Value, serde_json::Value) = (
+                        serde_json::from_str(http.body.trim()).unwrap_or(serde_json::Value::Null),
+                        serde_json::from_str(mcp_text(&v).trim()).unwrap_or(serde_json::Value::Null),
+                    );
+                    if hb["a"].is_null() || hb["a"] != mb["a"] {
+                        return Err(format!("caller.actor() through the facet must equal the HTTP call's; facet {mb}, http {hb}"));
+                    }
+                }
+                if has_prov {
+                    let facet = |path: &str| any(c).send("GET", &format!("/v1/{path}?meta=provenance"), &[("authorization", ah)], None);
+                    let (fh, fm) = (facet(&tgt_h)?, facet(&tgt_m)?);
+                    status(&fh, 200)?;
+                    status(&fm, 200)?;
+                    check_prov_member(&json_of(&fh), "updated", "alice", Some("bob"))?;
+                    check_prov_member(&json_of(&fm), "updated", "alice", Some("bob")).map_err(|e| format!("the facet's write: {e}"))?;
+                }
+                if has_hooks && has_ti {
+                    let (mark, hooked) = (format!("dgmw{u}/mark"), format!("dgmw{u}/ht"));
+                    put_obj_as(c, ah, &mark, r#"{"s":"v"}"#)?;
+                    put_obj_as(c, ah, &hooked, r#"{"v":"1"}"#)?;
+                    let evact = format!("dgmw{u}/ev");
+                    put_obj_as(c, ah, &evact, r#"{"v":"1"}"#)?;
+                    status(&deploy_kind(c, ah, &format!("{evact}:run"), "action", "&exec=public", writer(&hooked).as_bytes())?, 201)?;
+                    let hook = format!(r#"function invoke(i){{ obj.setAt("{mark}","ev",i); return "ok"; }}"#);
+                    status(&deploy_kind(c, ah, &format!("{hooked}:onChange"), "action", "", hook.as_bytes())?, 201)?;
+                    let called = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": format!("{evact}:run")}))?)?;
+                    if mcp_is_error(&called) {
+                        return Err(format!("the hooked action must run through the facet: {called}"));
+                    }
+                    if !poll_body(c, ah, &mark, "bob", 15)? {
+                        return Err("the frame write made through the facet never published actor=bob".into());
+                    }
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else if has_mcp_deleg {
+        r.skip("AUTHZ/DELEG-MCP-READONLY", "needs a JS source tier");
+        r.skip("AUTHZ/DELEG-MCP-WRITE", "needs a JS source tier");
+    } else {
+        r.absent("AUTHZ/DELEG-MCP-READONLY", "mcp-delegated-tokens");
+        r.absent("AUTHZ/DELEG-MCP-WRITE", "mcp-delegated-tokens");
+    }
+
+    if has_mcp_deleg {
+        r.run("AUTHZ/DELEG-MCP-REVOKE", opt, |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+                let live = mcp_tool_result(&mcp_tool_call(c, &dt, "list_verbs", serde_json::json!({}))?)?;
+                if mcp_is_error(&live) {
+                    return Err(format!("control: a live delegated token must be admitted at /mcp: {live}"));
+                }
+                grants_status(&grants_req(c, "DELETE", &format!("/v1/tokens/grants/{g}"), Some(ah), None)?, 204)?;
+                std::thread::sleep(std::time::Duration::from_secs(latency_secs));
+                // Refused with 401, as an HTTP status or as the tool error.
+                let after = mcp_tool_call(c, &dt, "list_verbs", serde_json::json!({}))?;
+                if after.status == 401 {
+                    return Ok(());
+                }
+                let v = mcp_tool_result(&after)?;
+                let sc = &v["structuredContent"];
+                if mcp_is_error(&v) && (sc["status"] == serde_json::json!(401) || sc["restact_code"] == serde_json::json!("unauthorized")) {
+                    return Ok(());
+                }
+                Err(format!("after the grant is deleted the token's next /mcp call must be a 401: {} {}", after.status, truncate(&after.body)))
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.absent("AUTHZ/DELEG-MCP-REVOKE", "mcp-delegated-tokens");
+    }
+
+    if has_mcp && has_psc {
+        r.run("AUTHZ/MCP-SUBTOKEN-REFUSED", Level::Optional("mcp-facet"), |c| {
+            let u = run_uid();
+            let obj = format!("dgms{u}/o");
+            put_obj_as(c, ah, &obj, r#"{"s":"v"}"#)?;
+            let hj = [("authorization", ah), ("content-type", "application/json")];
+            let m = c.send("POST", "/v1/tokens/sub", &hj, Some(format!(r#"{{"prefix":"{obj}"}}"#).as_bytes()))?;
+            status(&m, 200)?;
+            let sub = format!("Bearer {}", json_of(&m)["token"].as_str().ok_or("sub-token response has no token")?);
+            // Control: the same sub-token reads the object over HTTP.
+            status(&any(c).send("GET", &format!("/v1/{obj}"), &[("authorization", sub.as_str())], None)?, 200)?;
+            for (tool, args) in [
+                ("list_verbs", serde_json::json!({})),
+                ("list_objects", serde_json::json!({})),
+                ("get_object", serde_json::json!({"path": obj})),
+                ("invoke_verb", serde_json::json!({"route": format!("dgms{u}:none")})),
+            ] {
+                let v = mcp_tool_result(&mcp_tool_call(c, &sub, tool, args)?)?;
+                let sc = &v["structuredContent"];
+                if !mcp_is_error(&v) || sc["restact_code"] != serde_json::json!("forbidden") || sc["status"] != serde_json::json!(403) {
+                    return Err(format!("{tool}: a sub-token must get a 403 forbidden tool error at /mcp: {v}"));
+                }
+            }
+            Ok(())
+        });
+    } else {
+        r.skip("AUTHZ/MCP-SUBTOKEN-REFUSED", "needs mcp-facet and path-scoped-tokens");
     }
 }
 

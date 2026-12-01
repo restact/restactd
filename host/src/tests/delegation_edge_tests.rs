@@ -74,6 +74,11 @@ fn native_probes(exec: &WasmtimeExecutor) {
     // Header reporters on the other paths a request reaches a native verb by: an
     // action on the verb arm, and the accessor `:get` (function) / `:update`
     // (action) of the bare object `acc`.
+    // An action only its owner may run, for the refusal-ordering cases.
+    let theirs: NativeHandler = Arc::new(|_ctx| Ok(json!({"poked": "carol"}).to_string().into_bytes()));
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("carol"));
+    spec.produces = Some("application/json".into());
+    exec.register_native_verb("carols:poke", spec, theirs);
     for (route, kind) in [
         ("probe:peekact", VerbKind::Action),
         ("acc:get", VerbKind::Function),
@@ -816,12 +821,11 @@ async fn d7_sse_subscribe_is_refused() {
     }
 }
 
-/// The remote MCP facet (mcp_facet.rs:416). Every tool call under a delegated
-/// token is refused (a TOOL error carrying `restact_code` `delegation-bound`), read-only
-/// or write grant, for a tool that is a pure read (`list_verbs`). Control: the
-/// subject's own bearer gets a normal result. Kills: the facet guard.
+/// The remote MCP facet admits a delegated token (ADR-0188). `list_verbs` under a
+/// read-only or a write grant is a normal result, equal to the subject's own bearer's:
+/// a delegated token sees the subject's view. Kills: a facet that refuses the surface.
 #[tokio::test(flavor = "multi_thread")]
-async fn d7_mcp_facet_is_refused() {
+async fn d7_mcp_facet_admits_a_delegated_token_with_the_subjects_view() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
@@ -847,9 +851,176 @@ async fn d7_mcp_facet_is_refused() {
         for (label, extra) in [("RO", ro()), ("WR", wr())] {
             let (_g, dt) = deleg(&st, &token(&alice), &bob, extra).await;
             let r = mcp(dt).await;
-            assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {label}: {}", r.text);
-            assert_eq!(r.json["result"]["structuredContent"]["restact_code"], json!("delegation-bound"), "[{n}] {label}: {}", r.text);
+            assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] {label}: {}", r.text);
+            assert_eq!(r.json["result"], c.json["result"], "[{n}] {label}: the subject's own view");
         }
+    }
+}
+
+/// One `tools/call` through the delegation-recognising router; the JSON-RPC answer.
+async fn mcp_tool(st: &Arc<AppState>, tok: &str, tool: &str, args: Value) -> Resp {
+    mcp_rpc(st, tok, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})).await
+}
+
+async fn mcp_rpc(st: &Arc<AppState>, tok: &str, body: Value) -> Resp {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-11-25")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    raw(crate::grants::test_router(st), req).await
+}
+
+/// The tool result's problem or body: `structuredContent`.
+fn structured(r: &Resp) -> &Value {
+    &r.json["result"]["structuredContent"]
+}
+
+/// A read-only delegated token reads through the facet as it does over HTTP (ADR-0188 D2, D4,
+/// D5, D6): `get_object`, `list_objects` and a function through `invoke_verb` are admitted
+/// and answer what the HTTP read answers. Kills: a facet that still refuses the surface.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_facet_read_only_token_reads_as_http_does() {
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let at = token(&alice);
+        let obj = mine(&st, &at).await;
+        let (_g, dt) = deleg(&st, &at, &bob, ro()).await;
+
+        let http = call(&st, "GET", &format!("/v1/{obj}"), Some(&dt), None).await;
+        assert_eq!(http.status, StatusCode::OK, "[{n}] control: the HTTP read: {}", http.text);
+        let r = mcp_tool(&st, &dt, "get_object", json!({"path": obj})).await;
+        assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] get_object: {}", r.text);
+        assert_eq!(structured(&r), &http.json, "[{n}] get_object answers what GET answers");
+
+        let r = mcp_tool(&st, &dt, "list_objects", json!({})).await;
+        assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] list_objects: {}", r.text);
+        assert!(r.text.contains(&obj), "[{n}] list_objects lists the subject's object {obj}: {}", r.text);
+
+        let r = mcp_tool(&st, &dt, "invoke_verb", json!({"route": "probe:peek"})).await;
+        assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] a function runs as a GET: {}", r.text);
+        assert!(structured(&r).get("auth").is_some(), "[{n}] the function's own answer: {}", r.text);
+    }
+}
+
+/// A read-only token invoking an ACTION through the facet is the HTTP POST's refusal, as the
+/// same JSON problem (ADR-0188 D3); a write grant runs it. A private action of another
+/// principal answers `delegation-bound` too, not `forbidden`, because the check precedes the
+/// policy; an undeployed route answers the 404 the subject's own token gets, before the grant is
+/// looked at. Kills: a facet that skips `deny_change`, or runs it after policy or resolution.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_facet_read_only_token_cannot_invoke_an_action() {
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let at = token(&alice);
+        let (_g, dt) = deleg(&st, &at, &bob, ro()).await;
+        let (_gw, wt) = deleg(&st, &at, &bob, wr()).await;
+
+        for route in ["probe:poke", "carols:poke"] {
+            let http = call(&st, "POST", &format!("/v1/{route}"), Some(&dt), Some(json!({}))).await;
+            bound(&http, &format!("[{n}] control: the HTTP POST of {route}"));
+            let r = mcp_tool(&st, &dt, "invoke_verb", json!({"route": route})).await;
+            assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {route}: {}", r.text);
+            assert_eq!(structured(&r)["restact_code"], json!("delegation-bound"), "[{n}] {route}: {}", r.text);
+            assert_eq!(structured(&r), &http.json, "[{n}] {route}: the facet's problem is the HTTP POST's");
+        }
+
+        // Control: the private action is refused by policy for alice's own bearer, so the
+        // delegation-bound above is the ordering and not the policy.
+        let own = mcp_tool(&st, &at, "invoke_verb", json!({"route": "carols:poke"})).await;
+        assert_eq!(structured(&own)["restact_code"], json!("forbidden"), "[{n}] control: {}", own.text);
+
+        // A write grant runs the public action, as over HTTP.
+        let r = mcp_tool(&st, &wt, "invoke_verb", json!({"route": "probe:poke"})).await;
+        assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] a write grant runs the action: {}", r.text);
+        assert_eq!(structured(&r), &json!({"poked": true}), "[{n}]");
+
+        // An undeployed route: the subject's own 404, before the grant is looked at.
+        let own = mcp_tool(&st, &at, "invoke_verb", json!({"route": "nowhere:poke"})).await;
+        assert_eq!(own.json["result"]["isError"], json!(true), "[{n}] control: {}", own.text);
+        assert_ne!(structured(&own)["restact_code"], json!("delegation-bound"), "[{n}] control: {}", own.text);
+        let r = mcp_tool(&st, &dt, "invoke_verb", json!({"route": "nowhere:poke"})).await;
+        assert_eq!(structured(&r), structured(&own), "[{n}] an undeployed route answers as the subject's own token does: {}", r.text);
+    }
+}
+
+/// Every facet tool is classified as a read or an invocation (ADR-0188 D9). The names come from
+/// the real `tools/list`, so a new tool fails here until it is classified in this table, and a
+/// read-only delegated token is then held to the class: a read is admitted, an invocation of an
+/// action is refused `delegation-bound`.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_facet_every_tool_is_classified_for_a_read_only_token() {
+    enum Class {
+        Read(Value),
+        Invocation(Value),
+    }
+    let st0 = build(backends()[0].store.clone(), Cfg { mcp: true, ..Cfg::default() });
+    let (alice, bob) = (uniq("alice"), uniq("bob"));
+    let at = token(&alice);
+    let obj = mine(&st0, &at).await;
+    let (_g, dt) = deleg(&st0, &at, &bob, ro()).await;
+    let classified = |name: &str| -> Option<Class> {
+        match name {
+            "list_verbs" | "list_objects" => Some(Class::Read(json!({}))),
+            "get_object" => Some(Class::Read(json!({"path": obj}))),
+            "invoke_verb" => Some(Class::Invocation(json!({"route": "probe:poke"}))),
+            _ => None,
+        }
+    };
+    let listed = mcp_rpc(&st0, &at, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    let tools: Vec<String> = listed.json["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list: {}", listed.text))
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(!tools.is_empty(), "the facet lists tools: {}", listed.text);
+    for tool in &tools {
+        let Some(class) = classified(tool) else {
+            panic!("facet tool {tool:?} is unclassified: decide whether a read-only delegated token may call it, then add it to this table and to the facet's own classification");
+        };
+        match class {
+            Class::Read(args) => {
+                let r = mcp_tool(&st0, &dt, tool, args).await;
+                assert_eq!(r.json["result"]["isError"], json!(false), "{tool} is a read and a read-only token is admitted: {}", r.text);
+            }
+            Class::Invocation(args) => {
+                let r = mcp_tool(&st0, &dt, tool, args).await;
+                assert_eq!(structured(&r)["restact_code"], json!("delegation-bound"), "{tool} is an invocation of an action and a read-only token is refused: {}", r.text);
+            }
+        }
+    }
+}
+
+/// A sub-token stays refused `forbidden` at the facet on a delegation-recognising router, for
+/// all four tools (ADR-0188 D1: only the delegated-aud refusal is lifted).
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_facet_sub_token_stays_refused_with_delegation_live() {
+    let b = &backends()[0];
+    let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
+    let now = now_unix();
+    let sub = crate::auth::mint_hs256(
+        &json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "", "read_only": true, "iat": now, "exp": now + 300}),
+        SECRET,
+    );
+    for (tool, args) in [
+        ("list_verbs", json!({})),
+        ("list_objects", json!({})),
+        ("get_object", json!({"path": "doc"})),
+        ("invoke_verb", json!({"route": "probe:peek"})),
+    ] {
+        let r = mcp_tool(&st, &sub, tool, args).await;
+        assert_eq!(r.json["result"]["isError"], json!(true), "{tool}: {}", r.text);
+        assert_eq!(structured(&r)["restact_code"], json!("forbidden"), "{tool}: {}", r.text);
     }
 }
 

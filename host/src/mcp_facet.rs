@@ -1904,23 +1904,39 @@ mod tests {
         let token = crate::auth::mint_hs256(&claims, &secret);
 
         // A sub-token is refused for EVERY tool, not just ones that touch the
-        // data plane — `list_verbs` doesn't even read an object.
-        let (status, body) = mcp_call(
-            &state,
-            Some(&token),
-            tools_call_body(1, "list_verbs", json!({})),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "a sub-token refusal is a TOOL error, not a protocol error"
-        );
-        assert_eq!(body["result"]["isError"], true);
-        assert_eq!(
-            body["result"]["structuredContent"]["restact_code"],
-            "forbidden"
-        );
+        // data plane: `list_verbs` doesn't even read an object.
+        for (id, (tool, args)) in [
+            ("list_verbs", json!({})),
+            ("list_objects", json!({})),
+            ("get_object", json!({"path": "doc"})),
+            ("invoke_verb", json!({"route": "doc:run"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (status, body) = mcp_call(&state, Some(&token), tools_call_body(id as i64 + 1, tool, args)).await;
+            assert_eq!(status, StatusCode::OK, "{tool}: a sub-token refusal is a TOOL error, not a protocol error");
+            assert_eq!(body["result"]["isError"], true, "{tool}: {body}");
+            assert_eq!(body["result"]["structuredContent"]["restact_code"], "forbidden", "{tool}: {body}");
+        }
+    }
+
+    /// The executor enforces a verb's kind: a function request on an action route is refused
+    /// before the handler runs. A facet that passes a delegated read-only token on as a "function" call
+    /// relies on this (ADR-0188 D3), so it is pinned here.
+    #[tokio::test]
+    async fn a_function_request_on_an_action_route_is_refused_before_the_handler_runs() {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("build executor");
+        let seen = ran.clone();
+        let handler: NativeHandler = Arc::new(move |_ctx| {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(b"{}".to_vec())
+        });
+        exec.register_native_verb("kind:act", NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous")), handler);
+        let r = crate::executors::Executor::invoke(&exec, "kind:act", Some(VerbKind::Function), &crate::auth::Principal::anonymous(), Vec::new());
+        assert!(matches!(r, Err(crate::wasm_exec::InvokeError::MethodMismatch(VerbKind::Action))), "got {r:?}");
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "the action's handler ran for a function request");
     }
 
     /// A call whose token is already cancelled does not dispatch: no store read, no permit taken. An rmcp
