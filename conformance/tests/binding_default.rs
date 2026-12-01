@@ -82,7 +82,7 @@ fn an_advertised_auto_create_mode_is_not_a_valid_binding_mode() {
 }
 
 /// The token check covers every value, so an `auto-create` server that leaves out the token fails
-/// too, and is not run as an `implicit` one.
+/// it too.
 #[test]
 fn an_auto_create_mode_without_the_token_fails_the_token_check() {
     let rep = run_with_mode_token(Some("auto-create"), false);

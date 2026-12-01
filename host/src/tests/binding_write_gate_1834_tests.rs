@@ -21,8 +21,6 @@ use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{call, create, token, uniq, Resp, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
-const MODES: [ObjectBinding; 1] = [ObjectBinding::Strict];
-
 fn state(binding: ObjectBinding) -> Arc<AppState> {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("executor");
@@ -102,54 +100,48 @@ async fn owner_left_out(st: &Arc<AppState>, alice: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owner_left_out_of_the_object_write_policy_may_not_define_or_change_its_verbs() {
-    for mode in MODES {
-        let st = state(mode);
-        let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let (tok, _) = (token(&alice), token(&bob));
-        let obj = owner_left_out(&st, &tok).await;
-        let before = meta(&st, &obj, &tok).await;
-        assert_eq!(before.status, StatusCode::OK, "{mode:?}: meta readable: {}", before.text);
-        for (label, r) in mutate_every_way(&st, &obj, &tok).await {
-            refused_to_owner(&format!("{mode:?} {label}"), &r, &[&bob]);
-        }
-        let after = meta(&st, &obj, &tok).await;
-        assert_eq!(after.text, before.text, "{mode:?}: a refused write changed the verb");
+    let st = state(ObjectBinding::Strict);
+    let (alice, bob) = (uniq("alice"), uniq("bob"));
+    let (tok, _) = (token(&alice), token(&bob));
+    let obj = owner_left_out(&st, &tok).await;
+    let before = meta(&st, &obj, &tok).await;
+    assert_eq!(before.status, StatusCode::OK, "meta readable: {}", before.text);
+    for (label, r) in mutate_every_way(&st, &obj, &tok).await {
+        refused_to_owner(label, &r, &[&bob]);
     }
+    let after = meta(&st, &obj, &tok).await;
+    assert_eq!(after.text, before.text, "a refused write changed the verb");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_verb_on_an_object_the_owner_may_not_write_is_refused() {
-    for mode in MODES {
-        let st = state(mode);
-        let tok = token(&uniq("alice"));
-        let obj = uniq("fresh");
-        assert_eq!(put_obj(&st, &obj, &tok, json!({"k": "v", "$policy": {"write": ["role:editor"]}})).await.status, StatusCode::CREATED);
-        let d = deploy(&st, &obj, &tok).await;
-        refused_to_owner(&format!("{mode:?} first verb on a write-closed object"), &d, &[]);
-        assert_eq!(meta(&st, &obj, &tok).await.status, StatusCode::NOT_FOUND, "{mode:?}: nothing was deployed");
-    }
+    let st = state(ObjectBinding::Strict);
+    let tok = token(&uniq("alice"));
+    let obj = uniq("fresh");
+    assert_eq!(put_obj(&st, &obj, &tok, json!({"k": "v", "$policy": {"write": ["role:editor"]}})).await.status, StatusCode::CREATED);
+    let d = deploy(&st, &obj, &tok).await;
+    refused_to_owner("first verb on a write-closed object", &d, &[]);
+    assert_eq!(meta(&st, &obj, &tok).await.status, StatusCode::NOT_FOUND, "nothing was deployed");
 }
 
 /// Controls: the owner whose object policy admits her (default, or listed) still defines verbs, so
 /// the refusals above are not a blanket one.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owner_the_object_write_policy_admits_still_manages_its_verbs() {
-    for mode in MODES {
-        let st = state(mode);
-        let tok = token(&uniq("alice"));
-        for policy in [None, Some(json!({"write": ["owner", "role:editor"]}))] {
-            let obj = uniq("ok");
-            let mut body = json!({"k": "v"});
-            if let Some(p) = &policy {
-                body["$policy"] = p.clone();
-            }
-            assert_eq!(put_obj(&st, &obj, &tok, body).await.status, StatusCode::CREATED);
-            assert_eq!(deploy(&st, &obj, &tok).await.status, StatusCode::CREATED, "{mode:?} {policy:?} deploy");
-            let r = req(&st, "PUT", &format!("/v1/{obj}:v/code"), &tok, Some("application/wasm"), wasm()).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "{mode:?} {policy:?} replace: {}", r.text);
-            let r = req(&st, "DELETE", &format!("/v1/{obj}:v/code"), &tok, None, Vec::new()).await;
-            assert!(r.status.is_success(), "{mode:?} {policy:?} remove: {} {}", r.status, r.text);
+    let st = state(ObjectBinding::Strict);
+    let tok = token(&uniq("alice"));
+    for policy in [None, Some(json!({"write": ["owner", "role:editor"]}))] {
+        let obj = uniq("ok");
+        let mut body = json!({"k": "v"});
+        if let Some(p) = &policy {
+            body["$policy"] = p.clone();
         }
+        assert_eq!(put_obj(&st, &obj, &tok, body).await.status, StatusCode::CREATED);
+        assert_eq!(deploy(&st, &obj, &tok).await.status, StatusCode::CREATED, "{policy:?} deploy");
+        let r = req(&st, "PUT", &format!("/v1/{obj}:v/code"), &tok, Some("application/wasm"), wasm()).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{policy:?} replace: {}", r.text);
+        let r = req(&st, "DELETE", &format!("/v1/{obj}:v/code"), &tok, None, Vec::new()).await;
+        assert!(r.status.is_success(), "{policy:?} remove: {} {}", r.status, r.text);
     }
 }
 
@@ -157,87 +149,81 @@ async fn an_owner_the_object_write_policy_admits_still_manages_its_verbs() {
 /// the draft refuses a definition on an object another principal owns.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_non_owner_with_object_write_may_not_define_a_verb_on_it() {
-    for mode in MODES {
-        let st = state(mode);
-        let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let (a, b) = (token(&alice), crate::auth::mint_hs256(
-            &json!({"sub": bob, "roles": ["editor"], "exp": crate::store::now_unix() + 3600}),
-            SECRET,
-        ));
-        let obj = uniq("shared");
-        assert_eq!(put_obj(&st, &obj, &a, json!({"k": "v", "$policy": {"read": ["public"], "write": ["owner", "role:editor"]}})).await.status, StatusCode::CREATED);
-        assert_eq!(deploy(&st, &obj, &a).await.status, StatusCode::CREATED);
-        // Control: bob really may write the object's data.
-        assert!(put_obj(&st, &obj, &b, json!({"k": "bob"})).await.status.is_success(), "premise: bob may write the object");
-        let before = meta(&st, &obj, &a).await;
-        for (label, r) in mutate_every_way(&st, &obj, &b).await {
-            assert!(
-                matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::CONFLICT),
-                "{mode:?} {label}: a non-owner got {}: {}",
-                r.status,
-                r.text
-            );
-            assert!(!r.text.contains(&alice), "{mode:?} {label}: the refusal names the owner: {}", r.text);
-        }
-        assert_eq!(meta(&st, &obj, &a).await.text, before.text, "{mode:?}: a refused write changed the verb");
+    let st = state(ObjectBinding::Strict);
+    let (alice, bob) = (uniq("alice"), uniq("bob"));
+    let (a, b) = (token(&alice), crate::auth::mint_hs256(
+        &json!({"sub": bob, "roles": ["editor"], "exp": crate::store::now_unix() + 3600}),
+        SECRET,
+    ));
+    let obj = uniq("shared");
+    assert_eq!(put_obj(&st, &obj, &a, json!({"k": "v", "$policy": {"read": ["public"], "write": ["owner", "role:editor"]}})).await.status, StatusCode::CREATED);
+    assert_eq!(deploy(&st, &obj, &a).await.status, StatusCode::CREATED);
+    // Control: bob really may write the object's data.
+    assert!(put_obj(&st, &obj, &b, json!({"k": "bob"})).await.status.is_success(), "premise: bob may write the object");
+    let before = meta(&st, &obj, &a).await;
+    for (label, r) in mutate_every_way(&st, &obj, &b).await {
+        assert!(
+            matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::CONFLICT),
+            "{label}: a non-owner got {}: {}",
+            r.status,
+            r.text
+        );
+        assert!(!r.text.contains(&alice), "{label}: the refusal names the owner: {}", r.text);
     }
+    assert_eq!(meta(&st, &obj, &a).await.text, before.text, "a refused write changed the verb");
 }
 
 /// A delegated credential is the grant subject's principal, so it meets the same object-level
 /// write decision: alice's write grant does not widen what her object policy allows her.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_delegation_for_an_owner_left_out_is_refused_and_one_for_an_admitted_owner_proceeds() {
-    for mode in MODES {
-        let st = state(mode);
-        let (alice, actor) = (uniq("alice"), uniq("actor"));
-        let a = token(&alice);
-        let g = create(&st, &a, &actor, json!({"read_only": false})).await;
-        let id = g["id"].as_str().expect("grant id").to_string();
-        let dt = ok(xchg(&st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"].as_str().expect("access_token").to_string();
+    let st = state(ObjectBinding::Strict);
+    let (alice, actor) = (uniq("alice"), uniq("actor"));
+    let a = token(&alice);
+    let g = create(&st, &a, &actor, json!({"read_only": false})).await;
+    let id = g["id"].as_str().expect("grant id").to_string();
+    let dt = ok(xchg(&st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"].as_str().expect("access_token").to_string();
 
-        let closed = owner_left_out(&st, &a).await;
-        let before = meta(&st, &closed, &a).await;
-        for (label, r) in mutate_every_way(&st, &closed, &dt).await {
-            refused_to_owner(&format!("{mode:?} delegated {label}"), &r, &[&actor]);
-        }
-        assert_eq!(meta(&st, &closed, &a).await.text, before.text, "{mode:?}: a refused delegated write changed the verb");
-
-        // Control: the same token on an object whose policy admits alice.
-        let open = uniq("open");
-        assert_eq!(put_obj(&st, &open, &a, json!({"k": "v"})).await.status, StatusCode::CREATED);
-        assert_eq!(deploy(&st, &open, &a).await.status, StatusCode::CREATED);
-        let r = req(&st, "PUT", &format!("/v1/{open}:v/code"), &dt, Some("application/wasm"), wasm()).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "{mode:?}: a write delegation on an admitted owner's object: {}", r.text);
+    let closed = owner_left_out(&st, &a).await;
+    let before = meta(&st, &closed, &a).await;
+    for (label, r) in mutate_every_way(&st, &closed, &dt).await {
+        refused_to_owner(&format!("delegated {label}"), &r, &[&actor]);
     }
+    assert_eq!(meta(&st, &closed, &a).await.text, before.text, "a refused delegated write changed the verb");
+
+    // Control: the same token on an object whose policy admits alice.
+    let open = uniq("open");
+    assert_eq!(put_obj(&st, &open, &a, json!({"k": "v"})).await.status, StatusCode::CREATED);
+    assert_eq!(deploy(&st, &open, &a).await.status, StatusCode::CREATED);
+    let r = req(&st, "PUT", &format!("/v1/{open}:v/code"), &dt, Some("application/wasm"), wasm()).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "a write delegation on an admitted owner's object: {}", r.text);
 }
 
 /// Reduced credentials the edge already confines: a path-scoped sub-token and a read-only
 /// delegation never define a verb, even on an object their subject owns and may write.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_path_scoped_sub_token_and_a_read_only_delegation_define_no_verb() {
-    for mode in MODES {
-        let st = state(mode);
-        let (alice, actor) = (uniq("alice"), uniq("actor"));
-        let a = token(&alice);
-        let obj = uniq("conf");
-        assert_eq!(put_obj(&st, &obj, &a, json!({"k": "v"})).await.status, StatusCode::CREATED);
-        assert_eq!(deploy(&st, &obj, &a).await.status, StatusCode::CREATED);
-        let m = call(&st, "POST", "/v1/tokens/sub", Some(&a), Some(json!({"prefix": obj}))).await;
-        assert_eq!(m.status, StatusCode::OK, "mint sub-token: {}", m.text);
-        let sub = m.json["token"].as_str().expect("sub-token").to_string();
-        let g = create(&st, &a, &actor, json!({"read_only": true})).await;
-        let id = g["id"].as_str().expect("grant id").to_string();
-        let ro = ok(xchg(&st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"].as_str().expect("access_token").to_string();
-        // Control: the sub-token reads in its prefix, so a 403 below is the write refusal.
-        assert_eq!(req(&st, "GET", &format!("/v1/{obj}"), &sub, None, Vec::new()).await.status, StatusCode::OK);
-        let before = meta(&st, &obj, &a).await;
-        for (who, tok) in [("sub-token", &sub), ("read-only delegation", &ro)] {
-            for (label, r) in mutate_every_way(&st, &obj, tok).await {
-                assert_eq!(r.status, StatusCode::FORBIDDEN, "{mode:?} {who} {label}: {}", r.text);
-            }
+    let st = state(ObjectBinding::Strict);
+    let (alice, actor) = (uniq("alice"), uniq("actor"));
+    let a = token(&alice);
+    let obj = uniq("conf");
+    assert_eq!(put_obj(&st, &obj, &a, json!({"k": "v"})).await.status, StatusCode::CREATED);
+    assert_eq!(deploy(&st, &obj, &a).await.status, StatusCode::CREATED);
+    let m = call(&st, "POST", "/v1/tokens/sub", Some(&a), Some(json!({"prefix": obj}))).await;
+    assert_eq!(m.status, StatusCode::OK, "mint sub-token: {}", m.text);
+    let sub = m.json["token"].as_str().expect("sub-token").to_string();
+    let g = create(&st, &a, &actor, json!({"read_only": true})).await;
+    let id = g["id"].as_str().expect("grant id").to_string();
+    let ro = ok(xchg(&st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"].as_str().expect("access_token").to_string();
+    // Control: the sub-token reads in its prefix, so a 403 below is the write refusal.
+    assert_eq!(req(&st, "GET", &format!("/v1/{obj}"), &sub, None, Vec::new()).await.status, StatusCode::OK);
+    let before = meta(&st, &obj, &a).await;
+    for (who, tok) in [("sub-token", &sub), ("read-only delegation", &ro)] {
+        for (label, r) in mutate_every_way(&st, &obj, tok).await {
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{who} {label}: {}", r.text);
         }
-        assert_eq!(meta(&st, &obj, &a).await.text, before.text, "{mode:?}: a confined credential changed the verb");
     }
+    assert_eq!(meta(&st, &obj, &a).await.text, before.text, "a confined credential changed the verb");
 }
 
 /// The gate decides on the principal it is handed, so a confined principal for the owner's
@@ -254,16 +240,14 @@ async fn the_gate_refuses_a_path_confined_principal_even_for_the_owner() {
         sub_scope: Some(SubScope { prefix: "gate/".to_string(), read_only: true }),
         ..Default::default()
     };
-    for mode in MODES {
-        // Control: the unconfined owner proceeds.
-        assert!(matches!(object_binding_gate(mode, &exec, &alice, "gate/one:v", true), GateDecision::Proceed));
-        match object_binding_gate(mode, &exec, &confined, "gate/one:v", true) {
-            GateDecision::Reject { status, code, detail } => {
-                assert_eq!((status, code), (StatusCode::FORBIDDEN, "forbidden"), "{mode:?}");
-                assert!(!detail.contains("alice"), "{mode:?}: the refusal names the owner: {detail}");
-            }
-            other => panic!("{mode:?}: a confined principal passed the gate: {other:?}"),
+    // Control: the unconfined owner proceeds.
+    assert!(matches!(object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/one:v", true), GateDecision::Proceed));
+    match object_binding_gate(ObjectBinding::Strict, &exec, &confined, "gate/one:v", true) {
+        GateDecision::Reject { status, code, detail } => {
+            assert_eq!((status, code), (StatusCode::FORBIDDEN, "forbidden"));
+            assert!(!detail.contains("alice"), "the refusal names the owner: {detail}");
         }
+        other => panic!("a confined principal passed the gate: {other:?}"),
     }
 }
 
@@ -278,19 +262,17 @@ async fn the_gate_refuses_an_owner_left_out_of_write_but_rollback_stays_exempt()
     let mut attrs = crate::store::Attrs::new();
     attrs.insert("$policy".to_string(), json!(r#"{"write":["role:editor"]}"#));
     exec.object_put("gate/closed", &alice, attrs, None).expect("object_put");
-    for mode in MODES {
-        match object_binding_gate(mode, &exec, &alice, "gate/closed:v", true) {
-            GateDecision::Reject { status, code, detail } => {
-                assert_eq!((status, code), (StatusCode::FORBIDDEN, "forbidden"), "{mode:?}");
-                assert!(!detail.contains("alice"), "{mode:?}: the refusal names the owner: {detail}");
-            }
-            other => panic!("{mode:?}: an owner outside $policy.write passed the gate: {other:?}"),
+    match object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/closed:v", true) {
+        GateDecision::Reject { status, code, detail } => {
+            assert_eq!((status, code), (StatusCode::FORBIDDEN, "forbidden"));
+            assert!(!detail.contains("alice"), "the refusal names the owner: {detail}");
         }
-        assert!(
-            matches!(object_binding_gate(mode, &exec, &alice, "gate/closed:v", false), GateDecision::Proceed),
-            "{mode:?}: rollback keeps its exemption"
-        );
+        other => panic!("an owner outside $policy.write passed the gate: {other:?}"),
     }
+    assert!(
+        matches!(object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/closed:v", false), GateDecision::Proceed),
+        "rollback keeps its exemption"
+    );
 }
 
 /// The object's write decision is the EFFECTIVE one (policy inheritance): an owner whose own object
@@ -311,17 +293,15 @@ async fn the_gate_refuses_an_owner_the_governing_anchor_leaves_out_of_write() {
     // The child exists first; the anchor is then put over it, as an operator narrowing a subtree would.
     exec.object_put("ws/p1", &alice, Default::default(), None).expect("child");
     exec.object_put("ws", &carol, anchor, None).expect("anchor");
-    for mode in MODES {
-        match object_binding_gate(mode, &exec, &alice, "ws/p1:v", true) {
-            GateDecision::Reject { status, code, detail } => {
-                assert_eq!((status, code), (StatusCode::FORBIDDEN, "forbidden"), "{mode:?}");
-                assert!(!detail.contains("carol"), "{mode:?}: the refusal names the anchor's owner: {detail}");
-            }
-            other => panic!("{mode:?}: an owner the governing anchor leaves out of write passed the gate: {other:?}"),
+    match object_binding_gate(ObjectBinding::Strict, &exec, &alice, "ws/p1:v", true) {
+        GateDecision::Reject { status, code, detail } => {
+            assert_eq!((status, code), (StatusCode::FORBIDDEN, "forbidden"));
+            assert!(!detail.contains("carol"), "the refusal names the anchor's owner: {detail}");
         }
-        assert!(
-            matches!(object_binding_gate(mode, &exec, &alice, "ws/p1:v", false), GateDecision::Proceed),
-            "{mode:?}: rollback keeps its exemption"
-        );
+        other => panic!("an owner the governing anchor leaves out of write passed the gate: {other:?}"),
     }
+    assert!(
+        matches!(object_binding_gate(ObjectBinding::Strict, &exec, &alice, "ws/p1:v", false), GateDecision::Proceed),
+        "rollback keeps its exemption"
+    );
 }
