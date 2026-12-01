@@ -27,12 +27,15 @@ VAR=RESTACT_MCP_FOREIGN_ACTIONS
 ALICE=$(mint_sub alice)
 BOB=$(mint_sub bob)
 STUB_LOG=""
-STUB_PID=""
+STUB_LOGS=""
+STUB_PIDS=""
 cleanup_m16() {
+  local p
   mcp_stop
   stop_host
-  [ -n "$STUB_PID" ] && { kill "$STUB_PID" 2>/dev/null; wait "$STUB_PID" 2>/dev/null; }
-  [ -n "$STUB_LOG" ] && rm -f "$STUB_LOG"
+  for p in $STUB_PIDS; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
+  # shellcheck disable=SC2086
+  rm -f "$STUB_LOG" $STUB_LOGS
 }
 trap cleanup_m16 EXIT
 
@@ -46,7 +49,7 @@ tool_desc() { printf '%s' "$BODY" | jq -r --arg n "$1" '[.result.tools[] | selec
 
 # put_obj <path> <bearer> makes a fresh object {"v":0}; hit <path> says whether an action wrote .hit into it.
 put_obj() { req PUT "$BASE/v1/$1" '{"v":0}' "$2"; }
-hit() { req GET "$BASE/v1/$1" "" "$BOB"; printf '%s' "$BODY" | jq -e '.hit == 1' >/dev/null 2>&1; }
+hit() { req GET "$BASE/v1/$1" "" "${2:-$BOB}"; printf '%s' "$BODY" | jq -e '.hit == 1' >/dev/null 2>&1; }
 
 # deploy <bearer> <route-query> <source> deploys JavaScript with the given query string.
 deploy() {
@@ -55,6 +58,7 @@ deploy() {
 }
 
 POKE='function invoke(i){ var a = typeof i === "string" ? JSON.parse(i) : i; obj.setAt(a.path, "hit", 1); return "wrote"; }'
+ACC='function invoke(i){ obj.setAt("bob/acc", "hit", 1); return "accessed"; }'
 PING='function invoke(i){ return "pong"; }'
 PEEK='function invoke(i){ return "peeked"; }'
 
@@ -66,13 +70,18 @@ seed() {
   deploy "$ALICE" "alice:ping&kind=action&exec=public" "$PING"
   deploy "$ALICE" "alice:peek&kind=function&exec=public" "$PEEK"
   deploy "$BOB" "bob:own&kind=action&exec=public&object=allow" "$POKE"
+  # Accessors write bob's object from fixed code: the write outside the target is what a scope must stop.
+  put_obj bob/acc "$BOB"
+  deploy "$ALICE" "alice:set&kind=action&exec=public&object=allow" "$ACC"
+  deploy "$ALICE" "alice:update&kind=action&exec=public&object=allow" "$ACC"
   req GET "$BASE/.well-known/restact" "" "$BOB"
   local features
   features=$(printf '%s' "$BODY" | jq -c '.service.features')
-  HAS_SCOPE=0; HAS_OWNED=0
+  HAS_SCOPE=0; HAS_OWNED=0; HAS_DELEG=0
   printf '%s' "$features" | jq -e 'index("invocation-write-scope") != null' >/dev/null 2>&1 && HAS_SCOPE=1
   printf '%s' "$features" | jq -e 'index("verb-owned") != null' >/dev/null 2>&1 && HAS_OWNED=1
-  echo "host features: invocation-write-scope=$HAS_SCOPE verb-owned=$HAS_OWNED"
+  printf '%s' "$features" | jq -e 'index("delegated-tokens") != null' >/dev/null 2>&1 && HAS_DELEG=1
+  echo "host features: invocation-write-scope=$HAS_SCOPE verb-owned=$HAS_OWNED delegated-tokens=$HAS_DELEG"
 }
 
 start_bob() { mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" "$VAR=$1"; }
@@ -142,6 +151,18 @@ for mode in refuse read-only allow; do
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
     refused_call && ok "[$mode] marker absent: bob's own action is refused (fail closed)" || bad "[$mode] marker absent but the action ran: $(call_text)"
   fi
+  # The same action deployed through the bridge's own forge tool, as a user would.
+  start_bob "$mode"
+  put_obj "bob/forge_$mode" "$BOB"
+  FV="forged$(printf '%s' "$mode" | tr -d '-' | sed 's/^./\U&/')"
+  call deploy_verb "$(jq -nc --arg s "$POKE" --arg v "$FV" '{object:"bob",verb:$v,kind:"action",source:$s}')"
+  refused_call && bad "[$mode] deploy_verb of bob's own action failed: $(call_msg)" || ok "[$mode] bob deployed an action through deploy_verb"
+  call invoke_verb "$(jq -nc --arg r "bob:$FV" --arg p "bob/forge_$mode" '{route:$r,input:{path:$p}}')"
+  if [ "$HAS_OWNED" = 1 ] || [ "$mode" = allow ]; then
+    hit "bob/forge_$mode" && ok "[$mode] the bridge-deployed action wrote" || bad "[$mode] the bridge-deployed action did not write: $(call_msg)"
+  elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
+    refused_call && ok "[$mode] marker absent: the bridge-deployed action is refused (fail closed)" || bad "[$mode] marker absent but it ran: $(call_text)"
+  fi
   mcp_stop
 done
 
@@ -153,32 +174,166 @@ call invoke_verb '{"route":"alice:ping"}'
 call_msg | grep -q "$VAR" && bad "[no bearer] the gate refused an anonymous call: $(call_msg)" || ok "[no bearer] the gate did not act"
 mcp_stop
 
-say "M16 - a second host that never advertises the scope: its stateful action is refused, nothing is sent"
-STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/restact-m16.XXXXXX")
-python3 -I -c '
+say "M16 - an accessor reached by put_object is gated like a verb call (a write outside its target)"
+for mode in refuse read-only allow; do
+  put_obj bob/acc "$BOB"
+  start_bob "$mode"
+  call put_object '{"path":"alice","value":{"x":1}}'
+  if [ "$mode" = allow ]; then
+    hit bob/acc && ok "[$mode] control: alice's accessor ran and wrote (the refusals below are not vacuous)" \
+      || echo "  skip : [$mode] bob may not PUT alice, so the accessor never ran: $(call_msg)"
+  elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ] || [ "$HAS_OWNED" != 1 ]; then
+    refused_call && ok "[$mode] put_object on alice's accessor is refused" || bad "[$mode] put_object ran through a foreign accessor: $(call_text)"
+    hit bob/acc && bad "[$mode] the accessor wrote bob's object" || ok "[$mode] bob's object is unchanged"
+    call_msg | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $(call_msg)"
+  fi
+  mcp_stop
+done
+start_bob refuse
+put_obj bob/acc "$BOB"
+call delete_object '{"path":"alice"}'
+refused_call && ok "[refuse] delete_object on alice's accessor is refused" || bad "[refuse] delete_object ran through a foreign accessor: $(call_text)"
+mcp_stop
+
+say "M16 - an inherited ancestor verb reached by the OPTIONS probe counts as foreign"
+put_obj alice/sub "$ALICE"
+HDRS=$(curl -gs -D - -o /dev/null -X OPTIONS -H "authorization: Bearer $BOB" "$BASE/v1/alice/sub:poke" | tr -d '\r')
+if printf '%s' "$HDRS" | grep -qi '^allow:.*POST'; then
+  for mode in refuse read-only allow; do
+    put_obj "bob/inh_$mode" "$BOB"
+    start_bob "$mode"
+    call invoke_verb "$(jq -nc --arg p "bob/inh_$mode" '{route:"alice/sub:poke",input:{path:$p}}')"
+    if [ "$mode" = allow ]; then
+      hit "bob/inh_$mode" && ok "[$mode] control: the inherited verb ran and wrote" || bad "[$mode] the inherited verb did not run: $(call_msg)"
+    elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
+      refused_call && ok "[$mode] the inherited foreign action is refused" || bad "[$mode] the inherited foreign action ran: $(call_text)"
+      hit "bob/inh_$mode" && bad "[$mode] the inherited verb wrote bob's object" || ok "[$mode] bob's object is unchanged"
+    fi
+    mcp_stop
+  done
+else
+  echo "  skip : the host does not answer Allow: POST for an inherited ancestor verb: $HDRS"
+fi
+
+say "M16 - a read-only delegated grant is delegation-bound in every mode (the gate never replaces the host's wording)"
+if [ "$HAS_DELEG" = 1 ]; then
+  GT=$(jq -rn --arg v "urn:ietf:params:oauth:grant-type:token-exchange" '$v|@uri')
+  TTG=$(jq -rn --arg v "urn:restact:params:oauth:token-type:grant" '$v|@uri')
+  TTA=$(jq -rn --arg v "urn:ietf:params:oauth:token-type:access_token" '$v|@uri')
+  req POST "$BASE/v1/tokens/grants" '{"actor":"bob"}' "$ALICE"
+  GID=$(printf '%s' "$BODY" | jq -r '.id // empty')
+  DTOK=$(curl -gs -X POST "$BASE/v1/tokens/exchange" -H 'content-type: application/x-www-form-urlencoded' \
+    --data "grant_type=$GT&subject_token=$GID&subject_token_type=$TTG&actor_token=$BOB&actor_token_type=$TTA" | jq -r '.access_token // empty')
+  if [ -n "$DTOK" ]; then
+    for mode in refuse read-only allow; do
+      put_obj "alice/dg_$mode" "$ALICE"
+      mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$DTOK" "$VAR=$mode"
+      call invoke_verb "$(jq -nc --arg p "alice/dg_$mode" '{route:"alice:poke",input:{path:$p}}')"
+      refused_call && ok "[$mode] a read-only delegated token's action is refused" || bad "[$mode] a delegated read-only token ran an action: $(call_text)"
+      printf '%s' "$BODY" | jq -e '.result.structuredContent.restact_code == "delegation-bound"' >/dev/null 2>&1 \
+        && ok "[$mode] the host's delegation-bound refusal is what the caller sees" || bad "[$mode] not delegation-bound: $(call_msg)"
+      hit "alice/dg_$mode" "$ALICE" && bad "[$mode] the delegated token wrote" || ok "[$mode] nothing was written"
+      mcp_stop
+    done
+  else
+    bad "the delegation exchange gave no token"
+  fi
+else
+  echo "  skip : the host does not advertise delegated-tokens"
+fi
+
+# start_stub <port> <log> <features-csv> serves a discovery listing stub:go (a stateful action) whose
+# marker is true only for the token client-tok-m16, and logs "METHOD PATH scope=<header or ->".
+start_stub() {
+  python3 -I -c '
 import http.server, json, sys
-port, log = int(sys.argv[1]), sys.argv[2]
-disc = json.dumps({"service": {"features": ["data-plane"]}, "verbs": [{"route": "stub:go", "verb": {"name": "go", "kind": "action", "capabilities": {"interfaces": ["rest-act:plugin/object@0.1.0"]}}}]}).encode()
+port, log, feats = int(sys.argv[1]), sys.argv[2], sys.argv[3].split(",")
+def disc(owned):
+    return json.dumps({"service": {"features": feats}, "verbs": [{"route": "stub:go", "owned": owned, "verb": {"name": "go", "kind": "action", "capabilities": {"interfaces": ["rest-act:plugin/object@0.1.0"]}}}]}).encode()
 class H(http.server.BaseHTTPRequestHandler):
     def _rec(self):
         with open(log, "a") as f:
-            f.write(self.command + " " + self.path + "\n")
-        body = disc if self.path.startswith("/.well-known/restact") else b"{\"ok\":true}"
+            f.write(self.command + " " + self.path + " scope=" + (self.headers.get("Restact-Write-Scope") or "-") + "\n")
+        mine = self.headers.get("Authorization") == "Bearer client-tok-m16"
+        body = disc(mine) if self.path.startswith("/.well-known/restact") else b"{\"ok\":true}"
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = _rec
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
-' "$STUB_PORT" "$STUB_LOG" &
-STUB_PID=$!
-for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$STUB_PORT/.well-known/restact" >/dev/null 2>&1 && break; sleep 0.1; done
-: >"$STUB_LOG"
+' "$1" "$2" "$3" &
+  STUB_PIDS="$STUB_PIDS $!"
+  for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$1/.well-known/restact" >/dev/null 2>&1 && break; sleep 0.1; done
+  : >"$2"
+}
+
+say "M16 - a second host that never advertises the scope: its stateful action is refused, nothing is sent"
+STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/restact-m16.XXXXXX")
+start_stub "$STUB_PORT" "$STUB_LOG" data-plane,verb-owned
 mcp_start RESTACT_MCP_HOSTS="a=$BASE,b=http://127.0.0.1:$STUB_PORT" RESTACT_MCP_BEARER_A="$BOB" RESTACT_MCP_BEARER_B="$BOB" "$VAR=read-only"
 call invoke_verb '{"host":"b","route":"stub:go"}'
 refused_call && ok "[two hosts] the stub's action is refused under read-only" || bad "[two hosts] the stub's action ran: $(call_text)"
 grep -q "/.well-known/restact" "$STUB_LOG" && ok "[two hosts] the stub was asked for discovery (the intercept fired)" || bad "[two hosts] the stub saw no discovery request"
 grep -qE "^POST " "$STUB_LOG" && bad "[two hosts] the stub received a POST: $(cat "$STUB_LOG")" || ok "[two hosts] the stub received no POST"
 mcp_stop
+
+say "M16 - under RESTACT_MCP_LISTEN the gate decides on the caller's own Authorization, not the fan-out token"
+SCOPE_PORT=$((RESTACT_TEST_PORT + 2))
+LISTEN_PORT=$((RESTACT_TEST_PORT + 3))
+LURL="http://127.0.0.1:$LISTEN_PORT/mcp"
+SCOPE_LOG=$(mktemp "${TMPDIR:-/tmp}/restact-m16.XXXXXX"); STUB_LOGS="$STUB_LOGS $SCOPE_LOG"
+start_stub "$SCOPE_PORT" "$SCOPE_LOG" data-plane,verb-owned,invocation-write-scope
+CLIENT_TOK=""
+h_post() { # <json> [sid] -> RC, BODY, HDRS, with the current CLIENT_TOK as the caller's bearer
+  local hdr args out
+  hdr=$(mktemp "${TMPDIR:-/tmp}/restact-m16.XXXXXX")
+  args=(-sS -D "$hdr" -X POST "$LURL" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream'
+        -H "Authorization: Bearer $CLIENT_TOK" -w $'\n%{http_code}' --data-binary "$1")
+  [ -n "${2:-}" ] && args+=(-H "mcp-session-id: $2")
+  out=$(curl "${args[@]}"); RC="${out##*$'\n'}"; BODY="${out%$'\n'*}"
+  HDRS=$(tr -d '\r' <"$hdr"); rm -f "$hdr"
+}
+h_json() { case "$BODY" in "{"*) printf '%s' "$BODY";; *) printf '%s\n' "$BODY" | grep '^data: {' | tail -1 | sed 's/^data: //';; esac; }
+h_session() { # opens a session as CLIENT_TOK
+  h_post '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"restact-mcp-blackbox","version":"0.0.0"}}}'
+  HSID=$(printf '%s\n' "$HDRS" | grep -i '^mcp-session-id:' | tail -1 | cut -d: -f2- | sed 's/^[[:space:]]*//')
+  [ -n "$HSID" ] || return 1
+  h_post '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$HSID"
+}
+RPC_ID=10
+h_rpc() { RPC_ID=$((RPC_ID + 1)); h_post "$(jq -nc --argjson id "$RPC_ID" --arg m "$1" --argjson p "$2" '{jsonrpc:"2.0",id:$id,method:$m,params:$p}')" "$HSID"; BODY=$(h_json); }
+env -u RESTACT_MCP_BEARER -u RESTACT_URL -u RESTACT_CONTEXT -u RESTACT_TOKEN \
+  RESTACT_MCP_HOSTS="a=http://127.0.0.1:$SCOPE_PORT" RESTACT_MCP_BEARER_A="fanout-tok-m16" \
+  RESTACT_MCP_LISTEN="127.0.0.1:$LISTEN_PORT" RESTACT_MCP_ALLOW_SHARED_LISTENER=1 "$VAR=read-only" \
+  "$VBIN" mcp >/dev/null 2>"$STUB_LOG.br" </dev/null &
+BR_PID=$!
+STUB_PIDS="$STUB_PIDS $BR_PID"
+up=0
+for _ in $(seq 1 150); do
+  curl -sS -o /dev/null "$LURL" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
+  kill -0 "$BR_PID" 2>/dev/null || break
+  sleep 0.1
+done
+if [ "$up" = 1 ]; then
+  for tok in client-tok-m16 other-tok-m16; do
+    CLIENT_TOK="$tok"
+    h_session || { bad "[listen] session for $tok failed ($RC)"; continue; }
+    : >"$SCOPE_LOG"
+    h_rpc tools/call '{"name":"invoke_verb","arguments":{"host":"a","route":"stub:go"}}'
+    grep -q "^POST /v1/stub:go" "$SCOPE_LOG" && ok "[listen] the call as $tok reached the stub (the intercept fired)" || bad "[listen] no POST for $tok: $(cat "$SCOPE_LOG")"
+    if [ "$tok" = client-tok-m16 ]; then
+      grep -q "^POST /v1/stub:go scope=-$" "$SCOPE_LOG" && ok "[listen] the caller's own action (marker true for its token) is unscoped" \
+        || bad "[listen] the caller's own action was scoped or not sent: $(cat "$SCOPE_LOG")"
+    else
+      grep -q "^POST /v1/stub:go scope=none$" "$SCOPE_LOG" && ok "[listen] another caller's action is scoped none, decided on that caller's own discovery" \
+        || bad "[listen] another caller's action was not scoped: $(cat "$SCOPE_LOG")"
+    fi
+  done
+else
+  bad "[listen] the bridge did not start: $(head -c 300 "$STUB_LOG.br")"
+fi
+kill "$BR_PID" 2>/dev/null; wait "$BR_PID" 2>/dev/null
+rm -f "$STUB_LOG.br"
 
 say "M16 - cases that need the host to honour invocation-write-scope and to emit the marker"
 if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner action"; then
@@ -202,6 +357,12 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   hit bob/sh_a && bad "[shadow] alice's shadow wrote bob's object" || ok "[shadow] the shadowed object's call is scoped"
   call invoke_verb '{"route":"docs/b1:render","input":{"path":"bob/sh_b"}}'
   hit bob/sh_b && ok "[shadow] the unshadowed object runs bob's own code and writes" || bad "[shadow] bob's own template did not write: $(call_msg)"
+  mcp_stop
+  # An accessor reached by put_object is scoped: it cannot write outside its target.
+  put_obj bob/acc "$BOB"
+  start_bob read-only
+  call put_object '{"path":"alice","value":{"x":1}}'
+  hit bob/acc && bad "[scope] an accessor wrote bob's object under Restact-Write-Scope: none" || ok "[scope] the accessor's write outside its target is blocked"
   mcp_stop
   # A foreign runs_as=owner action is refused by the bridge itself.
   deploy "$ALICE" "alice:ro&kind=action&exec=public&object=allow&runs_as=owner" "$POKE"
