@@ -75,7 +75,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `cc6d0ff659b33dbfd40f8524f19f4ab214ef3b9e215cb15bef404d21faf34463`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `84d311f9d56965134d8fa2bdb29a397b70a3c46719c9e5f8466c908371e9c506`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -103,9 +103,10 @@ Runner sha256 `cc6d0ff659b33dbfd40f8524f19f4ab214ef3b9e215cb15bef404d21faf34463`
 | TypedArray join | #1872 | join of a Uint8Array of 2 Mi | 9.2M | 1.7 ms |
 | TypedArray join | #1872 | join of a Float64Array of 512 Ki | 2.9M | 526 us |
 | TypedArray slice | #1872 | slice of 1 Mi into a Float64Array through a species | 6.3M | 1.1 ms |
-| huge free | #1489 | Object.keys of one object of 200k properties, the call JSON.stringify opens with | 22.9M | 4.1 ms |
-| huge free | #1489 | one for-in over an object of 200k properties, the iterator's free at the loop's end | 23.1M | 4.2 ms |
-| huge free | #1489 | JSON.stringify of one object of 200k properties | 22.9M | 4.1 ms |
+| GC over a large live source | #1473 | Object.keys of one object of 200k properties, the call JSON.stringify opens with | 22.9M | 4.1 ms |
+| GC over a large live source | #1473 | one for-in over an object of 200k properties, up to its iterator's free at the loop's end | 23.1M | 4.2 ms |
+| GC over a large live source | #1473 | JSON.stringify of one object of 200k properties | 22.9M | 4.1 ms |
+| huge free | #1489 | drop the array Object.keys returned for 200k properties | 10.8M | 1.9 ms |
 | rope flatten | #1489 | mixed-width rope of 512 Ki chars, one flatten | 18.9M | 3.4 ms |
 | string_buffer_widen | #1489 | unescape('a' x 4 Mi + '%u0100') | 138.4M | 24.9 ms |
 | long flat compare | #1489 | two equal 8 Mi narrow strings | 18.9M | 3.4 ms |
