@@ -119,6 +119,7 @@
         "verb-reference-deployment",
         "path-scoped-tokens",
         "mcp-facet",
+        "mcp-delegated-tokens",
         "mediated-egress",
         "llm-connector",
         "delegated-tokens",
