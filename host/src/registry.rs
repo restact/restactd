@@ -2319,9 +2319,13 @@ mod tests {
                 );
                 ctx.check("exists_exact_uploaded", &text, reg.exists_exact_uploaded(&text, verb), up.is_some());
             }
-            // Discovery order: by route, ties (an upload beside a native default) in write order.
-            let mut want: Vec<(String, String)> =
-                o.entries.iter().map(|e| (render_route(&e.path, &e.verb), e.id.clone())).collect();
+            // Discovery order: by route; an upload that shadows a native default at its key lists alone.
+            let mut want: Vec<(String, String)> = o
+                .entries
+                .iter()
+                .filter(|e| !(e.native && o.exact(&e.path, &e.verb, false).is_some()))
+                .map(|e| (render_route(&e.path, &e.verb), e.id.clone()))
+                .collect();
             want.sort_by(|a, b| a.0.cmp(&b.0));
             let got: Vec<(String, String)> = reg.descriptors().into_iter().map(|d| (d.route, d.description.unwrap())).collect();
             ctx.check("descriptors", "", got, want);
