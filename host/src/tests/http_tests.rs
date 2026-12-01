@@ -16784,8 +16784,9 @@ async fn secret_slot_creating_write_with_explicit_owner_only_policy_and_other_me
 // ---- A creating write at the mount may not carry a policy broader than owner-only ----
 //
 // "Owner-only" is judged by what the policy would grant: each of `read`, `write` and `delete` admits
-// only the `owner` matcher. An omitted list admits no one, so it is not broader. Any other matcher
-// (`public`, `sub:x`, `role:x`, `*`) is broader.
+// only the `owner` matcher. An omitted or empty `write` or `delete` list takes the owner-only default, so
+// it is not broader; an omitted or empty `read` list takes the public default, so it is. Any other
+// matcher (`public`, `sub:x`, `role:x`, `*`) is broader.
 
 /// Policies a creating write at the mount must be refused for.
 const BROADER_BIRTH_POLICIES: &[(&str, &str)] = &[
@@ -16797,6 +16798,8 @@ const BROADER_BIRTH_POLICIES: &[(&str, &str)] = &[
     ("subject delete", r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#),
     ("subject read only", r#"{"read":["sub:bob"]}"#),
     ("owner by subject name", r#"{"read":["sub:alice"],"write":["owner"],"delete":["owner"]}"#),
+    ("omitted read", r#"{"write":["owner"],"delete":["owner"]}"#),
+    ("empty read", r#"{"read":[],"write":["owner"],"delete":["owner"]}"#),
 ];
 
 /// The refusal is the data plane's 400 `invalid-input`, and nothing is stored: neither the owner
@@ -16854,18 +16857,42 @@ async fn secret_slot_value_create_with_broader_policy_is_refused() {
     }
 }
 
-/// A policy that marks the new reference a governing anchor is not the unmarked owner-only record
-/// the host stamps, so it is broader too. (A maintainer may rule otherwise; this pins the strict
-/// reading, since an anchor mark makes the leaf govern a subtree.)
+/// `inherit: true` widens no access to the reference itself, so an owner-only policy carrying it stands.
 #[tokio::test]
-async fn secret_slot_create_with_an_inherit_marked_policy_is_refused() {
-    let (st, backend, alice, bob) = secrets_editor_state().await;
+async fn secret_slot_create_with_an_owner_only_inherit_marked_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let body = r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-    assert_birth_refused(&st, &backend, &alice, &bob, &uri, body, "inherit-marked").await;
+    let body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
 }
 
-/// An omitted list admits no one, so a partial owner-only policy is not broader and stands.
+/// A caller who may not read a stored reference gets the answer an empty path gives, so a broader
+/// birth policy is `400` at Alice's existing reference and at an absent one alike, and an owner-only
+/// one stays `404` at the existing reference: the answer does not tell which names exist.
+#[tokio::test]
+async fn secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_refusal() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    let absent = format!("/v1/{MOUNT_PATH}-absent");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"$policy":{policy}}}"#);
+        let (s_stored, text_stored) = put_json_body(&st, &uri, &bob, body.as_bytes()).await;
+        let (s_absent, text_absent) = put_json_body(&st, &absent, &bob, body.as_bytes()).await;
+        assert_eq!(s_stored, StatusCode::BAD_REQUEST, "{label}, stored: {text_stored}");
+        assert_eq!(s_absent, StatusCode::BAD_REQUEST, "{label}, absent: {text_absent}");
+        assert!(text_stored.contains("invalid-input"), "{label}: {text_stored}");
+    }
+    let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_body(&st, &uri, &bob, owner_only).await.0, StatusCode::NOT_FOUND, "an owner-only write at a stored reference");
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice's reference is untouched");
+}
+
+/// An omitted `write` or `delete` list takes the owner-only default, so a partial owner-only policy is not broader and stands.
 #[tokio::test]
 async fn secret_slot_create_with_a_partial_owner_only_policy_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
@@ -16913,7 +16940,7 @@ async fn secret_slot_patch_cannot_create_a_reference_with_a_broader_policy() {
         .body(Body::from(br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec()))
         .unwrap();
     let (s, _, _) = send(&st, req).await;
-    assert_ne!(s, StatusCode::CREATED, "PATCH created a mount object");
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "PATCH created a mount object");
     assert_ne!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the grantee reads what PATCH created");
 }
 

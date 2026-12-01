@@ -2082,8 +2082,9 @@ impl ExecCtx {
             });
         }
         // ADR-0087 R1: a reference is born owner-only, so a creating write's own broader `$policy` is
-        // refused. After the authority gates, so an unauthorized writer never learns it from this
-        // answer; `mount_birth` was read under this lock, so a race cannot turn a create into an update.
+        // refused. After the authority gates; a writer who may not read a stored reference gets the same
+        // answer from `free_path_answer`, so it does not reveal which names exist. `mount_birth` was
+        // read under this lock, so a race cannot turn a create into an update.
         if mount_birth {
             if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
                 return Err(InvokeError::BadRequest(detail));
@@ -4447,21 +4448,28 @@ impl ExecCtx {
             if let Some(check) = pre {
                 check(&empty)?;
             }
-            match crate::egress::connector_birth_refusal(
+            if let Some(e) = crate::egress::connector_birth_refusal(
                 self.egress_connector_prefix.as_deref(),
                 object_path,
                 true,
                 incoming.str_of("$policy"),
             ) {
-                Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
-                // The creation rules end with the owner's count: at the cap, this write would be
-                // refused at an empty path, so a hidden object answers the same.
-                None => self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
-                    // A binary write at a hidden object is charged to the caller, as at an empty path.
-                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
-                    None => Ok(()),
-                }),
+                return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
             }
+            // A broader birth policy at the mount is refused at an empty path, so a hidden object
+            // answers the same; otherwise the answer would tell a non-reader which names exist.
+            if self.is_secret_mount_path(object_path) {
+                if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                    return Err(InvokeError::BadRequest(detail));
+                }
+            }
+            // The creation rules end with the owner's count: at the cap, this write would be
+            // refused at an empty path, so a hidden object answers the same.
+            self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
+                // A binary write at a hidden object is charged to the caller, as at an empty path.
+                Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
+                None => Ok(()),
+            })
         })();
         match decided {
             Ok(()) => InvokeError::NotFound,
