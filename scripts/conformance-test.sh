@@ -11,9 +11,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
 leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
-[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, webhook, httpoff, identreal or all)"; exit 2; }
+[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, strict, webhook, httpoff, identreal or all)"; exit 2; }
 for l in $(echo "$LEGS" | tr ',' ' '); do
-  case "$l" in all|inproc|iso|objbind|webhook|httpoff|identreal) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, webhook, httpoff, identreal or all)"; exit 2 ;; esac
+  case "$l" in all|inproc|iso|objbind|strict|webhook|httpoff|identreal) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, strict, webhook, httpoff, identreal or all)"; exit 2 ;; esac
 done
 # MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
@@ -258,7 +258,7 @@ core_minimal() {
 export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:-2}"
 
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
-# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|webhook, default all) picks the legs so scripts/ci/lanes.sh
+# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|strict|webhook|httpoff|identreal, default all) picks the legs so scripts/ci/lanes.sh
 # can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 if leg inproc; then
@@ -296,6 +296,47 @@ if [ -n "$ALICE" ] && leg objbind; then
     env RESTACT_OBJECT_BINDING=auto-create RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   rm -rf "$DATA"
   unset RESTACT_CONFORMANCE_ONLY RESTACT_CONFORMANCE_NO_SETUP CONF_REQUIRE HV_REQ
+fi
+
+# A strict-binding host with the normal fixture setup. The checks that deploy a verb must first create the object its
+# route hangs from, or a strict host refuses the deploy before the check measures anything; the coupled-binding leg above
+# skips that setup, so only this leg catches it. Each run must pass with no failure: the core profile, the HTTP-verb
+# checks and the object read tier. A check that skips by design under a coupled mode is not a failure. The in-process
+# run also holds RESTACT_CONSISTENCY=atomic-invocation, so CONS/ATOMIC-DISCARD runs under a strict host, where its
+# probe's object already exists.
+strict_leg() {
+  local label="$1" iso="$2" atomic="$3" out data run
+  say "Strict binding, full setup ($label)"
+  data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-strict.XXXXXX")"
+  start_host "strict $label" \
+    env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
+    RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
+    ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  for run in core http-verbs read-tier; do
+    out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
+    case "$run" in
+      core) conf --profile core >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      http-verbs) RESTACT_CONFORMANCE_ONLY=OPT/HTTPV conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      read-tier) RESTACT_CONFORMANCE_ONLY='OBJ/READ-TIER-GET' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+    esac
+    sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+    grep -E '^ +FAIL ' "$out"
+    if grep -qE '^ +FAIL ' "$out"; then RC=1; fi
+    echo "  strict $label $run: $(grep -E '^[0-9]+ passed' "$out")"
+    case "$run" in
+      core) [ -z "$atomic" ] || grep -qE '^ +PASS CONS/ATOMIC-DISCARD ' "$out" || { echo "FAIL ($label strict $run): CONS/ATOMIC-DISCARD must PASS"; RC=1; } ;;
+      http-verbs) grep -qE '^ +PASS OPT/HTTPV-' "$out" || { echo "FAIL ($label strict $run): no OPT/HTTPV-* check passed (all skipped proves nothing)"; RC=1; } ;;
+      read-tier) grep -qE '^ +PASS OBJ/READ-TIER-GET ' "$out" || { echo "FAIL ($label strict $run): OBJ/READ-TIER-GET must PASS"; RC=1; } ;;
+    esac
+    grep -E '^(fatal|error)' "$out" || true
+    rm -f "$out"
+  done
+  stop_host
+  rm -rf "$data"
+}
+if [ -n "$ALICE" ] && leg strict; then
+  strict_leg "in-process executor" "" 1
+  strict_leg "process-isolation worker" 1 ""
 fi
 
 # Webhook verification (HTTP Verbs extension). The other legs boot no secrets mount, so the webhook checks cannot run

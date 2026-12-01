@@ -115,7 +115,7 @@ check_lanes() {
     lg="${line#*RESTACT_CONFORMANCE_LEGS=}"; lg="${lg%%[[:space:]]*}"; l="${line%%|*}"
     for s in $(tr ',' ' ' <<<"$lg"); do legs="$legs $s"; lanes_in="$lanes_in $s=$l"; done
   done <<<"$conf"
-  for s in inproc iso objbind; do case " $legs " in *" $s "*) ;; *) err "conformance leg '$s' is not covered" ;; esac; done
+  for s in inproc iso objbind strict; do case " $legs " in *" $s "*) ;; *) err "conformance leg '$s' is not covered" ;; esac; done
   li="$(tr ' ' '\n' <<<"$lanes_in" | sed -n 's/^inproc=//p' | sort -u)"
   lo="$(tr ' ' '\n' <<<"$lanes_in" | sed -n 's/^iso=//p' | sort -u)"
   { [ -n "$li" ] && [ -n "$lo" ] && [ "$li" != "$lo" ]; } || err "conformance inproc (lane '$li') and iso (lane '$lo') must be in DIFFERENT lanes"
@@ -161,7 +161,7 @@ good="$T/good.txt"
   echo "warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh"
   echo "warmup|settle|cargo build -p restactd"
   echo "A|conformance-iso|RESTACT_CONFORMANCE_LEGS=iso,objbind ./scripts/conformance-test.sh"
-  echo "B|conformance-inproc|RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh"
+  echo "B|conformance-inproc|RESTACT_CONFORMANCE_LEGS=inproc,strict ./scripts/conformance-test.sh"
   echo "C|cli-test|RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh"
   echo "C|mcp?mcp|make mcp-black-box"
   for s in $(suites); do
