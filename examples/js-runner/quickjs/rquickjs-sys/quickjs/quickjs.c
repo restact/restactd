@@ -8982,6 +8982,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_WIDE_CHARS_SHIFT   3 /* characters widened one at a time: 8 per unit */
 #define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
 #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
+#define JS_POLL_JSON_STRING_CHUNK 4096 /* bytes of one string literal between polls: the literal is one token, so no value boundary falls inside it */
 #define JS_POLL_CONVERT_UNITS      16 /* making the string of a number (about 4k fuel for a double) */
 #define JS_POLL_CONVERT_EXP_SHIFT   2 /* a double's string costs one more unit per 4 binary exponents from 0 */
 #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
@@ -24485,9 +24486,11 @@ static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *ms
                           msg, position, line, (int)(p - line_start) + 1);
 }
 
+static no_inline int json_poll(JSParseState *s);
+
 static int json_parse_string(JSParseState *s, const uint8_t **pp)
 {
-    const uint8_t *p, *p_next;
+    const uint8_t *p, *p_next, *poll_at;
     int i;
     uint32_t c;
     StringBuffer b_s, *b = &b_s;
@@ -24496,14 +24499,23 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
         goto fail;
 
     p = *pp;
+    poll_at = p + JS_POLL_JSON_STRING_CHUNK;
     for(;;) {
         if (p >= s->buf_end) {
             goto end_of_input;
         }
+        if (unlikely(p >= poll_at)) {
+            /* json_poll charges the bytes up to buf_ptr and moves its mark there. */
+            s->buf_ptr = p;
+            if (json_poll(s))
+                goto fail;
+            poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+        }
 
-        // Fast path: batch consecutive ASCII characters
+        // Fast path: batch consecutive ASCII characters, to the next poll at most
         const uint8_t *p_start = p;
-        while (p < s->buf_end && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80) {
+        const uint8_t *p_limit = poll_at < s->buf_end ? poll_at : s->buf_end;
+        while (p < p_limit && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80) {
             p++;
         }
 

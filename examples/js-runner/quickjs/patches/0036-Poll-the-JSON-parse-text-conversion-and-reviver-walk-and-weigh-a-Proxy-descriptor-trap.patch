@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 1 Dec 2026 11:30:00 -0600
-Subject: [PATCH] Poll the JSON.parse text conversion and reviver walk and weigh a Proxy's descriptor trap
+Subject: [PATCH] Poll the JSON.parse text conversion, string literals and reviver walk and weigh a Proxy's descriptor trap
 
 JSON.parse converted its text to UTF-8 in one unpolled pass, charged
 around it by a flat length rule that undercounts non-ASCII text (70.1M
@@ -34,27 +34,37 @@ Object.entries returns is charged 1,000 fuel a pair, instead of 80 a name,
 when it is handed back, since its free walks the array, each pair and the
 name and value in it.
 
+A string literal is one token, so no value boundary falls inside it and
+json_parse_string built a literal of a million characters in one stretch
+(32.2M fuel of ASCII, 181.8M of Latin-1 and 187.8M of wide characters). It
+now polls every 4,096 bytes of the literal, which json_poll charges at the
+rate of every other byte of JSON text, and the ASCII run it writes in one
+call stops at the next poll. A stop frees the buffer the literal was in.
+
 No result changes.
 
 Upstream: none yet
 License: MIT
 ---
-quickjs.c | 143 +++++++++++++++++++++++++++++++++++++++++++++++++++++++-------
- 1 file changed, 128 insertions(+), 15 deletions(-)
+quickjs.c | 161 ++++++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 143 insertions(+), 18 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b81552ba3..430fa4638
+index b81552ba3..91c5bb540
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8984,7 +8984,6 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -8982,9 +8982,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_WIDE_CHARS_SHIFT   3 /* characters widened one at a time: 8 per unit */
+ #define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
  #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
++#define JS_POLL_JSON_STRING_CHUNK 4096 /* bytes of one string literal between polls: the literal is one token, so no value boundary falls inside it */
  #define JS_POLL_CONVERT_UNITS      16 /* making the string of a number (about 4k fuel for a double) */
  #define JS_POLL_CONVERT_EXP_SHIFT   2 /* a double's string costs one more unit per 4 binary exponents from 0 */
 -#define JS_POLL_CONVERT_MIN_UNITS  64 /* a text is charged around its conversion from this many units */
  #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
  #define JS_POLL_POSITIONS_SHIFT    1 /* string search: a position, apart from the characters it compares, is half a unit (30 to 95 fuel) */
  #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
-@@ -9048,8 +9047,16 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9048,8 +9048,16 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_FUEL_NAMES_FREE    60 /* an atom of the name list released, which the list's owner does once it has used the names (about 55 fuel) */
  #define JS_POLL_FUEL_NAMES_STRING 240 /* a name of that array that is a string of its own, an integer index made into one, freed whole (about 230 fuel) */
  #define JS_POLL_FUEL_NAMES_RESULT  80 /* a name of the array Object.keys and its kin return, freed when the caller drops it (about 78 fuel) */
@@ -71,7 +81,7 @@ index b81552ba3..430fa4638
  #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
  #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
  #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
-@@ -9177,6 +9184,13 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
+@@ -9177,6 +9185,13 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
      return js_poll_small(ctx, (fuel + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT);
  }
  
@@ -85,7 +95,7 @@ index b81552ba3..430fa4638
  /* One libc memmove, memcpy or memset runs at one fuel a byte, so a call over this many bytes is split, with a poll
     before each piece: a heap-sized call would otherwise run 25M fuel between two reads of the clock, and a piece plus
     the tick it lands in must stay under the 10M ceiling (a tick is 8M). */
-@@ -10245,6 +10259,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -10245,6 +10260,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                                  js_free_prop_enum(ctx, tab_exotic, exotic_count);
                                  return -1;
                              }
@@ -97,7 +107,46 @@ index b81552ba3..430fa4638
                              if (res) {
                                  is_enumerable =
                                      ((desc_flags & JS_PROP_ENUMERABLE) != 0);
-@@ -42489,6 +42508,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -24466,9 +24486,11 @@ static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *ms
+                           msg, position, line, (int)(p - line_start) + 1);
+ }
+ 
++static no_inline int json_poll(JSParseState *s);
++
+ static int json_parse_string(JSParseState *s, const uint8_t **pp)
+ {
+-    const uint8_t *p, *p_next;
++    const uint8_t *p, *p_next, *poll_at;
+     int i;
+     uint32_t c;
+     StringBuffer b_s, *b = &b_s;
+@@ -24477,14 +24499,23 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
+         goto fail;
+ 
+     p = *pp;
++    poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+     for(;;) {
+         if (p >= s->buf_end) {
+             goto end_of_input;
+         }
++        if (unlikely(p >= poll_at)) {
++            /* json_poll charges the bytes up to buf_ptr and moves its mark there. */
++            s->buf_ptr = p;
++            if (json_poll(s))
++                goto fail;
++            poll_at = p + JS_POLL_JSON_STRING_CHUNK;
++        }
+ 
+-        // Fast path: batch consecutive ASCII characters
++        // Fast path: batch consecutive ASCII characters, to the next poll at most
+         const uint8_t *p_start = p;
+-        while (p < s->buf_end && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80) {
++        const uint8_t *p_limit = poll_at < s->buf_end ? poll_at : s->buf_end;
++        while (p < p_limit && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80) {
+             p++;
+         }
+ 
+@@ -42489,6 +42520,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
              res = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, atom);
              if (res < 0)
                  goto exception;
@@ -107,7 +156,7 @@ index b81552ba3..430fa4638
              if (!res)
                  continue;
              if (!(desc_flags & JS_PROP_ENUMERABLE))
-@@ -42528,6 +42550,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -42528,6 +42562,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
      /* the array is freed in one stretch when the caller drops it, so it is charged as it is handed back */
      if (charge_result)
          js_interrupt_debit_small(ctx, (int64_t)j * JS_POLL_FUEL_NAMES_RESULT / JS_POLL_FUEL_PER_UNIT);
@@ -117,7 +166,7 @@ index b81552ba3..430fa4638
      goto done;
  
  exception1:
-@@ -53211,6 +53236,9 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
+@@ -53211,6 +53248,9 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
      if (js_check_stack_overflow(ctx->rt, 0)) {
          return JS_ThrowStackOverflow(ctx);
      }
@@ -127,7 +176,7 @@ index b81552ba3..430fa4638
  
      val = JS_GetProperty(ctx, holder, name);
      if (JS_IsException(val))
-@@ -53302,30 +53330,115 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
+@@ -53302,30 +53342,115 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
      return JS_EXCEPTION;
  }
  
