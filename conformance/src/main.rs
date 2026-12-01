@@ -132,6 +132,7 @@ impl Runner {
             Ok(Some(why)) => Outcome::Skip(why),
             Err(e) => Self::failed(e),
         };
+        client::ANCHOR_DEPLOYS.store(client::coupled(), std::sync::atomic::Ordering::Relaxed);
         let mut rec = Record::new(id, outcome);
         rec.ms = started.elapsed().as_millis();
         self.records.push(rec);
@@ -166,6 +167,7 @@ impl Runner {
                 Err(e) => Self::failed(e),
             },
         };
+        client::ANCHOR_DEPLOYS.store(client::coupled(), std::sync::atomic::Ordering::Relaxed);
         let mut rec = Record::new(id, outcome);
         rec.ms = started.elapsed().as_millis();
         rec.note = note;
@@ -3289,17 +3291,19 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     &c.send("POST", "/v1/modules?verb=constore:tx&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?,
                     201,
                 )?;
-                // A trap discards BOTH writes: neither object may exist after.
+                // `constore` may already exist (a coupled mode's anchor); the trap must leave it as it was.
+                let before = c.send("GET", "/v1/constore", &[], None)?;
+                // A trap discards BOTH writes: neither object may change after.
                 let r1 = c.send("POST", "/v1/constore:tx", &[], Some(b"boom"))?;
                 if r1.status == 200 {
                     return Err("a trapping invocation must not return 200".into());
                 }
-                // `constore` may exist (a coupled mode's anchor), but the trapped write must not have landed in it.
                 let g0 = c.send("GET", "/v1/constore", &[], None)?;
-                match g0.status {
-                    404 => {}
-                    200 if !g0.body.contains("\"a\"") => {}
-                    _ => return Err(format!("the trap must discard the bound write; GET constore answered {} {}", g0.status, truncate(&g0.body))),
+                if (g0.status, &g0.body) != (before.status, &before.body) {
+                    return Err(format!(
+                        "the trap must discard the bound write; GET constore answered {} {} before and {} {} after",
+                        before.status, truncate(&before.body), g0.status, truncate(&g0.body)
+                    ));
                 }
                 status(&c.send("GET", "/v1/constore/2", &[], None)?, 404)?;
                 // Success commits both.
@@ -9087,8 +9091,8 @@ fn deploy_kind(c: &Client, auth: &str, verb: &str, kind: &str, q: &str, src: &[u
     c.anonymous().send("POST", &format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript&wall_ms=30000{q}"), &h, Some(src))
 }
 
-/// The numeric member `n` of object `path` as `auth` (0 when the object is absent, 404, or holds only `$` members,
-/// the shape of a coupled mode's anchor). Any other failure (transport, status, a body that is not JSON with a numeric
+/// The numeric member `n` of object `path` as `auth` (0 when the object is absent, 404, or, on a coupled-mode
+/// server, holds only `$` members, the shape of its anchor). Any other failure (transport, status, a body that is not JSON with a numeric
 /// `n`, a body with other members and no `n`) is an `Err`, never a silent 0: a failed read must not look like "the
 /// counter did not move".
 fn read_n(c: &Client, auth: &str, path: &str) -> Result<u64, String> {
@@ -9104,7 +9108,7 @@ fn read_n(c: &Client, auth: &str, path: &str) -> Result<u64, String> {
     }
     let v: serde_json::Value = serde_json::from_str(&r.body)
         .map_err(|e| format!("read_n({path}): body is not JSON ({e}): {}", truncate(&r.body)))?;
-    if v.as_object().is_some_and(|o| o.keys().all(|k| k.starts_with('$'))) {
+    if client::coupled() && v.as_object().is_some_and(|o| o.keys().all(|k| k.starts_with('$'))) {
         return Ok(0);
     }
     v["n"]
