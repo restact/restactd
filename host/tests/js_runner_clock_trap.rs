@@ -73,12 +73,12 @@ callback_cells! {
     trap_in_a_tostring_conversion => format!("{HOOK} var o = {{ toString(){{ hook(); return 'x'; }} }};"), "String(o)";
     trap_in_a_proxy_trap => format!("{HOOK} var p = new Proxy({{}}, {{ get(){{ hook(); return 1; }} }});"), "p.x";
     trap_in_to_json => format!("{HOOK} var o = {{ toJSON(){{ hook(); return 1; }} }};"), "JSON.stringify(o)";
-    trap_in_a_json_reviver => format!("{HOOK}"), "JSON.parse('[1]', function(k, v){ hook(); return v; })";
-    trap_in_a_replace_function => format!("{HOOK}"), "'abc'.replace(/b/, function(){ hook(); return 'x'; })";
-    trap_in_an_array_from_map_function => format!("{HOOK}"), "Array.from([1, 2], function(x){ hook(); return x; })";
+    trap_in_a_json_reviver => HOOK, "JSON.parse('[1]', function(k, v){ hook(); return v; })";
+    trap_in_a_replace_function => HOOK, "'abc'.replace(/b/, function(){ hook(); return 'x'; })";
+    trap_in_an_array_from_map_function => HOOK, "Array.from([1, 2], function(x){ hook(); return x; })";
     trap_in_an_iterator_next => format!("{HOOK} var it = {{ [Symbol.iterator](){{ return {{ next(){{ hook(); return {{ done: true }}; }} }}; }} }};"), "Array.from(it)";
-    trap_in_a_promise_executor => format!("{HOOK}"), "new Promise(function(){ hook(); })";
-    trap_in_a_class_static_block => format!("{HOOK}"), "(class { static { hook(); } })";
+    trap_in_a_promise_executor => HOOK, "new Promise(function(){ hook(); })";
+    trap_in_a_class_static_block => HOOK, "(class { static { hook(); } })";
 }
 
 const PREPARE: &str = "Error.prepareStackTrace = function(){ log('hot'); SPIN; log('hook-end'); return ''; };";
@@ -165,7 +165,7 @@ fn trap_before_the_backstop_of_a_script_that_keeps_swallowing_the_trip() {
 }
 
 /// Stack overflow is uncatchable and the handler stops the script at every poll from then on, a finally block's loop
-/// included. The clock is not read on that path, so this pins that the call still ends, quickly, with `memory-limit`.
+/// included. With no clock trap set the call still ends, quickly, with `memory-limit`.
 #[test]
 fn a_stack_overflow_in_a_finally_still_ends_the_call() {
     let src = "function f(){ return 1 + f(); } function invoke(i){ log('hot'); try { f(); } finally { for (;;) {} } }";
@@ -186,4 +186,53 @@ fn trap_after_the_heap_cap_refused_an_allocation() {
     let Some(c) = control(src, Opts { fuel: 4_000_000_000, ..Opts::default() }) else { return };
     assert!(c.marker.is_some(), "control: the heap cap never refused ({:?}, logs {:?})", c.outcome, c.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
     trapped("heap cap", src, Opts { fuel: 4_000_000_000, ..Opts::default() }, &["after-heap"]);
+}
+
+/// Fuel allowed between two clock reads (the bound `js_runner_clock_poll.rs` uses).
+const MAX_GAP_FUEL: u64 = 10_000_000;
+const RECURSE: &str = "function f(n){ return n === 0 ? 0 : 1 + f(n - 1); }";
+
+/// Reads after the marker of a recursion to depth `n` that returns, or None when it overflows the stack.
+fn reads_to_depth(n: u64) -> Option<usize> {
+    let sh = shared()?;
+    let r = run(sh, &format!("{RECURSE} function invoke(i){{ log('hot'); f({n}); return 'ok'; }}"), &Opts::default());
+    match &r.outcome {
+        Outcome::Returned(s) if s.starts_with("Result(Ok") => Some(r.reads_after_marker()),
+        _ => None,
+    }
+}
+
+/// Every handler call reads the clock, the ones after a stack overflow included. The marker cannot be logged after the
+/// overflow (the handler stops every call), so the trap is set at the first read past the ones the deepest recursion
+/// that still returns makes, which is the first read the overflowing run makes after it overflowed.
+#[test]
+fn a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once() {
+    let Some(sh) = shared() else { return };
+    let (mut lo, mut hi) = (1u64, 1_000_000u64);
+    assert!(reads_to_depth(lo).is_some(), "a shallow recursion must return");
+    assert!(reads_to_depth(hi).is_none(), "a recursion to depth {hi} must overflow the stack");
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if reads_to_depth(mid).is_some() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let pre = reads_to_depth(lo).unwrap();
+    let src = "function f(n){ return n === 0 ? 0 : 1 + f(n - 1); } function invoke(i){ log('hot'); try { f(1000000000); } catch (e) { log('caught'); } finally { for (;;) {} } }";
+    let r = run(sh, src, &Opts { trap_after_marker: Some(pre as u64 + 1), ..Opts::default() });
+    let m = r.marker.expect("the hot marker never fired");
+    assert_eq!(
+        r.outcome,
+        Outcome::ClockTrap,
+        "the first clock read after the overflow (read {} after the marker) must end the instance; the call ended {:?} with {} reads after the marker",
+        pre + 1,
+        r.outcome,
+        r.reads_after_marker()
+    );
+    assert!(!r.logged("caught"), "the script caught the overflow");
+    let from = if pre > 0 { r.reads[m + pre - 1] } else { r.logs.iter().find(|l| l.0 == "hot").unwrap().1 };
+    let to = *r.reads.last().unwrap();
+    assert!(from - to <= MAX_GAP_FUEL, "{} fuel between the last read before the overflow and the trap", from - to);
 }
