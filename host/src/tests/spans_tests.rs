@@ -1760,16 +1760,13 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
 /// appear in TODAY — the helper's own body, the six named ad-hoc wrappers
 /// that predate the helper and mint their own `restact.auth` span by hand
 /// (`list_objects_handler_inner`, `handle_v1_inner`, `upload_module`,
-/// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`),
-/// and MCP's `call_tool_core` BY NAME (not by file — a second, unrelated
-/// direct call anywhere else in `mcp_facet.rs` is not exempt merely for
-/// living in that file), which cannot use the helper at all — its call
-/// runs already-current under `restact.mcp.call_tool`, not `restact.auth`.
-/// A FUTURE authenticating call site belongs in `authenticate_in_span`;
+/// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`).
+/// The MCP facet authenticates through the helper like every other surface
+/// (ADR-0188 D8), so it has no entry. A FUTURE authenticating call site belongs in `authenticate_in_span`;
 /// widening this allowlist instead of using it is the signal that it did
 /// not.
 #[test]
-fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp() {
+fn no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers() {
     let host_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     const ALLOWED_FNS: &[&str] = &[
         "authenticate_in_span", // the helper's own body
@@ -1779,7 +1776,6 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
         "list_operations_inner",
         "get_operation_inner",
         "cancel_operation_inner",
-        "call_tool_core", // MCP — exempt by NAME, not by file (see doc comment above); `call_tool_impl` is its rmcp adapter
     ];
 
     let mut offenders = Vec::new();
@@ -1811,7 +1807,7 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
     assert!(
         offenders.is_empty(),
         "a call to authenticate_request() was found outside authenticate_in_span, the \
-         named ad-hoc wrappers, and MCP's call_tool_core — a new authenticating call site \
+         named ad-hoc wrappers — a new authenticating call site \
          belongs in authenticate_in_span instead:\n{}",
         offenders.join("\n")
     );
@@ -3300,11 +3296,8 @@ async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_resul
     assert_sentinel_absent_every_form(&haystack, RESULT_SENTINEL, "mcp tool result");
 }
 
-/// The MCP pin above never checks the PARENT
-/// of `restact.mcp.call_tool`, so D4's claim that it is a "child of
-/// http.server ONLY" (no intervening restact.auth span — auth records onto
-/// the mcp_call_tool span itself, per the M9 comment on
-/// `record_auth_success`) is unpinned.
+/// `restact.mcp.call_tool` is a child of `http.server`, and the facet's one
+/// `restact.auth` span (ADR-0188 D8) is a child of `restact.mcp.call_tool`.
 #[tokio::test]
 async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     require_js_runner!();
@@ -3340,15 +3333,16 @@ async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     assert_eq!(
         calls[0].parent,
         Some(servers[0].id),
-        "Minor 10: restact.mcp.call_tool must be a child of http.server ONLY — no intervening \
-         restact.auth span; http.server.id={}, call_tool.parent={:?}",
+        "restact.mcp.call_tool must be a child of http.server; http.server.id={}, call_tool.parent={:?}",
         servers[0].id,
         calls[0].parent
     );
-    assert!(
-        layer.spans_named("restact.auth").is_empty(),
-        "no separate restact.auth span should exist on the MCP path (auth records onto \
-         restact.mcp.call_tool itself); captured: {:?}",
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "one restact.auth span on the MCP path; captured: {:?}", layer.spans());
+    assert_eq!(
+        auths[0].parent,
+        Some(calls[0].id),
+        "restact.auth must be a child of restact.mcp.call_tool; captured: {:?}",
         layer.spans()
     );
 }

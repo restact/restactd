@@ -71,6 +71,11 @@ pub fn bearer() -> String {
     mint_with(JWT_SECRET.as_bytes(), SUBJECT)
 }
 
+/// A bearer the host verifies (`JWT_SECRET`), for the subject `sub`.
+pub fn bearer_for(sub: &str) -> String {
+    mint_with(JWT_SECRET.as_bytes(), sub)
+}
+
 /// A well-formed HS256 JWT signed with the WRONG secret: the host's
 /// `authenticate_request` returns an ERROR for it (never a principal).
 pub fn forged_bearer() -> String {

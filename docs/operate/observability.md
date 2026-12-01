@@ -104,7 +104,7 @@ The sampling decision is always made by the host. An incoming `traceparent` head
 | `restact.egress.call` | A mediated outbound call. |
 | `restact.schedule.fire`, `restact.subscription.deliver` | Timer and subscription work. |
 | `restact.async.continuation` | The background part of a `202` request; linked to the request that started it. |
-| `restact.mcp.call_tool` | A tool call through the `/mcp` facet. |
+| `restact.mcp.call_tool` | A tool call through the `/mcp` facet. Its caller is resolved in a `restact.auth` child span. |
 
 Spans carry the caller's subject as `enduser.id`.
 
