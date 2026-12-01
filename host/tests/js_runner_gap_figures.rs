@@ -3,7 +3,9 @@
 //! `#[ignore]`d and runs through `make js-gap-figures`. `RESTACT_JS_GAP_REPORT=<file>` writes the table to a file;
 //! `RESTACT_JS_GAP_README=<file>` replaces the block between the two marker comments of a README with it.
 //! Each class's hot stretch is followed by a short loop, so the stretch lies between two reads; a class whose stretch
-//! reaches the end of the fuel with no read after it is marked as a lower bound.
+//! reaches the end of the fuel with no read after it is marked as a lower bound. The harness runs a second call after
+//! the first, so a stretch stops at the first call's `end` log; the teardown row alone runs on to that second call's
+//! first read.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod js_runner_support;
 use js_runner_support::{run, shared, Opts, Outcome, Run};
@@ -28,29 +30,32 @@ struct Class {
     setup: &'static str,
     /// The hot stretch.
     hot: &'static str,
+    /// The stretch is the return and the runtime's teardown, so it runs to the first read of the harness's next call.
+    teardown: bool,
 }
 
 const CLASSES: &[Class] = &[
-    Class { class: "control", issue: "-", workload: "arithmetic loop, 5M iterations", setup: "", hot: "var x = 0; for (var n = 0; n < 5000000; n++) { x = (x * 31 + 7) | 0; }" },
-    Class { class: "allocating interpreted loop", issue: "#1490", workload: "{a:1} per iteration", setup: "", hot: "var x; for (var n = 0; n < 200000; n++) { x = {a: 1}; }" },
-    Class { class: "allocating interpreted loop", issue: "#1490", workload: "[1,2] per iteration", setup: "", hot: "var x; for (var n = 0; n < 200000; n++) { x = [1, 2]; }" },
-    Class { class: "allocating interpreted loop", issue: "#1490", workload: "'a'.split('ab') per iteration", setup: "", hot: "var x; for (var n = 0; n < 200000; n++) { x = 'a'.split('ab'); }" },
-    Class { class: "flat concatenation", issue: "#1490", workload: "4,000 chars + 1 narrow char, 20k times", setup: "var a = 'a'.repeat(4000);", hot: "var x; for (var n = 0; n < 20000; n++) { x = a + 'y'; }" },
-    Class { class: "flat concatenation", issue: "#1490", workload: "4,000 chars + 1 wide char, 20k times", setup: "var a = 'a'.repeat(4000), w = WIDE;", hot: "var x; for (var n = 0; n < 20000; n++) { x = a + w; }" },
-    Class { class: "typed array from array-like", issue: "#1474", workload: "new Uint8Array({length: 4 << 20})", setup: "", hot: "new Uint8Array({ length: 4 << 20 });" },
-    Class { class: "typed array from typed array", issue: "#1474", workload: "new Float64Array(u8), u8 of 2 Mi", setup: "var u8 = new Uint8Array(2 << 20);", hot: "new Float64Array(u8);" },
-    Class { class: "JSON.stringify property loop", issue: "#1474", workload: "one object of 200k properties", setup: "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1;", hot: "JSON.stringify(o);" },
-    Class { class: "rope flatten", issue: "#1489", workload: "mixed-width rope of 512 Ki chars, one flatten", setup: "var r = 'a'; for (var k = 0; k < 19; k++) r = r + r; r = r + WIDE;", hot: "r.charCodeAt(5);" },
-    Class { class: "string_buffer_widen", issue: "#1489", workload: "unescape('a' x 4 Mi + '%u0100')", setup: "var s = 'a'.repeat(4 << 20) + '%u0100';", hot: "unescape(s);" },
-    Class { class: "long flat compare", issue: "#1489", workload: "two equal 8 Mi narrow strings", setup: "var p = 'a'.repeat(8 << 20), q = 'a'.repeat(8 << 20);", hot: "p === q;" },
-    Class { class: "huge free", issue: "#1489", workload: "drop an array of 256k split pieces", setup: "var pieces = 'a,'.repeat(1 << 18).split(',');", hot: "pieces = null;" },
-    Class { class: "script compile", issue: "#1648", workload: "new Function of 200k statements (1.6 MB)", setup: "var src = 'var a = 1;'.repeat(200000);", hot: "new Function(src);" },
-    Class { class: "regexp compile", issue: "#1648", workload: "16,000 forward named back-references", setup: "var pat = '(?:\\\\k<g>)'.repeat(16000) + '(?<g>a)';", hot: "new RegExp(pat);" },
+    Class { class: "control", issue: "-", workload: "arithmetic loop, 5M iterations", setup: "", hot: "var x = 0; for (var n = 0; n < 5000000; n++) { x = (x * 31 + 7) | 0; }", teardown: false },
+    Class { class: "allocating interpreted loop", issue: "#1490", workload: "{a:1} per iteration", setup: "", hot: "var x; for (var n = 0; n < 200000; n++) { x = {a: 1}; }", teardown: false },
+    Class { class: "allocating interpreted loop", issue: "#1490", workload: "[1,2] per iteration", setup: "", hot: "var x; for (var n = 0; n < 200000; n++) { x = [1, 2]; }", teardown: false },
+    Class { class: "allocating interpreted loop", issue: "#1490", workload: "'a'.split('ab') per iteration", setup: "", hot: "var x; for (var n = 0; n < 200000; n++) { x = 'a'.split('ab'); }", teardown: false },
+    Class { class: "flat concatenation", issue: "#1490", workload: "4,000 chars + 1 narrow char, 20k times", setup: "var a = 'a'.repeat(4000);", hot: "var x; for (var n = 0; n < 20000; n++) { x = a + 'y'; }", teardown: false },
+    Class { class: "flat concatenation", issue: "#1490", workload: "4,000 chars + 1 wide char, 20k times", setup: "var a = 'a'.repeat(4000), w = WIDE;", hot: "var x; for (var n = 0; n < 20000; n++) { x = a + w; }", teardown: false },
+    Class { class: "typed array from array-like", issue: "#1474", workload: "new Uint8Array({length: 4 << 20})", setup: "", hot: "new Uint8Array({ length: 4 << 20 });", teardown: false },
+    Class { class: "typed array from typed array", issue: "#1474", workload: "new Float64Array(u8), u8 of 2 Mi", setup: "var u8 = new Uint8Array(2 << 20);", hot: "new Float64Array(u8);", teardown: false },
+    Class { class: "JSON.stringify property loop", issue: "#1474", workload: "one object of 200k properties", setup: "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1;", hot: "JSON.stringify(o);", teardown: false },
+    Class { class: "rope flatten", issue: "#1489", workload: "mixed-width rope of 512 Ki chars, one flatten", setup: "var r = 'a'; for (var k = 0; k < 19; k++) r = r + r; r = r + WIDE;", hot: "r.charCodeAt(5);", teardown: false },
+    Class { class: "string_buffer_widen", issue: "#1489", workload: "unescape('a' x 4 Mi + '%u0100')", setup: "var s = 'a'.repeat(4 << 20) + '%u0100';", hot: "unescape(s);", teardown: false },
+    Class { class: "long flat compare", issue: "#1489", workload: "two equal 8 Mi narrow strings", setup: "var p = 'a'.repeat(8 << 20), q = 'a'.repeat(8 << 20);", hot: "p === q;", teardown: false },
+    Class { class: "huge free", issue: "#1489", workload: "drop an array of 256k split pieces", setup: "var pieces = 'a,'.repeat(1 << 18).split(',');", hot: "pieces = null;", teardown: false },
+    Class { class: "huge free at teardown", issue: "#1489", workload: "return with an array of 256k split pieces live, to the next call's first read", setup: "var pieces = 'a,'.repeat(1 << 18).split(',');", hot: "", teardown: true },
+    Class { class: "script compile", issue: "#1648", workload: "new Function of 200k statements (1.6 MB)", setup: "var src = 'var a = 1;'.repeat(200000);", hot: "new Function(src);", teardown: false },
+    Class { class: "regexp compile", issue: "#1648", workload: "16,000 forward named back-references", setup: "var pat = '(?:\\\\k<g>)'.repeat(16000) + '(?<g>a)';", hot: "new RegExp(pat);", teardown: false },
     // Strings of two blocks, each block a char pair of one fixed h * 263 + c value, so every key has one hash whatever the seed.
-    Class { class: "hash chain", issue: "#1674", workload: "2,988 crafted 4-char keys of one hash: add them, then look up an absent one", setup: "var fam = []; for (var p = 866; p <= 1114; p++) fam.push(String.fromCharCode(p, 293000 - 263 * p)); var keys = []; for (var i = 0; i < 12; i++) for (var j = 0; j < fam.length; j++) keys.push(fam[i] + fam[j]); var st = new Set(); var absent = fam[0] + fam[0] + fam[0];", hot: "for (var i = 0; i < keys.length; i++) st.add(keys[i]); st.has(absent);" },
-    Class { class: "prototype chain", issue: "#1676", workload: "read a missing property through a chain of 100k objects", setup: "var o = {}; for (var k = 0; k < 100000; k++) o = Object.create(o);", hot: "o.missing;" },
-    Class { class: "prototype chain", issue: "#1676", workload: "setPrototypeOf cycle check over a chain of 100k objects", setup: "var o = {}; for (var k = 0; k < 100000; k++) o = Object.create(o); var z = {};", hot: "Object.setPrototypeOf(z, o);" },
-    Class { class: "TypedArray sort tail", issue: "#1675", workload: "Float64Array of 512 Ki, already sorted", setup: "var f = new Float64Array(1 << 19); for (var k = 0; k < f.length; k++) f[k] = k;", hot: "f.sort();" },
+    Class { class: "hash chain", issue: "#1674", workload: "2,988 crafted 4-char keys of one hash: add them, then look up an absent one", setup: "var fam = []; for (var p = 866; p <= 1114; p++) fam.push(String.fromCharCode(p, 293000 - 263 * p)); var keys = []; for (var i = 0; i < 12; i++) for (var j = 0; j < fam.length; j++) keys.push(fam[i] + fam[j]); var st = new Set(); var absent = fam[0] + fam[0] + fam[0];", hot: "for (var i = 0; i < keys.length; i++) st.add(keys[i]); st.has(absent);", teardown: false },
+    Class { class: "prototype chain", issue: "#1676", workload: "read a missing property through a chain of 100k objects", setup: "var o = {}; for (var k = 0; k < 100000; k++) o = Object.create(o);", hot: "o.missing;", teardown: false },
+    Class { class: "prototype chain", issue: "#1676", workload: "setPrototypeOf cycle check over a chain of 100k objects", setup: "var o = {}; for (var k = 0; k < 100000; k++) o = Object.create(o); var z = {};", hot: "Object.setPrototypeOf(z, o);", teardown: false },
+    Class { class: "TypedArray sort tail", issue: "#1675", workload: "Float64Array of 512 Ki, already sorted", setup: "var f = new Float64Array(1 << 19); for (var k = 0; k < f.length; k++) f[k] = k;", hot: "f.sort();", teardown: false },
 ];
 
 struct Row {
@@ -70,16 +75,24 @@ fn measure(c: &'static Class) -> Row {
     };
     let end = r.logs.iter().find(|l| l.0 == "end");
     // Fuel left at the marker, at each read after it, and at the end of the stretch (or of the fuel net).
+    // The harness runs a second call after the first, so the reads stop at `end`: a stretch from the first call's
+    // teardown to the next call's start is no stretch of the script. A teardown class takes that stretch on purpose.
+    let stop = end.map_or(r.reads.len(), |e| e.2);
     let mut marks: Vec<u64> = vec![hot.1];
-    marks.extend(r.reads[hot.2..].iter().copied());
+    marks.extend(r.reads[hot.2..stop].iter().copied());
+    if c.teardown {
+        marks.extend(r.reads.get(stop).copied());
+    }
     let reads_in_window = marks.len() - 1;
-    marks.push(end.map_or(0, |e| e.1));
+    if !c.teardown {
+        marks.push(end.map_or(0, |e| e.1));
+    }
     let gap = marks.windows(2).map(|w| w[0].saturating_sub(w[1])).max().unwrap_or(0);
     let note = match (&r.outcome, end) {
         (Outcome::Returned(s), Some(_)) if s.contains("Ok") => String::new(),
         (o, _) => format!("{o:?}"),
     };
-    Row { c, gap, lower_bound: end.is_none() || reads_in_window == 0, reads: reads_in_window, note }
+    Row { c, gap, lower_bound: end.is_none() || reads_in_window == 0 || (c.teardown && r.reads.get(stop).is_none()), reads: reads_in_window, note }
 }
 
 fn civil_date() -> String {
