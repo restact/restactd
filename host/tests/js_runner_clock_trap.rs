@@ -192,12 +192,13 @@ fn trap_after_the_heap_cap_refused_an_allocation() {
 const MAX_GAP_FUEL: u64 = 10_000_000;
 const RECURSE: &str = "function f(n){ return n === 0 ? 0 : 1 + f(n - 1); }";
 
-/// Reads after the marker of a recursion to depth `n` that returns, or None when it overflows the stack.
+/// Reads between the marker and the end of a recursion to depth `n` that returns, or None when it overflows the
+/// stack. The harness's own re-entry call after the run reads the clock too, so the count stops at an `end` log.
 fn reads_to_depth(n: u64) -> Option<usize> {
     let sh = shared()?;
-    let r = run(sh, &format!("{RECURSE} function invoke(i){{ log('hot'); f({n}); return 'ok'; }}"), &Opts::default());
+    let r = run(sh, &format!("{RECURSE} function invoke(i){{ log('hot'); f({n}); log('end'); return 'ok'; }}"), &Opts::default());
     match &r.outcome {
-        Outcome::Returned(s) if s.starts_with("Result(Ok") => Some(r.reads_after_marker()),
+        Outcome::Returned(s) if s.starts_with("Result(Ok") => Some(r.logs.iter().find(|l| l.0 == "end")?.2 - r.marker?),
         _ => None,
     }
 }
