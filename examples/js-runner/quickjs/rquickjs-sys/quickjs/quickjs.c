@@ -9055,6 +9055,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_KEYS_LOOKUP_STEPS  32 /* the flags of one target property (about 800 fuel) */
 #define JS_POLL_KEYS_SCAN_SHIFT    3 /* the final pass over the keys: 8 keys a step (about 3 fuel each) */
 #define JS_POLL_NAMES_ITEM_UNITS   2 /* one name made into a value and stored by Object.keys, Reflect.ownKeys and the like (about 1,700 fuel) */
+#define JS_NAMES_RESULT_UNCHARGED  0x100 /* a bit of the kind: the caller charges the array's release itself, where it frees it */
+#define JS_POLL_NAMES_ENTRY_UNITS  5 /* one made into a [name, value] pair by Object.entries: a get and an array built (about 3,500 fuel past the list) */
 #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
 #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
 #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
@@ -10065,14 +10067,30 @@ static uint32_t js_string_obj_get_length(JSContext *ctx, JSValueConst obj)
     return len;
 }
 
+/* The sort's state: its compares are charged as it runs, and once the handler stops the call the rest return equal,
+   so the sort ends at once and the caller unwinds. */
+typedef struct NumKeysSort {
+    JSContext *ctx;
+    uint32_t compares;
+    bool stopped;
+} NumKeysSort;
+
 static int num_keys_cmp(const void *p1, const void *p2, void *opaque)
 {
-    JSContext *ctx = opaque;
+    NumKeysSort *st = opaque;
+    JSContext *ctx = st->ctx;
     JSAtom atom1 = ((const JSPropertyEnum *)p1)->atom;
     JSAtom atom2 = ((const JSPropertyEnum *)p2)->atom;
     uint32_t v1, v2;
     bool atom1_is_integer, atom2_is_integer;
 
+    if (st->stopped)
+        return 0;
+    if ((++st->compares & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+        js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_NAMES_SORT)) {
+        st->stopped = true;
+        return 0;
+    }
     atom1_is_integer = JS_AtomIsArrayIndex(ctx, &v1, atom1);
     atom2_is_integer = JS_AtomIsArrayIndex(ctx, &v2, atom2);
     assert(atom1_is_integer && atom2_is_integer);
@@ -10344,11 +10362,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     assert(sym_index == atom_count);
 
     if (num_keys_count != 0 && !num_sorted) {
+        NumKeysSort sort_state = { ctx, 0, false };
+
         rqsort(tab_atom, num_keys_count, sizeof(tab_atom[0]), num_keys_cmp,
-               ctx);
-        /* the sort is one call that cannot be stopped: it is charged after, so a loop of them reaches the handler */
-        js_interrupt_debit_small(ctx, (int64_t)num_keys_count * (32 - clz32(num_keys_count)) * JS_POLL_FUEL_NAMES_SORT / JS_POLL_FUEL_PER_UNIT);
-        if (js_poll_debited(ctx)) {
+               &sort_state);
+        if (sort_state.stopped) {
             js_free_prop_enum(ctx, tab_atom, atom_count);
             return -1;
         }
@@ -17570,6 +17588,14 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
     return JS_EXCEPTION;
 }
 
+#define JS_POLL_FOR_IN_BIG_LIST 1024 /* names: a prototype's list this long is released with polls, a shorter one is under the ceiling */
+
+/* Out of line, as js_for_in_charge_free is: build_for_in_iterator is inlined into JS_CallInternal. */
+static no_inline int js_for_in_free_names(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
+{
+    return js_free_prop_enum_poll(ctx, tab, len);
+}
+
 static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
 {
     JSObject *p;
@@ -17618,7 +17644,14 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
             JS_FreeValue(ctx, obj1);
             goto fail;
         }
-        js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+        if (unlikely(tab_atom_count >= JS_POLL_FOR_IN_BIG_LIST)) {
+            if (js_for_in_free_names(ctx, tab_atom, tab_atom_count)) {
+                JS_FreeValue(ctx, obj1);
+                goto fail;
+            }
+        } else {
+            js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+        }
         if (tab_atom_count != 0) {
             JS_FreeValue(ctx, obj1);
             goto slow_path;
@@ -42427,7 +42460,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     JSObject *p;
     JSPropertyEnum *atoms;
     uint32_t len, i, j;
+    int item_units, charge_result = !(kind & JS_NAMES_RESULT_UNCHARGED);
 
+    kind &= ~JS_NAMES_RESULT_UNCHARGED;
+    item_units = kind == JS_ITERATOR_KIND_KEY_AND_VALUE ? JS_POLL_NAMES_ENTRY_UNITS : JS_POLL_NAMES_ITEM_UNITS;
     r = JS_UNDEFINED;
     val = JS_UNDEFINED;
     obj = JS_ToObject(ctx, obj1);
@@ -42443,7 +42479,7 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
         JSAtom atom = atoms[i].atom;
         /* an object, or a proxy's ownKeys, hands back as many names as it likes, made into values here */
         if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
-            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_NAMES_ITEM_UNITS))
+            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * item_units))
             goto exception;
         if (flags & JS_GPN_ENUM_ONLY) {
             int desc_flags, res;
@@ -42489,7 +42525,8 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
             goto exception;
     }
     /* the array is freed in one stretch when the caller drops it, so it is charged as it is handed back */
-    js_interrupt_debit_small(ctx, (int64_t)j * JS_POLL_FUEL_NAMES_RESULT / JS_POLL_FUEL_PER_UNIT);
+    if (charge_result)
+        js_interrupt_debit_small(ctx, (int64_t)j * JS_POLL_FUEL_NAMES_RESULT / JS_POLL_FUEL_PER_UNIT);
     goto done;
 
 exception1:
@@ -53571,7 +53608,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 tab = js_dup(jsc->property_list);
             else
                 tab = js_object_keys(ctx, JS_UNDEFINED, 1, vc(&val),
-                                     JS_ITERATOR_KIND_KEY);
+                                     JS_ITERATOR_KIND_KEY | JS_NAMES_RESULT_UNCHARGED);
             if (JS_IsException(tab))
                 goto exception;
             if (js_get_length64(ctx, &len, tab))
@@ -63333,7 +63370,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
                 if (string_buffer_putc8(b, c))
                     goto fail;
             } else {
-                if (string_buffer_concat(b, s, 0, s->len))
+                if (string_buffer_concat_poll(ctx, b, s, s->len))
                     goto fail;
             }
         }
@@ -63345,12 +63382,16 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
             if (toLocaleString) {
                 el = JS_ToLocaleStringFree(ctx, el);
             }
-            if (string_buffer_concat_value_free(b, el))
+            /* a localized string is as long as its override makes it */
+            if (js_string_raw_append(ctx, b, el)) {
+                JS_FreeValue(ctx, el);
                 goto fail;
+            }
+            JS_FreeValue(ctx, el);
         }
-        /* a chunk of elements, then a poll: the length is as large as the buffer, and a separator of many characters is
-           copied for each element */
-        work += per + (c < 0 ? s->len : 0);
+        /* a chunk of elements, then a poll: the length is as large as the buffer; a long separator or element string is
+           charged as it is copied */
+        work += per;
         if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == JS_POLL_GENERIC_CHUNK - 1) {
             if (js_poll_work(ctx, work))
                 goto fail;
@@ -63361,7 +63402,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
     // add extra separators in case RAB was resized by evil .valueOf method
     i = max_int(1, newlen);
     for(/*empty*/; i < oldlen; i++) {
-        work += JS_POLL_FUEL_JOIN_SEP + (c < 0 ? s->len : 0);
+        work += JS_POLL_FUEL_JOIN_SEP;
         if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == JS_POLL_GENERIC_CHUNK - 1) {
             if (js_poll_work(ctx, work))
                 goto fail;
@@ -63371,7 +63412,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
             if (string_buffer_putc8(b, c))
                 goto fail;
         } else {
-            if (string_buffer_concat(b, s, 0, s->len))
+            if (string_buffer_concat_poll(ctx, b, s, s->len))
                 goto fail;
         }
     }
