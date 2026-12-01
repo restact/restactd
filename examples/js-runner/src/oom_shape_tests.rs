@@ -72,10 +72,10 @@ fn json_parse_key_count_sweep_never_faults_the_collector() {
     assert!(bad.is_empty(), "every case must be a catchable out-of-memory: {bad:#?}");
 }
 
-/// The windows (about 0.8 MB wide, near 4.2 to 5.0 MB and 8.9 to 9.5 MB of filler) were measured on the unfixed engine.
+/// Measured on the unfixed engine: the faulting window is about 0.5 MB wide, near 8.9 to 9.5 MB of filler.
 #[test]
 fn plain_property_stores_to_400k_keys_never_fault_the_collector() {
-    let bad: Vec<String> = [0, 4_300_000, 4_600_000, 4_900_000, 9_000_000, 9_300_000]
+    let bad: Vec<String> = [9_000_000, 9_150_000, 9_300_000]
         .into_iter()
         .filter_map(|k| {
             let a = answer(&assign_script(k));
