@@ -311,6 +311,7 @@ hot_setup_cases! {
     for_in_30k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o[k] = 1;", "for (;;) { for (var q in o) { break; } }";
     for_in_50k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 50000; k++) o[k] = 1;", "for (;;) { for (var q in o) { break; } }";
     json_stringify_30k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o[k] = 1;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_60k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 60000; k++) o[k] = 1;", "for (;;) { JSON.stringify(o); }";
 }
 
 // A separator or a localized element is copied once an element, and a long one is a long copy: wide text widens the buffer and
