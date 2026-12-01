@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:33:48 +0400
+Subject: [PATCH] Never hand a catch clause the "no exception" marker
+
+A C function that returns JS_EXCEPTION without throwing leaves rt->current_exception at
+JS_UNINITIALIZED. JS_CallInternal then gave that value to the nearest catch clause, and the
+promise jobs gave it to the next rejection handler: script held an internal marker (typeof
+"unknown") that it must never see, and what was usually an out of memory condition had
+become catchable. Any native that forgets to throw does the same; under a heap cap a script
+chooses which allocation fails and so which native.
+
+js_throw_missing_exception throws an InternalError when nothing is pending. The error is
+marked uncatchable before its backtrace is built, the way JS_ThrowInterrupted does it, so no
+script runs on the way and none can resume from the native that failed; patch 0002's rule
+applies to it like an interrupt. A bytecode function reaches it from its exception label,
+which covers a native called from a catch clause, through Reflect.apply and in an async
+function. The places that turn a failed call into a value for script reach it too: the
+promise reaction job, the thenable job, the promise executor and Promise.try, and
+JS_ExecutePendingJob for the embedder. A pending error is left alone, an interrupt or a
+stack overflow included, and when even the InternalError cannot be allocated the error that
+allocation left pending (or JS_NULL) stands, so the marker never reaches script.
+
+The fork checks the result of every native in JS_CallInternal itself, on each call. Here
+the check runs only where an exception is already being handled: the extra code in the
+frame of JS_CallInternal, the one that recurses, makes it large enough for the 1 MiB native
+stack of the runner to run out before the script stack limit
+(js_runner_clock_trap, a_stack_overflow_in_a_finally_still_ends_the_call), and a check in
+JS_Call costs 0.1 to 0.3% of the fuel of the builtins that call back into script.
+
+The fork throws a plain InternalError; here it is uncatchable because a native returning
+JS_EXCEPTION with nothing thrown is a host defect, and an error that a script can catch and
+continue past is the case 0002 exists to prevent.
+
+Backported from TelegramMessenger/quickjs fad2647 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/fad2647a50598baa55fb3d856e57d2588aea6042
+License: MIT
+---
+ quickjs.c | 43 ++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 0000000..0000000 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1415,6 +1415,7 @@ static JSProperty *add_property(JSContext *ctx,
+ static void free_property(JSRuntime *rt, JSProperty *pr, int prop_flags);
+ static int JS_ToBigInt64Free(JSContext *ctx, int64_t *pres, JSValue val);
+ static JSValue JS_ThrowStackOverflow(JSContext *ctx);
++static no_inline void js_throw_missing_exception(JSContext *ctx);
+ static JSValue JS_ThrowTypeErrorRevokedProxy(JSContext *ctx);
+ static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj);
+ static int js_proxy_setPrototypeOf(JSContext *ctx, JSValueConst obj,
+@@ -2645,10 +2646,12 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
+     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+     for(i = 0; i < e->argc; i++)
+         JS_FreeValue(ctx, e->argv[i]);
+-    if (JS_IsException(res))
++    if (JS_IsException(res)) {
++        js_throw_missing_exception(ctx);
+         ret = -1;
+-    else
++    } else {
+         ret = 1;
++    }
+     JS_FreeValue(ctx, res);
+     js_free(ctx, e);
+     *pctx = ctx;
+@@ -8974,6 +8977,31 @@ static void JS_ThrowInterrupted(JSContext *ctx)
+     JS_Throw(ctx, obj);
+ }
+ 
++/* JS_EXCEPTION came back with nothing thrown: a catch clause must never receive the JS_UNINITIALIZED marker. The
++   error is uncatchable, marked before its backtrace is built as JS_ThrowInterrupted does, so no script runs and
++   none can resume from a native that forgot to throw. A pending error is left alone, an interrupt's included. */
++static no_inline void js_throw_missing_exception(JSContext *ctx)
++{
++    JSRuntime *rt = ctx->rt;
++    JSStackFrame *sf = rt->current_stack_frame;
++    JSValue obj;
++
++    if (JS_HasException(ctx))
++        return;
++    obj = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "exception without a value");
++    if (unlikely(JS_IsException(obj))) {
++        /* out of memory: the failed allocation left its own error pending, unless it was already inside one */
++        if (!JS_HasException(ctx))
++            JS_Throw(ctx, JS_NULL);
++        return;
++    }
++    JS_SetUncatchableError(ctx, obj);
++    if (!rt->in_out_of_memory &&
++        (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
++        build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
++    JS_Throw(ctx, obj);
++}
++
+ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
+ {
+     JSRuntime *rt = ctx->rt;
+@@ -21896,6 +21924,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+         }
+     }
+  exception:
++    if (unlikely(JS_IsUninitialized(rt->current_exception))) {
++        sf->cur_pc = pc;
++        js_throw_missing_exception(ctx);
++    }
+     if (needs_backtrace(rt->current_exception)
+     || JS_IsUndefined(ctx->error_back_trace)) {
+         sf->cur_pc = pc;
+@@ -58392,6 +58424,7 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
+     }
+     is_reject = JS_IsException(res);
+     if (is_reject) {
++        js_throw_missing_exception(ctx);
+         if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
+             return JS_EXCEPTION;
+         res = JS_GetException(ctx);
+@@ -58494,7 +58527,9 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
+                          rt->promise_hook_opaque);
+     }
+     if (JS_IsException(res)) {
+-        JSValue error = JS_GetException(ctx);
++        JSValue error;
++        js_throw_missing_exception(ctx);
++        error = JS_GetException(ctx);
+         res = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
+         JS_FreeValue(ctx, error);
+     }
+@@ -58724,6 +58759,7 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
+     ret = JS_Call(ctx, executor, JS_UNDEFINED, 2, vc(args));
+     if (JS_IsException(ret)) {
+         JSValue ret2, error;
++        js_throw_missing_exception(ctx);
+         error = JS_GetException(ctx);
+         ret2 = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
+         JS_FreeValue(ctx, error);
+@@ -58917,6 +58953,7 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
+     ret = JS_Call(ctx, argv[0], JS_UNDEFINED, argc - 1, argv + 1);
+     if (JS_IsException(ret)) {
+         is_reject = 1;
++        js_throw_missing_exception(ctx);
+         ret = JS_GetException(ctx);
+     }
+     ret2 = JS_Call(ctx, resolving_funcs[is_reject], JS_UNDEFINED, 1, vc(&ret));
+[exit 1]
+-- 
+2.56.0
+

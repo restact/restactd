@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:21:46 +0400
+Subject: [PATCH] Throw out of memory from String.prototype.normalize()
+
+js_string_normalize ran unicode_normalize with the runtime allocator, which refuses
+without throwing, and returned JS_EXCEPTION as it was. Under a heap cap a script
+reaches that at will (a long string and a heap filled so that the UTF-32 copy fits
+and the work buffer does not): the failure was an exception with nothing pending, so
+a catch clause received the engine's internal no-exception marker, a value of type
+"unknown" that a for-in loop then dereferences as a NULL object.
+
+The function now throws the regular out of memory error. In this tree
+unicode_normalize also fails when the interrupt handler stops it (patch 0011), and
+that has already thrown, so the out of memory error is raised only when no exception
+is pending and an interrupt's exception is never replaced.
+
+Backported from TelegramMessenger/quickjs ecf8a87 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/ecf8a87e7c098a480dcaaa7dfc9796972cd4679a
+License: MIT
+---
+ quickjs.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 4c57728..f3f1b95 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -50499,8 +50499,12 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+     out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
+                                 ctx, (DynBufReallocFunc *)lre_realloc, js_unicode_interrupt);
+     js_free(ctx, buf);
+-    if (out_len < 0)
++    if (out_len < 0) {
++        /* the allocator refuses without throwing; the interrupt handler has thrown */
++        if (!JS_HasException(ctx))
++            JS_ThrowOutOfMemory(ctx);
+         return JS_EXCEPTION;
++    }
+     if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
+         js_free(ctx, out_buf);
+         return JS_EXCEPTION;
+-- 
+2.56.0
+

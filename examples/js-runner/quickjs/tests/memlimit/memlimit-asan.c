@@ -641,18 +641,24 @@ static void cecf8a87_normalize_out_of_memory(void)
         ctx = JS_NewContext(rt);
         ret = eval(ctx, code);
         JS_SetMemoryLimit(rt, 0);
+        /* an out-of-memory error is catchable (ADR-0171): the catch clause may run, but what it receives
+           must be the error, never the engine's no-exception marker (typeof "unknown") */
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            assert(JS_IsError(e));
-            assert(JS_IsUncatchableError(e));
+            assert(JS_IsError(e) || JS_IsNull(e));
             JS_FreeValue(ctx, e);
             oom_seen = true;
         } else {
             const char *str = JS_ToCString(ctx, ret);
             assert(str != NULL);
-            assert(!strcmp(str, "none"));
+            assert(strcmp(str, "unknown"));
+            if (!strcmp(str, "object")) {
+                oom_seen = true;
+            } else {
+                assert(!strcmp(str, "none"));
+                done_seen = true;
+            }
             JS_FreeCString(ctx, str);
-            done_seen = true;
         }
         JS_FreeValue(ctx, ret);
         JS_FreeContext(ctx);
@@ -675,16 +681,17 @@ static long eval_with_alloc_failure(const char *src, long fail_at)
     ret = JS_Eval(ctx, src, strlen(src), "<alloc>", JS_EVAL_TYPE_GLOBAL);
     alloc_failure.armed = false;
     requests = alloc_failure.requests;
+    /* an out-of-memory error is catchable (ADR-0171): the script may catch it, never see the marker */
     if (JS_IsException(ret)) {
         assert(fail_at);
         e = JS_GetException(ctx);
-        assert(JS_IsError(e));
-        assert(JS_IsUncatchableError(e));
+        assert(JS_IsError(e) || JS_IsNull(e));
         JS_FreeValue(ctx, e);
     } else {
         str = JS_ToCString(ctx, ret);
         assert(str);
-        assert(!strcmp(str, "none"));
+        assert(strcmp(str, "unknown"));
+        assert(!strcmp(str, "none") || !strcmp(str, "object"));
         JS_FreeCString(ctx, str);
     }
     JS_FreeValue(ctx, ret);

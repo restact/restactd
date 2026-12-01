@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:16:26 +0400
+Subject: [PATCH] Fix NULL dereference when the length property of an array cannot be added
+
+JS_NewObjectFromShape adds the "length" property of an array whose shape is not the
+initial array shape of the context with add_property, under a comment that said it cannot
+fail. It can: add_property clones a shared shape, grows the property array or resizes the
+shape, and each of those allocates. The NULL result was written through. Under a heap cap
+a script chooses which allocation fails; the instances of a class that extends Array get
+there (new C() for class C extends Array {} after Object.create(C.prototype) made the
+empty shape of that prototype shared), and the runner crashes on a nearly full heap.
+
+The result is checked and the half-built object is freed through the existing failure
+path. add_property may have replaced the shape by then, so the shape is taken from the
+object again; its property array is a separate allocation and is freed with the object.
+The fork adapts quickjs-ng pull request 1855 to an inline property array; this tree
+allocates the array separately, so the free is unconditional.
+
+Backported from TelegramMessenger/quickjs ed94da4 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/ed94da46e6aad9ad35e1ad88b3a6edae89e7e0f9
+License: MIT
+---
+ quickjs.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 982de48..48e5ce8 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -6426,9 +6426,15 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
+                     pr = &p->prop[0];
+                 } else {
+                     /* only used for the first array */
+-                    /* cannot fail */
+                     pr = add_property(ctx, p, JS_ATOM_length,
+                                       JS_PROP_WRITABLE | JS_PROP_LENGTH);
++                    if (unlikely(!pr)) {
++                        /* add_property() may have replaced the shape */
++                        sh = p->shape;
++                        js_free(ctx, p->prop);
++                        js_free(ctx, p);
++                        goto fail;
++                    }
+                 }
+                 pr->u.value = js_int32(0);
+             }
+-- 
+2.56.0
+

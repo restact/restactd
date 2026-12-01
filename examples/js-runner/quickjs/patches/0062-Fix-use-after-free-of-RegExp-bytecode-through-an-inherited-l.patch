@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 22:24:45 +0400
+Subject: [PATCH] Fix use-after-free of RegExp bytecode through an inherited lastIndex setter
+
+js_regexp_constructor_internal ignored a failed definition of lastIndex on an object
+made by js_create_from_ctor (new RegExp with a new.target, subclasses,
+Reflect.construct). Adding the property takes an allocation when the empty shape of
+the new object is shared, so under a heap cap it can fail, and the constructor still
+returned a RegExp with no own lastIndex.
+
+js_regexp_exec relies on lastIndex being an own data property, so that storing it
+runs no script. On such an object the store after lre_exec instead calls a setter
+found on the prototype chain, which can call compile() and free the bytecode that
+exec goes on reading for the group names: a heap use-after-free that a script reaches
+by keeping the object in a global before the out of memory error ends the call.
+
+The constructor now fails when lastIndex cannot be defined, and the finalizer accepts the
+object that has no pattern and no bytecode yet (how JS_NewObjectFromShape leaves a new
+JS_CLASS_REGEXP object). The fork also holds a reference to the bytecode in js_regexp_exec
+while it runs; that hold is left out because it costs 1.05% of the fuel of a global
+match and nothing can reach it once the constructor refuses to return such an object:
+lastIndex is not configurable, so every RegExp that exists has the own data property.
+
+Backported from TelegramMessenger/quickjs c8af6d2 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/c8af6d202d9d9d72f964e6e96feb6cc8a4d303a0
+License: MIT
+---
+ quickjs.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 537a57e..86c6bc1 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -51309,6 +51309,8 @@ static void js_regexp_finalizer(JSRuntime *rt, JSValueConst val)
+ {
+     JSObject *p = JS_VALUE_GET_OBJ(val);
+     JSRegExp *re = &p->u.regexp;
++    if (!re->bytecode)
++        return;
+     JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, re->bytecode));
+     JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, re->pattern));
+ }
+@@ -51426,8 +51428,11 @@ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
+         obj = js_create_from_ctor(ctx, ctor, JS_CLASS_REGEXP);
+         if (JS_IsException(obj))
+             goto fail;
+-        JS_DefinePropertyValue(ctx, obj, JS_ATOM_lastIndex, prop.u.value,
+-                               JS_PROP_WRITABLE);
++        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_lastIndex, prop.u.value,
++                                   JS_PROP_WRITABLE) < 0) {
++            JS_FreeValue(ctx, obj);
++            goto fail;
++        }
+     }
+     p = JS_VALUE_GET_OBJ(obj);
+     re = &p->u.regexp;
+-- 
+2.56.0
+
