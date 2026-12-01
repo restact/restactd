@@ -112,6 +112,10 @@ fn run(sh: &Shared, script: &str, deadline_after_marker: Option<u64>) -> Run {
 
 /// `run` under an embedder's interrupt-tick cap (`RESTACT_JS_MAX_TICKS`, the runner's own bound).
 fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, ticks: Option<u32>) -> Run {
+    run_with_fuel(sh, script, deadline_after_marker, ticks, FUEL)
+}
+
+fn run_with_fuel(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, ticks: Option<u32>, fuel: u64) -> Run {
     let mut linker = Linker::<St>::new(&sh.engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
     linker.allow_shadowing(true);
@@ -159,7 +163,7 @@ fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>,
         callbacks: 0,
     };
     let mut store = Store::new(&sh.engine, st);
-    store.set_fuel(FUEL).unwrap();
+    store.set_fuel(fuel).unwrap();
     let instance = linker.instantiate(&mut store, &sh.component).expect("instantiate runner");
     let invoke = instance.get_func(&mut store, "invoke").expect("runner exports invoke");
     let mut frame = vec![0x52, 0x41, 0x01];
@@ -175,7 +179,7 @@ fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>,
             _ => Outcome::Other(format!("{e:?}")),
         },
     };
-    let fuel_used = FUEL - store.get_fuel().unwrap_or(0);
+    let fuel_used = fuel - store.get_fuel().unwrap_or(0);
     let st = store.into_data();
     let answer = outcome.to_string();
     Run { answer, callbacks: st.callbacks, outcome, reads: st.reads, marker: st.marker, fuel_used }
@@ -2033,6 +2037,41 @@ hot_setup_cases! {
     control_json_parse_text_of_150_long_strings_in_a_loop => r#"var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 150; i++) p.push('"' + x + '"'); var t = '[' + p.join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
 }
 
+// One string literal is parsed in a single stretch (json_parse_string builds the whole value before returning), so a literal of
+// a million characters is one stretch of 30 to 190M fuel whatever the text around it costs. The text is a flat string before the
+// marker and the result is one string, so its free is cheap.
+hot_setup_cases! {
+    json_parse_one_ascii_string_literal_of_1mi_in_a_loop => r#"var t = '"' + 'x'.repeat(1 << 20) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_one_latin1_string_literal_of_1mi_in_a_loop => r#"var t = '"' + String.fromCharCode(233).repeat(1 << 20) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_one_wide_string_literal_of_1mi_in_a_loop => r#"var t = '"' + String.fromCharCode(256).repeat(1 << 20) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_one_string_literal_of_1mi_escapes_in_a_loop => r#"var t = '"' + '\\n'.repeat(1 << 19) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_one_string_literal_of_1mi_hex_escapes_in_a_loop => r#"var t = '"' + '\\u00e9'.repeat(1 << 17) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+}
+
+// A literal of 300k characters (about 10M fuel unpolled) is one stretch under the ceiling; the pieces a fix cuts the literal into
+// must not charge it twice.
+hot_setup_cases! {
+    control_json_parse_one_ascii_string_literal_of_300k_in_a_loop => r#"var t = '"' + 'x'.repeat(300000) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    control_json_parse_one_wide_string_literal_of_100k_in_a_loop => r#"var t = '"' + String.fromCharCode(256).repeat(100000) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+}
+
+// 200k string-named properties are about 35 MiB of heap in the runner, over its 24 MiB script cap, so JSON.parse of one ends in a
+// catchable out-of-memory error (an uncaught one is a memory-limit answer) instead of a long stretch; 100k fit.
+#[test]
+fn json_parse_of_string_keys_fits_the_script_heap_at_100k_and_not_at_200k() {
+    let Some(sh) = shared() else { return };
+    for (n, expect) in [(100_000, "ok:parsed"), (200_000, "threw:InternalError")] {
+        let body = format!(
+            "var t = '{{'; for (var b = 0; b < {}; b++) {{ var p = []; for (var j = 0; j < 100; j++) p.push('\"k' + (b * 100 + j) + '\":1'); t += p.join(',') + ','; }} t += '\"z\":1}}'; p = null; t.charCodeAt(0); try {{ JSON.parse(t); return 'ok:parsed'; }} catch (e) {{ return 'threw:' + e.name; }}",
+            n / 100
+        );
+        // Building the 200k-key text costs about 2G fuel, over the default budget.
+        let r = run_with_fuel(sh, &format!("function invoke(i){{ {body} }}"), None, None, 6_000_000_000);
+        let answer: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
+        assert!(answer.contains(expect), "{n} string keys: expected {expect}, got {answer:?} ({})", r.outcome);
+    }
+}
+
 // The text length at which the conversion starts to be charged is 1,024 characters.
 hot_cases! {
     control_json_parse_text_of_1023_chars_in_a_loop => r#"var t = '[' + '1,'.repeat(510) + '1]'; for (;;) { JSON.parse(t); }"#;
@@ -2128,7 +2167,7 @@ fn proxy_own_keys_list_shortened_by_a_descriptor_trap_mid_list() {
 
 // Past a depth the parser answers with a catchable error; it must not run the wasm stack out (a trap no script can catch).
 #[test]
-#[ignore = "JSON.parse recursion has no depth check, so this harness's default 512 KiB wasm stack traps with call stack exhausted (before 0034 too)"]
+#[ignore = "this harness's 512 KiB wasm stack traps on the recursion (call stack exhausted); the host maps the same overflow to 507 memory-limit"]
 fn json_parse_nesting_depth_3000_is_a_catchable_error_or_a_value() {
     let body = r#"var t = '['.repeat(3000) + ']'.repeat(3000); JSON.parse(t); return 'ok:parsed';"#;
     let a = script_answer("nested arrays", body);
@@ -2136,7 +2175,7 @@ fn json_parse_nesting_depth_3000_is_a_catchable_error_or_a_value() {
 }
 
 #[test]
-#[ignore = "JSON.parse recursion has no depth check, so this harness's default 512 KiB wasm stack traps with call stack exhausted (before 0034 too)"]
+#[ignore = "this harness's 512 KiB wasm stack traps on the recursion (call stack exhausted); the host maps the same overflow to 507 memory-limit"]
 fn json_parse_object_nesting_depth_3000_is_a_catchable_error_or_a_value() {
     let body = r#"var t = '{"a":'.repeat(3000) + '1' + '}'.repeat(3000); JSON.parse(t); return 'ok:parsed';"#;
     let a = script_answer("nested objects", body);
