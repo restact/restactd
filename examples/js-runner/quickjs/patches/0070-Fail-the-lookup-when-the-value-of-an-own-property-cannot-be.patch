@@ -19,14 +19,14 @@ Backported from TelegramMessenger/quickjs fe59eed (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/fe59eed74233b5b8690427f66e313997b9f5ff31
 License: MIT
 ---
- quickjs.c | 4 ++++
+ quickjs.c |    4 ++++
  1 file changed, 4 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 2bdbd73..07c8766 100644
+index c6d9132..6fcc0b9 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -10515,6 +10515,8 @@ retry:
+@@ -10514,6 +10514,8 @@ retry:
                          desc->getter = JS_UNDEFINED;
                          desc->setter = JS_UNDEFINED;
                          desc->value = JS_GetPropertyUint32(ctx, JS_MKPTR(JS_TAG_OBJECT, p), idx);
@@ -35,7 +35,7 @@ index 2bdbd73..07c8766 100644
                      } else if (flags_only) {
                          *pflags = JS_PROP_WRITABLE | JS_PROP_ENUMERABLE |
                              JS_PROP_CONFIGURABLE;
-@@ -48434,6 +48436,8 @@ static int js_string_get_own_property(JSContext *ctx,
+@@ -48427,6 +48429,8 @@ static int js_string_get_own_property(JSContext *ctx,
                      ch = string_get(p1, idx);
                      desc->flags = JS_PROP_ENUMERABLE;
                      desc->value = js_new_string_char(ctx, ch);

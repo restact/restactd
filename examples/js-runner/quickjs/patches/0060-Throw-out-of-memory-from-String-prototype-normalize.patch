@@ -19,7 +19,7 @@ Backported from TelegramMessenger/quickjs ecf8a87 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/ecf8a87e7c098a480dcaaa7dfc9796972cd4679a
 License: MIT
 ---
- quickjs.c | 6 +++++-
+ quickjs.c |    6 +++++-
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c

@@ -1138,6 +1138,7 @@ struct JSObject {
     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+    uint8_t is_missing_exception_error : 1; /* read only with is_uncatchable_error, which resets it */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -2646,12 +2647,10 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
-    if (JS_IsException(res)) {
-        js_throw_missing_exception(ctx);
+    if (JS_IsException(res))
         ret = -1;
-    } else {
+    else
         ret = 1;
-    }
     JS_FreeValue(ctx, res);
     js_free(ctx, e);
     *pctx = ctx;
@@ -8268,6 +8267,8 @@ JSValue JS_GetException(JSContext *ctx)
 {
     JSValue val;
     JSRuntime *rt = ctx->rt;
+    if (unlikely(JS_IsUninitialized(rt->current_exception)))
+        js_throw_missing_exception(ctx);
     val = rt->current_exception;
     rt->current_exception = JS_UNINITIALIZED;
     return val;
@@ -8977,9 +8978,8 @@ static void JS_ThrowInterrupted(JSContext *ctx)
     JS_Throw(ctx, obj);
 }
 
-/* JS_EXCEPTION came back with nothing thrown: a catch clause must never receive the JS_UNINITIALIZED marker. The
-   error is uncatchable, marked before its backtrace is built as JS_ThrowInterrupted does, so no script runs and
-   none can resume from a native that forgot to throw. A pending error is left alone, an interrupt's included. */
+/* A native returned JS_EXCEPTION and threw nothing: script must never get the JS_UNINITIALIZED marker, so this throws an
+   uncatchable error, marked first as JS_ThrowInterrupted does so that building it runs no script. */
 static no_inline void js_throw_missing_exception(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -8996,10 +8996,21 @@ static no_inline void js_throw_missing_exception(JSContext *ctx)
         return;
     }
     JS_SetUncatchableError(ctx, obj);
+    JS_VALUE_GET_OBJ(obj)->is_missing_exception_error = 1;
     if (!rt->in_out_of_memory &&
         (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
         build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
     JS_Throw(ctx, obj);
+}
+
+/* A promise path asks this before it hands a failed call's error to a handler: true when the pending error is the
+   uncatchable one from js_throw_missing_exception, so no handler may run. */
+static bool js_exception_was_missing(JSContext *ctx)
+{
+    JSValueConst e;
+    js_throw_missing_exception(ctx);
+    e = ctx->rt->current_exception;
+    return JS_IsUncatchableError(e) && JS_VALUE_GET_OBJ(e)->is_missing_exception_error;
 }
 
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
@@ -12844,8 +12855,10 @@ static void js_set_uncatchable_error(JSContext *ctx, JSValueConst val, bool flag
     if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
         return;
     p = JS_VALUE_GET_OBJ(val);
-    if (p->class_id == JS_CLASS_ERROR)
+    if (p->class_id == JS_CLASS_ERROR) {
         p->is_uncatchable_error = flag;
+        p->is_missing_exception_error = 0;
+    }
 }
 
 void JS_SetUncatchableError(JSContext *ctx, JSValueConst val)
@@ -25659,10 +25672,7 @@ static void pop_scope(JSParseState *s) {
         /* disable scoped variables */
         JSFunctionDef *fd = s->cur_func;
         int scope = fd->scope_level;
-        /* Defense in depth: a negative scope_level would make the
-           fd->scopes[scope] read below go out of bounds (see add_scope_var).
-           It can only be reached if a push_scope() failure went
-           unpropagated. */
+        /* an unpropagated push_scope() failure leaves a negative level */
         if (scope < 0)
             return;
         emit_op(s, OP_leave_scope);
@@ -25709,10 +25719,7 @@ static int add_scope_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
                          JSVarKindEnum var_kind)
 {
     int idx;
-    /* Defense in depth: a negative scope_level would turn the
-       fd->scopes[fd->scope_level] write below into an out-of-bounds access.
-       It can only be reached if a push_scope() allocation failure went
-       unpropagated; refuse rather than corrupt memory. */
+    /* an unpropagated push_scope() failure leaves a negative level */
     if (fd->scope_level < 0)
         return -1;
     idx = add_var(ctx, fd, name);
@@ -58526,10 +58533,8 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
         rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
                          rt->promise_hook_opaque);
     }
-    if (JS_IsException(res)) {
-        JSValue error;
-        js_throw_missing_exception(ctx);
-        error = JS_GetException(ctx);
+    if (JS_IsException(res) && !js_exception_was_missing(ctx)) {
+        JSValue error = JS_GetException(ctx);
         res = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
     }
@@ -58648,6 +58653,8 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
     if (JS_IsException(then)) {
         JSValue error;
     fail_reject:
+        if (js_exception_was_missing(ctx))
+            return JS_EXCEPTION;
         error = JS_GetException(ctx);
         fulfill_or_reject_promise(ctx, s->promise, error, true);
         JS_FreeValue(ctx, error);
@@ -58759,7 +58766,8 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
     ret = JS_Call(ctx, executor, JS_UNDEFINED, 2, vc(args));
     if (JS_IsException(ret)) {
         JSValue ret2, error;
-        js_throw_missing_exception(ctx);
+        if (js_exception_was_missing(ctx))
+            goto fail;
         error = JS_GetException(ctx);
         ret2 = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
@@ -58952,8 +58960,13 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
         return result_promise;
     ret = JS_Call(ctx, argv[0], JS_UNDEFINED, argc - 1, argv + 1);
     if (JS_IsException(ret)) {
+        if (js_exception_was_missing(ctx)) {
+            JS_FreeValue(ctx, resolving_funcs[0]);
+            JS_FreeValue(ctx, resolving_funcs[1]);
+            JS_FreeValue(ctx, result_promise);
+            return JS_EXCEPTION;
+        }
         is_reject = 1;
-        js_throw_missing_exception(ctx);
         ret = JS_GetException(ctx);
     }
     ret2 = JS_Call(ctx, resolving_funcs[is_reject], JS_UNDEFINED, 1, vc(&ret));
@@ -59086,6 +59099,8 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(iter)) {
         JSValue error;
     fail_reject:
+        if (js_exception_was_missing(ctx))
+            goto fail;
         error = JS_GetException(ctx);
         ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
@@ -59122,6 +59137,8 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
             JS_FreeValue(ctx, item);
             if (JS_IsException(next_promise)) {
             fail_reject1:
+                if (js_exception_was_missing(ctx))
+                    goto fail;
                 JS_IteratorClose(ctx, iter, true);
                 goto fail_reject;
             }
@@ -59227,6 +59244,8 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(iter)) {
         JSValue error;
     fail_reject:
+        if (js_exception_was_missing(ctx))
+            goto fail;
         error = JS_GetException(ctx);
         ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
@@ -59251,6 +59270,8 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
             JS_FreeValue(ctx, item);
             if (JS_IsException(next_promise)) {
             fail_reject1:
+                if (js_exception_was_missing(ctx))
+                    goto fail;
                 JS_IteratorClose(ctx, iter, true);
                 goto fail_reject;
             }

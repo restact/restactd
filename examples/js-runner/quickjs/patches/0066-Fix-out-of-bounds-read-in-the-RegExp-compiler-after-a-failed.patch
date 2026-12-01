@@ -20,7 +20,7 @@ Backported from TelegramMessenger/quickjs e03318f (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/e03318f8a8e8a67aaf962fe49ac64b2882dceb3e
 License: MIT
 ---
- libregexp.c | 3 +++
+ libregexp.c |    3 +++
  1 file changed, 3 insertions(+)
 
 diff --git a/libregexp.c b/libregexp.c

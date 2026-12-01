@@ -4,6 +4,7 @@
 # __SANITIZE_ADDRESS__ makes the engine take small blocks from the backing allocator so ASan sees each one.
 # Usage: run.sh [cell ...]   (default: every cell but SKIP_CELLS)   Env: CC (default clang), QJS_SRC (engine directory)
 set -u
+ulimit -c 0
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 src="${QJS_SRC:-$here/../../rquickjs-sys/quickjs}"
 cc="${CC:-clang}"
@@ -11,7 +12,10 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/memlimit-asan.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 bin="$work/memlimit-asan"
 
-"$cc" -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment \
+# UBSan halts on a finding (a report alone would leave the cell green). -fno-sanitize=function: dbuf's realloc callback
+# is called through a cast pointer type in cutils.h, which the engine does on purpose.
+"$cc" -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+  -fno-sanitize=alignment,function \
   -D__SANITIZE_ADDRESS__=1 -D_GNU_SOURCE -DCONFIG_VERSION='"memlimit"' -I"$src" \
   -o "$bin" "$here/memlimit-asan.c" "$src/quickjs.c" "$src/libregexp.c" "$src/libunicode.c" "$src/dtoa.c" \
   -lm -lpthread || { echo "BUILD FAILED"; exit 2; }
@@ -34,10 +38,10 @@ fi
 fail=0
 for c in "${cells[@]}"; do
   [ -n "$c" ] || continue
-  if out="$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 timeout 600 "$bin" "$c" 2>&1)"; then
+  if out="$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:handle_abort=1 UBSAN_OPTIONS=print_stacktrace=1 timeout 600 "$bin" "$c" 2>&1)"; then
     echo "PASS $c"
   else
-    echo "FAIL $c: $(printf '%s\n' "$out" | grep -m1 -E 'ERROR: AddressSanitizer|runtime error|Assertion|LeakSanitizer|no such cell' || echo "exit $?")"
+    echo "FAIL $c: $(printf '%s\n' "$out" | grep -m1 -E 'ERROR: AddressSanitizer|runtime error|Assertion|LeakSanitizer|no such cell|^(case|source) ' || echo "exit $?")"
     fail=1
   fi
 done

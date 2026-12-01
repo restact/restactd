@@ -21,11 +21,11 @@ Backported from TelegramMessenger/quickjs ed94da4 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/ed94da46e6aad9ad35e1ad88b3a6edae89e7e0f9
 License: MIT
 ---
- quickjs.c | 8 +++++++-
+ quickjs.c |    8 +++++++-
  1 file changed, 7 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 982de48..48e5ce8 100644
+index aa3529b..a11ad97 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -6426,9 +6426,15 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas

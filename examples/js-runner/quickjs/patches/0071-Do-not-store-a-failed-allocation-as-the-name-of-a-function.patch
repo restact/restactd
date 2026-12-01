@@ -20,14 +20,14 @@ Backported from TelegramMessenger/quickjs 1da9ee2 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/1da9ee2aa7c17ae1996625bc251aef241cea59a9
 License: MIT
 ---
- quickjs.c | 20 +++++++++++++++-----
+ quickjs.c |   20 +++++++++++++++-----
  1 file changed, 15 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 07c8766..ad4476b 100644
+index 6fcc0b9..072f5f7 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -6665,11 +6665,16 @@ JSValue JS_NewObject(JSContext *ctx)
+@@ -6664,11 +6664,16 @@ JSValue JS_NewObject(JSContext *ctx)
  static void js_function_set_properties(JSContext *ctx, JSValue func_obj,
                                         JSAtom name, int len)
  {
@@ -46,7 +46,7 @@ index 07c8766..ad4476b 100644
  }
  
  static bool js_class_has_bytecode(JSClassID class_id)
-@@ -12383,11 +12388,16 @@ static bool js_object_has_name(JSContext *ctx, JSValue obj)
+@@ -12382,11 +12387,16 @@ static bool js_object_has_name(JSContext *ctx, JSValue obj)
  static int JS_DefineObjectName(JSContext *ctx, JSValue obj,
                                 JSAtom name, int flags)
  {

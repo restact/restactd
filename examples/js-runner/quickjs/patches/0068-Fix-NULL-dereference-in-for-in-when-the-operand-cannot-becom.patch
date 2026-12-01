@@ -22,14 +22,14 @@ Backported from TelegramMessenger/quickjs ec27050 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/ec2705030dfef48843a7e10748320847857a26c0
 License: MIT
 ---
- quickjs.c | 2 ++
+ quickjs.c |    2 ++
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 48e5ce8..b85419b 100644
+index a11ad97..e902b44 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -17660,6 +17660,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
+@@ -17659,6 +17659,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
      tag = JS_VALUE_GET_TAG(obj);
      if (tag != JS_TAG_OBJECT && tag != JS_TAG_NULL && tag != JS_TAG_UNDEFINED) {
          obj = JS_ToObjectFree(ctx, obj);

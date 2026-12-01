@@ -17,14 +17,14 @@ Backported from TelegramMessenger/quickjs b02310a (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/b02310a11877829888888d67003a0de2eb927989
 License: MIT
 ---
- quickjs.c | 7 +++++++
+ quickjs.c |    7 +++++++
  1 file changed, 7 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index b81dbff..6ae8e0b 100644
+index 82d031d..176e02d 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -27815,6 +27815,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
+@@ -27809,6 +27809,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
  
      label_parse = new_label(s);
      label_assign = new_label(s);
@@ -33,7 +33,7 @@ index b81dbff..6ae8e0b 100644
  
      start_addr = s->cur_func->byte_code.size;
      if (hasval) {
-@@ -30266,6 +30268,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30260,6 +30262,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
      label_body = new_label(s);
      label_break = new_label(s);
      label_next = new_label(s);
@@ -42,7 +42,7 @@ index b81dbff..6ae8e0b 100644
  
      /* create scope for the lexical variables declared in the enumeration
         expressions. XXX: Not completely correct because of weird capturing
-@@ -30935,6 +30939,9 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -30929,6 +30933,9 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
              label_cont = new_label(s);
              label_body = new_label(s);
              label_break = new_label(s);

@@ -26,11 +26,11 @@ Backported from TelegramMessenger/quickjs c8af6d2 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/c8af6d202d9d9d72f964e6e96feb6cc8a4d303a0
 License: MIT
 ---
- quickjs.c | 9 +++++++--
+ quickjs.c |    9 +++++++--
  1 file changed, 7 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 537a57e..86c6bc1 100644
+index 537a57e..61272be 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -51309,6 +51309,8 @@ static void js_regexp_finalizer(JSRuntime *rt, JSValueConst val)

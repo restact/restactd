@@ -1,16 +1,16 @@
 /* Memory-limit cells for the QuickJS engine, each named by the Telegram fork commit whose fix it checks
  * (TelegramMessenger/quickjs, MIT). Run one cell per process: ./memlimit-asan <cell>; a fault under
  * AddressSanitizer, a failed assert or a leak abort is a failing cell. Built by run.sh. */
-#ifdef NDEBUG
-#undef NDEBUG
-#endif
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 #include "quickjs.h"
 #include "cutils.h"
+
+/* a failed cell exits 1: an abort would leave a core dump record for every red cell */
+#undef assert
+#define assert(c) do { if (!(c)) { fprintf(stderr, "Assertion failed: %s (%s:%d)\n", #c, __FILE__, __LINE__); exit(1); } } while (0)
 
 static JSRuntime *new_runtime(void)
 {
@@ -26,16 +26,21 @@ static JSValue eval(JSContext *ctx, const char *code)
 }
 
 typedef struct { size_t size; size_t reserved; } AllocFailureHeader;
-static struct { bool armed; long requests; long fail_at; } alloc_failure;
+/* min_size, when set, fails every request of at least that many bytes and no other */
+static struct { bool armed; long requests; long fail_at; size_t min_size; } alloc_failure;
 
 static bool alloc_failure_hits(void)
 {
     return alloc_failure.armed && ++alloc_failure.requests == alloc_failure.fail_at;
 }
+static bool alloc_failure_too_big(size_t size)
+{
+    return alloc_failure.armed && alloc_failure.min_size && size >= alloc_failure.min_size;
+}
 static void *alloc_failure_malloc(void *opaque, size_t size)
 {
     AllocFailureHeader *h;
-    if (alloc_failure_hits()) return NULL;
+    if (alloc_failure_hits() || alloc_failure_too_big(size)) return NULL;
     h = malloc(sizeof(*h) + size);
     if (!h) return NULL;
     h->size = size;
@@ -54,7 +59,7 @@ static void alloc_failure_free(void *opaque, void *ptr)
 static void *alloc_failure_realloc(void *opaque, void *ptr, size_t size)
 {
     AllocFailureHeader *h = ptr ? (AllocFailureHeader *)ptr - 1 : NULL;
-    if ((!h || size > h->size) && alloc_failure_hits()) return NULL;
+    if ((!h || size > h->size) && (alloc_failure_hits() || alloc_failure_too_big(size))) return NULL;
     h = realloc(h, sizeof(*h) + size);
     if (!h) return NULL;
     h->size = size;
@@ -141,6 +146,9 @@ static void stored_exception_value(const char *setup)
     JS_FreeRuntime(rt);
 }
 
+/* A refused allocation builds its out-of-memory error, and building an object may collect: it must not, because the
+ * caller is a raw allocator that relies on never collecting. Only the large string fails, so the error object still
+ * builds and the guard on rt->in_out_of_memory is what keeps the cycle alive. */
 static void c4322ed3_out_of_memory_exception_runs_no_gc(void)
 {
     static const char setup_code[] =
@@ -149,65 +157,55 @@ static void c4322ed3_out_of_memory_exception_runs_no_gc(void)
         "globalThis.probe = new WeakRef(cycle);\n"
         "cycle = null;\n"
         "globalThis.alive = () => probe.deref() !== undefined;\n"
-        "globalThis.registry = new FinalizationRegistry(() => {});\n"
-        "globalThis.target = {};\n"
-        "registry.register(target, 1);\n"
         "globalThis.grow = (n) => { 'x'.repeat(n); };\n"
-        "globalThis.drop = () => { target = null; };\n"
-        "grow(1);\n";
-    static const char *const names[] = { "grow", "drop" };
+        "grow(1);\n"; /* String.prototype.repeat is created on first use, and creating it would collect */
     JSValue global_object, alive, func, size, ret;
-    JSRuntime *rt;
-    JSContext *ctx;
-    int i;
+    JSRuntime *rt, *crt;
+    JSContext *ctx, *cctx, *job_ctx;
 
-    rt = new_runtime();
+    alloc_failure.armed = false;
+    alloc_failure.min_size = 0;
+    /* control: where a collection may run it does collect the cycle, so a survivor below is the fix at work */
+    crt = JS_NewRuntime2(&failing_mf, NULL);
+    cctx = JS_NewContext(crt);
+    ret = eval(cctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(cctx, ret);
+    while (JS_IsJobPending(crt))
+        assert(JS_ExecutePendingJob(crt, &job_ctx) >= 0);
+    JS_RunGC(crt);
+    ret = eval(cctx, "alive()");
+    assert(JS_ToBool(cctx, ret) == 0);
+    JS_FreeContext(cctx);
+    JS_FreeRuntime(crt);
+
+    rt = JS_NewRuntime2(&failing_mf, NULL);
     JS_SetGCThreshold(rt, (size_t)-1);
     ctx = JS_NewContext(rt);
     ret = eval(ctx, setup_code);
     assert(!JS_IsException(ret));
     JS_FreeValue(ctx, ret);
-    {
-        /* a WeakRef keeps its target until the job ends; without this the cycle is held and the cell proves nothing */
-        JSContext *job_ctx;
-        while (JS_IsJobPending(rt))
-            assert(JS_ExecutePendingJob(rt, &job_ctx) >= 0);
-    }
-    {
-        /* control: where a collection may run it does collect the cycle, so a survivor below is the fix at work */
-        JSRuntime *crt = new_runtime();
-        JSContext *cctx = JS_NewContext(crt), *job_ctx;
-        JSValue cret = eval(cctx, setup_code);
-        assert(!JS_IsException(cret));
-        JS_FreeValue(cctx, cret);
-        while (JS_IsJobPending(crt))
-            assert(JS_ExecutePendingJob(crt, &job_ctx) >= 0);
-        JS_RunGC(crt);
-        cret = eval(cctx, "alive()");
-        assert(JS_ToBool(cctx, cret) == 0);
-        JS_FreeContext(cctx);
-        JS_FreeRuntime(crt);
-    }
+    /* a WeakRef keeps its target until the job ends; without this the cycle is held and the cell proves nothing */
+    while (JS_IsJobPending(rt))
+        assert(JS_ExecutePendingJob(rt, &job_ctx) >= 0);
     global_object = JS_GetGlobalObject(ctx);
     alive = JS_GetPropertyStr(ctx, global_object, "alive");
+    func = JS_GetPropertyStr(ctx, global_object, "grow");
+    assert(JS_IsFunction(ctx, func));
     size = JS_NewInt32(ctx, 100000);
-    for (i = 0; i < (int)countof(names); i++) {
-        func = JS_GetPropertyStr(ctx, global_object, names[i]);
-        assert(JS_IsFunction(ctx, func));
-        JS_SetGCThreshold(rt, 0);
-        JS_SetMemoryLimit(rt, 1);
-        ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&size);
-        JS_SetMemoryLimit(rt, 0);
-        JS_SetGCThreshold(rt, (size_t)-1);
-        if (i == 0)
-            assert(JS_IsException(ret));
-        if (JS_HasException(ctx))
-            JS_FreeValue(ctx, JS_GetException(ctx));
-        JS_FreeValue(ctx, ret);
-        JS_FreeValue(ctx, func);
-        ret = JS_Call(ctx, alive, JS_UNDEFINED, 0, NULL);
-        assert(JS_ToBool(ctx, ret) == 1);
-    }
+    JS_SetGCThreshold(rt, 0);
+    alloc_failure.min_size = 50000;
+    alloc_failure.armed = true;
+    ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&size);
+    alloc_failure.armed = false;
+    alloc_failure.min_size = 0;
+    JS_SetGCThreshold(rt, (size_t)-1);
+    assert(JS_IsException(ret));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, func);
+    ret = JS_Call(ctx, alive, JS_UNDEFINED, 0, NULL);
+    assert(JS_ToBool(ctx, ret) == 1);
     JS_FreeValue(ctx, alive);
     JS_FreeValue(ctx, global_object);
     JS_FreeContext(ctx);
@@ -346,7 +344,9 @@ static void c4d92d1a_parser_allocation_failure(void)
     sweep_compile(module, JS_EVAL_TYPE_MODULE);
 }
 
-/* Nested blocks, loops and a class in one function so that fd->scopes[] has to grow under a failing allocator. */
+/* Nested blocks, loops and a class in one function so that fd->scopes[] has to grow under a failing allocator. This cell
+ * goes red without the sticky buffer error of 4d92d1a; it stays green with only the push_scope fix of 9184c72 and
+ * a11af65 reversed, which c4d92d1a_parser_allocation_failure catches (an unresolved label in resolve_labels). */
 static void c9184c72_parser_scope_allocation_failure(void)
 {
     static char src[1 << 15];
@@ -790,6 +790,170 @@ static void cfad2647_exception_without_value(void)
     JS_FreeRuntime(rt);
 }
 
+typedef struct { const char *name; const char *code; } MarkerCase;
+
+/* each case hands a native that returns JS_EXCEPTION with nothing thrown to a path that turns a failed call into a
+ * value for script; rec(tag, v) logs the type of what a handler or catch clause received */
+static const MarkerCase marker_cases[] = {
+    { "direct", "try { fail(); } catch (e) { rec('direct', e); }" },
+    { "reflect", "try { Reflect.apply(fail, null, []); } catch (e) { rec('reflect', e); }" },
+    { "reaction", "Promise.resolve(1).then(fail).then(v => rec('reaction-ok', v), e => rec('reaction', e));" },
+    { "ctor", "new Promise(fail).then(v => rec('ctor-ok', v), e => rec('ctor', e));" },
+    { "try", "Promise.try(fail).then(v => rec('try-ok', v), e => rec('try', e));" },
+    { "thenable", "Promise.resolve({ then: fail }).then(v => rec('thenable-ok', v), e => rec('thenable', e));" },
+    { "then-getter", "{ const o = {}; Object.defineProperty(o, 'then', { get: fail });"
+      " Promise.resolve(o).then(v => rec('getter-ok', v), e => rec('getter', e)); }" },
+    { "then-getter-resolver", "{ const o = {}; Object.defineProperty(o, 'then', { get: fail });"
+      " new Promise(r => r(o)).then(v => rec('getter2-ok', v), e => rec('getter2', e)); }" },
+    { "all", "{ Promise.resolve = fail; Promise.all([1]).then(v => rec('all-ok', v), e => rec('all', e)); }" },
+    { "allSettled", "{ Promise.resolve = fail; Promise.allSettled([1]).then(v => rec('allSettled-ok', v), e => rec('allSettled', e)); }" },
+    { "any", "{ Promise.resolve = fail; Promise.any([1]).then(v => rec('any-ok', v), e => rec('any', e)); }" },
+    { "race", "{ Promise.resolve = fail; Promise.race([1]).then(v => rec('race-ok', v), e => rec('race', e)); }" },
+    { "iterator-next", "{ const it = { [Symbol.iterator]() { return { next: fail }; } };"
+      " Promise.all(it).then(v => rec('allnext-ok', v), e => rec('allnext', e)); }" },
+    { "async-generator-return", "{ const p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get: fail });"
+      " async function* ag() { } ag().return(p).then(v => rec('agret-ok', v), e => rec('agret', e)); }" },
+    { "async-generator-yield", "{ const p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get: fail });"
+      " async function* ag() { yield p; } ag().next().then(v => rec('agyield-ok', v), e => rec('agyield', e)); }" },
+    { "async-function", "(async () => { fail(); })().then(v => rec('async-ok', v), e => rec('async', e));" },
+};
+
+typedef struct { char seen[512]; int exceptions; int uncatchable; } MarkerRun;
+
+static void note_exception(JSContext *ctx, MarkerRun *m)
+{
+    JSValue e = JS_GetException(ctx);
+    m->exceptions++;
+    if (JS_IsUncatchableError(e))
+        m->uncatchable++;
+    JS_FreeValue(ctx, e);
+}
+
+static void run_marker_case(const char *code, MarkerRun *m)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt), *job_ctx;
+    JSValue global, ret;
+    const char *str;
+    int n, k;
+
+    memset(m, 0, sizeof(*m));
+    global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "fail", JS_NewCFunction(ctx, return_exception, "fail", 0));
+    ret = eval(ctx, "var seen = []; function rec(t, v) { seen.push(t + ':' + typeof v); }");
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    ret = eval(ctx, code);
+    if (JS_IsException(ret))
+        note_exception(ctx, m);
+    JS_FreeValue(ctx, ret);
+    for (n = 0; n < 1000; n++) {
+        k = JS_ExecutePendingJob(rt, &job_ctx);
+        if (k == 0)
+            break;
+        if (k < 0)
+            note_exception(job_ctx, m);
+    }
+    ret = eval(ctx, "seen.join()");
+    str = JS_ToCString(ctx, ret);
+    assert(str != NULL);
+    snprintf(m->seen, sizeof(m->seen), "%s", str);
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* what a handler or catch clause received is never the engine's internal marker (typeof "unknown") */
+static void cfad2647_marker_never_reaches_a_handler(void)
+{
+    MarkerRun m;
+    size_t i;
+    for (i = 0; i < countof(marker_cases); i++) {
+        run_marker_case(marker_cases[i].code, &m);
+        if (strstr(m.seen, ":unknown")) {
+            fprintf(stderr, "case %s: a handler received the marker (%s)\n", marker_cases[i].name, m.seen);
+            exit(1);
+        }
+    }
+}
+
+/* the error is uncatchable: the paths below stop on it instead of delivering it to a handler, so no script runs
+ * from the native that failed. The async generator and async-from-sync paths still deliver it, as an error
+ * object, which the cell above covers. */
+static void cfad2647_uncatchable_error_runs_no_handler(void)
+{
+    static const char *const stopping[] = {
+        "direct", "reflect", "reaction", "ctor", "try", "thenable", "then-getter", "then-getter-resolver",
+        "all", "allSettled", "any", "race", "iterator-next", "async-function",
+    };
+    MarkerRun m;
+    size_t i, j;
+    for (i = 0; i < countof(marker_cases); i++) {
+        for (j = 0; j < countof(stopping); j++)
+            if (!strcmp(stopping[j], marker_cases[i].name))
+                break;
+        if (j == countof(stopping))
+            continue;
+        run_marker_case(marker_cases[i].code, &m);
+        if (m.seen[0] || !m.uncatchable) {
+            fprintf(stderr, "case %s: handlers ran (%s) or no uncatchable error surfaced (%d of %d)\n",
+                    marker_cases[i].name, m.seen, m.uncatchable, m.exceptions);
+            exit(1);
+        }
+    }
+}
+
+/* an allocation that fails while compiling an eval'd source ends in a catchable out of memory error, never in the
+ * uncatchable "exception without a value" (the compile returned nothing thrown) or the bare marker */
+static void c4d92d1a_eval_failure_is_catchable_out_of_memory(void)
+{
+    static const char *const sources[] = {
+        "function f(a) { class K { m() { return a; } } return new K().m(); } f(1);",
+        "var o = { a: 1, b: [1, 2, 3], c: () => 2 }; o.c();",
+        "label: { let q = 1; for (let i = 0; i < 2; i++) { q += i; } } try { throw 1; } catch (e) { e; }",
+        "switch (3) { case 1: break; default: break; } /(?<n>a)\\k<n>/.exec('aa');",
+    };
+    size_t s;
+    long n, requests;
+    for (s = 0; s < countof(sources); s++) {
+        requests = compile_with_alloc_failure(sources[s], JS_EVAL_TYPE_GLOBAL, 0);
+        for (n = 1; n <= requests; n++) {
+            JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue ret, e, msg;
+            const char *str;
+
+            alloc_failure.requests = 0;
+            alloc_failure.fail_at = n;
+            alloc_failure.armed = true;
+            ret = JS_Eval(ctx, sources[s], strlen(sources[s]), "<alloc>", JS_EVAL_TYPE_GLOBAL);
+            alloc_failure.armed = false;
+            if (JS_IsException(ret)) {
+                e = JS_GetException(ctx);
+                if (JS_IsError(e)) {
+                    msg = JS_GetPropertyStr(ctx, e, "message");
+                    str = JS_ToCString(ctx, msg);
+                    if (!str || !strcmp(str, "exception without a value") || JS_IsUncatchableError(e)) {
+                        fprintf(stderr, "source %zu, failure %ld: %s\n", s, n, str ? str : "(no message)");
+                        exit(1);
+                    }
+                    JS_FreeCString(ctx, str);
+                    JS_FreeValue(ctx, msg);
+                } else if (!JS_IsNull(e)) {
+                    fprintf(stderr, "source %zu, failure %ld: the exception is not an error (tag %d)\n", s, n, (int)JS_VALUE_GET_TAG(e));
+                    exit(1);
+                }
+                JS_FreeValue(ctx, e);
+            }
+            JS_FreeValue(ctx, ret);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+}
+
 static struct { JSContext *ctx; int depth; int calls; bool nested; } finalizer_alloc;
 
 static void finalizer_alloc_finalizer(JSRuntime *rt, JSValueConst val)
@@ -855,6 +1019,9 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cecf8a87_normalize_out_of_memory),
     CELL(cae8e980_atom_allocation_failure),
     CELL(cfad2647_exception_without_value),
+    CELL(cfad2647_marker_never_reaches_a_handler),
+    CELL(cfad2647_uncatchable_error_runs_no_handler),
+    CELL(c4d92d1a_eval_failure_is_catchable_out_of_memory),
     CELL(c81226e0_finalizer_allocation_runs_no_gc),
 };
 

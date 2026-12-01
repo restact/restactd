@@ -13,14 +13,14 @@ Backported from TelegramMessenger/quickjs c416edd (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/c416eddc53ec1d503c3fc1372c85f993bc5e0368
 License: MIT
 ---
- quickjs.c | 2 ++
+ quickjs.c |    2 ++
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index a15841d..e53933b 100644
+index 072f5f7..a236048 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -17889,6 +17889,8 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
+@@ -17879,6 +17879,8 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
      }
      /* return the property */
      sp[0] = JS_AtomToValue(ctx, prop);

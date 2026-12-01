@@ -1,8 +1,8 @@
 //! Out-of-memory handling in the engine, driven through the runner's heap cap (ADR-0171): the cap
 //! is the allocator refusing a request, which is what a script that fills the heap chooses. Each cell
-//! names the Telegram quickjs fork commit whose fix it checks. A script must never catch an
-//! out-of-memory failure, or see the engine's internal "no exception" marker as a value; an
-//! uncatchable failure ends the call as `memory-limit`.
+//! names the Telegram quickjs fork commit whose fix it checks. An out-of-memory failure stays a
+//! catchable `InternalError`; a script must never see the engine's internal "no exception" marker as
+//! a value, and an uncatchable failure ends the call as `memory-limit`.
 //! The cells that fault instead of returning a wrong value run natively under AddressSanitizer in
 //! `quickjs/tests/memlimit/run.sh`.
 

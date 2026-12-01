@@ -20,14 +20,14 @@ Backported from TelegramMessenger/quickjs 90aae9a (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/90aae9a74e83fdbafceb2524509fb951dc2e8d53
 License: MIT
 ---
- quickjs.c | 4 ++++
+ quickjs.c |    4 ++++
  1 file changed, 4 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index b85419b..2bdbd73 100644
+index e902b44..c6d9132 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -7254,6 +7254,8 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
+@@ -7253,6 +7253,8 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
      JSBoundFunction *bf = p->u.bound_function;
      int i;
  
@@ -36,7 +36,7 @@ index b85419b..2bdbd73 100644
      JS_FreeValueRT(rt, bf->func_obj);
      JS_FreeValueRT(rt, bf->this_val);
      for(i = 0; i < bf->argc; i++) {
-@@ -7269,6 +7271,8 @@ static void js_bound_function_mark(JSRuntime *rt, JSValueConst val,
+@@ -7268,6 +7270,8 @@ static void js_bound_function_mark(JSRuntime *rt, JSValueConst val,
      JSBoundFunction *bf = p->u.bound_function;
      int i;
  

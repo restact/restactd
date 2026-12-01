@@ -38,14 +38,14 @@ Backported from TelegramMessenger/quickjs 81226e0 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/81226e0350f37c1318257c4ecee5ff4e8eeecc69
 License: MIT
 ---
- quickjs.c | 3 +++
+ quickjs.c |    3 +++
  1 file changed, 3 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index e53933b..e6f828b 100644
+index a236048..cfeca62 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -1700,6 +1700,9 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
+@@ -1700,6 +1700,9 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
                  rt->malloc_gc_threshold);
  #endif
      if (force_gc) {

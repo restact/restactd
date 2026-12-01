@@ -25,43 +25,37 @@ Backported from TelegramMessenger/quickjs a11af65 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/a11af6532657d2ece10230b961342cd1ce05b758
 License: MIT
 ---
- quickjs.c | 59 +++++++++++++++++++++++++++++++++++++++++--------------
- 1 file changed, 44 insertions(+), 15 deletions(-)
+ quickjs.c |   53 ++++++++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 38 insertions(+), 15 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 86c6bc1..b81dbff 100644
+index 61272be..82d031d 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -25582,6 +25582,12 @@ static void pop_scope(JSParseState *s) {
+@@ -25582,6 +25582,9 @@ static void pop_scope(JSParseState *s) {
          /* disable scoped variables */
          JSFunctionDef *fd = s->cur_func;
          int scope = fd->scope_level;
-+        /* Defense in depth: a negative scope_level would make the
-+           fd->scopes[scope] read below go out of bounds (see add_scope_var).
-+           It can only be reached if a push_scope() failure went
-+           unpropagated. */
++        /* an unpropagated push_scope() failure leaves a negative level */
 +        if (scope < 0)
 +            return;
          emit_op(s, OP_leave_scope);
          emit_u16(s, scope);
          fd->scope_level = fd->scopes[scope].parent;
-@@ -25625,7 +25631,14 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+@@ -25625,7 +25628,11 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
  static int add_scope_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
                           JSVarKindEnum var_kind)
  {
 -    int idx = add_var(ctx, fd, name);
 +    int idx;
-+    /* Defense in depth: a negative scope_level would turn the
-+       fd->scopes[fd->scope_level] write below into an out-of-bounds access.
-+       It can only be reached if a push_scope() allocation failure went
-+       unpropagated; refuse rather than corrupt memory. */
++    /* an unpropagated push_scope() failure leaves a negative level */
 +    if (fd->scope_level < 0)
 +        return -1;
 +    idx = add_var(ctx, fd, name);
      if (idx >= 0) {
          JSVarDef *vd = &fd->vars[idx];
          vd->var_kind = var_kind;
-@@ -26684,7 +26697,10 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
+@@ -26684,7 +26691,10 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
      fd->has_this_binding = true;
      fd->new_target_allowed = true;
  
@@ -73,7 +67,7 @@ index 86c6bc1..b81dbff 100644
      fd->body_scope = fd->scope_level;
      if (has_super) {
          fd->is_derived_class_constructor = true;
-@@ -26762,7 +26778,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
+@@ -26762,7 +26772,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
          class_var_name = JS_DupAtom(ctx, class_var_name);
      }
  
@@ -83,7 +77,7 @@ index 86c6bc1..b81dbff 100644
  
      if (s->token.val == TOK_EXTENDS) {
          class_flags = JS_DEFINE_CLASS_HAS_HERITAGE;
-@@ -26785,7 +26802,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
+@@ -26785,7 +26796,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
          goto fail;
  
      /* this scope contains the private fields */
@@ -93,7 +87,7 @@ index 86c6bc1..b81dbff 100644
  
      emit_op(s, OP_push_const);
      ctor_cpool_offset = fd->byte_code.size;
-@@ -26847,7 +26865,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
+@@ -26847,7 +26859,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                      goto fail;
                  }
                  // stack is now: fclosure
@@ -103,7 +97,7 @@ index 86c6bc1..b81dbff 100644
                  emit_op(s, OP_scope_get_var);
                  emit_atom(s, JS_ATOM_this);
                  emit_u16(s, 0);
-@@ -29952,7 +29971,8 @@ static __exception int js_parse_block(JSParseState *s)
+@@ -29952,7 +29965,8 @@ static __exception int js_parse_block(JSParseState *s)
          int has_using_be = 0;
          int scope_level;
  
@@ -113,7 +107,7 @@ index 86c6bc1..b81dbff 100644
          scope_level = fd->scope_level;
          for(;;) {
              if (js_parse_statement_or_decl(s, DECL_MASK_ALL))
-@@ -30250,7 +30270,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30250,7 +30264,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
      /* create scope for the lexical variables declared in the enumeration
         expressions. XXX: Not completely correct because of weird capturing
         semantics in `for (i of o) a.push(function(){return i})` */
@@ -123,7 +117,7 @@ index 86c6bc1..b81dbff 100644
  
      /* local for_in scope starts here so individual elements
         can be closed in statement. */
-@@ -30697,7 +30718,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -30697,7 +30712,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
              if (next_token(s))
                  goto fail;
              /* create a new scope for `let f;if(1) function f(){}` */
@@ -133,7 +127,7 @@ index 86c6bc1..b81dbff 100644
              set_eval_ret_undefined(s);
              if (js_parse_expr_paren(s))
                  goto fail;
-@@ -30838,7 +30860,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -30838,7 +30854,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
  
              /* create scope for the lexical variables declared in the initial,
                 test and increment expressions */
@@ -143,7 +137,7 @@ index 86c6bc1..b81dbff 100644
              for_scope_level = s->cur_func->scope_level;
              /* initial expression */
              tok = s->token.val;
-@@ -31046,7 +31069,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31046,7 +31063,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
              if (js_parse_expr_paren(s))
                  goto fail;
  
@@ -153,7 +147,7 @@ index 86c6bc1..b81dbff 100644
              label_break = new_label(s);
              push_break_entry(s->cur_func, &break_entry,
                               label_name, label_break, -1, 1);
-@@ -31200,7 +31224,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31200,7 +31218,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                  if (next_token(s))
                      goto fail;
  
@@ -163,7 +157,7 @@ index 86c6bc1..b81dbff 100644
                  emit_label(s, label_catch);
  
                  if (s->token.val == '{') {
-@@ -31236,7 +31261,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31236,7 +31255,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                  /* XXX: should keep the address to nop it out if there is no finally block */
                  emit_goto(s, OP_catch, label_catch2);
  
@@ -173,7 +167,7 @@ index 86c6bc1..b81dbff 100644
                  push_break_entry(s->cur_func, &block_env, JS_ATOM_NULL,
                                   -1, -1, 1);
                  block_env.label_finally = label_finally;
-@@ -31333,7 +31359,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31333,7 +31353,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
              if (js_parse_expr_paren(s))
                  goto fail;
  
@@ -183,7 +177,7 @@ index 86c6bc1..b81dbff 100644
              with_idx = define_var(s, s->cur_func, JS_ATOM__with_,
                                    JS_VAR_DEF_WITH);
              if (with_idx < 0)
-@@ -38932,7 +38959,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
+@@ -38932,7 +38953,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
      /* in generators, yield expression is forbidden during the parsing
         of the arguments */
      fd->in_function_body = true;
@@ -193,7 +187,7 @@ index 86c6bc1..b81dbff 100644
      fd->body_scope = fd->scope_level;
  
      if (s->token.val == TOK_ARROW) {
-@@ -39396,7 +39424,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+@@ -39396,7 +39418,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
      s->is_module = (m != NULL);
      s->allow_html_comments = !s->is_module;
  
