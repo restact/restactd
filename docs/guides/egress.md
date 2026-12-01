@@ -158,6 +158,8 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/ws/1/secrets/key
 
 No request returns the value. Another user asking for the same path gets `404`.
 
+A reference is born owner-only. A creating write at the mount, with or without `value`, may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner`; an omitted or empty list falls back to the object default, and `inherit: true` marks a governing anchor, so both count as broader. A broader policy is `400` `invalid-input` and nothing is created. A create with no `$policy` gets the owner-only one, and the owner can widen it afterwards with an ordinary `$policy` write.
+
 ## 5. Create a connector
 
 A connector is an object under the connector prefix that names a destination, the secrets it may use, how to place them in the request, and which paths may be called. Save this as `connector.json`:

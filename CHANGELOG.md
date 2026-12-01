@@ -119,6 +119,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - Wasmtime is at 50.0.3, which refuses a drive-prefixed path component in a WASI filesystem call on Windows. The released Linux and macOS builds were not exposed.
 - `url` is at 2.5.9, which fixes a stack overflow in `Url::origin()` on a nested `blob:` URL (RUSTSEC-2026-0592). A server could abort the `restact` client or the conformance runner with such a URL; restactd itself was not exposed.
 - `jsonwebtoken` is at 12, which takes `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620, an AVX-512 scalar multiplication bug), `rsa` 0.10 (RUSTSEC-2023-0071, Marvin) and `crypto-bigint` 0.7 (RUSTSEC-2026-0387). restactd was not exposed to any of them: it builds on stable Rust, verifies no EdDSA tokens, and holds no RSA or EC private key. OIDC verification now refuses a token with a JOSE `crit` header it does not understand or `b64: false`, and a JWKS RSA key under 1024 bits, and accepts RSA keys up to 8192 bits.
+- A creating write at a secrets-mount path is refused `400` `invalid-input` when its own `$policy` is broader than owner-only, with or without `value`, and nothing is created. Owner-only means `read`, `write` and `delete` each admit only `owner`; an omitted or empty list takes the object default, so it counts as broader, and so does `inherit: true`. A create with no `$policy` is still born owner-only, and the owner can widen it afterwards with an ordinary `$policy` write. Before, a value-less create could carry any policy, such as a public `read`.
 
 ### Compatibility
 
