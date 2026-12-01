@@ -2590,6 +2590,31 @@ mod builtin_abort_tests {
         sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); Array(4096).fill(s).sort()";
     }
 
+    // The TypedArray constructors from an array-like and from another element type, and TypedArray.from, each element read
+    // and converted in one native loop. The sources are as large as the 24 MiB heap allows.
+    abort_cases! {
+        typedarray_new_from_arraylike_holes => "new Uint8Array({ length: 1 << 22 })";
+        typedarray_new_from_arraylike_wide_elements => "new Float64Array({ length: 1 << 20 })";
+        typedarray_new_from_typedarray_u8_to_f64 => "var u = new Uint8Array(1 << 20); new Float64Array(u)";
+        typedarray_new_from_typedarray_u8_to_u16 => "var u = new Uint8Array(1 << 21); new Uint16Array(u)";
+        typedarray_new_from_typedarray_f64_to_i32 => "var f = new Float64Array(1 << 19); new Int32Array(f)";
+        typedarray_new_from_typedarray_bigint_to_biguint => "var b = new BigInt64Array(1 << 19); new BigUint64Array(b)";
+        typedarray_from_arraylike => "Uint8Array.from({ length: 1 << 21 })";
+        typedarray_from_typedarray => "var u = new Uint8Array(1 << 20); Uint8Array.from(u)";
+        // The 31 and 33 element cases are the debit of the elements after the last poll, which the loop around them would not
+        // otherwise reach.
+        typedarray_new_from_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { new Uint8Array(o); }";
+        typedarray_new_from_33_element_arraylike_in_a_loop => "var o = { length: 33 }; for (var j = 0; j < 3000; j++) { new Uint8Array(o); }";
+        typedarray_new_from_31_element_typedarray_in_a_loop => "var u = new Uint8Array(31); for (var j = 0; j < 3000; j++) { new Float64Array(u); }";
+        typedarray_from_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Uint8Array.from(o); }";
+    }
+
+    // An Array with its iterator removed is read as an array-like; the dense one is built by `dense!`, under `DENSE_CAP`.
+    dense_abort_cases! {
+        typedarray_new_from_dense_array_without_iterator => concat!("var a = ", dense!("19"), "; a[Symbol.iterator] = undefined; new Uint8Array(a)");
+        typedarray_from_dense_array => concat!("var a = ", dense!("19"), "; Uint8Array.from(a)");
+    }
+
     // The sweep's sites. Setup is by doubling and by builtins that a 3-tick cap does not trip in (see
     // `the_sweep_victims_finish_under_the_cap`): a cell that ended in its own setup would pass without reaching its builtin.
     abort_cases! {
@@ -2903,6 +2928,22 @@ mod builtin_abort_tests {
                 "h = s = null;",
                 what,
             );
+        }
+    }
+
+    /// A construction cut off while it fills its result frees the half-built typed array and its buffer, and the intermediate
+    /// array `TypedArray.from` collects an iterable into: the memory in use after the abort is what it was before.
+    #[test]
+    fn an_aborted_typed_array_construction_frees_what_it_holds() {
+        for (setup, script, what) in [
+            ("var o = { length: 1 << 22 }; o.length;", "new Uint8Array(o)", "constructor from an array-like"),
+            ("var o = { length: 1 << 20 }; o.length;", "new Float64Array(o)", "wide constructor from an array-like"),
+            ("var u = new Uint8Array(1 << 20); u[0] = 1;", "new Float64Array(u)", "constructor from a typed array"),
+            ("var b = new BigInt64Array(1 << 19); b[0] = 1n;", "new BigUint64Array(b)", "constructor from a bigint typed array"),
+            ("var o = { length: 1 << 21 }; o.length;", "Uint8Array.from(o)", "from an array-like"),
+            ("var u = new Uint8Array(1 << 20); u[0] = 1;", "Uint8Array.from(u)", "from a typed array"),
+        ] {
+            an_aborted_script_leaves_nothing_behind(setup, script, what);
         }
     }
 

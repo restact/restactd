@@ -1435,3 +1435,161 @@ hot_cases! {
     function_apply_arraylike_in_a_loop => "var like = { length: 60000 }; function f() {} for (;;) { f.apply(null, like); }";
     function_apply_dense_array_in_a_loop => "var d = new Array(60000).fill(0); function f() {} for (;;) { f.apply(null, d); }";
 }
+
+// The TypedArray constructors from an array-like and from a typed array of another element type, and TypedArray.from,
+// read and convert every element in one native loop. An array-like with no iterator is read one index at a time through
+// the generic property read, a typed array through a conversion per element, so a source of a million elements is a
+// stretch of hundreds of millions of fuel with no clock read.
+hot_cases! {
+    typedarray_new_from_arraylike_holes_in_a_loop => "for (;;) { new Uint8Array({ length: 1 << 20 }); }";
+    typedarray_new_from_arraylike_holes_4m => "new Uint8Array({ length: 4 << 20 }); for (;;) {}";
+    typedarray_new_from_arraylike_data_in_a_loop => "var o = { length: 1 << 16 }; for (var j = 0; j < (1 << 16); j++) o[j] = j & 255; for (;;) { new Uint8Array(o); }";
+    typedarray_new_from_arraylike_wide_elements_in_a_loop => "for (;;) { new Float64Array({ length: 1 << 19 }); }";
+    // An Array whose iterator is removed takes the array-like path: a dense one and a holey one.
+    typedarray_new_from_dense_array_without_iterator_in_a_loop => "var a = new Array(1 << 19).fill(1); a[Symbol.iterator] = undefined; for (;;) { new Uint8Array(a); }";
+    typedarray_new_from_holey_array_without_iterator_in_a_loop => "var a = new Array(1 << 20); a[Symbol.iterator] = undefined; for (;;) { new Uint8Array(a); }";
+    typedarray_new_from_typedarray_u8_to_f64_in_a_loop => "var u = new Uint8Array(2 << 20); for (;;) { new Float64Array(u); }";
+    typedarray_new_from_typedarray_u8_to_u16_in_a_loop => "var u = new Uint8Array(2 << 20); for (;;) { new Uint16Array(u); }";
+    typedarray_new_from_typedarray_f64_to_i32_in_a_loop => "var f = new Float64Array(1 << 20); for (;;) { new Int32Array(f); }";
+    typedarray_new_from_typedarray_f64_to_f16_in_a_loop => "var f = new Float64Array(1 << 20); for (;;) { new Float16Array(f); }";
+    typedarray_new_from_typedarray_i32_to_u8c_in_a_loop => "var i = new Int32Array(1 << 20); for (;;) { new Uint8ClampedArray(i); }";
+    // The two BigInt types are different element types: the copy converts each element.
+    typedarray_new_from_typedarray_bigint_to_biguint_in_a_loop => "var b = new BigInt64Array(1 << 19); for (;;) { new BigUint64Array(b); }";
+    typedarray_from_arraylike_in_a_loop => "for (;;) { Uint8Array.from({ length: 1 << 20 }); }";
+    typedarray_from_typedarray_in_a_loop => "var u = new Uint8Array(1 << 20); for (;;) { Uint8Array.from(u); }";
+    typedarray_from_array_in_a_loop => "var a = new Array(1 << 19).fill(1); for (;;) { Uint8Array.from(a); }";
+    // `of` stores its arguments one at a time; an apply list is at most 65,535 long.
+    typedarray_of_many_arguments_in_a_loop => "var a = new Array(60000).fill(1); for (;;) { Uint8Array.of.apply(Uint8Array, a); }";
+    // 31 elements are one short of a chunk of 32: the debit after the last poll is the whole charge of the call.
+    typedarray_new_from_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (var j = 0; j < 31; j++) a[j] = j; for (;;) { new Uint8Array(a); }";
+    control_typedarray_new_from_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (var j = 0; j < 33; j++) a[j] = j; for (;;) { new Uint8Array(a); }";
+    typedarray_new_from_31_element_typedarray_in_a_loop => "var u = new Uint8Array(31); for (;;) { new Float64Array(u); }";
+    control_typedarray_new_from_33_element_typedarray_in_a_loop => "var u = new Uint8Array(33); for (;;) { new Float64Array(u); }";
+    typedarray_from_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (var j = 0; j < 31; j++) a[j] = j; for (;;) { Uint8Array.from(a); }";
+    control_typedarray_from_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (var j = 0; j < 33; j++) a[j] = j; for (;;) { Uint8Array.from(a); }";
+}
+
+// An iterable source is collected by a polled loop but then copied into the typed array by an unpolled one; a same-type copy is a charged memmove and stays a control.
+hot_cases! {
+    typedarray_new_from_iterable_of_256k_in_a_loop => "var s = '\\u0100'.repeat(262144), o = { [Symbol.iterator]() { return s[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
+    control_typedarray_new_from_typedarray_same_type_in_a_loop => "var u = new Float64Array(1 << 20); for (;;) { new Float64Array(u); }";
+}
+
+// Tiny sources in a loop: a charge for work not done would show as a tick that costs too little fuel (ADR-0182 D3's floor).
+floor_cases! {
+    typedarray_new_from_tiny_arraylike_in_a_loop => "var o = { length: 4 }; for (;;) { new Uint8Array(o); }";
+    typedarray_new_from_tiny_typedarray_conversion_in_a_loop => "var u = new Uint8Array(4); for (;;) { new Float64Array(u); }";
+    typedarray_from_tiny_arraylike_in_a_loop => "var o = { length: 4 }; for (;;) { Uint8Array.from(o); }";
+    typedarray_from_tiny_typedarray_in_a_loop => "var u = new Uint8Array(4); for (;;) { Uint8Array.from(u); }";
+}
+
+// A deadline in the clock import ends each constructor from an array-like or another element type, and TypedArray.from.
+deadline_cases! {
+    deadline_ends_typedarray_new_from_arraylike => "new Uint8Array({ length: 4 << 20 });";
+    deadline_ends_typedarray_new_from_arraylike_wide => "new Float64Array({ length: 1 << 20 });";
+    deadline_ends_typedarray_new_from_holey_array_without_iterator => "var a = new Array(1 << 21); a[Symbol.iterator] = undefined; new Uint8Array(a);";
+    deadline_ends_typedarray_new_from_typedarray_conversion => "var u = new Uint8Array(2 << 20); new Float64Array(u);";
+    deadline_ends_typedarray_new_from_typedarray_bigint_conversion => "var b = new BigInt64Array(1 << 20); new BigUint64Array(b);";
+    deadline_ends_typedarray_from_arraylike => "Uint8Array.from({ length: 4 << 20 });";
+    deadline_ends_typedarray_from_holey_array => "var a = new Array(1 << 21); a[Symbol.iterator] = undefined; Uint8Array.from(a);";
+}
+
+// The same under an interrupt-tick cap, with the hooks of the interrupt error shrinking or detaching the source: the
+// construction ends with cpu-budget and no hook callback runs in the middle of it.
+reentrancy_cases! {
+    reentrancy_typedarray_new_from_arraylike => "{ length: 1 << 20 }", "v.length = 0", "new Uint8Array(v)";
+    reentrancy_typedarray_new_from_typedarray => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "new Float64Array(v)";
+    reentrancy_typedarray_from_arraylike => "{ length: 1 << 20 }", "v.length = 0", "Uint8Array.from(v)";
+    reentrancy_typedarray_from_typedarray => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "Uint8Array.from(v)";
+}
+
+/// Runs the body of an invoke and returns what it answered. Every body ends in a string, 'ok:...' for a value and
+/// 'threw:Name' for an error, so a crash, a trap or a corrupted result shows as neither.
+fn script_answer(name: &str, body: &str) -> String {
+    let Some(sh) = shared() else { return String::new() };
+    let r = run(sh, &format!("function invoke(i){{ try {{ {body} }} catch (e) {{ return 'threw:' + e.name; }} }}"), None);
+    assert!(
+        matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")),
+        "{name}: the call did not return a value: {}",
+        r.answer
+    );
+    // The answer's Debug form lists the returned string as bytes.
+    r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect()
+}
+
+fn assert_one_of(name: &str, answer: &str, accepted: &[&str]) {
+    if answer.is_empty() {
+        return;
+    }
+    assert!(accepted.iter().any(|a| answer.contains(a)), "{name}: expected one of {accepted:?}, got: {answer}");
+}
+
+// Script that runs while a constructor reads its source (a getter, a valueOf, a proxy trap) may delete elements, set
+// length and throw. The answer stays the one the element reads give, whatever the patch does with polls: these cells
+// hold before and after it.
+#[test]
+fn typedarray_from_arraylike_whose_getter_shrinks_it_mid_read() {
+    let body = "var o = { length: 8 }; for (var k = 0; k < 8; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 2) { delete o[5]; o.length = 0; } return k + 1; }, configurable: true }); })(k); } return 'ok:' + Array.from(new Uint8Array(o)).join();";
+    let a = script_answer("getter shrinks the array-like", body);
+    assert_one_of("getter shrinks the array-like", &a, &["ok:1,2,3,4,5,0,7,8"]);
+}
+
+#[test]
+fn typedarray_from_arraylike_whose_valueof_throws_mid_read() {
+    let body = "var o = { length: 100 }; for (var k = 0; k < 100; k++) o[k] = k === 60 ? { valueOf: function () { throw new RangeError('stop'); } } : k; new Uint8Array(o); return 'ok:no throw';";
+    let a = script_answer("valueOf throws", body);
+    assert_one_of("valueOf throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn typedarray_from_arraylike_whose_valueof_runs_script_that_rebuilds_the_source() {
+    let body = "var o = { length: 70 }, seen = 0; for (var k = 0; k < 70; k++) o[k] = { valueOf: function () { seen++; if (k === 10) { o.length = 3; for (var j = 0; j < 70; j++) delete o[j]; new Uint8Array(o); } return 7; } }; var t = new Uint8Array(o); return 'ok:' + t.length + ',' + seen;";
+    let a = script_answer("valueOf rebuilds the source", body);
+    // The inner construction reads 3 deleted elements (no valueOf), the outer one went on to 70 elements read already.
+    assert_one_of("valueOf rebuilds the source", &a, &["ok:70,"]);
+}
+
+#[test]
+fn typedarray_from_arraylike_proxy_trap_that_throws_mid_read() {
+    let body = "var n = 0, p = new Proxy({ length: 200 }, { get: function (t, k) { if (k === Symbol.iterator) return undefined; if (k === 'length') return 200; if (++n === 100) throw new TypeError('trap'); return 1; } }); new Uint8Array(p); return 'ok:no throw';";
+    let a = script_answer("proxy trap throws", body);
+    assert_one_of("proxy trap throws", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_from_with_a_species_constructor_whose_mapfn_detaches_the_target() {
+    // The target is reachable through the constructor, so its buffer is detached under the loop that fills it. A write to a
+    // detached typed array is ignored; an engine that throws instead must throw a clean error.
+    let body = "var t; function C(n) { t = new Uint8Array(n); return t; } Uint8Array.from.call(C, { length: 100 }, function (v, k) { if (k === 40) t.buffer.transfer(); return 7; }); return 'ok:' + t.length + ',' + t.byteLength;";
+    let a = script_answer("mapfn detaches the target", body);
+    assert_one_of("mapfn detaches the target", &a, &["ok:0,0", "threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_constructor_whose_new_target_prototype_getter_detaches_the_source() {
+    // The prototype getter runs before the source is read, so the source is out of bounds by then: a clean TypeError.
+    let body = "var u = new Uint8Array(1 << 16); var nt = function () {}; Object.defineProperty(nt, 'prototype', { get: function () { u.buffer.transfer(); return Float64Array.prototype; } }); Reflect.construct(Float64Array, [u], nt); return 'ok:no throw';";
+    let a = script_answer("prototype getter detaches the source", body);
+    assert_one_of("prototype getter detaches the source", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_constructor_whose_new_target_prototype_getter_shrinks_the_source() {
+    let body = "var rab = new ArrayBuffer(1 << 16, { maxByteLength: 1 << 17 }), u = new Uint8Array(rab); var nt = function () {}; Object.defineProperty(nt, 'prototype', { get: function () { rab.resize(8); return Float64Array.prototype; } }); var t = Reflect.construct(Float64Array, [u], nt); return 'ok:' + (t.length === 8 || t.length === (1 << 16));";
+    let a = script_answer("prototype getter shrinks the source", body);
+    assert_one_of("prototype getter shrinks the source", &a, &["ok:true", "threw:RangeError", "threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_conversion_between_types_keeps_the_values() {
+    let body = "var f = new Float64Array([1.5, -2.5, 300, NaN, 2 ** 40]); var i = new Int32Array(f), c = new Uint8ClampedArray(f), h = new Float16Array(f), b = new BigUint64Array(new BigInt64Array([-1n, 5n])); return 'ok:' + [Array.from(i).join(), Array.from(c).join(), Array.from(h).join(), Array.from(b).join()].join('|');";
+    let a = script_answer("conversion values", body);
+    assert_one_of("conversion values", &a, &["ok:1,-2,300,0,0|2,0,255,0,255|1.5,-2.5,300,NaN,Infinity|18446744073709551615,5"]);
+}
+
+#[test]
+fn typedarray_from_and_constructor_agree_on_array_likes_of_every_length_around_a_chunk() {
+    let body = "var out = []; for (var n = 0; n < 70; n += 1) { var o = { length: n }; for (var k = 0; k < n; k++) o[k] = k; var a = new Uint8Array(o), b = Uint8Array.from(o), c = new Float32Array(a); if (a.length !== n || b.length !== n || c.length !== n || a.join() !== b.join() || a.join() !== c.join()) out.push(n); } return 'ok:' + out.length;";
+    let a = script_answer("lengths around a chunk", body);
+    assert_one_of("lengths around a chunk", &a, &["ok:0"]);
+}
