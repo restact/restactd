@@ -2,6 +2,7 @@
 //! responses are returned as a normal `Resp`, not an error (the suite asserts on
 //! error statuses).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{
@@ -18,6 +19,38 @@ pub const SETUP_ROUTES: &[&str] = &[
     "conf:slow", "conf:fan", "conf:c0", "conf:c1", "conf:c2", "conf:c3", "conf:c4", "conf:c5",
     "conf:c6", "conf:c7", "conf:c8", "dp-default:carry", ":rootping",
 ];
+
+/// The server advertises a coupled objectBinding (`strict` or `auto-create`): a deploy needs the object its route
+/// hangs from to exist first.
+pub static COUPLED_BINDING: AtomicBool = AtomicBool::new(false);
+
+/// While set (a coupled server, and a check that is not itself about object binding), every deploy is preceded by the
+/// creation of the object its route hangs from, as the deploying principal. The checks that assert the binding
+/// refusals clear it, because the absent object is what they measure.
+pub static ANCHOR_DEPLOYS: AtomicBool = AtomicBool::new(false);
+
+/// The object a deploy request anchors to, from `POST /v1/modules?verb=<route>` or `PUT /v1/<route>/code`; `None` for any
+/// other request, an unbound route, or one that starts with a wildcard (a coupled server refuses that one outright).
+fn deploy_anchor(method: &str, path: &str) -> Option<String> {
+    let route = if method.eq_ignore_ascii_case("POST") {
+        let query = path.strip_prefix("/v1/modules?")?;
+        url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "verb")?.1.into_owned()
+    } else if method.eq_ignore_ascii_case("PUT") {
+        let rest = path.strip_prefix("/v1/")?.strip_suffix("/code")?;
+        rest.replace("%7B", "{").replace("%7b", "{").replace("%7D", "}").replace("%7d", "}")
+    } else {
+        return None;
+    };
+    anchor_path(&route)
+}
+
+/// The deepest concrete ancestor of a verb route: its literal segments before the first `{...}` one, with the `:verb`
+/// name dropped (the host's `registry::concrete_ancestor`).
+pub fn anchor_path(route: &str) -> Option<String> {
+    let (obj, _verb) = route.rsplit_once(':')?;
+    let segs: Vec<&str> = obj.split('/').filter(|s| !s.is_empty()).take_while(|s| !(s.starts_with('{') && s.ends_with('}'))).collect();
+    (!segs.is_empty()).then(|| segs.join("/"))
+}
 
 pub fn is_setup_route(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/v1/") else { return false };
@@ -373,6 +406,16 @@ impl Client {
         if let Some(why) = self.setup_skipped.as_deref().filter(|_| is_setup_route(path)) {
             return Err(format!("{UNAVAILABLE}{why}"));
         }
+        if ANCHOR_DEPLOYS.load(Ordering::Relaxed) {
+            if let Some(obj) = deploy_anchor(method, path) {
+                // Create-only, as the deployer, and best effort: a refusal here (an object another principal owns, an
+                // anonymous caller) is left for the deploy itself to answer.
+                let mut put: Vec<(&str, &str)> = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).copied().collect();
+                put.push(("content-type", "application/json"));
+                put.push(("if-none-match", "*"));
+                let _ = self.send_any("PUT", &format!("/v1/{obj}"), &put, Some(b"{}"));
+            }
+        }
         let req = self.request(method, path, headers);
         // `None` runs as `()` (no framing); `Some`, even empty, keeps its content-length.
         let sent = match body {
@@ -501,6 +544,24 @@ mod tests {
     fn parser_empty_event_is_message_and_a_field_without_colon_is_empty() {
         assert_eq!(parse("event:\ndata: x\n\n")[0].event, "message");
         assert_eq!(parse("data\n\n"), vec![SseFrame { id: None, event: "message".into(), data: String::new() }]);
+    }
+
+    #[test]
+    fn deploy_anchor_is_the_concrete_ancestor_of_the_route() {
+        let a = |m, p| deploy_anchor(m, p);
+        assert_eq!(a("POST", "/v1/modules?verb=conf:run&calls=conf:other").as_deref(), Some("conf"));
+        assert_eq!(a("POST", "/v1/modules?kind=action&verb=conf/%7Bid%7D:item").as_deref(), Some("conf"));
+        assert_eq!(a("POST", "/v1/modules?verb=conf/1/%7Bid%7D:crossa").as_deref(), Some("conf/1"));
+        assert_eq!(a("POST", "/v1/modules?verb=conf/%7Bid%7D/p:crossa").as_deref(), Some("conf"));
+        assert_eq!(a("PUT", "/v1/confdesc:v/code").as_deref(), Some("confdesc"));
+        assert_eq!(a("PUT", "/v1/confhk/%7Bid%7D:onChange/code").as_deref(), Some("confhk"));
+        // Unbound, leading-wildcard and non-deploy requests have no anchor.
+        assert_eq!(a("POST", "/v1/modules?verb=:rootping"), None);
+        assert_eq!(a("POST", "/v1/modules?verb=%7Bid%7D:objlead"), None);
+        assert_eq!(a("PUT", "/v1/:confrootr/code"), None);
+        assert_eq!(a("GET", "/v1/modules?verb=conf:run"), None);
+        assert_eq!(a("PUT", "/v1/conf/policy"), None);
+        assert_eq!(a("POST", "/v1/conf:run"), None);
     }
 
     #[test]

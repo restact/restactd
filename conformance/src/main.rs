@@ -93,6 +93,13 @@ impl Runner {
         self.profile.includes(id) && Self::only_filter(id)
     }
 
+    /// A deploy made by a check about object binding is not anchored for it: the absent object is what those checks
+    /// measure, and they create the objects they need themselves. Every other check gets its anchors made.
+    fn anchoring(id: &str) -> bool {
+        const BINDING_CHECKS: &[&str] = &["OPT/OBJBIND", "AUTHZ/FRESHKEY", "AUTHZ/CASCADE", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ROOT-SCOPE"];
+        client::COUPLED_BINDING.load(std::sync::atomic::Ordering::Relaxed) && !BINDING_CHECKS.iter().any(|p| id.starts_with(p))
+    }
+
     fn only_filter(id: &str) -> bool {
         match std::env::var("RESTACT_CONFORMANCE_ONLY") {
             Ok(v) if !v.trim().is_empty() => v.split(',').map(str::trim).any(|p| !p.is_empty() && id.starts_with(p)),
@@ -116,6 +123,7 @@ impl Runner {
         if !self.selected(id) {
             return;
         }
+        client::ANCHOR_DEPLOYS.store(Self::anchoring(id), std::sync::atomic::Ordering::Relaxed);
         let started = std::time::Instant::now();
         let outcome = match f(&self.c) {
             Ok(None) => Outcome::Pass,
@@ -132,6 +140,7 @@ impl Runner {
         if !self.selected(id) {
             return;
         }
+        client::ANCHOR_DEPLOYS.store(Self::anchoring(id), std::sync::atomic::Ordering::Relaxed);
         let started = std::time::Instant::now();
         let mut note = None;
         let mut pass = |r: Result<T, String>| -> Result<(), String> { r.map(|n| note = n.note()) };
@@ -1179,6 +1188,12 @@ fn main() {
     let features = parse_features(&disc.body);
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
+    let coupled = serde_json::from_str::<serde_json::Value>(&disc.body)
+        .ok()
+        .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(|m| matches!(m, "strict" | "auto-create")))
+        .unwrap_or(false);
+    client::COUPLED_BINDING.store(coupled, std::sync::atomic::Ordering::Relaxed);
+    client::ANCHOR_DEPLOYS.store(coupled, std::sync::atomic::Ordering::Relaxed);
 
     let c = if std::env::var("RESTACT_CONFORMANCE_NO_SETUP").is_err() {
         match setup(&c) {
@@ -6343,7 +6358,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // token. An ordinary verb under the same grant is the control.
     // The case drives `PUT :verb/code` (code-management) and rollback (verb-history)
     // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
-    if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
+    if binding_mode != "implicit" {
+        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "written for objectBinding implicit; a coupled mode gates bob on the object first, so a 403 on the hook's code does not show the owner-only rule");
+    } else if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
     r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", Level::Optional("lifecycle-hooks"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let wc = fixture("RESTACT_FIX_WC")?;
@@ -8926,6 +8943,9 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 
     // ROLLBACK-RESTAMP needs verb-history, and the groups principal as the grant subject.
     match (&groups, r.features.contains("verb-history")) {
+        _ if client::COUPLED_BINDING.load(std::sync::atomic::Ordering::Relaxed) => r.skip(
+            "AUTHZ/DELEG-ROLLBACK-RESTAMP", "written for objectBinding implicit; a coupled mode gates the groups principal on alice's object before the verb's own write grant",
+        ),
         (Some(g), true) => {
             let gh = g.clone();
             r.run("AUTHZ/DELEG-ROLLBACK-RESTAMP", opt, move |c| {
@@ -9073,8 +9093,9 @@ fn read_n(c: &Client, auth: &str, path: &str) -> Result<u64, String> {
     }
     let v: serde_json::Value = serde_json::from_str(&r.body)
         .map_err(|e| format!("read_n({path}): body is not JSON ({e}): {}", truncate(&r.body)))?;
-    v["n"]
-        .as_str()
+    // An object that exists but has not counted yet (a coupled mode's anchor) reads like an absent one.
+    let Some(n) = v.get("n") else { return Ok(0) };
+    n.as_str()
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| format!("read_n({path}): no numeric `n`: {}", truncate(&r.body)))
 }
