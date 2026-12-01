@@ -92,6 +92,12 @@ enum ToolClass {
     Invocation,
 }
 
+/// The tool name an access line carries: a known tool's, else a fixed token, so caller-chosen text of any
+/// length never reaches the log (ADR-0100 D10).
+fn logged_tool_name(name: &str) -> &str {
+    if tool_class(name).is_some() { name } else { "unknown" }
+}
+
 fn tool_class(name: &str) -> Option<ToolClass> {
     match name {
         LIST_VERBS_TOOL | LIST_OBJECTS_TOOL | GET_OBJECT_TOOL => Some(ToolClass::Read),
@@ -692,7 +698,7 @@ impl RestactMcpServer {
         // (`RESTACT_ACCESS_LOG`) the `/v1` plane uses, never a second
         // mechanism; the `restact.auth` span's `enduser.id`, actor and grant id
         // carry onto it via the log appender's request-root walk.
-        crate::access_log("MCP", name, principal.label(), StatusCode::OK);
+        crate::access_log("MCP", logged_tool_name(name), principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
         // The refusals above can await, so look again before the first tool runs.
         if ct.is_cancelled() {
@@ -1973,6 +1979,31 @@ mod tests {
         for tool in super::tool_catalog() {
             assert!(super::tool_class(tool.name.as_ref()).is_some(), "tool {} has no ToolClass", tool.name);
         }
+    }
+
+    /// An access line names a known tool and otherwise a fixed token, whatever length the caller's name has.
+    #[test]
+    fn the_access_line_names_only_a_known_tool() {
+        for known in [super::INVOKE_VERB_TOOL, super::LIST_VERBS_TOOL, super::LIST_OBJECTS_TOOL, super::GET_OBJECT_TOOL] {
+            assert_eq!(super::logged_tool_name(known), known);
+        }
+        let long = "x".repeat(200_000);
+        for unknown in ["", "no_such_tool", "invoke_verb ", long.as_str()] {
+            assert_eq!(super::logged_tool_name(unknown), "unknown");
+        }
+    }
+
+    /// An unknown tool name of any length is a protocol error, never a tool result or a dispatch.
+    #[tokio::test]
+    async fn an_unknown_tool_with_a_long_name_is_invalid_params() {
+        let (state, _store) = crate::tests::read_limiter_tests::built(false, 2, None, std::time::Duration::from_secs(1));
+        let server = RestactMcpServer { state, recognises_delegation: false };
+        let ct = tokio_util::sync::CancellationToken::new();
+        let params = CallToolRequestParams::new("x".repeat(200_000));
+        let r = server
+            .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, &ct)
+            .await;
+        assert!(matches!(&r, Err(e) if e.code == rmcp::model::ErrorCode::INVALID_PARAMS), "got {r:?}");
     }
 
     /// A call whose token is already cancelled does not dispatch: no store read, no permit taken. An rmcp

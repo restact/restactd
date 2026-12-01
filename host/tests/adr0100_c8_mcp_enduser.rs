@@ -18,6 +18,9 @@
 //!
 //! Third test: a delegated facet call matches the same token's `/v1` call — see
 //! `c8_mcp_delegated_tool_call_exports_the_delegation_attributes`.
+//!
+//! Fourth test: an unknown tool name is never written to the access line — see
+//! `c8_mcp_unknown_tool_name_is_not_logged`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -30,7 +33,7 @@ mod c8_support;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
-use c8_support::{attr_str, base_env, bearer, bearer_for, collect, deploy_js, dump, parent_span_id, send, span_id, start_js_host, SUBJECT};
+use c8_support::{attr_str, base_env, bearer, bearer_for, collect, deploy_js, dump, jstr, json_lines, parent_span_id, send, span_id, start_js_host, SUBJECT};
 use otlp_stub::{log_records, span_name, spans, trace_id, OtlpStub};
 
 fn mcp_call(base: &str, bearer: Option<&str>, id: i64, route: &str) -> (u16, String) {
@@ -324,4 +327,45 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
             "the facet's access record must carry {key} as the /v1 record does ({want:?})"
         );
     }
+}
+
+/// A `tools/call` naming no tool still gets exactly one access line, and the line carries a fixed
+/// token, not the caller's name: `/v1` bounds the logged path, and the facet's tool name is caller
+/// text of any length (ADR-0100 D10).
+#[test]
+fn c8_mcp_unknown_tool_name_is_not_logged() {
+    let stub = OtlpStub::start();
+    let mut env = base_env(&stub);
+    env.push(("RESTACT_MCP".into(), "1".into()));
+    env.push(("RESTACT_ACCESS_LOG".into(), "1".into()));
+    env.push(("RESTACT_LOG_FORMAT".into(), "json".into()));
+    let Some(mut host) = start_js_host(env) else { return };
+    let tok = bearer();
+    let name = "n".repeat(200_000);
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}});
+    let auth = format!("Bearer {tok}");
+    let r = send(
+        "POST",
+        &format!("{}/mcp", host.base),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("Authorization", &auth),
+        ],
+        Some(&body.to_string()),
+    );
+    assert_eq!(r.status, 200, "harness: a JSON-RPC error rides a 200: {}", &r.body[..r.body.len().min(300)]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let stderr = host.stderr_text();
+    let _ = collect(&stub, &mut host);
+    let lines: Vec<String> = json_lines(&stderr)
+        .iter()
+        .filter(|l| jstr(l, "target") == "restact.access" && jstr(l, "message").contains("access method=MCP"))
+        .map(|l| jstr(l, "message").to_string())
+        .collect();
+    assert_eq!(lines.len(), 1, "exactly one MCP access line for the call: {lines:?}");
+    assert!(lines[0].len() < 1024, "the access line is bounded, got {} bytes", lines[0].len());
+    assert!(lines[0].contains("path=unknown "), "the line names the fixed token: {}", lines[0]);
+    assert!(!lines[0].contains("nnnn"), "the caller's name is not in the line");
 }
