@@ -153,8 +153,9 @@ fn a_refused_atom_table_growth_is_a_catchable_out_of_memory() {
 }
 
 /// Array.fromAsync, Iterator.zip and Iterator.zipKeyed are bytecode loaded on first use, and the load reads atoms
-/// with an allocator that cannot throw; measured without the reader fix, the window is about 4.3 to 5.0 MB of
-/// filler.
+/// with an allocator that cannot throw. Iterator.zip is the cell for the reader's throw (without it, the catch
+/// clause gets the "no exception" marker for fillers of about 4.3 to 5.0 MB); the loop over all three is the cell
+/// for releasing the arguments of a failed load, which aborts the child at teardown for each of them.
 #[test]
 fn a_lazy_builtin_that_cannot_load_for_want_of_heap_throws_an_error() {
     for builtin in ["Iterator.zip([[1]])", "Iterator.zipKeyed({a:[1]})", "Array.fromAsync([1])"] {

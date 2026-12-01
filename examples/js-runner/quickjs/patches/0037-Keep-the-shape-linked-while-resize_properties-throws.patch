@@ -1,7 +1,7 @@
-From 1349279c79d79ab868c1a3c4c3f6abd4bd0db381 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 1 Dec 2026 07:30:00 -0600
-Subject: [PATCH 37/38] Keep the shape linked while resize_properties throws
+Subject: [PATCH] Keep the shape linked while resize_properties throws
  out of memory
 
 resize_properties unlinked a shape from the GC object list, then grew it

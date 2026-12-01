@@ -1,4 +1,4 @@
-From b4ff46245a505af4e383c17e2422166a04330971 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 22:01:43 +0400
 Subject: [PATCH] Release the arguments of a bytecode builtin that fails to

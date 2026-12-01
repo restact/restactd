@@ -116,16 +116,17 @@ fn the_same_scripts_with_room_to_spare_return_ok() {
     }
 }
 
-/// A refused atom-table growth threw nothing, so the catch clause got the internal "no exception" marker and
-/// the runner answered `memory-limit` for a script that handled the error. Measured without the atom fix: every filler
-/// from 2.5 to 3.1 MB.
+/// A refused atom-table growth must reach the catch clause as an error object, not the internal "no exception"
+/// marker. Measured without the atom fix: every filler from 2.5 to 3.1 MB.
 #[test]
 fn a_refused_atom_table_growth_reaches_the_catch_clause_as_an_error() {
     assert_clean("assign, catch value", (SWEEP_C.0..=SWEEP_C.1).step_by(100_000), assign_catch_value, no_input);
 }
 
 /// Array.fromAsync, Iterator.zip and Iterator.zipKeyed load from bytecode on first use, and the load reads
-/// atoms with an allocator that cannot throw. Measured without the reader fix: every filler from 2.5 to 5.0 MB.
+/// atoms with an allocator that cannot throw. Iterator.zip is the cell for the reader's throw (without it, every
+/// filler from 2.5 to 5.0 MB traps); the loop over all three is the cell for releasing the arguments of a failed
+/// load, which aborts the native runner for each of them.
 #[test]
 fn a_lazy_builtin_that_cannot_load_for_want_of_heap_throws_an_error() {
     for builtin in ["Iterator.zip([[1]])", "Iterator.zipKeyed({a:[1]})", "Array.fromAsync([1])"] {

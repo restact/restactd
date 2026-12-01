@@ -1,4 +1,4 @@
-From 6ff932b142158c00ca08035a1718b63b480a687a Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 1 Dec 2026 07:30:00 -0600
 Subject: [PATCH] Throw out of memory when a bytecode atom cannot be allocated
@@ -10,10 +10,11 @@ reader then failed with no exception pending, and JS_ReadObject returned
 JS_EXCEPTION to its caller with nothing thrown.
 
 Array.fromAsync, Iterator.zip and Iterator.zipKeyed are loaded from
-bytecode on first use, so a script reaches this on a nearly full heap: its
-catch clause received the internal "no exception" marker (typeof
-'unknown'), and reading a property of it faulted. The reader now throws the
-out of memory error. A null atom from the constant-atom branch is malformed
+bytecode on first use through this reader. A script was seen to reach the
+refusal with Iterator.zip on a nearly full heap: its catch clause received
+the internal "no exception" marker (typeof 'unknown'), and reading a
+property of it faulted. The other two were not seen to reach it, but share
+the code. The reader now throws the out of memory error. A null atom from the constant-atom branch is malformed
 bytecode, not a refusal, and is left alone.
 
 Upstream: none yet; the change is in neither quickjs-ng (quickjs-ng#1917) nor TelegramMessenger/quickjs
