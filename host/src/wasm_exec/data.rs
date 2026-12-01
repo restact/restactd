@@ -1959,19 +1959,18 @@ impl ExecCtx {
         // value-less `PUT {}` included, which would otherwise leave an
         // `$owner`-only slot inheriting the workspace grant (editors could
         // read its metadata and substitute its value). A creating write
-        // carrying its OWN `$policy` stands. Stamped here, UNDER the lock and
-        // BEFORE the gates below, so creation-admission (self-anchoring) and
-        // the manage-tightening gate see exactly what the mediated
-        // value-bearing create (`secret_mount_put`) presents.
+        // carrying its OWN `$policy` stands only when owner-only (refused below). Stamped
+        // here, UNDER the lock and BEFORE the gates below, so creation-admission
+        // (self-anchoring) and the manage-tightening gate see exactly what the
+        // mediated value-bearing create (`secret_mount_put`) presents.
         let mut incoming = incoming.clone();
         let mut removals = removals.clone();
         // "Creation" here is `$owner` absent — the SAME test as
         // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
         // (`was_created`, kept for the lifecycle hook): an ownerless object
         // holding other attributes would otherwise be claimed unstamped.
-        let birth_stamped = !fresh.contains_key("$owner")
-            && !incoming.contains_key("$policy")
-            && self.is_secret_mount_path(object_path);
+        let mount_birth = !fresh.contains_key("$owner") && self.is_secret_mount_path(object_path);
+        let birth_stamped = mount_birth && !incoming.contains_key("$policy");
         if birth_stamped {
             incoming.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
         }
@@ -2081,6 +2080,14 @@ impl ExecCtx {
                 code: e.code.to_string(),
                 detail: e.detail,
             });
+        }
+        // ADR-0087 R1: a reference is born owner-only, so a creating write's own broader `$policy` is
+        // refused. After the authority gates, so an unauthorized writer never learns it from this
+        // answer; `mount_birth` was read under this lock, so a race cannot turn a create into an update.
+        if mount_birth {
+            if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                return Err(InvokeError::BadRequest(detail));
+            }
         }
         // ADR-0127 D4: removing `$policy` leaves the object without a policy of its own, which
         // some paths never allow. Decided after the authority decision, on the path.
