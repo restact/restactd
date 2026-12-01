@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Tue, 1 Dec 2026 11:30:00 -0600
+Subject: [PATCH] Poll the JSON.parse text conversion and reviver walk and weigh a Proxy's descriptor trap
+
+JSON.parse converted its text to UTF-8 in one unpolled pass, charged
+around it by a flat length rule that undercounts non-ASCII text (70.1M
+fuel for a text of 300 strings of 4,096 wide characters, 65.2M for the
+same of Latin-1 characters, 19.7M of ASCII), and its reviver walk, internalize_json_property,
+read the clock only through the reviver calls it makes: a walk over an
+array of 50,000 elements ran 48.1M fuel between two reads, one over an
+object of 5,000 properties 19.7M, because each value costs about 5,000
+fuel and the calls did not pay for it. The loops behind Object.keys,
+Object.entries, for-in and JSON.stringify called a Proxy's
+getOwnPropertyDescriptor trap for every name with no charge for it, so a
+Proxy of 5,000 keys ran 26M to 40M fuel between two reads.
+
+The text is now converted by a function of its own that scans a narrow
+string for non-ASCII bytes, copies it, or converts a wide one, a chunk of
+4,096 characters at a time with a poll after each chunk: 16 fuel a
+character for the scan, 48 for the copy and 60 for a 16-bit character. A
+conversion the handler stops frees the buffer it was filling and the
+string it was reading. A narrow text with no non-ASCII byte is still read
+in place. A rope is charged before it is flattened (the length is known
+without flattening) and the flatten is charged after it, as before; the
+charge after the conversion is gone, since the conversion pays as it goes.
+
+The reviver walk polls at entry to each value, 5,000 fuel (7 units), at a
+point where it holds nothing, so a stop frees nothing of its own and each
+parent's failure path releases the name list, the context object and the
+value it holds as it did for a throw. A Proxy's trap call is charged 5,000
+fuel in both name-list loops, which poll before the next name. The array
+Object.entries returns is charged 1,000 fuel a pair, instead of 80 a name,
+when it is handed back, since its free walks the array, each pair and the
+name and value in it.
+
+No result changes.
+
+Upstream: none yet
+License: MIT
+---
+quickjs.c | 143 +++++++++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 128 insertions(+), 15 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index b81552ba3..430fa4638
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8984,7 +8984,6 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
+ #define JS_POLL_CONVERT_UNITS      16 /* making the string of a number (about 4k fuel for a double) */
+ #define JS_POLL_CONVERT_EXP_SHIFT   2 /* a double's string costs one more unit per 4 binary exponents from 0 */
+-#define JS_POLL_CONVERT_MIN_UNITS  64 /* a text is charged around its conversion from this many units */
+ #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
+ #define JS_POLL_POSITIONS_SHIFT    1 /* string search: a position, apart from the characters it compares, is half a unit (30 to 95 fuel) */
+ #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
+@@ -9048,8 +9047,16 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_FUEL_NAMES_FREE    60 /* an atom of the name list released, which the list's owner does once it has used the names (about 55 fuel) */
+ #define JS_POLL_FUEL_NAMES_STRING 240 /* a name of that array that is a string of its own, an integer index made into one, freed whole (about 230 fuel) */
+ #define JS_POLL_FUEL_NAMES_RESULT  80 /* a name of the array Object.keys and its kin return, freed when the caller drops it (about 78 fuel) */
++#define JS_POLL_FUEL_NAMES_PAIR  1000 /* a [name, value] pair of the array Object.entries returns, freed with it (array, name and value) */
+ #define JS_POLL_FUEL_FOR_IN_FREE  200 /* a name of the iterator for-in builds, freed when the loop ends (about 190 fuel) */
+ #define JS_POLL_FUEL_FOR_IN_KEY   600 /* a name for-in stores in the iterator's own property table (about 580 fuel) */
++#define JS_POLL_ROPE_TEXT_UNITS   64 /* a rope text of this many units of characters is charged before it is flattened */
++#define JS_POLL_FUEL_PROXY_DESC  5000 /* a Proxy's getOwnPropertyDescriptor trap called for a name, with its descriptor read and freed (about 5,200 fuel) */
++#define JS_POLL_FUEL_REVIVE      5000 /* a value the JSON.parse reviver walk visits: its property read, context object, name string and call, beside the reviver's own work (4,700 to 5,400 fuel measured) */
++#define JS_POLL_FUEL_TEXT_SCAN     16 /* a character of a JSON text counted for non-ASCII bytes (about 16 fuel) */
++#define JS_POLL_FUEL_TEXT_COPY     48 /* and, when one is not ASCII, copied into the UTF-8 buffer (about 46 fuel) */
++#define JS_POLL_FUEL_TEXT_WIDE     60 /* a 16-bit character converted to UTF-8 (about 57 fuel) */
++#define JS_POLL_TEXT_CHUNK       4096 /* characters of a JSON text converted per poll */
+ #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
+ #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
+ #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
+@@ -9177,6 +9184,13 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
+     return js_poll_small(ctx, (fuel + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT);
+ }
+ 
++/* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
++   out of line, so the name-list loops that call it keep their code. */
++static no_inline int js_poll_proxy_desc(JSContext *ctx, JSObject *p)
++{
++    return p->class_id == JS_CLASS_PROXY && js_poll_work(ctx, JS_POLL_FUEL_PROXY_DESC);
++}
++
+ /* One libc memmove, memcpy or memset runs at one fuel a byte, so a call over this many bytes is split, with a poll
+    before each piece: a heap-sized call would otherwise run 25M fuel between two reads of the clock, and a piece plus
+    the tick it lands in must stay under the 10M ceiling (a tick is 8M). */
+@@ -10245,6 +10259,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+                                 js_free_prop_enum(ctx, tab_exotic, exotic_count);
+                                 return -1;
+                             }
++                            /* a Proxy's trap call is script and costs about 5k fuel; the other exotics read a flag */
++                            if (unlikely(js_poll_proxy_desc(ctx, p))) {
++                                js_free_prop_enum(ctx, tab_exotic, exotic_count);
++                                return -1;
++                            }
+                             if (res) {
+                                 is_enumerable =
+                                     ((desc_flags & JS_PROP_ENUMERABLE) != 0);
+@@ -42489,6 +42508,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+             res = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, atom);
+             if (res < 0)
+                 goto exception;
++            /* a Proxy's trap call is script and costs about 5k fuel; the other exotics read a flag */
++            if (unlikely(js_poll_proxy_desc(ctx, p)))
++                goto exception;
+             if (!res)
+                 continue;
+             if (!(desc_flags & JS_PROP_ENUMERABLE))
+@@ -42528,6 +42550,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+     /* the array is freed in one stretch when the caller drops it, so it is charged as it is handed back */
+     if (charge_result)
+         js_interrupt_debit_small(ctx, (int64_t)j * JS_POLL_FUEL_NAMES_RESULT / JS_POLL_FUEL_PER_UNIT);
++    /* an entry's pair is an array of its own, freed with the name and value in it */
++    if (charge_result && kind == JS_ITERATOR_KIND_KEY_AND_VALUE)
++        js_interrupt_debit_small(ctx, (int64_t)j * (JS_POLL_FUEL_NAMES_PAIR - JS_POLL_FUEL_NAMES_RESULT) / JS_POLL_FUEL_PER_UNIT);
+     goto done;
+ 
+ exception1:
+@@ -53211,6 +53236,9 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
+     if (js_check_stack_overflow(ctx->rt, 0)) {
+         return JS_ThrowStackOverflow(ctx);
+     }
++    /* each value costs the same wherever it sits in the walk, and nothing is held yet */
++    if (js_poll_work(ctx, JS_POLL_FUEL_REVIVE))
++        return JS_EXCEPTION;
+ 
+     val = JS_GetProperty(ctx, holder, name);
+     if (JS_IsException(val))
+@@ -53302,30 +53330,115 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
+     return JS_EXCEPTION;
+ }
+ 
++/* JS_ToCStringLen of the text, with a poll after every chunk of characters: the conversion is linear in the text
++   (about 16 fuel a character to count the non-ASCII ones, 48 more to copy, 57 for a 16-bit one). It frees what it
++   made when the handler stops it; the caller releases the result with JS_FreeCString. */
++static no_inline const char *js_json_text_to_utf8(JSContext *ctx, size_t *plen, JSValueConst val1)
++{
++    JSValue val;
++    JSString *str, *str_new;
++    int pos, start, end, len, c, c1;
++    uint8_t *q;
++
++    *plen = 0;
++    val = js_force_tostring(ctx, val1);
++    if (JS_IsException(val))
++        return NULL;
++    str = JS_VALUE_GET_STRING(val);
++    len = str->len;
++    if (!str->is_wide_char) {
++        const uint8_t *src = str8(str);
++        int count = 0;
++
++        for (pos = 0; pos < len; pos = end) {
++            end = len - pos > JS_POLL_TEXT_CHUNK ? pos + JS_POLL_TEXT_CHUNK : len;
++            start = pos;
++            for (; pos < end; pos++)
++                count += src[pos] >> 7;
++            if (js_poll_work(ctx, (int64_t)(end - start) * JS_POLL_FUEL_TEXT_SCAN))
++                goto fail_val;
++        }
++        if (count == 0 && str->kind == JS_STRING_KIND_NORMAL) {
++            *plen = len;
++            return (const char *)src;
++        }
++        str_new = js_alloc_string(ctx, len + count, 0);
++        if (!str_new)
++            goto fail_val;
++        q = str8(str_new);
++        for (pos = 0; pos < len; pos = end) {
++            end = len - pos > JS_POLL_TEXT_CHUNK ? pos + JS_POLL_TEXT_CHUNK : len;
++            start = pos;
++            for (; pos < end; pos++) {
++                c = src[pos];
++                if (c < 0x80) {
++                    *q++ = c;
++                } else {
++                    *q++ = (c >> 6) | 0xc0;
++                    *q++ = (c & 0x3f) | 0x80;
++                }
++            }
++            if (js_poll_work(ctx, (int64_t)(end - start) * JS_POLL_FUEL_TEXT_COPY))
++                goto fail_new;
++        }
++    } else {
++        const uint16_t *src = str16(str);
++
++        str_new = js_alloc_string(ctx, len * 3, 0);
++        if (!str_new)
++            goto fail_val;
++        q = str8(str_new);
++        pos = 0;
++        while (pos < len) {
++            end = len - pos > JS_POLL_TEXT_CHUNK ? pos + JS_POLL_TEXT_CHUNK : len;
++            start = pos;
++            while (pos < end) {
++                c = src[pos++];
++                if (c < 0x80) {
++                    *q++ = c;
++                } else {
++                    if (is_hi_surrogate(c) && pos < len) {
++                        c1 = src[pos];
++                        if (is_lo_surrogate(c1)) {
++                            pos++;
++                            c = from_surrogate(c, c1);
++                        }
++                    }
++                    q += utf8_encode(q, c);
++                }
++            }
++            if (js_poll_work(ctx, (int64_t)(pos - start) * JS_POLL_FUEL_TEXT_WIDE))
++                goto fail_new;
++        }
++    }
++    *q = '\0';
++    str_new->len = q - str8(str_new);
++    JS_FreeValue(ctx, val);
++    *plen = str_new->len;
++    return (const char *)str8(str_new);
++ fail_new:
++    JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, str_new));
++ fail_val:
++    JS_FreeValue(ctx, val);
++    return NULL;
++}
++
+ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+ {
+     JSValue obj;
+     const char *str;
+     size_t len;
+-    int64_t text_len = 0;
+ 
+-    /* The UTF-8 conversion below is linear in the text and polls nothing: a long
+-       text is charged before it (its length is known without converting, for a
+-       rope too) and after it, so the conversion lies between two clock reads. */
+-    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING)
+-        text_len = JS_VALUE_GET_STRING(argv[0])->len;
+-    else if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING_ROPE)
+-        text_len = JS_VALUE_GET_STRING_ROPE(argv[0])->len;
+-    if (text_len >= JS_POLL_CONVERT_MIN_UNITS * JS_POLL_CHARS_PER_UNIT &&
+-        js_poll_interrupts_n(ctx, text_len / JS_POLL_CHARS_PER_UNIT))
++    /* A rope is flattened before the conversion below, and that flatten is charged after it has run: a long one is charged
++       first (its length is known without flattening), so the flatten starts just after a clock read. */
++    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING_ROPE &&
++        JS_VALUE_GET_STRING_ROPE(argv[0])->len >= JS_POLL_ROPE_TEXT_UNITS * JS_POLL_CHARS_PER_UNIT &&
++        js_poll_interrupts_n(ctx, JS_VALUE_GET_STRING_ROPE(argv[0])->len / JS_POLL_CHARS_PER_UNIT))
+         return JS_EXCEPTION;
+-    str = JS_ToCStringLen(ctx, &len, argv[0]);
++    str = js_json_text_to_utf8(ctx, &len, argv[0]);
+     if (!str)
+         return JS_EXCEPTION;
+-    if (len >= JS_POLL_CONVERT_MIN_UNITS * JS_POLL_CHARS_PER_UNIT &&
+-        js_poll_interrupts_n(ctx, len / JS_POLL_CHARS_PER_UNIT))
+-        goto fail;
+     if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
+         JSONParseRecord pr_s, *pr = &pr_s, *pr1;
+         JSValue root;
+-- 
+2.56.0
+
