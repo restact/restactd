@@ -764,7 +764,7 @@ fn binding_gate_unavailable() -> GateDecision {
     GateDecision::Reject {
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: "unavailable",
-        detail: "the object store could not be read, so the object's ownership cannot be checked; retry"
+        detail: "the object store could not be read, so the caller's authority over the object cannot be checked; retry"
             .to_string(),
     }
 }

@@ -5851,26 +5851,31 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     });
     // Coupled binding modes need write authority over an existing object to define, replace or remove a
     // verb on it, not only ownership: an owner whose own `$policy.write` leaves her out is refused.
+    let code_mgmt = r.features.contains("code-management");
     r.run("AUTHZ/WRITE-AUTHORITY-OWNER-403", Level::Optional("object-binding"), |c| {
+        let o = format!("wacobj-{}", run_uid());
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        stored(&c.send("PUT", "/v1/wacobj", &aj, Some(br#"{"k":"v"}"#))?)?;
-        status(&c.send("POST", "/v1/modules?verb=wacobj:a&kind=action", &aw, Some(&demo))?, 201)?;
+        stored(&c.send("PUT", &format!("/v1/{o}"), &aj, Some(br#"{"k":"v"}"#))?)?;
+        status(&c.send("POST", &format!("/v1/modules?verb={o}:a&kind=action"), &aw, Some(&demo))?, 201)?;
         // Close the object's write to a role the owner does not hold; the data plane then refuses her too.
-        let close = c.send("PUT", "/v1/wacobj", &aj, Some(br#"{"$policy":{"write":["role:editor"]}}"#))?;
+        let close = c.send("PUT", &format!("/v1/{o}"), &aj, Some(br#"{"$policy":{"write":["role:editor"]}}"#))?;
         if !(200..300).contains(&close.status) {
             return Err(format!("{UNAVAILABLE}the owner could not narrow the object's write policy (got {})", close.status));
         }
-        status(&c.send("PUT", "/v1/wacobj", &aj, Some(br#"{"k":"w"}"#))?, 403)
+        status(&c.send("PUT", &format!("/v1/{o}"), &aj, Some(br#"{"k":"w"}"#))?, 403)
             .map_err(|e| format!("{UNAVAILABLE}the object's write policy does not refuse its owner: {e}"))?;
-        let redeploy = c.send("POST", "/v1/modules?verb=wacobj:a&kind=action", &aw, Some(&demo))?;
+        let redeploy = c.send("POST", &format!("/v1/modules?verb={o}:a&kind=action"), &aw, Some(&demo))?;
         status(&redeploy, 403).and_then(|_| contains(&redeploy.body, "forbidden")).map_err(|e| format!("re-deploying a verb: {e}"))?;
-        status(&c.send("PUT", "/v1/wacobj:a/code", &aw, Some(&demo))?, 403).map_err(|e| format!("replacing the code: {e}"))?;
-        status(&c.send("PUT", "/v1/wacobj:a/policy", &aj, Some(br#"{"execute":["public"]}"#))?, 403).map_err(|e| format!("writing the verb's policy: {e}"))?;
-        status(&c.send("DELETE", "/v1/wacobj:a/code", &[("authorization", ah.as_str())], None)?, 403).map_err(|e| format!("removing the verb: {e}"))?;
-        status(&c.send("POST", "/v1/modules?verb=wacobj:b&kind=action", &aw, Some(&demo))?, 403).map_err(|e| format!("a fresh verb: {e}"))?;
-        status(&c.send("GET", "/v1/wacobj:b/meta", &[("authorization", ah.as_str())], None)?, 404)
+        // The three management legs need `code-management`, as OPT/CODE-02 and ROOT-SCOPE-REPLACE do.
+        if code_mgmt {
+            status(&c.send("PUT", &format!("/v1/{o}:a/code"), &aw, Some(&demo))?, 403).map_err(|e| format!("replacing the code: {e}"))?;
+            status(&c.send("PUT", &format!("/v1/{o}:a/policy"), &aj, Some(br#"{"execute":["public"]}"#))?, 403).map_err(|e| format!("writing the verb's policy: {e}"))?;
+            status(&c.send("DELETE", &format!("/v1/{o}:a/code"), &[("authorization", ah.as_str())], None)?, 403).map_err(|e| format!("removing the verb: {e}"))?;
+        }
+        status(&c.send("POST", &format!("/v1/modules?verb={o}:b&kind=action"), &aw, Some(&demo))?, 403).map_err(|e| format!("a fresh verb: {e}"))?;
+        status(&c.send("GET", &format!("/v1/{o}:b/meta"), &[("authorization", ah.as_str())], None)?, 404)
             .map_err(|e| format!("the refused definition registered nothing: {e}"))
     });
     // ADR-0118 D1: a create of X is refused 409 `ancestor-claim` when an object another principal owns
