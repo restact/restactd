@@ -257,6 +257,36 @@ for ISO in "" "process"; do
     -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}')
   chk "$LABEL: the same create OUTSIDE the prefix is ordinary" "$code" "201"
 
+  # ---- a creating write at the mount may not carry a policy broader than owner-only ----
+  # With or without `value`, over HTTP: 400 invalid-input and the reference is never created. The controls
+  # (an owner-only policy, then no policy) are created, and a broader policy outside the mount is ordinary.
+  i=0
+  for pol in '{"read":["public"],"write":["owner"],"delete":["owner"]}' \
+             '{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}' \
+             '{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}'; do
+    i=$((i+1))
+    for kind in novalue value; do
+      p="ws/1/secrets/bp-$kind-$i"; body="{\"\$policy\":$pol}"
+      [ "$kind" = value ] && body="{\"value\":\"birth-probe\",\"\$policy\":$pol}"
+      resp=$(curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/v1/$p" -H "$JA" -H "Authorization: Bearer $ALICE" -d "$body")
+      has "$LABEL: a broader \$policy on a creating write ($kind, $i) is 400" "$resp" "HTTP:400"
+      has "$LABEL: ... invalid-input ($kind, $i)" "$resp" "invalid-input"
+      code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/$p" -H "Authorization: Bearer $ALICE")
+      chk "$LABEL: ... and creates nothing ($kind, $i)" "$code" "404"
+    done
+  done
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-ctl-owner" -H "$JA" \
+    -H "Authorization: Bearer $ALICE" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}')
+  chk "$LABEL: control: an owner-only policy on a creating write stands" "$code" "201"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "$JA" \
+    -H "Authorization: Bearer $ALICE" -d '{"label":"x"}')
+  chk "$LABEL: control: a create with no policy is admitted" "$code" "201"
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/ws/1/secrets/bp-ctl-none" -H "Authorization: Bearer $BOB")
+  chk "$LABEL: ... and is born owner-only" "$code" "404"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/plain/bp-open" -H "$JA" \
+    -H "Authorization: Bearer $ALICE" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}')
+  chk "$LABEL: control: the same broader policy outside the mount is ordinary" "$code" "201"
+
   # ---- the fixture: a governed connector + a bound, mount-resident secret ---
   curl -s -o /dev/null -X PUT "http://$B/v1/ws/1/secrets/key" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d "{\"value\":\"$MARKER\"}"
@@ -280,7 +310,8 @@ JSON
   # unwritable. A hand-over that is dropped makes both writes succeed on the isolation leg only.
   if [ -f "$JS_RUNNER" ]; then
     curl -s -o /dev/null -X PUT "http://$B/v1/ws/1/vp" -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}'
-    for v in birth:'obj.setAt("ws/1/connectors/evil","k","v")' mount:'obj.setAt("ws/1/secrets/key","value","planted")'; do
+    for v in birth:'obj.setAt("ws/1/connectors/evil","k","v")' mount:'obj.setAt("ws/1/secrets/key","value","planted")' \
+             policy:'obj.setAt("ws/1/secrets/vp-born","$policy","{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]}")'; do
       curl -gs -o /dev/null -X POST "http://$B/v1/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
         -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
     done
@@ -294,6 +325,10 @@ JSON
     has "$LABEL: ... naming the secrets mount" "$resp" "reserved on the secrets mount"
     resp=$(curl -s "http://$B/v1/ws/1/secrets/key" -H "Authorization: Bearer $ALICE")
     hasnt "$LABEL: ... and the planted value is not stored" "$resp" "planted"
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/v1/ws/1/vp:policy" -H "Authorization: Bearer $ALICE")
+    has "$LABEL: a verb's creating write of a \$policy on the mount is refused" "$resp" "HTTP:403"
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/ws/1/secrets/vp-born" -H "Authorization: Bearer $ALICE")
+    chk "$LABEL: ... and the reference is never created" "$code" "404"
   elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
     bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
   else
