@@ -194,12 +194,16 @@ async fn mcpd_read_only_grant_cannot_invoke_an_action_through_the_facet_under_pr
 async fn mcpd_revoked_grant_is_401_at_the_facet() {
     for b in bk() {
         let n = b.name;
-        let Some(w) = in_process(b.store.clone()) else { return };
+        // No verb is deployed, so the world needs no JS runner and never skips.
+        let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let w = mcp_world(b.store.clone(), Arc::new(exec), None);
         let (_alice, at, bob, _bt) = pair();
         let (gid, dt) = w.grant(&at, &bob, true).await;
         let r = mcp(&w, &dt, "list_verbs", json!({})).await;
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] control: a live grant is admitted: {}", r.text);
         w.kill(&at, &gid).await;
+        let http = w.req("GET", "/v1", Some(&dt), None).await;
+        assert_eq!(http.status, StatusCode::UNAUTHORIZED, "[{n}] control: the HTTP plane refuses the revoked grant: {}", http.text);
         let r = mcp(&w, &dt, "list_verbs", json!({})).await;
         // The facet authenticates inside the tool call, so the `401` is a tool error, as for any
         // refused bearer at the facet; the HTTP status stays `200`.
@@ -207,5 +211,12 @@ async fn mcpd_revoked_grant_is_401_at_the_facet() {
         assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] a revoked grant: {}", r.text);
         assert_eq!(r.json["result"]["structuredContent"]["restact_code"], json!("unauthorized"), "[{n}] a revoked grant: {}", r.text);
         assert_eq!(r.json["result"]["structuredContent"]["status"], json!(401), "[{n}] a revoked grant: {}", r.text);
+        for k in ["type", "title", "status", "detail"] {
+            assert_eq!(
+                r.json["result"]["structuredContent"][k], http.json[k],
+                "[{n}] the facet's refusal of a revoked grant is the HTTP problem ({k}): facet {}, http {}",
+                r.json["result"]["structuredContent"], http.json
+            );
+        }
     }
 }

@@ -9875,7 +9875,7 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 status(&deploy_kind(c, ah, &act, "action", "&exec=public", writer.as_bytes())?, 201)?;
                 status(&deploy_kind(c, ah, &func, "function", "&exec=public", PLAIN_SRC_RO)?, 201)?;
                 // An action only bob may run: alice's delegated token fails policy, but the refusal comes first.
-                status(&deploy_kind(c, bh, &private, "action", "", PLAIN_SRC_RO)?, 201)?;
+                status(&deploy_kind(c, bh, &private, "action", "&exec=owner", PLAIN_SRC_RO)?, 201)?;
                 let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
                 let h = [("authorization", dt.as_str())];
 
@@ -9890,7 +9890,7 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 let listed = any(c).send("GET", &format!("/v1?prefix={prefix}/"), &h, None)?;
                 status(&listed, 200)?;
                 let v = mcp_tool_result(&mcp_tool_call(c, &dt, "list_objects", serde_json::json!({"prefix": format!("{prefix}/")}))?)?;
-                if mcp_is_error(&v) || !v.to_string().contains(&obj) || !listed.body.contains(&obj) {
+                if mcp_is_error(&v) || !listed.body.contains(&obj) || v["structuredContent"]["objects"] != json_of(&listed)["objects"] {
                     return Err(format!("list_objects must list what GET /v1?prefix= lists ({obj}); facet {v}, http {}", truncate(&listed.body)));
                 }
                 let disc = any(c).send("GET", "/.well-known/restact", &h, None)?;
@@ -9918,6 +9918,12 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                     is_delegation_bound(&post)?;
                     let v = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": route}))?)?;
                     mcp_matches_problem(&v, &post, route)?;
+                }
+                // Control: the private action is refused by policy for the subject's own bearer, so the
+                // delegation-bound above is the ordering and not the policy.
+                let own_priv = mcp_tool_result(&mcp_tool_call(c, ah, "invoke_verb", serde_json::json!({"route": private}))?)?;
+                if !mcp_is_error(&own_priv) || own_priv["structuredContent"]["restact_code"] != serde_json::json!("forbidden") {
+                    return Err(format!("control: the subject's own call to {private} must be forbidden by policy: {own_priv}"));
                 }
                 let after = any(c).send("GET", &format!("/v1/{obj}"), &[("authorization", ah)], None)?;
                 if json_of(&after).get("k").is_some() {
@@ -10065,7 +10071,7 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
             Ok(())
         });
     } else {
-        r.skip("AUTHZ/MCP-SUBTOKEN-REFUSED", "needs mcp-facet and path-scoped-tokens");
+        r.absent("AUTHZ/MCP-SUBTOKEN-REFUSED", if has_mcp { "path-scoped-tokens" } else { "mcp-facet" });
     }
 }
 

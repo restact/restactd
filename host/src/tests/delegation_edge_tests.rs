@@ -58,8 +58,8 @@ struct Cfg {
 
 /// A native function `probe:peek` (reports whether it was handed an
 /// `Authorization` header) and a native action `probe:poke`, both public
-/// (execute), registered on every state so verb arms have something to reach
-/// without wasm fixtures.
+/// (execute), plus the owner-only action `carols:poke`: registered on every state so
+/// verb arms have something to reach without wasm fixtures.
 fn native_probes(exec: &WasmtimeExecutor) {
     let peek: NativeHandler = Arc::new(|ctx| {
         Ok(json!({"auth": ctx.header("authorization").is_some()}).to_string().into_bytes())
@@ -71,14 +71,14 @@ fn native_probes(exec: &WasmtimeExecutor) {
     let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
     spec.produces = Some("application/json".into());
     exec.register_native_verb("probe:poke", spec, poke);
-    // Header reporters on the other paths a request reaches a native verb by: an
-    // action on the verb arm, and the accessor `:get` (function) / `:update`
-    // (action) of the bare object `acc`.
     // An action only its owner may run, for the refusal-ordering cases.
     let theirs: NativeHandler = Arc::new(|_ctx| Ok(json!({"poked": "carol"}).to_string().into_bytes()));
     let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::owner_only("carol"));
     spec.produces = Some("application/json".into());
     exec.register_native_verb("carols:poke", spec, theirs);
+    // Header reporters on the other paths a request reaches a native verb by: an
+    // action on the verb arm, and the accessor `:get` (function) / `:update`
+    // (action) of the bare object `acc`.
     for (route, kind) in [
         ("probe:peekact", VerbKind::Action),
         ("acc:get", VerbKind::Function),
@@ -900,13 +900,27 @@ async fn mcp_facet_read_only_token_reads_as_http_does() {
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] get_object: {}", r.text);
         assert_eq!(structured(&r), &http.json, "[{n}] get_object answers what GET answers");
 
+        let http = call(&st, "GET", "/v1", Some(&dt), None).await;
+        assert_eq!(http.status, StatusCode::OK, "[{n}] control: the HTTP listing: {}", http.text);
         let r = mcp_tool(&st, &dt, "list_objects", json!({})).await;
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] list_objects: {}", r.text);
-        assert!(r.text.contains(&obj), "[{n}] list_objects lists the subject's object {obj}: {}", r.text);
+        assert!(r.text.contains(&obj), "[{n}] non-vacuity: the listing names the subject's object {obj}: {}", r.text);
+        assert_eq!(structured(&r), &http.json, "[{n}] list_objects answers the page GET /v1 answers");
 
-        let r = mcp_tool(&st, &dt, "invoke_verb", json!({"route": "probe:peek"})).await;
-        assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] a function runs as a GET: {}", r.text);
-        assert!(structured(&r).get("auth").is_some(), "[{n}] the function's own answer: {}", r.text);
+        // The delegated credential is never handed to a native verb, as on the HTTP plane; the
+        // subject's own bearer through the facet is (so the probe can tell the two apart).
+        let (_gw, wt) = deleg(&st, &at, &bob, wr()).await;
+        for (who, tok, route) in [
+            ("read-only", &dt, "probe:peek"),
+            ("write", &wt, "probe:peek"),
+            ("write", &wt, "probe:peekact"),
+        ] {
+            let r = mcp_tool(&st, tok, "invoke_verb", json!({"route": route})).await;
+            assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] {who} grant, {route}: {}", r.text);
+            assert_eq!(structured(&r)["auth"], json!(false), "[{n}] the facet withholds the delegated Authorization header from {route} ({who} grant): {}", r.text);
+        }
+        let r = mcp_tool(&st, &at, "invoke_verb", json!({"route": "probe:peek"})).await;
+        assert_eq!(structured(&r)["auth"], json!(true), "[{n}] control: the subject's own bearer reaches the native verb: {}", r.text);
     }
 }
 
