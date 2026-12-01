@@ -221,10 +221,8 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     let mut after_trip: u32 = 0;
     let mut after_overflow: u32 = 0;
     rt.set_interrupt_handler(Some(Box::new(move || {
-        // Read the monotonic clock and discard it on every call, the overflow branch included, so a host with
-        // no fuel or epochs can end a runaway script by trapping in its clock import at its deadline. On the
-        // costliest simple loop measured the handler runs about every 7.8M fuel (under a millisecond), and the
-        // read costs well under 1%.
+        // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
+        // script by trapping in the import (ADR-0182, the clock-trap contract).
         core::hint::black_box(std::time::Instant::now());
         // After an overflow the engine polls at every call and backward branch, and this stops the script
         // before a tick is counted: the overflow is not a trip, so a swallow on a host with a small
