@@ -1131,7 +1131,7 @@ mod tests {
         for m in [ObjectBinding::Implicit, ObjectBinding::Strict] {
             assert_eq!(ObjectBinding::from_env_str(Some(m.as_str())), m);
         }
-        // Only the two coupled modes gate deploy / cascade DELETE.
+        // Only `strict` gates deploy / cascade DELETE.
         assert!(!ObjectBinding::Implicit.is_coupled());
         assert!(ObjectBinding::Strict.is_coupled());
     }

@@ -378,7 +378,7 @@ fn a_leading_wildcard_root_deploy_is_refused_to_a_non_operator() {
                 if mode == "implicit" {
                     assert_eq!(s, 403, "[{tag}] wildcard root deploy by a non-operator: {s} {body}");
                 } else {
-                    // The coupled modes refuse a wildcard-rooted verb outright today (409);
+                    // `strict` refuses a wildcard-rooted verb outright today (409);
                     // that stricter answer is kept, and 403 is equally acceptable.
                     assert!(s == 403 || s == 409, "[{tag}] wildcard root deploy by a non-operator: {s} {body}");
                 }

@@ -3945,7 +3945,7 @@ impl ExecCtx {
             Ok(Some(mark)) => crate::replay_floor::stamp(fresh, &mark),
             Ok(None) => {}
             Err(e) => {
-                emit_fault_record((format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)), e));
+                emit_fault_record(format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)));
                 return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
             }
         }
@@ -4011,10 +4011,7 @@ impl ExecCtx {
     /// errs: a `503`-class store fault with fixed text (no path or record content),
     /// plus one content-free `warn` carrying the escaped path.
     fn anchor_walk_refusal(&self, object_path: &str, e: &AnchorWalkError) -> InvokeError {
-        emit_fault_record((
-            format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
-            e.to_string(),
-        ));
+        emit_fault_record(format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)));
         InvokeError::Unavailable("the governing policy could not be resolved".to_string())
     }
 
@@ -4063,10 +4060,7 @@ impl ExecCtx {
             Err(e) => {
                 // A malformed ancestor record denies and a store fault errs; neither ever
                 // resolves to the public default (restact#205).
-                emit_fault_record((
-                    format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
-                    e.to_string(),
-                ));
+                emit_fault_record(format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)));
                 match e {
                     AnchorWalkError::Store(_) => Err(e),
                     AnchorWalkError::Malformed(_) => Ok(EffectivePolicy::unresolvable(own_attrs)),
@@ -4796,19 +4790,19 @@ fn ancestor_memo_misses() -> usize {
 }
 
 /// Log a rendered fault record on the guest-path target.
-fn emit_fault_record(rec: (String, String)) {
-    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, rec);
+fn emit_fault_record(line: String) {
+    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, line);
 }
 
 /// [`emit_fault_record`] on an explicit target. A record that can carry a caller- or guest-chosen
 /// path stays on `TARGET_GUEST_WASM` (never exported); only a key built from the deployed def path
 /// may ride `TARGET_WASM`.
-fn emit_fault_record_on(target: &'static str, rec: (String, String)) {
+fn emit_fault_record_on(target: &'static str, line: String) {
     // `tracing` wants a literal target, so route the two known ones.
     if target == crate::telemetry::facade::TARGET_WASM {
-        tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{}", rec.0);
+        tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{line}");
     } else {
-        tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{}", rec.0);
+        tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{line}");
     }
 }
 
@@ -4830,10 +4824,7 @@ fn store_fault_on(target: &'static str, path: &str, op: &str, e: &std::io::Error
     if let Some(r) = crate::store::object_quota_refusal(e) {
         return InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r));
     }
-    emit_fault_record_on(
-        target,
-        (format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)), e.to_string()),
-    );
+    emit_fault_record_on(target, format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)));
     store_fault_answer(op, e)
 }
 
@@ -4879,13 +4870,10 @@ pub(crate) fn blob_integrity_fault(path: &str, sha: &str, cause: Option<&std::io
         Some(e) => e.to_string(),
         None => "the store holds no such blob".to_string(),
     };
-    emit_fault_record((
-        format!(
-            "binary object '{}' references blob {} that cannot be served: {why}",
-            crate::egress::escape_field(path),
-            crate::egress::escape_field(sha)
-        ),
-        why,
+    emit_fault_record(format!(
+        "binary object '{}' references blob {} that cannot be served: {why}",
+        crate::egress::escape_field(path),
+        crate::egress::escape_field(sha)
     ));
     InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string())
 }
@@ -11438,7 +11426,6 @@ mod tests {
         assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
         assert_eq!(anchor_walk_records(&text, "ws/new1"), 1, "log was:\n{text}");
     }
-
 
     // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 amendment, inherited
     // values are gated at the holding ancestor, never at the inheriting object. ----

@@ -1,5 +1,5 @@
-//! Under a coupled object-binding mode a verb definition on an existing object needs write
-//! authority over that object, not only ownership of it (Objects draft, coupled modes): the
+//! Under `strict` object binding a verb definition on an existing object needs write
+//! authority over that object, not only ownership of it (Objects draft, strict binding): the
 //! object's own effective `$policy.write` governs, for every way a verb is defined, replaced or
 //! removed. Ownership and write authority part when the owner's own `$policy` leaves the owner out
 //! of `write`, which the data plane honours (the owner cannot PUT the object either).

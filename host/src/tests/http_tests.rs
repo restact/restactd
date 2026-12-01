@@ -27854,14 +27854,12 @@ overlap_tests! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coupled_delete_removes_a_definition_whose_write_completed_first() {
     let binding = crate::policy::ObjectBinding::Strict;
-    {
-        for w in ALL_PROP_WRITES {
-            let Some(fx) = anchor_fx(binding, false).await else { return };
-            let ctx = format!("{binding:?} write={w:?}");
-            assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
-            assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
-            assert_no_definition(&fx, &ctx).await;
-        }
+    for w in ALL_PROP_WRITES {
+        let Some(fx) = anchor_fx(binding, false).await else { return };
+        let ctx = format!("write={w:?}");
+        assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
+        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+        assert_no_definition(&fx, &ctx).await;
     }
 }
 
@@ -27869,12 +27867,10 @@ async fn coupled_delete_removes_a_definition_whose_write_completed_first() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coupled_delete_removes_a_pattern_definition_anchored_at_the_object() {
     let binding = crate::policy::ObjectBinding::Strict;
-    {
-        let Some(fx) = anchor_fx(binding, true).await else { return };
-        let ctx = format!("{binding:?} pattern");
-        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
-        assert_no_definition(&fx, &ctx).await;
-    }
+    let Some(fx) = anchor_fx(binding, true).await else { return };
+    let ctx = "pattern";
+    assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+    assert_no_definition(&fx, ctx).await;
 }
 
 // =========================================================================
@@ -28085,23 +28081,21 @@ async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not
     assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
 }
 
-/// In the coupled binding modes, deleting a secrets-mount object removes every verb definition
+/// Under `strict` binding, deleting a secrets-mount object removes every verb definition
 /// anchored at it, as the ordinary data-plane DELETE does.
 #[tokio::test]
-async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_in_coupled_modes() {
+async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_under_strict() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let binding = crate::policy::ObjectBinding::Strict;
-    {
-        let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
-        let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
-        assert_eq!(s, StatusCode::CREATED, "{binding:?}: deploy a verb anchored at the slot: {b}");
-        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "{binding:?}: the definition exists");
-        assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "{binding:?}: DELETE the slot");
-        let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{binding:?}: the definition must not outlive the slot: {b}");
-        let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "{binding:?}: discovery still lists the definition");
-    }
+    let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
+    let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy a verb anchored at the slot: {b}");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "the definition exists");
+    assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "DELETE the slot");
+    let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the definition must not outlive the slot: {b}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "discovery still lists the definition");
 }
 
 /// A coordinator whose locks cannot be taken, with an internal-looking error text.

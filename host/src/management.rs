@@ -503,10 +503,10 @@ pub(crate) enum GateDecision {
     Proceed,
     /// Refused; the caller renders these as an RFC 9457 problem.
     Reject { status: StatusCode, code: &'static str, detail: String },
-    /// The object exists, the caller neither owns nor may read it: the answer is the one
-    /// the same request gets for an absent object (the inner decision). The span still
-    /// records the true reason (`policy`); the caller renders the inner decision.
-    Hidden(Box<GateDecision>),
+    /// The object exists, the caller neither owns nor may read it: the refusal is the one
+    /// the same request gets for an absent object. The span still records the true reason
+    /// (`policy`); the caller renders the refusal like a `Reject`.
+    Hidden { status: StatusCode, code: &'static str, detail: String },
 }
 
 /// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
@@ -711,12 +711,12 @@ pub(crate) fn object_binding_gate(
     // denial like any other `policy` reason).
     let span = crate::telemetry::facade::policy_span();
     let _entered = span.enter();
-    let decision = object_binding_gate_decide(binding, exec, principal, route, enforce_ancestor_ownership);
+    let decision = object_binding_gate_decide(exec, principal, route, enforce_ancestor_ownership);
     match &decision {
         GateDecision::Proceed => {
             crate::telemetry::facade::record_policy_allow(&span);
         }
-        GateDecision::Hidden(_) => {
+        GateDecision::Hidden { .. } => {
             crate::telemetry::facade::record_policy_deny(
                 &span,
                 crate::telemetry::facade::PolicyDenyReason::Policy,
@@ -738,19 +738,16 @@ pub(crate) fn object_binding_gate(
     decision
 }
 
-/// What a coupled mode answers for a verb on an absent object.
-fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) -> GateDecision {
-    match binding {
-        crate::policy::ObjectBinding::Strict => GateDecision::Reject {
-            status: StatusCode::CONFLICT,
-            code: "object-binding",
-            detail: format!(
-                "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
-                 deploying a verb on it (strict object-binding)"
-            ),
-        },
-        crate::policy::ObjectBinding::Implicit => GateDecision::Proceed,
-    }
+/// What `strict` answers for a verb on an absent object.
+fn absent_object_refusal(obj: &str) -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::CONFLICT,
+        "object-binding",
+        format!(
+            "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
+             deploying a verb on it (strict object-binding)"
+        ),
+    )
 }
 
 /// The gate's answer to a store fault: 503, with a fixed message (the store error is in the log).
@@ -764,7 +761,6 @@ fn binding_gate_unavailable() -> GateDecision {
 }
 
 fn object_binding_gate_decide(
-    binding: crate::policy::ObjectBinding,
     exec: &dyn crate::executors::Executor,
     principal: &Principal,
     route: &str,
@@ -788,7 +784,7 @@ fn object_binding_gate_decide(
     // so one read answers both existence and ownership. The 403 does NOT name the
     // owner (avoid an owner/existence oracle under auth — SEC-4).
     //
-    // A store fault reading the record is neither: it refuses 503 in every coupled mode, for the
+    // A store fault reading the record is neither: it refuses 503 under `strict`, for the
     // owner and the rollback exemption alike, and never reaches the create (restact#1082).
     let owner = match exec.object_owner(&obj) {
         Ok(o) => o,
@@ -814,14 +810,20 @@ fn object_binding_gate_decide(
         // would answer an object that exists as an absent one.
         Some(_) => match exec.object_directly_readable_checked(&obj, principal) {
             Err(_) => binding_gate_unavailable(),
-            Ok(false) => GateDecision::Hidden(Box::new(absent_object_decision(binding, obj))),
+            Ok(false) => {
+                let (status, code, detail) = absent_object_refusal(&obj);
+                GateDecision::Hidden { status, code, detail }
+            }
             Ok(true) => GateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
                 detail: format!("may not define or modify a verb on object '{obj}'"),
             },
         },
-        None => absent_object_decision(binding, obj),
+        None => {
+            let (status, code, detail) = absent_object_refusal(&obj);
+            GateDecision::Reject { status, code, detail }
+        }
     }
 }
 
@@ -1658,23 +1660,11 @@ async fn upload_module_inner(
             }
         }
         match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
-            GateDecision::Reject { status, code, detail } => {
+            // A hidden object answers as an absent one: the refusal the same request gets for it.
+            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
                 return Err(GateOrDeploy::Gate { status, code, detail })
             }
             GateDecision::Proceed => {}
-            // A hidden object answers as an absent one: the decision the same request gets for it.
-            GateDecision::Hidden(inner) => match *inner {
-                GateDecision::Reject { status, code, detail } => {
-                    return Err(GateOrDeploy::Gate { status, code, detail })
-                }
-                _ => {
-                    return Err(GateOrDeploy::Gate {
-                        status: StatusCode::NOT_FOUND,
-                        code: "not-found",
-                        detail: format!("no object data at /v1/{}", crate::wasm_exec::split_route(&verb).0),
-                    })
-                }
-            },
         }
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
@@ -2396,11 +2386,9 @@ fn property_op_locked(
             route,
             enforce_ancestor_ownership,
         ) {
-            GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
-            GateDecision::Hidden(inner) => match *inner {
-                GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
-                GateDecision::Proceed | GateDecision::Hidden(_) => {}
-            },
+            GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
+                return problem(status, code, detail, route)
+            }
             GateDecision::Proceed => {}
         }
     }

@@ -60,7 +60,7 @@ fn languages(doc: &serde_json::Value) -> Vec<String> {
 // ---- restact#388: object-binding is advertised only under a coupled mode -------------------
 
 #[test]
-fn object_binding_token_is_absent_under_implicit_and_present_under_coupled_modes() {
+fn object_binding_token_is_absent_under_implicit_and_present_under_strict() {
     for (mode, want_token) in [("implicit", false), ("strict", true)] {
         let host = HostProc::start(&[("RESTACT_OBJECT_BINDING", mode)]);
         let doc = discovery(&host);

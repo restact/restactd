@@ -237,7 +237,7 @@ cascade_manage_gate() {
 
 # store_fault_gate <mode> <label> [extra KEY=VAL env...] — restact#1082. A store READ error on the
 # object a verb binds to is neither "absent" nor "owned by someone else": the deploy is refused 503
-# for the owner and a stranger alike, in both coupled modes, and registers and creates nothing.
+# for the owner and a stranger alike, under strict, and registers and creates nothing.
 # The suite cannot inject a fault into a live host's code, so it makes a real one: the object's
 # state file on the durable store is damaged (it no longer parses), which is exactly the read
 # error a failing PostgreSQL connection would give. The file is put back afterwards to prove the

@@ -453,7 +453,7 @@ fn set_at_caught(target: &str) -> String {
 
 /// A bound `object.set` that would create the bound object, and a foreign `set-at`, refuse AT THE
 /// CALL: uncaught, the caller sees `409 ancestor-claim`; caught, the verb sees the code. Both
-/// consistency levels, every coupled mode and inheritance alone.
+/// consistency levels, `strict` binding and inheritance alone.
 #[tokio::test]
 async fn a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call() {
     let Some(runner) = have_runner() else { return };
@@ -799,7 +799,7 @@ async fn the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded
     }
 }
 
-// ---- definitions (coupled modes only) -------------------------------------------------------
+// ---- definitions (strict binding only) -------------------------------------------------------
 
 #[tokio::test]
 async fn a_foreign_orphan_definition_below_the_object_refuses_its_creation() {

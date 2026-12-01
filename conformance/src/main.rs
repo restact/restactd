@@ -3337,11 +3337,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     {
         let mode = binding_mode.clone();
         r.run("OPT/OBJBIND-TOKEN", Must, move |_c| {
-            let coupled = mode == "strict";
-            match (coupled, binding_token) {
-                (true, false) => Err(format!("objectBinding '{mode}' is coupled but the object-binding token is not advertised")),
-                (false, true) => Err(format!("the object-binding token is advertised under objectBinding '{mode}'")),
-                _ => Ok(()),
+            match (mode.as_str(), binding_token) {
+                ("strict", true) | ("implicit", false) => Ok(()),
+                ("strict", false) => Err("objectBinding 'strict' is coupled but the object-binding token is not advertised".to_string()),
+                ("implicit", true) => Err("the object-binding token is advertised under objectBinding 'implicit'".to_string()),
+                (other, _) => Err(format!("objectBinding '{other}' is not a binding mode (implicit or strict)")),
             }
         });
     }
@@ -5856,7 +5856,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             });
         }
     }
-    // Coupled binding modes: a stranger may not define a verb on an object another principal owns,
+    // Strict binding: a stranger may not define a verb on an object another principal owns,
     // and the object DELETE cascade is fail-closed.
     r.run("AUTHZ/FRESHKEY-OTHER-403", Level::Optional("object-binding"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -5878,7 +5878,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // A wildcard verb under a root bob does not own.
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:b&kind=action", &bw, Some(&demo))?, 403)
     });
-    // Coupled binding modes need write authority over an existing object to define, replace or remove a
+    // Strict binding needs write authority over an existing object to define, replace or remove a
     // verb on it, not only ownership: an owner whose own `$policy.write` leaves her out is refused.
     r.run("AUTHZ/WRITE-AUTHORITY-OWNER-403", Level::Optional("object-binding"), |c| {
         let o = format!("wacobj-{}", run_uid());
