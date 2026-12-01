@@ -46,6 +46,24 @@ wall-clock bound for them.
 - restactd keeps running a deployed JS verb on the runner it was deployed with (ADR-0172 D5), so it needs no
   action; redeploying a verb moves it to the new runner.
 
+### The clock-trap contract
+
+A host with no fuel or epochs ends a call by making `wasi:clocks/monotonic-clock.now` trap at its deadline, so what
+the runner does around that import is part of its interface.
+
+- Every interrupt-handler call reads `monotonic-clock.now`, the one that follows a stack overflow included.
+- A trap in that import ends the instance wherever the read happens: in script callbacks a builtin makes, in
+  `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, after a swallowed tick-cap trip, after the heap cap
+  refused an allocation, and after a stack overflow.
+- Script cannot catch it, run on after it, or call back into the instance.
+- An embedder whose import suspends (JSPI) and then throws gets the same end.
+- The instance must not be reused after a trap. QuickJS has been interrupted mid-operation, so its state is not
+  one a later call can rely on.
+- The largest fuel between two reads, per class of work, is in the table below, regenerated for each build with
+  `make js-gap-figures`.
+
+`host/tests/js_runner_clock_trap.rs` pins each of the places above, and `host/tests/js_runner_clock_poll.rs` pins the reads.
+
 ### Largest gaps between clock reads
 
 An embedder that polls its deadline every K interrupt ticks needs the most fuel the runner can spend between two
@@ -53,7 +71,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `d31de8cdb02da18b9ea951bc983fb65081c5f62e634a3bc8f6d1847f6bca3b45`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch.
+Runner sha256 `44d32e414eb5f1d5461e97659e05e8544a033aed39f342bc8b764cf9de8475e8`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|

@@ -173,6 +173,27 @@ approved it on 2026-11-24 (see Approval).
 - **Both allowlists are enforced, each on its own series.** `--check` holds the C series to the C allowlist and the
   crate series to `build.rs`, judging each series' own change set, never the combined result, and `--write` applies both.
 
+## Amendment, 2026-12-01: the clock-trap contract and the read after a stack overflow
+
+The interrupt handler's stack-overflow branch returned before the clock read, so a script that had overflowed the
+stack and then swallowed the abort ran on without a read, and a clock trap meant to end it was never reached
+(restactd#1843). The handler now reads `wasi:clocks/monotonic-clock.now` on every call, before the overflow check.
+The overflow behaviour is unchanged: no tick is counted, the call ends `memory-limit`, and the overflow backstop
+is the same.
+
+The runner's README states the contract a fuel-less embedder relies on:
+
+- every handler call reads the clock;
+- a trap in the import ends the instance wherever the read happens (script callbacks, `Error.prepareStackTrace`,
+  after a tick-cap trip, after a heap-cap refusal, after a stack overflow), and script cannot catch it;
+- an embedder whose import suspends (JSPI) and then throws gets the same end;
+- the instance is not reused after a trap;
+- the largest fuel between reads, per class, is a table regenerated per build by `make js-gap-figures`.
+
+`host/tests/js_runner_clock_trap.rs` pins the contract and `js_runner_gap_figures.rs` measures the table. The change
+alters the runner's sha256, which the first consequence below already covers: it reaches embedders through the next
+release's runners tarball.
+
 ## Approval
 
 Approved 2026-11-14 by Nathan Byrd, before task B:
