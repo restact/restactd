@@ -76,7 +76,7 @@ serde = { version = "1", features = ["derive"] }
 ryu = "1"
 serde_json = "1"
 # YAML `RESTACT_OPENAPI_SPEC` (ADR-0055); pure Rust, unlike serde_yaml (`unsafe-libyaml`, RUSTSEC-2024-0449).
-serde-saphyr = { version = "~2.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "~2.2", default-features = false, features = ["deserialize"] }
 
 # ADR-0100: no `tracing-log`, or `ureq`'s debug request logs (secret headers) would reach stderr; keep it off.
 tracing = "0.1"
@@ -163,7 +163,7 @@ rustix = { version = "1", features = ["event", "fs", "process"] }
 
 # Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "=0.4.7"
+landlock = "=0.4.8"
 # The worker's socket() filter, built as data and installed with seccomp(2); no serde, no JSON policy parsing.
 seccompiler = { version = "=0.5.0", default-features = false }
 # Syscall numbers and socket constants for that filter; already in the tree through seccompiler.
