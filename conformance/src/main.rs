@@ -6374,9 +6374,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // token. An ordinary verb under the same grant is the control.
     // The case drives `PUT :verb/code` (code-management) and rollback (verb-history)
     // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
-    if client::coupled() {
-        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "written for objectBinding implicit; a coupled mode gates bob on the object first, so a 403 on the hook's code does not show the owner-only rule");
-    } else if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
+    // Under a coupled binding mode the object gate refuses bob's PUT :verb/code and redeploy on either verb before the
+    // hook rule is reached. Rollback is exempt from that gate, so bob's hook rollback (403) against his control
+    // rollback (204) is what tells the owner-only rule from the gate.
+    if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
     r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", Level::Optional("lifecycle-hooks"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let wc = fixture("RESTACT_FIX_WC")?;
@@ -6413,7 +6414,18 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_a, Some(&wc))?, 204)?;
         // Control: the same grant on a plain verb still reaches its code.
         status(&c.send("POST", "/v1/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?, 204)?;
-        status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
+        if client::coupled() {
+            // The object gate, not the verb's grant, refuses a non-owner's replacement.
+            let ctl_etag = c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET control code")?;
+            status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 403)?;
+            let ctl_after = c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET control code")?;
+            if ctl_after != ctl_etag {
+                return Err(format!("a refused replacement changed the control's code ({ctl_etag} -> {ctl_after})"));
+            }
+            Ok(())
+        } else {
+            status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
+        }
     });
     } else {
         r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "needs lifecycle-hooks, verb-history and code-management");
@@ -8959,12 +8971,12 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 
     // ROLLBACK-RESTAMP needs verb-history, and the groups principal as the grant subject.
     match (&groups, r.features.contains("verb-history")) {
-        _ if client::coupled() => r.skip(
-            "AUTHZ/DELEG-ROLLBACK-RESTAMP", "written for objectBinding implicit; a coupled mode gates the groups principal on alice's object before the verb's own write grant",
-        ),
         (Some(g), true) => {
             let gh = g.clone();
             r.run("AUTHZ/DELEG-ROLLBACK-RESTAMP", opt, move |c| {
+                // Under a coupled mode the object gate refuses a delegate acting for a principal who does not own
+                // the verb's object, so the groups principal owns the anchor and the verb and bob is its delegate.
+                let ah = if client::coupled() { gh.as_str() } else { ah };
                 let reap = Reap::new();
                 let res = (|| {
                     let ver = |label: &str| format!(r#"function invoke(i){{ return "{label}"; }}"#);
@@ -9013,17 +9025,26 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                             truncate(&hist.body)
                         ));
                     }
-                    grants_status(
-                        &grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(&gh), None)?,
-                        204,
-                    )?;
-                    wait();
+                    let coupled = client::coupled();
+                    let drop_grant = || -> Result<(), String> {
+                        grants_status(
+                            &grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(&gh), None)?,
+                            204,
+                        )?;
+                        wait();
+                        Ok(())
+                    };
+                    if !coupled {
+                        drop_grant()?;
+                    }
                     let mut rb = serde_json::json!({"sha256": e["sha256"]});
                     if let Some(s) = e.get("sourceSha256") {
                         rb["sourceSha256"] = s.clone();
                         rb["sourceMediaType"] = e["sourceMediaType"].clone();
                     }
-                    let hj = [("authorization", ah), ("content-type", "application/json")];
+                    // The owner is the grant's subject here, so her own rollback is her "keep this" and re-stamps nothing
+                    // (ADR-0109 D6 c); the stamp is measured on the delegate's rollback while the grant lives.
+                    let hj = [("authorization", if coupled { dt.as_str() } else { ah }), ("content-type", "application/json")];
                     status(
                         &c.anonymous().send(
                             "POST",
@@ -9033,6 +9054,9 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                         )?,
                         204,
                     )?;
+                    if coupled {
+                        drop_grant()?;
+                    }
                     let meta = c.anonymous().send(
                         "GET",
                         "/v1/dgrr:act/meta",
