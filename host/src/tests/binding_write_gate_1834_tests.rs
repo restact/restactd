@@ -292,3 +292,36 @@ async fn the_gate_refuses_an_owner_left_out_of_write_but_rollback_stays_exempt()
         );
     }
 }
+
+/// The object's write decision is the EFFECTIVE one (policy inheritance): an owner whose own object
+/// carries no `$policy`, under an anchor that leaves her out of `write`, is refused like the data plane.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gate_refuses_an_owner_the_governing_anchor_leaves_out_of_write() {
+    use crate::management::{object_binding_gate, GateDecision};
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    let carol = Principal { subject: Some("carol".to_string()), ..Default::default() };
+    let alice = Principal { subject: Some("alice".to_string()), ..Default::default() };
+    let mut anchor = crate::store::Attrs::new();
+    anchor.insert(
+        "$policy".to_string(),
+        json!(r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#),
+    );
+    // The child exists first; the anchor is then put over it, as an operator narrowing a subtree would.
+    exec.object_put("ws/p1", &alice, Default::default(), None).expect("child");
+    exec.object_put("ws", &carol, anchor, None).expect("anchor");
+    for mode in MODES {
+        match object_binding_gate(mode, &exec, &alice, "ws/p1:v", true) {
+            GateDecision::Reject { status, code, detail } => {
+                assert_eq!((status, code), (StatusCode::FORBIDDEN, "forbidden"), "{mode:?}");
+                assert!(!detail.contains("carol"), "{mode:?}: the refusal names the anchor's owner: {detail}");
+            }
+            other => panic!("{mode:?}: an owner the governing anchor leaves out of write passed the gate: {other:?}"),
+        }
+        assert!(
+            matches!(object_binding_gate(mode, &exec, &alice, "ws/p1:v", false), GateDecision::Proceed),
+            "{mode:?}: rollback keeps its exemption"
+        );
+    }
+}
