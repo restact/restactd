@@ -167,7 +167,7 @@ the route patterns first, so an upload at a more specific pattern outranks a nat
 one, and a native at a more specific pattern outranks an upload at a less specific one. This lets a
 platform ship a built-in such as `timeline:rank` that each user can replace on their own object.
 
-Who may upload follows the usual deploy rules: the object's owner under a coupled binding mode. At the
+Who may upload follows the usual deploy rules: under a coupled binding mode, the object's owner, who must also be allowed to write it. At the
 native's exact key the native's own write policy also applies. A native registered with
 `Policy::default_for("anonymous")`, as the examples are, admits no named user there on an authenticated
 host.

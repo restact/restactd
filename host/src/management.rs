@@ -660,8 +660,10 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// define, replace, or remove a verb on the specific object in the path. In a
 /// coupled mode the object owns its verbs, so the verb's deepest concrete-ancestor
 /// object must exist (`strict`: refuse; `auto-create`: caller materializes it on
-/// success), and when it already exists the caller must OWN it. This keeps every
-/// verb on an object within that object's owner's authority, so it cannot be
+/// success), and when it already exists the caller must OWN it AND be allowed to
+/// write it (the object's effective `$policy.write`, never a path-confined
+/// credential), as a data-plane write would decide. This keeps every verb on an
+/// object within the authority of an owner who may still write it, so it cannot be
 /// bypassed through a verb-property update.
 ///
 /// A TRULY unbound (service-root) verb (`:verb`, empty object path) binds to root,
@@ -670,12 +672,13 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// `{id}/x:verb`) binds to *every* entity and owns none — it MUST be refused, or it
 /// would inject behavior onto other principals' objects (SEC-1). `implicit` mode is
 /// exempt entirely. Existence + ownership come from a single `object_owner` read
-/// (one small state file), not an O(N) index scan (PERF-2). Under the
+/// (one small state file), not an O(N) index scan (PERF-2); an owner then meets one
+/// more read for the write decision. Under the
 /// anonymous-open default every caller is `anonymous`, so the check is transparent.
 ///
 /// `enforce_ancestor_ownership` (ADR-0089 amendment, 2026-08-12): when `false`, the
 /// ANCESTOR-OWNERSHIP branch below (the object exists but the caller doesn't own it)
-/// is skipped — every other branch (the unbound/root exemption, the wildcard-rooted
+/// and the owner's write check are skipped — every other branch (the unbound/root exemption, the wildcard-rooted
 /// SEC-1 refusal, and the missing-ancestor existence check) is unaffected. The ONLY
 /// caller that passes `false` is `property_op`'s `("rollback", POST)` arm: rollback
 /// can only rebind a verb's code to a hash triple already recorded in that route's
@@ -685,7 +688,7 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// doesn't own) does not apply to it. A write-granted non-owner's worst case is
 /// re-activating a prior version of the SAME verb — visible in history, attributed
 /// (`deployed_by`), and itself reversible by another rollback — strictly smaller
-/// than deployment, which stays ancestor-ownership-gated (`enforce_ancestor_ownership:
+/// than deployment, which stays ownership-and-write-gated (`enforce_ancestor_ownership:
 /// true` everywhere else, including `upload_module` and every other verb-mutating
 /// property write). See the ADR-0089 amendment section for the downstream finding
 /// this closes.
@@ -761,7 +764,7 @@ fn binding_gate_unavailable() -> GateDecision {
     GateDecision::Reject {
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: "unavailable",
-        detail: "the object store could not be read, so the object's ownership cannot be checked; retry"
+        detail: "the object store could not be read, so the caller's authority over the object cannot be checked; retry"
             .to_string(),
     }
 }
@@ -798,10 +801,20 @@ fn object_binding_gate_decide(
         Err(_) => return binding_gate_unavailable(),
     };
     match owner {
-        Some(owner) if owner.as_str() == principal.label() => GateDecision::Proceed,
         // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
-        // ownership specifically — see the doc comment above.
+        // ownership and from the write check specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
+        // The owner must also be allowed to write the object, as the data plane would decide it
+        // (effective `$policy.write`, no path-confined credential); a fault is 503, not a denial.
+        Some(owner) if owner.as_str() == principal.label() => match exec.object_write_allowed_checked(&obj, principal) {
+            Err(_) => binding_gate_unavailable(),
+            Ok(true) => GateDecision::Proceed,
+            Ok(false) => GateDecision::Reject {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+                detail: format!("may not define or modify a verb on object '{obj}'"),
+            },
+        },
         // A non-owner who may not read the object is answered as for an absent one.
         // One read decides it: a fault in that read is not "cannot read". Answering it as absent
         // would let auto-create attempt a create over an object that exists.
