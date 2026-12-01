@@ -3,8 +3,8 @@
 //! Black-box: every case boots the real `restactd` binary (the `c7a_host` harness) and reads the
 //! discovery document, so the pins hold on a refactor of how the advert is computed.
 //!
-//! * restact#388: the `object-binding` token names a COUPLED binding mode (`auto-create` /
-//!   `strict`). An `implicit` host must not advertise it.
+//! * restact#388: the `object-binding` token names the COUPLED binding mode (`strict`).
+//!   An `implicit` host must not advertise it.
 //! * restact#424: `RESTACT_DISABLE_EVENTS` is read through one parse (the `parse_switch`
 //!   conventions: trimmed, case-insensitive, `1/true/on/yes` and `0/false/off/no`), so discovery
 //!   never advertises eventing the host has switched off.
@@ -61,7 +61,7 @@ fn languages(doc: &serde_json::Value) -> Vec<String> {
 
 #[test]
 fn object_binding_token_is_absent_under_implicit_and_present_under_coupled_modes() {
-    for (mode, want_token) in [("implicit", false), ("auto-create", true), ("strict", true)] {
+    for (mode, want_token) in [("implicit", false), ("strict", true)] {
         let host = HostProc::start(&[("RESTACT_OBJECT_BINDING", mode)]);
         let doc = discovery(&host);
         assert_eq!(doc["service"]["objectBinding"], mode, "the mode is always reported");
@@ -71,6 +71,17 @@ fn object_binding_token_is_absent_under_implicit_and_present_under_coupled_modes
             want_token,
             "mode {mode}: the object-binding token is advertised exactly when the mode is coupled; features: {feats:?}"
         );
+    }
+}
+
+/// A host cannot be put in the removed mode: whatever the setting, the reported mode is `strict` or
+/// `implicit`, never `auto-create`.
+#[test]
+fn discovery_never_reports_auto_create_for_any_setting() {
+    for raw in ["bogus", "AUTO-CREATE", "auto_create", "autocreate"] {
+        let host = HostProc::start(&[("RESTACT_OBJECT_BINDING", raw)]);
+        let mode = discovery(&host)["service"]["objectBinding"].as_str().map(str::to_string);
+        assert!(matches!(mode.as_deref(), Some("implicit" | "strict") | None), "{raw}: reported {mode:?}");
     }
 }
 

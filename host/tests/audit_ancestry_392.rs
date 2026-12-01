@@ -870,7 +870,8 @@ fn guard_on_by_a_coupled_binding_mode_prints_no_note() {
     require_js!();
     let d = private_tempdir::private_tempdir();
     seed_claim_and_orphan(d.path());
-    for mode in ["strict", "auto-create"] {
+    {
+        let mode = "strict";
         let o = audit_with(d.path(), &guard_on(&[("RESTACT_OBJECT_BINDING", mode)]));
         assert_eq!(o.code, 3, "[{mode}] {}", o.dump());
         assert_eq!(

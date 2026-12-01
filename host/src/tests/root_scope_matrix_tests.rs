@@ -36,9 +36,8 @@ fn have_runner() -> bool {
     false
 }
 
-const BINDINGS: [(ObjectBinding, &str); 3] = [
+const BINDINGS: [(ObjectBinding, &str); 2] = [
     (ObjectBinding::Implicit, "implicit"),
-    (ObjectBinding::AutoCreate, "auto-create"),
     (ObjectBinding::Strict, "strict"),
 ];
 
@@ -254,7 +253,8 @@ async fn root_scope_refusal_comes_before_the_coupled_modes_wildcard_conflict() {
     if !have_runner() {
         return;
     }
-    for (binding, bname) in [(ObjectBinding::AutoCreate, "auto-create"), (ObjectBinding::Strict, "strict")] {
+    let (binding, bname) = (ObjectBinding::Strict, "strict");
+    {
         let (_, store, _g) = fresh_stores().remove(0);
         let st = build(store, binding, Auth::On(Some(&["sub:ops"])));
         for (_, enc) in &ROUTES[1..] {

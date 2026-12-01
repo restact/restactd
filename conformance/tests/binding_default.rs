@@ -62,10 +62,16 @@ fn an_explicit_implicit_runs_the_implicit_mode_checks() {
 
 #[test]
 fn a_coupled_mode_still_skips_the_implicit_mode_checks() {
-    for mode in ["strict", "auto-create"] {
-        let rep = run_with_mode(Some(mode));
-        for id in IMPLICIT_ONLY {
-            assert_eq!(rep.tag(id), "SKIP", "{id} under {mode}: {}", rep.dump());
-        }
+    let rep = run_with_mode(Some("strict"));
+    for id in IMPLICIT_ONLY {
+        assert_eq!(rep.tag(id), "SKIP", "{id} under strict: {}", rep.dump());
     }
+}
+
+/// `auto-create` is not a binding mode: a server that still advertises it fails the mode advert
+/// check rather than being run as a coupled host.
+#[test]
+fn an_advertised_auto_create_mode_is_not_a_valid_binding_mode() {
+    let rep = run_with_mode(Some("auto-create"));
+    assert_eq!(rep.tag("OPT/OBJBIND-01"), "FAIL", "OPT/OBJBIND-01 must reject auto-create: {}", rep.dump());
 }

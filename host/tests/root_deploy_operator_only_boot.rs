@@ -153,7 +153,7 @@ fn backends() -> [(&'static str, Option<&'static str>); 2] {
     [("in-process", None), ("process", Some("process"))]
 }
 
-const MODES: [&str; 3] = ["implicit", "auto-create", "strict"];
+const MODES: [&str; 2] = ["implicit", "strict"];
 
 fn deploy(port: u16, tok: Option<&str>, verb: &str, src: &str) -> (u16, String) {
     http(port, "POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"), tok, "text/javascript", src)

@@ -3729,7 +3729,8 @@ mod tests {
         let (store, exec) = setup_on(oc_store(&url, None));
         exec.object_put(&obj, &principal("alice"), [("k".to_string(), serde_json::json!("v"))].into_iter().collect(), None)
             .expect("seed on postgres");
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
+        {
+            let binding = ObjectBinding::Strict;
             // Control: healthy, a non-owner is refused 403 and the owner proceeds.
             match object_binding_gate(binding, &*exec, &principal("bob"), &route, true) {
                 GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),

@@ -21,7 +21,7 @@ use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{call, create, token, uniq, Resp, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
-const MODES: [ObjectBinding; 2] = [ObjectBinding::Strict, ObjectBinding::AutoCreate];
+const MODES: [ObjectBinding; 1] = [ObjectBinding::Strict];
 
 fn state(binding: ObjectBinding) -> Arc<AppState> {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());

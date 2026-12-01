@@ -1111,9 +1111,10 @@ mod tests {
 
     #[test]
     fn object_binding_parse_defaults_to_implicit_and_round_trips() {
-        // The three recognized tokens.
+        // The two recognized tokens.
         assert_eq!(ObjectBinding::from_env_str(Some("implicit")), ObjectBinding::Implicit);
-        assert_eq!(ObjectBinding::from_env_str(Some("auto-create")), ObjectBinding::AutoCreate);
+        // `auto-create` is not a mode: it parses as any other unrecognized value.
+        assert_eq!(ObjectBinding::from_env_str(Some("auto-create")), ObjectBinding::Implicit);
         assert_eq!(ObjectBinding::from_env_str(Some("strict")), ObjectBinding::Strict);
         // Surrounding whitespace is tolerated.
         assert_eq!(ObjectBinding::from_env_str(Some("  strict ")), ObjectBinding::Strict);
@@ -1123,12 +1124,11 @@ mod tests {
         assert_eq!(ObjectBinding::from_env_str(Some("Strict")), ObjectBinding::Implicit);
         assert_eq!(ObjectBinding::from_env_str(Some("garbage")), ObjectBinding::Implicit);
         // Token round-trips for the discovery advert.
-        for m in [ObjectBinding::Implicit, ObjectBinding::AutoCreate, ObjectBinding::Strict] {
+        for m in [ObjectBinding::Implicit, ObjectBinding::Strict] {
             assert_eq!(ObjectBinding::from_env_str(Some(m.as_str())), m);
         }
         // Only the two coupled modes gate deploy / cascade DELETE.
         assert!(!ObjectBinding::Implicit.is_coupled());
-        assert!(ObjectBinding::AutoCreate.is_coupled());
         assert!(ObjectBinding::Strict.is_coupled());
     }
 
@@ -1239,8 +1239,6 @@ mod tests {
         assert_eq!(r(Some(""), true), (Strict, UnsetAuthenticated));
         assert_eq!(r(Some("implicit"), false), (Implicit, Explicit));
         assert_eq!(r(Some(" implicit "), true), (Implicit, Explicit));
-        assert_eq!(r(Some("auto-create"), true), (AutoCreate, Explicit));
-        assert_eq!(r(Some("auto-create"), false), (AutoCreate, Explicit));
         assert_eq!(r(Some("strict"), false), (Strict, Explicit));
         assert_eq!(r(Some("strict"), true), (Strict, Explicit));
         assert_eq!(r(Some("Implicit"), false), (Implicit, UnrecognizedAnonymous));

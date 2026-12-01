@@ -52,7 +52,6 @@ impl Cfg {
     /// Implicit binding with policy inheritance on: the guard is on through inheritance alone.
     pub(crate) const INHERIT: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: true };
     const STRICT: Cfg = Cfg { binding: ObjectBinding::Strict, inheritance: false, atomic: false, auth: true };
-    const AUTO: Cfg = Cfg { binding: ObjectBinding::AutoCreate, inheritance: false, atomic: false, auth: true };
     fn atomic(self, on: bool) -> Cfg {
         Cfg { atomic: on, ..self }
     }
@@ -61,8 +60,8 @@ impl Cfg {
     }
 }
 
-/// The guard-on configurations: the three ways the switch comes on.
-const ON: [Cfg; 3] = [Cfg::INHERIT, Cfg::STRICT, Cfg::AUTO];
+/// The guard-on configurations: the two ways the switch comes on.
+const ON: [Cfg; 2] = [Cfg::INHERIT, Cfg::STRICT];
 
 struct Sink;
 impl crate::secrets::SecretsBackend for Sink {
@@ -262,7 +261,6 @@ async fn discovery_advertises_the_guard_token_exactly_when_the_switch_is_on() {
     let cases = [
         (Cfg::INHERIT, true),
         (Cfg::STRICT, true),
-        (Cfg::AUTO, true),
         (Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, false),
         (Cfg { binding: ObjectBinding::Strict, inheritance: false, atomic: false, auth: false }, false),
         (Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: false }, false),
@@ -530,58 +528,6 @@ async fn an_uncaught_refusal_through_accessor_dispatch_is_a_409() {
     }
 }
 
-// ---- auto-create ----------------------------------------------------------------------------
-
-#[tokio::test]
-async fn auto_create_checks_the_guard_before_the_deploy() {
-    let Some(runner) = have_runner() else { return };
-    for b in backends() {
-        let n = b.name;
-        let st = state(b.store.clone(), Cfg::AUTO, Some(&runner));
-        let t = tag();
-        let x = format!("{t}/a");
-        seed(&st, &format!("{x}/b"), Some("bob"));
-        let route = format!("{x}:act");
-        let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
-        assert_claim(&r, &x, &format!("[{n}] a deploy whose auto-created object would sit above bob's"));
-        assert!(st.store.deployment(&route).expect("deployment").is_none(), "[{n}] the refusal came before the deploy: no definition stored");
-        assert!(!exists(&st, &x), "[{n}] and no object was created");
-        let r = raw(&st, "GET", &format!("/v1/{route}/code"), Some(&token("carol")), None, "").await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] nothing is registered: {}", r.text);
-        // Control: a route whose object would sit above nothing foreign deploys and materializes.
-        let ok = format!("{t}/ok");
-        let r = deploy_js(&st, "carol", &format!("verb={ok}:act&kind=action&exec=public"), BOUND_SET).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: {}", r.text);
-        assert_eq!(owner_of(&st, &ok).as_deref(), Some("carol"), "[{n}] control: the object was created for the deployer");
-    }
-}
-
-/// A materialization failure rolls the deploy back and returns that error: the definition must not
-/// exist above objects whose backing object was never created (restact#371).
-#[tokio::test]
-async fn a_failed_materialization_rolls_the_deploy_back() {
-    let Some(runner) = have_runner() else { return };
-    for b in backends() {
-        let n = b.name;
-        let fs = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
-        let st = state(fs.clone(), Cfg::AUTO, Some(&runner));
-        let t = tag();
-        let obj = format!("{t}/fm");
-        fs.fail_put_attrs(&obj);
-        let route = format!("{obj}:act");
-        let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
-        assert!(fs.injected() >= 1, "[{n}] the injected fault must have fired (else this passes vacuously)");
-        assert!(!r.status.is_success(), "[{n}] the deploy reports the materialization error, not 201: {} {}", r.status, r.text);
-        assert!(st.store.deployment(&route).expect("deployment").is_none(), "[{n}] the deploy was rolled back: no definition stored");
-        let r = raw(&st, "GET", &format!("/v1/{route}/code"), Some(&token("carol")), None, "").await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] the verb is not registered: {}", r.text);
-        // Healed, the same deploy succeeds (the rollback left nothing behind).
-        fs.heal();
-        let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] after healing: {}", r.text);
-    }
-}
-
 // ---- definitions listed by the store, not by this node's registry (restact#549) -------------
 
 /// A coupled DELETE removes every definition anchored at the object as the STORE lists them. A
@@ -592,18 +538,19 @@ async fn a_coupled_delete_removes_a_definition_this_nodes_registry_has_not_loade
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
-        let node_b = state(b.store.clone(), Cfg::AUTO, Some(&runner));
-        let node_a = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let node_b = state(b.store.clone(), Cfg::STRICT, Some(&runner));
+        let node_a = state(b.store.clone(), Cfg::STRICT, Some(&runner));
         let t = tag();
         let obj = format!("{t}/lag");
         let route = format!("{obj}:act");
+        assert_eq!(put_json(&node_a, "carol", &obj).await.status, StatusCode::CREATED, "[{n}] carol creates the anchor");
         let r = deploy_js(&node_a, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy on node A: {}", r.text);
         assert!(node_a.store.deployment(&route).expect("deployment").is_some(), "[{n}] the definition is stored");
         // The intercept: node B really has not loaded it (else this passes vacuously).
         let r = raw(&node_b, "GET", &format!("/v1/{route}/code"), Some(&token("carol")), None, "").await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
-        assert!(exists(&node_b, &obj), "[{n}] the anchor object exists (auto-created by the deploy)");
+        assert!(exists(&node_b, &obj), "[{n}] the anchor object exists");
 
         let r = raw(&node_b, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
         assert!(r.status.is_success(), "[{n}] the owner's delete on node B: {} {}", r.status, r.text);
@@ -622,11 +569,14 @@ async fn a_coupled_delete_removes_exactly_the_definitions_anchored_at_the_object
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
-        let st = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let st = state(b.store.clone(), Cfg::STRICT, Some(&runner));
         let t = tag();
         let obj = format!("{t}/one");
         let sib = format!("{t}/onex");
         let routes = [format!("{obj}:act"), format!("{obj}/{{id}}:act"), format!("{sib}:act")];
+        for o in [&obj, &sib] {
+            assert_eq!(put_json(&st, "carol", o).await.status, StatusCode::CREATED, "[{n}] carol creates {o}");
+        }
         for route in &routes {
             let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {route}: {}", r.text);
@@ -776,7 +726,7 @@ async fn a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneat
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
-        let node = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let node = state(b.store.clone(), Cfg::STRICT, Some(&runner));
         let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
         let t = tag();
         let obj = format!("{t}/tree");
@@ -806,7 +756,7 @@ async fn a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_no
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let n = b.name;
-        let node_b = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let node_b = state(b.store.clone(), Cfg::STRICT, Some(&runner));
         let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
         let t = tag();
         let obj = format!("{t}/own");
@@ -1015,7 +965,7 @@ fn bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object() {
     let _g = tracing::subscriber::set_default(
         tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()),
     );
-    let st = state(Arc::new(crate::store::MemStore::new()), Cfg::AUTO, None);
+    let st = state(Arc::new(crate::store::MemStore::new()), Cfg::STRICT, None);
     let t = tag();
     seed(&st, &format!("{t}/bk/child"), Some("alice"));
     crate::bootstrap::ensure_backing_object(&st, &format!("{t}/bk:act"));
@@ -1150,7 +1100,7 @@ fn the_check_limit_refusal_logs_the_bound() {
     for b in backends() {
         let n = b.name;
         let fs = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
-        let st = state(fs.clone(), Cfg::AUTO, None);
+        let st = state(fs.clone(), Cfg::STRICT, None);
         let t = tag();
         fs.force_probe_bound();
         let (layer, _g) = capture_lines();
@@ -1166,7 +1116,7 @@ fn the_check_limit_refusal_logs_the_bound() {
 fn an_ownerless_descendant_logs_none_as_its_owner() {
     for b in backends() {
         let n = b.name;
-        let st = state(b.store.clone(), Cfg::AUTO, None);
+        let st = state(b.store.clone(), Cfg::STRICT, None);
         let t = tag();
         seed(&st, &format!("{t}/bk/child"), None);
         let (layer, _g) = capture_lines();
@@ -1190,7 +1140,7 @@ async fn a_foreign_definition_logs_the_definition_kind() {
         let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
         let r = deploy_js(&before, "alice", &format!("verb={x}/{{id}}:v&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
-        let st = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let st = state(b.store.clone(), Cfg::STRICT, Some(&runner));
         let (layer, _g) = capture_lines();
         crate::bootstrap::ensure_backing_object(&st, &format!("{x}:act"));
         let lines = claim_lines(&layer);
