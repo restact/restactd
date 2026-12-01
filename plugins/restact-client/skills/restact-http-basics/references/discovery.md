@@ -39,7 +39,7 @@ owner-only, `403` for others).
 | Field | Acting on it |
 |---|---|
 | `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together; `conditional` = per-key last-writer-wins |
-| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns — `PUT /v1/<obj>` first, then deploy, else `409`. `auto-create`: deploy creates the object. `implicit`: independent planes |
+| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /v1/<obj>` first, then deploy, else `409`. `auto-create`: deploy creates the object. `implicit`: independent planes |
 | `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
 | `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |
 | `acceptedSourceLanguages` | the ONLY upload `Content-Type`s that won't `415`. No `text/javascript` here = no JS tier on this host |

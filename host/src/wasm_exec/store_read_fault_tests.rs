@@ -511,6 +511,42 @@ mod deploy_gate {
         }
     }
 
+    /// The owner arm's own write-decision read: the existence read succeeds, the object's record
+    /// read for the write decision faults once. The owner is answered 503, never admitted.
+    #[test]
+    fn one_shot_fault_on_the_owners_write_decision_read_is_503_not_proceed() {
+        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
+            let (store, exec) = gate_exec();
+            let alice = principal("alice");
+            // Control: healthy, the owner proceeds.
+            assert!(matches!(object_binding_gate(binding, &exec, &alice, "gate/one:v", true), GateDecision::Proceed), "{binding:?} control");
+            store.fail_get_attrs_nth("gate/one", 2);
+            let d = object_binding_gate(binding, &exec, &alice, "gate/one:v", true);
+            assert_eq!(store.injected(), 1, "{binding:?}: the fault must fire on the write decision's read");
+            assert_503(d, &format!("{binding:?} owner write-decision read"));
+        }
+    }
+
+    /// The owner's write decision walks to a governing anchor; a one-shot fault on that read is 503.
+    #[test]
+    fn one_shot_fault_on_the_anchor_during_the_owners_write_decision_is_503_not_proceed() {
+        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+            exec.set_policy_inheritance(true);
+            let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+            exec.object_put("tree", &principal("alice"), attrs(&[("$policy", anchor)]), None).expect("seed anchor");
+            exec.object_put("tree/one", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed child");
+            let alice = principal("alice");
+            // Control: the anchor admits its owner, so she proceeds.
+            assert!(matches!(object_binding_gate(binding, &exec, &alice, "tree/one:v", true), GateDecision::Proceed), "{binding:?} control");
+            store.fail_get_attrs_nth("tree", 1);
+            let d = object_binding_gate(binding, &exec, &alice, "tree/one:v", true);
+            assert_eq!(store.injected(), 1, "{binding:?}: the one-shot fault must fire on the first anchor read");
+            assert_503(d, &format!("{binding:?} owner anchor read"));
+        }
+    }
+
     /// Over-trap guards (pass today and after the fix): absent, owned, non-owner and an unrelated
     /// fault keep their ordinary answers, and `implicit` makes no store read at all.
     #[test]
