@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [30, 113, 118, 129]
 summary: >-
   The auto-create object-binding mode is removed: RESTACT_OBJECT_BINDING takes implicit or strict. An explicit
@@ -9,8 +9,8 @@ summary: >-
 ---
 # ADR-0189 — Remove the `auto-create` object-binding mode (restactd#1836)
 
-**Status.** Proposed 2026-12-01, pending two rulings by Nathan Byrd on restactd#1836: removal with no feature token
-(a wire change), and D2's boot refusal; the code is built to both as flagged defaults. **Amends:** ADR-0030,
+**Status.** Accepted, approved by Christopher Byrd (maintainer), 2026-12-01, including the removal with no feature
+token (a wire change) and D2's boot refusal. **Amends:** ADR-0030,
 ADR-0113, ADR-0118 and ADR-0129 ([What no longer applies](#what-no-longer-applies)). **Feature token:** none.
 **Driven by:** restactd#1836 and stackumi/restact#210.
 
