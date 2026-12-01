@@ -301,15 +301,17 @@ fi
 # A strict-binding host with the normal fixture setup. The checks that deploy a verb must first create the object its
 # route hangs from, or a strict host refuses the deploy before the check measures anything; the coupled-binding leg above
 # skips that setup, so only this leg catches it. Each run must pass with no failure: the core profile, the HTTP-verb
-# checks and the object read tier. A check that skips by design under a coupled mode is not a failure.
+# checks and the object read tier. A check that skips by design under a coupled mode is not a failure. The in-process
+# run also holds RESTACT_CONSISTENCY=atomic-invocation, so CONS/ATOMIC-DISCARD runs under a strict host, where its
+# probe's object already exists.
 strict_leg() {
-  local label="$1" iso="$2" out data run only
+  local label="$1" iso="$2" atomic="$3" out data run
   say "Strict binding, full setup ($label)"
   data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-strict.XXXXXX")"
   start_host "strict $label" \
     env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
     RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
-    RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   for run in core http-verbs read-tier; do
     out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
     case "$run" in
@@ -322,6 +324,7 @@ strict_leg() {
     if grep -qE '^ +FAIL ' "$out"; then RC=1; fi
     echo "  strict $label $run: $(grep -E '^[0-9]+ passed' "$out")"
     case "$run" in
+      core) [ -z "$atomic" ] || grep -qE '^ +PASS CONS/ATOMIC-DISCARD ' "$out" || { echo "FAIL ($label strict $run): CONS/ATOMIC-DISCARD must PASS"; RC=1; } ;;
       http-verbs) grep -qE '^ +PASS OPT/HTTPV-' "$out" || { echo "FAIL ($label strict $run): no OPT/HTTPV-* check passed (all skipped proves nothing)"; RC=1; } ;;
       read-tier) grep -qE '^ +PASS OBJ/READ-TIER-GET ' "$out" || { echo "FAIL ($label strict $run): OBJ/READ-TIER-GET must PASS"; RC=1; } ;;
     esac
@@ -332,8 +335,8 @@ strict_leg() {
   rm -rf "$data"
 }
 if [ -n "$ALICE" ] && leg strict; then
-  strict_leg "in-process executor" ""
-  strict_leg "process-isolation worker" 1
+  strict_leg "in-process executor" "" 1
+  strict_leg "process-isolation worker" 1 ""
 fi
 
 # Webhook verification (HTTP Verbs extension). The other legs boot no secrets mount, so the webhook checks cannot run

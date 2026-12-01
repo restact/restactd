@@ -96,8 +96,10 @@ impl Runner {
     /// A deploy made by a check about object binding is not anchored for it: the absent object is what those checks
     /// measure, and they create the objects they need themselves. Every other check gets its anchors made.
     fn anchoring(id: &str) -> bool {
+        // Mirrors the coupled-binding leg's RESTACT_CONFORMANCE_ONLY list in scripts/conformance-test.sh; a shell list
+        // cannot share this constant, so a change to one is made to both.
         const BINDING_CHECKS: &[&str] = &["OPT/OBJBIND", "AUTHZ/FRESHKEY", "AUTHZ/CASCADE", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ROOT-SCOPE"];
-        client::COUPLED_BINDING.load(std::sync::atomic::Ordering::Relaxed) && !BINDING_CHECKS.iter().any(|p| id.starts_with(p))
+        client::coupled() && !BINDING_CHECKS.iter().any(|p| id.starts_with(p))
     }
 
     fn only_filter(id: &str) -> bool {
@@ -1042,6 +1044,14 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
     }
 }
 
+/// The `service.objectBinding` a discovery document advertises; an absent member means `implicit`, the draft's default.
+fn advertised_binding(discovery: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(discovery)
+        .ok()
+        .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(String::from))
+        .unwrap_or_else(|| "implicit".to_string())
+}
+
 /// Set when the server refused the service-root fixture deploy to this credential.
 static ROOT_DEPLOY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1188,10 +1198,7 @@ fn main() {
     let features = parse_features(&disc.body);
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
-    let coupled = serde_json::from_str::<serde_json::Value>(&disc.body)
-        .ok()
-        .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(|m| matches!(m, "strict" | "auto-create")))
-        .unwrap_or(false);
+    let coupled = matches!(advertised_binding(&disc.body).as_str(), "strict" | "auto-create");
     client::COUPLED_BINDING.store(coupled, std::sync::atomic::Ordering::Relaxed);
     client::ANCHOR_DEPLOYS.store(coupled, std::sync::atomic::Ordering::Relaxed);
 
@@ -3287,7 +3294,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 if r1.status == 200 {
                     return Err("a trapping invocation must not return 200".into());
                 }
-                status(&c.send("GET", "/v1/constore", &[], None)?, 404)?;
+                // `constore` may exist (a coupled mode's anchor), but the trapped write must not have landed in it.
+                let g0 = c.send("GET", "/v1/constore", &[], None)?;
+                match g0.status {
+                    404 => {}
+                    200 if !g0.body.contains("\"a\"") => {}
+                    _ => return Err(format!("the trap must discard the bound write; GET constore answered {} {}", g0.status, truncate(&g0.body))),
+                }
                 status(&c.send("GET", "/v1/constore/2", &[], None)?, 404)?;
                 // Success commits both.
                 status(&c.send("POST", "/v1/constore:tx", &[], Some(b"go"))?, 200)?;
@@ -3306,10 +3319,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // COUPLED mode (`auto-create` / `strict`): a server in a coupled mode MUST advertise it, an
     // `implicit` server MUST NOT, and the advertised mode MUST be one of the three.
     // An absent `objectBinding` means `implicit` (the draft's default), so such a server runs the implicit checks.
-    let binding_mode = serde_json::from_str::<serde_json::Value>(&disc.body)
-        .ok()
-        .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(String::from))
-        .unwrap_or_else(|| "implicit".to_string());
+    let binding_mode = advertised_binding(&disc.body);
     let binding_token = r.features.contains("object-binding");
     {
         let mode = binding_mode.clone();
@@ -6358,7 +6368,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // token. An ordinary verb under the same grant is the control.
     // The case drives `PUT :verb/code` (code-management) and rollback (verb-history)
     // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
-    if binding_mode != "implicit" {
+    if client::coupled() {
         r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "written for objectBinding implicit; a coupled mode gates bob on the object first, so a 403 on the hook's code does not show the owner-only rule");
     } else if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
     r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", Level::Optional("lifecycle-hooks"), |c| {
@@ -8943,7 +8953,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 
     // ROLLBACK-RESTAMP needs verb-history, and the groups principal as the grant subject.
     match (&groups, r.features.contains("verb-history")) {
-        _ if client::COUPLED_BINDING.load(std::sync::atomic::Ordering::Relaxed) => r.skip(
+        _ if client::coupled() => r.skip(
             "AUTHZ/DELEG-ROLLBACK-RESTAMP", "written for objectBinding implicit; a coupled mode gates the groups principal on alice's object before the verb's own write grant",
         ),
         (Some(g), true) => {
@@ -9077,9 +9087,10 @@ fn deploy_kind(c: &Client, auth: &str, verb: &str, kind: &str, q: &str, src: &[u
     c.anonymous().send("POST", &format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript&wall_ms=30000{q}"), &h, Some(src))
 }
 
-/// The numeric member `n` of object `path` as `auth` (0 when the object is absent, 404). Any other
-/// failure (transport, status, a body that is not JSON with a numeric `n`) is an `Err`, never a
-/// silent 0: a failed read must not look like "the counter did not move".
+/// The numeric member `n` of object `path` as `auth` (0 when the object is absent, 404, or holds only `$` members,
+/// the shape of a coupled mode's anchor). Any other failure (transport, status, a body that is not JSON with a numeric
+/// `n`, a body with other members and no `n`) is an `Err`, never a silent 0: a failed read must not look like "the
+/// counter did not move".
 fn read_n(c: &Client, auth: &str, path: &str) -> Result<u64, String> {
     let r = c
         .anonymous()
@@ -9093,9 +9104,11 @@ fn read_n(c: &Client, auth: &str, path: &str) -> Result<u64, String> {
     }
     let v: serde_json::Value = serde_json::from_str(&r.body)
         .map_err(|e| format!("read_n({path}): body is not JSON ({e}): {}", truncate(&r.body)))?;
-    // An object that exists but has not counted yet (a coupled mode's anchor) reads like an absent one.
-    let Some(n) = v.get("n") else { return Ok(0) };
-    n.as_str()
+    if v.as_object().is_some_and(|o| o.keys().all(|k| k.starts_with('$'))) {
+        return Ok(0);
+    }
+    v["n"]
+        .as_str()
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| format!("read_n({path}): no numeric `n`: {}", truncate(&r.body)))
 }
@@ -10426,6 +10439,22 @@ mod profile_tests;
 #[cfg(test)]
 mod tests {
     use super::{record_line, Outcome, Record, detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, repeated_field_outcome, Resp};
+
+    #[test]
+    fn anchoring_is_off_for_an_implicit_server_and_for_the_binding_checks() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _g = crate::client::tests::FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(super::advertised_binding(r#"{"service":{}}"#), "implicit");
+        assert_eq!(super::advertised_binding(r#"{"service":{"objectBinding":"strict"}}"#), "strict");
+        crate::client::COUPLED_BINDING.store(false, Relaxed);
+        assert!(!super::Runner::anchoring("OPT/DATAPLANE-04"));
+        crate::client::COUPLED_BINDING.store(true, Relaxed);
+        assert!(super::Runner::anchoring("OPT/DATAPLANE-04"));
+        for id in ["OPT/OBJBIND-STRICT", "AUTHZ/FRESHKEY-01", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "AUTHZ/ROOT-SCOPE-DEFINE-403"] {
+            assert!(!super::Runner::anchoring(id), "{id} measures the absent object");
+        }
+        crate::client::COUPLED_BINDING.store(false, Relaxed);
+    }
 
     #[test]
     fn a_pass_note_shows_in_the_table_and_in_json_detail_and_a_bare_pass_keeps_detail_null() {
