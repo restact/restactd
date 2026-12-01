@@ -53,6 +53,15 @@ fn answer(script: &str) -> String {
     }
 }
 
+/// Same growth, but the answer is what the catch clause received: a refused atom-table growth once threw nothing,
+/// so the catch bound the internal "no exception" marker (typeof 'unknown') and reading `e.name` faulted.
+fn assign_catch_value_script(filler: usize) -> String {
+    format!(
+        "function invoke(i){{ var f='x'.repeat({filler}); var o={{}}; try {{ for(var k=0;k<400000;k++) o['k'+k]=k; return 'filled'; }} \
+         catch(e) {{ return typeof e + ':' + e.name; }} }}"
+    )
+}
+
 #[test]
 fn json_parse_of_200k_keys_at_the_default_heap_answers_out_of_memory() {
     assert_eq!(answer(&json_script(200_000)), "threw:InternalError");
@@ -83,4 +92,18 @@ fn plain_property_stores_to_400k_keys_never_fault_the_collector() {
         })
         .collect();
     assert!(bad.is_empty(), "every case must be a catchable out-of-memory: {bad:#?}");
+}
+
+/// The failing allocation is the atom table's growth, which has no context to throw from; measured on the
+/// unfixed engine, the window is about 4.2 to 5.05 MB of filler.
+#[test]
+fn a_refused_atom_table_growth_is_a_catchable_out_of_memory() {
+    let bad: Vec<String> = [4_300_000, 4_600_000, 4_900_000]
+        .into_iter()
+        .filter_map(|k| {
+            let a = answer(&assign_catch_value_script(k));
+            (a != "object:InternalError").then(|| format!("filler {k}: {a}"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "the catch clause must receive the out-of-memory error: {bad:#?}");
 }

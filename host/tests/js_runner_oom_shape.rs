@@ -30,6 +30,14 @@ fn json_parse(filler: usize) -> String {
     )
 }
 
+/// Grows one object to 400k keys through plain stores and answers 'ok' only when the catch clause got an object (typeof is the one read that allocates nothing on a full heap).
+fn assign_catch_value(filler: usize) -> String {
+    format!(
+        "function invoke(i){{ var f='x'.repeat({filler}); var o={{}}; \
+         try {{ for(var j=0;j<400000;j++) o['k'+j]=j; return 'filled'; }} catch(e) {{ return typeof e === 'object' ? 'ok' : 'no'; }} }}"
+    )
+}
+
 fn assert_clean(name: &str, fillers: impl Iterator<Item = usize>, make: fn(usize) -> String) {
     let Some(sh) = shared() else { return };
     let opts = Opts { fuel: 40_000_000_000, ..Opts::default() };
@@ -67,4 +75,12 @@ fn the_same_scripts_with_room_to_spare_return_ok() {
         let r = run(sh, &s, &opts);
         assert!(matches!(&r.outcome, Outcome::Returned(o) if o.contains("U8(111), U8(107)")), "{name}: {:?}", r.outcome);
     }
+}
+
+/// A refused atom-table growth threw nothing, so the catch clause got the internal "no exception" marker and
+/// the runner answered `memory-limit` for a script that handled the error. Measured on the unfixed runner:
+/// every filler from 2.5 to 3.1 MB.
+#[test]
+fn a_refused_atom_table_growth_reaches_the_catch_clause_as_an_error() {
+    assert_clean("assign, catch value", (2_600_000..=3_000_000).step_by(200_000), assign_catch_value);
 }
