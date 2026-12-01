@@ -1470,10 +1470,19 @@ hot_cases! {
 }
 
 // The live source stays under 128 Ki elements in these cells: a collection pass over more is its own unpolled stretch (#1473).
-// An iterable source is collected by a polled loop but then copied into the typed array by an unpolled one; a same-type copy is a charged memmove and stays a control.
+// An iterable source is collected into an array, copied into the typed array and the array freed: the copy and the free
+// are polled in chunks. A same-type copy is a charged memmove and stays a control.
 hot_cases! {
-    typedarray_new_from_iterable_of_256k_in_a_loop => "var s = '\\u0100'.repeat(65536), o = { [Symbol.iterator]() { return s[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
+    typedarray_new_from_iterable_of_64k_in_a_loop => "var s = '\\u0100'.repeat(65536), o = { [Symbol.iterator]() { return s[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
     control_typedarray_new_from_typedarray_same_type_in_a_loop => "var u = new Float64Array(1 << 20); for (;;) { new Float64Array(u); }";
+}
+
+// A throw leaves the array an iterable was collected into to be freed, 64 Ki strings in each of these: the free is
+// polled in chunks on this path too. The strings are not objects, so the cells do not also meet a collection pass.
+hot_cases! {
+    typedarray_from_mapfn_throwing_on_the_last_of_64k_in_a_loop => "var s = String.fromCharCode(256).repeat(65536), f = function (c, i) { if (i === 65535) throw 1; return 0; }; for (;;) { try { Uint16Array.from(s, f); } catch (e) {} }";
+    typedarray_new_from_iterator_whose_last_item_is_a_symbol_in_a_loop => "var g = function* () { for (var j = 0; j < 65535; j++) yield 'k' + j; yield Symbol(); }; for (;;) { try { new Uint8Array(g()); } catch (e) {} }";
+    typedarray_new_from_iterator_throwing_after_64k_in_a_loop => "var g = function* () { for (var j = 0; j < 65536; j++) yield 'k' + j; throw 1; }; for (;;) { try { new Uint8Array(g()); } catch (e) {} }";
 }
 
 // Tiny sources in a loop: a charge for work not done would show as a tick that costs too little fuel (ADR-0182 D3's floor).
@@ -1519,9 +1528,11 @@ fn script_answer(name: &str, body: &str) -> String {
 }
 
 fn assert_one_of(name: &str, answer: &str, accepted: &[&str]) {
-    if answer.is_empty() {
+    // script_answer answers an empty string only when there is no runner to run on.
+    if shared().is_none() {
         return;
     }
+    assert!(!answer.is_empty(), "{name}: the script answered nothing");
     assert!(accepted.iter().any(|a| answer.contains(a)), "{name}: expected one of {accepted:?}, got: {answer}");
 }
 

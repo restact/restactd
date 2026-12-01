@@ -62407,7 +62407,7 @@ static inline int64_t js_typed_elem_fuel(JSValueConst val)
 
 /* Frees the array an iterable was collected into, a chunk at a time with a poll between chunks: the free of a million
    elements is one stretch of tens of millions of fuel. Always frees `arr`; nonzero means the handler stopped it and the
-   rest was freed without a poll. An array another reference holds is only released. */
+   rest was freed without a poll. An array another reference holds, such as a source the caller passed, is only released. */
 static int js_free_collected_array(JSContext *ctx, JSValue arr)
 {
     JSObject *p;
@@ -62555,7 +62555,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
     JS_FreeValue(ctx, r);
     r = JS_EXCEPTION;
  done:
-    JS_FreeValue(ctx, arr);
+    js_free_collected_array(ctx, arr); /* a throw leaves the collected array to be freed too */
     JS_FreeValue(ctx, stack[0]);
     JS_FreeValue(ctx, stack[1]);
     return r;
@@ -63879,7 +63879,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
  fail:
     JS_FreeValue(ctx, next_method);
     JS_FreeValue(ctx, iter);
-    JS_FreeValue(ctx, arr);
+    js_free_collected_array(ctx, arr);
     return JS_EXCEPTION;
 }
 
@@ -63946,7 +63946,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
     }
     return ret;
  fail:
-    JS_FreeValue(ctx, arr);
+    js_free_collected_array(ctx, arr); /* a borrowed source is only released */
     JS_FreeValue(ctx, ret);
     return JS_EXCEPTION;
 }

@@ -2935,6 +2935,8 @@ mod builtin_abort_tests {
     /// array `TypedArray.from` collects an iterable into: the memory in use after the abort is what it was before.
     #[test]
     fn an_aborted_typed_array_construction_frees_what_it_holds() {
+        // An iterable whose items are strings: the collected array is cut off holding some of them.
+        const ITERABLE: &str = "var w = { [Symbol.iterator]() { var n = 0; return { next() { return n++ < (1 << 22) ? { value: 'k' + n, done: false } : { done: true }; } }; } };";
         for (setup, script, what) in [
             ("var o = { length: 1 << 22 }; o.length;", "new Uint8Array(o)", "constructor from an array-like"),
             ("var o = { length: 1 << 20 }; o.length;", "new Float64Array(o)", "wide constructor from an array-like"),
@@ -2942,6 +2944,9 @@ mod builtin_abort_tests {
             ("var b = new BigInt64Array(1 << 19); b[0] = 1n;", "new BigUint64Array(b)", "constructor from a bigint typed array"),
             ("var o = { length: 1 << 21 }; o.length;", "Uint8Array.from(o)", "from an array-like"),
             ("var u = new Uint8Array(1 << 20); u[0] = 1;", "Uint8Array.from(u)", "from a typed array"),
+            (ITERABLE, "new Uint16Array(w)", "constructor from an iterable"),
+            (ITERABLE, "Uint16Array.from(w)", "from an iterable"),
+            (ITERABLE, "Uint16Array.from(w, function (c) { return 1; })", "from an iterable with a mapping function"),
         ] {
             an_aborted_script_leaves_nothing_behind(setup, script, what);
         }

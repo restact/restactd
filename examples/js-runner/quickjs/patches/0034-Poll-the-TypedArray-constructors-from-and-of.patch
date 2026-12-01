@@ -26,19 +26,21 @@ source of a few elements is not free.
 The array an iterable was collected into is freed a chunk of 32 at a
 time with a poll between chunks (45 fuel a number, 500 a string or an
 object), the array valid between chunks as set_array_length leaves it.
-A stopped call frees what it holds and returns the exception, which the
-handler's caller already treats as the end of the run.
+A call that throws frees it the same way (the free of 64 Ki strings after
+a throw on the last item was 19M fuel), and a source the caller passed is
+only released. A stopped call frees what it holds and returns the
+exception, which the handler's caller already treats as the end of the run.
 
 No result changes.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 119 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++----
- 1 file changed, 113 insertions(+), 6 deletions(-)
+ quickjs.c | 125 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 116 insertions(+), 9 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index ac388a715..8312e7108 100644
+index ac388a7..13ecdc4 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -9018,10 +9018,18 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -79,7 +81,7 @@ index ac388a715..8312e7108 100644
 +
 +/* Frees the array an iterable was collected into, a chunk at a time with a poll between chunks: the free of a million
 +   elements is one stretch of tens of millions of fuel. Always frees `arr`; nonzero means the handler stopped it and the
-+   rest was freed without a poll. An array another reference holds is only released. */
++   rest was freed without a poll. An array another reference holds, such as a source the caller passed, is only released. */
 +static int js_free_collected_array(JSContext *ctx, JSValue arr)
 +{
 +    JSObject *p;
@@ -162,6 +164,15 @@ index ac388a715..8312e7108 100644
      goto done;
  
   exception_close:
+@@ -62481,7 +62555,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+     JS_FreeValue(ctx, r);
+     r = JS_EXCEPTION;
+  done:
+-    JS_FreeValue(ctx, arr);
++    js_free_collected_array(ctx, arr); /* a throw leaves the collected array to be freed too */
+     JS_FreeValue(ctx, stack[0]);
+     JS_FreeValue(ctx, stack[1]);
+     return r;
 @@ -62492,6 +62566,7 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
  {
      JSValue v, obj;
@@ -201,6 +212,15 @@ index ac388a715..8312e7108 100644
          if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
              goto fail;
          k++;
+@@ -63794,7 +63879,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+  fail:
+     JS_FreeValue(ctx, next_method);
+     JS_FreeValue(ctx, iter);
+-    JS_FreeValue(ctx, arr);
++    js_free_collected_array(ctx, arr);
+     return JS_EXCEPTION;
+ }
+ 
 @@ -63806,7 +63891,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
      JSValue iter, ret, arr = JS_UNDEFINED, val, buffer;
      uint32_t i;
@@ -210,7 +230,7 @@ index ac388a715..8312e7108 100644
  
      size_log2 = typed_array_size_log2(classid);
      ret = js_create_from_ctor(ctx, new_target, classid);
-@@ -63841,10 +63926,24 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
+@@ -63841,13 +63926,27 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
          val = JS_GetPropertyUint32(ctx, arr, i);
          if (JS_IsException(val))
              goto fail;
@@ -235,7 +255,11 @@ index ac388a715..8312e7108 100644
 +    }
      return ret;
   fail:
-     JS_FreeValue(ctx, arr);
+-    JS_FreeValue(ctx, arr);
++    js_free_collected_array(ctx, arr); /* a borrowed source is only released */
+     JS_FreeValue(ctx, ret);
+     return JS_EXCEPTION;
+ }
 @@ -63863,6 +63962,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
      uint32_t i;
      int size_log2;
