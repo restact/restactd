@@ -147,6 +147,8 @@ pub struct Config {
     // `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest source `get_verb` returns (default 256 KiB;
     // over it is a tool error, never a truncation).
     pub max_source_bytes: usize,
+    // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190).
+    pub foreign_actions: crate::mcp::foreign::ForeignActions,
 }
 
 /// Loopback means a parsed IP in 127.0.0.0/8 or `::1`. An IPv4-mapped IPv6 address
@@ -427,6 +429,7 @@ impl Config {
             request_timeout_secs,
             max_source_bytes,
             shared_listener,
+            foreign_actions: crate::mcp::foreign::ForeignActions::Allow,
         })
     }
 }
@@ -1755,6 +1758,49 @@ mod tests {
                 err.to_string().contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"),
                 "{raw:?}: {err}"
             );
+        }
+    }
+
+    // --- RESTACT_MCP_FOREIGN_ACTIONS (ADR-0190) ---
+
+    #[test]
+    fn foreign_actions_unset_is_read_only() {
+        use crate::mcp::foreign::ForeignActions;
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.foreign_actions, ForeignActions::ReadOnly);
+    }
+
+    #[test]
+    fn foreign_actions_parses_each_mode() {
+        use crate::mcp::foreign::ForeignActions;
+        for (raw, want) in [
+            ("refuse", ForeignActions::Refuse),
+            ("read-only", ForeignActions::ReadOnly),
+            ("allow", ForeignActions::Allow),
+        ] {
+            let config = Config::from_vars(&vars_owned(vec![(
+                "RESTACT_MCP_FOREIGN_ACTIONS".into(),
+                raw.into(),
+            )]))
+            .unwrap();
+            assert_eq!(config.foreign_actions, want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn foreign_actions_any_other_value_is_a_startup_error_naming_the_variable_not_the_value() {
+        // `confirm` is not a mode yet: it must be refused, not read as one of the three.
+        for raw in ["", "true", "readonly", "confirm", "refuse,allow", "deny"] {
+            let err = Config::from_vars(&vars_owned(vec![(
+                "RESTACT_MCP_FOREIGN_ACTIONS".into(),
+                raw.into(),
+            )]))
+            .expect_err(raw);
+            let msg = err.to_string();
+            assert!(msg.contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{raw:?}: {msg}");
+            if !raw.is_empty() {
+                assert!(!msg.contains(raw), "the message must not echo the value {raw:?}: {msg}");
+            }
         }
     }
 }

@@ -14,6 +14,7 @@ mod blobs;
 mod bridge;
 mod config;
 mod forge;
+mod foreign;
 mod guide;
 mod listen;
 mod openapi;
