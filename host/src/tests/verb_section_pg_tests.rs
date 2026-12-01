@@ -132,6 +132,12 @@ fn v2() -> Vec<u8> {
     verb_component("(core module)")
 }
 
+/// A component no other test deploys. Blobs are content-addressed and the database is shared, so a test that removes
+/// its verb's blob must not use `v1()`: that sha is the code of every verb the other tests deploy from it.
+fn unique_component() -> Vec<u8> {
+    verb_component(&format!("(@custom \"fixture\" \"{}\")", obj()))
+}
+
 async fn policy_put(n: &Node, route: &str, tok: &str, if_match: Option<&str>, body: serde_json::Value) -> StatusCode {
     let im: Vec<(&str, &str)> = if_match.map(|e| vec![("if-match", e)]).unwrap_or_default();
     send(n, "PUT", &format!("/v1/{route}/policy"), tok, Some("application/json"), &im, body.to_string().into_bytes()).await.0
@@ -569,8 +575,12 @@ async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
 
 // ---- a verb whose stored code is gone (ADR-0016) ----------------------------------------------------
 
-/// Remove a code blob from the shared database, as a lost backup or a manual cleanup would.
+/// Remove a code blob from the shared database, as a lost backup or a manual cleanup would ([`unique_component`]).
 fn drop_blob(n: &Node, sha: &str) {
+    assert!(
+        sha != crate::store::sha256_hex(&v1()) && sha != crate::store::sha256_hex(&v2()),
+        "drop_blob on a shared fixture blob takes other tests' code (#1876)"
+    );
     let pool = n.backend.pool();
     let sha = sha.to_string();
     n.backend
@@ -582,15 +592,29 @@ fn drop_blob(n: &Node, sha: &str) {
 }
 
 /// Deploy `route` as alice on `a`, remove its blob, and let `b` learn the record: a reconcile fences it.
-async fn fenced_on(a: &Node, b: &Node, route: &str) -> String {
-    let (s, body) = deploy(a, route, &token("alice"), false, v1()).await;
+/// Returns the removed blob's sha and bytes.
+async fn fenced_on(a: &Node, b: &Node, route: &str) -> (String, Vec<u8>) {
+    let code = unique_component();
+    let (s, body) = deploy(a, route, &token("alice"), false, code.clone()).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let sha = sha_of(&body);
     drop_blob(a, &sha);
     crate::executors::Executor::reload_all(b.st.exec.as_ref());
     let (s, _, t) = send(b, "POST", &format!("/v1/{route}"), &token("alice"), None, &[], Vec::new()).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "control: the verb whose code is gone answers 503: {t}");
-    sha
+    (sha, code)
+}
+
+/// A verb deployed beforehand still takes a props write after a peer fixture fences its own verb (#1876).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_a_fixture_removing_its_blob_leaves_another_verbs_props_write_alone() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    let bystander = format!("{}:a", obj());
+    assert_eq!(deploy(&a, &bystander, &alice, false, v1()).await.0, StatusCode::CREATED);
+    fenced_on(&a, &b, &route()).await;
+    let (s, body) = props_put(&a, &bystander, &alice).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "a props write on a verb whose own code was never removed: {body}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -610,7 +634,7 @@ async fn pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner() {
 async fn pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice, bob) = (route(), token("alice"), token("bob"));
-    let sha = fenced_on(&a, &b, &route).await;
+    let (sha, _) = fenced_on(&a, &b, &route).await;
     let (s, t) = deploy(&b, &route, &bob, false, v2()).await;
     assert!(!s.is_success(), "a non-owner redeployed over a fenced verb: {s} {t}");
     assert_eq!(stored(&a, &route).sha256, sha, "a refused redeploy changed the record");
@@ -625,8 +649,8 @@ async fn pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner() {
 async fn pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice) = (route(), token("alice"));
-    let sha = fenced_on(&a, &b, &route).await;
-    a.store.put_blob(&sha, &v1()).expect("restore the blob");
+    let (sha, code) = fenced_on(&a, &b, &route).await;
+    a.store.put_blob(&sha, &code).expect("restore the blob");
     crate::executors::Executor::reload_all(b.st.exec.as_ref());
     let (s, _, t) = send(&b, "POST", &format!("/v1/{route}"), &alice, None, &[], Vec::new()).await;
     assert!(s.is_success(), "the reconcile did not lift the fence: {s} {t}");
@@ -638,7 +662,7 @@ async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_bl
     let Some((_g, a, _b, mut budget)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
     let (alice, bob, tag) = (token("alice"), token("bob"), obj());
     let route = format!("{tag}/%7Bid%7D:open");
-    let (s, body) = deploy(&a, &route, &alice, false, v1()).await;
+    let (s, body) = deploy(&a, &route, &alice, false, unique_component()).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let props = json!({"dataProperties": [{"name": "secret", "acl": {"read": ["owner"], "write": ["owner"]}}]});
     let (s, _, t) = send(&a, "PUT", &format!("/v1/{route}/props"), &alice, Some("application/json"), &[], props.to_string().into_bytes()).await;
