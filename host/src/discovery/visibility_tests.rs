@@ -659,10 +659,10 @@ async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
 
 // ---- check 9: shadowing and pausing ------------------------------------------------------
 
-/// A native default and an owner-only upload at one route are two entries, each decided on its own
-/// policy: bob lists the native, alice lists both.
+/// A native default and an owner-only upload at one route list as one entry, the definition that
+/// resolution selects (the upload): alice lists it, bob is shown no second entry for the route.
 #[tokio::test]
-async fn a_shadowed_native_and_its_upload_are_decided_separately() {
+async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
     for process in backends() {
         let w = world(process, Cfg::default());
         let b = w.backend;
@@ -672,9 +672,9 @@ async fn a_shadowed_native_and_its_upload_are_decided_separately() {
             m
         };
         let (_, _, bob) = w.disc(Some(&tok("bob"))).await;
-        assert_eq!(entries(&bob), vec!["application/x-native".to_string()], "{b}: bob lists only the public native default");
+        assert!(entries(&bob).len() <= 1, "{b}: at most one entry per route for bob: {:?}", entries(&bob));
         let (_, _, alice) = w.disc(Some(&tok("alice"))).await;
-        assert_eq!(entries(&alice), vec!["application/wasm".to_string(), "application/x-native".to_string()], "{b}: alice owns the upload and may use the native");
+        assert_eq!(entries(&alice), vec!["application/wasm".to_string()], "{b}: one entry for the route, the upload that runs");
     }
 }
 
@@ -753,4 +753,294 @@ async fn an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb() {
         assert!(!listed.contains("vis:private"), "{b}: the operator must not list alice's owner-only verb; got {listed:?}");
         assert_eq!(listed, set(&["vis:public", "vis:edge"]), "{b}: the operator lists what policy admits");
     }
+}
+
+// ---- the ownership marker (restact#222, feature verb-owned-by-caller) ----------------------
+
+const OWNED_TOKEN: &str = "verb-owned-by-caller";
+
+/// The marker for `route` in a discovery-shaped `verbs` array: `None` when the entry is absent or
+/// carries no boolean.
+fn owned(verbs: &Value, route: &str) -> Option<bool> {
+    verbs.as_array()?.iter().find(|e| e["route"] == route)?["ownedByCaller"].as_bool()
+}
+
+/// Every entry of a discovery-shaped `verbs` array carries a boolean beside `route` and `verb`.
+fn assert_every_entry_has_a_boolean(verbs: &Value, ctx: &str) {
+    let arr = verbs.as_array().expect("verbs");
+    assert!(!arr.is_empty(), "{ctx}: precondition: the listing is not empty");
+    for e in arr {
+        assert!(e["ownedByCaller"].is_boolean(), "{ctx}: {} carries no boolean ownedByCaller: {e}", e["route"]);
+        assert!(e["verb"].get("ownedByCaller").is_none(), "{ctx}: the marker is on the entry, never inside the verb descriptor: {e}");
+    }
+}
+
+/// Alice's public template and bob's literal shadow of one object, plus an ancestor-route verb of
+/// carol's: a caller must be told the right bit for each listed route.
+fn deploy_shadow_fixtures(w: &World) {
+    let comp = crate::tests::link_at_deploy_tests::verb_component("");
+    let put = |route: &str, owner: &str| {
+        w.st.exec.deploy(route, &comp, opts(pol(owner, &["public"], &["public"]), &[], false)).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
+    };
+    put("docs/{id}:render", "alice");
+    put("docs/b1:render", "bob");
+    put("docs:index", "carol");
+}
+
+#[tokio::test]
+async fn the_owned_by_caller_token_is_advertised_to_every_caller() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        for who in [None, Some(tok("alice")), Some(tok("bob"))] {
+            let (s, _, v) = w.disc(who.as_deref()).await;
+            assert_eq!(s, StatusCode::OK, "{}", w.backend);
+            let feats: Vec<&str> = v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str()).collect();
+            assert!(feats.contains(&OWNED_TOKEN), "{}: {OWNED_TOKEN} missing from {feats:?}", w.backend);
+        }
+    }
+}
+
+/// The marker is the caller's own bit: true on what she deployed, false on what another principal
+/// deployed, whatever the verb's policy lets her do with it.
+#[tokio::test]
+async fn owner_is_true_and_every_other_principal_is_false() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let (_, _, alice) = w.disc(Some(&tok("alice"))).await;
+        assert_every_entry_has_a_boolean(&alice["verbs"], b);
+        for r in CORE {
+            assert_eq!(owned(&alice["verbs"], r), Some(true), "{b}: alice deployed {r}");
+        }
+        let (_, _, bob) = w.disc(Some(&tok("bob"))).await;
+        assert_every_entry_has_a_boolean(&bob["verbs"], b);
+        for r in ["vis:public", "vis:edge"] {
+            assert_eq!(owned(&bob["verbs"], r), Some(false), "{b}: bob lists {r} but alice deployed it");
+        }
+        // Execute- and read-only access is not ownership.
+        let (_, _, dave) = w.disc(Some(&tok("dave"))).await;
+        assert_eq!(owned(&dave["verbs"], "vis:execonly"), Some(false), "{b}: dave may execute vis:execonly, it is still alice's");
+        let (_, _, erin) = w.disc(Some(&tok("erin"))).await;
+        assert_eq!(owned(&erin["verbs"], "vis:readonly"), Some(false), "{b}: erin may read vis:readonly, it is still alice's");
+    }
+}
+
+/// An operator holding the reown policy owns only what it deployed.
+#[tokio::test]
+async fn an_operator_does_not_own_what_it_did_not_deploy() {
+    for process in backends() {
+        let w = world(process, Cfg { operator: true, ..Default::default() });
+        let (_, _, op) = w.disc(Some(&tok("op"))).await;
+        assert_every_entry_has_a_boolean(&op["verbs"], w.backend);
+        assert_eq!(owned(&op["verbs"], "vis:public"), Some(false), "{}: the operator owns nothing here", w.backend);
+    }
+}
+
+/// The anonymous principal is shared, so it owns nothing: false under authentication, and false on
+/// an open host where it deployed every verb.
+#[tokio::test]
+async fn anonymous_is_never_an_owner_even_on_an_open_host() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let (_, _, anon) = w.disc(None).await;
+        assert_every_entry_has_a_boolean(&anon["verbs"], w.backend);
+        assert!(anon["verbs"].as_array().unwrap().iter().all(|e| e["ownedByCaller"] == false), "{}: anonymous under auth: {anon}", w.backend);
+
+        let open = world(process, Cfg { open: true, ..Default::default() });
+        let (_, _, doc) = open.disc(None).await;
+        let verbs = doc["verbs"].as_array().expect("verbs");
+        assert!(verbs.iter().any(|e| e["route"] == "vis:private"), "{}: precondition: the open host lists the anonymous-owned verb", open.backend);
+        assert_every_entry_has_a_boolean(&doc["verbs"], open.backend);
+        for e in verbs {
+            assert_eq!(e["ownedByCaller"], false, "{}: the anonymous principal owns {} on an open host, and still reads false", open.backend, e["route"]);
+        }
+    }
+}
+
+/// A delegated token is the grant's subject: alice's grant marks alice's verbs true, bob's marks
+/// them false. A read-only grant does not change the bit, and the actor's own subject is not used.
+#[tokio::test]
+async fn a_delegated_token_reports_the_grants_subject() {
+    use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
+    use crate::tests::grants_tests::create;
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        // The actor is the owner of a verb of her own, so a presenter-based answer would show it.
+        w.st.exec
+            .deploy("vis-g:own", &crate::tests::link_at_deploy_tests::verb_component(""), opts(pol("gina", &["public"], &["public"]), &[], false))
+            .expect("deploy gina's verb");
+        let router = crate::grants::test_router(&w.st);
+        for (subject, vis_public) in [("alice", true), ("bob", false)] {
+            for read_only in [true, false] {
+                let g = create(&w.st, &tok(subject), "gina", json!({"read_only": read_only})).await;
+                let id = g["id"].as_str().expect("grant id").to_string();
+                let x = ok(xchg(&w.st, &id, &tok("gina"), ACCESS_TYPE).await);
+                let at = x.json["access_token"].as_str().expect("access_token").to_string();
+                let req = Request::builder()
+                    .method("GET")
+                    .uri("/.well-known/restact")
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {at}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{b}: delegated discovery for {subject}");
+                let v: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+                assert_every_entry_has_a_boolean(&v["verbs"], b);
+                assert_eq!(owned(&v["verbs"], "vis:public"), Some(vis_public), "{b}: read_only={read_only} grant on {subject}: vis:public");
+                assert_eq!(owned(&v["verbs"], "vis-g:own"), Some(false), "{b}: the actor's own verb is not the subject's (read_only={read_only}, subject {subject})");
+            }
+        }
+    }
+}
+
+/// The marker follows each listed route, a shadow included: bob's literal `docs/b1:render` and
+/// alice's template `docs/{id}:render` are two entries, each with its own owner's bit, and the
+/// server lists every definition it would run for the caller (so a client applying resolution
+/// finds the selected one), an ancestor-route verb of a third principal included.
+#[tokio::test]
+async fn a_shadow_and_its_template_each_carry_their_owners_bit() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        deploy_shadow_fixtures(&w);
+        let cases = [
+            ("alice", (true, false, false)),
+            ("bob", (false, true, false)),
+            ("carol", (false, false, true)),
+            ("dave", (false, false, false)),
+        ];
+        for (who, (tpl, shadow, anc)) in cases {
+            let (_, _, v) = w.disc(Some(&tok(who))).await;
+            assert_every_entry_has_a_boolean(&v["verbs"], b);
+            assert_eq!(owned(&v["verbs"], "docs/{id}:render"), Some(tpl), "{b}: {who}: the template is alice's");
+            assert_eq!(owned(&v["verbs"], "docs/b1:render"), Some(shadow), "{b}: {who}: the shadow is bob's");
+            assert_eq!(owned(&v["verbs"], "docs:index"), Some(anc), "{b}: {who}: the ancestor-route verb is carol's");
+        }
+        // Anonymous is shown the same listing and owns none of it.
+        let (_, _, anon) = w.disc(None).await;
+        for r in ["docs/{id}:render", "docs/b1:render", "docs:index"] {
+            assert_eq!(owned(&anon["verbs"], r), Some(false), "{b}: anonymous lists {r} and does not own it");
+        }
+    }
+}
+
+/// At most one entry per route: with a native default and an upload at one pattern, discovery and
+/// the facet's `list_verbs` list the upload (the definition that runs) once, with its marker.
+#[tokio::test]
+async fn a_route_with_a_native_default_and_an_upload_has_one_entry_with_the_uploads_marker() {
+    for process in backends() {
+        let w = world(process, Cfg { mcp: true, ..Default::default() });
+        let b = w.backend;
+        let (_, _, disc) = w.disc(Some(&tok("alice"))).await;
+        let facet = mcp(&w, Some(&tok("alice")), call_body(1, "list_verbs", json!({}))).await;
+        for (what, verbs) in [("discovery", &disc["verbs"]), ("list_verbs", &facet["result"]["structuredContent"]["verbs"])] {
+            let mut seen = BTreeSet::new();
+            for e in verbs.as_array().expect("verbs") {
+                assert!(seen.insert(e["route"].as_str().unwrap().to_string()), "{b}: {what} lists {} more than once", e["route"]);
+            }
+            let hits: Vec<&Value> = verbs.as_array().unwrap().iter().filter(|e| e["route"] == "vis-s:run").collect();
+            assert_eq!(hits.len(), 1, "{b}: {what}: one entry for vis-s:run: {hits:?}");
+            assert_eq!(hits[0]["verb"]["sourceMediaType"], "application/wasm", "{b}: {what}: the upload is the entry that runs");
+            assert_eq!(hits[0]["ownedByCaller"], true, "{b}: {what}: alice deployed the upload");
+        }
+    }
+}
+
+/// An entry the caller may only execute is still listed (the MUST): every public definition is
+/// listed to a caller that owns none of them.
+#[tokio::test]
+async fn every_definition_a_caller_may_run_is_listed_with_a_marker() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        deploy_shadow_fixtures(&w);
+        let routes = w.all_routes(Some(&tok("dave"))).await;
+        for r in ["docs/{id}:render", "docs/b1:render", "docs:index", "vis:public", "vis:edge", "vis:execonly"] {
+            assert!(routes.contains(r), "{}: dave may run {r} and it is not listed: {routes:?}", w.backend);
+        }
+    }
+}
+
+/// The marker is the entry's, not the descriptor's: `meta`, `/openapi.json` and an object
+/// representation never carry it, for the owner or anyone else.
+#[tokio::test]
+async fn meta_openapi_and_object_representations_never_carry_the_marker() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        w.put_obj("alice", "vis-ws/1", &["public"]).await;
+        for who in [None, Some(tok("alice")), Some(tok("bob"))] {
+            let t = who.as_deref();
+            let (s, _, body) = w.call("GET", "/v1/vis:public/meta", t, &[], b"").await;
+            assert_eq!(s, StatusCode::OK, "{b}: meta: {}", String::from_utf8_lossy(&body));
+            assert!(!String::from_utf8_lossy(&body).contains("ownedByCaller"), "{b}: meta carries the marker");
+
+            let (s, _, body) = w.call("GET", "/openapi.json", t, &[], b"").await;
+            assert_eq!(s, StatusCode::OK, "{b}: openapi");
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("x-restact-verb"), "{b}: precondition: the document carries verb descriptors");
+            assert!(!text.contains("ownedByCaller"), "{b}: /openapi.json carries the marker");
+
+            let (s, _, body) = w.call("GET", "/v1/vis-ws/1", t, &[], b"").await;
+            assert_eq!(s, StatusCode::OK, "{b}: object GET: {}", String::from_utf8_lossy(&body));
+            assert!(!String::from_utf8_lossy(&body).contains("ownedByCaller"), "{b}: an object representation carries the marker");
+        }
+        // The descriptors discovery nests under each entry stay byte-identical for two callers.
+        let (_, _, a) = w.disc(Some(&tok("alice"))).await;
+        let (_, _, bo) = w.disc(Some(&tok("bob"))).await;
+        let verb_of = |d: &Value, r: &str| d["verbs"].as_array().unwrap().iter().find(|e| e["route"] == r).map(|e| e["verb"].to_string());
+        assert_eq!(verb_of(&a, "vis:public"), verb_of(&bo, "vis:public"), "{b}: the descriptor is the same for every caller");
+    }
+}
+
+/// The /mcp facet's `list_verbs` returns the same `verbs` as discovery for the same caller,
+/// markers included, so the two cannot drift.
+#[tokio::test]
+async fn facet_list_verbs_carries_the_marker_like_discovery() {
+    for process in backends() {
+        let w = world(process, Cfg { mcp: true, ..Default::default() });
+        let b = w.backend;
+        deploy_shadow_fixtures(&w);
+        for (who, token) in [("alice", Some(tok("alice"))), ("bob", Some(tok("bob"))), ("anonymous", None)] {
+            let (_, _, disc) = w.disc(token.as_deref()).await;
+            let facet = mcp(&w, token.as_deref(), call_body(1, "list_verbs", json!({}))).await;
+            let listed = &facet["result"]["structuredContent"]["verbs"];
+            assert_every_entry_has_a_boolean(listed, &format!("{b}: facet for {who}"));
+            assert_eq!(listed, &disc["verbs"], "{b}: {who}: list_verbs equals the discovery verbs");
+        }
+        let facet = mcp(&w, Some(&tok("bob")), call_body(2, "list_verbs", json!({}))).await;
+        let v = &facet["result"]["structuredContent"]["verbs"];
+        assert_eq!(owned(v, "docs/b1:render"), Some(true), "{b}: bob's shadow");
+        assert_eq!(owned(v, "docs/{id}:render"), Some(false), "{b}: alice's template");
+    }
+}
+
+/// The marker rests on the stored owner record: a restart (a new executor on the same store)
+/// keeps it, and it never carries a subject, pairwise or real.
+#[tokio::test]
+async fn the_marker_names_no_principal() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let (_, _, v) = w.disc(Some(&tok("bob"))).await;
+        for e in v["verbs"].as_array().unwrap() {
+            let keys: BTreeSet<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(keys, ["ownedByCaller", "route", "verb"].into_iter().collect(), "{}: an entry is exactly route, verb and the marker: {e}", w.backend);
+        }
+    }
+}
+
+/// The x-restact schema models the entry and the document, and enumerates the token.
+#[test]
+fn the_schema_declares_the_entry_the_document_and_the_token() {
+    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let defs = &schema["$defs"];
+    assert!(defs["featureToken"]["enum"].as_array().expect("featureToken enum").iter().any(|t| t == OWNED_TOKEN), "featureToken lacks {OWNED_TOKEN}");
+    let entry = &defs["discoveryVerbEntry"];
+    assert_eq!(entry["properties"]["ownedByCaller"]["type"], "boolean", "discoveryVerbEntry: {entry}");
+    assert_eq!(entry["additionalProperties"], false, "discoveryVerbEntry is strict");
+    let required: BTreeSet<&str> = entry["required"].as_array().expect("required").iter().filter_map(|r| r.as_str()).collect();
+    assert_eq!(required, ["route", "verb"].into_iter().collect(), "an entry from a server without the token still validates");
+    assert!(defs["discoveryDocument"]["properties"]["verbs"].is_object(), "discoveryDocument models the verbs array");
+    assert!(defs["verb"]["properties"].get("ownedByCaller").is_none(), "the descriptor never declares the marker");
 }

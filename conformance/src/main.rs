@@ -4212,6 +4212,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
+    owned_by_caller_checks(r, anon);
+
     vnd_checks(r, has_py, r.features.contains("source-languages"));
     http_verb_checks(r, disc);
 
@@ -7788,6 +7790,81 @@ fn schema_decl(c: &Client, route: &str) -> Result<(Option<serde_json::Value>, Op
         .ok_or_else(|| format!("{route} is missing from discovery"))?;
     let verb = e.get("verb").filter(|x| x.is_object()).ok_or_else(|| format!("{route}: discovery entry has no verb object"))?;
     Ok((verb.get("inputSchema").cloned(), verb.get("outputSchema").cloned()))
+}
+
+/// The discovery ownership marker (feature `verb-owned-by-caller`): every entry carries a boolean beside
+/// `route` and `verb`, the caller's own deployment reads `true`, and the anonymous principal reads `false`.
+/// The runner holds one token, so the two-principal and shadow cases are the host's own tests.
+fn owned_by_caller_checks(r: &mut Runner, anonymous: bool) {
+    const TOKEN: &str = "verb-owned-by-caller";
+    let private_default = r.features.contains("verb-private-default");
+    let entries = |c: &Client, anon: bool| -> Result<Vec<serde_json::Value>, String> {
+        let cl = if anon { c.anonymous() } else { c.fresh() };
+        let d = cl.send("GET", "/.well-known/restact", &[], None)?;
+        status(&d, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
+        Ok(v["verbs"].as_array().ok_or("discovery has no verbs array")?.clone())
+    };
+    if gate(r, "OPT/VERB-OWNED-01", TOKEN) {
+        r.run("OPT/VERB-OWNED-01", Level::Optional(TOKEN), |c| {
+            for anon in [false, true] {
+                let list = entries(c, anon)?;
+                if list.is_empty() {
+                    return Err("discovery lists no verbs, so the member cannot be checked".into());
+                }
+                for e in &list {
+                    if !e["ownedByCaller"].is_boolean() {
+                        return Err(format!("entry {} carries no boolean ownedByCaller: {}", e["route"], truncate(&e.to_string())));
+                    }
+                    if e["verb"].get("ownedByCaller").is_some() {
+                        return Err(format!("{}: the marker belongs to the entry, not the verb descriptor", e["route"]));
+                    }
+                }
+                if anon && list.iter().any(|e| e["ownedByCaller"] != false) {
+                    return Err("the anonymous principal must read false on every entry".into());
+                }
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/VERB-OWNED-02", TOKEN) {
+        r.run_cond("OPT/VERB-OWNED-02", |c| {
+            if anonymous {
+                return Ok(Some("no RESTACT_CONFORMANCE_TOKEN: the runner has no principal to own a verb".into()));
+            }
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let q = if private_default { "&exec=public" } else { "" };
+            let ct = [("content-type", "application/wasm")];
+            status(&c.send("POST", &format!("/v1/modules?verb=confowned:v{q}"), &ct, Some(&demo))?, 201)?;
+            let mine = entries(c, false)?;
+            let e = mine.iter().find(|e| e["route"] == "confowned:v").ok_or("the caller's own verb is missing from its listing")?;
+            if e["ownedByCaller"] != true {
+                return Err(format!("the deployer must read true on its own verb, got {}", e["ownedByCaller"]));
+            }
+            let anon = entries(c, true)?;
+            let e = anon.iter().find(|e| e["route"] == "confowned:v").ok_or("an exec=public verb must be listed to the anonymous caller")?;
+            if e["ownedByCaller"] != false {
+                return Err(format!("the anonymous caller must read false on a verb it did not deploy, got {}", e["ownedByCaller"]));
+            }
+            Ok(None)
+        });
+    }
+    if gate(r, "OPT/VERB-OWNED-03", TOKEN) && gate(r, "OPT/VERB-OWNED-03", "openapi-document") {
+        r.run("OPT/VERB-OWNED-03", Level::Optional(TOKEN), |c| {
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let loc = v["service"]["openapi"].as_str().ok_or("service.openapi missing from discovery")?;
+            let resp = c.send_ref("GET", loc, "/.well-known/restact", &[], None)?;
+            status(&resp, 200)?;
+            if !resp.body.contains("x-restact-verb") {
+                return Err("the OpenAPI document carries no verb descriptors, so the check would pass vacuously".into());
+            }
+            if resp.body.contains("ownedByCaller") {
+                return Err("the OpenAPI document must not carry ownedByCaller".into());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Whether discovery lists exactly this route (not a prefix of another).

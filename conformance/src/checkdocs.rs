@@ -450,6 +450,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/TYPED-02" Core "Native representation";
     "OPT/TYPED-03" Core "Native representation";
     "OPT/VERB-DESCRIPTION" Core "Verb declaration (deployment profile)";
+    "OPT/VERB-OWNED-01" Core "Discovery";
+    "OPT/VERB-OWNED-02" Core "Discovery";
+    "OPT/VERB-OWNED-03" Core "Discovery";
     "OPT/VERB-SCHEMAS-01" Core "Verb declaration (deployment profile)";
     "OPT/VERB-SCHEMAS-02" Core "Verb declaration (deployment profile)";
     "OPT/VND-01" Core "Errors";
