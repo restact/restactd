@@ -2615,6 +2615,40 @@ mod builtin_abort_tests {
         typedarray_from_dense_array => concat!("var a = ", dense!("19"), "; Uint8Array.from(a)");
     }
 
+    // Array with, toSpliced and toSorted copy their source an index at a time, String.raw appends a template string per index,
+    // TypedArray join reads and converts each element: one native loop each, over a source as large as the heap allows.
+    abort_cases! {
+        array_with_arraylike => "Array.prototype.with.call({ length: 1 << 20 }, 0, 1)";
+        array_to_spliced_arraylike => "Array.prototype.toSpliced.call({ length: 1 << 20 }, 0, 0, 1)";
+        array_to_sorted_arraylike => "Array.prototype.toSorted.call({ length: 1 << 20 })";
+        array_with_holey_array => "new Array(1 << 20).with(0, 1)";
+        array_to_spliced_holey_array => "new Array(1 << 20).toSpliced(0, 0, 1)";
+        array_to_sorted_holey_array => "new Array(1 << 20).toSorted()";
+        string_raw_arraylike => "String.raw({ raw: { length: 1 << 20 } })";
+        string_raw_with_substitutions => "String.raw.apply(null, [{ raw: { length: 60000 } }].concat(new Array(59999).fill('s')))";
+        typedarray_join => "new Uint8Array(1 << 21).join()";
+        typedarray_join_with_separator => "new Uint8Array(1 << 20).join(', ')";
+        typedarray_join_wide_elements => "new Float64Array(1 << 19).join()";
+        typedarray_to_locale_string => "new Uint8Array(1 << 18).toLocaleString()";
+        typedarray_slice_species_of_another_type => "var u = new Uint8Array(1 << 20); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; u.slice()";
+        // The 31 and 33 element cases are the debit of the indices after the last poll, which the loop around them would not
+        // otherwise reach.
+        array_with_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.with.call(o, 0, 1); }";
+        array_with_33_element_arraylike_in_a_loop => "var o = { length: 33 }; for (var j = 0; j < 3000; j++) { Array.prototype.with.call(o, 0, 1); }";
+        array_to_spliced_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.toSpliced.call(o, 0, 0, 1); }";
+        array_to_sorted_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.toSorted.call(o); }";
+        string_raw_31_element_arraylike_in_a_loop => "var t = { raw: { length: 31 } }; for (var j = 0; j < 3000; j++) { String.raw(t); }";
+        typedarray_join_31_elements_in_a_loop => "var u = new Uint8Array(31); for (var j = 0; j < 3000; j++) { u.join(); }";
+    }
+
+    // A dense array, built by dense! under DENSE_CAP: the copy of 2**19 elements.
+    dense_abort_cases! {
+        array_with_dense_array => concat!("var a = ", dense!("19"), "; a.with(0, 1)");
+        array_to_spliced_dense_array => concat!("var a = ", dense!("19"), "; a.toSpliced(0, 0, 1)");
+        array_to_sorted_dense_array => concat!("var a = ", dense!("19"), "; a.toSorted()");
+        string_raw_dense_array => concat!("var a = ", dense!("19"), "; String.raw({ raw: a })");
+    }
+
     // The sweep's sites. Setup is by doubling and by builtins that a 3-tick cap does not trip in (see
     // `the_sweep_victims_finish_under_the_cap`): a cell that ended in its own setup would pass without reaching its builtin.
     abort_cases! {
@@ -2952,6 +2986,29 @@ mod builtin_abort_tests {
         }
     }
 
+    /// One test per operation, so a failure names the builtin that left memory behind.
+    macro_rules! leak_cases {
+        ($($name:ident => $setup:expr, $script:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                an_aborted_script_leaves_nothing_behind($setup, $script, stringify!($name));
+            }
+        )*};
+    }
+
+    // A copy, a template string or a join cut off while it fills its result frees the half-built array or string and, for a
+    // species slice, the typed array the constructor returned: the memory in use after the abort is what it was before.
+    leak_cases! {
+        an_aborted_array_with_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.with.call(o, 0, 1)";
+        an_aborted_array_to_spliced_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.toSpliced.call(o, 0, 0, 1)";
+        an_aborted_array_to_sorted_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.toSorted.call(o)";
+        an_aborted_string_raw_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "String.raw({ raw: o })";
+        an_aborted_string_raw_of_a_long_template_frees_what_it_holds => "var o = { raw: { length: 1 << 19 } }; o.raw.length;", "String.raw(o)";
+        an_aborted_typedarray_join_frees_what_it_holds => "var u = new Uint8Array(1 << 21); u[0] = 1;", "u.join()";
+        an_aborted_wide_typedarray_join_frees_what_it_holds => "var u = new Float64Array(1 << 19); u[0] = 1;", "u.join(', ')";
+        an_aborted_typedarray_slice_into_another_type_frees_what_it_holds => "var u = new Uint8Array(1 << 20); u[0] = 1; u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } };", "u.slice()";
+    }
+
     /// The running result of `**` is freed when one of its multiplications is cut off.
     #[test]
     fn an_aborted_pow_frees_its_result() {
@@ -3069,6 +3126,15 @@ mod builtin_abort_tests {
         sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()", super::CAP;
         indexof => dense!("19"), "v.length = 0", "v.indexOf(2)", super::DENSE_CAP;
         typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")"), super::DENSE_CAP;
+        reentrant_array_with_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.with.call(v, 0, 1)", super::CAP;
+        reentrant_array_to_spliced_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSpliced.call(v, 0, 0, 1)", super::CAP;
+        reentrant_array_to_sorted_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSorted.call(v)", super::CAP;
+        reentrant_array_with_dense => dense!("19"), "v.length = 0", "v.with(0, 1)", super::DENSE_CAP;
+        reentrant_array_to_spliced_dense => dense!("19"), "v.length = 0", "v.toSpliced(0, 0, 1)", super::DENSE_CAP;
+        reentrant_string_raw => "{ length: 1 << 16 }", "v.length = 0", "String.raw({ raw: v })", super::CAP;
+        reentrant_typedarray_join => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.join()", super::CAP;
+        reentrant_typedarray_join_wide => "new Float64Array(1 << 18)", "v.buffer.transfer()", "v.join()", super::CAP;
+        reentrant_typedarray_slice_species => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; v.slice()", super::CAP;
     }
 }
 

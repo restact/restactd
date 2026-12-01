@@ -1605,3 +1605,331 @@ fn typedarray_from_and_constructor_agree_on_array_likes_of_every_length_around_a
     let a = script_answer("lengths around a chunk", body);
     assert_one_of("lengths around a chunk", &a, &["ok:0"]);
 }
+
+// Array with, toSpliced and toSorted copy their source one element at a time: a fast array with a js_dup each, an array-like
+// or holey array through the generic property read (300 fuel an index), so a source of 64 Ki indices is a stretch of tens of
+// millions of fuel with no clock read. String.raw reads and appends one template string per index.
+hot_cases! {
+    array_with_arraylike_in_a_loop => "var o = { length: 1 << 16 }; for (;;) { Array.prototype.with.call(o, 0, 1); }";
+    array_with_holey_array_in_a_loop => "var a = new Array(1 << 16); for (;;) { a.with(0, 1); }";
+    array_with_dense_array_in_a_loop => "var a = new Array(1 << 17).fill(1); for (;;) { a.with(0, 1); }";
+    array_to_spliced_arraylike_in_a_loop => "var o = { length: 1 << 16 }; for (;;) { Array.prototype.toSpliced.call(o, 0, 0, 1); }";
+    array_to_spliced_arraylike_middle_in_a_loop => "var o = { length: 1 << 16 }; for (;;) { Array.prototype.toSpliced.call(o, 100, 50, 1, 2); }";
+    array_to_spliced_holey_array_in_a_loop => "var a = new Array(1 << 16); for (;;) { a.toSpliced(0, 0, 1); }";
+    array_to_spliced_dense_array_in_a_loop => "var a = new Array(1 << 17).fill(1); for (;;) { a.toSpliced(0, 0, 1); }";
+    array_to_sorted_arraylike_in_a_loop => "var o = { length: 1 << 16 }; for (;;) { Array.prototype.toSorted.call(o); }";
+    array_to_sorted_holey_array_in_a_loop => "var a = new Array(1 << 16); for (;;) { a.toSorted(); }";
+    array_to_sorted_dense_array_in_a_loop => "var a = new Array(1 << 17).fill(1); for (;;) { a.toSorted(); }";
+    string_raw_arraylike_in_a_loop => "var r = { length: 1 << 17 }; for (;;) { String.raw({ raw: r }); }";
+    string_raw_array_of_strings_in_a_loop => "var r = new Array(1 << 17).fill('ab'); for (;;) { String.raw({ raw: r }); }";
+    string_raw_with_substitutions_in_a_loop => "var a = [{ raw: { length: 60000 } }].concat(new Array(59999).fill('s')); for (;;) { String.raw.apply(null, a); }";
+    typedarray_join_in_a_loop => "var u = new Uint8Array(1 << 18); for (;;) { u.join(); }";
+    typedarray_join_with_separator_in_a_loop => "var u = new Uint8Array(1 << 18); for (;;) { u.join(', '); }";
+    typedarray_join_wide_elements_in_a_loop => "var u = new Float64Array(1 << 17); for (;;) { u.join(); }";
+    typedarray_to_locale_string_in_a_loop => "var u = new Uint8Array(1 << 16); for (;;) { u.toLocaleString(); }";
+    typedarray_slice_species_of_another_type_in_a_loop => "var u = new Uint8Array(1 << 19); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
+    typedarray_slice_species_of_a_shorter_view_in_a_loop => "var u = new Uint8Array(1 << 19); u.constructor = { [Symbol.species]: function (n) { return new Uint8Array(n); } }; for (;;) { u.slice(); }";
+    json_stringify_200k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1; for (;;) { JSON.stringify(o); }";
+    json_stringify_replacer_array_of_32k_keys_in_a_loop => "var o = {}, ks = []; for (var k = 0; k < 32768; k++) { o['k' + k] = 1; ks.push('k' + k); } for (;;) { JSON.stringify(o, ks); }";
+    json_stringify_getters_in_a_loop => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true }); for (;;) { JSON.stringify(o); }";
+    json_stringify_to_json_members_in_a_loop => "var o = {}, t = { toJSON: function () { return 1; } }; for (var k = 0; k < 50000; k++) o['k' + k] = t; for (;;) { JSON.stringify(o); }";
+    json_stringify_with_indent_in_a_loop => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1; for (;;) { JSON.stringify(o, null, 2); }";
+}
+
+// A loop of 31 stays under one chunk of 32 and a loop of 33 polls once inside the call: the 33 stays a control, the 31 is
+// charged only by the debit after the loop.
+hot_cases! {
+    array_with_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (;;) { Array.prototype.with.call(a, 0, 1); }";
+    control_array_with_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (;;) { Array.prototype.with.call(a, 0, 1); }";
+    array_to_spliced_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (;;) { Array.prototype.toSpliced.call(a, 0, 0, 1); }";
+    control_array_to_spliced_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (;;) { Array.prototype.toSpliced.call(a, 0, 0, 1); }";
+    array_to_sorted_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (;;) { Array.prototype.toSorted.call(a); }";
+    control_array_to_sorted_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (;;) { Array.prototype.toSorted.call(a); }";
+    string_raw_31_element_arraylike_in_a_loop => "var a = { raw: { length: 31 } }; for (;;) { String.raw(a); }";
+    control_string_raw_33_element_arraylike_in_a_loop => "var a = { raw: { length: 33 } }; for (;;) { String.raw(a); }";
+    typedarray_join_31_elements_in_a_loop => "var u = new Uint8Array(31); for (;;) { u.join(); }";
+    control_typedarray_join_33_elements_in_a_loop => "var u = new Uint8Array(33); for (;;) { u.join(); }";
+    typedarray_slice_species_31_elements_in_a_loop => "var u = new Uint8Array(31); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
+    control_typedarray_slice_species_33_elements_in_a_loop => "var u = new Uint8Array(33); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
+    json_stringify_31_property_object_in_a_loop => "var o = {}; for (var k = 0; k < 31; k++) o['k' + k] = 1; for (;;) { JSON.stringify(o); }";
+    control_json_stringify_33_property_object_in_a_loop => "var o = {}; for (var k = 0; k < 33; k++) o['k' + k] = 1; for (;;) { JSON.stringify(o); }";
+}
+
+// Tiny sources in a loop: a charge for work not done would show as a tick that costs too little fuel (ADR-0182 D3's floor).
+floor_cases! {
+    array_with_tiny_in_a_loop => "var a = [1, 2, 3, 4]; for (;;) { a.with(0, 1); }";
+    array_to_spliced_tiny_in_a_loop => "var a = [1, 2, 3, 4]; for (;;) { a.toSpliced(0, 1); }";
+    array_to_sorted_tiny_in_a_loop => "var a = [3, 1, 2, 4]; for (;;) { a.toSorted(); }";
+    array_with_tiny_arraylike_in_a_loop => "var o = { length: 4 }; for (;;) { Array.prototype.with.call(o, 0, 1); }";
+    string_raw_tiny_in_a_loop => "var t = { raw: ['a', 'b', 'c'] }; for (;;) { String.raw(t, 1, 2); }";
+    typedarray_join_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.join(); }";
+    typedarray_slice_species_tiny_in_a_loop => "var u = new Uint8Array(4); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
+}
+
+// The call's own allocation (a JSON string, a typed array) is over the ceiling before the site is called: the floor is what a
+// charge at the site could break.
+floor_only_cases! {
+    json_stringify_tiny_object_in_a_loop => "var o = { a: 1, b: 2 }; for (;;) { JSON.stringify(o); }";
+    json_stringify_tiny_object_with_replacer_array_in_a_loop => "var o = { a: 1, b: 2, c: 3 }, k = ['a', 'c']; for (;;) { JSON.stringify(o, k); }";
+}
+
+/// A deadline cell whose operands are built before the marker: the build is interpreted code, and its own clock reads
+/// would otherwise end the call before the builtin starts.
+fn deadline_after_setup(name: &str, setup: &str, body: &str) {
+    let Some(sh) = shared() else { return };
+    let r = run(sh, &format!("function invoke(i){{ {WARMUP}{setup} log('hot'); {body} }}"), Some(DEADLINE_READS));
+    assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
+    assert!(
+        matches!(r.outcome, Outcome::Deadline),
+        "{name}: the clock import's error must end the call within {DEADLINE_READS} reads of the builtin starting, got: {} ({} reads, {} after the marker)",
+        r.outcome,
+        r.reads.len(),
+        r.reads.len() - r.marker.unwrap_or(0)
+    );
+}
+
+macro_rules! deadline_setup_cases {
+    ($($name:ident => $setup:expr, $body:expr;)*) => {$(
+        #[test]
+        fn $name() { deadline_after_setup(stringify!($name), $setup, $body); }
+    )*};
+}
+
+// A deadline in the clock import ends each loop.
+deadline_cases! {
+    deadline_ends_array_with_arraylike => "Array.prototype.with.call({ length: 1 << 20 }, 0, 1);";
+    deadline_ends_array_to_spliced_arraylike => "Array.prototype.toSpliced.call({ length: 1 << 20 }, 0, 0, 1);";
+    deadline_ends_array_to_sorted_arraylike => "Array.prototype.toSorted.call({ length: 1 << 20 });";
+    deadline_ends_string_raw_arraylike => "String.raw({ raw: { length: 1 << 20 } });";
+    deadline_ends_typedarray_join => "new Uint8Array(1 << 21).join();";
+    deadline_ends_typedarray_join_wide_elements => "new Float64Array(1 << 19).join();";
+    deadline_ends_typedarray_slice_species_of_another_type => "var u = new Uint8Array(1 << 20); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; u.slice();";
+}
+
+deadline_setup_cases! {
+    deadline_ends_array_with_dense_array => "var a = new Array(1 << 19).fill(1);", "a.with(0, 1);";
+    deadline_ends_json_stringify_200k_properties => "var o = {}; for (var k = 0; k < 200000; k++) o['k' + k] = 1;", "JSON.stringify(o);";
+    deadline_ends_json_stringify_replacer_array => "var o = {}, ks = []; for (var k = 0; k < 32768; k++) { o['k' + k] = 1; ks.push('k' + k); }", "JSON.stringify(o, ks);";
+    deadline_ends_json_stringify_getters => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true });", "JSON.stringify(o);";
+}
+
+// The interrupt error's hooks shrink or detach the source mid-loop: the call ends with cpu-budget and no callback runs.
+reentrancy_cases! {
+    reentrancy_array_with_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.with.call(v, 0, 1)";
+    reentrancy_array_to_spliced_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSpliced.call(v, 0, 0, 1)";
+    reentrancy_array_to_sorted_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSorted.call(v)";
+    reentrancy_string_raw => "{ length: 1 << 16 }", "v.length = 0", "String.raw({ raw: v })";
+    reentrancy_typedarray_join => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.join()";
+    reentrancy_typedarray_join_wide => "new Float64Array(1 << 18)", "v.buffer.transfer()", "v.join()";
+    reentrancy_typedarray_slice_species => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; v.slice()";
+}
+
+reentrancy_cases_at! {
+    reentrancy_array_with_dense => dense!("19"), "v.length = 0", "v.with(0, 1)", DENSE_TICKS;
+    reentrancy_array_to_spliced_dense => dense!("19"), "v.length = 0", "v.toSpliced(0, 0, 1)", DENSE_TICKS;
+    reentrancy_array_to_sorted_dense => dense!("19"), "v.length = 0", "v.toSorted()", DENSE_TICKS;
+    reentrancy_json_stringify_properties => JSON_VICTIM, "delete v.k5; v.k70000 = 2", "JSON.stringify(v)", JSON_TICKS;
+    reentrancy_json_stringify_replacer_array => JSON_VICTIM, "delete v.k5", "JSON.stringify(v, Object.keys(v))", JSON_TICKS;
+}
+
+/// An object of 100,000 properties, built by an interpreted loop: it takes about 25 ticks, so the JSON cells run under a cap
+/// above that and their stringify (well over a hundred ticks) must take the call past it.
+const JSON_VICTIM: &str = "(function () { var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1; return o; })()";
+const JSON_TICKS: u32 = 60;
+
+/// The victims of the cells above, built by code their cap does not trip in: a cell that ended in its own setup would
+/// answer cpu-budget without reaching the builtin it is about.
+#[test]
+fn the_array_string_join_and_json_victims_finish_under_their_tick_caps() {
+    let Some(sh) = shared() else { return };
+    for (name, build, ticks) in [
+        ("array-like of 64 Ki", "{ length: 1 << 16 }", 3),
+        ("2**19 typed array", "new Uint8Array(1 << 19)", 3),
+        ("2**18 wide typed array", "new Float64Array(1 << 18)", 3),
+        ("dense array", dense!("19"), DENSE_TICKS),
+        ("100k property object", JSON_VICTIM, JSON_TICKS),
+    ] {
+        let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(ticks));
+        assert!(builder_ok(&r), "the {name} victim does not finish under the {ticks}-tick cap: {}", r.answer);
+    }
+}
+
+// Script that runs while a loop reads its source (a getter, a valueOf, a replacer, a proxy trap) may delete elements, set
+// length and throw. The answer stays the one the reads give, whatever the patch does with polls: these cells hold before
+// and after it.
+#[test]
+fn array_with_arraylike_whose_getter_deletes_a_later_element() {
+    let body = "var o = { length: 8 }; for (var k = 0; k < 8; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 2) { delete o[5]; o.length = 0; } return k + 1; }, configurable: true }); })(k); } return 'ok:' + Array.prototype.with.call(o, 1, 99).join();";
+    let a = script_answer("with: getter deletes a later element", body);
+    assert_one_of("with: getter deletes a later element", &a, &["ok:1,99,3,4,5,,7,8"]);
+}
+
+#[test]
+fn array_to_spliced_arraylike_whose_getter_deletes_a_later_element() {
+    let body = "var o = { length: 8 }; for (var k = 0; k < 8; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 2) { delete o[5]; o.length = 0; } return k + 1; }, configurable: true }); })(k); } return 'ok:' + Array.prototype.toSpliced.call(o, 1, 1, 'x').join();";
+    let a = script_answer("toSpliced: getter deletes a later element", body);
+    assert_one_of("toSpliced: getter deletes a later element", &a, &["ok:1,x,3,4,5,,7,8"]);
+}
+
+#[test]
+fn array_to_sorted_arraylike_whose_getter_throws_mid_read() {
+    let body = "var o = { length: 100 }; for (var k = 0; k < 100; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 60) throw new RangeError('stop'); return k; } }); })(k); } Array.prototype.toSorted.call(o); return 'ok:no throw';";
+    let a = script_answer("toSorted: getter throws", body);
+    assert_one_of("toSorted: getter throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn array_with_and_to_spliced_proxy_trap_that_throws_mid_read() {
+    for op in ["Array.prototype.with.call(p, 0, 1)", "Array.prototype.toSpliced.call(p, 0, 0, 1)", "Array.prototype.toSorted.call(p)"] {
+        let body = format!("var n = 0, p = new Proxy({{ length: 200 }}, {{ has: function () {{ return true; }}, get: function (t, k) {{ if (k === 'length') return 200; if (++n === 100) throw new TypeError('trap'); return 1; }} }}); {op}; return 'ok:no throw';");
+        let a = script_answer(op, &body);
+        assert_one_of(op, &a, &["threw:TypeError"]);
+    }
+}
+
+#[test]
+fn array_to_sorted_whose_comparator_empties_the_source_keeps_the_copy() {
+    let body = "var a = []; for (var k = 0; k < 100; k++) a.push((k * 37) % 101); var r = a.toSorted(function (x, y) { a.length = 0; return x - y; }); return 'ok:' + r.length + ',' + a.length + ',' + (r[0] === 0 && r[99] === 100);";
+    let a = script_answer("toSorted: comparator empties the source", body);
+    assert_one_of("toSorted: comparator empties the source", &a, &["ok:100,0,true"]);
+}
+
+#[test]
+fn array_copies_agree_with_the_in_place_forms_for_every_length_around_a_chunk() {
+    // The reference is Array.from + the in-place operation; the array-like and the holey array go through the generic read.
+    let body = "var bad = []; for (var n = 0; n < 70; n++) { var o = { length: n }, h = new Array(n), d = []; for (var k = 0; k < n; k++) { o[k] = (k * 7) % 11; h[k] = (k * 7) % 11; d.push((k * 7) % 11); } for (var src of [o, h, d]) { var ref = Array.from(src); var w = ref.slice(), s = ref.slice(), t = ref.slice().sort(); if (n > 0) w[n - 1] = 'w'; s.splice(1, 2, 'a', 'b', 'c'); var A = Array.prototype; if (n > 0 && A.with.call(src, n - 1, 'w') + '' !== w + '') bad.push('with' + n); if (A.toSpliced.call(src, 1, 2, 'a', 'b', 'c') + '' !== s + '') bad.push('spliced' + n); if (A.toSorted.call(src) + '' !== t + '') bad.push('sorted' + n); } } return 'ok:' + bad.join();";
+    let a = script_answer("copies around a chunk", body);
+    assert_one_of("copies around a chunk", &a, &["ok:"]);
+    if !a.is_empty() {
+        assert_eq!(a, "ok:", "a copy differs from its in-place form for these lengths");
+    }
+}
+
+#[test]
+fn array_with_out_of_range_index_throws_before_reading() {
+    let body = "var n = 0, o = { length: 8, get 0() { n++; return 1; } }; try { Array.prototype.with.call(o, 8, 1); } catch (e) { return 'ok:' + e.name + ',' + n; } return 'ok:no throw';";
+    let a = script_answer("with: out of range", body);
+    assert_one_of("with: out of range", &a, &["ok:RangeError,0"]);
+}
+
+#[test]
+fn string_raw_whose_raw_element_getter_deletes_a_later_one() {
+    let body = "var o = { length: 8 }; for (var k = 0; k < 8; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 2) { delete o[5]; o.length = 0; } return k + 1; }, configurable: true }); })(k); } return 'ok:' + String.raw({ raw: o }, 'a', 'b', 'c', 'd', 'e', 'f', 'g');";
+    let a = script_answer("String.raw: element deleted mid-read", body);
+    assert_one_of("String.raw: element deleted mid-read", &a, &["ok:1a2b3c4d5eundefinedf7g8"]);
+}
+
+#[test]
+fn string_raw_whose_element_conversion_throws_mid_read() {
+    let body = "var o = { length: 100 }; for (var k = 0; k < 100; k++) o[k] = k === 60 ? { toString: function () { throw new RangeError('stop'); } } : 'x'; String.raw({ raw: o }); return 'ok:no throw';";
+    let a = script_answer("String.raw: toString throws", body);
+    assert_one_of("String.raw: toString throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn string_raw_whose_substitution_conversion_throws_mid_read() {
+    let body = "var o = { length: 100 }, s = []; for (var k = 0; k < 100; k++) { o[k] = 'x'; s.push(k === 70 ? { toString: function () { throw new TypeError('stop'); } } : 'y'); } String.raw.apply(null, [{ raw: o }].concat(s)); return 'ok:no throw';";
+    let a = script_answer("String.raw: substitution throws", body);
+    assert_one_of("String.raw: substitution throws", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn string_raw_agrees_with_a_manual_build_for_every_length_around_a_chunk() {
+    let body = "var bad = []; for (var n = 0; n < 70; n++) { var o = { length: n }, subs = [], want = ''; for (var k = 0; k < n; k++) { o[k] = k % 3 ? 'r' + k : { toString: function () { return 'T'; } }; subs.push('s' + k); } for (var i = 0; i < n; i++) { want += String(o[i]); if (i < n - 1 && i < subs.length) want += subs[i]; } if (String.raw.apply(null, [{ raw: o }].concat(subs)) !== want) bad.push(n); } return 'ok:' + bad.join();";
+    let a = script_answer("String.raw around a chunk", body);
+    assert_one_of("String.raw around a chunk", &a, &["ok:"]);
+    if !a.is_empty() {
+        assert_eq!(a, "ok:", "String.raw differs from a manual build for these lengths");
+    }
+}
+
+#[test]
+fn typedarray_join_whose_separator_detaches_the_buffer() {
+    // ToString(separator) runs script before the loop: the loop reads no element and adds the separators of the old length.
+    let body = "var u = new Uint8Array(1 << 16); var r = u.join({ toString: function () { u.buffer.transfer(); return '-'; } }); return 'ok:' + r.length + ',' + (r.indexOf('0') < 0);";
+    let a = script_answer("join: separator detaches", body);
+    assert_one_of("join: separator detaches", &a, &["ok:65535,true"]);
+}
+
+#[test]
+fn typedarray_join_whose_separator_shrinks_the_buffer() {
+    let body = "var rab = new ArrayBuffer(1 << 16, { maxByteLength: 1 << 17 }), u = new Uint8Array(rab); var r = u.join({ toString: function () { rab.resize(8); return '-'; } }); return 'ok:' + r.length + ',' + r.slice(0, 15);";
+    let a = script_answer("join: separator shrinks", body);
+    assert_one_of("join: separator shrinks", &a, &["ok:65543,0-0-0-0-0-0-0-0"]);
+}
+
+#[test]
+fn typedarray_to_locale_string_whose_element_method_detaches_the_buffer() {
+    let body = "var u = new Uint8Array(100), old = Number.prototype.toLocaleString; Number.prototype.toLocaleString = function () { u.buffer.transfer(); return 'x'; }; var r; try { r = u.toLocaleString(); } finally { Number.prototype.toLocaleString = old; } return 'ok:' + r.length + ',' + r[0];";
+    let a = script_answer("toLocaleString: element method detaches", body);
+    assert_one_of("toLocaleString: element method detaches", &a, &["ok:100,x", "threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_join_and_slice_agree_with_a_manual_build_for_every_length_around_a_chunk() {
+    let body = "var bad = []; for (var n = 0; n < 70; n++) { var u = new Uint8Array(n), f = new Float32Array(n), want = [], wantf = []; for (var k = 0; k < n; k++) { u[k] = k * 5; f[k] = k + 0.5; want.push(k * 5 & 255); wantf.push(k + 0.5); } if (u.join() !== want.join(',') || u.join('--') !== want.join('--') || f.join(' ') !== wantf.join(' ')) bad.push('join' + n); u.constructor = { [Symbol.species]: function (m) { return new Float64Array(m); } }; var s = u.slice(); if (!(s instanceof Float64Array) || s.length !== n || Array.from(s).join() !== want.join(',')) bad.push('slice' + n); var s2 = u.slice(1, n - 1 < 1 ? 1 : n - 1); if (s2.length !== Math.max(0, n - 2) && n > 1) bad.push('slice2-' + n); } return 'ok:' + bad.join();";
+    let a = script_answer("typed array join and slice around a chunk", body);
+    assert_one_of("typed array join and slice around a chunk", &a, &["ok:"]);
+    if !a.is_empty() {
+        assert_eq!(a, "ok:", "a join or slice differs from a manual build for these lengths");
+    }
+}
+
+#[test]
+fn typedarray_slice_species_that_detaches_the_source_mid_construction() {
+    let body = "var u = new Uint8Array(1 << 16); u.constructor = { [Symbol.species]: function (n) { u.buffer.transfer(); return new Float64Array(n); } }; var r = u.slice(); return 'ok:' + r.length;";
+    let a = script_answer("slice: species detaches the source", body);
+    assert_one_of("slice: species detaches the source", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn json_stringify_whose_to_json_deletes_the_later_properties() {
+    let body = "var o = {}; for (var k = 0; k < 100; k++) o['k' + k] = k === 5 ? { toJSON: function () { for (var j = 6; j < 100; j++) delete o['k' + j]; return 't'; } } : k; var r = JSON.parse(JSON.stringify(o)); return 'ok:' + Object.keys(r).length + ',' + r.k5;";
+    let a = script_answer("JSON: toJSON deletes later properties", body);
+    assert_one_of("JSON: toJSON deletes later properties", &a, &["ok:6,t"]);
+}
+
+#[test]
+fn json_stringify_whose_getter_adds_and_deletes_properties_mid_loop() {
+    let body = "var o = {}; for (var k = 0; k < 100; k++) o['k' + k] = k; Object.defineProperty(o, 'k3', { get: function () { delete o.k50; o.added = 1; return 'g'; }, enumerable: true, configurable: true }); var r = JSON.parse(JSON.stringify(o)); return 'ok:' + Object.keys(r).length + ',' + r.k3 + ',' + ('added' in r);";
+    let a = script_answer("JSON: getter edits the object", body);
+    assert_one_of("JSON: getter edits the object", &a, &["ok:99,g,false"]);
+}
+
+#[test]
+fn json_stringify_whose_replacer_function_throws_mid_loop() {
+    let body = "var o = {}; for (var k = 0; k < 100; k++) o['k' + k] = k; JSON.stringify(o, function (key, v) { if (key === 'k60') throw new RangeError('stop'); return v; }); return 'ok:no throw';";
+    let a = script_answer("JSON: replacer throws", body);
+    assert_one_of("JSON: replacer throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn json_stringify_whose_replacer_array_is_emptied_by_a_getter_mid_read() {
+    let body = "var r = []; for (var k = 0; k < 100; k++) r.push('k' + k); Object.defineProperty(r, 50, { get: function () { r.length = 0; return 'k50'; } }); var o = {}; for (var k = 0; k < 100; k++) o['k' + k] = k; var out = JSON.parse(JSON.stringify(o, r)); return 'ok:' + Object.keys(out).length;";
+    let a = script_answer("JSON: replacer array emptied", body);
+    assert_one_of("JSON: replacer array emptied", &a, &["ok:51"]);
+}
+
+#[test]
+fn json_stringify_replacer_array_of_numbers_strings_wrappers_and_duplicates() {
+    let body = "var o = {}; for (var k = 0; k < 70; k++) o['k' + k] = k; o[1] = 'one'; var r = ['k1', 1, 'k1', new String('k2'), new Number(7), {}, 'absent', 'k69']; return 'ok:' + JSON.stringify(o, r);";
+    let a = script_answer("JSON: replacer array forms", body);
+    assert_one_of("JSON: replacer array forms", &a, &["ok:{\"k1\":1,\"1\":\"one\",\"k2\":2,\"k69\":69}"]);
+}
+
+#[test]
+fn json_stringify_of_an_object_with_a_proxy_that_throws_in_get() {
+    let body = "var n = 0, p = new Proxy({}, { ownKeys: function () { var k = []; for (var i = 0; i < 100; i++) k.push('k' + i); return k; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; }, get: function () { if (++n === 70) throw new TypeError('trap'); return 1; } }); JSON.stringify(p); return 'ok:no throw';";
+    let a = script_answer("JSON: proxy get throws", body);
+    assert_one_of("JSON: proxy get throws", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn json_stringify_agrees_with_a_manual_build_for_every_property_count_around_a_chunk() {
+    let body = "var bad = []; for (var n = 0; n < 70; n++) { var o = {}, parts = [], listed = []; for (var k = 0; k < n; k++) { o['p' + k] = k % 2 ? k : 's' + k; parts.push('\"p' + k + '\":' + (k % 2 ? k : '\"s' + k + '\"')); if (k % 3 === 0) listed.push('p' + k); } if (JSON.stringify(o) !== '{' + parts.join(',') + '}') bad.push('all' + n); var want = parts.filter(function (_, k) { return k % 3 === 0; }); if (JSON.stringify(o, listed) !== '{' + want.join(',') + '}') bad.push('list' + n); if (n > 0 && JSON.stringify(o, null, 1) !== '{\\n ' + parts.map(function (p) { return p.replace(':', ': '); }).join(',\\n ') + '\\n}') bad.push('indent' + n); } return 'ok:' + bad.join();";
+    let a = script_answer("JSON around a chunk", body);
+    assert_one_of("JSON around a chunk", &a, &["ok:"]);
+    if !a.is_empty() {
+        assert_eq!(a, "ok:", "JSON.stringify differs from a manual build for these property counts");
+    }
+}
