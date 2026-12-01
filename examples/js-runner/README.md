@@ -52,7 +52,7 @@ A host with no fuel or epochs ends a call by making `wasi:clocks/monotonic-clock
 the runner does around that import is part of its interface.
 
 - Every interrupt-handler call reads `monotonic-clock.now`, the one that follows a stack overflow included. The
-  reads a script makes itself (creating the context, `performance.now()`) only add read points.
+  reads a script makes itself through `performance.now()` only add read points.
 - A trap in that import ends the instance wherever the read happens: in script callbacks a builtin makes, in
   `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, after a swallowed tick-cap trip, after the heap cap
   refused an allocation, and after a stack overflow.
