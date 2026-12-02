@@ -2,17 +2,16 @@
 status: accepted
 amends: [139]
 summary: >-
-  Each discovery verb entry gains ownedByCaller beside route and verb (feature verb-owned-by-caller, always
-  advertised): true when the caller owns the definition at that route, else false, and always false for anonymous.
-  Not in the verb descriptor, so meta, /openapi.json and $verbs lack it. One builder serves discovery and list_verbs.
-  It names no principal and grants nothing.
+  Each discovery verb entry gains ownedByCaller (feature verb-owned-by-caller, always advertised): true when the
+  caller owns the definition at that route and its owner also wrote the code, declarations and props (D7); else
+  false, always for anonymous. Not in the verb descriptor. One builder serves discovery and list_verbs. Names no principal.
 ---
 # ADR-0191 — The discovery ownership marker (restact#222)
 
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), including the Standard text (a paragraph in the
 core draft's "Discovery" section, a Security Considerations bullet, a feature-token registry row and the x-restact
 schema's token list and new `$defs`). **Amends:** ADR-0139 (the listing gains one member per entry; D2 below states
-as a MUST what 0139's filter already guarantees, and reverses 0139's "two entries" for a shadowed native default and its upload).
+as a MUST what 0139's filter already guarantees, reverses 0139's "two entries" for a shadowed native default and its upload, and changes D5's caching of the anonymous document).
 **Feature token:** `verb-owned-by-caller` (new). **Driven by:** stackumi/restact#222; the spec text is merged as
 stackumi/restact#241 (commit 35ea7dc). **Relates to:** ADR-0118 D9 (shadowing), ADR-0173 (pairwise
 identity), ADR-0188 (the facet's `list_verbs`, delegated tokens), ADR-0190 (the consumer, restactd#1844, on branch
@@ -95,14 +94,42 @@ The server consults the marker for no decision, and no capability, invariant (C1
 A client that must limit another principal's code uses a bound the server enforces when it serves the request, which is
 the write scope (ADR-0187).
 
+### D7 — Only the owner's own code and declarations read true (approved by Christopher Byrd, 2026-12-02)
+
+**Residual it closes.** Under D1 alone the bit said "the caller owns this definition", yet a write-grantee (a principal the
+owner gave `write`) can replace the code, or the declarations that govern an invocation, of a verb the owner owns. The
+owner's client would then run another principal's work unscoped. The bit is true only when the owner also put the work in
+place, per the spec's "Ownership marker" (stackumi/restact#242).
+
+**What is recorded.** `DeploymentRecord` gains three principals, each stored as the principal and never as a yes/no flag,
+on Mem, Fs and PostgreSQL (the record is one `jsonb` value there, so no column or migration is needed):
+
+- `code_written_by`: refreshed by every code write, whether or not the bytes change: a deployment, `PUT :verb/code`, a
+  rollback (the principal that requests it, whoever deployed the version it restores). `deployed_by` cannot serve, since
+  it changes only when the effective hash triple does; it keeps its history role.
+- `declarations_written_by`: refreshed by every deployment through `POST /v1/modules`, description and schemas included.
+  A code-only write, a policy write, a props write and a reown leave it.
+- `props_written_by`: refreshed by every `PUT :verb/props`, whether or not it changes anything.
+- The creating deployment sets all three to its principal. An empty value is another principal's: a record from before the
+  fields, a bootstrap install, a native verb, an anonymous write.
+
+**The rule.** The marker is true only when the caller is the current owner (D1) and all three writers equal that owner.
+After a reown the new owner reads false until it has written the code, the declarations and the props itself. A policy
+write counts for none. A delegated write records its subject.
+
+**Where.** The registry derives one bit per verb from the record (`owner_authored`, at deployment and at every reindex,
+so peers and a restart agree) and the shared entry builder ANDs it with the owner test, so discovery and `list_verbs` agree
+under both executor backends. Writes happen in the parent (an isolation worker never writes a record), so the one store
+path serves both.
+
 ### D6 — Tests and conformance
 
 Rust cases beside ADR-0139's two-principal tests in `host/src/discovery/visibility_tests.rs`: alice true and bob false on
 one `exec=public` verb; anonymous false on an authenticated host and on an open host for an anonymous-deployed verb; a
-delegated principal reports its subject's ownership; a sub-token gets no entries; an operator's root-scope verb is true
+delegated principal reports its subject's ownership; a sub-token gets no entries; an operator's own deployment of a root-scope verb is true
 only for that operator; a shadow (bob's literal route over alice's template) gives two entries with opposite bits per
-caller; the bit follows a reown; every entry carries a boolean; the token is in `service.features`; `meta` and
-`x-restact-verb` never carry the member; the facet's `verbs` equals discovery's for the same caller. The bit follows a reown, and a new executor on the same durable store
+caller; every entry carries a boolean; the token is in `service.features`; `meta` and
+`x-restact-verb` never carry the member; the facet's `verbs` equals discovery's for the same caller. The bit follows a reown, and a new executor on a reopened durable store
 reports the same bits (a restart). A black-box leg in `scripts/auth-test.sh` on both backends. A shadowed native default
 and an owner-only upload: a caller the upload refuses sees no entry and a `403` on the call, never the native's answer. Conformance cell `OPT/VERB-OWNED-*`, gated on the token.
 
@@ -128,7 +155,7 @@ and an owner-only upload: a caller the upload refuses sees no entry and a `403` 
 ## Consequences
 
 - Discovery responses grow by one boolean per entry. The document is already per caller (`Cache-Control: private, no-cache`, `Vary` on
-  the identity headers). The anonymous document's markers are all `false`; it now carries `Cache-Control: no-cache` too
+  the identity headers). The anonymous document's markers are all `false`; it carries `Cache-Control: no-cache` too
   (the draft's SHOULD has no exception), so a shared cache revalidates it.
 - The bridge's `RouteEntry` has no `deny_unknown_fields`, so today's bridge is unaffected; reading the member is restactd#1844.
 - restact-js must emit the member and the token for the issue to close (it builds entries in `packages/core/src/verbs.ts`).
