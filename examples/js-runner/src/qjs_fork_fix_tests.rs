@@ -852,8 +852,9 @@ function rejected(body) {
 assert(rejected(blocks(65536) + "{ let x = 1; return x; }"), true);
 assert(rejected(blocks(65536) + "{ class C { #p = 1; static t(o) { return o.#p; } } return C.t(new C); }"), true);
 assert(rejected(blocks(70000)), true);
-// class expressions in a default parameter push the body scope past the limit
-assert(rejected("return function (a = [" + "class {},".repeat(33000) + "]) { function f() {} return f; }"), true);
+// loop heads and catch clauses push scopes too, through other callers of push_scope
+assert(rejected("for (let i;;) ;".repeat(70000)), true);
+assert(rejected("try {} catch (e) {}".repeat(70000)), true);
 "##.to_string());
 
 fork_case!(a_function_within_the_scope_limit_still_compiles_and_closes_over_its_blocks, r##"
