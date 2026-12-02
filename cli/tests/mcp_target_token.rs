@@ -677,6 +677,20 @@ const SIGNALED: i32 = -1;
 /// stdin. A refusal exits at once; a bridge that starts is killed at the deadline. Returns
 /// (exit code if it exited on its own, stdout, stderr).
 fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
+    // free_port() releases the port before the bridge binds it, so another process can take it
+    // first; retry on a fresh port, as listen_run does. Only that bind error is retried.
+    let mut attempts = 1;
+    loop {
+        let r = probe_once(envs, listen);
+        if listen && attempts < 5 && r.2.contains("binding RESTACT_MCP_LISTEN address") {
+            attempts += 1;
+            continue;
+        }
+        return r;
+    }
+}
+
+fn probe_once(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
     let work = Work::new(&format!("640-env-{}", free_port()));
     let mut cmd = base_cmd(&["mcp"], &work.config());
     if listen {
