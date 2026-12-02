@@ -234,6 +234,8 @@ Approved by Christopher Byrd, 2026-12-01: three further rows over budget, each a
 held in `scripts/quickjs-differential.sh`: `json_parse/2047` and `/2049` +2.40% and `json_parse/100000` +2.69% (the
 number lexer's test for a token that needs its conversion charged, about 9 fuel on every plain number); and
 `proxy_own_keys_non_extensible/16` raised to +2.92% (0035's per-call item-weight choice and the returned list's charge).
+Approved by Christopher Byrd, 2026-12-02: `proxy_own_keys/16` at 2.6% (measured +2.55%): patch 0038's out-of-memory check on
+each key's atom allocation, 50 fuel a key, which a 16-key list cannot spread; the /2047 rows stay within budget.
 Approved by Christopher Byrd, 2026-11-24: three cost-row limits that the runner build carrying patch 0033 moves, each at its
 measured figure (ADR-0186 D8): `map_has_short_keys/2047` and `/2049` from 3.4% to 4.1%, `ab_resize/2047` and `/2049`
 from 2.2% to 2.4%, and `ta_copywithin/2047` and `/2049`, new, at 2.3%.
