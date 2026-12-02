@@ -227,6 +227,11 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// The bridge's stderr when another process took the LISTEN port between `free_port` and the bind,
+/// and how many fresh ports a test tries before treating it as a real failure.
+const BIND_ERR: &str = "binding RESTACT_MCP_LISTEN address";
+const BIND_ATTEMPTS: u32 = 5;
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -347,7 +352,7 @@ async fn listen_run(
         let status = exited.expect("the bridge is still running here");
         let stderr = stderr_of();
         assert!(
-            stderr.contains("binding RESTACT_MCP_LISTEN address") && attempts < 5,
+            stderr.contains(BIND_ERR) && attempts < BIND_ATTEMPTS,
             "the bridge exited ({status}) after {attempts} attempt(s); stderr: {stderr}"
         );
     };
@@ -465,26 +470,58 @@ fn listen_with_an_ad_hoc_url_does_not_read_the_config_trust() {
     let work = Work::new("n1-adhoc");
     add_context(&work, "http://127.0.0.1:1");
     untrusted(&work);
-    let port = free_port();
-    let mut child = KillOnDrop(
-        base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
-            .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        if let Some(st) = child.try_wait().unwrap() {
-            panic!("the bridge exited early with {st:?}");
-        }
-        assert!(Instant::now() < deadline, "the listener never came up");
-        std::thread::sleep(Duration::from_millis(100));
+    // A connect alone could be another process's listener on a port the bridge lost the race for,
+    // so the bridge counts as started only when it answers an MCP initialize with a session id.
+    for attempt in 1..=BIND_ATTEMPTS {
+        let port = free_port();
+        let err_path = work.0.join(format!("adhoc-{attempt}.stderr"));
+        let mut child = KillOnDrop(
+            base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
+                .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&err_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let exited = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if answers_initialize(port) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the bridge never answered initialize on {port}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+        assert!(
+            stderr.contains(BIND_ERR) && attempt < BIND_ATTEMPTS,
+            "the bridge exited early with {exited:?}; stderr: {stderr}"
+        );
     }
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+/// True when something on `port` answers an MCP initialize with a session id.
+fn answers_initialize(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let body = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("mcp-session-id:")
 }
 
 // ---- minor 6 -------------------------------------------------------------------------------
@@ -537,6 +574,20 @@ const OFF_BOX: &str = "http://192.0.2.1:9";
 /// LISTEN. Gives it a short window: a refusal exits at once; a bridge that starts is killed at the
 /// deadline. Returns (exit code if it exited on its own, stderr).
 fn run_listening(work: &Work) -> (Option<i32>, String) {
+    // free_port() releases the port before the bridge binds it; retry on a fresh port when
+    // another process took it, so "still running" is never a lost race.
+    let mut attempts = 1;
+    loop {
+        let r = run_listening_once(work);
+        if attempts < BIND_ATTEMPTS && r.1.contains(BIND_ERR) {
+            attempts += 1;
+            continue;
+        }
+        return r;
+    }
+}
+
+fn run_listening_once(work: &Work) -> (Option<i32>, String) {
     let port = free_port();
     let mut child = base_cmd(&["mcp"], &work.config())
         .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
@@ -682,7 +733,7 @@ fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
     let mut attempts = 1;
     loop {
         let r = probe_once(envs, listen);
-        if listen && attempts < 5 && r.2.contains("binding RESTACT_MCP_LISTEN address") {
+        if listen && attempts < BIND_ATTEMPTS && r.2.contains(BIND_ERR) {
             attempts += 1;
             continue;
         }
