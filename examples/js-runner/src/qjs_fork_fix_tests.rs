@@ -860,3 +860,28 @@ fork_case!(a_function_within_the_scope_limit_still_compiles_and_closes_over_its_
 const blocks = n => "{;}".repeat(n);
 assert(Function(blocks(65000) + "{ let x = 1; { let y = 2; return (() => x + y)(); } }")(), 3);
 "##.to_string());
+
+// ports TelegramMessenger/quickjs@481af72's test: `f?.()` through a `with` object left the short-circuit path one value deeper
+fork_case!(an_optional_call_through_a_with_scope_compiles_and_short_circuits, r##"
+var call = new Function("o", "with (o) { var r = f?.(1, 2); } return r;");
+assert(call({ f: null }), undefined);
+assert(call({ f: undefined }), undefined);
+assert(call({ f(a, b) { return this.k + a + b; }, k: 10 }), 13);
+
+var chain = new Function("o", "with (o) { return [f?.(), g?.(3)?.x, typeof h?.()]; }");
+var r = chain({ f() { return 1; }, g(v) { return { x: v }; }, h: null });
+assert(r[0], 1);
+assert(r[1], 3);
+assert(r[2], "undefined");
+
+var outer = new Function("o", "var f = null; with (o) { for (var i = 0; i < 3; i++) f?.(); } return i;");
+assert(outer({}), 3);
+
+var ev = new Function("o", "with (o) { return eval?.('1 + 1'); }");
+assert(ev({}), 2);
+"##.to_string());
+
+fork_case!(a_plain_call_through_a_with_scope_still_works, r##"
+var call = new Function("o", "with (o) { return f(1, 2); }");
+assert(call({ f(a, b) { return this.k + a + b; }, k: 10 }), 13);
+"##.to_string());

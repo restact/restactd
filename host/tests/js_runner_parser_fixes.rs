@@ -62,3 +62,23 @@ fn a_snippet_within_the_scope_limit_still_compiles() {
     let blocks = "{;}".repeat(65000);
     assert_eq!(compile_answer(&format!("{blocks}{{ let x = 1; {{ let y = 2; return x + y; }} }}")), "accepted");
 }
+
+// ports TelegramMessenger/quickjs@481af72: the short-circuit path of `f?.()` through `with` was one value deeper
+#[test]
+fn an_optional_call_through_a_with_scope_runs_in_a_verb() {
+    let verb = r##"
+function invoke(i) {
+    var call = new Function("o", "with (o) { var r = f?.(1, 2); } return r;");
+    return [call({ f: null }), call({ f: undefined }), call({ f(a, b) { return this.k + a + b; }, k: 10 })].join();
+}"##;
+    assert_eq!(answer(verb, ""), ",,13");
+}
+
+#[test]
+fn a_plain_call_through_a_with_scope_runs_in_a_verb() {
+    let verb = r##"
+function invoke(i) {
+    return String(new Function("o", "with (o) { return f(1, 2); }")({ f(a, b) { return this.k + a + b; }, k: 10 }));
+}"##;
+    assert_eq!(answer(verb, ""), "13");
+}
