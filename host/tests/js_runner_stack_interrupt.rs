@@ -1,0 +1,149 @@
+//! Native stack and interrupt bypasses on the real JS runner under wasmtime, the wasm half of
+//! `examples/js-runner/src/stack_interrupt_tests.rs`. A native recursion the engine does not guard runs off the
+//! wasm stack and traps the instance instead of ending the call as the runner's `memory-limit` answer; a branch that
+//! never polls the interrupt handler never reads the clock, so a host with no fuel cannot end the script. Chain depths
+//! fit the 24 MiB script heap, and each deep chain has a build-only control at the same depth. Skipped when the runner
+//! is not built; a panic under `RESTACT_REQUIRE_JS=1`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod js_runner_support;
+use js_runner_support::{run, shared, Opts, Outcome, Run};
+
+const STACK_LIMIT: &str = "error:memory-limit:script stack limit exceeded";
+/// Reads after the `hot` marker at which the test's clock import ends the call.
+const TRAP_AT: u64 = 20;
+const TICKS: u32 = 3;
+
+/// The call's answer as `ok:<text>`, `error:<code>:<message>` or the way the instance ended (`trap:<outcome>`).
+fn answer(r: &Run) -> String {
+    let Outcome::Returned(s) = &r.outcome else { return format!("trap:{:?}", r.outcome) };
+    if s.starts_with("Result(Ok") {
+        let bytes: Vec<u8> = s.split("U8(").skip(1).map(|p| p.split(')').next().unwrap().parse().unwrap()).collect();
+        return format!("ok:{}", String::from_utf8_lossy(&bytes));
+    }
+    let field = |name: &str| {
+        let key = format!("(\"{name}\", String(\"");
+        let rest = s.split(&key).nth(1).unwrap_or("");
+        rest.split("\")").next().unwrap_or("").to_string()
+    };
+    format!("error:{}:{}", field("code"), field("message"))
+}
+
+fn call(script: &str, opts: Opts) -> Option<Run> {
+    let sh = shared()?;
+    Some(run(sh, script, &opts))
+}
+
+fn check(name: &str, script: &str, want: &str) {
+    let Some(r) = call(script, Opts::default()) else { return };
+    let a = answer(&r);
+    assert_eq!(a, want, "{name}: the call ended as {a} (fuel used {})", r.fuel_used);
+}
+
+const CHAINS: [(&str, &str); 3] = [
+    (
+        "iterator helper chain",
+        "var it = [1, 2].values(); for (var k = 0; k < 20000; k++) it = it.map(function (x) { return x; });",
+    ),
+    (
+        "bound chain",
+        "var bind = Function.prototype.bind; var f = function () {}; for (var k = 0; k < 30000; k++) { f = bind.call(f); delete f.name; Object.setPrototypeOf(f, null); }",
+    ),
+    (
+        "proxy chain",
+        "var f = function () {}; f.prototype = null; for (var k = 0; k < 30000; k++) f = new Proxy(f, {});",
+    ),
+];
+
+/// Control: every chain below builds and is dropped at its depth, so a red cell is the recursing call.
+#[test]
+fn the_deep_chains_build_and_drop_without_the_recursing_call() {
+    for (name, build) in CHAINS {
+        check(name, &format!("function invoke(i){{ {build} return 'built'; }}"), "ok:built");
+    }
+}
+
+/// 57f61a1: stepping a long chain of iterator helpers recurses in the engine without a stack check.
+#[test]
+fn c57f61a1_iterator_helper_chain_ends_as_the_stack_limit() {
+    check("map chain", &format!("function invoke(i){{ {} return String(it.next().done); }}", CHAINS[0].1), STACK_LIMIT);
+}
+
+/// a4727f8: `instanceof` through a long bound chain with no `Symbol.hasInstance` recurses once per link.
+#[test]
+fn ca4727f8_instanceof_through_a_long_bound_chain_ends_as_the_stack_limit() {
+    check("instanceof", &format!("function invoke(i){{ {} return String({{}} instanceof f); }}", CHAINS[1].1), STACK_LIMIT);
+}
+
+/// 5dfe7c8: the realm of a long bound or proxy chain is found by recursion; the fix walks it in a loop, so the
+/// answer is the ordinary one.
+#[test]
+fn c5dfe7c8_function_realm_of_a_long_chain_is_found_without_recursion() {
+    for (name, build) in [CHAINS[1], CHAINS[2]] {
+        let body = build.replace("Object.setPrototypeOf(f, null);", "");
+        check(
+            name,
+            &format!("function invoke(i){{ {body} return String(Object.getPrototypeOf(Reflect.construct(Object, [], f)) === Object.prototype); }}"),
+            "ok:true",
+        );
+    }
+}
+
+/// cfb7229: freeing a symbol that is the last reference to the next, through a WeakMap value or a FinalizationRegistry
+/// token, recurses once per link; the fix queues the weak records.
+#[test]
+fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
+    let map = "function invoke(i){ var map = new WeakMap(); var first = Symbol('first'); var last = first; var middle; \
+        for (var k = 0; k < 20000; k++) { var next = Symbol(); map.set(last, next); if (k == 10000) middle = new WeakRef(next); last = next; next = undefined; } \
+        var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
+    let registry = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; var middle; \
+        for (var k = 0; k < 20000; k++) { var next = Symbol(); registry.register(last, undefined, next); if (k == 10000) middle = new WeakRef(next); last = next; next = undefined; } \
+        var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
+    check("WeakMap value chain", map, "ok:symbol:undefined");
+    check("FinalizationRegistry token chain", registry, "ok:symbol:undefined");
+}
+
+/// Sloppy code (a `with` object, a variable a direct eval declares) is reachable through the `Function` constructor.
+fn sloppy(body: &str) -> String {
+    format!("function invoke(i){{ log('hot'); return new Function({body:?})(); }}")
+}
+
+/// 5fd1959: a loop whose only backward branch is a taken `OP_with_*` never reads the clock, so a host with no fuel
+/// cannot end it by trapping in the clock import.
+#[test]
+fn c5fd1959_a_with_branch_loop_reads_the_clock() {
+    let script = sloppy("eval('for(;;) var x = 0;')");
+    let Some(r) = call(&script, Opts { trap_after_marker: Some(TRAP_AT), fuel: 1_500_000_000, ..Opts::default() }) else { return };
+    assert!(r.marker.is_some(), "the hot marker never fired ({:?})", r.outcome);
+    assert_eq!(
+        r.outcome,
+        Outcome::ClockTrap,
+        "the clock import must end the call within {TRAP_AT} reads ({} reads after the marker)",
+        r.reads_after_marker()
+    );
+}
+
+/// 5fd1959: the tick cap ends the same loop with `cpu-budget`.
+#[test]
+fn c5fd1959_a_with_branch_loop_is_stopped_by_the_tick_cap() {
+    let script = sloppy("eval('for(;;) var x = 0;')");
+    let Some(r) = call(&script, Opts { ticks: Some(TICKS), ..Opts::default() }) else { return };
+    let a = answer(&r);
+    assert!(a.starts_with("error:cpu-budget:"), "the loop outran the tick cap: {a} (fuel used {})", r.fuel_used);
+}
+
+/// Control for 5fd1959: bounded loops over the same branches finish, so the cells above reach them.
+#[test]
+fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
+    let script = sloppy("eval('for (var j = 0; j < 1000; j++) var x = j;'); var o = { y: 0 }; with (o) { for (var k = 0; k < 1000; k++) y = k; } return String(x + o.y);");
+    check("bounded", &script, "ok:1998");
+}
+
+/// 9ddb1b8 (not ported): an async generator whose `return()` runs a spinning `finally` must end the call by the tick
+/// cap or the runner's backstop, not run on until the heap or the fuel is gone.
+#[test]
+fn c9ddb1b8_an_async_generator_return_does_not_swallow_the_interrupt() {
+    let script = "function invoke(i){ for(;;){ var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1); } }";
+    let Some(r) = call(script, Opts { ticks: Some(TICKS), ..Opts::default() }) else { return };
+    let a = answer(&r);
+    assert!(a.starts_with("error:cpu-budget:") || r.outcome == Outcome::Backstop, "the interrupt was swallowed: {a}");
+}
