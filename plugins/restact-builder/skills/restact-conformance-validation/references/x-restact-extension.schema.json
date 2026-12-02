@@ -42,9 +42,9 @@
       "enum": ["eventual", "conditional", "atomic-invocation", "transactional"]
     },
     "objectBindingMode": {
-      "description": "How deploying a verb relates to the existence of the object it binds to (Objects draft §Object Binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
+      "description": "How deploying a verb relates to the existence of the object it binds to (Objects draft §Object Binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `strict`: the object is the entity that owns its verbs — deploying a verb on a missing object is refused, and deleting an object cascades to the verbs bound to it.",
       "type": "string",
-      "enum": ["implicit", "auto-create", "strict"]
+      "enum": ["implicit", "strict"]
     },
     "featureToken": {
       "description": "An independently-advertised optional feature (draft §Conformance, ADR-0015).",

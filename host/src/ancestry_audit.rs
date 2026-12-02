@@ -202,7 +202,7 @@ fn done_line(s: &Summary) -> String {
 
 /// Why the guard does not apply, for the one note the audit prints then.
 fn guard_off_note() -> &'static str {
-    "ancestry-audit: note: the ancestor-creation guard is off in this environment (it needs authentication and either a coupled RESTACT_OBJECT_BINDING mode or RESTACT_POLICY_INHERITANCE), so claimed ancestors and orphan definitions are not listed or counted; run the audit with the server's environment"
+    "ancestry-audit: note: the ancestor-creation guard is off in this environment (it needs authentication and either RESTACT_OBJECT_BINDING=strict or RESTACT_POLICY_INHERITANCE), so claimed ancestors and orphan definitions are not listed or counted; run the audit with the server's environment"
 }
 
 /// `$provenance.created.at` as stored: a fixed-width UTC RFC 3339 stamp, which orders as text. Any

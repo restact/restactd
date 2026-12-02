@@ -1535,18 +1535,10 @@ pub(crate) const TARGET_STORE: &str = "restact.store";
 /// the `LOG_PG_*` group just below).
 #[cfg(feature = "postgres")]
 pub(crate) const TARGET_STORE_PG: &str = "restact.store.pg";
-/// ADR-0100 B.6 cluster 3: `management.rs`'s auto-create-object
-/// best-effort-side-effect-failure diagnostic (the deploy itself already
-/// succeeded; only the follow-on `object_put` failed). `{e}` is
-/// `exec.object_put`'s own store-layer error, host text. `{obj}` is
-/// `registry::concrete_ancestor(route)` of the DEPLOYER's own
-/// `POST /v1/modules` route — a caller-chosen concrete object path, not
-/// guest-authored code output (no guest code runs on this path, rule 8
-/// holds), but the kind of concrete decoded path D4's never-list excludes
-/// for ATTRIBUTES once this line is exportable in stage C — it must never
-/// become a structured field, only ride inside the message text as it does
-/// today (m-3, review B6-c34.md; this doc previously overclaimed "never
-/// guest/caller-authored" for the whole line).
+/// ADR-0100 B.6 cluster 3: the verb-management plane's diagnostics (`management.rs`, `manage.rs`). Their
+/// text is host text, and a caller-chosen concrete object or route path rides inside the message only
+/// (escaped), never as a structured field: D4's never-list excludes it for attributes once the line is
+/// exportable.
 pub(crate) const TARGET_MGMT: &str = "restact.mgmt";
 /// ADR-0100 B.6 cluster 3: `invoke.rs`'s `read_set_headers` fail-safe
 /// diagnostics (the `MAX_TRACKED_READS`-capped and no-common-ancestor

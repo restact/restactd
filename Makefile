@@ -572,7 +572,7 @@ worker-env-test: ## The isolation worker's environment is rebuilt from an allowl
 	./scripts/worker-env-test.sh
 
 .PHONY: object-binding-test
-object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
+object-binding-test: ## Object-binding modes (implicit/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
 
 .PHONY: http-verbs-test

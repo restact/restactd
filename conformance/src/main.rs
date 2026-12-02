@@ -1200,7 +1200,7 @@ fn main() {
     let features = parse_features(&disc.body);
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
-    let coupled = matches!(advertised_binding(&disc.body).as_str(), "strict" | "auto-create");
+    let coupled = matches!(advertised_binding(&disc.body).as_str(), "strict");
     client::COUPLED_BINDING.store(coupled, std::sync::atomic::Ordering::Relaxed);
     client::ANCHOR_DEPLOYS.store(coupled, std::sync::atomic::Ordering::Relaxed);
 
@@ -3322,31 +3322,30 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     }
     // Object-binding mode advert. Draft §Object binding. The `object-binding` token names a
-    // COUPLED mode (`auto-create` / `strict`): a server in a coupled mode MUST advertise it, an
-    // `implicit` server MUST NOT, and the advertised mode MUST be one of the three.
+    // COUPLED mode (`strict`): a server in the coupled mode MUST advertise it, an
+    // `implicit` server MUST NOT, and the advertised mode MUST be `implicit` or `strict`.
     // An absent `objectBinding` means `implicit` (the draft's default), so such a server runs the implicit checks.
     let binding_mode = advertised_binding(&disc.body);
     let binding_token = r.features.contains("object-binding");
     {
         let mode = binding_mode.clone();
         r.run("OPT/OBJBIND-01", Optional("object-binding"), move |_c| match mode.as_str() {
-            "auto-create" | "strict" => Ok(()),
-            other => Err(format!("object-binding is advertised but objectBinding is '{other}', not a coupled mode")),
+            "strict" => Ok(()),
+            other => Err(format!("object-binding is advertised but objectBinding is '{other}', not the coupled mode")),
         });
     }
     {
         let mode = binding_mode.clone();
         r.run("OPT/OBJBIND-TOKEN", Must, move |_c| {
-            let coupled = matches!(mode.as_str(), "auto-create" | "strict");
-            match (coupled, binding_token) {
-                (true, false) => Err(format!("objectBinding '{mode}' is coupled but the object-binding token is not advertised")),
-                (false, true) => Err(format!("the object-binding token is advertised under objectBinding '{mode}'")),
-                _ => Ok(()),
+            match (mode.as_str(), binding_token) {
+                ("strict", true) | ("implicit", false) => Ok(()),
+                ("strict", false) => Err("objectBinding 'strict' is coupled but the object-binding token is not advertised".to_string()),
+                ("implicit", true) => Err("the object-binding token is advertised under objectBinding 'implicit'".to_string()),
+                (other, _) => Err(format!("objectBinding '{other}' is not a binding mode (implicit or strict)")),
             }
         });
     }
-    // The deploy gate: under `strict` a verb on an absent object is refused 409 and creates nothing;
-    // under `auto-create` the deploy creates the (empty, caller-owned) object.
+    // The deploy gate: under `strict` a verb on an absent object is refused 409 and creates nothing.
     {
         let mode = binding_mode.clone();
         r.run("OPT/OBJBIND-GATE", Optional("object-binding"), move |c| {
@@ -3356,7 +3355,6 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let obj = c.send("GET", "/v1/objgate-absent", &[], None)?;
             match mode.as_str() {
                 "strict" => status(&dep, 409).and_then(|_| status(&obj, 404)),
-                "auto-create" => status(&dep, 201).and_then(|_| status(&obj, 200)),
                 other => Err(format!("unexpected coupled mode '{other}'")),
             }
         });
@@ -5858,7 +5856,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             });
         }
     }
-    // Coupled binding modes: a stranger may not define a verb on an object another principal owns,
+    // Strict binding: a stranger may not define a verb on an object another principal owns,
     // and the object DELETE cascade is fail-closed.
     r.run("AUTHZ/FRESHKEY-OTHER-403", Level::Optional("object-binding"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -5880,7 +5878,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         // A wildcard verb under a root bob does not own.
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:b&kind=action", &bw, Some(&demo))?, 403)
     });
-    // Coupled binding modes need write authority over an existing object to define, replace or remove a
+    // Strict binding needs write authority over an existing object to define, replace or remove a
     // verb on it, not only ownership: an owner whose own `$policy.write` leaves her out is refused.
     r.run("AUTHZ/WRITE-AUTHORITY-OWNER-403", Level::Optional("object-binding"), |c| {
         let o = format!("wacobj-{}", run_uid());
@@ -6969,7 +6967,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         // Binding-aware: create the holder `cnar` BEFORE deploying on `cnar/{id}`,
-        // so a strict (or foreign-owner auto-create) server passes too.
+        // so a strict server passes too.
         stored(&c.send("PUT", "/v1/cnar", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"seed":"0"}"#))?)?;
         status(&c.send("POST", "/v1/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
