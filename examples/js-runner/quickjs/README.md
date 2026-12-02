@@ -33,7 +33,7 @@ async-from-sync iterators still reject with that error as an ordinary object. Tw
 than the 2% budget of `make quickjs-differential`: the catch-all refusal of the marker in the property stores (3 to 7% of
 the fuel of `fill`, typed-array `set`, `concat`, splice and `JSON.parse`; its cell is skipped by name in `run.sh`) and the
 bytecode hold in `js_regexp_exec` (1% of a global match, unreachable once the constructor refuses a RegExp without its own
-`lastIndex`). `make quickjs-memlimit-asan` runs the cells.
+`lastIndex`). `make quickjs-memlimit-asan` runs the cells; CI runs it on a change under this directory and nightly.
 
 ## The check
 
