@@ -108,8 +108,8 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   no credentials reflected, so `*` grants no new authority; the same list gates browser cross-origin
   `POST`/`PUT`/`PATCH`/`DELETE` and, while the facet is mounted, `/mcp`; a cross-site form or `text/plain` POST is refused
   even under `*`).
-- **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict — also what authorizes
-  *defining* a verb on a multi-tenant host: only the coupled modes require owning the object the
+- **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/strict — also what authorizes
+  *defining* a verb on a multi-tenant host: only `strict` requires owning the object the
   route binds to, and a `{id}` route is gated on its deepest concrete ancestor) ·
   `RESTACT_ACCESSOR_DISPATCH` · `RESTACT_LIFECYCLE_HOOKS` · `RESTACT_DISABLE_EVENTS` ·
   `RESTACT_DISABLE_SCHEDULES` · `RESTACT_CONSISTENCY` · `RESTACT_ADMIN_RESET` · `RESTACT_ADMIN_REOWN`. One feature has no

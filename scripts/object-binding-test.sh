@@ -4,7 +4,7 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object-binding modes (ADR-0030) — server-configurable verb↔object coupling.
 #
-# For each mode (implicit / auto-create / strict) this starts its own host over a
+# For each mode (implicit / strict) this starts its own host over a
 # durable store and asserts two things:
 #   (1) the deploy-time gate + object DELETE behave per mode, and
 #   (2) core functionality (deploy+invoke, data-plane CRUD incl. DELETE, and the
@@ -103,7 +103,7 @@ start_host() {
 gate_checks() {
   local m="$1"
   body "[$m] discovery advertises objectBinding=$m" "\"objectBinding\":\"$m\"" -X GET "$B/.well-known/restact"
-  # restact#388: the token names a COUPLED mode, so only auto-create/strict advertise it.
+  # restact#388: the token names a COUPLED mode, so only strict advertises it.
   if [ "$m" = implicit ]; then
     nbody "[$m] discovery omits the object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
   else
@@ -112,21 +112,12 @@ gate_checks() {
   case "$m" in
     implicit)
       code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=zzz:yyy&kind=action&$WALL"
-      code "[$m] GET zzz -> 404 (no auto-create)" 404 -X GET "$B/v1/zzz"
+      code "[$m] GET zzz -> 404 (nothing materializes it)" 404 -X GET "$B/v1/zzz"
       # Implicit DELETE removes data only — a verb on the object survives.
       code "[$m] PUT zzz data -> 201"             201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzz"
       code "[$m] DELETE zzz -> 204"               204 -X DELETE "$B/v1/zzz"
       code "[$m] GET zzz -> 404 after delete"     404 -X GET "$B/v1/zzz"
       code "[$m] verb zzz:yyy survives delete"    200 -X GET "$B/v1/zzz:yyy/code"
-      ;;
-    auto-create)
-      code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=aaa:do&kind=action&$WALL"
-      code "[$m] GET aaa -> 200 (materialized)"   200 -X GET "$B/v1/aaa"
-      body "[$m] aaa is listed in GET /v1"        '"aaa"' -X GET "$B/v1"
-      # Coupled DELETE cascades to the bound verb.
-      code "[$m] DELETE aaa -> 204"               204 -X DELETE "$B/v1/aaa"
-      code "[$m] GET aaa -> 404 after delete"     404 -X GET "$B/v1/aaa"
-      code "[$m] verb aaa:do cascade-deleted"     404 -X GET "$B/v1/aaa:do/code"
       ;;
     strict)
       code "[$m] deploy on missing object -> 409" 409 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
@@ -244,39 +235,9 @@ cascade_manage_gate() {
   stop_host
 }
 
-# auto_create_hidden_gate <label> [extra KEY=VAL env...] — under `auto-create` with auth, a deploy or
-# verb-property write onto an existing object the caller does not own and may not read is
-# `not-found` (the free-path answer would be a success), registers nothing and touches nothing.
-auto_create_hidden_gate() {
-  local L="$1"; shift
-  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
-  start_host auto-create RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  local AH BH OWN PUBP UP="wall_ms=30000"
-  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
-  OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
-  PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
-  code "[$L] alice creates ac/priv (owner-only)"  201 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ac/priv"
-  code "[$L] alice deploys ac/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:a&kind=action&$UP"
-  code "[$L] alice creates ac/pub (public read)"  201 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ac/pub"
-  code "[$L] alice deploys ac/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:a&kind=action&$UP"
-  code "[$L] bob cannot read ac/priv -> 404"      404 -H "$BH" -X GET "$B/v1/ac/priv"
-  code "[$L] bob's upload onto hidden ac/priv -> 404" 404 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
-  body "[$L] ... carries the not-found code"      '"restact_code":"not-found"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
-  code "[$L] no verb was registered -> 404"       404 -X GET "$B/v1/ac/priv:x/code"
-  local DISC; DISC="$(curl -gs "$B/.well-known/restact")"
-  case "$DISC" in *"ac/priv:x"*) bad "[$L] ac/priv:x must not be in discovery";; *) ok "[$L] ac/priv:x is not in discovery";; esac
-  code "[$L] alice still owns ac/priv, data intact" 200 -H "$AH" -X GET "$B/v1/ac/priv"
-  code "[$L] a reader keeps the 403 (ac/pub:x)"   403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:x&kind=action&$UP"
-  same "[$L] hidden PUT :code equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/code" ac/pub/zz "$B/v1/ac/pub/zz:a/code" -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
-  same "[$L] hidden PUT :policy equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/policy" ac/pub/zz "$B/v1/ac/pub/zz:a/policy" -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}'
-  code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/priv:a/code"
-  code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/pub:a/code"
-  stop_host
-}
-
 # store_fault_gate <mode> <label> [extra KEY=VAL env...] — restact#1082. A store READ error on the
 # object a verb binds to is neither "absent" nor "owned by someone else": the deploy is refused 503
-# for the owner and a stranger alike, in both coupled modes, and registers and creates nothing.
+# for the owner and a stranger alike, under strict, and registers and creates nothing.
 # The suite cannot inject a fault into a live host's code, so it makes a real one: the object's
 # state file on the durable store is damaged (it no longer parses), which is exactly the read
 # error a failing PostgreSQL connection would give. The file is put back afterwards to prove the
@@ -654,15 +615,6 @@ ancestry_guard_switch() {
   # on without an operator
   start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   log_has "[$L] no operator: the boot line says none" "operator exemption: none (RESTACT_ADMIN_REOWN unset)"
-  # auto-create: the guard is checked before the deploy, and nothing is registered or created
-  start_host auto-create RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  body "[$L] auto-create: the token is advertised"             '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
-  code "[$L] bob creates ac1/b"                                201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ac1/b"
-  CH="Authorization: Bearer $(mint carol)"
-  code "[$L] carol's deploy whose object would sit above it -> 409" 409 -H "$CH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac1:act&kind=action&$WALL"
-  body "[$L] ... with the ancestor-claim code"                 '"restact_code":"ancestor-claim"' -H "$CH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac1:act&kind=action&$WALL"
-  code "[$L] no verb was registered"                           404 -H "$CH" -X GET "$B/v1/ac1:act/code"
-  code "[$L] and no object was created"                        404 -H "$BH" -X GET "$B/v1/ac1"
   stop_host
 }
 
@@ -753,7 +705,7 @@ cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
 build_guest component render-html || { guests_prebuilt && exit 2; echo "  (warn) render-html build failed — renderHTML checks will skip"; }
 
-for mode in implicit auto-create strict; do
+for mode in implicit strict; do
   say "Mode: $mode (in-process backend)"
   start_host "$mode" || continue
   gate_checks "$mode"
@@ -764,13 +716,9 @@ say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
 say "A store read error on the bound object refuses the deploy 503 (restact#1082)"
 store_fault_gate strict "strict/store-fault"
-store_fault_gate auto-create "auto-create/store-fault"
-say "Hidden objects under auto-create, two principals"
-auto_create_hidden_gate "auto-create/auth"
 
 say "A verb definition needs write authority over the object, not only ownership"
 write_authority_gate strict "strict/write-authority"
-write_authority_gate auto-create "auto-create/write-authority"
 say "Definitions never outlive their anchor, three principals (restact#373)"
 anchored_definitions "strict/auth"
 say "An empty-body write needs write authority (restact#612)"
@@ -825,25 +773,11 @@ else
   echo "  (skip) [default/auth] needs openssl to mint JWTs"
 fi
 
-say "auto-create object minting is quota-bounded (SEC-3 / R-1)"
-# Every deploy is metered against the per-tenant call quota (MOD-D1); a deploy that
-# also MINTS a new object (auto-create) is no exception — it costs exactly one call
-# (no double-charge for the mint), so objects can't be squatted unbounded even via
-# valid components. QUOTA_CALLS=2 → 2 deploys, then 429.
-start_host auto-create RESTACT_QUOTA_CALLS=2 || true
-code "[quota] mint o1 (1st) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v&kind=action&$WALL"
-code "[quota] mint o2 (2nd) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o2:v&kind=action&$WALL"
-code "[quota] mint o3 over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o3:v&kind=action&$WALL"
-code "[quota] o3 object NOT minted -> 404" 404 -X GET "$B/v1/o3"
-# Over quota, even a re-deploy onto an existing object is refused — MOD-D1 meters every
-# deploy, not just object mints.
-code "[quota] re-deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v2&kind=action&$WALL"
-
 say "Object-delete cascade needs manage on each bound verb"
 cascade_manage_gate "cascade-manage"
 
 say "Parity: the same matrix under process isolation (ADR-0019)"
-for mode in implicit auto-create strict; do
+for mode in implicit strict; do
   say "Mode: $mode (process isolation)"
   start_host "$mode" RESTACT_ISOLATION=process || continue
   grep -q 'per-request worker process' "$LOG" && ok "[$mode/iso] worker isolation enabled" || bad "[$mode/iso] isolation not enabled (see $LOG)"
@@ -854,13 +788,11 @@ done
 # the engine verb it authorizes still resolves + executes in a worker.
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
-auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
 cascade_manage_gate "cascade-manage/iso" RESTACT_ISOLATION=process
 say "Store-fault gate under process isolation"
 store_fault_gate strict "strict/store-fault/iso" RESTACT_ISOLATION=process
 say "Write authority for verb definitions under process isolation"
 write_authority_gate strict "strict/write-authority/iso" RESTACT_ISOLATION=process
-write_authority_gate auto-create "auto-create/write-authority/iso" RESTACT_ISOLATION=process
 say "Anchored definitions under process isolation"
 anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
 say "Empty-body write authority under process isolation"

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:52:41 +0400
+Subject: [PATCH] Check the key allocation in js_for_in_next()
+
+For an integer key the string of the next for-in key is allocated in js_for_in_next, which
+pushed the result of JS_AtomToValue unchecked and reported success. The interrupt poll of
+the OP_if_false that always follows OP_for_in_next raises the pending out of memory error
+before the key is used; the function now fails by itself instead of relying on that poll.
+Applies to this tree unchanged.
+
+Backported from TelegramMessenger/quickjs c416edd (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/c416eddc53ec1d503c3fc1372c85f993bc5e0368
+License: MIT
+---
+ quickjs.c |    2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 072f5f7..a236048 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -17879,6 +17879,8 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
+     }
+     /* return the property */
+     sp[0] = JS_AtomToValue(ctx, prop);
++    if (unlikely(JS_IsException(sp[0])))
++        return -1;
+     sp[1] = JS_FALSE;
+     return 0;
+  done:
+-- 
+2.56.0
+
