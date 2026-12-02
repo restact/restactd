@@ -1201,8 +1201,9 @@ static void c397dc5f_set_property_lazy_prototype_out_of_memory(void)
     sweep_headroom(setup, "", 2048, 16);
 }
 
-/* freeing a WeakMap whose values are symbols that are also its keys: the finalizer freed a value while it still walked
- * the records, and the value's last reference reset the records it had yet to visit (quickjs-ng#1844) */
+/* freeing a WeakMap whose values are symbols that are also its keys: a value's last reference to a symbol resets
+ * the map's records keyed by it, so the finalizer must drop every weak reference before it frees any value
+ * (quickjs-ng#1844) */
 static void cng1844_weak_map_symbol_values_finalizer(void)
 {
     static const char *const codes[] = {

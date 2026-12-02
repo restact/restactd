@@ -37,7 +37,12 @@ bytecode hold in `js_regexp_exec` (1% of a global match, unreachable once the co
 
 ## Teardown, leak and parser fixes
 
-Patches 0086 to 0093 are more Telegram-fork fixes: the teardown of a `WeakMap` entry keyed by a symbol, three leaks on out-of-memory paths (`setPrototypeOf`, `Promise.allSettled` and `any`, a lazy prototype property assigned), and four parser fixes (the 16-bit scope count, `f?.()` through `with`, the colon after a destructuring key, `yield` in the first `using` declaration). Patch 0094 is quickjs-ng's own fix for freeing a `WeakMap` whose values are symbols. None of 0086 to 0093 is in quickjs-ng's master, so a rebase onto it keeps them.
+Patches 0086 to 0093 are more Telegram-fork fixes: the teardown of a `WeakMap` entry keyed by a symbol, three leaks on
+out-of-memory paths (`setPrototypeOf`, `Promise.allSettled` and `any`, a lazy prototype property assigned), and four
+parser fixes (the 16-bit scope count, `f?.()` through `with`, the colon after a destructuring key, `yield` in the
+first `using` declaration). Patch 0094 is quickjs-ng's own fix for freeing a `WeakMap` whose values are symbols.
+quickjs-ng's master has none of the fixes in 0086 to 0093, so a rebase onto it keeps them; 0093 does not apply there as written and
+is ported by hand at that rebase.
 
 ## The check
 

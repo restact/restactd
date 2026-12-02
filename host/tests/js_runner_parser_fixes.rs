@@ -10,10 +10,11 @@ mod js_runner_support;
 use js_runner_support::{run, shared, Opts, Outcome};
 
 /// Runs `script` with `input` and answers the returned text, or the outcome when the call did not return.
-fn answer(script: &str, input: &str) -> String {
-    let Some(sh) = shared() else { return String::new() };
+/// `None` when the runner is not built.
+fn answer(script: &str, input: &str) -> Option<String> {
+    let sh = shared()?;
     let opts = Opts { fuel: 40_000_000_000, input: input.as_bytes().to_vec(), ..Opts::default() };
-    match run(sh, script, &opts).outcome {
+    Some(match run(sh, script, &opts).outcome {
         Outcome::Returned(dump) => {
             let bytes: Vec<u8> = dump
                 .split("U8(")
@@ -27,43 +28,58 @@ fn answer(script: &str, input: &str) -> String {
             }
         }
         other => format!("{other:?}"),
-    }
+    })
 }
 
 /// A verb that compiles the snippet its caller sends, as an expression-evaluating or templating verb does.
 const COMPILE: &str = r##"function invoke(i){ var src = JSON.parse(i).src; try { new Function(src); return 'accepted'; } catch (e) { return e.name; } }"##;
 
-fn compile_answer(src: &str) -> String {
+fn compile_answer(src: &str) -> Option<String> {
     let input = format!("{{\"src\":{}}}", serde_json::to_string(src).unwrap());
     answer(COMPILE, &input)
 }
 
 // ports TelegramMessenger/quickjs@d128cac: a symbol-keyed WeakMap value is a counted reference the final collection
-// never sees, so the runner's teardown found live objects and ended the call
+// never sees, so the runner's teardown has to free it or it finds live objects and ends the call
 #[test]
 fn a_verb_that_keys_a_weakmap_by_a_live_symbol_answers() {
     let verb = r##"
 var s = Symbol("key"), wm = new WeakMap();
 wm.set(s, {});
 function invoke(i) { return "done"; }"##;
-    assert_eq!(answer(verb, ""), "done");
+    let Some(got) = answer(verb, "") else { return };
+    assert_eq!(got, "done");
 }
 
-// ports TelegramMessenger/quickjs@b163d1c: scope 65536 was emitted as scope 0 and resolved names in an unrelated block
+// ports TelegramMessenger/quickjs@b163d1c: a scope operand is 16 bits wide, so a function with more than 65536 scopes
+// is refused and no scope number aliases another block
 #[test]
-fn a_snippet_with_more_than_65535_scopes_is_refused_as_a_syntax_error() {
+fn a_snippet_with_more_than_65536_scopes_is_refused_as_a_syntax_error() {
     let blocks = "{;}".repeat(65536);
-    assert_eq!(compile_answer(&format!("{blocks}{{ let x = 1; return x; }}")), "SyntaxError");
-    assert_eq!(compile_answer(&"{;}".repeat(70000)), "SyntaxError");
+    let Some(got) = compile_answer(&format!("{blocks}{{ let x = 1; return x; }}")) else { return };
+    assert_eq!(got, "SyntaxError");
+    let Some(got) = compile_answer(&"{;}".repeat(70000)) else { return };
+    assert_eq!(got, "SyntaxError");
+}
+
+// a function body holds two scopes of its own, so 65534 empty blocks reach the limit exactly
+#[test]
+fn the_scope_limit_is_exact_at_65534_blocks_in_a_snippet() {
+    let Some(got) = compile_answer(&"{;}".repeat(65534)) else { return };
+    assert_eq!(got, "accepted");
+    let Some(got) = compile_answer(&"{;}".repeat(65535)) else { return };
+    assert_eq!(got, "SyntaxError");
 }
 
 #[test]
 fn a_snippet_within_the_scope_limit_still_compiles() {
     let blocks = "{;}".repeat(65000);
-    assert_eq!(compile_answer(&format!("{blocks}{{ let x = 1; {{ let y = 2; return x + y; }} }}")), "accepted");
+    let Some(got) = compile_answer(&format!("{blocks}{{ let x = 1; {{ let y = 2; return x + y; }} }}")) else { return };
+    assert_eq!(got, "accepted");
 }
 
-// ports TelegramMessenger/quickjs@481af72: the short-circuit path of `f?.()` through `with` was one value deeper
+// ports TelegramMessenger/quickjs@481af72: the short-circuit path of `f?.()` through `with` leaves the same stack depth
+// as the call path
 #[test]
 fn an_optional_call_through_a_with_scope_runs_in_a_verb() {
     let verb = r##"
@@ -71,7 +87,8 @@ function invoke(i) {
     var call = new Function("o", "with (o) { var r = f?.(1, 2); } return r;");
     return [call({ f: null }), call({ f: undefined }), call({ f(a, b) { return this.k + a + b; }, k: 10 })].join();
 }"##;
-    assert_eq!(answer(verb, ""), ",,13");
+    let Some(got) = answer(verb, "") else { return };
+    assert_eq!(got, ",,13");
 }
 
 #[test]
@@ -80,10 +97,11 @@ fn a_plain_call_through_a_with_scope_runs_in_a_verb() {
 function invoke(i) {
     return String(new Function("o", "with (o) { return f(1, 2); }")({ f(a, b) { return this.k + a + b; }, k: 10 }));
 }"##;
-    assert_eq!(answer(verb, ""), "13");
+    let Some(got) = answer(verb, "") else { return };
+    assert_eq!(got, "13");
 }
 
-// ports TelegramMessenger/quickjs@2e52302: any token was swallowed where the ':' of a pattern key belongs
+// ports TelegramMessenger/quickjs@2e52302: a pattern key must be followed by ':', whatever token comes next
 #[test]
 fn a_pattern_key_without_a_colon_is_refused_as_a_syntax_error() {
     for src in [
@@ -93,17 +111,19 @@ fn a_pattern_key_without_a_colon_is_refused_as_a_syntax_error() {
         "var x; ({[0] ...x} = []);",
         "function f({if { b, ...rest}) {}",
     ] {
-        assert_eq!(compile_answer(src), "SyntaxError", "{src}");
+        let Some(got) = compile_answer(src) else { return };
+        assert_eq!(got, "SyntaxError", "{src}");
     }
 }
 
 #[test]
 fn a_pattern_with_string_numeric_computed_and_keyword_keys_still_compiles() {
-    assert_eq!(compile_answer(r#"var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } = {};"#), "accepted");
+    let Some(got) = compile_answer(r#"var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } = {};"#) else { return };
+    assert_eq!(got, "accepted");
 }
 
-// ports TelegramMessenger/quickjs@c5ae9de: the verb itself is valid code; a `yield` in the first `using` of a scope
-// made the runner refuse the whole script with "inconsistent stack size"
+// ports TelegramMessenger/quickjs@c5ae9de: the verb is valid code; a `yield` in the first `using` of a scope has to
+// compile, so the runner does not refuse the script with "inconsistent stack size"
 const USING_VERB: &str = r##"
 var log = [];
 function res(name) { return { [Symbol.dispose]() { log.push("dispose " + name); } }; }
@@ -122,7 +142,8 @@ function invoke(i) {
 
 #[test]
 fn a_generator_that_yields_in_its_first_using_declaration_is_disposed_on_return() {
-    assert_eq!(answer(USING_VERB, ""), "true 7: finally | true 7: dispose a");
+    let Some(got) = answer(USING_VERB, "") else { return };
+    assert_eq!(got, "true 7: finally | true 7: dispose a");
 }
 
 // ports quickjs-ng@25a005b4c (ng#1844): freeing a WeakMap whose values are symbols that are also its keys
@@ -136,5 +157,6 @@ function invoke(i) {
     m = undefined;
     return "done";
 }"##;
-    assert_eq!(answer(verb, ""), "done");
+    let Some(got) = answer(verb, "") else { return };
+    assert_eq!(got, "done");
 }

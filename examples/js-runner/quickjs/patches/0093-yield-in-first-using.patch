@@ -9,8 +9,11 @@ inside it (`using a = yield 1`, `for (using a = yield 1;;)`) compiled generator.
 the two paths met at different depths and the function was refused with the InternalError "inconsistent stack size",
 which a script cannot catch; elsewhere the resources declared earlier in the statement went undisposed and an
 enclosing for-of iterator was not closed. js_parse_var now keeps a block environment of its own from the catch to the
-end of the statement. The fork's test file is not taken. quickjs-ng restructured js_parse_var (a36054a06), so it is
-not known whether quickjs-ng has this bug; its patch does not apply there.
+end of the statement. The fork's test file is not taken. quickjs-ng master (a36054a06) has the same bug: its
+js_parse_var still emits the first-using catch before the initialiser and js_parse_block still pushes its entry after
+the statement. The fork's diff does not apply there, because quickjs-ng added a hidden dispose-method local
+(using_method_idx) that moves the context lines, so this patch needs a hand port when the series is rebased onto
+quickjs-ng.
 
 Backported from TelegramMessenger/quickjs c5ae9de (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/c5ae9dedb83dfa4464028059794b91cb59d4b8f6

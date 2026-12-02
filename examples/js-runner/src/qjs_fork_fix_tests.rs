@@ -842,8 +842,9 @@ wm2.set(Symbol.iterator, [big]);
 (function () { var own = Symbol("own"); wm.set(own, { own, big }); })();
 "##.to_string());
 
-// ports TelegramMessenger/quickjs@b163d1c's test: every scope operand is 16 bits wide, so scope 65536 used to alias scope 0
-fork_case!(a_function_with_more_than_65535_scopes_is_a_syntax_error, r##"
+// ports TelegramMessenger/quickjs@b163d1c's test: every scope operand is 16 bits wide, so a function with more than
+// 65536 scopes is a SyntaxError and no scope number can alias another
+fork_case!(a_function_with_more_than_65536_scopes_is_a_syntax_error, r##"
 const blocks = n => "{;}".repeat(n);
 function rejected(body) {
     try { Function(body); } catch (e) { return e instanceof SyntaxError; }
@@ -857,12 +858,23 @@ assert(rejected("for (let i;;) ;".repeat(70000)), true);
 assert(rejected("try {} catch (e) {}".repeat(70000)), true);
 "##.to_string());
 
+// a function body holds two scopes of its own, so 65534 empty blocks reach the limit exactly
+fork_case!(the_scope_limit_is_exact_at_65534_blocks_in_a_function_body, r##"
+const blocks = n => "{;}".repeat(n);
+function rejected(body) {
+    try { Function(body); } catch (e) { return e instanceof SyntaxError; }
+    return false;
+}
+assert(rejected(blocks(65534)), false);
+assert(rejected(blocks(65535)), true);
+"##.to_string());
+
 fork_case!(a_function_within_the_scope_limit_still_compiles_and_closes_over_its_blocks, r##"
 const blocks = n => "{;}".repeat(n);
 assert(Function(blocks(65000) + "{ let x = 1; { let y = 2; return (() => x + y)(); } }")(), 3);
 "##.to_string());
 
-// ports TelegramMessenger/quickjs@481af72's test: `f?.()` through a `with` object left the short-circuit path one value deeper
+// ports TelegramMessenger/quickjs@481af72's test: the short-circuit path of `f?.()` through a `with` object leaves the same stack depth as the call path
 fork_case!(an_optional_call_through_a_with_scope_compiles_and_short_circuits, r##"
 var call = new Function("o", "with (o) { var r = f?.(1, 2); } return r;");
 assert(call({ f: null }), undefined);
@@ -887,7 +899,7 @@ var call = new Function("o", "with (o) { return f(1, 2); }");
 assert(call({ f(a, b) { return this.k + a + b; }, k: 10 }), 13);
 "##.to_string());
 
-// ports TelegramMessenger/quickjs@2e52302's test: any token used to be swallowed where the ':' of a pattern key belongs
+// ports TelegramMessenger/quickjs@2e52302's test: the ':' of a pattern key is required, so no other token stands in for it
 fork_case!(a_destructuring_pattern_key_without_a_colon_is_a_syntax_error, r##"
 function compile_error(src) {
     try { new Function(src); } catch (e) { return e.name; }
@@ -919,8 +931,8 @@ function g({ "k": [k0, ...ks], while: w = 9 }) { return k0 + ks.length + w; }
 assert(g({ k: [1, 2, 3] }), 12);
 "##.to_string());
 
-// ports TelegramMessenger/quickjs@c5ae9de's test: a `yield` in the first `using` of a scope compiled its return path without the scope's catch offset
-fork_case!(a_yield_in_the_first_using_of_a_block_disposes_the_earlier_resources, r##"
+/// The 0093 cells' shared script: the `log` array and the helpers that push to it.
+const USING_HELPERS: &str = r##"
 var log = [];
 function res(name) { return { [Symbol.dispose]() { log.push("dispose " + name); } }; }
 function closable() {
@@ -940,6 +952,11 @@ function leave(gen, how) {
     } catch (e) { r = "caught " + e; }
     return r + ": " + log.join();
 }
+"##;
+
+// ports TelegramMessenger/quickjs@c5ae9de's test: a `yield` in the first `using` of a scope still disposes and closes
+// through return(), throw() and next()
+fork_case!(a_yield_in_the_first_using_of_a_block_disposes_the_earlier_resources, [USING_HELPERS, r##"
 function* block() { { using a = res("a"), b = yield 1; log.push("body"); } }
 assert(leave(block, "return"), "true 7: dispose a");
 assert(leave(block, "throw"), "caught thrown: dispose a");
@@ -955,75 +972,18 @@ assert(leave(for_head, "next"), "true undefined: body,dispose b,dispose a");
 
 function* later() { { using a = res("a"); using b = yield 1; log.push("body"); } }
 assert(leave(later, "return"), "true 7: dispose a");
-"##.to_string());
-fork_case!(a_yield_in_a_using_inside_for_of_still_closes_the_iterator, r##"
-var log = [];
-function res(name) { return { [Symbol.dispose]() { log.push("dispose " + name); } }; }
-function closable() {
-    return { [Symbol.iterator]() { return {
-        next() { return { value: 1, done: false }; },
-        return() { log.push("closed"); return {}; },
-    }; } };
-}
-// each generator is suspended in the first `using` statement of a scope, then left with return(), throw() or next()
-function leave(gen, how) {
-    var g = gen(), r;
-    log = [];
-    g.next();
-    try {
-        r = how == "throw" ? g.throw("thrown") : how == "return" ? g.return(7) : g.next(res("b"));
-        r = r.done + " " + r.value;
-    } catch (e) { r = "caught " + e; }
-    return r + ": " + log.join();
-}
+"##].concat());
+fork_case!(a_yield_in_a_using_inside_for_of_still_closes_the_iterator, [USING_HELPERS, r##"
 function* in_for_of() { for (var x of closable()) { using a = yield 1; } }
 assert(leave(in_for_of, "return"), "true 7: closed");
 assert(leave(in_for_of, "throw"), "caught thrown: closed");
-"##.to_string());
-fork_case!(a_yield_in_a_using_inside_try_finally_compiles_and_runs_the_finally, r##"
-var log = [];
-function res(name) { return { [Symbol.dispose]() { log.push("dispose " + name); } }; }
-function closable() {
-    return { [Symbol.iterator]() { return {
-        next() { return { value: 1, done: false }; },
-        return() { log.push("closed"); return {}; },
-    }; } };
-}
-// each generator is suspended in the first `using` statement of a scope, then left with return(), throw() or next()
-function leave(gen, how) {
-    var g = gen(), r;
-    log = [];
-    g.next();
-    try {
-        r = how == "throw" ? g.throw("thrown") : how == "return" ? g.return(7) : g.next(res("b"));
-        r = r.done + " " + r.value;
-    } catch (e) { r = "caught " + e; }
-    return r + ": " + log.join();
-}
+"##].concat());
+fork_case!(a_yield_in_a_using_inside_try_finally_compiles_and_runs_the_finally, [USING_HELPERS, r##"
 function* in_try() { try { { using a = yield 1; } } finally { log.push("finally"); } }
 assert(leave(in_try, "return"), "true 7: finally");
 assert(leave(in_try, "throw"), "caught thrown: finally");
-"##.to_string());
-fork_case!(a_yield_in_a_using_inside_for_of_in_try_disposes_closes_and_finalizes, r##"
-var log = [];
-function res(name) { return { [Symbol.dispose]() { log.push("dispose " + name); } }; }
-function closable() {
-    return { [Symbol.iterator]() { return {
-        next() { return { value: 1, done: false }; },
-        return() { log.push("closed"); return {}; },
-    }; } };
-}
-// each generator is suspended in the first `using` statement of a scope, then left with return(), throw() or next()
-function leave(gen, how) {
-    var g = gen(), r;
-    log = [];
-    g.next();
-    try {
-        r = how == "throw" ? g.throw("thrown") : how == "return" ? g.return(7) : g.next(res("b"));
-        r = r.done + " " + r.value;
-    } catch (e) { r = "caught " + e; }
-    return r + ": " + log.join();
-}
+"##].concat());
+fork_case!(a_yield_in_a_using_inside_for_of_in_try_disposes_closes_and_finalizes, [USING_HELPERS, r##"
 function* nested() {
     try {
         for (var x of closable()) { using a = res("a"), b = yield 1; }
@@ -1032,7 +992,7 @@ function* nested() {
     }
 }
 assert(leave(nested, "return"), "true 7: dispose a,closed,finally");
-"##.to_string());
+"##].concat());
 
 // ports quickjs-ng@25a005b4c's test (tests/bug1835.js, ng#1844): freeing a WeakMap whose values are symbols that are also its keys
 fork_case!(freeing_a_weakmap_whose_values_are_symbols_that_are_also_its_keys_is_sound, r##"
