@@ -4,7 +4,7 @@
 //!
 //! * the deploy-time object-binding gate (`Executor::object_owner` -> `object_binding_gate`) and
 //!   the other `object_owner` callers, where a read error became "the object does not exist" and
-//!   a non-owner's verb was admitted (auto-create) or answered 409 (strict);
+//!   a non-owner's verb was answered 409 (strict) instead of 503;
 //! * the verb-side JSON reads (`get-at`, `shape`/`shape-at`, the bound snapshot behind `get`/`set`),
 //!   where a read error became "no value" / an empty shape.
 //!
@@ -410,39 +410,22 @@ mod deploy_gate {
     }
 
     /// The security core: an existing object owned by alice, the store read of it errors, and
-    /// bob's verb bound to it must be refused 503 in both coupled modes. Today the error reads as
-    /// "absent": strict answers 409 `object-binding`, auto-create answers `AutoCreate` (an attempt
-    /// to create the object bob does not own).
+    /// bob's verb bound to it must be refused 503. A read error must not read as
+    /// "absent" (strict answers 409 `object-binding` for an absent object).
     #[test]
     fn deploy_gate_store_fault_refuses_non_owner_503() {
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
-            let (store, exec) = gate_exec();
-            let bob = principal("bob");
-            // Control: healthy, bob is refused as a non-owner (403) ...
-            match object_binding_gate(binding, &exec, &bob, "gate/one:v", true) {
-                GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),
-                other => panic!("{binding:?} control: a non-owner is refused 403, got {other:?}"),
-            }
-            store.fail_get_attrs("gate/one");
-            let d = object_binding_gate(binding, &exec, &bob, "gate/one:v", true);
-            assert!(store.injected() > 0, "{binding:?}: the injected get_attrs fault never fired");
-            assert_503(d, &format!("{binding:?}"));
-        }
-    }
-
-    /// Auto-create must not turn an unreadable (existing) object into a create attempt, and nothing
-    /// may be written while the fault is armed.
-    #[test]
-    fn deploy_gate_store_fault_under_auto_create_is_not_a_create_attempt() {
+        let binding = ObjectBinding::Strict;
         let (store, exec) = gate_exec();
+        let bob = principal("bob");
+        // Control: healthy, bob is refused as a non-owner (403) ...
+        match object_binding_gate(binding, &exec, &bob, "gate/one:v", true) {
+            GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "control"),
+            other => panic!("control: a non-owner is refused 403, got {other:?}"),
+        }
         store.fail_get_attrs("gate/one");
-        let d = object_binding_gate(ObjectBinding::AutoCreate, &exec, &principal("bob"), "gate/one:v", true);
-        assert!(!matches!(d, GateDecision::AutoCreate(_)), "a read error must not ask for a create: {d:?}");
-        assert!(store.injected() > 0, "the injected fault never fired");
-        store.heal();
-        let a = store.get_attrs("gate/one").unwrap();
-        assert_eq!(a.str_of("$owner"), Some("alice"), "alice still owns the object");
-        assert_eq!(a.str_of("k"), Some("v"), "its data is intact");
+        let d = object_binding_gate(binding, &exec, &bob, "gate/one:v", true);
+        assert!(store.injected() > 0, "the injected get_attrs fault never fired");
+        assert_503(d, "strict");
     }
 
     /// The owner cannot be told from a stranger while the record is unreadable, and rollback
@@ -450,40 +433,38 @@ mod deploy_gate {
     /// gate: both are 503, not Proceed / 409.
     #[test]
     fn deploy_gate_store_fault_is_503_for_the_owner_and_for_the_rollback_exemption() {
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
-            for (who, enforce) in [("alice", true), ("bob", false), ("alice", false)] {
-                let (store, exec) = gate_exec();
-                store.fail_get_attrs("gate/one");
-                let d = object_binding_gate(binding, &exec, &principal(who), "gate/one:v", enforce);
-                assert!(store.injected() > 0, "{binding:?} {who} enforce={enforce}: the fault never fired");
-                assert_503(d, &format!("{binding:?} {who} enforce={enforce}"));
-            }
+        let binding = ObjectBinding::Strict;
+        for (who, enforce) in [("alice", true), ("bob", false), ("alice", false)] {
+            let (store, exec) = gate_exec();
+            store.fail_get_attrs("gate/one");
+            let d = object_binding_gate(binding, &exec, &principal(who), "gate/one:v", enforce);
+            assert!(store.injected() > 0, "{who} enforce={enforce}: the fault never fired");
+            assert_503(d, &format!("{who} enforce={enforce}"));
         }
     }
 
     /// A FLAPPING fault, not a dead one: the existence read (`object_owner`) succeeds, the
     /// readability probe (`object_directly_readable`) errors once, and the follow-up governance
     /// check re-reads cleanly. The denial then looks like an ordinary "cannot read" and the
-    /// stranger is answered as for an absent object (`Hidden`: 409 strict, 404 auto-create) instead of
+    /// stranger is answered as for an absent object (`Hidden`: 409) instead of
     /// 503. The fix consults `object_governance_fault`, which RE-READS the record, so a fault that has
     /// already passed is invisible to it. The readability probe must report the error itself
     /// (read once, return unreadable / faulted / readable).
     #[test]
     fn one_shot_fault_in_the_readability_probe_is_503_not_hidden() {
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
-            let (store, exec) = gate_exec();
-            // Control: the stranger is refused as a non-owner when nothing faults.
-            let bob = principal("bob");
-            match object_binding_gate(binding, &exec, &bob, "gate/one:v", true) {
-                GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),
-                other => panic!("{binding:?} control: {other:?}"),
-            }
-            // Reads of gate/one in the gate, in order: 1 owner, 2 readability, 3 governance re-read.
-            store.fail_get_attrs_nth("gate/one", 2);
-            let d = object_binding_gate(binding, &exec, &bob, "gate/one:v", true);
-            assert_eq!(store.injected(), 1, "{binding:?}: the one-shot fault must fire on the readability read");
-            assert_503(d, &format!("{binding:?} one-shot"));
+        let binding = ObjectBinding::Strict;
+        let (store, exec) = gate_exec();
+        // Control: the stranger is refused as a non-owner when nothing faults.
+        let bob = principal("bob");
+        match object_binding_gate(binding, &exec, &bob, "gate/one:v", true) {
+            GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "control"),
+            other => panic!("control: {other:?}"),
         }
+        // Reads of gate/one in the gate, in order: 1 owner, 2 readability, 3 governance re-read.
+        store.fail_get_attrs_nth("gate/one", 2);
+        let d = object_binding_gate(binding, &exec, &bob, "gate/one:v", true);
+        assert_eq!(store.injected(), 1, "the one-shot fault must fire on the readability read");
+        assert_503(d, "one-shot");
     }
 
     /// The policy walk behind the readability probe runs on an ancestor's record. A fault on the
@@ -491,60 +472,57 @@ mod deploy_gate {
     /// must still be 503: the denial that came from the failed walk is not "cannot read".
     #[test]
     fn one_shot_fault_on_an_ancestor_during_the_policy_walk_is_503_not_hidden() {
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
-            let store = FaultStore::new(Arc::new(MemStore::new()));
-            let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-            exec.set_policy_inheritance(true);
-            let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
-            exec.object_put("tree", &principal("alice"), attrs(&[("$policy", anchor)]), None).expect("seed anchor");
-            exec.object_put("tree/one", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed child");
-            let bob = principal("bob");
-            // Control: the anchor makes tree/one unreadable to bob, so he is answered as for an absent one.
-            match object_binding_gate(binding, &exec, &bob, "tree/one:v", true) {
-                GateDecision::Hidden(_) => {}
-                other => panic!("{binding:?} control: a non-owner who may not read is Hidden, got {other:?}"),
-            }
-            store.fail_get_attrs_nth("tree", 1);
-            let d = object_binding_gate(binding, &exec, &bob, "tree/one:v", true);
-            assert_eq!(store.injected(), 1, "{binding:?}: the one-shot fault must fire on the first anchor read");
-            assert_503(d, &format!("{binding:?} ancestor one-shot"));
+        let binding = ObjectBinding::Strict;
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+        exec.set_policy_inheritance(true);
+        let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+        exec.object_put("tree", &principal("alice"), attrs(&[("$policy", anchor)]), None).expect("seed anchor");
+        exec.object_put("tree/one", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed child");
+        let bob = principal("bob");
+        // Control: the anchor makes tree/one unreadable to bob, so he is answered as for an absent one.
+        match object_binding_gate(binding, &exec, &bob, "tree/one:v", true) {
+            GateDecision::Hidden { .. } => {}
+            other => panic!("control: a non-owner who may not read is Hidden, got {other:?}"),
         }
+        store.fail_get_attrs_nth("tree", 1);
+        let d = object_binding_gate(binding, &exec, &bob, "tree/one:v", true);
+        assert_eq!(store.injected(), 1, "the one-shot fault must fire on the first anchor read");
+        assert_503(d, "ancestor one-shot");
     }
 
     /// The owner arm's own write-decision read: the existence read succeeds, the object's record
     /// read for the write decision faults once. The owner is answered 503, never admitted.
     #[test]
     fn one_shot_fault_on_the_owners_write_decision_read_is_503_not_proceed() {
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
-            let (store, exec) = gate_exec();
-            let alice = principal("alice");
-            // Control: healthy, the owner proceeds.
-            assert!(matches!(object_binding_gate(binding, &exec, &alice, "gate/one:v", true), GateDecision::Proceed), "{binding:?} control");
-            store.fail_get_attrs_nth("gate/one", 2);
-            let d = object_binding_gate(binding, &exec, &alice, "gate/one:v", true);
-            assert_eq!(store.injected(), 1, "{binding:?}: the fault must fire on the write decision's read");
-            assert_503(d, &format!("{binding:?} owner write-decision read"));
-        }
+        let binding = ObjectBinding::Strict;
+        let (store, exec) = gate_exec();
+        let alice = principal("alice");
+        // Control: healthy, the owner proceeds.
+        assert!(matches!(object_binding_gate(binding, &exec, &alice, "gate/one:v", true), GateDecision::Proceed), "control");
+        store.fail_get_attrs_nth("gate/one", 2);
+        let d = object_binding_gate(binding, &exec, &alice, "gate/one:v", true);
+        assert_eq!(store.injected(), 1, "the fault must fire on the write decision's read");
+        assert_503(d, "owner write-decision read");
     }
 
     /// The owner's write decision walks to a governing anchor; a one-shot fault on that read is 503.
     #[test]
     fn one_shot_fault_on_the_anchor_during_the_owners_write_decision_is_503_not_proceed() {
-        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
-            let store = FaultStore::new(Arc::new(MemStore::new()));
-            let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
-            exec.set_policy_inheritance(true);
-            let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
-            exec.object_put("tree", &principal("alice"), attrs(&[("$policy", anchor)]), None).expect("seed anchor");
-            exec.object_put("tree/one", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed child");
-            let alice = principal("alice");
-            // Control: the anchor admits its owner, so she proceeds.
-            assert!(matches!(object_binding_gate(binding, &exec, &alice, "tree/one:v", true), GateDecision::Proceed), "{binding:?} control");
-            store.fail_get_attrs_nth("tree", 1);
-            let d = object_binding_gate(binding, &exec, &alice, "tree/one:v", true);
-            assert_eq!(store.injected(), 1, "{binding:?}: the one-shot fault must fire on the first anchor read");
-            assert_503(d, &format!("{binding:?} owner anchor read"));
-        }
+        let binding = ObjectBinding::Strict;
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+        exec.set_policy_inheritance(true);
+        let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+        exec.object_put("tree", &principal("alice"), attrs(&[("$policy", anchor)]), None).expect("seed anchor");
+        exec.object_put("tree/one", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed child");
+        let alice = principal("alice");
+        // Control: the anchor admits its owner, so she proceeds.
+        assert!(matches!(object_binding_gate(binding, &exec, &alice, "tree/one:v", true), GateDecision::Proceed), "control");
+        store.fail_get_attrs_nth("tree", 1);
+        let d = object_binding_gate(binding, &exec, &alice, "tree/one:v", true);
+        assert_eq!(store.injected(), 1, "the one-shot fault must fire on the first anchor read");
+        assert_503(d, "owner anchor read");
     }
 
     /// Over-trap guards (pass today and after the fix): absent, owned, non-owner and an unrelated
@@ -560,10 +538,6 @@ mod deploy_gate {
             GateDecision::Reject { status, code, .. } => assert_eq!((status.as_u16(), code), (409, "object-binding")),
             other => panic!("strict + absent is 409: {other:?}"),
         }
-        assert!(matches!(
-            object_binding_gate(ObjectBinding::AutoCreate, &exec, &bob, "gate/missing:v", true),
-            GateDecision::AutoCreate(_)
-        ));
         // `implicit` is not a coupled mode: the gate is a no-op and reads nothing.
         store.fail_get_attrs("gate/one");
         assert!(matches!(object_binding_gate(ObjectBinding::Implicit, &exec, &bob, "gate/one:v", true), GateDecision::Proceed));

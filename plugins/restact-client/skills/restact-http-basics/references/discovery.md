@@ -12,7 +12,7 @@ advertises.
   "service": {
     "version": "0.1.0",
     "consistency": "conditional | atomic-invocation",
-    "objectBinding": "implicit | auto-create | strict",
+    "objectBinding": "implicit | strict",
     "accessorDispatch": true,
     "lifecycleHooks": true,
     "openapi": "/openapi.json",
@@ -45,7 +45,7 @@ owner-only, `403` for others).
 | Field | Acting on it |
 |---|---|
 | `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together; `conditional` = per-key last-writer-wins |
-| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /v1/<obj>` first, then deploy, else `409`. `auto-create`: deploy creates the object. `implicit`: independent planes |
+| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /v1/<obj>` first, then deploy, else `409`. `implicit`: independent planes |
 | `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
 | `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |
 | `acceptedSourceLanguages` | the ONLY upload `Content-Type`s that won't `415`. No `text/javascript` here = no JS tier on this host |
@@ -68,7 +68,7 @@ owner-only, `403` for others).
 | `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
 | `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |
-| `object-binding` | a coupled verb↔object mode (`auto-create`/`strict`) is in effect (see `objectBinding`) |
+| `object-binding` | the coupled verb↔object mode (`strict`) is in effect (see `objectBinding`) |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
