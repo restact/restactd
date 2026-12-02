@@ -35,6 +35,10 @@ the fuel of `fill`, typed-array `set`, `concat`, splice and `JSON.parse`; its ce
 bytecode hold in `js_regexp_exec` (1% of a global match, unreachable once the constructor refuses a RegExp without its own
 `lastIndex`). `make quickjs-memlimit-asan` runs the cells; CI runs it on a change under this directory and nightly.
 
+## Teardown, leak and parser fixes
+
+Patches 0086 to 0093 are more Telegram-fork fixes: the teardown of a `WeakMap` entry keyed by a symbol, three leaks on out-of-memory paths (`setPrototypeOf`, `Promise.allSettled` and `any`, a lazy prototype property assigned), and four parser fixes (the 16-bit scope count, `f?.()` through `with`, the colon after a destructuring key, `yield` in the first `using` declaration). Patch 0094 is quickjs-ng's own fix for freeing a `WeakMap` whose values are symbols. None of 0086 to 0093 is in quickjs-ng's master, so a rebase onto it keeps them.
+
 ## The check
 
 `make check-quickjs-vendor` (in CI's static job) runs `scripts/quickjs-vendor.sh --check`: it fetches the pristine
