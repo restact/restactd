@@ -1,9 +1,8 @@
 //! A generator's parameter initialiser that creates a closure over `this`, `arguments` or the function's own name,
 //! a mapped `arguments` object shared with a body closure or outliving its generator, and a generator held only by
 //! its own frame, must keep the values they read alive across a collection (quickjs-ng#1910). The verb is plain
-//! script with nothing hostile in it: the bug is the engine
-//! freeing the generator's frame values while a closure still reads them, then walking the freed object on the
-//! next collection. Runs the real js_runner.wasm, so it sees the wasm32 build. Skipped when the runner is not
+//! script with nothing hostile in it: the bug is the engine freeing the generator's frame values while a closure
+//! still reads them, then walking the freed object on the next collection. Runs the real js_runner.wasm, so it sees the wasm32 build. Skipped when the runner is not
 //! built; a panic under RESTACT_REQUIRE_JS=1.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod js_runner_support;
