@@ -1132,11 +1132,15 @@ fn wasm_n(n: usize) -> Vec<u8> {
 
 impl World {
     async fn send(&self, method: &str, uri: &str, who: &str, ct: &str, body: Vec<u8>) -> (StatusCode, String) {
+        self.send_bearer(method, uri, &tok(who), ct, body).await
+    }
+
+    async fn send_bearer(&self, method: &str, uri: &str, bearer: &str, ct: &str, body: Vec<u8>) -> (StatusCode, String) {
         let req = Request::builder()
             .method(method)
             .uri(uri)
             .header(header::HOST, "localhost")
-            .header(header::AUTHORIZATION, format!("Bearer {}", tok(who)))
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
             .header(header::CONTENT_TYPE, ct)
             .body(Body::from(body))
             .unwrap();
@@ -1474,4 +1478,112 @@ async fn a_record_with_no_declarations_or_props_writer_reads_false() {
     std::fs::write(&manifest, serde_json::to_vec(&records).unwrap()).expect("rewrite manifest");
     let w = world_on(fs_store(dir.path()), "fs-old-record", None);
     w.expect_bit("alice", route, false, "on a record with no declarations or props writer").await;
+}
+
+/// A store read that fails on a write path is a refusal, never a creating write: otherwise a policy or
+/// code write by the owner, landing during the fault, would record her as the writer of what a grantee put in place.
+#[tokio::test]
+async fn a_failed_record_read_is_never_a_creating_write() {
+    use crate::tests::fault_store_tests::FaultStore;
+    for kind in ["policy", "code"] {
+        let faulty = FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn Store> = faulty.clone();
+        let w = world_on(store, "mem-fault", None);
+        let r = crate::tests::grants_tests::uniq(&format!("vofault{kind}"));
+        let route = format!("{r}:act");
+        w.deploy_as("alice", &route, "", wasm_n(0)).await;
+        w.grant_bob_write(&route).await;
+        w.put_code_as("bob", &route, wasm_n(1)).await;
+        w.expect_bit("alice", &route, false, "after bob replaced the code").await;
+        faulty.fail_deployment_read(&crate::registry::canonical_route(&route));
+        let (status, body) = match kind {
+            "policy" => {
+                let b = json!({"execute": ["public"], "write": ["owner", "sub:bob"]}).to_string().into_bytes();
+                w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", b).await
+            }
+            _ => w.send("PUT", &format!("/v1/{route}/code"), "alice", "application/wasm", wasm_n(2)).await,
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: a failed read of the record refuses the write: {body}");
+        assert!(body.contains("unavailable"), "{kind}: {body}");
+        faulty.heal();
+        w.expect_bit("alice", &route, false, "after the refused write: nothing was recorded as hers").await;
+    }
+}
+
+/// An access token that acts as `subject`, held by the actor gina (a grant the subject created for her).
+async fn delegate_of(w: &World, subject: &str) -> String {
+    use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
+    let g = crate::tests::grants_tests::create(&w.st, &tok(subject), "gina", json!({"read_only": false})).await;
+    let id = g["id"].as_str().expect("grant id").to_string();
+    let x = ok(xchg(&w.st, &id, &tok("gina"), ACCESS_TYPE).await);
+    x.json["access_token"].as_str().expect("access_token").to_string()
+}
+
+/// A delegated token's write is its subject's: alice's delegate redeploying her verb is alice's write,
+/// and bob's delegate doing the same is bob's.
+#[tokio::test]
+async fn a_delegated_write_is_the_grants_subjects() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let r = w.alices_verb(&crate::tests::grants_tests::uniq("vo"), "deleg").await;
+        let redeploy = |bearer: String, exec: &'static str, n: usize| {
+            let uri = format!("/v1/modules?verb={r}&kind=action{exec}&wall_ms=30000");
+            let w = &w;
+            async move { w.send_bearer("POST", &uri, &bearer, "application/wasm", wasm_n(n)).await }
+        };
+        let (alices, bobs) = (delegate_of(&w, "alice").await, delegate_of(&w, "bob").await);
+        w.put_code_as("bob", &r, wasm_n(1)).await;
+        w.expect_bit("alice", &r, false, "after bob replaced the code").await;
+        let res = redeploy(alices, "&exec=public", 2).await;
+        w.must("alice's delegate redeploys", res).await;
+        w.expect_bit("alice", &r, true, "after her delegate redeployed it").await;
+        let res = redeploy(bobs, "", 3).await;
+        w.must("bob's delegate redeploys", res).await;
+        w.expect_bit("alice", &r, false, "after bob's delegate redeployed it").await;
+    }
+}
+
+fn js_runner() -> Option<String> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    if p.exists() {
+        return p.to_str().map(str::to_string);
+    }
+    if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+        panic!("RESTACT_REQUIRE_JS=1 but js_runner.wasm is unavailable");
+    }
+    eprintln!("  (skip) js_runner.wasm unavailable");
+    None
+}
+
+const JS_A: &str = r#"function invoke(i){ return "a"; }"#;
+const JS_B: &str = r#"function invoke(i){ return "b"; }"#;
+
+/// The script tier records its writers like a component does: a grantee's code replacement turns the
+/// bit false, the owner's policy write leaves it false, her own code write restores it, and a policy
+/// write under a failed record read is refused.
+#[tokio::test]
+async fn a_script_verbs_writers_follow_the_same_rule() {
+    use crate::tests::fault_store_tests::FaultStore;
+    let Some(runner) = js_runner() else { return };
+    let faulty = FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = faulty.clone();
+    let w = world_on(store, "mem-js", None);
+    crate::bootstrap::bootstrap_js_runner(&w.st, &runner);
+    let route = format!("{}:act", crate::tests::grants_tests::uniq("vojs"));
+    let deploy = format!("/v1/modules?verb={route}&kind=action&exec=public&lang=text/javascript&wall_ms=30000");
+    w.must("alice deploys the script", w.send("POST", &deploy, "alice", "text/javascript", JS_A.into()).await).await;
+    w.grant_bob_write(&route).await;
+    w.expect_bit("alice", &route, true, "after she deployed the script and opened write to bob").await;
+    w.must("bob replaces the script", w.send("PUT", &format!("/v1/{route}/code"), "bob", "text/javascript", JS_B.into()).await).await;
+    w.expect_bit("alice", &route, false, "after bob replaced the script").await;
+    let policy = json!({"execute": ["public"], "write": ["owner", "sub:bob"]}).to_string().into_bytes();
+    w.must("alice rewrites the policy", w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", policy.clone()).await).await;
+    w.expect_bit("alice", &route, false, "after alice's policy write: it is not a code write").await;
+    faulty.fail_deployment_read(&crate::registry::canonical_route(&route));
+    let (status, body) = w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", policy).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "a failed read of the record refuses the script's policy write: {body}");
+    faulty.heal();
+    w.expect_bit("alice", &route, false, "after the refused write").await;
+    w.must("alice puts the script back", w.send("PUT", &format!("/v1/{route}/code"), "alice", "text/javascript", JS_A.into()).await).await;
+    w.expect_bit("alice", &route, true, "after her own code write").await;
 }

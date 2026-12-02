@@ -475,14 +475,22 @@ impl DeploymentRecord {
     }
 
     /// Advance the ADR-0191 D7 writer records for a write by `writer` (`None` when it was anonymous)
-    /// of the kind `authored` names, given the record stored before it. A creating write sets all
-    /// three, the props writer included; every other write carries what it does not set.
+    /// of the kind `authored` names, given the record stored before it. Only a deployment creates a
+    /// definition, so only it sets all three (the props writer included) without a prior record; a code
+    /// or policy write with none has no writer to name and leaves them unset, which reads false. Every
+    /// other write carries what it does not set.
     pub fn apply_writers(&mut self, prior: Option<&DeploymentRecord>, authored: Authored, writer: Option<&str>) {
         let writer = writer.map(str::to_string);
         let Some(prior) = prior else {
-            self.code_written_by = writer.clone();
-            self.declarations_written_by = writer.clone();
-            self.props_written_by = writer;
+            if authored == Authored::Deployment {
+                self.code_written_by = writer.clone();
+                self.declarations_written_by = writer.clone();
+                self.props_written_by = writer;
+            } else {
+                self.code_written_by = None;
+                self.declarations_written_by = None;
+                self.props_written_by = None;
+            }
             return;
         };
         self.props_written_by = prior.props_written_by.clone();
@@ -7205,6 +7213,17 @@ mod tests {
         let j = serde_json::to_value(&p).unwrap();
         assert_eq!(j["paused"], true);
         assert!(serde_json::from_value::<DeploymentRecord>(j).unwrap().paused);
+    }
+
+    /// Only a deployment creates a definition: a code or policy write with no prior record names no writer.
+    #[test]
+    fn apply_writers_without_a_prior_record_sets_them_only_for_a_deployment() {
+        for (authored, want) in [(Authored::Deployment, Some("alice")), (Authored::Code, None), (Authored::Nothing, None)] {
+            let mut r = rec("w:act", "h");
+            r.apply_writers(None, authored, Some("alice"));
+            let want = want.map(str::to_string);
+            assert_eq!((&r.code_written_by, &r.declarations_written_by, &r.props_written_by), (&want, &want, &want), "{authored:?}");
+        }
     }
 
     fn rec(route: &str, sha: &str) -> DeploymentRecord {

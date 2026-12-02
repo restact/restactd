@@ -734,7 +734,14 @@ impl WasmtimeExecutor {
         // restact#279 fix round 3: ONE canonical store key -- lookup, write and
         // notify all use the registry's spelling, never the raw string a deployer sent.
         let store_route = crate::registry::canonical_route(route);
-        let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
+        // A failed read is a refusal, never "no record": a creating write would name this writer as the author of everything.
+        let prior_rec: Option<DeploymentRecord> = match self.store.deployment(&store_route) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
+                return Err(DeployError::Unavailable("the verb's record could not be read from the store; retry".into()));
+            }
+        };
         let prior_props: Vec<PropertyDefRecord> =
             prior_rec
                 .as_ref()
@@ -1084,7 +1091,14 @@ impl WasmtimeExecutor {
         // restact#279 fix round 3: ONE canonical store key -- lookup, write and
         // notify all use the registry's spelling, never the raw string a deployer sent.
         let store_route = crate::registry::canonical_route(route);
-        let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
+        // A failed read is a refusal, never "no record": a creating write would name this writer as the author of everything.
+        let prior_rec: Option<DeploymentRecord> = match self.store.deployment(&store_route) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
+                return Err(DeployError::Unavailable("the verb's record could not be read from the store; retry".into()));
+            }
+        };
         let prior_props: Vec<PropertyDefRecord> =
             prior_rec
                 .as_ref()

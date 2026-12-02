@@ -586,7 +586,7 @@
       "properties": {
         "route": { "type": "string" },
         "ownedByCaller": {
-          "description": "True when the caller, other than the anonymous principal, owns the definition at this route (for a delegated token, the grant's subject) and its owner wrote the definition's code and every declaration; false otherwise. Advice for a client, never an authorization: the server consults it for no decision.",
+          "description": "True when the caller, other than the anonymous principal, owns the definition at this route (for a delegated token, the grant's subject) and its current owner made the latest write of its code, of each declaration and of its data-property declarations; false otherwise. Advice for a client, never an authorization: the server consults it for no decision.",
           "type": "boolean"
         },
         "verb": { "$ref": "#/$defs/verb" }

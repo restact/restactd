@@ -706,7 +706,7 @@ reads, and every response carries `Cache-Control: no-cache` (`private, no-cache`
 Each entry of `verbs` is `{ "route", "ownedByCaller", "verb" }` (feature `verb-owned-by-caller`, always advertised).
 `ownedByCaller` is `true` when the caller owns the definition at that route and its owner also wrote the code and every
 declaration (a later `PUT :verb/code`, redeployment, rollback or `PUT :verb/props` by another principal makes it `false`,
-whether or not it changed anything), `false` otherwise, and always `false` for
+whether or not it changed anything, and so does a reown, until the new owner has rewritten them), `false` otherwise, and always `false` for
 the anonymous caller, even on an open host. For a delegated token it is the grant's subject's answer. It is on every
 entry, not inside `verb`, so `:verb/meta`, `/openapi.json` and `$verbs` do not carry it. It names no principal
 and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it

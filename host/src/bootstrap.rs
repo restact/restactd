@@ -877,6 +877,21 @@ mod tests {
         assert!(v.matches_record("h", &r), "times are not compared");
     }
 
+    /// A boot install records no writer, so a record that names one was written by a principal's request.
+    #[test]
+    fn matches_record_refuses_a_record_a_principal_wrote() {
+        let paths = BootPaths::from_env();
+        let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();
+        let rec = stored_like(&v, "h");
+        assert_eq!(rec.deployed_by, None, "control: a boot install has no deployer");
+        for field in ["code_written_by", "declarations_written_by", "props_written_by"] {
+            let mut j = serde_json::to_value(&rec).unwrap();
+            j[field] = serde_json::json!("alice");
+            let r: store::DeploymentRecord = serde_json::from_value(j).unwrap();
+            assert!(!v.matches_record("h", &r), "{field} set to a principal: the install is redeployed, which clears it");
+        }
+    }
+
     /// A script verb's stored `llm` may be narrower than the declared grant (the connector
     /// was absent at that boot); a wasm verb's must match exactly.
     #[test]

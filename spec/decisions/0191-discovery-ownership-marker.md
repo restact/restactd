@@ -94,6 +94,23 @@ The server consults the marker for no decision, and no capability, invariant (C1
 A client that must limit another principal's code uses a bound the server enforces when it serves the request, which is
 the write scope (ADR-0187).
 
+### D6 — Tests and conformance
+
+Rust cases beside ADR-0139's two-principal tests in `host/src/discovery/visibility_tests.rs`: alice true and bob false on
+one `exec=public` verb; anonymous false on an authenticated host and on an open host for an anonymous-deployed verb; a
+delegated principal reports its subject's ownership; a sub-token gets no entries; an operator's own deployment of a root-scope verb is true
+only for that operator; a shadow (bob's literal route over alice's template) gives two entries with opposite bits per
+caller; every entry carries a boolean; the token is in `service.features`; `meta` and
+`x-restact-verb` never carry the member; the facet's `verbs` equals discovery's for the same caller. The bit follows a reown, and a new executor on a reopened durable store
+reports the same bits (a restart). A black-box leg in `scripts/auth-test.sh` on both backends. A shadowed native default
+and an owner-only upload: a caller the upload refuses sees no entry and a `403` on the call, never the native's answer. Conformance cell `OPT/VERB-OWNED-*`, gated on the token.
+
+D7's writer records are tested in the same file and in `host/src/bootstrap.rs`: a grantee's code, declarations and props
+writes (an unchanged write included), the owner's own writes restoring the bit, rollback, policy and reown, a script verb,
+a delegated write, every store and a restart, a record with the fields stripped, a failed record read, and a boot install
+whose record names a writer. Conformance cell `OPT/VERB-OWNED-04` and the `ownw` leg of `scripts/auth-test.sh` cover it
+black-box.
+
 ### D7 — Only the owner's own code and declarations read true (approved by Christopher Byrd, 2026-12-02)
 
 **Residual it closes.** Under D1 alone the bit said "the caller owns this definition", yet a write-grantee (a principal the
@@ -110,8 +127,10 @@ on Mem, Fs and PostgreSQL (the record is one `jsonb` value there, so no column o
 - `declarations_written_by`: refreshed by every deployment through `POST /v1/modules`, description and schemas included.
   A code-only write, a policy write, a props write and a reown leave it.
 - `props_written_by`: refreshed by every `PUT :verb/props`, whether or not it changes anything.
-- The creating deployment sets all three to its principal. An empty value is another principal's: a record from before the
-  fields, a bootstrap install, a native verb, an anonymous write.
+- The creating deployment sets all three to its principal; a code or policy write that finds no record sets none. A
+  write whose read of the existing record fails is refused `503` `unavailable` and records nothing, so a store fault
+  never reads as a creating write. An empty value is another principal's: a record from before the fields, a bootstrap
+  install, a native verb, an anonymous write.
 
 **The rule.** The marker is true only when the caller is the current owner (D1) and all three writers equal that owner.
 After a reown the new owner reads false until it has written the code, the declarations and the props itself. A policy
@@ -121,17 +140,6 @@ write counts for none. A delegated write records its subject.
 so peers and a restart agree) and the shared entry builder ANDs it with the owner test, so discovery and `list_verbs` agree
 under both executor backends. Writes happen in the parent (an isolation worker never writes a record), so the one store
 path serves both.
-
-### D6 — Tests and conformance
-
-Rust cases beside ADR-0139's two-principal tests in `host/src/discovery/visibility_tests.rs`: alice true and bob false on
-one `exec=public` verb; anonymous false on an authenticated host and on an open host for an anonymous-deployed verb; a
-delegated principal reports its subject's ownership; a sub-token gets no entries; an operator's own deployment of a root-scope verb is true
-only for that operator; a shadow (bob's literal route over alice's template) gives two entries with opposite bits per
-caller; every entry carries a boolean; the token is in `service.features`; `meta` and
-`x-restact-verb` never carry the member; the facet's `verbs` equals discovery's for the same caller. The bit follows a reown, and a new executor on a reopened durable store
-reports the same bits (a restart). A black-box leg in `scripts/auth-test.sh` on both backends. A shadowed native default
-and an owner-only upload: a caller the upload refuses sees no entry and a `403` on the call, never the native's answer. Conformance cell `OPT/VERB-OWNED-*`, gated on the token.
 
 ## Alternatives considered
 
