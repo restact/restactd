@@ -885,3 +885,35 @@ fork_case!(a_plain_call_through_a_with_scope_still_works, r##"
 var call = new Function("o", "with (o) { return f(1, 2); }");
 assert(call({ f(a, b) { return this.k + a + b; }, k: 10 }), 13);
 "##.to_string());
+
+// ports TelegramMessenger/quickjs@2e52302's test: any token used to be swallowed where the ':' of a pattern key belongs
+fork_case!(a_destructuring_pattern_key_without_a_colon_is_a_syntax_error, r##"
+function compile_error(src) {
+    try { new Function(src); } catch (e) { return e.name; }
+    return "none";
+}
+assert(compile_error('var {"a" + x} = {};'), "SyntaxError");
+assert(compile_error('var {if + x} = {};'), "SyntaxError");
+assert(compile_error('var {0 ...x} = [];'), "SyntaxError");
+assert(compile_error('var x; ({[0] ...x} = []);'), "SyntaxError");
+assert(compile_error('for (var {0 ...x} of []) ;'), "SyntaxError");
+assert(compile_error('try {} catch ({0 ...x}) {}'), "SyntaxError");
+assert(compile_error('function f({if { b, ...rest}) {}'), "SyntaxError");
+// the look-ahead takes this regexp for a division and misses the rest element: an error a script can catch
+var r = compile_error('function f({ a = function(){ if (x) /{/.test(y); }, ...r }) {}');
+assert(r === "none" || r === "SyntaxError");
+"##.to_string());
+
+fork_case!(destructuring_patterns_with_string_numeric_computed_and_keyword_keys_still_bind, r##"
+var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } =
+    { a: 1, 0: 2, 2: 3, if: 4, e: 5, z: 7 };
+assert(a, 1);
+assert(b, 2);
+assert(c, 3);
+assert(d, 4);
+assert(e, 5);
+assert(f, 6);
+assert(rest.z, 7);
+function g({ "k": [k0, ...ks], while: w = 9 }) { return k0 + ks.length + w; }
+assert(g({ k: [1, 2, 3] }), 12);
+"##.to_string());

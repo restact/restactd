@@ -82,3 +82,22 @@ function invoke(i) {
 }"##;
     assert_eq!(answer(verb, ""), "13");
 }
+
+// ports TelegramMessenger/quickjs@2e52302: any token was swallowed where the ':' of a pattern key belongs
+#[test]
+fn a_pattern_key_without_a_colon_is_refused_as_a_syntax_error() {
+    for src in [
+        r#"var {"a" + x} = {};"#,
+        "var {if + x} = {};",
+        "var {0 ...x} = [];",
+        "var x; ({[0] ...x} = []);",
+        "function f({if { b, ...rest}) {}",
+    ] {
+        assert_eq!(compile_answer(src), "SyntaxError", "{src}");
+    }
+}
+
+#[test]
+fn a_pattern_with_string_numeric_computed_and_keyword_keys_still_compiles() {
+    assert_eq!(compile_answer(r#"var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } = {};"#), "accepted");
+}
