@@ -154,6 +154,9 @@ pub struct DeployedVerb {
     pub elevated: Option<crate::store::DelegatedWrite>,
     /// ADR-0111 D4: a paused lifecycle hook is not fired. Never in `VerbInfo`.
     pub paused: bool,
+    /// The owner wrote the verb's code, declarations and data-property declarations (ADR-0191 D7),
+    /// derived from the record's writer fields. False for a native verb.
+    pub owner_authored: bool,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).
     pub code_fault: Option<CodeFault>,
@@ -244,6 +247,8 @@ pub struct VerbInfo {
     /// The verb's execute/read/write policy (ADR-0139): discovery lists the verb only to a
     /// principal that policy admits. Read from the same registry entry as the rest of the descriptor.
     pub policy: crate::policy::Policy,
+    /// Whether the owner wrote the code and every declaration (ADR-0191 D7); the ownership marker needs it.
+    pub owner_authored: bool,
 }
 
 struct Entry {
@@ -977,6 +982,7 @@ impl Registry {
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
                     policy: e.dv.policy.clone(),
+                    owner_authored: e.dv.owner_authored,
                 });
             }
         }
@@ -1028,6 +1034,7 @@ impl Registry {
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
                     policy: e.dv.policy.clone(),
+                    owner_authored: e.dv.owner_authored,
                 }
             })
             .collect();
@@ -1342,6 +1349,7 @@ mod tests {
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
+            owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
             kind,

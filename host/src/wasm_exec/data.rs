@@ -5389,6 +5389,7 @@ mod tests {
 
     fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
         DeployedVerb {
+            owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,

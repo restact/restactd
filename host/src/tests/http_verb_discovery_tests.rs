@@ -46,6 +46,7 @@ fn decl(headers: &[&str], produces: &[&str], redirects: Redirects) -> HttpDecl {
 /// A synthetic wasm verb whose component imports exactly `imports`.
 fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
     VerbInfo {
+        owner_authored: false,
         http,
         route: "t11:probe".to_string(),
         name: "probe".to_string(),

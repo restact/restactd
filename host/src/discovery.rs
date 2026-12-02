@@ -58,9 +58,9 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
 }
 
 /// One discovery `verbs` entry, shared with the `/mcp` facet's `list_verbs` (ADR-0191). The marker is the
-/// entry's, never the descriptor's, and is false for the anonymous principal.
+/// entry's, never the descriptor's; it names no principal (ADR-0173) and is false for the anonymous principal.
 pub(crate) fn verb_entry_json(vi: &crate::registry::VerbInfo, principal: &Principal) -> serde_json::Value {
-    let owned = principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
+    let owned = vi.owner_authored && principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
     serde_json::json!({ "route": vi.route, "ownedByCaller": owned, "verb": verb_descriptor_redacted(vi) })
 }
 
@@ -971,6 +971,7 @@ mod tests {
         );
 
         let vi = crate::registry::VerbInfo {
+            owner_authored: false,
             http: None,
             route: "t8:probe".to_string(),
             name: "probe".to_string(),
@@ -1209,6 +1210,7 @@ mod tests {
     /// record).
     fn source_verb_info(granted_llm: bool) -> crate::registry::VerbInfo {
         crate::registry::VerbInfo {
+            owner_authored: false,
             http: None,
             route: "ws:summarize".to_string(),
             name: "summarize".to_string(),

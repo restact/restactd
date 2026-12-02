@@ -129,6 +129,7 @@ fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
         object,
         verb,
         DeployedVerb {
+            owner_authored: false,
             sha256: "entry-kind-test".to_string(),
             kind,
             limits: Limits::default(),

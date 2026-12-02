@@ -185,6 +185,9 @@ impl BootVerb {
             code_deployed_at_unix: _,
             history: _,
             delegation,
+            code_written_by,
+            declarations_written_by,
+            props_written_by,
         } = rec;
         let o = self.options();
         let source = self.media != MEDIA_WASM;
@@ -215,6 +218,7 @@ impl BootVerb {
             && *invoker_grant == o.invoker_grant
             && *paused == o.paused
             && *deployed_by == o.deployed_by
+            && [code_written_by, declarations_written_by, props_written_by].into_iter().all(|w| *w == o.deployed_by)
             && data_properties.is_empty()
             && delegation.is_empty()
     }
