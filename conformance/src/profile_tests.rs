@@ -488,6 +488,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/VERB-OWNED-01",
     "OPT/VERB-OWNED-02",
     "OPT/VERB-OWNED-03",
+    "OPT/VERB-OWNED-04",
     "OPT/VERB-SCHEMAS-01",
     "OPT/VERB-SCHEMAS-02",
     "OPT/VND-01",

@@ -453,6 +453,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/VERB-OWNED-01" Core "Ownership marker";
     "OPT/VERB-OWNED-02" Core "Ownership marker";
     "OPT/VERB-OWNED-03" Core "Ownership marker";
+    "OPT/VERB-OWNED-04" Core "Ownership marker";
     "OPT/VERB-SCHEMAS-01" Core "Verb declaration (deployment profile)";
     "OPT/VERB-SCHEMAS-02" Core "Verb declaration (deployment profile)";
     "OPT/VND-01" Core "Errors";

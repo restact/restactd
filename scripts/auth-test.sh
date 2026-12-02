@@ -568,6 +568,17 @@ disc_block() { # disc_block <label> [VAR=val ...]
   # A delegated or forged marker cannot be injected through a request: the member is server-computed.
   owned_is "[$lbl] a request header cannot set the marker" false dpub:op -H "X-Owned-By-Caller: true" "${BH[@]}"
 
+  # The marker needs the owner's own code in place: a write grantee's replacement turns it false, and only
+  # the owner's own deployment turns it back (implicit binding lets the grantee act on this unbound route).
+  code "[$lbl] deploy ownw:op (alice)"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ownw:op&exec=public&$WALL"
+  code "[$lbl] alice opens write to sub:bob"            204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/ownw:op/policy"
+  owned_is "[$lbl] alice owns ownw:op before bob writes" true ownw:op "${AH[@]}"
+  code "[$lbl] bob PUT code on ownw:op (write grantee)" 204 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/ownw:op/code"
+  owned_is "[$lbl] alice reads false after bob replaced the code" false ownw:op "${AH[@]}"
+  owned_is "[$lbl] bob does not own it either"            false ownw:op "${BH[@]}"
+  code "[$lbl] alice redeploys ownw:op"                 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ownw:op&$WALL"
+  owned_is "[$lbl] alice reads true after her own redeploy" true ownw:op "${AH[@]}"
+
   say "[$lbl] A credential that fails is refused, never read as anonymous (check 1)"
   code "[$lbl] discovery, bad signature -> 401"  401 "${BADH[@]}" "$B/.well-known/restact"
   code "[$lbl] discovery, expired token -> 401"  401 "${EXH[@]}"  "$B/.well-known/restact"

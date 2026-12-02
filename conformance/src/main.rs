@@ -4226,7 +4226,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/WRITE-AUTHORITY-OWNER-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "OPT/VERB-OWNED-04", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/WRITE-AUTHORITY-OWNER-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
                 r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -5778,6 +5778,37 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             }
             contains(&after.body, "\"owner\":\"alice\"")
         });
+        if gate(r, "OPT/VERB-OWNED-04", "verb-owned-by-caller") {
+            r.run_cond("OPT/VERB-OWNED-04", |c| {
+                let demo = fixture("RESTACT_FIX_DEMO")?;
+                let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+                let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+                let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+                status(&c.send("POST", "/v1/modules?verb=confo4:v&kind=action", &aw, Some(&demo))?, 201)?;
+                policy_written(&c.send("PUT", "/v1/confo4:v/policy", &aj, Some(br#"{"write":["owner","sub:bob"]}"#))?)?;
+                if owned_bit(c, &ah, "confo4:v")? != Some(true) {
+                    return Err("the owner must read true on a verb she deployed and opened write on, before anyone else writes".into());
+                }
+                // The grantee sends the bytes already in place: a code write counts whether or not it changes anything.
+                // A grantee that cannot replace the code leaves nothing to observe.
+                let rep = c.send("PUT", "/v1/confo4:v/code", &bw, Some(&demo))?;
+                if !(200..300).contains(&rep.status) {
+                    return Ok(Some(format!("the server refused the write-grantee's code replacement ({}), so there is no foreign code to mark", rep.status)));
+                }
+                if owned_bit(c, &ah, "confo4:v")? != Some(false) {
+                    return Err("the owner must read false once a write-grantee wrote the verb's code, even byte-identical".into());
+                }
+                // The owner putting her own code in place is the only way back.
+                let back = c.send("POST", "/v1/modules?verb=confo4:v&kind=action", &aw, Some(&demo))?;
+                if !(200..300).contains(&back.status) {
+                    return Err(format!("the owner's redeployment is authorized, got {}; body={}", back.status, truncate(&back.body)));
+                }
+                if owned_bit(c, &ah, "confo4:v")? != Some(true) {
+                    return Err("the owner must read true again after she deployed code and declarations herself".into());
+                }
+                Ok(None)
+            });
+        }
         r.run("AUTHZ/REDEPLOY-MANAGE-403", Must, |c| {
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -5805,6 +5836,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     } else {
         for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
             r.skip(id, "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
+        }
+        if gate(r, "OPT/VERB-OWNED-04", "verb-owned-by-caller") {
+            r.skip("OPT/VERB-OWNED-04", "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
         }
     }
     // Core "Verbs at Root Scope": with authentication configured, only an operator may define, replace or
@@ -7869,6 +7903,14 @@ fn owned_by_caller_checks(r: &mut Runner, anonymous: bool) {
             Ok(())
         });
     }
+}
+
+/// The ownership marker of `route` in the discovery document read with `auth` (a full `Bearer` value).
+fn owned_bit(c: &Client, auth: &str, route: &str) -> Result<Option<bool>, String> {
+    let d = c.send("GET", "/.well-known/restact", &[("authorization", auth)], None)?;
+    status(&d, 200)?;
+    let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
+    Ok(v["verbs"].as_array().and_then(|a| a.iter().find(|e| e["route"] == route)).and_then(|e| e["ownedByCaller"].as_bool()))
 }
 
 /// Whether discovery lists exactly this route (not a prefix of another).

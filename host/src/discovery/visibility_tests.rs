@@ -65,6 +65,7 @@ fn pol(owner: &str, read: &[&str], execute: &[&str]) -> Policy {
 }
 
 fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
+    let policy_owner = policy.owner.clone();
     DeployOptions {
         http: None,
         kind: VerbKind::Action,
@@ -83,7 +84,8 @@ fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
         runs_as_owner: false,
         invoker_grant: false,
         paused,
-        deployed_by: None,
+        // The owner put every fixture's code and declarations in place, as the marker requires.
+        deployed_by: (policy_owner != "anonymous").then_some(policy_owner),
         stamp: Default::default(),
     }
 }
@@ -1102,4 +1104,343 @@ fn the_schema_declares_the_entry_the_document_and_the_token() {
     assert_eq!(required, ["route", "verb"].into_iter().collect(), "an entry from a server without the token still validates");
     assert!(defs["discoveryDocument"]["properties"]["verbs"].is_object(), "discoveryDocument models the verbs array");
     assert!(defs["verb"]["properties"].get("ownedByCaller").is_none(), "the descriptor never declares the marker");
+}
+
+
+// ---- who put the code and declarations in place (restact#222) ------------------------------
+//
+// The marker is true only when the caller owns the definition AND the latest write that changed its
+// code, and the latest write that set each of its declarations and props, were the owner's. Every
+// step goes over HTTP so each write is made by the principal it authenticated as. A grantee holds
+// `write` through the verb's policy; implicit binding (the mk_state default) lets it act on a verb
+// at an unbound route.
+
+/// A valid verb component distinct per `n` (n anonymous core modules), so a replacement changes the hash.
+fn wasm_n(n: usize) -> Vec<u8> {
+    crate::tests::link_at_deploy_tests::verb_component(&"(core module) ".repeat(n))
+}
+
+impl World {
+    async fn send(&self, method: &str, uri: &str, who: &str, ct: &str, body: Vec<u8>) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {}", tok(who)))
+            .header(header::CONTENT_TYPE, ct)
+            .body(Body::from(body))
+            .unwrap();
+        let resp = crate::build_router(self.st.clone(), Vec::new()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    async fn must(&self, what: &str, r: (StatusCode, String)) -> String {
+        assert!(r.0.is_success(), "{}: {what}: {} {}", self.backend, r.0, r.1);
+        r.1
+    }
+
+    /// `POST /v1/modules`: a deployment by `who`, which sets every declaration it makes.
+    async fn deploy_as(&self, who: &str, route: &str, extra: &str, wasm: Vec<u8>) {
+        // A non-owner redeploy may not restate policy, so only the owner sends the `exec` shorthand.
+        let exec = if who == "bob" { "" } else { "&exec=public" };
+        let uri = format!("/v1/modules?verb={route}&kind=action{exec}&wall_ms=30000{extra}");
+        let r = self.send("POST", &uri, who, "application/wasm", wasm).await;
+        self.must(&format!("{who} deploys {route}{extra}"), r).await;
+    }
+
+    async fn put_code_as(&self, who: &str, route: &str, wasm: Vec<u8>) {
+        let r = self.send("PUT", &format!("/v1/{route}/code"), who, "application/wasm", wasm).await;
+        self.must(&format!("{who} PUT {route}/code"), r).await;
+    }
+
+    async fn put_props_as(&self, who: &str, route: &str) {
+        let body = json!({"dataProperties": [{"name": "p"}]}).to_string().into_bytes();
+        let r = self.send("PUT", &format!("/v1/{route}/props"), who, "application/json", body).await;
+        self.must(&format!("{who} PUT {route}/props"), r).await;
+    }
+
+    /// Alice opens `write` to bob and nothing else.
+    async fn grant_bob_write(&self, route: &str) {
+        let body = json!({"write": ["owner", "sub:bob"]}).to_string().into_bytes();
+        let r = self.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", body).await;
+        self.must(&format!("alice grants bob write on {route}"), r).await;
+    }
+
+    /// The sha of the first history entry written by `by`.
+    async fn history_sha_by(&self, route: &str, by: &str) -> String {
+        let h = self.must("history", self.send("GET", &format!("/v1/{route}/history"), "alice", "application/json", Vec::new()).await).await;
+        let v: Value = serde_json::from_str(&h).expect("history json");
+        v["history"].as_array().expect("history array").iter().find(|e| e["deployedBy"] == by).unwrap_or_else(|| panic!("{}: no history entry by {by}: {h}", self.backend))["sha256"]
+            .as_str()
+            .expect("sha256")
+            .to_string()
+    }
+
+    async fn rollback_as(&self, who: &str, route: &str, sha: &str) {
+        let body = json!({"sha256": sha}).to_string().into_bytes();
+        let r = self.send("POST", &format!("/v1/{route}/rollback"), who, "application/json", body).await;
+        self.must(&format!("{who} rolls {route} back"), r).await;
+    }
+
+    /// `who`'s marker on `route`.
+    async fn bit(&self, who: &str, route: &str) -> Option<bool> {
+        let (_, _, v) = self.disc(Some(&tok(who))).await;
+        owned(&v["verbs"], route)
+    }
+
+    async fn expect_bit(&self, who: &str, route: &str, want: bool, when: &str) {
+        assert_eq!(self.bit(who, route).await, Some(want), "{}: {who} on {route} {when}", self.backend);
+    }
+
+    /// alice's verb, deployed and opened to bob; the caller asserts the starting bit.
+    async fn alices_verb(&self, tag: &str, name: &str) -> String {
+        let route = format!("{tag}{name}:act");
+        self.deploy_as("alice", &route, "", wasm_n(0)).await;
+        self.grant_bob_write(&route).await;
+        self.expect_bit("alice", &route, true, "after she deploys it and opens write to bob (policy is not a code or declaration write)").await;
+        route
+    }
+}
+
+/// A grantee's code replacement turns the owner's bit false; the owner's own write turns it back.
+async fn code_replaced_by_a_grantee(w: &World, tag: &str) {
+    let r = w.alices_verb(tag, "code").await;
+    w.put_code_as("bob", &r, wasm_n(1)).await;
+    w.expect_bit("alice", &r, false, "after bob replaced the code").await;
+    w.expect_bit("bob", &r, false, "bob does not own it").await;
+    w.deploy_as("alice", &r, "", wasm_n(2)).await;
+    w.expect_bit("alice", &r, true, "after she redeployed new code").await;
+    // Every code write counts, even one that changes nothing: the record is who wrote last, not who changed last.
+    w.put_code_as("bob", &r, wasm_n(2)).await;
+    w.expect_bit("alice", &r, false, "after bob sent a byte-identical PUT :verb/code").await;
+    w.put_code_as("alice", &r, wasm_n(2)).await;
+    w.expect_bit("alice", &r, true, "after her own byte-identical PUT :verb/code").await;
+    // Redeploying the bytes bob left in place is the owner putting code in place.
+    w.put_code_as("bob", &r, wasm_n(5)).await;
+    w.expect_bit("alice", &r, false, "after bob replaced the code once more").await;
+    w.deploy_as("alice", &r, "", wasm_n(5)).await;
+    w.expect_bit("alice", &r, true, "after she redeployed bob's identical bytes through POST /v1/modules").await;
+    // A code-only replacement by the owner also takes the code back; the declarations were always hers.
+    w.put_code_as("bob", &r, wasm_n(3)).await;
+    w.expect_bit("alice", &r, false, "after bob replaced the code again").await;
+    w.put_code_as("alice", &r, wasm_n(4)).await;
+    w.expect_bit("alice", &r, true, "after her own PUT :verb/code").await;
+}
+
+/// Bob re-registers alice's identical bytes with a wider declaration: the hash triple is unchanged,
+/// and the member is still false. A code-only write by alice leaves his declaration in place.
+async fn declarations_set_by_a_grantee(w: &World, tag: &str) {
+    let r = w.alices_verb(tag, "decl").await;
+    w.deploy_as("bob", &r, "&calls=conf:other", wasm_n(0)).await;
+    w.expect_bit("alice", &r, false, "after bob redeployed her bytes with a wider call graph").await;
+    w.put_code_as("alice", &r, wasm_n(1)).await;
+    w.expect_bit("alice", &r, false, "after her code-only write: bob's declaration is still the latest").await;
+    w.deploy_as("alice", &r, "", wasm_n(1)).await;
+    w.expect_bit("alice", &r, true, "after she redeployed and set every declaration herself").await;
+    // A description is a declaration too.
+    w.deploy_as("bob", &r, "&description=changed-by-bob", wasm_n(1)).await;
+    w.expect_bit("alice", &r, false, "after bob changed only the description").await;
+    w.deploy_as("alice", &r, "", wasm_n(1)).await;
+    w.expect_bit("alice", &r, true, "after she redeployed again").await;
+}
+
+/// Data-property declarations count: bob's `PUT :verb/props` flips the bit, alice's own restores it.
+async fn props_written_by_a_grantee(w: &World, tag: &str) {
+    let r = w.alices_verb(tag, "props").await;
+    w.put_props_as("bob", &r).await;
+    w.expect_bit("alice", &r, false, "after bob declared a data property").await;
+    w.put_props_as("alice", &r).await;
+    w.expect_bit("alice", &r, true, "after she wrote the props herself").await;
+}
+
+/// A rollback is a write by whoever requests it.
+async fn rollbacks(w: &World, tag: &str) {
+    // Bob rolls back to alice's own earlier version.
+    let a = w.alices_verb(tag, "rba").await;
+    w.put_code_as("alice", &a, wasm_n(1)).await;
+    w.expect_bit("alice", &a, true, "after her second version").await;
+    let alices_first = w.history_sha_by(&a, "alice").await;
+    w.rollback_as("bob", &a, &alices_first).await;
+    w.expect_bit("alice", &a, false, "after bob rolled back to her own first version").await;
+
+    // Alice rolls back to a version bob wrote.
+    let b = w.alices_verb(tag, "rbb").await;
+    w.put_code_as("bob", &b, wasm_n(1)).await;
+    w.put_code_as("alice", &b, wasm_n(2)).await;
+    w.put_code_as("bob", &b, wasm_n(3)).await;
+    w.expect_bit("alice", &b, false, "while bob's version is current").await;
+    let bobs = w.history_sha_by(&b, "bob").await;
+    w.rollback_as("alice", &b, &bobs).await;
+    w.expect_bit("alice", &b, true, "after she chose bob's earlier version with a rollback of her own").await;
+    // Any rollback by bob is bob's write, whichever version it restores.
+    let alices = w.history_sha_by(&b, "alice").await;
+    w.rollback_as("bob", &b, &alices).await;
+    w.expect_bit("alice", &b, false, "after bob rolled back, even to a version alice wrote").await;
+}
+
+/// A policy write is not a change to what the verb does.
+async fn policy_writes_do_not_count(w: &World, tag: &str) {
+    let r = w.alices_verb(tag, "pol").await;
+    let body = json!({"execute": ["public"], "write": ["owner", "sub:bob", "sub:dave"]}).to_string().into_bytes();
+    w.must("alice rewrites the policy", w.send("PUT", &format!("/v1/{r}/policy"), "alice", "application/json", body).await).await;
+    w.expect_bit("alice", &r, true, "after she rewrote the policy").await;
+    w.put_code_as("bob", &r, wasm_n(1)).await;
+    w.expect_bit("alice", &r, false, "precondition: bob's write flips it").await;
+    let body = json!({"execute": ["public"], "write": ["owner", "sub:bob"]}).to_string().into_bytes();
+    w.must("alice narrows the policy", w.send("PUT", &format!("/v1/{r}/policy"), "alice", "application/json", body).await).await;
+    w.expect_bit("alice", &r, false, "a policy write by the owner does not undo bob's code").await;
+}
+
+/// A reown does not make the new owner the writer: carol owns it and reads false until she puts the
+/// code and declarations in place herself.
+async fn reown_is_not_a_write(w: &World, tag: &str) {
+    let r = w.alices_verb(tag, "own").await;
+    let moved = w.st.exec.reown(&r, "alice", "carol");
+    assert!(moved.is_some_and(|m| m.is_ok()), "{}: reown applied", w.backend);
+    w.expect_bit("carol", &r, false, "right after the reown: the code and declarations are alice's").await;
+    w.expect_bit("alice", &r, false, "alice no longer owns it").await;
+    w.deploy_as("carol", &r, "", wasm_n(1)).await;
+    w.put_props_as("carol", &r).await;
+    w.expect_bit("carol", &r, true, "after she redeployed and wrote the props").await;
+}
+
+async fn all_scenarios(w: &World, tag: &str) {
+    code_replaced_by_a_grantee(w, tag).await;
+    declarations_set_by_a_grantee(w, tag).await;
+    props_written_by_a_grantee(w, tag).await;
+    rollbacks(w, tag).await;
+    policy_writes_do_not_count(w, tag).await;
+    reown_is_not_a_write(w, tag).await;
+}
+
+/// A world over a store, with no fixtures: the verbs are the test's own.
+fn world_on(store: Arc<dyn Store>, backend: &'static str, keep: Keep) -> World {
+    let exec: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
+    let st = Arc::try_unwrap(crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default())).unwrap_or_else(|_| panic!("state already shared"));
+    World { backend, st: Arc::new(st), _keep: keep }
+}
+
+#[tokio::test]
+async fn a_grantees_code_replacement_turns_the_owners_bit_false() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        code_replaced_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_grantees_declaration_with_the_same_code_turns_the_owners_bit_false() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        declarations_set_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_grantees_props_write_turns_the_owners_bit_false() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        props_written_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_rollback_is_a_write_by_the_principal_that_requests_it() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        rollbacks(&w, &crate::tests::grants_tests::uniq("vo")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_policy_write_does_not_change_the_bit() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        policy_writes_do_not_count(&w, &crate::tests::grants_tests::uniq("vo")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_reown_does_not_make_the_new_owner_the_writer() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        reown_is_not_a_write(&w, &crate::tests::grants_tests::uniq("vo")).await;
+    }
+}
+
+/// The same scenarios over every store the host persists to (memory, filesystem, and PostgreSQL
+/// when the feature and database are present), so the new records round-trip on each.
+#[tokio::test]
+async fn the_writer_records_hold_on_every_store() {
+    for b in crate::tests::grants_tests::backends() {
+        let w = world_on(b.store.clone(), b.name, None);
+        all_scenarios(&w, &crate::tests::grants_tests::uniq("vo")).await;
+    }
+}
+
+fn fs_store(dir: &std::path::Path) -> Arc<dyn Store> {
+    let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir)).expect("fs store"));
+    fs.page_token_key(&[7u8; 32]).expect("page-token key");
+    fs
+}
+
+/// A restart keeps the bit either way: a reopened store, not the same Arc, reports true for the owner's
+/// own verb and false for the one bob changed.
+#[tokio::test]
+async fn a_restart_keeps_the_writer_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mine, his, theirs) = ("vorestartmine:act", "vorestartbob:act", "vorestartdecl:act");
+    {
+        let w = world_on(fs_store(dir.path()), "fs", None);
+        for r in [mine, his, theirs] {
+            w.deploy_as("alice", r, "", wasm_n(0)).await;
+            w.grant_bob_write(r).await;
+        }
+        w.put_code_as("bob", his, wasm_n(1)).await;
+        w.deploy_as("bob", theirs, "&calls=conf:other", wasm_n(0)).await;
+        w.expect_bit("alice", mine, true, "before the restart").await;
+        w.expect_bit("alice", his, false, "before the restart (bob's code)").await;
+        w.expect_bit("alice", theirs, false, "before the restart (bob's declaration)").await;
+    }
+    let w = world_on(fs_store(dir.path()), "fs-restart", None);
+    w.expect_bit("alice", mine, true, "after a restart").await;
+    w.expect_bit("alice", his, false, "after a restart (bob's code)").await;
+    w.expect_bit("alice", theirs, false, "after a restart (bob's declaration)").await;
+}
+
+/// A record that carries no declarations or props writer (installed by the host itself, or written
+/// before the host kept them) is another principal's work: the owner reads false.
+#[tokio::test]
+async fn a_record_with_no_declarations_or_props_writer_reads_false() {
+    // Every field a record had before the writer records existed; anything else is stripped.
+    const LEGACY: &[&str] = &[
+        "route", "kind", "sha256", "fuel", "memory_bytes", "wall_clock_ms", "allowed_calls", "action_calls", "imports", "source_media_type",
+        "created_at_unix", "owner", "read", "execute", "write", "granted_compose", "granted_data", "granted_event", "granted_llm", "http",
+        "produces", "description", "requires", "input_schema", "output_schema", "source_sha256", "component", "data_properties",
+        "runs_as_owner", "invoker_grant", "paused", "deployed_by", "first_deployed_at_unix", "code_deployed_at_unix", "history", "delegation",
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let route = "vooldrecord:act";
+    {
+        let w = world_on(fs_store(dir.path()), "fs", None);
+        w.deploy_as("alice", route, "", wasm_n(0)).await;
+        w.expect_bit("alice", route, true, "precondition: alice deployed it").await;
+    }
+    let manifest = crate::store::fs_store_root(dir.path()).join("deployments.json");
+    let mut records: Vec<Value> = serde_json::from_slice(&std::fs::read(&manifest).expect("manifest")).expect("manifest json");
+    let mut stripped = Vec::new();
+    for rec in records.iter_mut().filter(|r| r["route"] == route) {
+        let obj = rec.as_object_mut().expect("record object");
+        let extra: Vec<String> = obj.keys().filter(|k| !LEGACY.contains(&k.as_str())).cloned().collect();
+        for k in &extra {
+            obj.remove(k);
+        }
+        stripped.extend(extra);
+    }
+    assert!(!stripped.is_empty(), "the record persists who set its declarations and props, beside deployed_by");
+    std::fs::write(&manifest, serde_json::to_vec(&records).unwrap()).expect("rewrite manifest");
+    let w = world_on(fs_store(dir.path()), "fs-old-record", None);
+    w.expect_bit("alice", route, false, "on a record with no declarations or props writer").await;
 }
