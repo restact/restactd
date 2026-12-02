@@ -76,6 +76,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
         object,
         verb,
         DeployedVerb {
+            owner_authored: false,
             sha256: SHA.to_string(),
             kind,
             limits: Limits::default(),
@@ -181,6 +182,7 @@ fn hook(e: &WasmtimeExecutor, object: &str, marker: &str) {
         object,
         "onChange",
         DeployedVerb {
+            owner_authored: false,
             sha256: sha,
             kind: VerbKind::Action,
             limits: Limits::default(),

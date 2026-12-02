@@ -28,6 +28,14 @@ tw() {
   else got="$(printf '%s\n' "$@" | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^wasm_runner=//p')"; fi
   if [ "$got" = "$want" ]; then echo "ok   wasm_runner=$want <- $PATHS"; else echo "FAIL wasm_runner want '$want' got '$got' <- $PATHS"; fail=1; fi
 }
+# quickjs_asan is its own key too (the gate for the ASan leg of lint-test): true|false, then the paths.
+tq() {
+  local want="$1"; shift; PATHS="$*"
+  local got
+  if [ "$#" -eq 0 ]; then got="$(printf '' | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^quickjs_asan=//p')"
+  else got="$(printf '%s\n' "$@" | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^quickjs_asan=//p')"; fi
+  if [ "$got" = "$want" ]; then echo "ok   quickjs_asan=$want <- $PATHS"; else echo "FAIL quickjs_asan want '$want' got '$got' <- $PATHS"; fail=1; fi
+}
 [ -x scripts/ci/classify-jobs.sh ] || { echo "FAIL scripts/ci/classify-jobs.sh missing or not executable"; fail=1; }
 
 # Nothing gated: docs, and host code with no feature text.
@@ -88,6 +96,20 @@ for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/code
          .github/workflows/ci.yml; do tw true "$p"; done
 for p in host/Cargo.toml Cargo.lock scripts/check-unsafe.sh scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
          host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done
+# quickjs_asan: the vendored engine, its patches and the harness (examples/js-runner/quickjs/**) only; a heavy main push
+# and a manual run run every gate. The runner's own sources are not compiled by the harness, so they do not trigger it.
+for p in examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.c examples/js-runner/quickjs/patches/0074-x.patch \
+         examples/js-runner/quickjs/tests/memlimit/run.sh examples/js-runner/quickjs/tests/memlimit/memlimit-asan.c \
+         examples/js-runner/quickjs/README.md; do tq true "$p"; done
+for p in examples/js-runner/src/lib.rs examples/js-runner/Cargo.toml examples/js-runner/README.md docs/x/a.md README.md host/src/http_util.rs \
+         host/src/store.rs cli/src/main.rs plugins/restact-client/skills/x/SKILL.md Cargo.lock scripts/ci/classify-jobs.sh \
+         .github/workflows/nightly.yml examples/py-runner/src/lib.rs Makefile .github/workflows/ci.yml \
+         examples/js-runner/quickjsx/x examples/js-runner/quickjs-other/x examples/js-runner/quickjs; do tq false "$p"; done   # siblings and the bare name are not the directory
+tq true docs/x/a.md examples/js-runner/quickjs/patches/0075-y.patch   # one trigger among skippable paths
+tq false docs/x/a.md examples/js-runner/src/lib.rs
+tq true            # empty stdin
+tq true ''         # a blank line
+tq true '"docs/design/caf\303\251.md"'                     # git-quoted path: conservative
 tw true            # empty stdin
 tw true ''         # a blank line
 # Common set: everything runs.
@@ -104,7 +126,7 @@ t "false true false false" host/src/pg/does_not_exist_anywhere.rs
 
 # A file named `-` must not make grep read the path list (review C1): run in a scratch dir where it exists.
 D0="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-jobs.XXXXXX")"; echo x >"$D0/-"
-got="$(cd "$D0" && printf '%s\n' - Cargo.lock | "$OLDPWD/scripts/ci/classify-jobs.sh" 2>/dev/null | grep -v '^wasm_runner=' | tr '\n' ' ')"
+got="$(cd "$D0" && printf '%s\n' - Cargo.lock | "$OLDPWD/scripts/ci/classify-jobs.sh" 2>/dev/null | grep -v '^wasm_runner=\|^quickjs_asan=' | tr '\n' ' ')"
 if [ "$got" = "otel=true postgres=true plugins_e2e=true mcp=true " ]; then echo "ok   file named '-' then Cargo.lock"; else echo "FAIL file named '-': got '$got'"; fail=1; fi
 rm -rf "$D0"
 
@@ -172,6 +194,15 @@ ev "$HF" pull_request "$base" "$docs" "" "$M"           # PR path unchanged (ref
 # classify-event.sh carries wasm_runner on every path (all true, all false for a draft, false on a light push).
 wev() { local want="$1"; shift; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^wasm_runner=//p')"
   if [ "$got" = "$want" ]; then echo "ok   event wasm_runner=$want <- $*"; else echo "FAIL event wasm_runner want '$want' got '$got' <- $*"; fail=1; fi; }
+# classify-event.sh carries quickjs_asan the same way: all true on a heavy push, a manual run and a failed diff, all false for a draft and a light push.
+qev() { local want="$1"; shift; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^quickjs_asan=//p')"
+  if [ "$got" = "$want" ]; then echo "ok   event quickjs_asan=$want <- $*"; else echo "FAIL event quickjs_asan want '$want' got '$got' <- $*"; fail=1; fi; }
+qev true push "$base" "$code"; qev true workflow_dispatch "" ""; qev true pull_request "" ""; qev true pull_request deadbeefdeadbeef "$docs"
+qev false pull_request "$base" "$docs"; qev false pull_request "$base" "$lock" true; qev false pull_request "$base" "$code"
+qev false pull_request "$base" "$lock"; qev false push "$base" "$docs" "" "$M"
+( cd "$T0" && mkdir -p examples/js-runner/quickjs/patches && echo p >examples/js-runner/quickjs/patches/0001-x.patch && git add -A && git commit -qm qjs ) >/dev/null
+qjs="$(git -C "$T0" rev-parse HEAD)"
+qev true pull_request "$lock" "$qjs"; qev true push "$lock" "$qjs" "" "$M"; qev false pull_request "$lock" "$qjs" true
 wev true push "$base" "$code"; wev true workflow_dispatch "" ""; wev false pull_request "$base" "$docs"; wev false pull_request "$base" "$lock" true
 wev false pull_request "$base" "$lock"; wev false pull_request "$base" "$code"; wev false push "$base" "$docs" "" "$M"
 exit "$fail"

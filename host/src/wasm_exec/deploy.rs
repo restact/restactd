@@ -734,7 +734,14 @@ impl WasmtimeExecutor {
         // restact#279 fix round 3: ONE canonical store key -- lookup, write and
         // notify all use the registry's spelling, never the raw string a deployer sent.
         let store_route = crate::registry::canonical_route(route);
-        let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
+        // A failed read is a refusal, never "no record": a creating write would name this writer as the author of everything.
+        let prior_rec: Option<DeploymentRecord> = match self.store.deployment(&store_route) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
+                return Err(DeployError::Unavailable("the verb's record could not be read from the store; retry".into()));
+            }
+        };
         let prior_props: Vec<PropertyDefRecord> =
             prior_rec
                 .as_ref()
@@ -787,6 +794,9 @@ impl WasmtimeExecutor {
             code_deployed_at_unix: None,
             history: Vec::new(),
             delegation: Default::default(),
+            code_written_by: None,
+            declarations_written_by: None,
+            props_written_by: None,
         };
         // ADR-0109 D6 c / D9: the version's provenance is set BEFORE the history
         // push (so the entry it supersedes keeps ITS provenance), and the stamp
@@ -794,6 +804,7 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        rec.apply_writers(prior_rec.as_ref(), stamp_ctx.authored, writer.as_deref());
         if self.ctx.coordinator.spans_nodes() {
             drop_unstored_history(&*self.store, &mut rec);
         }
@@ -838,6 +849,7 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                owner_authored: rec.owner_authored(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,
@@ -1080,7 +1092,14 @@ impl WasmtimeExecutor {
         // restact#279 fix round 3: ONE canonical store key -- lookup, write and
         // notify all use the registry's spelling, never the raw string a deployer sent.
         let store_route = crate::registry::canonical_route(route);
-        let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
+        // A failed read is a refusal, never "no record": a creating write would name this writer as the author of everything.
+        let prior_rec: Option<DeploymentRecord> = match self.store.deployment(&store_route) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
+                return Err(DeployError::Unavailable("the verb's record could not be read from the store; retry".into()));
+            }
+        };
         let prior_props: Vec<PropertyDefRecord> =
             prior_rec
                 .as_ref()
@@ -1132,6 +1151,9 @@ impl WasmtimeExecutor {
             code_deployed_at_unix: None,
             history: Vec::new(),
             delegation: Default::default(),
+            code_written_by: None,
+            declarations_written_by: None,
+            props_written_by: None,
         };
         // ADR-0109 D6 c / D9: the version's provenance is set BEFORE the history
         // push (so the entry it supersedes keeps ITS provenance), and the stamp
@@ -1139,6 +1161,7 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        rec.apply_writers(prior_rec.as_ref(), stamp_ctx.authored, writer.as_deref());
         if self.ctx.coordinator.spans_nodes() {
             drop_unstored_history(&*self.store, &mut rec);
         }
@@ -1171,6 +1194,7 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                owner_authored: rec.owner_authored(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,

@@ -1,0 +1,832 @@
+//! Plain-script QuickJS defects fixed in TelegramMessenger/quickjs (stackumi/restactd#1880). Each case runs the
+//! fork's own regression test as a global script on the runner's engine, in a child process with core dumps off,
+//! so an engine crash is a named failure and not a dead harness. A case passes when the script finishes without
+//! a thrown assertion; the controls (still-valid shapes) pass on an unfixed engine too.
+
+use super::{install_globals, new_runtime, EngineGuard, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES};
+use rquickjs::{CatchResultExt, Context, Value};
+use std::os::unix::process::ExitStatusExt;
+use std::process::Command;
+
+const CHILD: &str = "QJS_FORK_FIX_CHILD";
+/// A case that must enter a frame the runner's 192 KiB script stack cannot hold asks for a larger one.
+const BIG_STACK: &str = "QJS_FORK_FIX_BIG_STACK";
+const BIG_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+const PRELUDE: &str = r##"
+function assert(actual, expected, message) {
+    if (arguments.length < 2) expected = true;
+    if (actual !== expected)
+        throw new Error("assertion failed: got " + String(actual) + ", expected " + String(expected) +
+                        (message ? " (" + message + ")" : ""));
+}
+"##;
+
+/// The body runs in an async function so a case may await; promise jobs are drained after the script.
+fn asyncify(body: &str) -> String {
+    format!(
+        "(async () => {{\n{body}\n}})().then(() => {{ globalThis.__done = true; }}, \
+         (e) => {{ globalThis.__err = String(e && e.stack || e); }});"
+    )
+}
+
+fn run_script(script: &str) -> Result<(), String> {
+    let (rt, _tripped, _refused) =
+        new_runtime(MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES).map_err(|e| format!("{}: {}", e.code, e.message))?;
+    if std::env::var_os(BIG_STACK).is_some() {
+        rt.set_max_stack_size(BIG_STACK_BYTES);
+    }
+    let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+    let _engine = EngineGuard::new(&ctx);
+    let source = format!("{PRELUDE}\n{script}");
+    let outcome = ctx
+        .with(|ctx| {
+            install_globals(&ctx).map_err(|e| e.to_string())?;
+            ctx.eval::<(), _>(source).catch(&ctx).map_err(|e| e.to_string())
+        })
+        .and_then(|()| {
+            while rt.execute_pending_job().map_err(|_| "a promise job threw".to_string())? {}
+            check_outcome(&ctx, script)
+        });
+    if outcome.is_err() {
+        // A leak the script just detected also trips the engine's teardown assertion; keep the script's message.
+        std::mem::forget(ctx);
+        std::mem::forget(rt);
+    }
+    outcome
+}
+
+fn check_outcome(ctx: &Context, script: &str) -> Result<(), String> {
+    ctx.with(|ctx| {
+        let g = ctx.globals();
+        let err: Value = g.get("__err").map_err(|e| e.to_string())?;
+        if let Some(s) = err.as_string() {
+            return Err(s.to_string().map_err(|e| e.to_string())?);
+        }
+        let done: Value = g.get("__done").map_err(|e| e.to_string())?;
+        if script.starts_with("(async") && done.as_bool() != Some(true) {
+            return Err("the async body never finished".to_string());
+        }
+        Ok(())
+    })
+}
+
+/// In the parent: re-run this test in a child with core dumps off and turn a crash into a named failure.
+fn case_with_stack(test: &str, script: String, big_stack: bool) {
+    if std::env::var_os(CHILD).is_some() {
+        if let Err(e) = run_script(&script) {
+            panic!("{e}");
+        }
+        return;
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
+        .arg(exe)
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env("RUST_MIN_STACK", if big_stack { "67108864" } else { "2097152" })
+        .envs(big_stack.then_some((BIG_STACK, "1")))
+        .output()
+        .expect("spawn the child");
+    if out.status.success() {
+        return;
+    }
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let tail: Vec<&str> = text.lines().rev().take(6).collect();
+    let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    match out.status.signal() {
+        Some(sig) => panic!("{test}: the engine crashed with signal {sig}\n{tail}"),
+        None => panic!("{test}: failed\n{tail}"),
+    }
+}
+
+macro_rules! fork_case {
+    ($name:ident, $script:expr) => {
+        fork_case!($name, $script, false);
+    };
+    ($name:ident, $script:expr, $big_stack:expr) => {
+        #[test]
+        fn $name() {
+            let path = module_path!().split_once("::").map(|(_, rest)| rest).unwrap_or(module_path!());
+            case_with_stack(&format!("{path}::{}", stringify!($name)), $script, $big_stack);
+        }
+    };
+}
+
+// ports TelegramMessenger/quickjs@db22ea7's test
+fork_case!(new_super_is_a_syntax_error_and_super_property_new_still_works, r##"
+function is_syntax_error(src) {
+    try { (0, eval)(src); } catch (e) { return e instanceof SyntaxError; }
+    return false;
+}
+assert(is_syntax_error(
+    "class A extends Object { constructor() { super();" +
+    " try { throw 1; } finally { switch (Object) { case new super(): } } } }"));
+assert(is_syntax_error("class A extends Object { constructor() { new super(); } }"));
+assert(is_syntax_error("class A extends Object { constructor() { super(); new super(1, 2); } }"));
+assert(is_syntax_error("class A extends Object { constructor() { super(); new super; } }"));
+assert(is_syntax_error("class A extends Object { constructor() { (() => new super())(); } }"));
+assert(is_syntax_error("class A extends Object { constructor(a = new super()) { } }"));
+class K { constructor(v) { this.v = v; } }
+class B {}
+B.prototype.K = K;
+class C extends B {
+    constructor() {
+        super();
+        this.a = new super.K(1);
+        this.b = new super["K"](2);
+        this.c = new super.K;
+    }
+}
+var c = new C();
+assert(c.a.v, 1);
+assert(c.b.v, 2);
+assert(c.c instanceof K);
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@08a83c9's test; it passes on an unfixed engine too, so it only pins the fix
+fork_case!(finally_blocks_return_to_the_address_their_gosub_pushed, r##"
+var log = [];
+function run(f) { log = []; var r; try { r = f(); } catch (e) { r = "threw " + e; } return r + ":" + log.join(); }
+function drive(gen, how) {
+    log = [];
+    var g = gen(), out = [], r;
+    try {
+        out.push(g.next().value);
+        r = how == "return" ? g.return("R") : how == "throw" ? g.throw("T") : g.next();
+        out.push(r.value + (r.done ? "!" : ""));
+        while (!r.done) { r = g.next(); out.push(r.value + (r.done ? "!" : "")); }
+    } catch (e) { out.push("threw " + e); }
+    return out.join() + ":" + log.join();
+}
+var cases = [
+  () => run(function () { try { try { log.push(1); } finally { log.push(2); return "a"; } } finally { log.push(3); } }),
+  () => run(function () { try { log.push(1); } finally { for (var i = 0; i < 3; i++) { try { log.push("t" + i); } finally { if (i == 1) break; log.push("f" + i); } } log.push("after"); } return "b"; }),
+  () => run(function () { for (var i = 0; i < 3; i++) { try { if (i == 0) throw "x"; log.push(i); } finally { if (i < 2) continue; log.push("last"); } } return "c"; }),
+  () => run(function () { try { throw "e"; } finally { try { return "d"; } finally { log.push("inner"); } } }),
+  () => run(function () { out: try { try { log.push(1); } finally { try { break out; } finally { log.push(2); } } } finally { log.push(3); } return "e"; }),
+  () => run(function () { try { return "lost"; } finally { switch (1) { case 1: log.push("s"); break; default: log.push("no"); } } }),
+  () => run(function () { try { try { throw 1; } finally { log.push("f1"); } } catch (e) { try { return "g" + e; } finally { log.push("f2"); } } finally { log.push("f3"); } }),
+  () => drive(function* () { try { yield 1; } finally { log.push("a"); yield 2; log.push("b"); } }, "return"),
+  () => drive(function* () { try { yield 1; } finally { try { yield 2; } finally { log.push("in"); } log.push("out"); } }, "throw"),
+  () => drive(function* () { for (var i = 0; i < 2; i++) { try { yield i; } finally { if (i == 0) continue; log.push("end"); } } return "h"; }, "return"),
+];
+var expected = [
+    "a:1,2,3", "b:1,t0,f0,t1,after", "c:1,2,last", "d:inner", "e:1,2,3", "lost:s", "g1:f1,f2,f3",
+    "1,2,R!:a,b", "1,2,threw T:in,out", "0,1,h!:end",
+];
+for (var i = 0; i < cases.length; i++)
+    assert(cases[i](), expected[i], "case " + i);
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@4a8f435's test
+fork_case!(a_callsite_function_of_an_async_generator_continuation_is_not_exposed, asyncify(r##"
+function collect(seen) {
+    return (_, frames) => {
+        for (const f of frames) { if (f.isNative()) seen.push(f.getFunction()); }
+        return "";
+    };
+}
+function callAll(seen, arg) {
+    for (const f of seen) { if (typeof f === "function") f(arg); }
+}
+{
+    const seen = [];
+    let steps = 0;
+    async function* gen() {
+        await 0;
+        new Error().stack;
+        callAll(seen, 1);
+        steps++;
+        try { await Promise.reject(1); } catch { new Error().stack; callAll(seen, 2); }
+        steps++;
+        yield 3;
+    }
+    Error.prepareStackTrace = collect(seen);
+    const it = gen();
+    const r = await it.next();
+    Error.prepareStackTrace = undefined;
+    assert(r.value, 3);
+    assert(r.done, false);
+    assert(steps, 2);
+    assert(seen.length, 2);
+    assert(seen.every((f) => f === undefined), true);
+}
+{
+    const seen = [];
+    let armed = false;
+    async function* empty() {}
+    const it = empty();
+    await it.next();
+    Object.defineProperty(Object.prototype, "then", {
+        configurable: true,
+        get() { if (armed) { armed = false; new Error().stack; } return undefined; },
+    });
+    Error.prepareStackTrace = collect(seen);
+    const p = it.return(1);
+    armed = true;
+    const r = await p;
+    Error.prepareStackTrace = undefined;
+    delete Object.prototype.then;
+    assert(r.value, 1);
+    assert(r.done, true);
+    assert(armed, false);
+    callAll(seen, 5);
+    assert(seen.length, 1);
+    assert(seen[0], undefined);
+}
+{
+    Error.prepareStackTrace = (_, frames) => frames;
+    const frames = [1].map(function m() { return new Error().stack; })[0];
+    Error.prepareStackTrace = undefined;
+    const native = frames.find((f) => f.isNative());
+    assert(native.getFunction(), Array.prototype.map);
+}
+"##));
+
+// ports TelegramMessenger/quickjs@11a4fba's test
+fork_case!(an_async_generator_resumed_during_a_pending_await_keeps_its_order, asyncify(r##"
+let armed = null;
+Object.defineProperty(Object.prototype, "then", {
+    configurable: true,
+    get() { const f = armed; armed = null; if (f) f(); return undefined; },
+});
+async function ticks() { for (let i = 0; i < 10; i++) await null; }
+{
+    const log = [];
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    async function* gen() {
+        const x = yield 1;
+        log.push("yield:" + x);
+        const y = await pending;
+        log.push("await:" + y);
+    }
+    const it = gen();
+    armed = () => { it.next("A"); };
+    it.next();
+    await ticks();
+    assert(log.join(), "yield:A");
+    release("B");
+    await ticks();
+    assert(log.join(), "yield:A,await:B");
+}
+{
+    const log = [];
+    const pending = new Promise(() => {});
+    let caught = "none";
+    async function* gen() {
+        try { yield 1; } catch (e) { log.push("catch:" + e); }
+        try { await pending; log.push("resumed"); } catch (e) { caught = typeof e; }
+    }
+    const it = gen();
+    armed = () => { it.throw("T"); };
+    const first = it.next();
+    await ticks();
+    assert(log.join(), "catch:T");
+    assert(caught, "none");
+    assert((await first).value, 1);
+}
+{
+    const log = [];
+    const pending = new Promise(() => {});
+    async function* gen() {
+        try { yield 1; } finally { log.push("finally"); await pending; log.push("resumed"); }
+    }
+    const it = gen();
+    armed = () => { it.return(7); };
+    it.next();
+    await ticks();
+    assert(log.join(), "finally");
+}
+{
+    const result = Promise.resolve({ value: 1, done: false });
+    const inner = { [Symbol.asyncIterator]() { return this; }, next() { return result; } };
+    async function* gen() { yield* inner; }
+    const it = gen();
+    let second;
+    armed = () => { second = it.next(); };
+    it.next();
+    await ticks();
+    assert((await second).value, 1);
+}
+delete Object.prototype.then;
+"##));
+
+// ports TelegramMessenger/quickjs@ca3594d's test: the fork checks it in api-test.c as parse-only cases
+fork_case!(await_using_in_a_for_head_outside_an_async_function_is_a_syntax_error, r##"
+function compiles(src) {
+    try { new Function(src); return true; } catch (e) { assert(e instanceof SyntaxError, true, String(e)); return false; }
+}
+assert(compiles("class C { static { for (await using x of []) {} } }"), false, "static block, for-of");
+assert(compiles("class C { static { for (await using x in {}) {} } }"), false, "static block, for-in");
+"##.to_string());
+
+// The still-valid shapes of the ca3594d test; they hold on an unfixed engine and must keep holding.
+fork_case!(await_using_where_await_is_allowed_still_compiles, r##"
+function compiles(src) {
+    try { new Function(src); return true; } catch (e) { return false; }
+}
+assert(compiles("async function f() { for (await using x of []) {} }"));
+assert(compiles("return async () => { for (await using x of []) {} }"));
+assert(compiles("async function* g() { for (await using x of []) {} }"));
+assert(compiles("function f() { for (using x of []) {} }"));
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@d86b4b8's test
+fork_case!(a_direct_eval_in_an_empty_argument_scope_stays_in_bounds, r##"
+var outer = 42, seen;
+var f = ({} = eval("1")) => 1;
+assert(f(), 1);
+assert(f({}), 1);
+class C { m([] = eval("[]")) { return 2; } }
+assert(new C().m(), 2);
+function g({} = eval("1")) { return 3; }
+assert(g(), 3);
+var h = (...[{} = eval("1")]) => 4;
+assert(h(), 4);
+var k = ({} = eval(...["1"])) => 5;
+assert(k(), 5);
+var r = ({} = eval("seen = outer + 1")) => seen;
+assert(r(), 43);
+function t({} = eval("seen = this.v + new.target.length")) {}
+t.prototype.v = 10;
+new t();
+assert(seen, 10);
+var n = (a, {} = eval("a")) => a;
+assert(n(6), 6);
+var names = [];
+for (var i = 0; i < 65534; i++) names.push("_" + i.toString(36));
+function compileEvalInLastScope(count) {
+    try {
+        return typeof (0, eval)("(() => { 'use strict'; var " + names.slice(0, count).join(",") +
+                                "; { let z = 7; return eval('z'); } })");
+    } catch (e) { return e; }
+}
+assert(compileEvalInLastScope(65533), "function");
+assert(compileEvalInLastScope(65534) instanceof SyntaxError, true,
+       "an eval whose scope starts at the last local slot must be rejected");
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@bd35e59's test
+fork_case!(a_symbol_description_made_from_an_interned_slice_reads_only_the_slice, r##"
+function symbolDescriptionOfInternedSlice() {
+    const parent = "0".repeat(1999) + "1" + "7".repeat(1000);
+    const slice = parent.substring(0, 2000);
+    const holder = {};
+    holder[slice] = 1;
+    const desc = Symbol(slice).description;
+    assert(desc.length, 2000);
+    assert(desc === slice);
+    assert(parseFloat(desc), 1);
+    assert(parseInt(desc, 10), 1);
+    assert(Number(desc), 1);
+    assert(BigInt(desc), 1n);
+    assert(Object.keys(holder)[0] === slice);
+}
+symbolDescriptionOfInternedSlice();
+function otherAtomKinds() {
+    const parent = "0".repeat(1999) + "1" + "7".repeat(1000);
+    const slice = parent.substring(0, 2000);
+    const holder = {};
+    holder[slice] = 1;
+    const desc = Symbol.for(slice).description;
+    assert(parseFloat(desc), 1);
+    assert(Symbol.keyFor(Symbol.for(slice)) === slice);
+    const wide = (String.fromCharCode(0x431).repeat(1999) + "1" + "7".repeat(1000)).substring(0, 2000);
+    const holder2 = {};
+    holder2[wide] = 1;
+    assert(Symbol(wide).description === wide);
+    assert(Object.keys(holder2)[0].length, 2000);
+}
+otherAtomKinds();
+function sliceAsSymbolAndKey() {
+    const parent = "k".repeat(1500) + "0".repeat(1100) + "5" + "9".repeat(900);
+    const slice = parent.substring(1500, 2601);
+    const sym = Symbol(slice);
+    assert(sym.description === slice);
+    assert(parseFloat(sym.description), 5);
+    const o = { [slice]: 1 };
+    assert(o[parent.substring(1500, 2601)], 1);
+    assert(parseFloat(Object.keys(o)[0]), 5);
+}
+sliceAsSymbolAndKey();
+"##.to_string());
+
+// The parent string of an interned slice must be released once the slice is. ports the heap-usage half of
+// TelegramMessenger/quickjs@bd35e59's api-test slice_atom_releases_parent (it runs under a 16 MiB limit there).
+fork_case!(an_interned_slice_does_not_keep_its_parent_string_alive, r##"
+for (var i = 0; i < 100; i++) {
+    var p = String(i).padStart(7, "0") + "x".repeat(1000000);
+    var s = p.substring(0, 500000);
+    var o = {};
+    o[s] = 1;
+    Symbol(p.substring(1, 500000));
+}
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@3ad65ad's test
+fork_case!(map_and_set_clear_with_iterator_values_frees_no_cached_record, r##"
+function clearFreesCachedNextRecord() {
+    const m = new Map();
+    m.set('a', 0);
+    m.set('b', 1);
+    let it = m.keys();
+    it.next();
+    it.next();
+    m.set('a', it);
+    it = null;
+    m.delete('b');
+    m.clear();
+    assert(m.size, 0);
+}
+clearFreesCachedNextRecord();
+function setClearFreesCachedNextRecord() {
+    const s = new Set();
+    let it = s.values();
+    s.add(it);
+    s.add('b');
+    it.next();
+    it.next();
+    it = null;
+    s.delete('b');
+    s.clear();
+    assert(s.size, 0);
+}
+setClearFreesCachedNextRecord();
+function clearFreesChainedRecords() {
+    const m = new Map();
+    m.set('a', 0);
+    m.set('b', 1);
+    m.set('c', 2);
+    let it = m.entries();
+    it.next();
+    it.next();
+    it.next();
+    m.set('a', it);
+    it = null;
+    m.delete('b');
+    m.delete('c');
+    m.clear();
+    assert(m.size, 0);
+}
+clearFreesChainedRecords();
+function iteratorAfterClear() {
+    const m = new Map([['a', 1], ['b', 2]]);
+    const it = m.keys();
+    assert(it.next().value, 'a');
+    m.clear();
+    assert(it.next().done, true);
+    assert(m.size, 0);
+}
+iteratorAfterClear();
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@7ca4ac5's test
+fork_case!(finalization_registry_unregister_survives_a_held_value_that_is_the_next_target, r##"
+function heldValueIsNextTarget() {
+    const registry = new FinalizationRegistry(() => {});
+    const token = {};
+    const first = {};
+    let second = {};
+    registry.register(first, second, token);
+    registry.register(second, 42, token);
+    second = undefined;
+    assert(registry.unregister(token), true);
+    assert(registry.unregister(token), false);
+}
+heldValueIsNextTarget();
+function heldValueChain() {
+    const registry = new FinalizationRegistry(() => {});
+    const token = {};
+    const first = {};
+    let second = {}, third = {}, fourth = Symbol("fourth");
+    registry.register(first, second, token);
+    registry.register(second, third, token);
+    registry.register(third, fourth, token);
+    registry.register(fourth, 42, token);
+    second = third = fourth = undefined;
+    assert(registry.unregister(token), true);
+    assert(registry.unregister(token), false);
+}
+heldValueChain();
+function heldValueIsOtherTokenTarget() {
+    const registry = new FinalizationRegistry(() => {});
+    const token = {}, other = {};
+    const first = {};
+    let second = {};
+    registry.register(first, second, token);
+    registry.register(second, 42, other);
+    second = undefined;
+    assert(registry.unregister(token), true);
+    assert(registry.unregister(other), false);
+    const third = {};
+    registry.register(third, 42, other);
+    assert(registry.unregister(other), true);
+}
+heldValueIsOtherTokenTarget();
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@8f0d3b6's test
+fork_case!(a_mapped_arguments_function_with_too_many_captured_variables_is_a_syntax_error, r##"
+var threw = null;
+try {
+    Function("a,".repeat(65534) + "a", "var x;(()=>x);return arguments");
+} catch (e) {
+    threw = e;
+}
+assert(threw instanceof SyntaxError, true,
+       "the oversized captured-variable set must be rejected with a SyntaxError, got " + threw);
+"##.to_string());
+
+// The still-valid shapes of the 8f0d3b6 test.
+fork_case!(a_mapped_arguments_function_within_the_capture_limit_still_compiles_and_aliases, r##"
+assert(typeof Function("a,".repeat(65534) + "a", "return arguments"), "function");
+var f = Function("a", "var x; (() => x); arguments[0] = 7; return a;");
+assert(f.call(null, 1), 7, "mapped arguments must still alias the parameter");
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@3e236cb's test; the 32768-argument frames need more than the runner's 192 KiB stack
+// (a verb cannot enter them), so the engine is given 8 MiB here.
+fork_case!(a_direct_eval_with_too_many_closure_variables_is_a_syntax_error, r##"
+var n = 32768;
+var inner = Function("a,".repeat(n - 1) + "a",
+    "return function(" + "a,".repeat(1000) + "z," + "a,".repeat(n - 1002) + "a" +
+    "){return eval('z')}")();
+var threw = null;
+try { inner(); } catch (e) { threw = e; }
+assert(threw instanceof SyntaxError, true,
+       "the oversized direct-eval environment must be rejected with a SyntaxError, got " + threw);
+"##.to_string(), true);
+
+// The still-valid shape of the 3e236cb test.
+fork_case!(a_direct_eval_within_the_closure_limit_still_resolves, r##"
+assert((function (z) { return eval("z"); })(42), 42);
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@e9a41e4's test
+fork_case!(a_closure_variable_lookup_past_the_limit_fails_the_compile, r##"
+var n = 32768;
+function nested(inner_body) {
+    return "(function outer(" + "a,".repeat(n - 1) + "a) { if (0) eval('');" +
+        " return function mid(" + "b,".repeat(n - 1) + "b) { if (0) eval('');" +
+        "  return function inner() { " + inner_body + " }; }; })";
+}
+function compile_and_run(src) {
+    try { return (0, eval)(src)()()(); } catch (e) { return e; }
+}
+var free_variable = compile_and_run(nested("var t = typeof x; if (0) eval(''); return t;"));
+assert(free_variable instanceof SyntaxError, true, "a lookup through the eval variable objects must be rejected, got " + free_variable);
+var with_scope = compile_and_run(nested("with ({}) { var t = typeof x; } if (0) eval(''); return t;"));
+assert(with_scope instanceof SyntaxError, true, "a lookup through a with scope must be rejected, got " + with_scope);
+var no_lookup = compile_and_run(nested("if (0) eval(''); return 1;"));
+assert(no_lookup instanceof SyntaxError, true, "an eval environment past the limit must be rejected, got " + no_lookup);
+"##.to_string());
+
+// The still-valid shapes of the e9a41e4 test.
+fork_case!(closure_variable_lookups_within_the_limit_still_compile_and_run, r##"
+var n = 4;
+function nested(inner_body) {
+    return "(function outer(" + "a,".repeat(n - 1) + "a) { if (0) eval('');" +
+        " return function mid(" + "b,".repeat(n - 1) + "b) { if (0) eval('');" +
+        "  return function inner() { " + inner_body + " }; }; })";
+}
+function compile_and_run(src) {
+    try { return (0, eval)(src)()()(); } catch (e) { return e; }
+}
+assert(compile_and_run(nested("var t = typeof x; if (0) eval(''); return t;")), "undefined");
+assert(compile_and_run(nested("var t = typeof a + typeof b; if (0) eval(''); return t;")), "undefinedundefined");
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@08c81d7's test
+fork_case!(a_destructuring_parameter_past_the_parameter_limit_is_a_syntax_error, r##"
+var names = [];
+for (var i = 0; i < 65535; i++) names.push("_" + i.toString(36));
+function compile(count, last) {
+    try {
+        return (0, eval)("(function (" + names.slice(0, count).join(",") + ", " + last + ") { return 1; })");
+    } catch (e) { return e; }
+}
+for (var last of ["x", "[x]", "{x}", "{}"]) {
+    var full = compile(65535, last);
+    assert(full instanceof SyntaxError, true, "a parameter " + last + " past the limit must be rejected, got " + typeof full);
+}
+"##.to_string());
+
+// The still-valid shapes of the 08c81d7 test.
+fork_case!(parameters_within_the_limit_still_compile_and_destructure, r##"
+var names = [];
+for (var i = 0; i < 65535; i++) names.push("_" + i.toString(36));
+function compile(count, last) {
+    try {
+        return (0, eval)("(function (" + names.slice(0, count).join(",") + ", " + last + ") { return 1; })");
+    } catch (e) { return e; }
+}
+for (var last of ["x", "[x]", "{x}", "{}"])
+    assert(typeof compile(65534, last), "function", "a parameter " + last + " within the limit must compile");
+assert(typeof compile(65535, "...[x]"), "function", "a rest parameter takes no slot");
+assert((0, eval)("(function (a, [b], {c}) { return a + b + c; })")(1, [2], {c: 3}), 6);
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@e18e8f5's test: the script half; its allocator-failure half over-reads only, which shows under ASan alone
+fork_case!(a_function_that_needs_an_implicit_binding_with_no_slot_left_is_a_syntax_error, r##"
+var names = [];
+for (var i = 0; i < 65535; i++) names.push("_" + i.toString(36));
+function compile(count, head, tail) {
+    try { return (0, eval)(head + " var " + names.slice(0, count).join(",") + "; " + tail); } catch (e) { return e; }
+}
+var cases = [
+    ["(function f() {", "return arguments; })"],
+    ["(function f() {", "return this; })"],
+    ["(function f() {", "return new.target; })"],
+    ["(function f() {", "return f; })"],
+    ["(function f() {", "return () => arguments; })"],
+    ["(function f() {", "return () => this; })"],
+    ["(function f() {", "return () => new.target; })"],
+    ["(function f() {", "return () => f; })"],
+    ["(function f() {", "return () => () => arguments; })"],
+    ["({ m() {", "return super.x; } }).m"],
+    ["({ m() {", "return () => super.x; } }).m"],
+    ["(class extends Object { constructor() {", "super(); } })"],
+    ["(class extends Object { constructor() {", "(() => super())(); } })"],
+];
+for (var c of cases) {
+    var full = compile(65535, c[0], c[1]);
+    assert(full instanceof SyntaxError, true,
+           c[0] + " " + c[1] + " needs a local slot and has none left: it must be rejected, got " + typeof full);
+}
+"##.to_string());
+
+// The still-valid shapes of the e18e8f5 test.
+fork_case!(implicit_bindings_within_the_variable_limit_still_compile_and_resolve, r##"
+var names = [];
+for (var i = 0; i < 65535; i++) names.push("_" + i.toString(36));
+function compile(count, head, tail) {
+    try { return (0, eval)(head + " var " + names.slice(0, count).join(",") + "; " + tail); } catch (e) { return e; }
+}
+assert(typeof compile(65000, "(function f() {", "return arguments; })"), "function");
+assert(typeof compile(65535, "(function f() {", "return 1; })"), "function", "no implicit binding needs no slot");
+assert(typeof compile(65534, "(function f() {", "return arguments; })"), "function", "one free slot is enough for arguments");
+assert(compile(3, "(function f() {", "return [arguments.length, this, typeof f, (() => this)()]; })")
+       .call(7, 1, 2).join(), "2,7,function,7");
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@624540d's test
+fork_case!(error_stack_trace_limit_setter_releases_the_value_it_replaces, r##"
+function isLeaked(install) {
+    let o = {};
+    const ref = new WeakRef(o);
+    install(o);
+    o = null;
+    return ref.deref() !== undefined;
+}
+const saved = Error.stackTraceLimit;
+assert(isLeaked((o) => { Error.stackTraceLimit = o; Error.stackTraceLimit = 10; }), false);
+assert(isLeaked((o) => {
+    for (let i = 0; i < 100; i++) Error.stackTraceLimit = o;
+    Error.stackTraceLimit = 10;
+}), false);
+assert(isLeaked((o) => { Error.stackTraceLimit = o; }), true);
+Error.stackTraceLimit = saved;
+{
+    let calls = 0;
+    Error.stackTraceLimit = {
+        valueOf() { calls++; Error.stackTraceLimit = 3; return 2; },
+    };
+    let e;
+    try { null.x; } catch (err) { e = err; }
+    assert(calls, 1);
+    assert(typeof e.stack, "string");
+    assert(Error.stackTraceLimit, 3);
+}
+Error.stackTraceLimit = saved;
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@ea1d0f5's test
+fork_case!(a_non_callable_prepare_stack_trace_releases_its_value_on_every_path, r##"
+function isLeaked(use) {
+    let o = {};
+    const ref = new WeakRef(o);
+    Error.prepareStackTrace = o;
+    use();
+    Error.prepareStackTrace = undefined;
+    o = null;
+    return ref.deref() !== undefined;
+}
+assert(isLeaked(() => {}), false);
+assert(isLeaked(() => { try { null.x; } catch {} }), false);
+assert(isLeaked(() => { new Error("x"); }), false);
+assert(isLeaked(() => { Error.captureStackTrace({}); }), false);
+assert(isLeaked(() => {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 0;
+    for (let i = 0; i < 100; i++) Error.captureStackTrace({});
+    Error.stackTraceLimit = limit;
+}), false);
+{
+    let calls = 0;
+    let f = () => { calls++; return "trace"; };
+    const ref = new WeakRef(f);
+    Error.prepareStackTrace = f;
+    assert(new Error("x").stack, "trace");
+    Error.prepareStackTrace = undefined;
+    f = null;
+    assert(calls, 1);
+    assert(ref.deref(), undefined);
+}
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@6d30cf2's test
+fork_case!(private_in_followed_by_an_escaped_identifier_is_a_syntax_error, r##"
+var BS = String.fromCharCode(92);
+function parseError(src, how) {
+    try {
+        if (how === "eval") (0, eval)(src); else new Function(src);
+    } catch (e) { return e; }
+    return undefined;
+}
+for (const how of ["function", "eval"]) {
+    for (const src of [
+        "#x in" + BS + "u0061",
+        "#x in" + BS + "u{61}",
+        "#x in" + BS + "u",
+        "class C { #x; static m(o) { return #x in" + BS + "u0062 } }",
+        "class C { #x; static m(o) { return #x i" + BS + "u006e o } }",
+    ]) {
+        var e = parseError(src, how);
+        assert(typeof e, "object", src);
+        assert(e instanceof SyntaxError, true, src);
+        let n = 0;
+        for (const k in e) n++;
+        assert(n, 0, src);
+    }
+}
+class C {
+    #x = 1;
+    static has(o) { return #x in o; }
+}
+assert(C.has(new C()), true);
+assert(C.has({}), false);
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@45c5b9b's test
+fork_case!(a_weakref_stored_as_a_weakmap_value_of_its_own_target_does_not_abort, r##"
+function symbolTargetWeakMapValue() {
+    let key = Symbol("key");
+    let ref = new WeakRef(key);
+    const map = new WeakMap();
+    map.set(key, ref);
+    ref = undefined;
+    key = undefined;
+}
+symbolTargetWeakMapValue();
+function symbolTargetMapRecordFirst() {
+    let key = Symbol("key");
+    const map = new WeakMap();
+    map.set(key, {});
+    let ref = new WeakRef(key);
+    map.set(key, ref);
+    ref = undefined;
+    key = undefined;
+}
+symbolTargetMapRecordFirst();
+function symbolTargetHeldValue() {
+    let key = Symbol("key");
+    let ref = new WeakRef(key);
+    const registry = new FinalizationRegistry(() => {});
+    registry.register(key, ref);
+    ref = undefined;
+    key = undefined;
+}
+symbolTargetHeldValue();
+function symbolTargetSurvivingWeakRef() {
+    let key = Symbol("key");
+    const ref = new WeakRef(key);
+    const map = new WeakMap();
+    map.set(key, ref);
+    assert(ref.deref(), key);
+    key = undefined;
+    assert(ref.deref(), undefined);
+}
+symbolTargetSurvivingWeakRef();
+function objectTargetWeakMapValue() {
+    let key = {};
+    let ref = new WeakRef(key);
+    const map = new WeakMap();
+    map.set(key, ref);
+    ref = undefined;
+    key = undefined;
+}
+objectTargetWeakMapValue();
+function objectTargetSurvivingWeakRef() {
+    let key = {};
+    const ref = new WeakRef(key);
+    const map = new WeakMap();
+    map.set(key, ref);
+    assert(ref.deref(), key);
+    key = undefined;
+    assert(ref.deref(), undefined);
+}
+objectTargetSurvivingWeakRef();
+"##.to_string());

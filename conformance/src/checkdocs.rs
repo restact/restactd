@@ -435,6 +435,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
+    "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
@@ -480,6 +481,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/TYPED-02" Core "Native representation";
     "OPT/TYPED-03" Core "Native representation";
     "OPT/VERB-DESCRIPTION" Core "Verb declaration (deployment profile)";
+    "OPT/VERB-OWNED-01" Core "Ownership marker";
+    "OPT/VERB-OWNED-02" Core "Ownership marker";
+    "OPT/VERB-OWNED-03" Core "Ownership marker";
+    "OPT/VERB-OWNED-04" Core "Ownership marker";
     "OPT/VERB-SCHEMAS-01" Core "Verb declaration (deployment profile)";
     "OPT/VERB-SCHEMAS-02" Core "Verb declaration (deployment profile)";
     "OPT/VND-01" Core "Errors";

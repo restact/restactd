@@ -68,6 +68,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 }
                 group "Discovery" {
                     discovery = component "discovery" "The discovery document and verb descriptors (/.well-known/restact)." "Rust module" "Component"
+                    mcp_facet = component "mcp_facet" "The optional remote MCP facet." "Rust module" "Component"
                     openapi_doc = component "openapi_doc" "The generated OpenAPI 3.1 document (GET /openapi.json)." "Rust module" "Component"
                     verb_schema = component "verb_schema" "Verb-schema profile validator and $ref relocation." "Rust module" "Component"
                 }
@@ -91,7 +92,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     keyfile = component "keyfile" "A 32-byte secret in a file beside the data, created race-free and read back through strict checks" "Rust module" "Component"
                     llm = component "llm" "The dispatch for the llm typed connector." "Rust module" "Component"
                     main = component "main" "Thin binary entry point for the stock restactd server." "Rust module" "Component"
-                    mcp_facet = component "mcp_facet" "The optional remote MCP facet." "Rust module" "Component"
                     oidc = component "oidc" "Generic OIDC / JWKS bearer-JWT verification." "Rust module" "Component"
                     origin_guard = component "origin_guard" "The Host allowlist (DNS-rebinding defence) and the cross-origin request check (CSRF defence)." "Rust module" "Component"
                     page_token = component "page_token" "Sealed continuation tokens." "Rust module" "Component"
@@ -408,6 +408,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_response_budget_lib = restactd.host.response_budget -> restactd.host.lib "uses" "" "Minor"
         r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
+        r_secrets_policy = restactd.host.secrets -> restactd.host.policy "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
         r_server_boot_error = restactd.host.server -> restactd.host.boot_error "uses"
         r_server_compile_child = restactd.host.server -> restactd.host.compile_child "uses" "" "Minor"
@@ -776,6 +777,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostDiscovery" {
             include restactd.host.discovery
+            include restactd.host.mcp_facet
             include restactd.host.openapi_doc
             include restactd.host.verb_schema
             autoLayout tb
@@ -792,6 +794,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.compile_child
             include restactd.host.datadir_lock
+            include restactd.host.delegation
+            include restactd.host.demo
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -808,8 +812,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
-            include restactd.host.delegation
-            include restactd.host.demo
             include restactd.host.egress
             include restactd.host.grants
             include restactd.host.guest_log
@@ -819,7 +821,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
-            include restactd.host.mcp_facet
+            include restactd.host.oidc
+            include restactd.host.origin_guard
+            include restactd.host.page_token
+            include restactd.host.preconditions
+            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.secrets
             include restactd.host.store
@@ -827,39 +833,23 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_egress_secrets
             exclude r_egress_store
             exclude r_llm_wasm_exec
-            exclude r_mcp_facet_invoke
-            exclude r_mcp_facet_wasm_exec
+            exclude r_page_token_store
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_secrets_store
+            exclude r_wasm_exec_page_token
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
+            include restactd.host.boot_error
             include restactd.host.http_verb
-            include restactd.host.oidc
-            include restactd.host.origin_guard
-            include restactd.host.page_token
-            include restactd.host.preconditions
-            include restactd.host.provenance
+            include restactd.host.pg
+            include restactd.host.process_exec
             include restactd.host.quota
             include restactd.host.reown
             include restactd.host.request
             include restactd.host.runner_pin
             include restactd.host.secrets
-            include restactd.host.wasm_exec
-            exclude r_http_verb_request
-            exclude r_quota_http_verb
-            exclude r_quota_wasm_exec
-            exclude r_reown_wasm_exec
-            exclude r_wasm_exec_page_token
-            exclude r_wasm_exec_reown
-            exclude r_wasm_exec_request
-            autoLayout tb
-        }
-        component restactd.host "HostSupport4" {
-            include restactd.host.boot_error
-            include restactd.host.pg
-            include restactd.host.process_exec
             include restactd.host.secrets_openbao
             include restactd.host.server
             include restactd.host.strict_json
@@ -868,9 +858,20 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.telemetry
             include restactd.host.wasi_limits
             include restactd.host.wasm_exec
+            exclude r_http_verb_request
+            exclude r_http_verb_sync
+            exclude r_pg_http_verb
+            exclude r_pg_quota
             exclude r_pg_sync
+            exclude r_process_exec_http_verb
+            exclude r_quota_http_verb
+            exclude r_quota_wasm_exec
+            exclude r_reown_wasm_exec
+            exclude r_secrets_boot_error
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
+            exclude r_wasm_exec_reown
+            exclude r_wasm_exec_request
             exclude r_wasm_exec_sync
             exclude r_wasm_exec_wasi_limits
             autoLayout tb

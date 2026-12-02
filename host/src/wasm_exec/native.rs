@@ -474,6 +474,7 @@ impl WasmtimeExecutor {
         // whatever their registries held at registration (ADR-0043).
         let action_calls = if spec.kind == VerbKind::Action { spec.allowed_calls.clone() } else { Default::default() };
         let dv = DeployedVerb {
+            owner_authored: false,
             http: None,
             sha256: format!("native:{route}"),
             kind: spec.kind,

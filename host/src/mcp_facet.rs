@@ -873,12 +873,7 @@ impl RestactMcpServer {
         let verbs: Vec<Value> = match crate::invoke::run_blocking_read(permit, move || {
             crate::discovery::visible_descriptors(&st, &pr)
                 .iter()
-                .map(|vi| {
-                    serde_json::json!({
-                        "route": vi.route,
-                        "verb": crate::discovery::verb_descriptor_redacted(vi),
-                    })
-                })
+                .map(|vi| crate::discovery::verb_entry_json(vi, &pr))
                 .collect()
         })
         .await

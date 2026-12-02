@@ -185,6 +185,9 @@ impl BootVerb {
             code_deployed_at_unix: _,
             history: _,
             delegation,
+            code_written_by,
+            declarations_written_by,
+            props_written_by,
         } = rec;
         let o = self.options();
         let source = self.media != MEDIA_WASM;
@@ -215,6 +218,7 @@ impl BootVerb {
             && *invoker_grant == o.invoker_grant
             && *paused == o.paused
             && *deployed_by == o.deployed_by
+            && [code_written_by, declarations_written_by, props_written_by].into_iter().all(|w| *w == o.deployed_by)
             && data_properties.is_empty()
             && delegation.is_empty()
     }
@@ -871,6 +875,22 @@ mod tests {
         r.created_at_unix = 7;
         r.first_deployed_at_unix = Some(7);
         assert!(v.matches_record("h", &r), "times are not compared");
+    }
+
+    /// A boot install records no writer, so a record that names one was written by a principal's request.
+    #[test]
+    fn matches_record_refuses_a_record_a_principal_wrote() {
+        let paths = BootPaths::from_env();
+        let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();
+        let rec = stored_like(&v, "h");
+        assert_eq!(rec.deployed_by, None, "control: a boot install has no deployer");
+        assert!(v.matches_record("h", &rec), "control: the unmodified install matches");
+        for field in ["code_written_by", "declarations_written_by", "props_written_by"] {
+            let mut j = serde_json::to_value(&rec).unwrap();
+            j[field] = serde_json::json!("alice");
+            let r: store::DeploymentRecord = serde_json::from_value(j).unwrap();
+            assert!(!v.matches_record("h", &r), "{field} set to a principal: the install is redeployed, which clears it");
+        }
     }
 
     /// A script verb's stored `llm` may be narrower than the declared grant (the connector

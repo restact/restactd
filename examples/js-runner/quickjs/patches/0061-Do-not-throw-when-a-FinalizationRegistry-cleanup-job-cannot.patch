@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:27:18 +0400
+Subject: [PATCH] Do not throw when a FinalizationRegistry cleanup job cannot be allocated
+
+reset_weak_ref runs inside the free of a dying target and queued the cleanup job of
+a FinalizationRegistry with JS_EnqueueJob, which allocates through js_malloc. When
+that allocation failed an out of memory exception was created in the middle of
+free_object and left pending behind a JS_FreeValue: the interpreter went on, and a C
+function could return success with it set.
+
+The job is now allocated with js_malloc_rt through js_enqueue_job, and with no memory
+for it the callback is not called and nothing is thrown, which the specification
+allows. Applies to this tree unchanged.
+
+Backported from TelegramMessenger/quickjs 05fb7b4 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/05fb7b4e0f245e0a4584b688103c7c6dc4a46f8c
+License: MIT
+---
+ quickjs.c |   20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index f3f1b95..537a57e 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -2576,9 +2576,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
+     rt->sab_funcs = *sf;
+ }
+ 
+-/* return 0 if OK, < 0 if exception */
+-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+-                  int argc, JSValueConst *argv)
++static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
++                          int argc, JSValueConst *argv, bool no_exception)
+ {
+     JSRuntime *rt = ctx->rt;
+     JSJobEntry *e;
+@@ -2586,7 +2585,10 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+ 
+     assert(!rt->in_free);
+ 
+-    e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
++    if (no_exception)
++        e = js_malloc_rt(rt, sizeof(*e) + argc * sizeof(JSValue));
++    else
++        e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
+     if (!e)
+         return -1;
+     e->ctx = ctx;
+@@ -2599,6 +2601,13 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+     return 0;
+ }
+ 
++/* return 0 if OK, < 0 if exception */
++int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
++                  int argc, JSValueConst *argv)
++{
++    return js_enqueue_job(ctx, job_func, argc, argv, false);
++}
++
+ bool JS_IsJobPending(JSRuntime *rt)
+ {
+     return !list_empty(&rt->job_list);
+@@ -66332,7 +66341,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+                 JSValueConst args[2];
+                 args[0] = fre->cb;
+                 args[1] = fre->held_val;
+-                JS_EnqueueJob(fre->ctx, js_finrec_job, 2, args);
++                /* a free must not throw: without memory for the job the callback is dropped */
++                js_enqueue_job(fre->ctx, js_finrec_job, 2, args, true);
+             }
+             js_finrec_free(rt, fre);
+             break;
+-- 
+2.56.0
+

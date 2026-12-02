@@ -1901,19 +1901,18 @@ impl ExecCtx {
         // value-less `PUT {}` included, which would otherwise leave an
         // `$owner`-only slot inheriting the workspace grant (editors could
         // read its metadata and substitute its value). A creating write
-        // carrying its OWN `$policy` stands. Stamped here, UNDER the lock and
-        // BEFORE the gates below, so creation-admission (self-anchoring) and
-        // the manage-tightening gate see exactly what the mediated
-        // value-bearing create (`secret_mount_put`) presents.
+        // carrying its OWN `$policy` stands only when owner-only (refused below). Stamped
+        // here, UNDER the lock and BEFORE the gates below, so creation-admission
+        // (self-anchoring) and the manage-tightening gate see exactly what the
+        // mediated value-bearing create (`secret_mount_put`) presents.
         let mut incoming = incoming.clone();
         let mut removals = removals.clone();
         // "Creation" here is `$owner` absent — the SAME test as
         // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
         // (`was_created`, kept for the lifecycle hook): an ownerless object
         // holding other attributes would otherwise be claimed unstamped.
-        let birth_stamped = !fresh.contains_key("$owner")
-            && !incoming.contains_key("$policy")
-            && self.is_secret_mount_path(object_path);
+        let mount_birth = !fresh.contains_key("$owner") && self.is_secret_mount_path(object_path);
+        let birth_stamped = mount_birth && !incoming.contains_key("$policy");
         if birth_stamped {
             incoming.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
         }
@@ -2023,6 +2022,13 @@ impl ExecCtx {
                 code: e.code.to_string(),
                 detail: e.detail,
             });
+        }
+        // ADR-0087 R1 (2026-11-29 amendment): a reference is born owner-only. `mount_birth` was read
+        // under this lock; `free_path_answer` gives a non-reader the same answer.
+        if mount_birth {
+            if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                return Err(InvokeError::BadRequest(detail));
+            }
         }
         // ADR-0127 D4: removing `$policy` leaves the object without a policy of its own, which
         // some paths never allow. Decided after the authority decision, on the path.
@@ -4376,21 +4382,28 @@ impl ExecCtx {
             if let Some(check) = pre {
                 check(&empty)?;
             }
-            match crate::egress::connector_birth_refusal(
+            if let Some(e) = crate::egress::connector_birth_refusal(
                 self.egress_connector_prefix.as_deref(),
                 object_path,
                 true,
                 incoming.str_of("$policy"),
             ) {
-                Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
-                // The creation rules end with the owner's count: at the cap, this write would be
-                // refused at an empty path, so a hidden object answers the same.
-                None => self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
-                    // A binary write at a hidden object is charged to the caller, as at an empty path.
-                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
-                    None => Ok(()),
-                }),
+                return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
             }
+            // A broader birth policy at the mount is refused at an empty path, so a hidden object
+            // answers the same; otherwise the answer would tell a non-reader which names exist.
+            if self.is_secret_mount_path(object_path) {
+                if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                    return Err(InvokeError::BadRequest(detail));
+                }
+            }
+            // The creation rules end with the owner's count: at the cap, this write would be
+            // refused at an empty path, so a hidden object answers the same.
+            self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
+                // A binary write at a hidden object is charged to the caller, as at an empty path.
+                Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
+                None => Ok(()),
+            })
         })();
         match decided {
             Ok(()) => InvokeError::NotFound,
@@ -5263,6 +5276,7 @@ mod tests {
 
     fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
         DeployedVerb {
+            owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,

@@ -132,7 +132,7 @@ impl WasmtimeExecutor {
             &dv,
             dv.source_media_type.clone(),
             deployed_by,
-            crate::store::StampCtx { via, rollback_of: None },
+            crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.deploy_hinted(route, wasm, true, opts, hint))
     }
@@ -155,7 +155,7 @@ impl WasmtimeExecutor {
             &dv,
             media_type.to_string(),
             deployed_by,
-            crate::store::StampCtx { via, rollback_of: None },
+            crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.deploy_hinted(route, source, false, opts, hint))
     }
@@ -187,7 +187,7 @@ impl WasmtimeExecutor {
             &dv,
             media_type.map_or_else(|| dv.source_media_type.clone(), str::to_string),
             None,
-            crate::store::StampCtx { via: None, rollback_of: None },
+            crate::store::StampCtx { via: None, rollback_of: None, authored: crate::store::Authored::Code },
         );
         Some(self.prepare_for_replace(route, bytes, media_type.is_none(), &opts))
     }
@@ -281,7 +281,7 @@ impl WasmtimeExecutor {
                         paused: dv.paused,
                         deployed_by,
                         http: dv.http.clone(),
-                        stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
+                        stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None, authored: crate::store::Authored::Nothing },
                     },
                     Some(bound),
                     EdgeKinds::Keep(dv.action_calls.clone()),
@@ -308,7 +308,7 @@ impl WasmtimeExecutor {
             paused: dv.paused,
             deployed_by,
             http: dv.http.clone(),
-            stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
+            stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None, authored: crate::store::Authored::Nothing },
         };
         // The plan found the record's own code gone. If the record is unchanged and a fresh read still shows the
         // bytes gone or failing verification, that is stored-code loss, which is ADR-0089 D7's 409 and never clears
@@ -479,7 +479,11 @@ impl WasmtimeExecutor {
             None => return Some(Err(PlanRefusal::NotInHistory)),
         };
         // ADR-0109 D6 c: a rollback re-applies the TARGET version's origin.
-        let stamp = crate::store::StampCtx { via, rollback_of: Some(target.delegation.version.clone()) };
+        let stamp = crate::store::StampCtx {
+            via,
+            rollback_of: Some(target.delegation.version.clone()),
+            authored: crate::store::Authored::Code,
+        };
         if let Some(src_sha) = &target.source_sha256 {
             // Source-language verb: re-run the source-deploy path against the
             // CURRENT runner for its media type — never resurrect the prior
@@ -620,8 +624,9 @@ impl WasmtimeExecutor {
             &rec.owner,
             writer.as_deref().unwrap_or("anonymous"),
             rec.runs_as_owner || is_lifecycle_hook(verb_name),
-            &crate::store::StampCtx { via, rollback_of: None },
+            &crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Nothing },
         );
+        rec.props_written_by = writer.clone();
         crate::http_verb::stamp_record(&mut rec);
         // The code is read before anything is persisted, so a verb whose code cannot be read (a fenced
         // record) refuses the write whole instead of storing declarations this node cannot index (ADR-0016).

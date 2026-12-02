@@ -127,6 +127,7 @@
         "identity-actor",
         "object-provenance",
         "verb-schemas",
+        "verb-owned-by-caller",
         "verb-http-handler",
         "webhook-verification",
         "invocation-write-scope"
@@ -578,6 +579,30 @@
       "type": "object",
       "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$" },
       "additionalProperties": { "$ref": "#/$defs/verb" }
+    },
+    "discoveryVerbEntry": {
+      "description": "One entry of the discovery document's `verbs` array: a route and its verb descriptor. `ownedByCaller` is the entry's, never the descriptor's, so `meta` and an OpenAPI `x-restact-verb` do not carry it. A server advertising `verb-owned-by-caller` sends it on every entry (draft §Ownership marker, ADR-0191).",
+      "type": "object",
+      "required": ["route", "verb"],
+      "properties": {
+        "route": { "type": "string" },
+        "ownedByCaller": {
+          "description": "True when the caller, other than the anonymous principal, owns the definition at this route (for a delegated token, the grant's subject) and its current owner made the latest write of its code, of each declaration and of its data-property declarations; false otherwise. Advice for a client, never an authorization: the server consults it for no decision.",
+          "type": "boolean"
+        },
+        "verb": { "$ref": "#/$defs/verb" }
+      },
+      "additionalProperties": false
+    },
+    "discoveryDocument": {
+      "description": "The discovery document served at /.well-known/restact: the service configuration and the verbs the caller may see.",
+      "type": "object",
+      "required": ["service", "verbs"],
+      "properties": {
+        "service": { "$ref": "#/$defs/serviceConfig" },
+        "verbs": { "type": "array", "items": { "$ref": "#/$defs/discoveryVerbEntry" } }
+      },
+      "additionalProperties": false
     },
     "operation": {
       "$comment": "An OpenAPI Operation Object; this schema constrains only the x-restact-verb keyword on it.",
