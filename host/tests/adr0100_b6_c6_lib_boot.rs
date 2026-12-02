@@ -78,7 +78,7 @@
 //! | `lib.rs:951-956` `"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) -- without it every create would be judged \"ungoverned\" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static (no interpolation at all -- the format string has no `{}`). Reachable ONLY from `serve` (parent-only, post-init, per its own doc comment: "never on the `RESTACT_WORKER` re-exec path"). This is the ERROR-level line this pin file drives for the filter-pair test (pin item 4): cheap, deterministic, needs no postgres feature. |
 //! | `lib.rs:1054-1057` `"fatal: RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static. Pinned black-box in `boot_refusals_568_555.rs`. |
 //! | `lib.rs:1110-1114` `"auth: WARNING -- RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; the unsigned trusted header overrides the verified OIDC token. Only safe if the host is reachable solely via the proxy that sets/strips that header."` | WARN | `TARGET_BOOT` | `auth: WARNING` per the Levels ruling; fully static; an auth/OIDC CONFIGURATION warning evaluated once at boot (the "auth/OIDC configuration warnings" bucket the Targets ruling names for `restact.boot`), distinct from the PER-REQUEST `:2322` site below. Pin brief item 2's named "trusted-header-plus-OIDC" process-level byte pin -- driven below (a syntactically valid but never-fetched OIDC config, so no live JWKS network call is needed). |
-//! | `lib.rs:1135-1138` `"warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit\|auto-create\|strict); using implicit"` | WARN | `TARGET_BOOT` | Degraded fallback (falls back to `implicit`), not a failure; `{raw}` is the operator's own `RESTACT_OBJECT_BINDING` env value. Pin brief item 2's named "object-binding warning" process-level byte pin. |
+//! | `lib.rs:1135-1138` `"warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit\|strict); using implicit"` | WARN | `TARGET_BOOT` | Degraded fallback (falls back to `implicit`), not a failure; `{raw}` is the operator's own `RESTACT_OBJECT_BINDING` env value. Pin brief item 2's named "object-binding warning" process-level byte pin. |
 //! | `lib.rs:1419` `"{} store_unreachable err={e}"` (args: `telemetry::facade::LOG_READYZ`) | WARN | `LOG_READYZ` (existing facade constant, REUSED per the Targets ruling's own worked example -- `"restact.readyz"`; no existing pin anywhere names a level for it, so WARN is this ruling's own default) | Per-request (`GET /readyz`), reachable only after `build_router`/`serve` (post-init); `{e}` is `Store::ping`'s own error (host/library text -- `sqlx`/filesystem I/O, never guest-influenced). Not driven live here (needs the durable store to fail AFTER a successful boot, which is not cheap to fault-inject without a live postgres or a mid-life permissions trick on an already-open FS store); pinned structurally only. |
 //! | (restact#415) `build_oidc_config` now returns `Err`; `serve` emits ONE `"fatal: {e}"` ERROR on `TARGET_BOOT` and exits 1 for a non-https JWKS URL, an invalid `RESTACT_OIDC_JWT_HEADER` or a partial OIDC set. The former `error:`/`warning:` sites (OIDC left off) are gone; the `b6c6_oidc_*` tests below pin the refusal lines and exit code. |
 //! | `lib.rs:2072` `"shutdown signal received; draining in-flight requests"` | INFO | `TARGET_LIFECYCLE` (new) | A lifecycle notice per the Levels ruling; fully static; reachable only via `shutdown_signal()`, awaited by `axum::serve(...).with_graceful_shutdown(...)` inside `serve` (parent-only, post-init). Pin brief item 2's named "shutdown notice" process-level byte pin -- driven via a real `kill -TERM <pid>` below, never `pkill`. |
@@ -759,7 +759,7 @@ fn b6c6_object_binding_bad_value_warning_byte_identical() {
     let host = HostProc::start(&[("RESTACT_OBJECT_BINDING", "bogus")]);
     let stderr = host.stderr_text();
     let expected = "warning: RESTACT_OBJECT_BINDING='bogus' is not recognized (expected \
-                     implicit|auto-create|strict); using implicit";
+                     implicit|strict); using implicit";
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1485,7 +1485,7 @@ fn b6c6_json_format_object_binding_warning_is_a_warn_event_on_restact_boot() {
     assert_json_line(
         &stderr,
         "warning: RESTACT_OBJECT_BINDING='bogus' is not recognized (expected \
-         implicit|auto-create|strict); using implicit",
+         implicit|strict); using implicit",
         "restact.boot",
         "WARN",
     );
@@ -1579,7 +1579,7 @@ fn b6c6_restact_log_error_hides_the_warn_object_binding_line_but_not_the_governe
     assert!(
         stderr2.lines().any(|l| {
             l == "warning: RESTACT_OBJECT_BINDING='bogus' is not recognized (expected \
-                  implicit|auto-create|strict); using implicit"
+                  implicit|strict); using implicit"
         }),
         "presence control: with RESTACT_LOG unset (the ONLY difference from the host above), \
          the byte-identical object-binding warning MUST print; full stderr:\n{stderr2}"
@@ -1610,7 +1610,7 @@ fn b6c6_restact_boot_off_hides_the_boot_warnings() {
     assert!(
         stderr2.lines().any(|l| {
             l == "warning: RESTACT_OBJECT_BINDING='bogus' is not recognized (expected \
-                  implicit|auto-create|strict); using implicit"
+                  implicit|strict); using implicit"
         }),
         "presence control: with RESTACT_LOG unset (the ONLY difference from the host above), \
          the byte-identical object-binding warning MUST print; full stderr:\n{stderr2}"
@@ -1716,14 +1716,14 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/server/serve.rs",
-        fragment: "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using implicit",
+        fragment: "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|strict); using implicit",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",
     },
     site_pin::SitePin {
         file: "src/server/serve.rs",
-        fragment: "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using strict (the default for an authenticated host)",
+        fragment: "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|strict); using strict (the default for an authenticated host)",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",

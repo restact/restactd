@@ -105,7 +105,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
-./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
+./scripts/object-binding-test.sh # object-binding modes (implicit/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:list/:update/:set/:create/:delete), both backends (ADR-0031, ADR-0037)
 ./scripts/native-test.sh        # native (host-implemented) verbs over HTTP (RESTACT_DEMO_NATIVE=1): discovery, GET dispatch, native query + accessor dispatch, native ACTION writes (incl. isolation worker→shared-store persistence), Accept negotiation, + run-as-caller scoping under HS256 auth (alice vs bob), both backends (ADR-0052/0053)
 ./scripts/binary-test.sh        # binary/blob object values: a non-JSON PUT stores a content-addressed blob ($blob ref), GET serves bytes + Content-Type + ETag, conditional 304 + overwrite + RESTACT_MAX_BLOB_BYTES cap (413), both backends (ADR-0053); also the events leg: a binary write (data plane or verb `set-bytes`) publishes onCreate/onChange, in-process, atomic-invocation and process isolation (ADR-0157)

@@ -106,13 +106,30 @@ fn explicit_implicit_on_an_authenticated_host_is_honored_with_a_warning() {
     assert_eq!(w, vec![IMPLICIT_WARNING.to_string()], "full stderr:\n{stderr}");
 }
 
-/// Explicit `strict` / `auto-create` on an authenticated host: as given, no warning.
+/// Explicit `strict` on an authenticated host: as given, no warning.
 #[test]
-fn explicit_strict_and_auto_create_on_an_authenticated_host_warn_nothing() {
-    for mode in ["strict", "auto-create"] {
-        let host = HostProc::start(&[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", mode)]);
-        assert_eq!(discovery_mode(&host), mode);
-        assert!(binding_warnings(&host.stderr_text()).is_empty(), "{mode}: {}", host.stderr_text());
+fn explicit_strict_on_an_authenticated_host_warns_nothing() {
+    let host = HostProc::start(&[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "strict")]);
+    assert_eq!(discovery_mode(&host), "strict");
+    assert!(binding_warnings(&host.stderr_text()).is_empty(), "{}", host.stderr_text());
+}
+
+/// The removed `auto-create` mode is refused at boot, not mapped to a fallback: an operator who asked
+/// for a coupled host must not silently get an uncoupled one. The refusal names `strict`, on an
+/// authenticated host and on an open one, before any port is bound.
+#[test]
+fn explicit_auto_create_refuses_boot_and_names_strict() {
+    for env in [
+        vec![("RESTACT_OBJECT_BINDING", "auto-create")],
+        vec![("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "auto-create")],
+    ] {
+        let (stderr, status) = c7a_host::spawn_expect_exit(&env, std::time::Duration::from_secs(30));
+        let status = status.unwrap_or_else(|| panic!("the host must exit by itself, not keep serving: {env:?}\n{stderr}"));
+        assert!(!status.success(), "{env:?}: exit must be non-zero: {status:?}\n{stderr}");
+        assert!(
+            stderr.contains("RESTACT_OBJECT_BINDING=auto-create") && stderr.contains("strict"),
+            "{env:?}: the refusal names the removed value and strict:\n{stderr}"
+        );
     }
 }
 
@@ -158,7 +175,7 @@ fn anonymous_host_binding_resolution_is_unchanged() {
     let w = binding_warnings(&host.stderr_text());
     assert_eq!(
         w,
-        vec!["warning: RESTACT_OBJECT_BINDING='bogus' is not recognized (expected implicit|auto-create|strict); using implicit".to_string()]
+        vec!["warning: RESTACT_OBJECT_BINDING='bogus' is not recognized (expected implicit|strict); using implicit".to_string()]
     );
 }
 

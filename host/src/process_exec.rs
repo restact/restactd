@@ -1839,21 +1839,6 @@ impl Executor for ProcessExecutor {
     ) -> Result<DeployInfo, DeployError> {
         self.inner.commit_deploy(route, bytes, prepared, opts)
     }
-    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError> {
-        self.inner.object_create_held(object_path, principal)
-    }
-    fn object_create_held_origin(&self, object_path: &str, principal: &Principal, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
-        self.inner.object_create_held_origin(object_path, principal, origin)
-    }
-    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        self.inner.object_fire_created(object_path, principal)
-    }
-    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
-        self.inner.object_publish_created(object_path, principal)
-    }
-    fn object_discard_created(&self, object_path: &str) {
-        self.inner.object_discard_created(object_path)
-    }
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> {
         self.inner.register_script_runtime(media_type, wasm)
     }

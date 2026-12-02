@@ -6,11 +6,11 @@
 
 **Attenuation.** The rule that a callee gets at most the authority of its caller. A composed verb or a gated capability call never gains authority on the way down, except a verb deployed to run as its owner. See [Identity and authority](../concepts/identity-and-authority.md).
 
-**Binding mode.** The server setting that decides what happens when you deploy a verb on an object that does not exist: `implicit` allows it and leaves object and verb independent, `auto-create` creates the object for the deployer, and `strict` refuses with `409`. Set with `RESTACT_OBJECT_BINDING`; the default is `strict` when authentication is configured and `implicit` otherwise.
+**Binding mode.** The server setting that decides what happens when you deploy a verb on an object that does not exist: `implicit` allows it and leaves object and verb independent, and `strict` refuses with `409`. Set with `RESTACT_OBJECT_BINDING`; the default is `strict` when authentication is configured and `implicit` otherwise.
 
 **Capability.** A host interface a verb may import, such as `object`, `compose`, `event` or `llm`. A verb can call only the capabilities it imports and the host grants. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md).
 
-**Coupled mode.** The binding modes `auto-create` and `strict`. In them an object and its verbs belong together: you must own an existing object, and be allowed to write it, to deploy a verb onto it, and deleting the object deletes its bound verbs.
+**Coupled mode.** The binding mode `strict`. In it an object and its verbs belong together: you must own an existing object, and be allowed to write it, to deploy a verb onto it, and deleting the object deletes its bound verbs.
 
 **Epoch.** The Wasmtime mechanism restactd uses for the wall-clock limit. The host advances a counter on a timer, and a verb that is still running when it passes the deadline stops with `504`.
 

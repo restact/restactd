@@ -24,7 +24,7 @@ A host with no authentication configured is intentionally open: every caller is 
 
 ## Who can define and reach what
 
-- [ ] Object binding. On a host where more than one principal deploys verbs, leave `RESTACT_OBJECT_BINDING` at its default `strict` (or `auto-create`). Create the collection roots your wildcard-bound verbs use, with credentials, before users arrive. See [Who may define a verb where](../configuration.md#who-may-define-a-verb-where).
+- [ ] Object binding. On a host where more than one principal deploys verbs, leave `RESTACT_OBJECT_BINDING` at its default `strict`. Create the collection roots your wildcard-bound verbs use, with credentials, before users arrive. See [Who may define a verb where](../configuration.md#who-may-define-a-verb-where).
 - [ ] Declare ACLs on object data. Undeclared object properties are public. Add `$policy` or per-property ACLs to anything that should not be world-readable or writable.
 - [ ] Keep the admin routes narrow. `POST /admin/reset`, `/admin/checkpoint` and `/admin/reown` do not exist until you name who may call them. Name a dedicated operator subject (`sub:ops-1`), never `public`, on an exposed host.
 - [ ] Scripting tiers. The JavaScript and Python tiers are on when their runner components are present. Remove the runner (or build the image with `make docker-build-core`) if you do not want callers to upload source verbs. Pin a runner's hash with `RESTACT_JS_RUNNER_SHA` or `RESTACT_PY_RUNNER_SHA` so the host refuses a swapped file.
