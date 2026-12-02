@@ -102,17 +102,38 @@ fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
     let registry = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; var middle; \
         for (var k = 0; k < 20000; k++) { var next = Symbol(); registry.register(last, undefined, next); if (k == 10000) middle = new WeakRef(next); last = next; next = undefined; } \
         var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
-    check("WeakMap value chain", map, "ok:symbol:undefined");
-    check("FinalizationRegistry token chain", registry, "ok:symbol:undefined");
-    // A registry hands a freed target's held value to its cleanup callback, so those symbols stay reachable: the cells ask only that the free finishes.
-    let held = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
+    let failed: Vec<String> = [("WeakMap value chain", map), ("FinalizationRegistry token chain", registry)]
+        .into_iter()
+        .filter_map(|(name, script)| {
+            let r = call(script, Opts::default())?;
+            let a = answer(&r);
+            (a != "ok:symbol:undefined").then(|| format!("{name}: the call ended as {a} (fuel used {})", r.fuel_used))
+        })
+        .collect();
+    assert!(failed.is_empty(), "want ok:symbol:undefined\n{}", failed.join("\n"));
+}
+
+/// cfb7229: a registry's held values stay reachable for its cleanup callback while the registry lives, so a chain of them is
+/// freed only when the runtime is, with the registry still held by a global: that free recurses once per link without the fix.
+#[test]
+fn ccfb7229_a_held_value_chain_freed_with_the_runtime_does_not_overflow_the_stack() {
+    let script = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
         for (var k = 0; k < 20000; k++) { var next = Symbol(); registry.register(last, next); last = next; next = undefined; } \
-        last = undefined; first = undefined; return 'released'; }";
-    let mixed = "function invoke(i){ var map = new WeakMap(); var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
-        for (var k = 0; k < 20000; k++) { var next = Symbol(); map.set(last, next); registry.register(last, next, last); last = next; next = undefined; } \
-        last = undefined; first = undefined; return 'released'; }";
-    check("FinalizationRegistry held-value chain", held, "ok:released");
-    check("chain mixing WeakMap, held-value and token records", mixed, "ok:released");
+        globalThis.keepFirst = first; globalThis.keepRegistry = registry; return 'built'; }";
+    check("held-value chain", script, "ok:built");
+}
+
+/// cfb7229, the fork's `mixedRecords` control: a key that is a WeakMap key, a WeakSet member and a registry target at once, and
+/// whose value is a WeakMap key and the registry's held value and token. The key's weak reference clears when the key goes,
+/// and the held value survives for the cleanup callback.
+#[test]
+fn ccfb7229_mixed_weak_records_clear_the_key_and_keep_the_held_value() {
+    let script = "function invoke(i){ var map = new WeakMap(); var set = new WeakSet(); var registry = new FinalizationRegistry(function () {}); \
+        var key = Symbol('key'); var value = Symbol('value'); var ref = new WeakRef(key); var valueRef = new WeakRef(value); \
+        map.set(key, value); map.set(value, {}); set.add(key); registry.register(key, value, value); \
+        value = undefined; var before = typeof valueRef.deref(); key = undefined; \
+        return before + ':' + ref.deref() + ':' + typeof valueRef.deref(); }";
+    check("mixed records", script, "ok:symbol:undefined:symbol");
 }
 
 /// Sloppy code (a `with` object, a variable a direct eval declares) is reachable through the `Function` constructor.
@@ -151,8 +172,8 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
     check("bounded", &script, "ok:1998");
 }
 
-/// Patch 0085: an interrupt in an async-generator resume ends the call as `cpu-budget`. The engine used to reject a promise with
-/// the interrupt and the loop that starts the next spin ran on, so the runner's backstop trap ended the call instead. The
+/// Patch 0085: an interrupt in an async-generator resume ends the call as `cpu-budget`. Without the patch the engine rejects a
+/// promise with the interrupt, the loop starts the next spin, and the runner's backstop trap ends the call instead. The
 /// runner never runs promise jobs, so the thenable-job half of the patch reaches embedders only.
 #[test]
 fn an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget() {

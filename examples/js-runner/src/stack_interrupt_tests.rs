@@ -227,30 +227,25 @@ fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
     let registry = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; var middle; \
         for (var k = 0; k < 100000; k++) { var next = Symbol(); registry.register(last, undefined, next); if (k == 50000) middle = new WeakRef(next); last = next; next = undefined; } \
         var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
-    let held = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
-        for (var k = 0; k < 100000; k++) { var next = Symbol(); registry.register(last, next); last = next; next = undefined; } \
-        last = undefined; first = undefined; return 'released'; }";
-    // A registry hands a freed target's held value to its cleanup callback, so the symbols stay reachable and the cell asks
-    // only that the free finish.
-    let released = [("WeakMap value chain", map.to_string()), ("FinalizationRegistry token chain", registry.to_string())];
-    let kept = [("FinalizationRegistry held-value chain", held.to_string())];
-    all_answer(&released, BIG_HEAP, None, &|a| a == "ok:symbol:undefined", "ok:symbol:undefined (the chain is released)");
-    all_answer(&kept, BIG_HEAP, None, &|a| a == "ok:released", "ok:released (the free finished)");
+    let cells = [("WeakMap value chain", map.to_string()), ("FinalizationRegistry token chain", registry.to_string())];
+    all_answer(&cells, BIG_HEAP, None, &|a| a == "ok:symbol:undefined", "ok:symbol:undefined (the chain is released)");
 }
 
-/// cfb7229: one chain whose links are WeakMap keys, held values and unregister tokens at once frees through all three record
-/// kinds in turn.
+/// cfb7229, the fork's `mixedRecords` control: a key that is a WeakMap key, a WeakSet member and a registry target at once, and
+/// whose value is a WeakMap key and the registry's held value and token. The key's weak reference clears when the key goes,
+/// and the held value survives for the cleanup callback.
 #[test]
-fn ccfb7229_a_chain_mixing_record_kinds_is_released() {
-    let script = "function invoke(i){ var map = new WeakMap(); var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); \
-        var last = first; \
-        for (var k = 0; k < 100000; k++) { var next = Symbol(); map.set(last, next); registry.register(last, next, last); \
-            last = next; next = undefined; } \
-        last = undefined; first = undefined; return 'released'; }";
-    assert_eq!(answer(script, BIG_HEAP, None), "ok:released");
+fn ccfb7229_mixed_weak_records_clear_the_key_and_keep_the_held_value() {
+    let script = "function invoke(i){ var map = new WeakMap(); var set = new WeakSet(); var registry = new FinalizationRegistry(function () {}); \
+        var key = Symbol('key'); var value = Symbol('value'); var ref = new WeakRef(key); var valueRef = new WeakRef(value); \
+        map.set(key, value); map.set(value, {}); set.add(key); registry.register(key, value, value); \
+        value = undefined; var before = typeof valueRef.deref(); key = undefined; \
+        return before + ':' + ref.deref() + ':' + typeof valueRef.deref(); }";
+    assert_eq!(answer(script, BIG_HEAP, None), "ok:symbol:undefined:symbol");
 }
 
-/// cfb7229: the same chain held by the runtime's globals is freed when the runtime is, which runs past the call's answer.
+/// cfb7229: a registry's held values are kept for its cleanup callback while it lives, so a chain of them held by the runtime's
+/// globals is freed when the runtime is, which runs past the call's answer.
 #[test]
 fn ccfb7229_a_symbol_chain_freed_with_the_runtime_does_not_overflow_the_stack() {
     let script = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
@@ -347,9 +342,8 @@ fn builtins_that_swallow_the_interrupt_still_end_the_call() {
 }
 
 /// Patch 0085: an interrupt in an async-generator resume or a thenable job (the `finally` of an async generator's `return()`,
-/// the `then` of a thenable that a `for await` awaits) used to end as a rejection and the queue ran on. The runner never
-/// runs jobs, so these cells drain the queue as an embedder does: the interrupt must come out of the job, as it does for a
-/// plain `then` handler.
+/// the `then` of a thenable that a `for await` awaits) comes out of the job, as it does for a plain `then` handler, and the
+/// queue does not run on. The runner never runs jobs, so these cells drain the queue as an embedder does.
 #[test]
 fn an_interrupt_in_an_async_generator_resume_or_a_thenable_job_ends_the_job_queue() {
     let cells = [
@@ -367,11 +361,21 @@ fn an_interrupt_in_an_async_generator_resume_or_a_thenable_job_ends_the_job_queu
     assert!(bad.is_empty(), "want jobs-error tripped=true\n{}", bad.join("\n"));
 }
 
-/// Patch 0085: an async generator that spins in its first run, from `next()`, ends the call as `cpu-budget`; it used to take the
-/// runner's backstop, after the engine had rejected a promise with the interrupt for each spin.
+/// Patch 0085: an async generator that spins in its first run, from `next()`, ends the call as `cpu-budget` itself, not through
+/// the runner's backstop after a promise was rejected with the interrupt for each spin.
 #[test]
 fn an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget() {
     let script = "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }";
     let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
     assert!(cpu_budget(&got), "want cpu-budget, got {got}");
+}
+
+/// Patch 0085, the thenable half alone: a thenable that `Promise.resolve` resolves with spins in its `then`, and the promise has
+/// a catch handler. Rejecting the promise with the interrupt would hand it to the handler and the queue would empty; the job
+/// must end with the interrupt instead. The cells above reach the same job but end in `jobs-error` either way.
+#[test]
+fn an_interrupt_in_a_thenable_job_is_not_a_rejection_a_catch_handler_sees() {
+    let script = "Promise.resolve({ then(){ for(;;){} } }).catch(function(e){});";
+    let got = answer_in(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), true);
+    assert_eq!(got, "jobs-error tripped=true");
 }
