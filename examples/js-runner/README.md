@@ -75,13 +75,13 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `9f50cf4a3cc053ca3ee137f789f4f4cf776e080f5d73ce606accd0a84d1dd1c9`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `24911057e2fcfd9f0e94ecf996cc3a36bc93ff620539aa3f5669a37c5c99ecbf`, measured 2026-12-01. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
 | control | - | arithmetic loop, 5M iterations | 5.3M | 950 us |
 | allocating interpreted loop | #1490 | {a:1} per iteration | 11.6M | 2.1 ms |
-| allocating interpreted loop | #1490 | [1,2] per iteration | 9.9M | 1.8 ms |
+| allocating interpreted loop | #1490 | [1,2] per iteration | 10.0M | 1.8 ms |
 | allocating interpreted loop | #1490 | 'a'.split('ab') per iteration | 11.2M | 2.0 ms |
 | flat concatenation | #1490 | 4,000 chars + 1 narrow char, 20k times | 29.5M | 5.3 ms |
 | flat concatenation | #1490 | 4,000 chars + 1 wide char, 20k times | 349.1M | 62.8 ms |
@@ -114,12 +114,49 @@ Runner sha256 `9f50cf4a3cc053ca3ee137f789f4f4cf776e080f5d73ce606accd0a84d1dd1c9`
 | long flat compare | #1489 | two equal 8 Mi narrow strings | 18.9M | 3.4 ms |
 | huge free | #1489 | drop an array of 256k split pieces | 59.2M | 10.7 ms |
 | huge free at teardown | #1489 | return with an array of 256k split pieces live, to the next call's first read | 61.2M | 11.0 ms |
-| script compile | #1648 | new Function of 200k statements (1.6 MB) | 1884.2M | 339.2 ms |
+| script compile | #1648 | new Function of 200k statements (1.6 MB) | 1909.4M | 343.7 ms |
 | regexp compile | #1648 | 16,000 forward named back-references | 18.9M | 3.4 ms |
 | hash chain | #1674 | 2,988 crafted 4-char keys of one hash: add them, then look up an absent one | 737.4M | 132.7 ms |
 | prototype chain | #1676 | read a missing property through a chain of 100k objects | 5.5M | 991 us |
 | prototype chain | #1676 | setPrototypeOf cycle check over a chain of 100k objects | 2.5M | 452 us |
 | TypedArray sort tail | #1675 | Float64Array of 512 Ki, already sorted | 422.5M | 76.0 ms |
+| JSON.parse text | #1874 | text of 300 strings of 4,096 chars (1.2 Mi chars), the source converted to UTF-8 | 8.0M | 1.4 ms |
+| JSON.parse text | #1874 | text of 300 strings of 4,096 Latin-1 chars (1.2 Mi chars), two bytes each in UTF-8 | 8.0M | 1.4 ms |
+| JSON.parse text | #1874 | text of 300 strings of 4,096 wide chars (1.2 Mi chars) | 7.7M | 1.4 ms |
+| JSON.parse text | #1874 | one object of 200k integer-named properties (2.7 Mi chars), the result kept | 8.7M | 1.6 ms |
+| huge free | #1489 | drop the object JSON.parse returned for 200k integer-named properties | 15.7M | 2.8 ms |
+| JSON.parse string literal | #1874 | one ASCII string literal of 1 Mi characters | 8.0M | 1.4 ms |
+| JSON.parse string literal | #1874 | one Latin-1 string literal of 1 Mi characters, two bytes each in UTF-8 | 8.0M | 1.4 ms |
+| JSON.parse string literal | #1874 | one wide string literal of 1 Mi characters | 8.7M | 1.6 ms |
+| JSON.parse text | #1874 | one object of 100k string-named properties (1.1 Mi chars), the result kept | 9.5M | 1.7 ms |
+| huge free | #1489 | drop the object JSON.parse returned for 100k string-named properties | 33.7M | 6.1 ms |
+| JSON.parse reviver | #1874 | reviver over an array of 5,000 elements | 5.8M | 1.0 ms |
+| JSON.parse reviver | #1874 | reviver over an array of 50,000 elements | 5.9M | 1.1 ms |
+| JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 5.1M | 917 us |
+| JSON.parse reviver | #1874 | reviver over an object of 5,000 integer-named properties | 7.0M | 1.3 ms |
+| Proxy own keys | #1874 | Object.keys of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 7.9M | 1.4 ms |
+| Proxy own keys | #1874 | JSON.stringify of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 7.9M | 1.4 ms |
+| Proxy own keys | #1874 | Reflect.ownKeys of a Proxy of 5,000 keys (no descriptor reads) | 4.8M | 872 us |
+| JSON.parse text | #1874 | 4 Mi spaces inside an array | 8.0M | 1.4 ms |
+| JSON.parse text | #1874 | a number of 1 Mi digits | 8.0M | 1.4 ms |
+| JSON.parse text | #1874 | a number of 1 Mi fraction digits | 8.0M | 1.4 ms |
+| JSON.parse numbers | #1874 | 10,000 numbers of 17 digits and an exponent of 300 | 6.5M | 1.2 ms |
+| JSON.parse numbers | #1874 | 30,000 numbers 1e-300 | 4.1M | 744 us |
+| JSON.parse numbers | #1874 | 5,000 numbers 1e500 | 8.0M | 1.4 ms |
+| JSON.parse numbers | #1874 | 2,000 integers of 600 digits and an exponent of -100 | 8.0M | 1.4 ms |
+| JSON.parse numbers | #1874 | 2,000 integers of 800 digits and an exponent of -300 | 8.0M | 1.4 ms |
+| JSON.parse text | #1874 | a name of 1 Mi characters, a syntax error | 8.0M | 1.4 ms |
+| JSON.parse text | #1874 | 4 Mi newlines before a syntax error, whose message names its line | 8.0M | 1.4 ms |
+| huge free | #1489 | reviver replacing each of 20,000 objects, the parse records released and the replaced result freed as the call returns | 13.4M | 2.4 ms |
+| huge free | #1489 | JSON.parse of 100,000 arrays with a reviver, the result dropped as the call returns | 69.8M | 12.6 ms |
+| GC over a large live source | #1473 | JSON.parse of 50,000 arrays with a reviver that replaces each | 69.6M | 12.5 ms |
+| GC over a large live source | #1473 | Object.entries of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap, the pair arrays it builds | 10.1M | 1.8 ms |
+| Proxy own keys | #1874 | spread of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 7.3M | 1.3 ms |
+| Proxy own keys | #1874 | Object.getOwnPropertyDescriptors of a Proxy of 2,000 keys with a getOwnPropertyDescriptor trap | 8.9M | 1.6 ms |
+| Object copy | #1874 | spread of an object of 12,000 properties | 5.3M | 957 us |
+| Object copy | #1874 | Object.assign from an object of 12,000 properties | 5.4M | 967 us |
+| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.3M | 1.3 ms |
+| Object copy | #1874 | Object.freeze of an object of 30,000 properties | 9.1M | 1.6 ms |
 
 The Cloudflare column assumes the issue's scale: one tick costs about 90 us there and the empty loop makes a tick every 0.5M fuel. It is an estimate, not a measurement on Cloudflare.
 <!-- js-gap-figures:end -->

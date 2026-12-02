@@ -118,8 +118,7 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 ## DELETE
 
 `DELETE /v1/<obj>` removes the object (`$policy.delete` gated, default
-owner-only). In coupled binding modes (`service.objectBinding` = `auto-create`
-or `strict`) the delete **cascades to every verb anchored at the object**
+owner-only). Under `strict` binding (`service.objectBinding`) the delete **cascades to every verb anchored at the object**
 (bound to it, or an `{id}` pattern beneath it); it is all-or-nothing, `403` unless you may manage (own) every one.
 
 ## Accessor dispatch (check `service.accessorDispatch`)

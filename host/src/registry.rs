@@ -154,6 +154,9 @@ pub struct DeployedVerb {
     pub elevated: Option<crate::store::DelegatedWrite>,
     /// ADR-0111 D4: a paused lifecycle hook is not fired. Never in `VerbInfo`.
     pub paused: bool,
+    /// The owner wrote the verb's code, declarations and data-property declarations (ADR-0191 D7),
+    /// derived from the record's writer fields. False for a native verb.
+    pub owner_authored: bool,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).
     pub code_fault: Option<CodeFault>,
@@ -244,6 +247,8 @@ pub struct VerbInfo {
     /// The verb's execute/read/write policy (ADR-0139): discovery lists the verb only to a
     /// principal that policy admits. Read from the same registry entry as the rest of the descriptor.
     pub policy: crate::policy::Policy,
+    /// Whether the owner wrote the code and every declaration (ADR-0191 D7); the ownership marker needs it.
+    pub owner_authored: bool,
 }
 
 struct Entry {
@@ -977,6 +982,7 @@ impl Registry {
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
                     policy: e.dv.policy.clone(),
+                    owner_authored: e.dv.owner_authored,
                 });
             }
         }
@@ -993,12 +999,14 @@ impl Registry {
             .collect()
     }
 
-    /// Verb descriptors for the discovery document, sorted by route.
+    /// Verb descriptors for the discovery document, sorted by route. One per route: an upload
+    /// that shadows a native default at the same key is the definition that runs, so the default is
+    /// left out (ADR-0191 D2).
     pub fn descriptors(&self) -> Vec<VerbInfo> {
-        let mut v: Vec<VerbInfo> = self
-            .inner
-            .read_safe()
+        let r = self.inner.read_safe();
+        let mut v: Vec<VerbInfo> = r
             .iter()
+            .filter(|e| !(e.is_native && r.get(&e.path, &e.verb, false).is_some()))
             .map(|e| {
                 let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
                 calls.sort();
@@ -1026,6 +1034,7 @@ impl Registry {
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
                     policy: e.dv.policy.clone(),
+                    owner_authored: e.dv.owner_authored,
                 }
             })
             .collect();
@@ -1340,6 +1349,7 @@ mod tests {
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
+            owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
             kind,
@@ -2317,9 +2327,13 @@ mod tests {
                 );
                 ctx.check("exists_exact_uploaded", &text, reg.exists_exact_uploaded(&text, verb), up.is_some());
             }
-            // Discovery order: by route, ties (an upload beside a native default) in write order.
-            let mut want: Vec<(String, String)> =
-                o.entries.iter().map(|e| (render_route(&e.path, &e.verb), e.id.clone())).collect();
+            // Discovery order: by route; an upload that shadows a native default at its key lists alone.
+            let mut want: Vec<(String, String)> = o
+                .entries
+                .iter()
+                .filter(|e| !(e.native && o.exact(&e.path, &e.verb, false).is_some()))
+                .map(|e| (render_route(&e.path, &e.verb), e.id.clone()))
+                .collect();
             want.sort_by(|a, b| a.0.cmp(&b.0));
             let got: Vec<(String, String)> = reg.descriptors().into_iter().map(|d| (d.route, d.description.unwrap())).collect();
             ctx.check("descriptors", "", got, want);

@@ -2588,11 +2588,6 @@ async fn policy_span_records_deny_reason_policy_for_a_strict_deploy_onto_a_hidde
     hidden_object_deploy_span_reason(crate::policy::ObjectBinding::Strict).await;
 }
 
-#[tokio::test]
-async fn policy_span_records_deny_reason_policy_for_an_auto_create_deploy_onto_a_hidden_object() {
-    hidden_object_deploy_span_reason(crate::policy::ObjectBinding::AutoCreate).await;
-}
-
 /// The object-level WRITE gate (`data.rs:1241`,
 /// "may not write '{path}'") mints a restact.policy span too —
 /// every deny-reason pin above only ever drove a READ gate (or the
@@ -3089,8 +3084,9 @@ async fn verb_rollback_span_wraps_the_rollback_post_arm() {
 #[tokio::test]
 async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
     require_js_runner!();
-    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+    assert_eq!(put_plain(&st, "/v1/spansObjDel", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
     deploy_js(&st, "verb=spansObjDel:act&kind=action", "function invoke(i){ return i; }").await;
     assert_eq!(get(&st, "/v1/spansObjDel:act/code").await.0, StatusCode::OK);
 
@@ -3108,7 +3104,7 @@ async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
 
 #[tokio::test]
 async fn object_delete_span_not_recorded_when_the_deleted_object_is_plain() {
-    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
     assert_eq!(put_plain(&st, "/v1/spansObjDelPlain", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();

@@ -234,12 +234,13 @@ async fn pg_vcr_native_default_survives_refresh() {
 }
 
 /// Coupled binding: the deploy takes the anchor's object lock AND the verb key in one `with_locks`
-/// call on PgCoordinator; one create-only wins and the backing object is made once.
+/// call on PgCoordinator; one create-only wins and the backing object is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pg_vcr_create_only_auto_create_two_keys() {
-    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::AutoCreate) else { return };
+async fn pg_vcr_strict_create_only_two_keys() {
+    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
     let alice = token("alice");
     let o = obj();
+    put_json(&a, &o, "alice").await;
     let r = format!("{o}:go");
     let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
     let mut got = [sa, sb];
@@ -247,7 +248,7 @@ async fn pg_vcr_create_only_auto_create_two_keys() {
     assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "exactly one 201 and one 412 ({ba} / {bb})");
     assert!(
         a.store.list_objects().expect("list objects").iter().any(|p| p.trim_matches('/') == o),
-        "the winner's backing object exists"
+        "the backing object still exists"
     );
 }
 

@@ -163,35 +163,6 @@ pub(crate) trait Executor: Send + Sync {
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
 
-    /// Create bare object `object_path` for `principal` while the CALLER holds that
-    /// object's write lock (so [`Self::object_put`], which takes it, cannot be used).
-    /// Same write gates as `object_put`; no lifecycle hook fires. Returns whether the
-    /// object was newly created.
-    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError>;
-
-    /// [`Self::object_create_held`] for a request whose operator-exemption status the edge
-    /// decided (the ancestor-creation guard). The default ignores the origin, so an
-    /// implementation that does not forward it is never more permissive.
-    fn object_create_held_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_create_held(object_path, principal)
-    }
-
-    /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
-    /// the object's lock is released.
-    fn object_fire_created(&self, object_path: &str, principal: &Principal);
-    /// Record the creation's bus event inside the caller's critical section (ADR-0156).
-    fn object_publish_created(&self, object_path: &str, principal: &Principal);
-
-    /// Remove an object [`Self::object_create_held`] just created, because the work it
-    /// was created for failed. The caller still holds the object's lock.
-    fn object_discard_created(&self, object_path: &str);
-
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8])

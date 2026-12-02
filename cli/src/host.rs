@@ -625,7 +625,7 @@ impl HostClient {
     }
 
     /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
-    /// ADR-0030's coupled object-binding modes may cascade this to the object's bound
+    /// ADR-0030's `strict` object binding may cascade this to the object's bound
     /// verbs/shared state, entirely a host-side decision). See
     /// `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.

@@ -75,10 +75,12 @@ pub struct Opts {
     pub ticks: Option<u32>,
     /// End the call in the clock import at this many reads after the `hot` marker.
     pub trap_after_marker: Option<u64>,
+    /// The request input, the bytes after the script in the frame.
+    pub input: Vec<u8>,
 }
 impl Default for Opts {
     fn default() -> Self {
-        Opts { fuel: 1_500_000_000, ticks: None, trap_after_marker: None }
+        Opts { fuel: 1_500_000_000, ticks: None, trap_after_marker: None, input: Vec::new() }
     }
 }
 
@@ -118,10 +120,11 @@ pub fn shared() -> Option<&'static Shared> {
     .as_ref()
 }
 
-fn frame(script: &str) -> Val {
+fn frame(script: &str, input: &[u8]) -> Val {
     let mut f = vec![0x52, 0x41, 0x01];
     f.extend_from_slice(&(script.len() as u32).to_le_bytes());
     f.extend_from_slice(script.as_bytes());
+    f.extend_from_slice(input);
     Val::List(f.into_iter().map(Val::U8).collect())
 }
 
@@ -182,7 +185,7 @@ pub fn run(sh: &Shared, script: &str, o: &Opts) -> Run {
     let instance = linker.instantiate(&mut store, &sh.component).expect("instantiate runner");
     let invoke = instance.get_func(&mut store, "invoke").expect("runner exports invoke");
     let mut out = [Val::Bool(false)];
-    let outcome = match invoke.call(&mut store, &[frame(script)], &mut out) {
+    let outcome = match invoke.call(&mut store, &[frame(script, &o.input)], &mut out) {
         Ok(()) => Outcome::Returned(format!("{:?}", out[0])),
         Err(e) if e.downcast_ref::<ClockTrap>().is_some() => Outcome::ClockTrap,
         Err(e) => match e.downcast_ref::<Trap>() {
@@ -194,7 +197,7 @@ pub fn run(sh: &Shared, script: &str, o: &Opts) -> Run {
     let fuel_used = o.fuel - store.get_fuel().unwrap_or(0);
     let reentry_refused = {
         let mut out2 = [Val::Bool(false)];
-        invoke.call(&mut store, &[frame("function invoke(i){ return 'again'; }")], &mut out2).is_err()
+        invoke.call(&mut store, &[frame("function invoke(i){ return 'again'; }", b"")], &mut out2).is_err()
     };
     let st = store.into_data();
     Run { outcome, reads: st.reads, logs: st.logs, marker: st.marker, fuel_used, reentry_refused }

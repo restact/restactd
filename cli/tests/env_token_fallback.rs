@@ -396,13 +396,32 @@ fn bridge_mcp_bearer_is_not_sent_to_the_built_in_fallback() {
 // Under LISTEN each HTTP client's own Authorization is forwarded to the target. With no host
 // chosen that target is the unchosen 127.0.0.1:8080, so the bridge refuses to start.
 
+/// The bridge's stderr when another process took the LISTEN port between `free_port` and the bind,
+/// and how many fresh ports a test tries before treating it as a real failure.
+const BIND_ERR: &str = "binding RESTACT_MCP_LISTEN address";
+const BIND_ATTEMPTS: u32 = 5;
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// `restact mcp` (+ `args`) listening on a free loopback port. A refusal exits at once; a bridge
 /// that starts is killed after a short window. Returns (exit code if it exited, stdout, stderr).
-fn run_listening(args: &[&str], envs: &[(&str, &str)], setup: impl FnOnce(&std::path::Path)) -> (Option<i32>, String, String) {
+fn run_listening(args: &[&str], envs: &[(&str, &str)], setup: impl Fn(&std::path::Path)) -> (Option<i32>, String, String) {
+    // free_port() releases the port before the bridge binds it; retry on a fresh port when another
+    // process took it, so "still running" is never a lost race.
+    let mut attempts = 1;
+    loop {
+        let r = run_listening_once(args, envs, &setup);
+        if attempts < BIND_ATTEMPTS && r.2.contains(BIND_ERR) {
+            attempts += 1;
+            continue;
+        }
+        return r;
+    }
+}
+
+fn run_listening_once(args: &[&str], envs: &[(&str, &str)], setup: &impl Fn(&std::path::Path)) -> (Option<i32>, String, String) {
     let guard = Work::new(&format!("listen-{}", free_port()));
     let work = guard.0.clone();
     setup(&work);

@@ -163,10 +163,40 @@ def tcp_wmem_max():
     try: return int(open("/proc/sys/net/ipv4/tcp_wmem").read().split()[2])
     except Exception: return 0
 
+class FillTimeout(Exception): pass
+
+def peek_alive(s):
+    """True when the connection is open with nothing to read; a reset or EOF means the server turned it away."""
+    try: return s.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
+    except BlockingIOError: return True
+    except OSError: return False
+
+def fill(port, n, bound=20):
+    """Open n silent connections and prove the server counted every one. A closed connection frees
+    its slot asynchronously, so one opened right after may be reset at accept unnoticed, and a later
+    'the next one is refused' check would then see it served. Close, wait, and reopen until all n
+    survive; a listener that refuses the connect is not retried."""
+    t0 = time.monotonic()
+    while True:
+        socks = []
+        try:
+            for _ in range(n): socks.append(conn(port))
+        except ConnectionRefusedError:
+            for s in socks: s.close()
+            raise
+        except OSError: pass
+        time.sleep(0.3)
+        if len(socks) == n and all(peek_alive(s) for s in socks): return socks
+        for s in socks: s.close()
+        if time.monotonic() - t0 >= bound:
+            raise FillTimeout(f"could not hold {n} counted connections on :{port} within {bound}s")
+        time.sleep(0.3)
+
 def cell_hold(port, n):
     """Open n idle connections, report whether a further connection is refused, then wait to be killed."""
-    hold = [conn(port) for _ in range(n)]
-    time.sleep(1.0)
+    try: hold = fill(port, n)
+    except (FillTimeout, OSError) as e:
+        print(f"FILLFAIL {e}", flush=True); return
     print("FULL" if refused(port) else "NOTFULL", flush=True)
     print("READY", flush=True)
     time.sleep(120)
@@ -181,9 +211,7 @@ def ninth(port, ports):
 
 def cell_A(port, pport, srcports):
     hold = []
-    def open_n(n):
-        for _ in range(n): hold.append(conn(port)); time.sleep(0.05)
-        time.sleep(0.5)
+    def open_n(n): hold.extend(fill(port, n))
     def close_all():
         for s in hold:
             try: s.close()
@@ -205,14 +233,18 @@ def cell_A(port, pport, srcports):
     leaked = None
     for rnd in range(20):
         if not wait_healthy(port, 20): leaked = f"round {rnd}: no probe 200 after closing all"; break
-        open_n(8); close_all()
+        try: open_n(8)
+        except FillTimeout as e: leaked = f"round {rnd}: {e}"; break
+        close_all()
     if leaked is None and not wait_healthy(port, 20): leaked = "no probe 200 after the last round"
     if leaked is None:
         for i in range(50):
             if not (healthz(port) or "").startswith("HTTP/1.1 200"): leaked = f"sequential request {i} failed"; break
     if leaked is None:
-        open_n(8); seen, closed = ninth(port, ports)
-        if not (closed and b"HTTP/" not in seen): leaked = "after the rounds the ninth connection was served"
+        try:
+            open_n(8); seen, closed = ninth(port, ports)
+            if not (closed and b"HTTP/" not in seen): leaked = "after the rounds the ninth connection was served"
+        except FillTimeout as e: leaked = f"after the rounds: {e}"
         close_all()
     ok("A4 no permit leaks over 20 open/close rounds") if leaked is None else bad(f"A4 {leaked}")
     # A5: a keep-alive connection that completed a request is counted too.
@@ -235,7 +267,9 @@ def cell_A(port, pport, srcports):
     close_all()
 
 def cell_probe(port, pport):
-    hold = [conn(port) for _ in range(8)]; time.sleep(1.0)
+    try: hold = fill(port, 8)
+    except (FillTimeout, OSError) as e:
+        bad(f"P1 could not fill the main listener: {e}"); return
     full = refused(port)
     ok("P1 the main listener's cap is full") if full else bad("P1 the main listener's cap was not full")
     for path, want in (("/healthz", "200"), ("/readyz", "200"), ("/v1/anything", "404")):
@@ -244,11 +278,13 @@ def cell_probe(port, pport):
         except OSError as e:
             st = f"error {e}"
         ok(f"P2 probe listener {path} -> {want}") if st and f" {want}" in st else bad(f"P2 probe listener {path}: wanted {want}, got {st}")
-    probes = []
+    # P2's closed connections release their slots asynchronously; fill() retries until all eight count.
     try:
-        probes = [conn(pport) for _ in range(8)]; time.sleep(0.5)
+        probes = fill(pport, 8)
         r9 = refused(pport)
         ok("P3 the probe listener's own cap of 8 holds") if r9 else bad("P3 a ninth probe connection was served")
+    except FillTimeout as e:
+        bad(f"P3 eight probe connections were never all held: {e}")
     except OSError as e:
         bad(f"P3 probe listener not reachable: {e}")
     st = healthz(port, 3)

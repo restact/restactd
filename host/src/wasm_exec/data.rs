@@ -288,63 +288,6 @@ impl WasmtimeExecutor {
             .write_object_props_as(object_path, principal, incoming, &removals, false, pre.map(WritePrecondition::Http), origin, 0)
     }
 
-    /// Create bare object `object_path` for `principal` while the CALLER holds the
-    /// object's write lock (the lock is not reentrant, so [`Self::object_put`] cannot
-    /// be used there). The same write core as `object_put`, with the gates, ownership
-    /// and provenance it applies; no lifecycle hook fires. Returns whether the object
-    /// was newly created. The caller fires [`Self::object_fire_created`] after it
-    /// releases the lock, and may undo a creation with [`Self::object_discard_created`].
-    pub fn object_create_held(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.object_create_held_origin(object_path, principal, CreateOrigin::REQUEST)
-    }
-
-    /// [`Self::object_create_held`] with the request's operator-exemption status.
-    pub fn object_create_held_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        origin: CreateOrigin,
-    ) -> std::result::Result<bool, InvokeError> {
-        refuse_over_cap(object_path)?;
-        if !is_addressable_object_path(object_path) {
-            return Err(InvokeError::Forbidden(
-                "object path is empty or uses the reserved '@' namespace".into(),
-            ));
-        }
-        let actor = crate::delegation::request_actor();
-        self.ctx
-            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0, false)
-            .map(|(created, _)| created)
-    }
-
-    /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
-    /// once the object's lock is released.
-    pub fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        fire_write_hook(&self.ctx, object_path, true, principal);
-    }
-
-    /// The bus event of a creation made by [`Self::object_create_held`], recorded by the caller inside its
-    /// critical section once the work the object was created for committed (ADR-0156): a failed deploy
-    /// discards the object without an `onDelete`, so a publish at creation would leave a phantom `onCreate`.
-    pub fn object_publish_created(&self, object_path: &str, principal: &Principal) {
-        publish_write_event(&self.ctx, object_path, true, principal.subject.as_deref());
-    }
-
-    /// Remove an object that [`Self::object_create_held`] just created, when the work
-    /// it was created for failed. The caller still holds the object's lock.
-    pub fn object_discard_created(&self, object_path: &str) {
-        if let Err(e) = self.ctx.store.delete_attrs(object_path) {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "could not remove the object created for a failed deploy: {e}"
-            );
-        }
-    }
-
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
     /// the `wasm_exec` module tree — a thin wrapper over
     /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
@@ -612,8 +555,7 @@ impl WasmtimeExecutor {
     /// object, under a coupled object-binding mode, takes the same object lock
     /// (`management.rs`, before its verb key), so a deploy and this delete serialize: the
     /// definition is either listed here, or the deploy sees the object gone and is
-    /// refused (strict) or creates the object afresh in the same critical section
-    /// (auto-create). Under `implicit` binding a deploy takes no object lock, since it
+    /// refused (strict). Under `implicit` binding a deploy takes no object lock, since it
     /// needs no object.
     pub fn object_delete(
         &self,
@@ -4003,7 +3945,7 @@ impl ExecCtx {
             Ok(Some(mark)) => crate::replay_floor::stamp(fresh, &mark),
             Ok(None) => {}
             Err(e) => {
-                emit_fault_record((format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)), e));
+                emit_fault_record(format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)));
                 return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
             }
         }
@@ -4069,10 +4011,7 @@ impl ExecCtx {
     /// errs: a `503`-class store fault with fixed text (no path or record content),
     /// plus one content-free `warn` carrying the escaped path.
     fn anchor_walk_refusal(&self, object_path: &str, e: &AnchorWalkError) -> InvokeError {
-        emit_fault_record((
-            format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
-            e.to_string(),
-        ));
+        emit_fault_record(format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)));
         InvokeError::Unavailable("the governing policy could not be resolved".to_string())
     }
 
@@ -4121,10 +4060,7 @@ impl ExecCtx {
             Err(e) => {
                 // A malformed ancestor record denies and a store fault errs; neither ever
                 // resolves to the public default (restact#205).
-                emit_fault_record((
-                    format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
-                    e.to_string(),
-                ));
+                emit_fault_record(format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)));
                 match e {
                     AnchorWalkError::Store(_) => Err(e),
                     AnchorWalkError::Malformed(_) => Ok(EffectivePolicy::unresolvable(own_attrs)),
@@ -4853,91 +4789,21 @@ fn ancestor_memo_misses() -> usize {
     ANCESTOR_MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.misses))
 }
 
-/// One captured `store_fault`: the fully rendered (escaped) stderr record, the bare io cause, and
-/// the log target it rides.
-type FaultRecord = (String, String, &'static str);
-
-thread_local! {
-    /// `Some` while a caller runs under [`capture_store_fault`]: every fault seen, in order.
-    static STORE_FAULT_CAPTURE: std::cell::RefCell<Option<Vec<FaultRecord>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Log a rendered record, or hand it to the enclosing capture when one is active.
-fn emit_fault_record(rec: (String, String)) {
-    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, rec);
+/// Log a rendered fault record on the guest-path target.
+fn emit_fault_record(line: String) {
+    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, line);
 }
 
 /// [`emit_fault_record`] on an explicit target. A record that can carry a caller- or guest-chosen
 /// path stays on `TARGET_GUEST_WASM` (never exported); only a key built from the deployed def path
 /// may ride `TARGET_WASM`.
-fn emit_fault_record_on(target: &'static str, rec: (String, String)) {
-    let rec = (rec.0, rec.1, target);
-    let rec = STORE_FAULT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
-        Some(v) => {
-            v.push(rec);
-            None
-        }
-        None => Some(rec),
-    });
-    if let Some((line, _, target)) = rec {
-        // `tracing` wants a literal target, so route the two known ones.
-        if target == crate::telemetry::facade::TARGET_WASM {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{line}");
-        } else {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{line}");
-        }
+fn emit_fault_record_on(target: &'static str, line: String) {
+    // `tracing` wants a literal target, so route the two known ones.
+    if target == crate::telemetry::facade::TARGET_WASM {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{line}");
+    } else {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{line}");
     }
-}
-
-/// What a captured closure's value says about failure (`Err` = the caller will log one record).
-pub(crate) trait FaultOutcome {
-    fn failed(&self) -> bool;
-}
-impl<T, E> FaultOutcome for Result<T, E> {
-    fn failed(&self) -> bool {
-        self.is_err()
-    }
-}
-// Only the panic unit test captures a closure that returns nothing.
-#[cfg(test)]
-impl FaultOutcome for () {
-    fn failed(&self) -> bool {
-        false
-    }
-}
-
-/// Restores the previous capture state on every exit (a panic included, cf. `HookDepthGuard`)
-/// and re-emits whatever the capture still holds, so no fault is ever silenced.
-struct CaptureGuard {
-    prev: Option<Vec<FaultRecord>>,
-    taken: Vec<FaultRecord>,
-    done: bool,
-}
-impl Drop for CaptureGuard {
-    fn drop(&mut self) {
-        let mine = STORE_FAULT_CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), self.prev.take()));
-        let leftover = if self.done { std::mem::take(&mut self.taken) } else { mine.unwrap_or_default() };
-        for (line, cause, target) in leftover {
-            emit_fault_record_on(target, (line, cause));
-        }
-    }
-}
-
-/// Run `f` (synchronous, same thread) with [`store_fault`]'s stderr lines held back. If `f`
-/// FAILED (`Err`), the caller will log one record for it: the last fault is that failure's own
-/// cause and is returned for the caller to fold in, and every earlier fault is still logged.
-/// If `f` succeeded (or panicked), every fault is logged as `store_fault` would have, so a
-/// fault the caller does not own (a lifecycle hook's) is never swallowed (restact#205).
-pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T, Option<String>) {
-    let prev = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().replace(Vec::new()));
-    let mut guard = CaptureGuard { prev, taken: Vec::new(), done: false };
-    let out = f();
-    let mut mine = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
-    let cause = if out.failed() { mine.pop().map(|(_, cause, _)| cause) } else { None };
-    guard.taken = mine;
-    guard.done = true;
-    drop(guard);
-    (out, cause)
 }
 
 /// restact#205: an object-store I/O failure on a path the caller or guest may have chosen. The client gets a
@@ -4958,10 +4824,7 @@ fn store_fault_on(target: &'static str, path: &str, op: &str, e: &std::io::Error
     if let Some(r) = crate::store::object_quota_refusal(e) {
         return InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r));
     }
-    emit_fault_record_on(
-        target,
-        (format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)), e.to_string()),
-    );
+    emit_fault_record_on(target, format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)));
     store_fault_answer(op, e)
 }
 
@@ -5007,13 +4870,10 @@ pub(crate) fn blob_integrity_fault(path: &str, sha: &str, cause: Option<&std::io
         Some(e) => e.to_string(),
         None => "the store holds no such blob".to_string(),
     };
-    emit_fault_record((
-        format!(
-            "binary object '{}' references blob {} that cannot be served: {why}",
-            crate::egress::escape_field(path),
-            crate::egress::escape_field(sha)
-        ),
-        why,
+    emit_fault_record(format!(
+        "binary object '{}' references blob {} that cannot be served: {why}",
+        crate::egress::escape_field(path),
+        crate::egress::escape_field(sha)
     ));
     InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string())
 }
@@ -5389,6 +5249,7 @@ mod tests {
 
     fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
         DeployedVerb {
+            owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,
@@ -10402,20 +10263,19 @@ mod tests {
         let store: Arc<dyn VerbStore> =
             Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        // A verb bound exactly to "thing" (coupled/auto-create shape), owned by
+        // A verb bound exactly to "thing" (coupled shape), owned by
         // the same principal that will own and delete the object.
         exec.deploy("thing:poke", &r2i1_tiny_component(), r2i1_opts())
             .expect("deploy the bound verb");
-        // Auto-create's own object materialization step, done directly here (this
-        // level bypasses the HTTP object-binding gate, same as
-        // `manage::remove_tests`): a first PUT by thing_owner auto-assigns
+        // The object is created directly here (this level bypasses the HTTP
+        // object-binding gate, same as `manage::remove_tests`): a first PUT by thing_owner auto-assigns
         // `$owner` to her (no `$owner` supplied — an explicit one on a CREATE
         // is refused, because ownership is fixed, ADR-0111), so the
         // delete-gate and the cascade's write-authority check both admit her.
         let mut attrs = BTreeMap::new();
         attrs.insert("body".to_string(), serde_json::Value::from("hi".to_string()));
         exec.object_put("thing", &thing_owner(), attrs, None)
-            .expect("materialize the auto-created object");
+            .expect("create the object");
         assert!(
             exec.resolve_kind("thing:poke").is_some(),
             "sanity: the bound verb is served pre-refusal"
@@ -11427,7 +11287,7 @@ mod tests {
         }
     }
 
-    // ---- restact#205: `capture_store_fault` hands over ONLY the failure the caller logs ----
+    // ---- restact#205: store-fault records ----
 
     /// Run `f` under a subscriber that writes every event's formatted message to a buffer
     /// (the llm.rs `with_default` pattern) and return that text.
@@ -11549,118 +11409,15 @@ mod tests {
         }
     }
 
-    /// A def-key record held by `capture_store_fault` keeps `restact.wasm` when re-emitted.
-    #[test]
-    fn captured_def_key_fault_keeps_its_target_on_re_emit() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        let layer = crate::telemetry::test_capture::CaptureLayer::new();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
-            let (_out, cause): (Result<(), ()>, _) = capture_store_fault(|| {
-                let _ = super::store_fault_def_key("@shared/d/{id}", "read", &io_err("boom"));
-                Ok(())
-            });
-            assert!(cause.is_none(), "an Ok result owns no cause");
-        });
-        let ev = layer.events();
-        assert_eq!(ev.len(), 1, "{ev:?}");
-        assert_eq!(ev[0].target, crate::telemetry::facade::TARGET_WASM);
-    }
-
-    fn io_err(msg: &str) -> std::io::Error {
-        std::io::Error::other(msg.to_string())
-    }
-
-    fn records_for(text: &str, path: &str) -> usize {
-        text.lines()
-            .filter(|l| l.contains(&format!("object store write failed for '{path}'")))
-            .count()
-    }
-
-    /// Finding 1: a fault inside a capture whose closure still returns Ok (e.g. a lifecycle
-    /// hook's `setAt` under the auto-create `put`) is nobody's to absorb: it must still log.
-    #[test]
-    fn capture_store_fault_ok_result_still_logs_the_fault_once() {
-        let text = logged(|| {
-            let (out, _cause) = capture_store_fault(|| {
-                let _ = store_fault("hook/faulted", "write", &io_err("disk gone"));
-                Ok::<(), ()>(())
-            });
-            assert!(out.is_ok());
-        });
-        assert_eq!(records_for(&text, "hook/faulted"), 1, "log was:\n{text}");
-        assert!(text.contains("disk gone"), "the io cause must be in the record:\n{text}");
-    }
-
-    /// Finding 1: the stash keeps only the first cause, so a second fault used to vanish.
-    #[test]
-    fn capture_store_fault_ok_result_logs_every_fault_not_just_the_first() {
-        let text = logged(|| {
-            let (_out, _cause) = capture_store_fault(|| {
-                let _ = store_fault("hook/one", "write", &io_err("first cause"));
-                let _ = store_fault("hook/two", "write", &io_err("second cause"));
-                Ok::<(), ()>(())
-            });
-        });
-        assert_eq!(records_for(&text, "hook/one"), 1, "log was:\n{text}");
-        assert_eq!(records_for(&text, "hook/two"), 1, "log was:\n{text}");
-    }
-
-    /// The property commit e55667b established, kept: a FAILED capture (the closure returns Err)
-    /// logs nothing here and returns its fault's cause for the caller's one record.
-    #[test]
-    fn capture_store_fault_err_result_is_absorbed_into_the_returned_cause() {
-        let text = logged(|| {
-            let (out, cause) = capture_store_fault(|| {
-                let _ = store_fault("auto/failed", "write", &io_err("no space"));
-                Err::<(), ()>(())
-            });
-            assert!(out.is_err());
-            assert!(cause.as_deref().is_some_and(|c| c.contains("no space")), "cause: {cause:?}");
-        });
-        assert_eq!(records_for(&text, "auto/failed"), 0, "log was:\n{text}");
-    }
-
-    /// Finding 2: a panicking closure must not leave the capture installed on a reused
-    /// blocking-pool thread (cf. HookDepthGuard, with_request_actor).
-    #[test]
-    fn capture_store_fault_is_cleared_when_the_closure_panics() {
-        let text = logged(|| {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                capture_store_fault(|| -> () { panic!("native hook boom") })
-            }));
-            assert!(r.is_err());
-            let _ = store_fault("after/panic", "write", &io_err("later fault"));
-        });
-        assert_eq!(records_for(&text, "after/panic"), 1, "log was:\n{text}");
-    }
-
-    /// restact#395: a fault recorded INSIDE the capture before the closure panics is still
-    /// logged (once) when the guard drops, not only cleared. The test above pins the clearing.
-    #[test]
-    fn capture_store_fault_logs_a_fault_recorded_before_the_closure_panics() {
-        let text = logged(|| {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                capture_store_fault(|| -> () {
-                    let _ = store_fault("before/panic", "write", &io_err("fault before the boom"));
-                    panic!("native hook boom")
-                })
-            }));
-            assert!(r.is_err());
-        });
-        assert_eq!(records_for(&text, "before/panic"), 1, "log was:\n{text}");
-        assert!(text.contains("fault before the boom"), "the io cause must be in the record:\n{text}");
-    }
-
     fn anchor_walk_records(text: &str, path: &str) -> usize {
         text.lines()
             .filter(|l| l.contains(&format!("policy anchor walk failed closed for '{path}'")))
             .count()
     }
 
-    /// restact#395: a gate that refuses on an unreadable ancestor, outside any capture, writes
-    /// ONE record carrying the object path.
+    /// restact#395: a gate that refuses on an unreadable ancestor writes ONE record carrying the object path.
     #[test]
-    fn anchor_walk_refusal_outside_a_capture_logs_its_path_record_once() {
+    fn anchor_walk_refusal_logs_its_path_record_once() {
         let (exec, fs) = exec_inherit_faulty();
         fs.fail_get_attrs("ws");
         let text = logged(|| {
@@ -11669,31 +11426,6 @@ mod tests {
         });
         assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
         assert_eq!(anchor_walk_records(&text, "ws/new1"), 1, "log was:\n{text}");
-    }
-
-    /// restact#395: a FAILED auto-create (the deploy path wraps `object_put` in
-    /// `capture_store_fault` and writes its own one record carrying the path) must not also
-    /// leave the anchor-walk record behind: the cause rides the caller's record instead. RED
-    /// today: `anchor_walk_refusal` logs straight through `tracing::warn!`, so the capture
-    /// neither absorbs it nor hands back a cause, and the path is logged twice.
-    #[test]
-    fn a_failed_auto_create_over_an_unreadable_ancestor_leaves_one_path_record() {
-        let (exec, fs) = exec_inherit_faulty();
-        fs.fail_get_attrs("ws");
-        let text = logged(|| {
-            let (put, cause) = capture_store_fault(|| exec.object_put("ws/new1", &alice(), BTreeMap::new(), None));
-            assert!(put.is_err(), "the create under an unreadable anchor must be refused, got {put:?}");
-            assert!(
-                cause.is_some(),
-                "the anchor-walk fault must come back as the cause for the caller's one record"
-            );
-        });
-        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
-        assert_eq!(
-            anchor_walk_records(&text, "ws/new1"),
-            0,
-            "the capture must absorb the anchor-walk record (the caller logs the one record); log was:\n{text}"
-        );
     }
 
     // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 amendment, inherited

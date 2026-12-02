@@ -180,6 +180,60 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The bridge's stderr when another process took the LISTEN port between `free_port` and the bind,
+/// and how many fresh ports a test tries before treating it as a real failure.
+const BIND_ERR: &str = "binding RESTACT_MCP_LISTEN address";
+const BIND_ATTEMPTS: u32 = 5;
+
+/// Start a listening bridge on a free port, retrying on a fresh one when another process takes it
+/// first. It counts as up only once it answers an initialize, so a stray listener never passes.
+fn spawn_listening(envs: &[(&str, &str)]) -> (Bridge, u16) {
+    for attempt in 1..=BIND_ATTEMPTS {
+        let port = free_port();
+        let listen = format!("127.0.0.1:{port}");
+        let mut all = envs.to_vec();
+        all.push(("RESTACT_MCP_LISTEN", listen.as_str()));
+        let mut bridge = Bridge::spawn(&all, Stdio::null());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if bridge.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() && answers_initialize(port) {
+                return (bridge, port);
+            }
+            assert!(Instant::now() < deadline, "bridge never answered initialize on {port}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let err = bridge.stderr_lines().join("\n");
+        assert!(
+            err.contains(BIND_ERR) && attempt < BIND_ATTEMPTS,
+            "the bridge exited after {attempt} attempt(s); stderr: {err}"
+        );
+    }
+    unreachable!("the last attempt either returns or fails the assert")
+}
+
+fn answers_initialize(port: u16) -> bool {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let body = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\ncontent-type: application/json\r\n\
+         accept: application/json, text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("mcp-session-id:")
+}
+
 fn free_port() -> u16 {
     bind_unused().local_addr().unwrap().port()
 }
@@ -256,17 +310,6 @@ impl Client {
     }
 }
 
-fn wait_for_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("bridge never listened on {port}");
-}
-
 fn tool_named(list: &Value, host: &str) -> String {
     list["result"]["tools"]
         .as_array()
@@ -281,20 +324,16 @@ fn tool_named(list: &Value, host: &str) -> String {
 /// Two hosts behind a listening bridge: `a` with `tok-a`, `b` with `b_token` (or none).
 fn two_host_listener(b_token: Option<&str>) -> (Stub, Stub, Bridge, u16) {
     let (a, b) = (Stub::start(), Stub::start());
-    let port = free_port();
     let hosts = format!("a={},b={}", a.url, b.url);
-    let listen = format!("127.0.0.1:{port}");
     let mut envs = vec![
         ("RESTACT_MCP_HOSTS", hosts.as_str()),
-        ("RESTACT_MCP_LISTEN", listen.as_str()),
         ("RESTACT_MCP_BEARER_A", "tok-a"),
         ("RESTACT_MCP_ALLOW_SHARED_LISTENER", "1"),
     ];
     if let Some(t) = b_token {
         envs.push(("RESTACT_MCP_BEARER_B", t));
     }
-    let bridge = Bridge::spawn(&envs, Stdio::null());
-    wait_for_port(port);
+    let (bridge, port) = spawn_listening(&envs);
     (a, b, bridge, port)
 }
 
@@ -404,10 +443,7 @@ fn one_host_still_forwards_the_client_token_on_listing_and_calls() {
 }
 
 fn forwards_the_client_token_for_one_host(a: &Stub, target: (&str, &str)) {
-    let port = free_port();
-    let listen = format!("127.0.0.1:{port}");
-    let _bridge = Bridge::spawn(&[target, ("RESTACT_MCP_LISTEN", listen.as_str())], Stdio::null());
-    wait_for_port(port);
+    let (_bridge, port) = spawn_listening(&[target]);
     let mut c = Client::connect(port, CLIENT);
     a.clear();
 
