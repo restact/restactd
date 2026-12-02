@@ -598,12 +598,12 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             r.run("OPT/WSCOPE-RUNS-AS-OTHER-COMPOSED", opt, |c| {
                 let probe = fixture("RESTACT_FIX_OBJPROBE")?;
                 deploy_wasm(c, &b, "wsrabc:leaf", "action", &probe, "&runs_as=owner")?;
-                deploy_js(c, &a, "wsrabc:go", "action", JS_COMPOSER, "&calls=wsrabc:leaf")?;
+                deploy_js(c, &a, "wsrago:go", "action", JS_COMPOSER, "&calls=wsrabc:leaf")?;
                 seed(c, &b, "wsrabc/theirs", r#"{"seed":"1"}"#)?;
-                let control = act(c, &a, "wsrabc:go", "wsrabc:leaf setat wsrabc/theirs ctl 1", None)?;
+                let control = act(c, &a, "wsrago:go", "wsrabc:leaf setat wsrabc/theirs ctl 1", None)?;
                 ok2xx(&control, "the control composed call with no scope")?;
                 has(c, &b, "wsrabc/theirs", r#""ctl":"1""#, "the control write")?;
-                let r1 = act(c, &a, "wsrabc:go", "wsrabc:leaf setat wsrabc/theirs k1 v", Some(&list(&["wsrabc/theirs"])))?;
+                let r1 = act(c, &a, "wsrago:go", "wsrabc:leaf setat wsrabc/theirs k1 v", Some(&list(&["wsrabc/theirs"])))?;
                 refused(&r1, "composing another owner's runs_as=owner verb")?;
                 lacks(c, &b, "wsrabc/theirs", r#""k1""#, "the refused entry")
             });

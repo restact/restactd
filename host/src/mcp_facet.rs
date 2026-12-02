@@ -2043,7 +2043,7 @@ mod tests {
         let ct = tokio_util::sync::CancellationToken::new();
         let params = CallToolRequestParams::new("x".repeat(200_000));
         let r = server
-            .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, &ct)
+            .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, None, &ct)
             .await;
         assert!(matches!(&r, Err(e) if e.code == rmcp::model::ErrorCode::INVALID_PARAMS), "got {r:?}");
     }
