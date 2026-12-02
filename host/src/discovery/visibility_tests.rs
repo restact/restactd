@@ -124,7 +124,7 @@ fn deploy_fixtures(exec: &dyn Executor, owner: &str, open: bool) {
     put("vis-h:onChange", pol(owner, &["public"], &["public"]), &[], true);
     put("vis-h:onCreate", pol(owner, &["public"], &["public"]), &[], false);
     put("vis-h:onDelete", Policy::owner_only(owner), &[], true);
-    // A native default and an owner-only upload at one route: two entries, each on its own policy.
+    // A native default and an owner-only upload at one route: one entry, the upload's, on its own policy.
     put("vis-s:run", Policy::owner_only(owner), &[], false);
 }
 
@@ -1024,24 +1024,24 @@ async fn facet_list_verbs_carries_the_marker_like_discovery() {
     }
 }
 
-/// An operator's own deployment is true for that operator and false for everyone else.
+/// An operator's own deployment of a root-scope verb is true for that operator and false for everyone else.
 #[tokio::test]
 async fn an_operators_own_verb_is_true_only_for_that_operator() {
     for process in backends() {
         let w = world(process, Cfg { operator: true, ..Default::default() });
         let b = w.backend;
         w.st.exec
-            .deploy("vis-op:run", &crate::tests::link_at_deploy_tests::verb_component(""), opts(pol("op", &["public"], &["public"]), &[], false))
+            .deploy(":visOp", &crate::tests::link_at_deploy_tests::verb_component(""), opts(pol("op", &["public"], &["public"]), &[], false))
             .expect("deploy the operator's verb");
         for (who, want) in [("op", true), ("alice", false), ("bob", false)] {
             let (_, _, v) = w.disc(Some(&tok(who))).await;
-            assert_eq!(owned(&v["verbs"], "vis-op:run"), Some(want), "{b}: {who} on the operator's root-scope verb");
+            assert_eq!(owned(&v["verbs"], ":visOp"), Some(want), "{b}: {who} on the operator's root-scope verb");
         }
     }
 }
 
-/// The bit is read from the stored owner at each request, so a reown moves it: the new owner reads
-/// true, the old owner false.
+/// The bit is read from the stored owner at each request, so a reown moves it: the old owner reads
+/// false at once, and the new owner true only once it has written the code, declarations and props itself.
 #[tokio::test]
 async fn the_bit_follows_a_reown() {
     for process in backends() {
@@ -1051,9 +1051,19 @@ async fn the_bit_follows_a_reown() {
         assert_eq!(owned(&before["verbs"], "vis:public"), Some(true), "{b}: precondition: alice owns it");
         let moved = w.st.exec.reown("vis:public", "alice", "carol");
         assert!(moved.is_some_and(|r| r.is_ok()), "{b}: reown applied");
+        for who in ["alice", "carol", "bob"] {
+            let (_, _, v) = w.disc(Some(&tok(who))).await;
+            assert_eq!(owned(&v["verbs"], "vis:public"), Some(false), "{b}: {who} right after the reown, before carol wrote anything");
+        }
+        let comp = crate::tests::link_at_deploy_tests::verb_component("");
+        let mut redeploy = opts(pol("carol", &["public"], &["public"]), &[], false);
+        redeploy.deployed_by = Some("carol".into());
+        w.st.exec.deploy("vis:public", &comp, redeploy).expect("carol redeploys");
+        let wrote = w.st.exec.set_properties("vis:public", vec![], Some("carol".into()), None);
+        assert!(wrote.is_some_and(|r| r.is_ok()), "{b}: carol writes the props");
         for (who, want) in [("alice", false), ("carol", true), ("bob", false)] {
             let (_, _, v) = w.disc(Some(&tok(who))).await;
-            assert_eq!(owned(&v["verbs"], "vis:public"), Some(want), "{b}: {who} after the reown");
+            assert_eq!(owned(&v["verbs"], "vis:public"), Some(want), "{b}: {who} once carol wrote everything");
         }
     }
 }
@@ -1063,13 +1073,13 @@ async fn the_bit_follows_a_reown() {
 #[tokio::test]
 async fn a_restart_keeps_the_bit() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("fs store"));
-    fs.page_token_key(&[7u8; 32]).expect("page-token key");
-    let store: Arc<dyn Store> = fs;
+    let store = fs_store(dir.path());
     let first = WasmtimeExecutor::new(store.clone()).expect("executor");
     deploy_fixtures(&first, "alice", false);
+    // Drop every handle, then reopen from disk, so nothing the first run held in memory survives.
     drop(first);
-    let second: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store).expect("restarted executor"));
+    drop(store);
+    let second: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(fs_store(dir.path())).expect("restarted executor"));
     let st = Arc::try_unwrap(crate::tests::http_tests::mk_state(second, Some(SECRET.to_vec()), Default::default())).unwrap_or_else(|_| panic!("state already shared"));
     let w = World { backend: "fs-restart", st: Arc::new(st), _keep: Some(dir) };
     for (who, want) in [("alice", true), ("bob", false)] {
@@ -1255,6 +1265,18 @@ async fn props_written_by_a_grantee(w: &World, tag: &str) {
     w.expect_bit("alice", &r, true, "after she wrote the props herself").await;
 }
 
+/// A props write counts whether or not it changes anything: bob re-sending the declarations alice already
+/// holds turns her bit false, and her own identical write turns it true again.
+async fn props_rewritten_unchanged_by_a_grantee(w: &World, tag: &str) {
+    let r = w.alices_verb(tag, "propsame").await;
+    w.put_props_as("alice", &r).await;
+    w.expect_bit("alice", &r, true, "after she wrote the props").await;
+    w.put_props_as("bob", &r).await;
+    w.expect_bit("alice", &r, false, "after bob wrote the same props again").await;
+    w.put_props_as("alice", &r).await;
+    w.expect_bit("alice", &r, true, "after her own identical write").await;
+}
+
 /// A rollback is a write by whoever requests it.
 async fn rollbacks(w: &World, tag: &str) {
     // Bob rolls back to alice's own earlier version.
@@ -1310,6 +1332,7 @@ async fn all_scenarios(w: &World, tag: &str) {
     code_replaced_by_a_grantee(w, tag).await;
     declarations_set_by_a_grantee(w, tag).await;
     props_written_by_a_grantee(w, tag).await;
+    props_rewritten_unchanged_by_a_grantee(w, tag).await;
     rollbacks(w, tag).await;
     policy_writes_do_not_count(w, tag).await;
     reown_is_not_a_write(w, tag).await;
@@ -1343,6 +1366,14 @@ async fn a_grantees_props_write_turns_the_owners_bit_false() {
     for process in backends() {
         let w = world(process, Cfg::default());
         props_written_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_grantees_unchanged_props_write_turns_the_owners_bit_false() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        props_rewritten_unchanged_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
     }
 }
 
