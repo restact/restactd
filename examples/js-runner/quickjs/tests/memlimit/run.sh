@@ -21,11 +21,10 @@ bin="$work/memlimit-asan"
   -lm -lpthread || { echo "BUILD FAILED"; exit 2; }
 
 # Cells that are red on this tree, each with its reason; naming one on the command line still runs it.
-#   cae8e980_atom_allocation_failure: the atom-allocation fix is ported with the out-of-memory GC fix, not here.
 #   cd4a9d4c_exception_value_not_stored: left out by a maintainer's decision (#1884). A stored marker is a wrong value,
 #     not a memory fault, and the catch-all costs 3 to 7% of the fuel of fill, typed-array set, concat, splice and
 #     JSON.parse; the sites that stored the marker are fixed one by one.
-SKIP_CELLS="cae8e980_atom_allocation_failure cd4a9d4c_exception_value_not_stored"
+SKIP_CELLS="cd4a9d4c_exception_value_not_stored"
 if [ "$#" -gt 0 ]; then
   cells=("$@")
 else
