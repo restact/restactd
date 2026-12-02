@@ -31,8 +31,8 @@ Discovery lists only the verbs the caller may read or invoke (or owns), so two
 callers can see different lists; a bad credential gets `401`. Responses vary on
 the identity headers. With `verb-owned-by-caller`, each entry carries `ownedByCaller`
 (beside `route` and `verb`, never inside `verb`): `true` when the caller owns the
-definition at that route and wrote its code and every declaration (a write by another principal, changed or not, makes it
-`false`), `false` otherwise and always for the anonymous caller. It is
+definition at that route and made the latest write of its code, every declaration and its data-property
+declarations (a write by another principal, changed or not, makes it `false`, as does a reown until the new owner rewrites them), `false` otherwise and always for the anonymous caller. It is
 advice, not authority; with the token absent, treat every verb as another principal's. Act on `true` only when the
 request path resolves over the listed routes to exactly one entry, the request is not on object data, the path holds no
 percent-encoded octet, and you accept that it says nothing of the verbs the entry composes (`callGraph`). Descriptors are redacted (per-property `default`/`acl`
