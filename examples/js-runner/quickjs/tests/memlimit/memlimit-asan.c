@@ -1179,6 +1179,17 @@ static void cc35fdd9_set_prototype_out_of_memory(void)
     sweep_headroom(setup, "", 16 * 1024, 256);
 }
 
+/* allSettled can fail at every element, any only where its array of errors grows */
+static void c397b59c_promise_combinator_out_of_memory(void)
+{
+    static const char setup[] =
+        "var items = [];\n"
+        "for (var i = 0; i < 64; i++) items.push(Promise.resolve(i));\n"
+        "function f(name) { Promise[name](items); }\n";
+    sweep_headroom(setup, "allSettled", 64 * 1024, 192);
+    sweep_headroom(setup, "any", 64 * 1024, 48);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1206,6 +1217,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c81226e0_finalizer_allocation_runs_no_gc),
     CELL(cd128cac_weak_map_symbol_key_teardown),
     CELL(cc35fdd9_set_prototype_out_of_memory),
+    CELL(c397b59c_promise_combinator_out_of_memory),
 };
 
 int main(int argc, char **argv)
