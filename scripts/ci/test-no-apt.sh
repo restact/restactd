@@ -39,5 +39,19 @@ printf 'jobs:\n  a:\n    steps:\n      # sudo apt-get install -y x\n      - run:
 "$guard" "$D" >/dev/null 2>&1 && echo "ok   - a whole-line comment passes" || { echo "FAIL - a whole-line comment passes"; fail=1; }
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D"
 "$guard" "$D" >/dev/null 2>&1 && { echo "FAIL - no workflows directory"; fail=1; } || echo "ok   - no workflows directory fails"
+# The one allowed install: the exact marker comment on the line directly above it, and nothing else.
+MK='# installed here until the runner image ships clang'
+mk() { # label want(pass|fail) lines...
+  local label="$1" want="$2"; shift 2
+  n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows"
+  { printf 'jobs:\n  a:\n    steps:\n      - run: |\n'; printf '          %s\n' "$@"; } > "$D/.github/workflows/x.yml"
+  if "$guard" "$D" >/dev/null 2>&1; then rc=pass; else rc=fail; fi
+  if [ "$rc" = "$want" ]; then echo "ok   - $label"; else echo "FAIL - $label (wanted $want)"; fail=1; fi
+}
+mk "install under the marker passes" pass "$MK" "sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev"
+mk "a different comment above fails" fail "# needed for tests" "sudo apt-get install -y x"
+mk "the marker two lines above fails" fail "$MK" "echo hi" "sudo apt-get install -y x"
+mk "the marker above an unrelated install in the same block fails" fail "$MK" "sudo apt-get install -y clang" "sudo apt-get install -y other"
+mk "no marker fails" fail "sudo apt-get install -y x"
 "$guard" || fail=1
 exit "$fail"
