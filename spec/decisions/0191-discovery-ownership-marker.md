@@ -11,10 +11,10 @@ summary: >-
 
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), including the Standard text (a paragraph in the
 core draft's "Discovery" section, a Security Considerations bullet, a feature-token registry row and the x-restact
-schema's token list and new `$defs`). **Amends:** ADR-0139 (the listing gains one member per entry, and D2 below states
-as a MUST what 0139's filter already guarantees).
-**Feature token:** `verb-owned-by-caller` (new). **Driven by:** stackumi/restact#222; the spec text is draft PR
-stackumi/restact#241 (branch `spec/222-verb-owned-marker`). **Relates to:** ADR-0118 D9 (shadowing), ADR-0173 (pairwise
+schema's token list and new `$defs`). **Amends:** ADR-0139 (the listing gains one member per entry; D2 below states
+as a MUST what 0139's filter already guarantees, and reverses 0139's "two entries" for a shadowed native default and its upload).
+**Feature token:** `verb-owned-by-caller` (new). **Driven by:** stackumi/restact#222; the spec text is merged as
+stackumi/restact#241 (commit 35ea7dc). **Relates to:** ADR-0118 D9 (shadowing), ADR-0173 (pairwise
 identity), ADR-0188 (the facet's `list_verbs`, delegated tokens), ADR-0190 (the consumer, restactd#1844, on branch
 `feat/1844-foreign-actions`), ADR-0052 (channel reach).
 
@@ -102,8 +102,9 @@ one `exec=public` verb; anonymous false on an authenticated host and on an open 
 delegated principal reports its subject's ownership; a sub-token gets no entries; an operator's root-scope verb is true
 only for that operator; a shadow (bob's literal route over alice's template) gives two entries with opposite bits per
 caller; the bit follows a reown; every entry carries a boolean; the token is in `service.features`; `meta` and
-`x-restact-verb` never carry the member; the facet's `verbs` equals discovery's for the same caller. A black-box leg in
-`scripts/auth-test.sh` on both backends, with a restart assertion. Conformance cell `OPT/VERB-OWNED-*`, gated on the token.
+`x-restact-verb` never carry the member; the facet's `verbs` equals discovery's for the same caller. The bit follows a reown, and a new executor on the same durable store
+reports the same bits (a restart). A black-box leg in `scripts/auth-test.sh` on both backends. A shadowed native default
+and an owner-only upload: a caller the upload refuses sees no entry and a `403` on the call, never the native's answer. Conformance cell `OPT/VERB-OWNED-*`, gated on the token.
 
 ## Alternatives considered
 
@@ -126,8 +127,9 @@ caller; the bit follows a reown; every entry carries a boolean; the token is in 
 
 ## Consequences
 
-- Discovery responses grow by one boolean per entry. The document is already per caller (`Cache-Control: private`, `Vary` on
-  the identity headers), and the anonymous document's markers are all `false`, so its shareability does not change.
+- Discovery responses grow by one boolean per entry. The document is already per caller (`Cache-Control: private, no-cache`, `Vary` on
+  the identity headers). The anonymous document's markers are all `false`; it now carries `Cache-Control: no-cache` too
+  (the draft's SHOULD has no exception), so a shared cache revalidates it.
 - The bridge's `RouteEntry` has no `deny_unknown_fields`, so today's bridge is unaffected; reading the member is restactd#1844.
 - restact-js must emit the member and the token for the issue to close (it builds entries in `packages/core/src/verbs.ts`).
 - ADR-0139 says it adds no feature token; discovery now has one, and this ADR is the amendment.

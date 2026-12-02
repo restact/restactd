@@ -465,7 +465,7 @@ async fn responses_vary_on_the_identity_headers_and_are_private_for_a_caller() {
     assert!(cc.contains("private"), "discovery for a caller is private, got {cc:?}");
     let (_, h, _) = w.disc(None).await;
     let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(!cc.contains("private"), "the anonymous response stays cacheable, got {cc:?}");
+    assert!(!cc.contains("private") && cc.contains("no-cache"), "the anonymous discovery response is shared-cacheable but revalidated, got {cc:?}");
     let (s, h, _) = w.disc(Some(&bad_signature())).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     has_all("discovery 401", &h);
@@ -660,11 +660,12 @@ async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
 // ---- check 9: shadowing and pausing ------------------------------------------------------
 
 /// A native default and an owner-only upload at one route list as one entry, the definition that
-/// resolution selects (the upload): alice lists it, bob is shown no second entry for the route.
+/// resolution selects (the upload): alice lists it, bob is shown nothing for the route (the public
+/// native default does not run for him, so it is not listed in its place) and is refused a call.
 #[tokio::test]
 async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
     for process in backends() {
-        let w = world(process, Cfg::default());
+        let w = world(process, Cfg { mcp: true, ..Default::default() });
         let b = w.backend;
         let entries = |v: &Value| -> Vec<String> {
             let mut m: Vec<String> = v["verbs"].as_array().unwrap().iter().filter(|e| e["route"] == "vis-s:run").map(|e| e["verb"]["sourceMediaType"].as_str().unwrap().to_string()).collect();
@@ -672,7 +673,12 @@ async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
             m
         };
         let (_, _, bob) = w.disc(Some(&tok("bob"))).await;
-        assert!(entries(&bob).len() <= 1, "{b}: at most one entry per route for bob: {:?}", entries(&bob));
+        assert!(entries(&bob).is_empty(), "{b}: bob may not run the upload and the native default is shadowed: {:?}", entries(&bob));
+        let facet = mcp(&w, Some(&tok("bob")), call_body(1, "list_verbs", json!({}))).await;
+        assert!(entries(&facet["result"]["structuredContent"]).is_empty(), "{b}: list_verbs agrees with discovery: {facet}");
+        let (s, _, body) = w.call("POST", "/v1/vis-s:run", Some(&tok("bob")), &[], b"{}").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}: bob's call is refused, never answered by the native default: {}", String::from_utf8_lossy(&body));
+        assert!(!String::from_utf8_lossy(&body).contains("native"), "{b}: the native default's body must not reach bob");
         let (_, _, alice) = w.disc(Some(&tok("alice"))).await;
         assert_eq!(entries(&alice), vec!["application/wasm".to_string()], "{b}: one entry for the route, the upload that runs");
     }
@@ -1016,8 +1022,61 @@ async fn facet_list_verbs_carries_the_marker_like_discovery() {
     }
 }
 
-/// The marker rests on the stored owner record: a restart (a new executor on the same store)
-/// keeps it, and it never carries a subject, pairwise or real.
+/// An operator's own deployment is true for that operator and false for everyone else.
+#[tokio::test]
+async fn an_operators_own_verb_is_true_only_for_that_operator() {
+    for process in backends() {
+        let w = world(process, Cfg { operator: true, ..Default::default() });
+        let b = w.backend;
+        w.st.exec
+            .deploy("vis-op:run", &crate::tests::link_at_deploy_tests::verb_component(""), opts(pol("op", &["public"], &["public"]), &[], false))
+            .expect("deploy the operator's verb");
+        for (who, want) in [("op", true), ("alice", false), ("bob", false)] {
+            let (_, _, v) = w.disc(Some(&tok(who))).await;
+            assert_eq!(owned(&v["verbs"], "vis-op:run"), Some(want), "{b}: {who} on the operator's root-scope verb");
+        }
+    }
+}
+
+/// The bit is read from the stored owner at each request, so a reown moves it: the new owner reads
+/// true, the old owner false.
+#[tokio::test]
+async fn the_bit_follows_a_reown() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let (_, _, before) = w.disc(Some(&tok("alice"))).await;
+        assert_eq!(owned(&before["verbs"], "vis:public"), Some(true), "{b}: precondition: alice owns it");
+        let moved = w.st.exec.reown("vis:public", "alice", "carol");
+        assert!(moved.is_some_and(|r| r.is_ok()), "{b}: reown applied");
+        for (who, want) in [("alice", false), ("carol", true), ("bob", false)] {
+            let (_, _, v) = w.disc(Some(&tok(who))).await;
+            assert_eq!(owned(&v["verbs"], "vis:public"), Some(want), "{b}: {who} after the reown");
+        }
+    }
+}
+
+/// A new executor on the same durable store reports the same bits: the marker rests on the stored
+/// owner record, not on anything the first executor held in memory.
+#[tokio::test]
+async fn a_restart_keeps_the_bit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("fs store"));
+    fs.page_token_key(&[7u8; 32]).expect("page-token key");
+    let store: Arc<dyn Store> = fs;
+    let first = WasmtimeExecutor::new(store.clone()).expect("executor");
+    deploy_fixtures(&first, "alice", false);
+    drop(first);
+    let second: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store).expect("restarted executor"));
+    let st = Arc::try_unwrap(crate::tests::http_tests::mk_state(second, Some(SECRET.to_vec()), Default::default())).unwrap_or_else(|_| panic!("state already shared"));
+    let w = World { backend: "fs-restart", st: Arc::new(st), _keep: Some(dir) };
+    for (who, want) in [("alice", true), ("bob", false)] {
+        let (_, _, v) = w.disc(Some(&tok(who))).await;
+        assert_eq!(owned(&v["verbs"], "vis:public"), Some(want), "{who} after a restart");
+    }
+}
+
+/// An entry is exactly the route, the verb and the marker: no subject, pairwise or real.
 #[tokio::test]
 async fn the_marker_names_no_principal() {
     for process in backends() {

@@ -7810,6 +7810,10 @@ fn owned_by_caller_checks(r: &mut Runner, anonymous: bool) {
             for anon in [false, true] {
                 let list = entries(c, anon)?;
                 if list.is_empty() {
+                    if anon {
+                        // A conformant host may list nothing to the anonymous caller.
+                        continue;
+                    }
                     return Err("discovery lists no verbs, so the member cannot be checked".into());
                 }
                 for e in &list {

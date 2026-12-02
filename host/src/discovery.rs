@@ -51,13 +51,14 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
         "service": service_config_json(&state),
         "verbs": verbs,
     }));
-    with_identity_headers(&state, body.into_response(), principal.subject.is_some())
+    let mut resp = with_identity_headers(&state, body.into_response(), principal.subject.is_some());
+    // The list is per caller and carries ownership bits, so a shared cache must revalidate it.
+    resp.headers_mut().entry(axum::http::header::CACHE_CONTROL).or_insert(axum::http::HeaderValue::from_static("no-cache"));
+    resp
 }
 
-/// One entry of the discovery `verbs` array, shared by discovery and the `/mcp` facet's `list_verbs` so
-/// the two cannot drift (ADR-0191 D3). `ownedByCaller` sits beside `route` and `verb`, never inside the
-/// descriptor, so `meta`, `/openapi.json` and `$verbs` do not carry it. It compares the caller with the
-/// stored owner record and names no principal (ADR-0173); the anonymous principal is never an owner.
+/// One discovery `verbs` entry, shared with the `/mcp` facet's `list_verbs` (ADR-0191). The marker is the
+/// entry's, never the descriptor's, and is false for the anonymous principal.
 pub(crate) fn verb_entry_json(vi: &crate::registry::VerbInfo, principal: &Principal) -> serde_json::Value {
     let owned = principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
     serde_json::json!({ "route": vi.route, "ownedByCaller": owned, "verb": verb_descriptor_redacted(vi) })

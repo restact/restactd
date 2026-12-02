@@ -580,7 +580,7 @@
       "additionalProperties": { "$ref": "#/$defs/verb" }
     },
     "discoveryVerbEntry": {
-      "description": "One entry of the discovery document's `verbs` array: a route and its verb descriptor. `ownedByCaller` is the entry's, never the descriptor's, so `meta` and an OpenAPI `x-restact-verb` do not carry it. A server advertising `verb-owned-by-caller` sends it on every entry (draft §Discovery, ADR-0191).",
+      "description": "One entry of the discovery document's `verbs` array: a route and its verb descriptor. `ownedByCaller` is the entry's, never the descriptor's, so `meta` and an OpenAPI `x-restact-verb` do not carry it. A server advertising `verb-owned-by-caller` sends it on every entry (draft §Ownership marker, ADR-0191).",
       "type": "object",
       "required": ["route", "verb"],
       "properties": {

@@ -73,6 +73,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Asynchronous Operations",
         "Errors",
         "Discovery",
+        "Ownership marker",
         "Security Considerations",
         "IANA Considerations",
         "Guest Contract (WIT package `rest-act:plugin`)",
