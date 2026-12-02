@@ -9,12 +9,14 @@ then() spins, turned the interrupt into a rejection: js_async_generator_resume_n
 js_promise_resolve_thenable_job took the pending error with JS_GetException and rejected a promise
 with it, so the script resumed. The interrupt handler is read once every JS_INTERRUPT_COUNTER_INIT
 ticks and the spin lasts that long, so a loop that starts a new spin each time never reads it in
-its own frames: it ran on until the heap filled and the call ended as memory-limit, not cpu-budget.
+its own frames. The runner's backstop ended such a call with a trap (exit 97 natively), after a promise had been
+rejected with the interrupt for each spin; the call now ends as cpu-budget.
 
 Both paths now leave an uncatchable error pending and return it, the way promise_reaction_job
 already does: resume_next returns -1 after it marks the generator completed, its two callers return
-JS_EXCEPTION, and the thenable job returns before its reject call and its promise hook. The error
-reaches the embedder from the job queue or from the call that started the spin. The other builtins
+JS_EXCEPTION, and the thenable job returns before its reject call, after its AFTER promise hook so the hooks stay
+paired. The error reaches the embedder from the job queue or from the call that started the spin. The runner
+never drains the job queue, so the thenable half reaches embedders only. The other builtins
 that take an error with JS_GetException (the Promise constructor, Promise.try, the combinators, the
 async-from-sync iterator) still swallow it and the runner's backstop ends the call.
 
@@ -26,8 +28,8 @@ a spinning body are changed.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c |   30 ++++++++++++++++++++++++++----
- 1 file changed, 26 insertions(+), 4 deletions(-)
+ quickjs.c |   34 ++++++++++++++++++++++++++++++----
+ 1 file changed, 30 insertions(+), 4 deletions(-)
 
 --- a/quickjs.c
 +++ b/quickjs.c
@@ -87,7 +89,7 @@ License: MIT
      }
      return promise;
   fail:
-@@ -58351,6 +58362,12 @@
+@@ -58351,6 +58362,16 @@
                           rt->promise_hook_opaque);
      }
      res = JS_Call(ctx, then, thenable, 2, vc(args));
@@ -95,6 +97,10 @@ License: MIT
 +        /* an interrupt in `then` ends the call: rejecting the promise would let the script run on and start it again */
 +        JS_FreeValue(ctx, args[0]);
 +        JS_FreeValue(ctx, args[1]);
++        if (rt->promise_hook) {
++            rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
++                             rt->promise_hook_opaque);
++        }
 +        return res;
 +    }
      if (rt->promise_hook) {

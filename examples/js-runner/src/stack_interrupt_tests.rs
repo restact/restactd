@@ -16,11 +16,29 @@ const HANG_AFTER: Duration = Duration::from_secs(8);
 /// The runner's own backstop exit code (`BACKSTOP_EXIT`): a script that swallows the tick cap's trip ends this way.
 const BACKSTOP: &str = "exit:97";
 
+/// A red cell dies by SIGABRT or SIGSEGV; `ulimit -c 0` stops the core file but systemd-coredump still logs the crash, so the
+/// child makes itself non-dumpable.
+#[cfg(target_os = "linux")]
+fn no_core_record() {
+    extern "C" {
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    const PR_SET_DUMPABLE: std::ffi::c_int = 4;
+    // SAFETY: PR_SET_DUMPABLE takes one integer argument; the others are ignored and passed as zero.
+    unsafe {
+        prctl(PR_SET_DUMPABLE, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_core_record() {}
+
 /// Child half: runs `SI_SCRIPT` under the heap and tick cap in the environment and prints the answer on a marked line.
 #[test]
 #[ignore]
 fn si_child() {
     let Ok(script) = std::env::var("SI_SCRIPT") else { return };
+    no_core_record();
     let heap: usize = std::env::var("SI_HEAP").ok().and_then(|h| h.parse().ok()).unwrap_or(MIN_SCRIPT_HEAP_BYTES);
     let ticks: u32 = std::env::var("SI_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(super::MAX_INTERRUPT_TICKS);
     if std::env::var("SI_JOBS").is_ok() {
@@ -209,8 +227,27 @@ fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
     let registry = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; var middle; \
         for (var k = 0; k < 100000; k++) { var next = Symbol(); registry.register(last, undefined, next); if (k == 50000) middle = new WeakRef(next); last = next; next = undefined; } \
         var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
-    let cells = [("WeakMap value chain", map.to_string()), ("FinalizationRegistry token chain", registry.to_string())];
-    all_answer(&cells, BIG_HEAP, None, &|a| a == "ok:symbol:undefined", "ok:symbol:undefined (the chain is released)");
+    let held = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
+        for (var k = 0; k < 100000; k++) { var next = Symbol(); registry.register(last, next); last = next; next = undefined; } \
+        last = undefined; first = undefined; return 'released'; }";
+    // A registry hands a freed target's held value to its cleanup callback, so the symbols stay reachable and the cell asks
+    // only that the free finish.
+    let released = [("WeakMap value chain", map.to_string()), ("FinalizationRegistry token chain", registry.to_string())];
+    let kept = [("FinalizationRegistry held-value chain", held.to_string())];
+    all_answer(&released, BIG_HEAP, None, &|a| a == "ok:symbol:undefined", "ok:symbol:undefined (the chain is released)");
+    all_answer(&kept, BIG_HEAP, None, &|a| a == "ok:released", "ok:released (the free finished)");
+}
+
+/// cfb7229: one chain whose links are WeakMap keys, held values and unregister tokens at once frees through all three record
+/// kinds in turn.
+#[test]
+fn ccfb7229_a_chain_mixing_record_kinds_is_released() {
+    let script = "function invoke(i){ var map = new WeakMap(); var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); \
+        var last = first; \
+        for (var k = 0; k < 100000; k++) { var next = Symbol(); map.set(last, next); registry.register(last, next, last); \
+            last = next; next = undefined; } \
+        last = undefined; first = undefined; return 'released'; }";
+    assert_eq!(answer(script, BIG_HEAP, None), "ok:released");
 }
 
 /// cfb7229: the same chain held by the runtime's globals is freed when the runtime is, which runs past the call's answer.
@@ -293,11 +330,11 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
     assert_eq!(answer(&script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), "ok:1998");
 }
 
-/// 9ddb1b8 is not ported (patch 0002 and the runner's backstop cover the builtins the interrupt tests list): each
-/// construct that could turn the uncatchable interrupt into a value must still end the call as `cpu-budget` or through the
-/// backstop, never by running on.
+/// Patch 0085 takes only the async-generator resume and the thenable job; the builtins below still take the pending error
+/// and rely on patch 0002 and the runner's backstop. Each construct that could turn the uncatchable interrupt into a value
+/// must still end the call as `cpu-budget` or through the backstop, never by running on.
 #[test]
-fn c9ddb1b8_constructs_that_could_swallow_the_interrupt_still_end_the_call() {
+fn builtins_that_swallow_the_interrupt_still_end_the_call() {
     let cells = [
         ("async generator", "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }".to_string()),
         ("Array.fromAsync", "function invoke(i){ for(;;){ Array.fromAsync({ [Symbol.asyncIterator](){ for(;;){} } }); } }".to_string()),
@@ -309,11 +346,12 @@ fn c9ddb1b8_constructs_that_could_swallow_the_interrupt_still_end_the_call() {
     all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a) || a == BACKSTOP, "cpu-budget or the backstop exit");
 }
 
-/// 9ddb1b8: a promise job that spins (the `finally` of an async generator's `return()`, the `then` of a thenable that a
-/// `for await` awaits) ended as a rejection and the queue ran on. The runner never runs jobs, so these cells drain the
-/// queue as an embedder does: the interrupt must come out of the job, as it does for a plain `then` handler.
+/// Patch 0085: an interrupt in an async-generator resume or a thenable job (the `finally` of an async generator's `return()`,
+/// the `then` of a thenable that a `for await` awaits) used to end as a rejection and the queue ran on. The runner never
+/// runs jobs, so these cells drain the queue as an embedder does: the interrupt must come out of the job, as it does for a
+/// plain `then` handler.
 #[test]
-fn c9ddb1b8_a_spinning_job_ends_the_job_queue_with_the_interrupt() {
+fn an_interrupt_in_an_async_generator_resume_or_a_thenable_job_ends_the_job_queue() {
     let cells = [
         ("async generator return", "var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1);"),
         ("for await", "(async function(){ for await (var x of [{ then(){ for(;;){} } }]) {} })();"),
@@ -329,10 +367,10 @@ fn c9ddb1b8_a_spinning_job_ends_the_job_queue_with_the_interrupt() {
     assert!(bad.is_empty(), "want jobs-error tripped=true\n{}", bad.join("\n"));
 }
 
-/// 9ddb1b8: an async generator that spins in its first run, from `next()`, ends the call as `cpu-budget` itself; it used to
-/// take the runner's backstop, after the engine had rejected a promise with the interrupt for each spin.
+/// Patch 0085: an async generator that spins in its first run, from `next()`, ends the call as `cpu-budget`; it used to take the
+/// runner's backstop, after the engine had rejected a promise with the interrupt for each spin.
 #[test]
-fn c9ddb1b8_a_spinning_async_generator_ends_the_call_as_cpu_budget() {
+fn an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget() {
     let script = "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }";
     let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
     assert!(cpu_budget(&got), "want cpu-budget, got {got}");

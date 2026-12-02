@@ -58374,6 +58374,10 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
         /* an interrupt in `then` ends the call: rejecting the promise would let the script run on and start it again */
         JS_FreeValue(ctx, args[0]);
         JS_FreeValue(ctx, args[1]);
+        if (rt->promise_hook) {
+            rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
+                             rt->promise_hook_opaque);
+        }
         return res;
     }
     if (rt->promise_hook) {

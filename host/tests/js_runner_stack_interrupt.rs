@@ -104,6 +104,15 @@ fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
         var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
     check("WeakMap value chain", map, "ok:symbol:undefined");
     check("FinalizationRegistry token chain", registry, "ok:symbol:undefined");
+    // A registry hands a freed target's held value to its cleanup callback, so those symbols stay reachable: the cells ask only that the free finishes.
+    let held = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
+        for (var k = 0; k < 20000; k++) { var next = Symbol(); registry.register(last, next); last = next; next = undefined; } \
+        last = undefined; first = undefined; return 'released'; }";
+    let mixed = "function invoke(i){ var map = new WeakMap(); var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
+        for (var k = 0; k < 20000; k++) { var next = Symbol(); map.set(last, next); registry.register(last, next, last); last = next; next = undefined; } \
+        last = undefined; first = undefined; return 'released'; }";
+    check("FinalizationRegistry held-value chain", held, "ok:released");
+    check("chain mixing WeakMap, held-value and token records", mixed, "ok:released");
 }
 
 /// Sloppy code (a `with` object, a variable a direct eval declares) is reachable through the `Function` constructor.
@@ -142,10 +151,11 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
     check("bounded", &script, "ok:1998");
 }
 
-/// 9ddb1b8 (our own patch): an async generator that spins in its first run ends the call as `cpu-budget`. The engine used to
-/// reject a promise with the interrupt, so the loop that starts the next spin ran on until the heap was gone.
+/// Patch 0085: an interrupt in an async-generator resume ends the call as `cpu-budget`. The engine used to reject a promise with
+/// the interrupt and the loop that starts the next spin ran on, so the runner's backstop trap ended the call instead. The
+/// runner never runs promise jobs, so the thenable-job half of the patch reaches embedders only.
 #[test]
-fn c9ddb1b8_a_spinning_async_generator_ends_the_call_as_cpu_budget() {
+fn an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget() {
     let script = "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }";
     let Some(r) = call(script, Opts { ticks: Some(TICKS), ..Opts::default() }) else { return };
     let a = answer(&r);
