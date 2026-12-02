@@ -16655,34 +16655,237 @@ async fn secret_slot_one_shot_value_put_stays_owner_only() {
     assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
 }
 
-/// A creating write carrying its OWN `$policy` keeps it: the explicit policy
-/// stands, the host does not overwrite it with the birth policy. (Today's
-/// behaviour; the fix must preserve it.)
+/// A creating write carrying its OWN owner-only `$policy` stands: the host stores it, and the
+/// reference stays unreadable to an editor the anchor would otherwise admit.
 #[tokio::test]
-async fn secret_slot_creating_write_with_explicit_policy_keeps_it() {
+async fn secret_slot_creating_write_with_explicit_owner_only_policy_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let explicit = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let explicit = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::CREATED);
-    let (s, b) = get_as(&st, &uri, &bob).await;
-    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
-    assert_eq!(
-        put_json_as(&st, &uri, &bob, br#"{"value":"sk_x"}"#).await,
-        StatusCode::FORBIDDEN,
-        "the explicit policy withholds write from bob"
-    );
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
 }
 
-/// An explicit `$policy` alongside other members in a creating value-less PUT
-/// also stands (the exception is "carries its own `$policy`", not "`$policy` only").
+/// An owner-only `$policy` alongside other members in a creating value-less PUT also stands.
 #[tokio::test]
-async fn secret_slot_creating_write_with_explicit_policy_and_other_members_keeps_it() {
+async fn secret_slot_creating_write_with_explicit_owner_only_policy_and_other_members_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let body = br#"{"notes":"shared","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let body = br#"{"notes":"shared","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
-    let (s, b) = get_as(&st, &uri, &bob).await;
-    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
+    let (s, b) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("shared"), "{b}");
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+// ---- A creating write at the mount may not carry a policy broader than owner-only ----
+//
+// "Owner-only" is judged by what the policy would grant: each of `read`, `write` and `delete` admits
+// only the `owner` matcher. An omitted or empty `write` or `delete` list takes the owner-only default, so
+// it is not broader; an omitted or empty `read` list takes the public default, so it is. Any other
+// matcher (`public`, `sub:x`, `role:x`, `*`) is broader.
+
+/// Policies a creating write at the mount must be refused for.
+const BROADER_BIRTH_POLICIES: &[(&str, &str)] = &[
+    ("public read", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
+    ("star read", r#"{"read":["*"],"write":["owner"],"delete":["owner"]}"#),
+    ("subject read", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#),
+    ("role read", r#"{"read":["owner","role:ops"],"write":["owner"],"delete":["owner"]}"#),
+    ("subject write", r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#),
+    ("subject delete", r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#),
+    ("subject read only", r#"{"read":["sub:bob"]}"#),
+    ("owner by subject name", r#"{"read":["sub:alice"],"write":["owner"],"delete":["owner"]}"#),
+    ("omitted read", r#"{"write":["owner"],"delete":["owner"]}"#),
+    ("empty read", r#"{"read":[],"write":["owner"],"delete":["owner"]}"#),
+];
+
+/// The refusal is the data plane's 400 `invalid-input`, and nothing is stored: neither the owner
+/// nor the would-be reader finds the reference, and the backend never heard of it.
+async fn assert_birth_refused(
+    st: &Arc<AppState>,
+    backend: &TestSecretsBackend,
+    alice: &str,
+    bob: &str,
+    uri: &str,
+    body: &str,
+    what: &str,
+) {
+    let (s, text) = put_json_body(st, uri, alice, body.as_bytes()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {text}");
+    assert!(text.contains("invalid-input"), "{what}: {text}");
+    assert_eq!(get_as(st, uri, alice).await.0, StatusCode::NOT_FOUND, "{what}: the owner finds a reference");
+    assert_eq!(get_as(st, uri, bob).await.0, StatusCode::NOT_FOUND, "{what}: the grantee finds a reference");
+    assert!(backend.versions.lock().unwrap().is_empty(), "{what}: the backend was written");
+}
+
+/// Without `value`: the creating write's own broader `$policy` is refused, under an anchor with
+/// inheritance on.
+#[tokio::test]
+async fn secret_slot_valueless_create_with_broader_policy_is_refused() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
+        let with_other = format!(r#"{{"notes":"n","$policy":{policy}}}"#);
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &with_other, &format!("{label} + other member")).await;
+    }
+}
+
+/// The same refusal on a host with no anchor and no inheritance.
+#[tokio::test]
+async fn secret_slot_valueless_create_with_broader_policy_is_refused_without_inheritance() {
+    let (st, backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
+    }
+}
+
+/// With `value`: refused before the value reaches the backend (the `$`-member refusal, kept).
+#[tokio::test]
+async fn secret_slot_value_create_with_broader_policy_is_refused() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"value":"{SENTINEL}","$policy":{policy}}}"#);
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &body, label).await;
+    }
+}
+
+/// `inherit: true` widens no access to the reference itself, so an owner-only policy carrying it stands.
+#[tokio::test]
+async fn secret_slot_create_with_an_owner_only_inherit_marked_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A caller who may not read a stored reference gets the answer an empty path gives, so a broader
+/// birth policy is `400` at Alice's existing reference and at an absent one alike, and an owner-only
+/// one stays `404` at the existing reference: the answer does not tell which names exist.
+#[tokio::test]
+async fn secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_refusal() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    let absent = format!("/v1/{MOUNT_PATH}-absent");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"$policy":{policy}}}"#);
+        let (s_stored, text_stored) = put_json_body(&st, &uri, &bob, body.as_bytes()).await;
+        let (s_absent, text_absent) = put_json_body(&st, &absent, &bob, body.as_bytes()).await;
+        assert_eq!(s_stored, StatusCode::BAD_REQUEST, "{label}, stored: {text_stored}");
+        assert_eq!(s_absent, StatusCode::BAD_REQUEST, "{label}, absent: {text_absent}");
+        assert!(text_stored.contains("invalid-input"), "{label}: {text_stored}");
+        assert!(text_absent.contains("invalid-input"), "{label}: {text_absent}");
+    }
+    let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_body(&st, &uri, &bob, owner_only).await.0, StatusCode::NOT_FOUND, "an owner-only write at a stored reference");
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice's reference is untouched");
+}
+
+/// An omitted `write` or `delete` list takes the owner-only default, so a partial owner-only policy is not broader and stands.
+#[tokio::test]
+async fn secret_slot_create_with_a_partial_owner_only_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"$policy":{"read":["owner"]}}"#).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A creating write with no policy is still born owner-only (the stamp), and the owner may widen
+/// it afterwards through the ordinary `$policy` write.
+#[tokio::test]
+async fn secret_slot_born_owner_only_then_widened_by_the_owner_after_birth() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+    for (label, policy) in BROADER_BIRTH_POLICIES.iter().take(1) {
+        let grant = format!(r#"{{"$policy":{policy}}}"#);
+        assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT, "{label}");
+    }
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the widened policy took effect");
+}
+
+/// The rule is the mount's: the same broader policy on a creating write elsewhere is ordinary.
+#[tokio::test]
+async fn a_broader_policy_on_a_creating_write_outside_the_mount_is_unaffected() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let body = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/pages/p1", &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, "/v1/ws/w1/pages/p1", &bob).await.0, StatusCode::OK);
+}
+
+/// PATCH is accessor-only and no method dispatches an accessor on a mount path, so it cannot
+/// create a reference with a policy of its own.
+#[tokio::test]
+async fn secret_slot_patch_cannot_create_a_reference_with_a_broader_policy() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "PATCH created a mount object");
+    assert_ne!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the grantee reads what PATCH created");
+}
+
+/// A verb names no `$` member on a mount path, in either consistency mode, so a verb cannot give a
+/// reference it creates a policy of its own: the write is refused and nothing is created.
+#[tokio::test]
+async fn secret_slot_verb_tier_cannot_create_a_reference_with_a_policy() {
+    for atomic in [false, true] {
+        let store = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("exec");
+        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+        exec.set_atomic_invocation(atomic);
+        exec.set_secrets_backend(TestSecretsBackend::new());
+        let plant: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            ctx.set_at(MOUNT_PATH, "$policy", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#)?;
+            Ok(b"ok".to_vec())
+        });
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        );
+        spec.granted_data = true;
+        exec.register_native_verb("ws/{ws}/pages/{id}:plantpolicy", spec, plant);
+        let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+        let r = st.exec.invoke("ws/w1/pages/p1:plantpolicy", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+        assert!(r.is_err(), "atomic={atomic}: a verb set a `$policy` on a mount path: {r:?}");
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+    }
+}
+
+/// A deployed Wasm verb's `set-at` of `$policy` on a mount path is refused and creates nothing.
+#[tokio::test]
+async fn secret_slot_wasm_verb_set_at_policy_on_the_mount_is_refused() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=tool:probe&kind=action", &alice, &obj).await;
+    let cmd = format!(r#"setat {MOUNT_PATH} $policy {{"read":["public"],"write":["owner"],"delete":["owner"]}}"#);
+    let (_, b) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
+    assert!(b.contains("forbidden") || b.contains("reserved"), "{b}");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
 }
 
 // ---- Fix round 1: the reviewer's probes, kept as pins (F1/F2, M6/M8) ----

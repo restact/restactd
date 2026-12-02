@@ -874,6 +874,22 @@ pub(crate) fn birth_policy_json() -> String {
     serde_json::to_string(&rec).unwrap_or_default()
 }
 
+/// ADR-0087 R1 (amended): the refusal detail for a creating write at the mount whose own `$policy`
+/// grants more than the owner, or `None` when it is owner-only. Judged by what the stored record would
+/// grant: an omitted or empty `read` list falls back to the object default (public read), so it is
+/// broader too; an unparseable value fails closed. An `inherit` mark widens no access to the reference itself.
+/// The detail names the rule, never a principal.
+pub(crate) fn birth_policy_refusal(raw: Option<&str>) -> Option<String> {
+    use crate::policy::Subject;
+    let raw = raw?;
+    let only_owner = |l: &[Subject]| !l.is_empty() && l.iter().all(|s| *s == Subject::Owner);
+    let owner_only = serde_json::from_str::<crate::store::ObjectPolicyRecord>(raw).is_ok_and(|rec| {
+        let p = rec.to_policy();
+        only_owner(&p.read) && only_owner(&p.write) && only_owner(&p.delete)
+    });
+    (!owner_only).then(|| "a secret reference is born owner-only; widen its policy after creating it".to_string())
+}
+
 /// ADR-0087 R1/D5: an RFC 3339 (UTC, second precision, `Z` suffix) rendering of
 /// a unix-seconds timestamp — the founding draft's `$create_time`/
 /// `$update_time` system-field format (draft §Representations). Dependency-
@@ -1251,6 +1267,22 @@ mod tests {
         assert_eq!(rec.write, vec!["owner".to_string()]);
         assert_eq!(rec.delete, vec!["owner".to_string()]);
         assert!(!rec.inherit, "D6.4: the stamp is UNMARKED — a reference governs only itself");
+    }
+
+    #[test]
+    fn birth_policy_refusal_admits_only_owner_only_records() {
+        let ok = |p: &str| assert_eq!(birth_policy_refusal(Some(p)), None, "{p}");
+        let no = |p: &str| assert!(birth_policy_refusal(Some(p)).is_some(), "{p}");
+        assert_eq!(birth_policy_refusal(None), None, "no own policy is the stamp's case");
+        ok(&birth_policy_json());
+        ok(r#"{"read":["owner"]}"#);
+        ok(r#"{"read":["owner"],"write":["owner"]}"#);
+        no(r#"{"write":["owner"]}"#); // an omitted read is the public default
+        no(r#"{"read":[],"write":["owner"],"delete":["owner"]}"#);
+        no(r#"{"read":["owner","sub:bob"]}"#);
+        no(r#"{"read":["owner"],"delete":["public"]}"#);
+        ok(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#);
+        no("not json");
     }
 
     #[test]
