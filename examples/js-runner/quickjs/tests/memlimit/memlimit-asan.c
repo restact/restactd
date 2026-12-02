@@ -1201,6 +1201,29 @@ static void c397dc5f_set_property_lazy_prototype_out_of_memory(void)
     sweep_headroom(setup, "", 2048, 16);
 }
 
+/* freeing a WeakMap whose values are symbols that are also its keys: the finalizer freed a value while it still walked
+ * the records, and the value's last reference reset the records it had yet to visit (quickjs-ng#1844) */
+static void cng1844_weak_map_symbol_values_finalizer(void)
+{
+    static const char *const codes[] = {
+        "(function () { var o = {}; var m = new WeakMap(), b = Symbol('b');\n"
+        "  m.set(o, b); m.set(b, 1); b = undefined; m = undefined; })();",
+        "(function () { var o = {}; var m = new WeakMap(), a = Symbol('a'), b = Symbol('b'), c = Symbol('c');\n"
+        "  m.set(o, a); m.set(a, b); m.set(b, c); m.set(c, 1); a = b = c = undefined; m = undefined; })();",
+        "var m = new WeakMap(); var a = Symbol('a'), b = Symbol('b'); m.set(a, b); m.set(b, a);",
+    };
+    size_t i;
+    for (i = 0; i < countof(codes); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, codes[i]);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1230,6 +1253,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cc35fdd9_set_prototype_out_of_memory),
     CELL(c397b59c_promise_combinator_out_of_memory),
     CELL(c397dc5f_set_property_lazy_prototype_out_of_memory),
+    CELL(cng1844_weak_map_symbol_values_finalizer),
 };
 
 int main(int argc, char **argv)

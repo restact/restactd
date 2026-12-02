@@ -124,3 +124,17 @@ function invoke(i) {
 fn a_generator_that_yields_in_its_first_using_declaration_is_disposed_on_return() {
     assert_eq!(answer(USING_VERB, ""), "true 7: finally | true 7: dispose a");
 }
+
+// ports quickjs-ng@25a005b4c (ng#1844): freeing a WeakMap whose values are symbols that are also its keys
+#[test]
+fn a_verb_that_drops_a_weakmap_of_symbol_keys_and_values_answers() {
+    let verb = r##"
+function invoke(i) {
+    var o = {}, m = new WeakMap(), a = Symbol("a"), b = Symbol("b"), c = Symbol("c");
+    m.set(o, a); m.set(a, b); m.set(b, c); m.set(c, 1);
+    a = b = c = undefined;
+    m = undefined;
+    return "done";
+}"##;
+    assert_eq!(answer(verb, ""), "done");
+}
