@@ -101,3 +101,26 @@ fn a_pattern_key_without_a_colon_is_refused_as_a_syntax_error() {
 fn a_pattern_with_string_numeric_computed_and_keyword_keys_still_compiles() {
     assert_eq!(compile_answer(r#"var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } = {};"#), "accepted");
 }
+
+// ports TelegramMessenger/quickjs@c5ae9de: the verb itself is valid code; a `yield` in the first `using` of a scope
+// made the runner refuse the whole script with "inconsistent stack size"
+const USING_VERB: &str = r##"
+var log = [];
+function res(name) { return { [Symbol.dispose]() { log.push("dispose " + name); } }; }
+function* in_try() { try { { using a = yield 1; } } finally { log.push("finally"); } }
+function* block() { { using a = res("a"), b = yield 1; log.push("body"); } }
+function invoke(i) {
+    var out = [];
+    [in_try, block].forEach(function (gen) {
+        var g = gen(); log = [];
+        g.next();
+        var r = g.return(7);
+        out.push(r.done + " " + r.value + ": " + log.join());
+    });
+    return out.join(" | ");
+}"##;
+
+#[test]
+fn a_generator_that_yields_in_its_first_using_declaration_is_disposed_on_return() {
+    assert_eq!(answer(USING_VERB, ""), "true 7: finally | true 7: dispose a");
+}
