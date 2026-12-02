@@ -33,7 +33,7 @@ async-from-sync iterators still reject with that error as an ordinary object. Tw
 than the 2% budget of `make quickjs-differential`: the catch-all refusal of the marker in the property stores (3 to 7% of
 the fuel of `fill`, typed-array `set`, `concat`, splice and `JSON.parse`; its cell is skipped by name in `run.sh`) and the
 bytecode hold in `js_regexp_exec` (1% of a global match, unreachable once the constructor refuses a RegExp without its own
-`lastIndex`). `make quickjs-memlimit-asan` runs the cells.
+`lastIndex`). `make quickjs-memlimit-asan` runs the cells; CI runs it on a change under this directory and nightly.
 
 ## The check
 
@@ -82,3 +82,16 @@ reruns it, and rebuilds `libquickjs.a`, whenever one of them changes, for every 
    commits, and run the runner's tests.
 5. When the series is empty, delete the vendored tree, `SOURCE`, the `[patch]` and the workspace `exclude`.
    (`--check` fails on a tree with an empty series unless `SOURCE` says `ALLOW_EMPTY_SERIES=1`.)
+
+## Stack and interrupt paths
+
+A script runs inside the runner's stack cap and tick cap, and both rest on the engine's own checks, so a path the engine
+leaves unchecked is a path out of the sandbox. Patches 0080 to 0084 close the ones the Telegram fork found: the stack check
+in `JS_IteratorNext2`'s fast path and in the bound-function branch of `instanceof` (each level also takes a 256-byte slot of the
+shadow stack, since these recursions barely move it and the wasm call stack would end first), `JS_GetFunctionRealm` and the weak-reference
+reset walking a chain in a loop instead of recursing, and the interrupt poll on a taken `OP_with_*` branch. Patch 0085 is ours:
+an interrupt or stack overflow that reaches an async generator's resume or a thenable job stays pending and ends the call,
+where the engine used to reject a promise with it and let the script start the spin again. The other builtins that take a
+pending error (the `Promise` constructor and combinators, the async-from-sync iterator) still swallow it, and the runner's
+backstop ends the call there; the fork's runtime-wide pending flag is not taken. The runner never runs the promise job
+queue itself, so a spinning job is reached only from the call that starts it.

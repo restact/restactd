@@ -132,7 +132,7 @@ if [ "$(printf '%s\n' "$rtok" | grep -n -- "--remap-path-prefix=$phys=\\." | cut
 else bad "the root remap must come before the cargo-home remap: '$rf'"; fi
 mkdir -p "$tmp/sp ace" && cp -R "$sb/." "$tmp/sp ace/"
 STUB_DIR="$tmp/sp ace" stub_run "$tmp/ws.env" CARGO_HOME="$ch"
-if [ -f "$tmp/ws.env" ] && ! grep -qE '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS)=.*--remap-path-prefix=[^ ]*sp' "$tmp/ws.env" && grep -qE '^RUSTFLAGS=.*=/cargo' "$tmp/ws.env"; then ok "a root path with whitespace gets no root remap (the cargo-home remap stays)"
+if [ -f "$tmp/ws.env" ] && ! grep -qE '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS)=.*--remap-path-prefix=[^ ]*/sp ace' "$tmp/ws.env" && grep -qE '^RUSTFLAGS=.*=/cargo' "$tmp/ws.env"; then ok "a root path with whitespace gets no root remap (the cargo-home remap stays)"
 else bad "a checkout path with whitespace must not be put in RUSTFLAGS: '$(envval "$tmp/ws.env" RUSTFLAGS)'"; fi
 
 stub_run "$tmp/r2.env"

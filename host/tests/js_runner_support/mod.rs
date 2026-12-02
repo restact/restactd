@@ -10,6 +10,9 @@ use wasmtime::component::{Component, Linker, Val};
 use wasmtime::{Config, Engine, Store, StoreContextMut, Trap};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+/// The host's guest stack ceiling.
+const HOST_GUEST_STACK_BYTES: usize = 1024 * 1024;
+
 /// Reads from the first `log('hot')` call at which a script's clock trap ends the instance.
 pub const HOT: &str = "hot";
 
@@ -107,8 +110,15 @@ pub fn shared() -> Option<&'static Shared> {
             }
             Err(e) => panic!("RESTACT_REQUIRE_JS=1 but js_runner.wasm unavailable: {e}"),
         };
+        // The host gives a guest 1 MiB of stack (host/src/wasm_exec/lifecycle.rs, `engine_config`); wasmtime's default is 512 KiB, which
+        // traps recursion the host's runner would end with its own stack limit.
+        assert!(
+            include_str!("../../src/wasm_exec/lifecycle.rs").contains("config.max_wasm_stack(1024 * 1024)"),
+            "the host's guest stack ceiling moved: update HOST_GUEST_STACK_BYTES"
+        );
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
+        cfg.max_wasm_stack(HOST_GUEST_STACK_BYTES);
         let engine = Engine::new(&cfg).unwrap();
         let component = Component::new(&engine, &wasm).unwrap();
         let sha256 = {

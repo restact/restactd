@@ -407,6 +407,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_response_budget_lib = restactd.host.response_budget -> restactd.host.lib "uses" "" "Minor"
         r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
+        r_secrets_policy = restactd.host.secrets -> restactd.host.policy "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
         r_server_boot_error = restactd.host.server -> restactd.host.boot_error "uses"
         r_server_compile_child = restactd.host.server -> restactd.host.compile_child "uses" "" "Minor"

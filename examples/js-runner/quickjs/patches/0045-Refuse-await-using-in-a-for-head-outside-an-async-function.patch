@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arseny271 <arsendmitr@gmail.com>
+Date: Tue, 10 Nov 2026 15:16:29 +0200
+Subject: [PATCH] Refuse `await using` in a for head outside async functions
+
+`await` is a keyword token in class static blocks even in functions that
+cannot await, and js_parse_for_in_of() accepted an `await using` binding
+there without checking the function kind. The binding's disposal emits
+OP_await into a normal function; in JS_CallInternal() every suspending
+opcode leaves through done_generator, which for a normal function skips
+close_var_refs(), so closures created in that frame kept references into
+an alloca'd frame after it returned: a use-after-return reachable from
+untrusted script.
+
+- js_parse_for_in_of(): a SyntaxError unless the function is async, as
+  for `for await` and the statement-level `await using`.
+- JS_CallInternal(): OP_await, OP_yield, OP_yield_star,
+  OP_async_yield_star, OP_return_async and OP_initial_yield throw an
+  InternalError in a JS_FUNC_NORMAL frame instead of taking the
+  generator exit, so no future parser slip can skip close_var_refs().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Backported from TelegramMessenger/quickjs ca3594d (quickjs-ng#1917), adapted: only the quickjs.c hunks; the fork's api-test.c changes are left out.
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/ca3594dae5fd0dd6d667be74a322e8e935a2d217
+License: MIT
+---
+ quickjs.c | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index b81c264..7ff38e0 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -21757,17 +21757,28 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ 
+         CASE(OP_await):
+             ret_val = js_int32(FUNC_RET_AWAIT);
+-            goto done_generator;
++            goto generator_exit;
+         CASE(OP_yield):
+             ret_val = js_int32(FUNC_RET_YIELD);
+-            goto done_generator;
++            goto generator_exit;
+         CASE(OP_yield_star):
+         CASE(OP_async_yield_star):
+             ret_val = js_int32(FUNC_RET_YIELD_STAR);
+-            goto done_generator;
++            goto generator_exit;
+         CASE(OP_return_async):
+         CASE(OP_initial_yield):
+             ret_val = JS_UNDEFINED;
++        generator_exit:
++            /* These opcodes suspend the frame, which only a generator or an
++               async function can do: their frame outlives the call. A normal
++               function's frame is on the C stack, and leaving it through
++               done_generator would skip close_var_refs(), so closures would
++               keep references into a frame that no longer exists. The parser
++               never emits them there; refuse it if bytecode ever does. */
++            if (unlikely(b->func_kind == JS_FUNC_NORMAL)) {
++                JS_ThrowInternalError(ctx, "suspending opcode in a normal function");
++                goto exception;
++            }
+             goto done_generator;
+ 
+         CASE(OP_nop):
+@@ -30020,6 +30031,12 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+     bool is_await_using = false;
+     if (tok == TOK_AWAIT) {
+         int u;
++        /* `await` is a keyword token outside async functions too (modules,
++           class static blocks), but an `await using` binding may only be
++           declared where the function can await: its disposal emits
++           OP_await, which a normal function cannot execute. */
++        if (!(s->cur_func->func_kind & JS_FUNC_ASYNC))
++            return js_parse_error(s, "await using declaration is only valid in async functions");
+         if (next_token(s))
+             return -1;
+         u = is_using(s, false);

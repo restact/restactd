@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:03:31 +0400
+Subject: [PATCH] Poll for interrupts on a taken OP_with_* branch
+
+A loop whose only back edge is the taken branch of OP_with_put_var, OP_with_get_var and their siblings (a store to a variable that
+eval declared, reached through new Function or an indirect eval) never reached a poll: OP_goto polls and this branch did not, so
+the interrupt handler, the fuel tick cap and the wall clock never ran in it and the call spun until the host gave up. The taken
+branch now polls as OP_goto does. Its operands are consumed by then, so leaving through the exception path is safe. The fork's
+api-test is not taken; the runner's cells cover the loop.
+
+Backported from TelegramMessenger/quickjs 5fd1959 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/5fd195924b460807b582383032189951fc39d063
+License: MIT
+---
+ quickjs.c |    2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 1f7ad52a0..84d0ad246 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -21577,6 +21577,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                         break;
+                     }
+                     pc += diff - 5;
++                    if (unlikely(js_poll_interrupts(ctx)))
++                        goto exception;
+                 } else {
+                 no_with:
+                     /* if not jumping, drop the object argument */

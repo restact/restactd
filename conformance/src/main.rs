@@ -7772,6 +7772,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
+    secrets_birth_checks(r, &ah, &bh);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
     deleg_mcp_checks(r, &ah, &bh, latency_secs, has_js);
@@ -9435,6 +9436,64 @@ fn own_owner_auth(env: &str, shared: &str) -> String {
             shared.to_string()
         }
     }
+}
+
+// A reference born at the secrets mount is owner-only: a creating write whose own `$policy` is broader is
+// refused, with or without `value`, and creates nothing. The harness names a path under the mount in
+// RESTACT_CONFORMANCE_SECRETS_PATH (discovery does not advertise it).
+fn secrets_birth_checks(r: &mut Runner, ah: &str, bh: &str) {
+    let Some(path) = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty()) else {
+        r.skip("OPT/SECRETS-BIRTH-POLICY", "needs RESTACT_CONFORMANCE_SECRETS_PATH");
+        return;
+    };
+    r.run("OPT/SECRETS-BIRTH-POLICY", Level::Optional("secrets-management"), |c| {
+        let hj = [("authorization", ah), ("content-type", "application/json")];
+        let broader = [
+            ("public read", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
+            ("subject read", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#),
+            ("extra writer", r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#),
+            ("extra deleter", r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#),
+        ];
+        let mut made = Vec::new();
+        let res = (|| {
+            for (i, (label, policy)) in broader.iter().enumerate() {
+                for (with_value, body) in [
+                    (false, format!(r#"{{"$policy":{policy}}}"#)),
+                    (true, format!(r#"{{"value":"conformance-secret","$policy":{policy}}}"#)),
+                ] {
+                    let p = format!("{path}-bp{i}{}", if with_value { "v" } else { "n" });
+                    made.push(p.clone());
+                    let put = c.send("PUT", &format!("/v1/{p}"), &hj, Some(body.as_bytes()))?;
+                    let what = format!("{label}, {}", if with_value { "with value" } else { "without value" });
+                    if put.status != 400 || problem_code(&put) != "invalid-input" {
+                        return Err(format!("a creating write with a broader $policy ({what}) is not 400 invalid-input: {} {}", put.status, truncate(&put.body)));
+                    }
+                    status(&c.send("GET", &format!("/v1/{p}"), &[("authorization", ah)], None)?, 404)
+                        .map_err(|e| format!("the refused creating write ({what}) created the reference: {e}"))?;
+                }
+            }
+            // Controls: an owner-only policy stands, and a policy-less create is born owner-only.
+            for (i, body) in [
+                r#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
+                r#"{"label":"x"}"#,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let p = format!("{path}-ctl{i}");
+                made.push(p.clone());
+                stored(&c.send("PUT", &format!("/v1/{p}"), &hj, Some(body.as_bytes()))?)
+                    .map_err(|e| format!("control: an owner-only creating write is refused: {e}"))?;
+                status(&c.send("GET", &format!("/v1/{p}"), &[("authorization", bh)], None)?, 404)
+                    .map_err(|e| format!("control: the reference is not owner-only, another caller finds it: {e}"))?;
+            }
+            Ok(())
+        })();
+        for p in &made {
+            let _ = c.send("DELETE", &format!("/v1/{p}"), &[("authorization", ah)], None);
+        }
+        res
+    });
 }
 
 fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {

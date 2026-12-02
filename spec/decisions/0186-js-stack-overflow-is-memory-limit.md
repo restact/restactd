@@ -137,6 +137,10 @@ The Python tier is unchanged: monty bounds its own recursion and ADR-0179 D7 sti
 - Past 4096 overflow polls the call ends in a wasm trap (`500` `trap`), not `memory-limit`; 4096 is an empirical
   allowance.
 - The cost exceptions in D8 are layout noise measured on one machine and one compiler.
+- On wasm, a long proxy chain walked by `has`, `deleteProperty`, `construct`, `getPrototypeOf`, `ownKeys`,
+  `defineProperty`, `isExtensible`, `preventExtensions` or `setPrototypeOf`, and `new` through a bound chain, still
+  reaches the host's stack trap before the engine's catchable limit. The host contains them (`507` `memory-limit`,
+  instance discarded); charging the stack there is tracked in restactd#1889.
 
 ## References
 

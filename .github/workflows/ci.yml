@@ -15,8 +15,8 @@
 #                              heavy because a test reads it). A
 #                              classify failure runs everything heavy. Docs-only PRs skip the heavy jobs.
 #                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
-#                              `otel`, `postgres`, `plugins_e2e`, `mcp` and `wasm_runner` (`plugins_e2e` and `mcp` gate suite entries, not
-#                              jobs). On a ready PR each runs only when the change touches its trigger paths (the evidence is
+#                              `otel`, `postgres`, `plugins_e2e`, `mcp`, `wasm_runner` and `quickjs_asan` (`plugins_e2e` and `mcp` gate suite entries, `quickjs_asan` a
+#                              step of lint-test, not jobs). On a ready PR each runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
 #                              use of shared_state); a heavy push, manual runs and any classify failure run all
@@ -28,7 +28,8 @@
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, its docs build and its package check, `cargo test --workspace --exclude restactd`
-#                              (conformance, mcp), both runners' native tests and the wasm-runner pair's clippy (its tests run in the `wasm-runner` job).
+#                              (conformance, mcp), both runners' native tests, the wasm-runner pair's clippy (its tests run in the `wasm-runner` job) and, gated on `quickjs_asan`, the
+#                              vendored QuickJS memory-limit cells under ASan and UBSan (`make quickjs-memlimit-asan`).
 #   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
 #                              examples as REQUIRED steps, runs restactd's whole suite once
 #                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, runs the
@@ -124,6 +125,7 @@ jobs:
       postgres: ${{ steps.c.outputs.postgres }}
       plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
       mcp: ${{ steps.c.outputs.mcp }}
+      quickjs_asan: ${{ steps.c.outputs.quickjs_asan }}
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -464,6 +466,18 @@ jobs:
       # logic has host-native unit tests (ADR-0025).
       - name: unit tests (py-runner / frame contract)
         run: cargo test --manifest-path examples/py-runner/Cargo.toml
+      # The vendored engine's memory-limit cells (a failed allocation at every point) under ASan and UBSan; clang only when the image lacks it.
+      - name: clang with the ASan runtime (quickjs-memlimit-asan)
+        if: ${{ needs.classify.outputs.quickjs_asan != 'false' }}
+        run: |
+          if echo 'int main(void){return 0;}' | clang -fsanitize=address,undefined -x c - -o "$RUNNER_TEMP/asan-probe" 2>/dev/null; then
+            exit 0
+          fi
+          # installed here until the runner image ships clang
+          sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang libclang-rt-dev
+      - name: QuickJS memory-limit cells under ASan and UBSan (ADR-0182)
+        if: ${{ needs.classify.outputs.quickjs_asan != 'false' }}
+        run: make quickjs-memlimit-asan
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true

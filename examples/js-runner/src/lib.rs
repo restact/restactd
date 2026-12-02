@@ -53,6 +53,10 @@ mod memlimit_fork_tests;
 #[cfg(test)]
 mod oom_shape_tests;
 #[cfg(test)]
+mod qjs_fork_fix_tests;
+#[cfg(test)]
+mod stack_interrupt_tests;
+#[cfg(test)]
 mod stack_overflow_tests;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
