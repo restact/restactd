@@ -377,6 +377,8 @@ struct JSRuntime {
     bool in_build_stack_trace;
     /* true if inside JS_FreeRuntime */
     bool in_free;
+    bool in_reset_weak_ref;
+    struct JSWeakRefRecord *pending_weak_refs;
 
     struct JSStackFrame *current_stack_frame;
 
@@ -2409,6 +2411,11 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
     sp = js_get_stack_pointer() - alloca_size;
     return unlikely(sp < rt->stack_limit);
 }
+
+/* A level of recursion through builtins that hold no address-taken local barely moves the shadow stack that
+   js_check_stack_overflow reads, so on wasm32 the native stack ends first. The macro declares a slot in the calling
+   frame, which charges the level to the shadow stack at about a third of its native cost (ADR-0186 D5). */
+#define JS_STACK_CHARGE(slot) char slot[256]; __asm__ volatile("" : : "r"(slot) : "memory")
 
 JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 {
@@ -9557,6 +9564,11 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
     p = JS_VALUE_GET_OBJ(obj);
     if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
         JSBoundFunction *s = p->u.bound_function;
+        JS_STACK_CHARGE(slot);
+        if (js_check_stack_overflow(ctx->rt, 0)) {
+            JS_ThrowStackOverflow(ctx);
+            return -1;
+        }
         return JS_IsInstanceOf(ctx, val, s->func_obj);
     }
 
@@ -18027,6 +18039,10 @@ JSValue js_iterator_next2(JSContext *ctx, JSValueConst enum_obj, JSValueConst me
             JSCFunctionType func;
             JSValueConst args[1];
 
+            if (poll && js_check_stack_overflow(ctx->rt, 0)) {
+                JS_ThrowStackOverflow(ctx);
+                goto fail;
+            }
             /* in case the function expects one argument */
             if (argc == 0) {
                 args[0] = JS_UNDEFINED;
@@ -18060,6 +18076,7 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
                                 JSValueConst method,
                                 int argc, JSValueConst *argv, int *pdone)
 {
+    JS_STACK_CHARGE(slot);
     return js_iterator_next2(ctx, enum_obj, method, argc, argv, pdone, true);
 }
 
@@ -18102,6 +18119,7 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
                                JSValueConst method,
                                int argc, JSValueConst *argv, int *pdone)
 {
+    JS_STACK_CHARGE(slot);
     return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, true);
 }
 
@@ -21887,6 +21905,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         break;
                     }
                     pc += diff - 5;
+                    if (unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
                 } else {
                 no_with:
                     /* if not jumping, drop the object argument */
@@ -22052,6 +22072,7 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
     JSObject *p;
     JSContext *realm;
 
+ again:
     if (JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)
         return ctx;
     p = JS_VALUE_GET_OBJ(func_obj);
@@ -22077,17 +22098,13 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
             if (s->is_revoked) {
                 JS_ThrowTypeErrorRevokedProxy(ctx);
                 return NULL;
-            } else {
-                realm = JS_GetFunctionRealm(ctx, s->target);
             }
+            func_obj = s->target;
         }
-        break;
+        goto again;
     case JS_CLASS_BOUND_FUNCTION:
-        {
-            JSBoundFunction *bf = p->u.bound_function;
-            realm = JS_GetFunctionRealm(ctx, bf->func_obj);
-        }
-        break;
+        func_obj = p->u.bound_function->func_obj;
+        goto again;
     default:
         realm = ctx;
         break;
@@ -22923,8 +22940,10 @@ static int js_async_generator_completed_return(JSContext *ctx,
     return res;
 }
 
-static void js_async_generator_resume_next(JSContext *ctx,
-                                           JSAsyncGeneratorData *s)
+/* -1 when the generator's body ended with an uncatchable error (an interrupt, a stack overflow): the error stays
+   pending for the caller to return, and no request is rejected with it, since a script that saw it could go on. */
+static int js_async_generator_resume_next(JSContext *ctx,
+                                          JSAsyncGeneratorData *s)
 {
     JSAsyncGeneratorRequest *next;
     JSValue func_ret, value;
@@ -22978,6 +22997,10 @@ static void js_async_generator_resume_next(JSContext *ctx,
         resume_exec:
             func_ret = async_func_resume(ctx, &s->func_state);
             if (JS_IsException(func_ret)) {
+                if (JS_IsUncatchableError(ctx->rt->current_exception)) {
+                    js_async_generator_complete(ctx, s);
+                    return -1;
+                }
                 value = JS_GetException(ctx);
                 js_async_generator_complete(ctx, s);
                 js_async_generator_reject(ctx, s, value);
@@ -23024,7 +23047,8 @@ static void js_async_generator_resume_next(JSContext *ctx,
             abort();
         }
     }
- done: ;
+ done:
+    return 0;
 }
 
 static JSValue js_async_generator_resolve_function(JSContext *ctx,
@@ -23060,7 +23084,8 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
             /* return value of await */
             s->func_state.frame.cur_sp[-1] = js_dup(arg);
         }
-        js_async_generator_resume_next(ctx, s);
+        if (js_async_generator_resume_next(ctx, s) < 0)
+            return JS_EXCEPTION;
     }
     return JS_UNDEFINED;
 }
@@ -23099,7 +23124,10 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
     req->resolving_funcs[1] = resolving_funcs[1];
     list_add_tail(&req->link, &s->queue);
     if (s->state != JS_ASYNC_GENERATOR_STATE_EXECUTING) {
-        js_async_generator_resume_next(ctx, s);
+        if (js_async_generator_resume_next(ctx, s) < 0) {
+            JS_FreeValue(ctx, promise);
+            return JS_EXCEPTION;
+        }
     }
     return promise;
  fail:
@@ -58742,6 +58770,16 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                          rt->promise_hook_opaque);
     }
     res = JS_Call(ctx, then, thenable, 2, vc(args));
+    if (JS_IsException(res) && JS_IsUncatchableError(rt->current_exception)) {
+        /* an interrupt in `then` ends the call: rejecting the promise would let the script run on and start it again */
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, args[1]);
+        if (rt->promise_hook) {
+            rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
+                             rt->promise_hook_opaque);
+        }
+        return res;
+    }
     if (rt->promise_hook) {
         rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
                          rt->promise_hook_opaque);
@@ -66685,7 +66723,7 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
 
 static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
 {
-    JSWeakRefRecord *wr, *wr_next;
+    JSWeakRefRecord *wr, *wr_last;
     JSWeakRefData *wrd;
     JSMapRecord *mr;
     JSMapState *s;
@@ -66693,7 +66731,9 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
 
     /* first pass to remove the records from the WeakMap/WeakSet
        lists */
+    wr_last = NULL;
     for(wr = *first_weak_ref; wr != NULL; wr = wr->next_weak_ref) {
+        wr_last = wr;
         switch(wr->kind) {
         case JS_WEAK_REF_KIND_MAP:
             mr = wr->u.map_record;
@@ -66723,10 +66763,20 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
         }
     }
 
+    if (!wr_last)
+        return;
+    /* a freed value can be a symbol with weak references of its own: queue them, do not recurse */
+    wr_last->next_weak_ref = rt->pending_weak_refs;
+    rt->pending_weak_refs = *first_weak_ref;
+    *first_weak_ref = NULL;
+    if (rt->in_reset_weak_ref)
+        return;
+    rt->in_reset_weak_ref = true;
+
     /* second pass to free the values to avoid modifying the weak
        reference list while traversing it. */
-    for(wr = *first_weak_ref; wr != NULL; wr = wr_next) {
-        wr_next = wr->next_weak_ref;
+    while ((wr = rt->pending_weak_refs) != NULL) {
+        rt->pending_weak_refs = wr->next_weak_ref;
         switch(wr->kind) {
         case JS_WEAK_REF_KIND_MAP:
             mr = wr->u.map_record;
@@ -66772,8 +66822,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
         }
         js_free_rt(rt, wr);
     }
-
-    *first_weak_ref = NULL; /* fail safe */
+    rt->in_reset_weak_ref = false;
 }
 
 static bool is_valid_weakref_target(JSValueConst val)

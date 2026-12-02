@@ -701,7 +701,22 @@ The discovery document advertises the service `version`, `consistency` level, th
 declared capabilities, and call graph (each edge with the kind recorded when the caller was written). It lists only the verbs the caller may read, invoke or
 manage, so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
-reads, and one computed for a signed-in caller is `Cache-Control: private, no-cache`.
+reads, and every response carries `Cache-Control: no-cache` (`private, no-cache` when computed for a signed-in caller).
+
+Each entry of `verbs` is `{ "route", "ownedByCaller", "verb" }` (feature `verb-owned-by-caller`, always advertised).
+`ownedByCaller` is `true` when the caller owns the definition at that route and its current owner made the latest write of
+its code, of each declaration and of its data-property declarations (a later `PUT :verb/code`, redeployment, rollback or `PUT :verb/props` by another principal makes it `false`,
+whether or not it changed anything, and after a reown it is `false` for the new owner until it has rewritten them), `false` otherwise, and always `false` for
+the anonymous caller, even on an open host. For a delegated token it is the grant's subject's answer. It is on every
+entry, not inside `verb`, so `:verb/meta`, `/openapi.json` and `$verbs` do not carry it. It names no principal
+and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it
+for no decision. A route with a native default and an upload lists once, as the upload that runs; the shadowed native
+default is not listed, so a caller the upload refuses sees no entry for the route. The `/mcp` facet's `list_verbs` returns
+the same entries.
+
+A client acts on `true` only when it resolves the request path over the listed routes and exactly one entry carries it,
+the request is not on an object's data, and the path holds no percent-encoded octet. `true` says nothing about the verbs
+an entry composes (its `callGraph`), which resolve at call time and can be another principal's.
 
 `service.acceptedSourceLanguages` lists the upload `Content-Type`s the host accepts — always
 `["application/wasm"]`, plus each source language with a registered runtime (e.g.

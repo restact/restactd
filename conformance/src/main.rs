@@ -4210,6 +4210,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
+    owned_by_caller_checks(r, anon);
+
     vnd_checks(r, has_py, r.features.contains("source-languages"));
     http_verb_checks(r, disc);
 
@@ -4222,7 +4224,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/WRITE-AUTHORITY-OWNER-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "OPT/VERB-OWNED-04", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/ROOT-SCOPE-DEFINE-403", "AUTHZ/ROOT-SCOPE-REPLACE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/WRITE-AUTHORITY-OWNER-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
                 r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -5774,6 +5776,37 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             }
             contains(&after.body, "\"owner\":\"alice\"")
         });
+        if gate(r, "OPT/VERB-OWNED-04", "verb-owned-by-caller") {
+            r.run_cond("OPT/VERB-OWNED-04", |c| {
+                let demo = fixture("RESTACT_FIX_DEMO")?;
+                let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+                let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+                let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+                status(&c.send("POST", "/v1/modules?verb=confo4:v&kind=action", &aw, Some(&demo))?, 201)?;
+                policy_written(&c.send("PUT", "/v1/confo4:v/policy", &aj, Some(br#"{"write":["owner","sub:bob"]}"#))?)?;
+                if owned_bit(c, &ah, "confo4:v")? != Some(true) {
+                    return Err("the owner must read true on a verb she deployed and opened write on, before anyone else writes".into());
+                }
+                // The grantee sends the bytes already in place: a code write counts whether or not it changes anything.
+                // A grantee that cannot replace the code leaves nothing to observe.
+                let rep = c.send("PUT", "/v1/confo4:v/code", &bw, Some(&demo))?;
+                if !(200..300).contains(&rep.status) {
+                    return Ok(Some(format!("the server refused the write-grantee's code replacement ({}), so there is no foreign code to mark", rep.status)));
+                }
+                if owned_bit(c, &ah, "confo4:v")? != Some(false) {
+                    return Err("the owner must read false once a write-grantee wrote the verb's code, even byte-identical".into());
+                }
+                // The owner putting her own code in place is the only way back.
+                let back = c.send("POST", "/v1/modules?verb=confo4:v&kind=action", &aw, Some(&demo))?;
+                if !(200..300).contains(&back.status) {
+                    return Err(format!("the owner's redeployment is authorized, got {}; body={}", back.status, truncate(&back.body)));
+                }
+                if owned_bit(c, &ah, "confo4:v")? != Some(true) {
+                    return Err("the owner must read true again after she deployed code and declarations herself".into());
+                }
+                Ok(None)
+            });
+        }
         r.run("AUTHZ/REDEPLOY-MANAGE-403", Must, |c| {
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -5801,6 +5834,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     } else {
         for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
             r.skip(id, "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
+        }
+        if gate(r, "OPT/VERB-OWNED-04", "verb-owned-by-caller") {
+            r.skip("OPT/VERB-OWNED-04", "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
         }
     }
     // Core "Verbs at Root Scope": with authentication configured, only an operator may define, replace or
@@ -7786,6 +7822,93 @@ fn schema_decl(c: &Client, route: &str) -> Result<(Option<serde_json::Value>, Op
         .ok_or_else(|| format!("{route} is missing from discovery"))?;
     let verb = e.get("verb").filter(|x| x.is_object()).ok_or_else(|| format!("{route}: discovery entry has no verb object"))?;
     Ok((verb.get("inputSchema").cloned(), verb.get("outputSchema").cloned()))
+}
+
+/// The discovery ownership marker (feature `verb-owned-by-caller`): every entry carries a boolean beside
+/// `route` and `verb`, the caller's own deployment reads `true`, and the anonymous principal reads `false`.
+/// The runner holds one token, so the two-principal and shadow cases are the host's own tests.
+fn owned_by_caller_checks(r: &mut Runner, anonymous: bool) {
+    const TOKEN: &str = "verb-owned-by-caller";
+    let private_default = r.features.contains("verb-private-default");
+    let entries = |c: &Client, anon: bool| -> Result<Vec<serde_json::Value>, String> {
+        let cl = if anon { c.anonymous() } else { c.fresh() };
+        let d = cl.send("GET", "/.well-known/restact", &[], None)?;
+        status(&d, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
+        Ok(v["verbs"].as_array().ok_or("discovery has no verbs array")?.clone())
+    };
+    if gate(r, "OPT/VERB-OWNED-01", TOKEN) {
+        r.run("OPT/VERB-OWNED-01", Level::Optional(TOKEN), |c| {
+            for anon in [false, true] {
+                let list = entries(c, anon)?;
+                if list.is_empty() {
+                    if anon {
+                        // A conformant host may list nothing to the anonymous caller.
+                        continue;
+                    }
+                    return Err("discovery lists no verbs, so the member cannot be checked".into());
+                }
+                for e in &list {
+                    if !e["ownedByCaller"].is_boolean() {
+                        return Err(format!("entry {} carries no boolean ownedByCaller: {}", e["route"], truncate(&e.to_string())));
+                    }
+                    if e["verb"].get("ownedByCaller").is_some() {
+                        return Err(format!("{}: the marker belongs to the entry, not the verb descriptor", e["route"]));
+                    }
+                }
+                if anon && list.iter().any(|e| e["ownedByCaller"] != false) {
+                    return Err("the anonymous principal must read false on every entry".into());
+                }
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/VERB-OWNED-02", TOKEN) {
+        r.run_cond("OPT/VERB-OWNED-02", |c| {
+            if anonymous {
+                return Ok(Some("no RESTACT_CONFORMANCE_TOKEN: the runner has no principal to own a verb".into()));
+            }
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let q = if private_default { "&exec=public" } else { "" };
+            let ct = [("content-type", "application/wasm")];
+            status(&c.send("POST", &format!("/v1/modules?verb=confowned:v{q}"), &ct, Some(&demo))?, 201)?;
+            let mine = entries(c, false)?;
+            let e = mine.iter().find(|e| e["route"] == "confowned:v").ok_or("the caller's own verb is missing from its listing")?;
+            if e["ownedByCaller"] != true {
+                return Err(format!("the deployer must read true on its own verb, got {}", e["ownedByCaller"]));
+            }
+            let anon = entries(c, true)?;
+            let e = anon.iter().find(|e| e["route"] == "confowned:v").ok_or("an exec=public verb must be listed to the anonymous caller")?;
+            if e["ownedByCaller"] != false {
+                return Err(format!("the anonymous caller must read false on a verb it did not deploy, got {}", e["ownedByCaller"]));
+            }
+            Ok(None)
+        });
+    }
+    if gate(r, "OPT/VERB-OWNED-03", TOKEN) && gate(r, "OPT/VERB-OWNED-03", "openapi-document") {
+        r.run("OPT/VERB-OWNED-03", Level::Optional(TOKEN), |c| {
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let loc = v["service"]["openapi"].as_str().ok_or("service.openapi missing from discovery")?;
+            let resp = c.send_ref("GET", loc, "/.well-known/restact", &[], None)?;
+            status(&resp, 200)?;
+            if !resp.body.contains("x-restact-verb") {
+                return Err("the OpenAPI document carries no verb descriptors, so the check would pass vacuously".into());
+            }
+            if resp.body.contains("ownedByCaller") {
+                return Err("the OpenAPI document must not carry ownedByCaller".into());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The ownership marker of `route` in the discovery document read with `auth` (a full `Bearer` value).
+fn owned_bit(c: &Client, auth: &str, route: &str) -> Result<Option<bool>, String> {
+    let d = c.send("GET", "/.well-known/restact", &[("authorization", auth)], None)?;
+    status(&d, 200)?;
+    let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
+    Ok(v["verbs"].as_array().and_then(|a| a.iter().find(|e| e["route"] == route)).and_then(|e| e["ownedByCaller"].as_bool()))
 }
 
 /// Whether discovery lists exactly this route (not a prefix of another).
