@@ -39,19 +39,31 @@ printf 'jobs:\n  a:\n    steps:\n      # sudo apt-get install -y x\n      - run:
 "$guard" "$D" >/dev/null 2>&1 && echo "ok   - a whole-line comment passes" || { echo "FAIL - a whole-line comment passes"; fail=1; }
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D"
 "$guard" "$D" >/dev/null 2>&1 && { echo "FAIL - no workflows directory"; fail=1; } || echo "ok   - no workflows directory fails"
-# The one allowed install: the exact marker comment on the line directly above it, and nothing else.
+# The one allowed install: the exact clang line, directly under the exact marker comment, in ci.yml or nightly.yml, and nothing else.
 MK='# installed here until the runner image ships clang'
-mk() { # label want(pass|fail) lines...
-  local label="$1" want="$2"; shift 2
+OK='sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang libclang-rt-dev'
+mk() { # label want(pass|fail) workflow-file lines...
+  local label="$1" want="$2" wf="$3"; shift 3
   n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows"
-  { printf 'jobs:\n  a:\n    steps:\n      - run: |\n'; printf '          %s\n' "$@"; } > "$D/.github/workflows/x.yml"
+  { printf 'jobs:\n  a:\n    steps:\n      - run: |\n'; printf '          %s\n' "$@"; } > "$D/.github/workflows/$wf"
   if "$guard" "$D" >/dev/null 2>&1; then rc=pass; else rc=fail; fi
   if [ "$rc" = "$want" ]; then echo "ok   - $label"; else echo "FAIL - $label (wanted $want)"; fail=1; fi
 }
-mk "install under the marker passes" pass "$MK" "sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev"
-mk "a different comment above fails" fail "# needed for tests" "sudo apt-get install -y x"
-mk "the marker two lines above fails" fail "$MK" "echo hi" "sudo apt-get install -y x"
-mk "the marker above an unrelated install in the same block fails" fail "$MK" "sudo apt-get install -y clang" "sudo apt-get install -y other"
-mk "no marker fails" fail "sudo apt-get install -y x"
+mk "the clang install under the marker passes in ci.yml" pass ci.yml "$MK" "$OK"
+mk "the clang install under the marker passes in nightly.yml" pass nightly.yml "$MK" "$OK"
+mk "the clang install under the marker fails in a third workflow" fail x.yml "$MK" "$OK"
+mk "a different comment above fails" fail ci.yml "# needed for tests" "$OK"
+mk "the marker two lines above fails" fail ci.yml "$MK" "echo hi" "$OK"
+mk "the marker above another package fails" fail ci.yml "$MK" "sudo apt-get install -y other"
+mk "the marker above the clang line without the retry option fails" fail ci.yml "$MK" "sudo apt-get install -y --no-install-recommends clang libclang-rt-dev"
+mk "the marker above a chained second install fails" fail ci.yml "$MK" "$OK && sudo apt-get install -y other"
+mk "the marker above a chain that starts with clang fails" fail ci.yml "$MK" "clang --version && sudo apt-get install -y other"
+mk "no marker fails" fail ci.yml "$OK"
+n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows"
+printf '%s\n      - uses: awalsh128/cache-apt-pkgs-action@v1\n' "      $MK" > "$D/.github/workflows/ci.yml"
+"$guard" "$D" >/dev/null 2>&1 && { echo "FAIL - the marker above the cache-apt action fails"; fail=1; } || echo "ok   - the marker above the cache-apt action fails"
+n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows"
+printf 'sudo apt-get install -y x\n' > "$D/.github/workflows/ci.yml"
+"$guard" "$D" >/dev/null 2>&1 && { echo "FAIL - an install on line 1 fails"; fail=1; } || echo "ok   - an install on line 1 fails"
 "$guard" || fail=1
 exit "$fail"

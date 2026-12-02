@@ -96,14 +96,15 @@ for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/code
          .github/workflows/ci.yml; do tw true "$p"; done
 for p in host/Cargo.toml Cargo.lock scripts/check-unsafe.sh scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
          host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done
-# quickjs_asan: the vendored engine, its patches and the harness (examples/js-runner/quickjs/**), and the two files that
-# define the leg. The runner's own sources are not compiled by the harness, so they do not trigger it.
+# quickjs_asan: the vendored engine, its patches and the harness (examples/js-runner/quickjs/**) only; a heavy main push
+# and a manual run run every gate. The runner's own sources are not compiled by the harness, so they do not trigger it.
 for p in examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.c examples/js-runner/quickjs/patches/0074-x.patch \
          examples/js-runner/quickjs/tests/memlimit/run.sh examples/js-runner/quickjs/tests/memlimit/memlimit-asan.c \
-         examples/js-runner/quickjs/README.md Makefile .github/workflows/ci.yml; do tq true "$p"; done
+         examples/js-runner/quickjs/README.md; do tq true "$p"; done
 for p in examples/js-runner/src/lib.rs examples/js-runner/Cargo.toml examples/js-runner/README.md docs/x/a.md README.md host/src/http_util.rs \
          host/src/store.rs cli/src/main.rs plugins/restact-client/skills/x/SKILL.md Cargo.lock scripts/ci/classify-jobs.sh \
-         .github/workflows/nightly.yml examples/py-runner/src/lib.rs; do tq false "$p"; done
+         .github/workflows/nightly.yml examples/py-runner/src/lib.rs Makefile .github/workflows/ci.yml \
+         examples/js-runner/quickjsx/x examples/js-runner/quickjs-other/x examples/js-runner/quickjs; do tq false "$p"; done   # siblings and the bare name are not the directory
 tq true docs/x/a.md examples/js-runner/quickjs/patches/0075-y.patch   # one trigger among skippable paths
 tq false docs/x/a.md examples/js-runner/src/lib.rs
 tq true            # empty stdin

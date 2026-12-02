@@ -41,9 +41,9 @@
 #            host/src/wasm_exec/component_count.rs, host/src/wasi_limits.rs); and its four fixture verbs (examples/demo, word-count, netizen, http-probe). Unlike the otel,
 #            postgres, plugins_e2e and mcp jobs above, the rest of the common set does not trigger it. The host's Wasmtime pin is not a trigger: the
 #            lockstep in scripts/release/wasm-runner-test.sh (the `static` job's release-static) holds it.
-#   quickjs_asan  the ASan and UBSan leg of lint-test (`make quickjs-memlimit-asan`): examples/js-runner/quickjs/** (the vendored engine, its patches and
-#            the harness), Makefile and .github/workflows/ci.yml (which define the leg). The runner's own sources are not compiled by the harness, so
-#            examples/js-runner/src does not trigger it, and neither does the rest of the common set.
+#   quickjs_asan  the ASan and UBSan leg of lint-test (`make quickjs-memlimit-asan`): examples/js-runner/quickjs/** only (the vendored engine, its patches
+#            and the harness). The runner's own sources are not compiled by the harness, so examples/js-runner/src does not trigger it, and neither
+#            does the common set; a heavy main push and a manual run run every gate, and nightly.yml runs the leg every night.
 # Accepted gaps, covered by the main-push run (no content match on `telemetry::`, no `invoke.rs`:
 # ~30 core host files use the facade, so that would trigger otel on nearly every host PR):
 #   - facade callers that only otel-only pins assert on (e.g. a metric label added in llm.rs);
@@ -57,7 +57,7 @@ all() { core; wasm=true; qjs=true; }
 seen=0
 while IFS= read -r p || [ -n "$p" ]; do
   seen=1
-  case "$p" in examples/js-runner/quickjs/*|Makefile|.github/workflows/ci.yml) qjs=true ;; esac
+  case "$p" in examples/js-runner/quickjs/*) qjs=true ;; esac
   case "$p" in
     ''|\"*) all; continue ;;                               # blank or git-quoted: conservative
     .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|.config/*|wit/*)
