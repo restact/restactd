@@ -713,6 +713,17 @@ if [ -f "$RUNNER" ]; then
   check_code_any "js recursion in try/catch is not caught -> 507" "507" --max-time 10 "$B/v1/jr:reccatch?input=x"
   check_body "js recursion in try/catch is memory-limit" "memory-limit" --max-time 10 "$B/v1/jr:reccatch?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
+  # A deeply nested JSON text is the same overflow in the parser (the parser's nesting is bounded by the runner's stack,
+  # not by a count): 507 memory-limit, and the next call on the same verb is served.
+  check_code "deploy jr:deepparse (30,000 levels of arrays)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return String(JSON.parse("[".repeat(30000) + "]".repeat(30000)).length); }' "$M?verb=jr:deepparse&kind=function&lang=text/javascript&$WALL"
+  check_code "deploy jr:deepobj (30,000 levels of objects)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return typeof JSON.parse("{\"a\":".repeat(30000) + "1" + "}".repeat(30000)); }' "$M?verb=jr:deepobj&kind=function&lang=text/javascript&$WALL"
+  for v in jr:deepparse jr:deepobj; do
+    check_code_any "js deep JSON.parse at $v -> 507" "507" --max-time 10 "$B/v1/$v?input=x"
+    check_body "js deep JSON.parse at $v is memory-limit" "memory-limit" --max-time 10 "$B/v1/$v?input=x"
+  done
+  check_code "deploy jr:shallowparse (the same verb at 3 levels)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return String(JSON.parse("[[[1]]]").length); }' "$M?verb=jr:shallowparse&kind=function&lang=text/javascript&$WALL"
+  check_body "a JSON.parse is served after a deep one" "1" --max-time 10 "$B/v1/jr:shallowparse?input=x"
+  check_body "host survives deep JSON.parse overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS heap bomb is contained and the host survives it: exhausting the engine's own 24 MiB heap is the
   # verb's memory limit, 507 `memory-limit` (ADR-0171), at the default memory, mem_mb=128 and mem_mb=16.
   # The catching bomb below pins the engine's own cap: the host's wasm limiter alone would let it reach

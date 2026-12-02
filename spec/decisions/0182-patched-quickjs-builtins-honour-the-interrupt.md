@@ -173,6 +173,29 @@ approved it on 2026-11-24 (see Approval).
 - **Both allowlists are enforced, each on its own series.** `--check` holds the C series to the C allowlist and the
   crate series to `build.rs`, judging each series' own change set, never the combined result, and `--write` applies both.
 
+## Amendment, 2026-12-01: the clock-trap contract and the read after a stack overflow
+
+The interrupt handler's stack-overflow branch returned before the clock read, so a script that had overflowed the
+stack and then swallowed the abort ran on without a read, and a clock trap meant to end it was never reached
+(restactd#1843). The handler now reads `wasi:clocks/monotonic-clock.now` on every call, before the overflow check.
+The overflow behaviour is unchanged: no tick is counted, the call ends `memory-limit`, and the overflow backstop
+is the same. On the costliest simple loop measured the handler runs about every 7.8M fuel (under a millisecond), and
+the read costs well under 1%.
+
+The runner's README states the contract a fuel-less embedder relies on:
+
+- every handler call reads the clock;
+- a trap in the import ends the instance wherever the read happens (script callbacks, `Error.prepareStackTrace`,
+  after a tick-cap trip, after a heap-cap refusal, after a stack overflow), and script cannot catch it;
+- an embedder whose import suspends (JSPI) and then throws should get the same end, since the runner has no
+  exception-handling instructions to catch it; no test here runs a JSPI host;
+- the instance is not reused after a trap;
+- the largest fuel between reads, per class, is a table regenerated per build by `make js-gap-figures`.
+
+`host/tests/js_runner_clock_trap.rs` pins the contract and `js_runner_gap_figures.rs` measures the table. The change
+alters the runner's sha256, which the first consequence below already covers: it reaches embedders through the next
+release's runners tarball.
+
 ## Approval
 
 Approved 2026-11-14 by Nathan Byrd, before task B:
@@ -207,6 +230,10 @@ scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 1
 Approved by Chris Byrd, 2026-11-21: three amendments that bring this text in line with the series. D4 names the
 interpreter's next poll point beside the enclosing loop, D7's list gains the argument lists and `exec`'s named groups,
 and the unaudited GC entry carries its measured figure.
+Approved by Christopher Byrd, 2026-12-01: three further rows over budget, each at its measured figure, with the limits
+held in `scripts/quickjs-differential.sh`: `json_parse/2047` and `/2049` +2.40% and `json_parse/100000` +2.69% (the
+number lexer's test for a token that needs its conversion charged, about 9 fuel on every plain number); and
+`proxy_own_keys_non_extensible/16` raised to +2.92% (0035's per-call item-weight choice and the returned list's charge).
 Approved by Christopher Byrd, 2026-11-24: three cost-row limits that the runner build carrying patch 0033 moves, each at its
 measured figure (ADR-0186 D8): `map_has_short_keys/2047` and `/2049` from 3.4% to 4.1%, `ab_resize/2047` and `/2049`
 from 2.2% to 2.4%, and `ta_copywithin/2047` and `/2049`, new, at 2.3%.

@@ -44,7 +44,7 @@ happens and the library never exits the process, so the caller maps the error to
 `host/src/server/router.rs` holds `build_router` (the route table), `host/src/custom_routes.rs` the
 `custom_route_handler` (adapts embedder routes and resolves the request's principal ONCE, before the
 handler runs — ADR-0094 amendment A1), and `host/src/server/dispatch.rs` `handle_v1`, the
-`/v1/...` dispatcher. `host/src/edge_auth.rs` walks the identity chain per request. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
+`/v1/...` dispatcher. `host/src/edge_auth.rs` walks the identity chain per request, and does the same for each `/mcp` `tools/call`, in a `restact.auth` span and inside the delegation recognition scope, so the facet admits a delegated token exactly when the router recognises delegation. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
 contains `%00` with `400 invalid-input`, on every method and route, embedder routes included,
 before authentication. Just inside the unread-body layer, `server/inflight.rs` takes the request permit; under authentication it first classifies the caller (`edge_auth::budget_class`) and takes an anonymous request a slot of its share without waiting (ADR-0170). The innermost router-wide layer, `body_budget.rs`, charges each request body to a
 per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of ADR-0170); the guards above it never read a body. Handlers are split per concern over the shared `AppState`

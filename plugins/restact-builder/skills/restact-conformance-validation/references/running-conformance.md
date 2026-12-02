@@ -66,6 +66,9 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
 - **Runner deploys fixtures (default).** The suite deploys the `conf:*` verbs it needs via the
   management plane, using `RESTACT_CONFORMANCE_TOKEN` (or anonymously on an open host). The runner's
   principal must be allowed to deploy.
+- **Strict binding.** Against a server reporting `objectBinding` `strict`, the runner
+  creates the object a verb's route hangs from (create-only, as the deploying principal) before each deploy;
+  the checks that assert the binding refusals are exempt and a few non-owner-deploy checks SKIP.
 - **Pre-deployed fixtures.** Deploy the `conf:*` verbs yourself and set
   `RESTACT_CONFORMANCE_NO_SETUP=1`. The suite then only invokes them.
 

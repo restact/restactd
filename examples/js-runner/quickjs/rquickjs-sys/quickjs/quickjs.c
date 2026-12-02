@@ -3881,6 +3881,7 @@ static void __JS_FreeAtom(JSRuntime *rt, uint32_t i)
 static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
 {
     JSRuntime *rt = ctx->rt;
+    JSAtom atom;
     uint32_t n;
     if (is_num_string(&n, p)) {
         if (n <= JS_ATOM_MAX_INT) {
@@ -3888,8 +3889,10 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
             return __JS_AtomFromUInt32(n);
         }
     }
-    /* XXX: should generate an exception */
-    return __JS_NewAtom(rt, p, JS_ATOM_TYPE_STRING);
+    atom = __JS_NewAtom(rt, p, JS_ATOM_TYPE_STRING);
+    if (unlikely(atom == JS_ATOM_NULL))
+        JS_ThrowOutOfMemory(ctx);
+    return atom;
 }
 
 /* JS_NewAtomStr for a string a script chose: the hash of a long one is charged and polled a chunk at a time, so a key
@@ -3898,6 +3901,7 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
 static no_inline JSAtom JS_NewAtomStrPoll(JSContext *ctx, JSString *p)
 {
     JSRuntime *rt = ctx->rt;
+    JSAtom atom;
     uint32_t n, h;
     if (is_num_string(&n, p)) {
         if (n <= JS_ATOM_MAX_INT) {
@@ -3911,7 +3915,10 @@ static no_inline JSAtom JS_NewAtomStrPoll(JSContext *ctx, JSString *p)
         js_free_string(rt, p);
         return JS_ATOM_NULL;
     }
-    return __JS_NewAtomHashed(rt, p, JS_ATOM_TYPE_STRING, h);
+    atom = __JS_NewAtomHashed(rt, p, JS_ATOM_TYPE_STRING, h);
+    if (unlikely(atom == JS_ATOM_NULL))
+        JS_ThrowOutOfMemory(ctx);
+    return atom;
 }
 
 /* `str` may be pure ASCII or UTF-8 encoded */
@@ -3948,8 +3955,7 @@ JSAtom JS_NewAtomUInt32(JSContext *ctx, uint32_t n)
         JSValue val = js_new_string8_len(ctx, buf, len);
         if (JS_IsException(val))
             return JS_ATOM_NULL;
-        return __JS_NewAtom(ctx->rt, JS_VALUE_GET_STRING(val),
-                            JS_ATOM_TYPE_STRING);
+        return JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
     }
 }
 
@@ -3963,8 +3969,7 @@ static JSAtom JS_NewAtomInt64(JSContext *ctx, int64_t n)
         JSValue val = js_new_string8_len(ctx, buf, len);
         if (JS_IsException(val))
             return JS_ATOM_NULL;
-        return __JS_NewAtom(ctx->rt, JS_VALUE_GET_STRING(val),
-                            JS_ATOM_TYPE_STRING);
+        return JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
     }
 }
 
@@ -6128,11 +6133,14 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
     } else {
         /* only resize the properties */
         list_del(&sh->header.link);
-        sh_alloc = js_realloc(ctx, get_alloc_from_shape(sh),
-                              get_shape_size(new_hash_size, new_size));
+        sh_alloc = js_realloc_rt(ctx->rt, get_alloc_from_shape(sh),
+                                 get_shape_size(new_hash_size, new_size));
         if (unlikely(!sh_alloc)) {
-            /* insert again in the GC list */
+            /* insert again in the GC list, then throw: the out-of-memory
+               error object can run the GC, which must not see the shape
+               unlinked */
             list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
+            JS_ThrowOutOfMemory(ctx);
             return -1;
         }
         sh = get_shape_from_alloc(sh_alloc, new_hash_size);
@@ -8982,9 +8990,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_WIDE_CHARS_SHIFT   3 /* characters widened one at a time: 8 per unit */
 #define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
 #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
+#define JS_POLL_JSON_STRING_CHUNK 4096 /* bytes of one JSON token between polls (a string literal, a run of white space, digits or name characters, or the scan for an error's line): no value boundary falls inside one */
 #define JS_POLL_CONVERT_UNITS      16 /* making the string of a number (about 4k fuel for a double) */
 #define JS_POLL_CONVERT_EXP_SHIFT   2 /* a double's string costs one more unit per 4 binary exponents from 0 */
-#define JS_POLL_CONVERT_MIN_UNITS  64 /* a text is charged around its conversion from this many units */
 #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
 #define JS_POLL_POSITIONS_SHIFT    1 /* string search: a position, apart from the characters it compares, is half a unit (30 to 95 fuel) */
 #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
@@ -9018,16 +9026,63 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
 #define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
 #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
-#define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
+#define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the AggregateError constructor's conversion (1,000 to 4,500 fuel), beside the step's */
 #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
 #define JS_POLL_ARGLIST_COPY_UNITS 3 /* a chunk of an argument list copied from a fast array, with its later free (67 fuel an element measured; 3 units a chunk is 75) */
 #define JS_POLL_ARGLIST_READ_UNITS 20 /* a chunk of an argument list read from an array-like or a holey array: a generic Get an element and its free (390 fuel a hole and 284 an array-like index measured; 20 units a chunk is 500) */
+#define JS_POLL_FUEL_TYPED_READ  500 /* an element a typed array constructor or from reads from an array-like or a collected iterable, with a number's conversion and store (253 to 461 fuel measured) */
+#define JS_POLL_FUEL_TYPED_STORE 275 /* an element copied from another typed array, or an argument of of (189 to 245 and about 230 measured) */
+#define JS_POLL_FUEL_TYPED_STRING 1500 /* a string element converted to a number, beside that and the 150 fuel a character costs (1,792 for '12', 4,235 for 20 digits, 44,792 for 300) */
+#define JS_POLL_FUEL_TYPED_CHAR   150 /* a character of a string element, parsed (about 150 fuel) */
+#define JS_POLL_FUEL_TYPED_OBJECT 3500 /* an object element, converted through its primitive value (1,130 with a valueOf, 3,750 for a plain object) */
+#define JS_POLL_TYPED_WORK      32768 /* fuel of elements stored that build up before they are charged and polled */
+#define JS_POLL_FUEL_FREE         45 /* a number or other value with no reference count freed with the array that held it (40 measured) */
+#define JS_POLL_FUEL_FREE_REF    500 /* a string or object freed with it (250 for a one-character string, 500 for an empty object) */
+#define JS_POLL_FUEL_COPY_READ   700 /* an element Array with, toSpliced and toSorted read by a generic get, from an array-like or a holey array (460 and 630 fuel measured, and a collection every third call of a large one) */
+#define JS_POLL_FUEL_COPY_DUP    300 /* an element they copy from a fast array: 35 fuel measured, and the rest keeps a copy of the length the heap allows past the tick cap of a script that does nothing else */
+#define JS_POLL_FUEL_COPY_ALLOC   30 /* an element of the result array made, charged after the allocation that made it, which a poll cannot split */
+#define JS_POLL_FUEL_COPY_FREE    30 /* an element of the result freed, charged as the call returns it */
+#define JS_POLL_FUEL_RAW_INDEX   600 /* an index of String.raw: the generic get of the template string, its conversion and its append (340 to 590 fuel measured) */
+#define JS_POLL_FUEL_RAW_ARG     50 /* an argument of the call, made on the stack before String.raw ran (about 47 fuel) */
+#define JS_POLL_FUEL_RAW_SUBST   300 /* a substitution String.raw appends beside that (about 270) */
+#define JS_POLL_FUEL_JOIN_INT   1500 /* an element of an integer typed array that join reads, converts and appends (1,150 to 1,370 fuel measured) */
+#define JS_POLL_FUEL_JOIN_BIGINT 3200 /* the same for a BigInt64Array or BigUint64Array (2,770 measured) */
+#define JS_POLL_FUEL_JOIN_FLOAT  6000 /* and for a float array: 1,260 for a zero, 4,200 for a Float32 and 5,370 for a Float64 of 17 digits */
+#define JS_POLL_FUEL_JOIN_LOCALE  500 /* toLocaleString, beside that (about 400) */
+#define JS_POLL_FUEL_JOIN_SEP      64 /* a separator that join appends for an element it does not read (a buffer resized under it) */
+#define JS_POLL_FUEL_NAMES_SCAN   185 /* a property of a shape, tested and counted by the name list (about 170 fuel) */
+#define JS_POLL_FUEL_NAMES_FILL   350 /* and the atom it adds to the list, or an index of a fast array made into one (about 350 fuel) */
+#define JS_POLL_FUEL_NAMES_SORT   140 /* a step of the sort of the array-index names, per name and per level of the sort (about 140 fuel) */
+#define JS_POLL_FUEL_NAMES_FREE    60 /* an atom of the name list released, which the list's owner does once it has used the names (about 55 fuel) */
+#define JS_POLL_FUEL_NAMES_STRING 240 /* a name of that array that is a string of its own, an integer index made into one, freed whole (about 230 fuel) */
+#define JS_POLL_FUEL_NAMES_RESULT  80 /* a name of the array Object.keys and its kin return, freed when the caller drops it (about 78 fuel) */
+#define JS_POLL_FUEL_NAMES_PAIR  1000 /* a [name, value] pair of the array Object.entries returns, freed with it (array, name and value) */
+#define JS_POLL_FUEL_FOR_IN_FREE  200 /* a name of the iterator for-in builds, freed when the loop ends (about 190 fuel) */
+#define JS_POLL_FUEL_FOR_IN_KEY   600 /* a name for-in stores in the iterator's own property table (about 580 fuel) */
+#define JS_POLL_ROPE_TEXT_UNITS   64 /* a rope text of this many units of characters is charged before it is flattened */
+#define JS_POLL_FUEL_PROXY_DESC  5000 /* a Proxy's getOwnPropertyDescriptor trap called for a name, with its descriptor read and freed (about 5,200 fuel) */
+#define JS_POLL_FUEL_REVIVE      5000 /* a value the JSON.parse reviver walk visits: its property read, context object, name string and call, beside the reviver's own work (4,700 to 5,400 fuel measured) */
+#define JS_POLL_FUEL_COPY_PROP    1100 /* a property spread, rest or Object.assign copies: its read and its write on the target (1,000 to 1,200 fuel measured) */
+#define JS_POLL_FUEL_COPY_PROP_PROXY 4300 /* the same from a Proxy, beside its descriptor trap's: the get through the proxy and its checks (9,200 fuel a name in all) */
+#define JS_POLL_FUEL_DESC_OBJECT  7800 /* a descriptor Object.getOwnPropertyDescriptors builds and defines: the object and its four properties */
+#define JS_POLL_FUEL_DESC_OBJECT_PROXY 9000 /* the same for a Proxy, beside its descriptor trap's: the checks of the trap's answer (14,200 fuel a name in all) */
+#define JS_POLL_FUEL_SEAL_PROP     600 /* a property Object.freeze or Object.seal redefines, with the flag read of freeze (560 measured) */
+#define JS_POLL_FUEL_SEAL_PROP_PROXY 2600 /* the same on a Proxy, beside its descriptor trap's: the checks of the trap's answer (8,100 fuel a name in all) */
+#define JS_POLL_FUEL_SEALED_PROP   300 /* a property Object.isSealed or Object.isFrozen tests (260 measured) */
+#define JS_POLL_FUEL_SEALED_PROP_PROXY 2300 /* the same on a Proxy, beside its descriptor trap's (7,500 fuel a name in all) */
+#define JS_POLL_FUEL_PARSE_RECORD 1100 /* a parse record the reviver walk frees: its table and atoms, and the value a replacing reviver left only it holding (290 to 1,080 fuel measured) */
+#define JS_POLL_FUEL_TEXT_SCAN     16 /* a character of a JSON text counted for non-ASCII bytes (about 16 fuel) */
+#define JS_POLL_FUEL_TEXT_COPY     48 /* and, when one is not ASCII, copied into the UTF-8 buffer (about 46 fuel) */
+#define JS_POLL_FUEL_TEXT_WIDE     60 /* a 16-bit character converted to UTF-8 (about 57 fuel) */
+#define JS_POLL_TEXT_CHUNK       4096 /* characters of a JSON text converted per poll */
 #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
 #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
 #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
 #define JS_POLL_KEYS_LOOKUP_STEPS  32 /* the flags of one target property (about 800 fuel) */
 #define JS_POLL_KEYS_SCAN_SHIFT    3 /* the final pass over the keys: 8 keys a step (about 3 fuel each) */
 #define JS_POLL_NAMES_ITEM_UNITS   2 /* one name made into a value and stored by Object.keys, Reflect.ownKeys and the like (about 1,700 fuel) */
+#define JS_NAMES_RESULT_UNCHARGED  0x100 /* a bit of the kind: the caller charges the array's release itself, where it frees it */
+#define JS_POLL_NAMES_ENTRY_UNITS  5 /* one made into a [name, value] pair by Object.entries: a get and an array built (about 3,500 fuel past the list) */
 #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
 #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
 #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
@@ -9145,6 +9200,13 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
     if (fuel < JS_POLL_FUEL_MIN)
         return 0;
     return js_poll_small(ctx, (fuel + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT);
+}
+
+/* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
+   out of line, so the name-list loops that call it keep their code. */
+static no_inline int js_poll_proxy_desc(JSContext *ctx, JSObject *p)
+{
+    return p->class_id == JS_CLASS_PROXY && js_poll_work(ctx, JS_POLL_FUEL_PROXY_DESC);
 }
 
 /* One libc memmove, memcpy or memset runs at one fuel a byte, so a call over this many bytes is split, with a poll
@@ -9544,10 +9606,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
 
     obj = JS_ReadObject(ctx, bytecode, len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj))
-        return JS_EXCEPTION;
+        goto fail;
     fun = JS_EvalFunction(ctx, obj);
     if (JS_IsException(fun))
-        return JS_EXCEPTION;
+        goto fail;
     assert(JS_IsFunction(ctx, fun));
     result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
     for (i = 0; i < argc; i++)
@@ -9559,6 +9621,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
         return JS_EXCEPTION;
     }
     return result;
+ fail:
+    for (i = 0; i < argc; i++)
+        JS_FreeValue(ctx, argv[i]);
+    return JS_EXCEPTION;
 }
 
 static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
@@ -10038,14 +10104,30 @@ static uint32_t js_string_obj_get_length(JSContext *ctx, JSValueConst obj)
     return len;
 }
 
+/* The sort's state: its compares are charged as it runs, and once the handler stops the call the rest return equal,
+   so the sort ends at once and the caller unwinds. */
+typedef struct NumKeysSort {
+    JSContext *ctx;
+    uint32_t compares;
+    bool stopped;
+} NumKeysSort;
+
 static int num_keys_cmp(const void *p1, const void *p2, void *opaque)
 {
-    JSContext *ctx = opaque;
+    NumKeysSort *st = opaque;
+    JSContext *ctx = st->ctx;
     JSAtom atom1 = ((const JSPropertyEnum *)p1)->atom;
     JSAtom atom2 = ((const JSPropertyEnum *)p2)->atom;
     uint32_t v1, v2;
     bool atom1_is_integer, atom2_is_integer;
 
+    if (st->stopped)
+        return 0;
+    if ((++st->compares & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+        js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_NAMES_SORT)) {
+        st->stopped = true;
+        return 0;
+    }
     atom1_is_integer = JS_AtomIsArrayIndex(ctx, &v1, atom1);
     atom2_is_integer = JS_AtomIsArrayIndex(ctx, &v2, atom2);
     assert(atom1_is_integer && atom2_is_integer);
@@ -10067,6 +10149,42 @@ static void js_free_prop_enum(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
     }
 }
 
+/* Frees a name list whose fill was stopped: the atoms of its numeric, string and symbol parts, each filled up to its end,
+   and the list. */
+static void js_free_prop_enum_filled(JSContext *ctx, JSPropertyEnum *tab, uint32_t num_end, uint32_t str_start,
+                                     uint32_t str_end, uint32_t sym_start, uint32_t sym_end)
+{
+    uint32_t i;
+    for(i = 0; i < num_end; i++)
+        JS_FreeAtom(ctx, tab[i].atom);
+    for(i = str_start; i < str_end; i++)
+        JS_FreeAtom(ctx, tab[i].atom);
+    for(i = sym_start; i < sym_end; i++)
+        JS_FreeAtom(ctx, tab[i].atom);
+    js_free(ctx, tab);
+}
+
+/* Releases a name list a chunk of atoms at a time, with a poll between chunks: a list is as long as an object's properties.
+   Always frees it; nonzero means the handler stopped it and the rest was freed without a poll. */
+static int js_free_prop_enum_poll(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
+{
+    uint32_t i, j;
+    int ret = 0;
+
+    if (tab) {
+        for (i = 0; i < len; i = j) {
+            j = len - i > JS_POLL_GENERIC_CHUNK ? i + JS_POLL_GENERIC_CHUNK : len;
+            for (; i < j; i++)
+                JS_FreeAtom(ctx, tab[i].atom);
+            if (j < len && !ret)
+                ret = js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_NAMES_FREE);
+        }
+        js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_FUEL_NAMES_FREE / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
+        js_free(ctx, tab);
+    }
+    return ret;
+}
+
 /* return < 0 in case if exception, 0 if OK. ptab and its atoms must
    be freed by the user. */
 static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
@@ -10082,7 +10200,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     uint32_t num_keys_count, str_keys_count, sym_keys_count, atom_count;
     uint32_t num_index, str_index, sym_index, exotic_count, exotic_keys_count;
     bool is_enumerable, num_sorted;
-    uint32_t num_key;
+    uint32_t num_key, chunk_end;
     JSAtomKindEnum kind;
 
     /* clear pointer for consistency in case of failure */
@@ -10097,7 +10215,12 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     exotic_count = 0;
     tab_exotic = NULL;
     sh = p->shape;
-    for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+    i = 0;
+    prs = get_shape_prop(sh);
+    /* a shape holds as many properties as the heap lets it, and an object with all of them is listed here: a chunk, then a poll */
+    while (i < sh->prop_count) {
+      chunk_end = sh->prop_count - i > JS_POLL_GENERIC_CHUNK ? i + JS_POLL_GENERIC_CHUNK : sh->prop_count;
+      for(; i < chunk_end; i++, prs++) {
         atom = prs->atom;
         if (atom != JS_ATOM_NULL) {
             is_enumerable = ((prs->flags & JS_PROP_ENUMERABLE) != 0);
@@ -10123,7 +10246,12 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                 }
             }
         }
+      }
+      if (i < sh->prop_count && js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_NAMES_SCAN))
+          return -1;
     }
+
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(sh->prop_count) * JS_POLL_FUEL_NAMES_SCAN / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
 
     if (p->is_exotic) {
         if (p->fast_array) {
@@ -10150,6 +10278,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                             /* set the "is_enumerable" field if necessary */
                             res = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, atom);
                             if (res < 0) {
+                                js_free_prop_enum(ctx, tab_exotic, exotic_count);
+                                return -1;
+                            }
+                            /* a Proxy's trap call is script and costs about 5k fuel; the other exotics read a flag */
+                            if (unlikely(js_poll_proxy_desc(ctx, p))) {
                                 js_free_prop_enum(ctx, tab_exotic, exotic_count);
                                 return -1;
                             }
@@ -10184,7 +10317,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
 
     num_sorted = true;
     sh = p->shape;
-    for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+    i = 0;
+    prs = get_shape_prop(sh);
+    while (i < sh->prop_count) {
+      chunk_end = sh->prop_count - i > JS_POLL_GENERIC_CHUNK ? i + JS_POLL_GENERIC_CHUNK : sh->prop_count;
+      for(; i < chunk_end; i++, prs++) {
         atom = prs->atom;
         if (atom != JS_ATOM_NULL) {
             is_enumerable = ((prs->flags & JS_PROP_ENUMERABLE) != 0);
@@ -10203,7 +10340,15 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                 tab_atom[j].is_enumerable = is_enumerable;
             }
         }
+      }
+      if (i < sh->prop_count && js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_NAMES_FILL)) {
+          js_free_prop_enum(ctx, tab_exotic, exotic_count);
+          js_free_prop_enum_filled(ctx, tab_atom, num_index, num_keys_count, str_index, num_keys_count + str_keys_count, sym_index);
+          return -1;
+      }
     }
+
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(sh->prop_count) * JS_POLL_FUEL_NAMES_FILL / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
 
     if (p->is_exotic) {
         int len;
@@ -10217,14 +10362,23 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                 len = js_string_obj_get_length(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
             add_array_keys:
                 for(i = 0; i < len; i++) {
+                    /* the names of an array or a string object are made one atom at a time, as many as the heap allows */
+                    if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
+                        js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_NAMES_FILL)) {
+                        js_free_prop_enum_filled(ctx, tab_atom, num_index, num_keys_count,
+                                                 num_keys_count + str_keys_count, num_keys_count + str_keys_count, atom_count);
+                        return -1;
+                    }
                     tab_atom[num_index].atom = __JS_AtomFromUInt32(i);
                     if (tab_atom[num_index].atom == JS_ATOM_NULL) {
-                        js_free_prop_enum(ctx, tab_atom, num_index);
+                        js_free_prop_enum_filled(ctx, tab_atom, num_index, num_keys_count,
+                                                 num_keys_count + str_keys_count, num_keys_count + str_keys_count, atom_count);
                         return -1;
                     }
                     tab_atom[num_index].is_enumerable = true;
                     num_index++;
                 }
+                js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_FUEL_NAMES_FILL / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
             }
         } else {
             /* Note: exotic keys are not reordered and comes after the object own properties. */
@@ -10250,8 +10404,14 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     assert(sym_index == atom_count);
 
     if (num_keys_count != 0 && !num_sorted) {
+        NumKeysSort sort_state = { ctx, 0, false };
+
         rqsort(tab_atom, num_keys_count, sizeof(tab_atom[0]), num_keys_cmp,
-               ctx);
+               &sort_state);
+        if (sort_state.stopped) {
+            js_free_prop_enum(ctx, tab_atom, atom_count);
+            return -1;
+        }
     }
     *ptab = tab_atom;
     *plen = atom_count;
@@ -10956,6 +11116,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                 /* faster to iterate */
                 while (cur_len > len) {
                     atom = JS_NewAtomUInt32(ctx, cur_len - 1);
+                    if (unlikely(atom == JS_ATOM_NULL))
+                        return -1;
                     ret = delete_property(ctx, p, atom);
                     JS_FreeAtom(ctx, atom);
                     if (unlikely(!ret)) {
@@ -17470,6 +17632,14 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
     return JS_EXCEPTION;
 }
 
+#define JS_POLL_FOR_IN_BIG_LIST 1024 /* names: a prototype's list this long is released with polls, a shorter one is under the ceiling */
+
+/* Out of line, as js_for_in_charge_free is: build_for_in_iterator is inlined into JS_CallInternal. */
+static no_inline int js_for_in_free_names(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
+{
+    return js_free_prop_enum_poll(ctx, tab, len);
+}
+
 static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
 {
     JSObject *p;
@@ -17518,7 +17688,14 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
             JS_FreeValue(ctx, obj1);
             goto fail;
         }
-        js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+        if (unlikely(tab_atom_count >= JS_POLL_FOR_IN_BIG_LIST)) {
+            if (js_for_in_free_names(ctx, tab_atom, tab_atom_count)) {
+                JS_FreeValue(ctx, obj1);
+                goto fail;
+            }
+        } else {
+            js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+        }
         if (tab_atom_count != 0) {
             JS_FreeValue(ctx, obj1);
             goto slow_path;
@@ -17550,9 +17727,17 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
                                    JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY))
             goto fail;
         for(i = 0; i < tab_atom_count; i++) {
+            /* one entry of the iterator's own property table for each name */
+            if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
+                js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_FOR_IN_KEY)) {
+                js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+                goto fail;
+            }
             JS_SetPropertyInternal(ctx, enum_obj, tab_atom[i].atom, JS_NULL, 0);
         }
-        js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+        js_interrupt_debit_small(ctx, JS_POLL_TAIL(tab_atom_count) * JS_POLL_FUEL_FOR_IN_KEY / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
+        if (js_free_prop_enum_poll(ctx, tab_atom, tab_atom_count))
+            goto fail;
     }
     return enum_obj;
 
@@ -17568,11 +17753,21 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
             goto fail;
         }
         for(i = 0; i < tab_atom_count; i++) {
+            if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
+                js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_FOR_IN_KEY)) {
+                js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+                JS_FreeValue(ctx, obj1);
+                goto fail;
+            }
             JS_DefinePropertyValue(ctx, enum_obj, tab_atom[i].atom, JS_NULL,
                                    (tab_atom[i].is_enumerable ?
                                     JS_PROP_ENUMERABLE : 0));
         }
-        js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+        js_interrupt_debit_small(ctx, JS_POLL_TAIL(tab_atom_count) * JS_POLL_FUEL_FOR_IN_KEY / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
+        if (js_free_prop_enum_poll(ctx, tab_atom, tab_atom_count)) {
+            JS_FreeValue(ctx, obj1);
+            goto fail;
+        }
         obj1 = JS_GetPrototypeFree(ctx, obj1);
         if (JS_IsNull(obj1))
             break;
@@ -17598,6 +17793,13 @@ static __exception int js_for_in_start(JSContext *ctx, JSValue *sp)
     if (JS_IsException(sp[-1]))
         return -1;
     return 0;
+}
+
+/* The iterator is freed with the loop in one stretch, so its names are charged as the loop ends. Out of line: js_for_in_next is
+   inlined into JS_CallInternal, whose native frame bounds how deep a script recurses before the stack limit. */
+static no_inline void js_for_in_charge_free(JSContext *ctx, uint32_t n)
+{
+    js_interrupt_debit_small(ctx, (int64_t)n * JS_POLL_FUEL_FOR_IN_FREE / JS_POLL_FUEL_PER_UNIT);
 }
 
 /* enum_obj -> enum_obj value done */
@@ -17627,8 +17829,10 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
         } else {
             JSShape *sh = p->shape;
             JSShapeProperty *prs;
-            if (it->idx >= sh->prop_count)
+            if (it->idx >= sh->prop_count) {
+                js_for_in_charge_free(ctx, sh->prop_count);
                 goto done;
+            }
             prs = &get_shape_prop(sh)[it->idx];
             prop = prs->atom;
             it->idx++;
@@ -18163,6 +18367,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
     int ret, gpn_flags;
     int desc_flags;
     bool is_enumerable;
+    int64_t copy_fuel;
 
     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT)
         return 0;
@@ -18171,6 +18376,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         pexcl = JS_VALUE_GET_OBJ(excluded);
 
     p = JS_VALUE_GET_OBJ(source);
+    copy_fuel = p->class_id == JS_CLASS_PROXY ? JS_POLL_FUEL_COPY_PROP_PROXY : JS_POLL_FUEL_COPY_PROP;
 
     gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
     if (p->is_exotic) {
@@ -18186,6 +18392,10 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         return -1;
 
     for (i = 0; i < tab_atom_count; i++) {
+        /* an object, or a proxy's ownKeys, hands back as many names as it likes */
+        if (i != 0 && (i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * copy_fuel))
+            goto exception;
         if (pexcl) {
             ret = JS_GetOwnPropertyInternal(ctx, NULL, pexcl, tab_atom[i].atom);
             if (ret) {
@@ -18198,6 +18408,9 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
             /* test if the property is enumerable */
             ret = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, tab_atom[i].atom);
             if (ret < 0)
+                goto exception;
+            /* a Proxy's trap call is script and costs about 5k fuel; the other exotics read a flag */
+            if (unlikely(js_poll_proxy_desc(ctx, p)))
                 goto exception;
             if (!ret)
                 continue;
@@ -18216,6 +18429,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         if (ret < 0)
             goto exception;
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(tab_atom_count) * copy_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
     js_free_prop_enum(ctx, tab_atom, tab_atom_count);
     return 0;
  exception:
@@ -24290,10 +24504,17 @@ static __exception int next_token(JSParseState *s)
 
 static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
 {
-    const uint8_t *p, *line_start;
+    const uint8_t *p, *line_start, *poll_at;
     int position = curp - s->buf_start;
     int line = 1;
+    poll_at = s->buf_start + JS_POLL_JSON_STRING_CHUNK;
     for (line_start = p = s->buf_start; p < curp; p++) {
+        /* the scan is linear in the text and runs before the error is raised; a stop is the error */
+        if (unlikely(p >= poll_at)) {
+            if (js_poll_interrupts_n(s->ctx, JS_POLL_JSON_STRING_CHUNK / JS_POLL_JSON_BYTES_PER_UNIT))
+                return -1;
+            poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+        }
         /* column count does not account for TABs nor wide characters */
         if (*p == '\r' || *p == '\n') {
             p += 1 + (p[0] == '\r' && p[1] == '\n');
@@ -24305,9 +24526,177 @@ static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *ms
                           msg, position, line, (int)(p - line_start) + 1);
 }
 
+static no_inline int json_poll(JSParseState *s);
+
+/* A token of the text can be arbitrarily long (a run of white space, digits or name characters) and holds no value boundary
+   to poll at, so its loops compare against the mark the values lower. */
+static inline int json_lex_poll(JSParseState *s, const uint8_t *p)
+{
+    if (likely((uintptr_t)p < s->json_poll_at))
+        return 0;
+    s->buf_ptr = p;
+    return json_poll(s);
+}
+
+/* A number token longer than this is compacted before strtod, whose time grows with the digits it reads. */
+#define JS_POLL_JSON_NUMBER_LONG 1024
+/* The significant digits the compacted number keeps: past 768 only whether a later digit is nonzero can change the rounding,
+   and that is kept as one more digit. */
+#define JS_POLL_JSON_NUMBER_DIGITS 800
+/* What strtod costs beyond the token's bytes, as an upper bound over the measured shapes. It scales the digits by a power of ten
+   through big-number arithmetic, which costs only while the number's decimal magnitude (the exponent plus the integer digits
+   less one) is between about -1,200 and 540; past either end it returns infinity or zero at once, about 135 fuel a digit.
+   Inside, it costs up to 2,800 fuel a digit past 16 (an integer of 300 digits costs 850k, of 600 digits and e-100 1.3M)
+   and 1,800 a unit of the exponent's magnitude past 10 (1e500 costs 800k), which stops counting at 1000, and the two
+   together reach 1.6M at the most. Where the integer part
+   is zero the leading zeros of the fraction lower the magnitude by an amount not counted, so there the upper end does not apply.
+   One charge stops at 2M, which is inside the 2M the ceiling leaves over a tick. */
+#define JS_POLL_FUEL_NUMBER_DIGIT 2800
+#define JS_POLL_FUEL_NUMBER_DIGIT_FAST 200
+#define JS_POLL_FUEL_NUMBER_EXP   1800
+#define JS_POLL_JSON_NUMBER_PLAIN_DIGITS 16
+#define JS_POLL_JSON_NUMBER_PLAIN_EXP 10
+#define JS_POLL_JSON_NUMBER_EXP_MAX 1000
+#define JS_POLL_JSON_NUMBER_MAGNITUDE_MAX 600
+#define JS_POLL_JSON_NUMBER_MAGNITUDE_MIN (-1300)
+#define JS_POLL_FUEL_NUMBER_MAX 2000000
+
+/* The fuel of converting a number of 'digits' digits, 'int_digits' of them before the point, and a decimal exponent of 'exp'
+   (either sign, its magnitude capped by the caller at a few thousand); 'zero_int' says the integer part is 0. */
+static int64_t json_number_fuel(int64_t digits, int64_t int_digits, int64_t exp, int zero_int)
+{
+    int64_t fuel = 0, magnitude = exp + int_digits - 1;
+    if (digits > JS_POLL_JSON_NUMBER_DIGITS + 1)
+        digits = JS_POLL_JSON_NUMBER_DIGITS + 1; /* the compaction of a long token keeps no more */
+    if (digits <= JS_POLL_JSON_NUMBER_PLAIN_DIGITS)
+        digits = 0;
+    else
+        digits -= JS_POLL_JSON_NUMBER_PLAIN_DIGITS;
+    if (magnitude < JS_POLL_JSON_NUMBER_MAGNITUDE_MIN ||
+        (magnitude > JS_POLL_JSON_NUMBER_MAGNITUDE_MAX && !zero_int))
+        return digits * JS_POLL_FUEL_NUMBER_DIGIT_FAST;
+    if (exp < 0)
+        exp = -exp;
+    if (exp > JS_POLL_JSON_NUMBER_EXP_MAX)
+        exp = JS_POLL_JSON_NUMBER_EXP_MAX;
+    fuel = digits * JS_POLL_FUEL_NUMBER_DIGIT;
+    if (exp > JS_POLL_JSON_NUMBER_PLAIN_EXP)
+        fuel += (exp - JS_POLL_JSON_NUMBER_PLAIN_EXP) * JS_POLL_FUEL_NUMBER_EXP;
+    return fuel < JS_POLL_FUEL_NUMBER_MAX ? fuel : JS_POLL_FUEL_NUMBER_MAX;
+}
+
+/* The value of the long number token [p, end), whose integer digits end at int_end, from at most JS_POLL_JSON_NUMBER_DIGITS + 1
+   significant digits and a decimal exponent, with a poll after every chunk of the token. Nonzero means the handler stopped it. */
+static no_inline int json_long_number(JSParseState *s, const uint8_t *p, const uint8_t *int_end,
+                                      const uint8_t *end, double *pd)
+{
+    char digits[JS_POLL_JSON_NUMBER_DIGITS + 2], out[JS_POLL_JSON_NUMBER_DIGITS + 32];
+    const uint8_t *poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+    int64_t first_exp = 0, exp_val = 0, e, frac_zeros = 0;
+    int n = 0, neg = 0, started = 0, in_frac = 0, sticky = 0, exp_neg = 0;
+    int c;
+
+    if (*p == '-') {
+        neg = 1;
+        p++;
+    }
+    for (; p < end; p++) {
+        c = *p;
+        if (unlikely(p >= poll_at)) {
+            if (js_poll_interrupts_n(s->ctx, JS_POLL_JSON_STRING_CHUNK / JS_POLL_JSON_BYTES_PER_UNIT))
+                return -1;
+            poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+        }
+        if (c == 'e' || c == 'E')
+            break;
+        if (c == '.') {
+            in_frac = 1;
+            continue;
+        }
+        if (!started) {
+            if (c == '0') {
+                frac_zeros += in_frac;
+                continue;
+            }
+            started = 1;
+            first_exp = in_frac ? -(frac_zeros + 1) : (int_end - p) - 1;
+        }
+        if (n < JS_POLL_JSON_NUMBER_DIGITS)
+            digits[n++] = c;
+        else if (c != '0')
+            sticky = 1;
+    }
+    if (p < end) {
+        p++;
+        if (*p == '-' || *p == '+')
+            exp_neg = *p++ == '-';
+        for (; p < end; p++) {
+            if (unlikely(p >= poll_at)) {
+                if (js_poll_interrupts_n(s->ctx, JS_POLL_JSON_STRING_CHUNK / JS_POLL_JSON_BYTES_PER_UNIT))
+                    return -1;
+                poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+            }
+            if (exp_val < ((int64_t)1 << 40))
+                exp_val = exp_val * 10 + (*p - '0');
+        }
+    }
+    if (!started) {
+        *pd = neg ? -0.0 : 0.0;
+        return 0;
+    }
+    if (sticky)
+        digits[n++] = '1';
+    e = first_exp - (n - 1) + (exp_neg ? -exp_val : exp_val);
+    if (e > 999999999)
+        e = 999999999;
+    else if (e < -999999999)
+        e = -999999999;
+    digits[n] = '\0';
+    snprintf(out, sizeof(out), "%s%se%d", neg ? "-" : "", digits, (int)e);
+    *pd = strtod(out, NULL);
+    return 0;
+}
+
+/* Skips the digits of an exponent at *pp as json_skip_digits does and reads their value, which stops growing past what
+   json_number_fuel counts. */
+static int json_parse_exponent(JSParseState *s, const uint8_t **pp, int64_t *pv)
+{
+    const uint8_t *p = *pp;
+    int64_t v = 0;
+    int ret = 0;
+    while (is_digit(*p)) {
+        if (v < JS_POLL_JSON_NUMBER_EXP_MAX)
+            v = v * 10 + (*p - '0');
+        p++;
+        if (json_lex_poll(s, p)) {
+            ret = -1;
+            break;
+        }
+    }
+    *pp = p;
+    *pv = v;
+    return ret;
+}
+
+/* Skips the digits at *pp, polling inside the run; nonzero means the handler stopped it. */
+static int json_skip_digits(JSParseState *s, const uint8_t **pp)
+{
+    const uint8_t *p = *pp;
+    int ret = 0;
+    while (is_digit(*p)) {
+        p++;
+        if (json_lex_poll(s, p)) {
+            ret = -1;
+            break;
+        }
+    }
+    *pp = p;
+    return ret;
+}
+
 static int json_parse_string(JSParseState *s, const uint8_t **pp)
 {
-    const uint8_t *p, *p_next;
+    const uint8_t *p, *p_next, *poll_at;
     int i;
     uint32_t c;
     StringBuffer b_s, *b = &b_s;
@@ -24316,14 +24705,23 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
         goto fail;
 
     p = *pp;
+    poll_at = p + JS_POLL_JSON_STRING_CHUNK;
     for(;;) {
         if (p >= s->buf_end) {
             goto end_of_input;
         }
+        if (unlikely(p >= poll_at)) {
+            /* json_poll charges the bytes up to buf_ptr and moves its mark there. */
+            s->buf_ptr = p;
+            if (json_poll(s))
+                goto fail;
+            poll_at = p + JS_POLL_JSON_STRING_CHUNK;
+        }
 
-        // Fast path: batch consecutive ASCII characters
+        // Fast path: batch consecutive ASCII characters, to the next poll at most
         const uint8_t *p_start = p;
-        while (p < s->buf_end && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80) {
+        const uint8_t *p_limit = poll_at < s->buf_end ? poll_at : s->buf_end;
+        while (p < p_limit && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80) {
             p++;
         }
 
@@ -24396,10 +24794,36 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     return -1;
 }
 
+/* Finishes a number that is not plain (a token over 16 characters, or one with an exponent): the conversion is charged first,
+   by the digits the mantissa has (the token's characters less the sign and the point) and the exponent, and a long token's
+   compaction reads at most the digits the charge counts. */
+static no_inline int json_number_finish(JSParseState *s, const uint8_t **pp, const uint8_t *p_start,
+                                        const uint8_t *int_end, const uint8_t *mantissa_end, const uint8_t *end, int64_t exp)
+{
+    const uint8_t *digits_start = p_start + (*p_start == '+' || *p_start == '-');
+    int64_t fuel = json_number_fuel((mantissa_end - digits_start) - (mantissa_end > int_end), int_end - digits_start, exp,
+                                    *digits_start == '0');
+    double d;
+
+    if (fuel && js_poll_work(s->ctx, fuel))
+        return -1;
+    if (end - p_start > JS_POLL_JSON_NUMBER_LONG) {
+        if (json_long_number(s, p_start, int_end, end, &d))
+            return -1;
+    } else {
+        d = strtod((const char *)p_start, NULL);
+    }
+    s->token.u.num.val = js_float64(d);
+    s->token.val = TOK_NUMBER;
+    *pp = end;
+    return 0;
+}
+
 static int json_parse_number(JSParseState *s, const uint8_t **pp)
 {
     const uint8_t *p = *pp;
     const uint8_t *p_start = p;
+    const uint8_t *int_end, *mantissa_end;
 
     if (*p == '+' || *p == '-')
         p++;
@@ -24410,27 +24834,35 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
     if (p[0] == '0' && is_digit(p[1]))
         return json_parse_error(s, p, "Unexpected number");
 
-    while (is_digit(*p))
-        p++;
+    if (json_skip_digits(s, &p))
+        return -1;
+    int_end = p;
 
     if (*p == '.') {
         p++;
         if (!is_digit(*p))
             return json_parse_error(s, p, "Unterminated fractional number");
-        while (is_digit(*p))
-            p++;
+        if (json_skip_digits(s, &p))
+            return -1;
     }
     if (*p == 'e' || *p == 'E') {
+        int64_t exp_val;
+        int exp_neg = 0;
+
+        mantissa_end = p;
         p++;
         if (*p == '+' || *p == '-')
-            p++;
+            exp_neg = *p++ == '-';
         if (!is_digit(*p))
             return json_parse_error(s, p, "Exponent part is missing a number");
-        while (is_digit(*p))
-            p++;
+        if (json_parse_exponent(s, &p, &exp_val))
+            return -1;
+        return json_number_finish(s, pp, p_start, int_end, mantissa_end, p, exp_neg ? -exp_val : exp_val);
     }
-    s->token.val = TOK_NUMBER;
+    if (unlikely(p - p_start > JS_POLL_JSON_NUMBER_PLAIN_DIGITS))
+        return json_number_finish(s, pp, p_start, int_end, p, p, 0);
     s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
+    s->token.val = TOK_NUMBER;
     *pp = p;
     return 0;
 }
@@ -24454,6 +24886,10 @@ static JSAtom json_parse_ident(JSParseState *s, const uint8_t **pp, int c)
             !((lre_id_continue_table_ascii[c >> 5] >> (c & 31)) & 1))
             break;
         p++;
+        if (json_lex_poll(s, p)) {
+            atom = JS_ATOM_NULL;
+            goto done;
+        }
         if (unlikely(ident_pos >= ident_size - UTF8_CHAR_LEN_MAX)) {
             if (ident_realloc(s->ctx, &buf, &ident_size, ident_buf)) {
                 atom = JS_ATOM_NULL;
@@ -24461,8 +24897,9 @@ static JSAtom json_parse_ident(JSParseState *s, const uint8_t **pp, int c)
             }
         }
     }
-    /* buf contains pure ASCII */
-    atom = JS_NewAtomLen(s->ctx, buf, ident_pos);
+    /* buf contains pure ASCII. Only true, false and null are valid, so a longer name takes no atom of its own (its hash
+       and copy would run over the whole name) and is the same error under any spelling. */
+    atom = ident_pos <= 5 ? JS_NewAtomLen(s->ctx, buf, ident_pos) : JS_ATOM_empty_string;
  done:
     if (unlikely(buf != ident_buf))
         js_free(s->ctx, buf);
@@ -24517,6 +24954,8 @@ static __exception int json_next_token(JSParseState *s)
         s->eol = p++;
         s->line_start = p;
         s->mark = p;
+        if (json_lex_poll(s, p))
+            goto fail;
         goto redo;
     case '\f':
     case '\v':
@@ -24526,6 +24965,8 @@ static __exception int json_next_token(JSParseState *s)
     case '\t':
         p++;
         s->mark = p;
+        if (json_lex_poll(s, p))
+            goto fail;
         goto redo;
     case '/':
         /* JSON does not accept comments */
@@ -24895,7 +25336,9 @@ static __exception int emit_push_const(JSParseState *s, JSValue val,
         /* warning: JS_NewAtomStr frees the string value */
         js_dup(val);
         atom = JS_NewAtomStr(s->ctx, JS_VALUE_GET_STRING(val));
-        if (atom != JS_ATOM_NULL && !__JS_AtomIsTaggedInt(atom)) {
+        if (atom == JS_ATOM_NULL)
+            return -1;
+        if (!__JS_AtomIsTaggedInt(atom)) {
             emit_op(s, OP_push_atom_value);
             emit_u32(s, atom);
             return 0;
@@ -33694,6 +34137,8 @@ static __exception int js_parse_source_element(JSParseState *s)
     return 0;
 }
 
+static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd);
+
 /* `filename` may be pure ASCII or UTF-8 encoded */
 static JSFunctionDef *js_new_function_def(JSContext *ctx,
                                           JSFunctionDef *parent,
@@ -33759,6 +34204,10 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     //fd->pc2line_last_line_num = line_num;
     //fd->pc2line_last_pc = 0;
 
+    if (fd->filename == JS_ATOM_NULL) {
+        js_free_function_def(ctx, fd);
+        return NULL;
+    }
     return fd;
 }
 
@@ -41293,6 +41742,11 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
             if (!p)
                 return -1;
             atom = __JS_NewAtom(s->ctx->rt, p, type);
+            if (atom == JS_ATOM_NULL) {
+                /* __JS_NewAtom has no context to throw from: a refusal here must still be an exception */
+                JS_ThrowOutOfMemory(s->ctx);
+                return s->error_state = -1;
+            }
         }
         if (atom == JS_ATOM_NULL)
             return s->error_state = -1;
@@ -42250,6 +42704,7 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
     JSObject *p;
     JSPropertyEnum *props;
     uint32_t len, i;
+    int64_t desc_fuel;
 
     r = JS_UNDEFINED;
     obj = JS_ToObject(ctx, argv[0]);
@@ -42257,6 +42712,7 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
         return JS_EXCEPTION;
 
     p = JS_VALUE_GET_OBJ(obj);
+    desc_fuel = p->class_id == JS_CLASS_PROXY ? JS_POLL_FUEL_DESC_OBJECT_PROXY : JS_POLL_FUEL_DESC_OBJECT;
     if (JS_GetOwnPropertyNamesInternal(ctx, &props, &len, p,
                                JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK))
         goto exception;
@@ -42267,6 +42723,12 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
         JSValue atomValue, desc;
         JSValueConst args[2];
 
+        /* a Proxy's trap call is script and costs about 5k fuel, beside the descriptor it builds */
+        if (i != 0 && (i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * desc_fuel))
+            goto exception;
+        if (unlikely(js_poll_proxy_desc(ctx, p)))
+            goto exception;
         atomValue = JS_AtomToValue(ctx, props[i].atom);
         if (JS_IsException(atomValue))
             goto exception;
@@ -42282,6 +42744,7 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
                 goto exception;
         }
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * desc_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
     js_free_prop_enum(ctx, props, len);
     JS_FreeValue(ctx, obj);
     return r;
@@ -42300,7 +42763,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     JSObject *p;
     JSPropertyEnum *atoms;
     uint32_t len, i, j;
+    int item_units, charge_result = !(kind & JS_NAMES_RESULT_UNCHARGED);
 
+    kind &= ~JS_NAMES_RESULT_UNCHARGED;
+    item_units = kind == JS_ITERATOR_KIND_KEY_AND_VALUE ? JS_POLL_NAMES_ENTRY_UNITS : JS_POLL_NAMES_ITEM_UNITS;
     r = JS_UNDEFINED;
     val = JS_UNDEFINED;
     obj = JS_ToObject(ctx, obj1);
@@ -42316,7 +42782,7 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
         JSAtom atom = atoms[i].atom;
         /* an object, or a proxy's ownKeys, hands back as many names as it likes, made into values here */
         if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
-            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_NAMES_ITEM_UNITS))
+            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * item_units))
             goto exception;
         if (flags & JS_GPN_ENUM_ONLY) {
             int desc_flags, res;
@@ -42324,6 +42790,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
             /* Check if property is still enumerable */
             res = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, atom);
             if (res < 0)
+                goto exception;
+            /* a Proxy's trap call is script and costs about 5k fuel; the other exotics read a flag */
+            if (unlikely(js_poll_proxy_desc(ctx, p)))
                 goto exception;
             if (!res)
                 continue;
@@ -42361,6 +42830,12 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
         if (JS_CreateDataPropertyUint32(ctx, r, j++, val, 0) < 0)
             goto exception;
     }
+    /* the array is freed in one stretch when the caller drops it, so it is charged as it is handed back */
+    if (charge_result)
+        js_interrupt_debit_small(ctx, (int64_t)j * JS_POLL_FUEL_NAMES_RESULT / JS_POLL_FUEL_PER_UNIT);
+    /* an entry's pair is an array of its own, freed with the name and value in it */
+    if (charge_result && kind == JS_ITERATOR_KIND_KEY_AND_VALUE)
+        js_interrupt_debit_small(ctx, (int64_t)j * (JS_POLL_FUEL_NAMES_PAIR - JS_POLL_FUEL_NAMES_RESULT) / JS_POLL_FUEL_PER_UNIT);
     goto done;
 
 exception1:
@@ -42369,7 +42844,12 @@ exception:
     JS_FreeValue(ctx, r);
     r = JS_EXCEPTION;
 done:
-    js_free_prop_enum(ctx, atoms, len);
+    if (JS_IsException(r)) {
+        js_free_prop_enum(ctx, atoms, len);
+    } else if (js_free_prop_enum_poll(ctx, atoms, len)) {
+        JS_FreeValue(ctx, r);
+        r = JS_EXCEPTION;
+    }
     JS_FreeValue(ctx, obj);
     return r;
 }
@@ -42693,11 +43173,13 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
     JSPropertyEnum *props;
     uint32_t len, i;
     int flags, desc_flags, res;
+    int64_t seal_fuel;
 
     if (!JS_IsObject(obj))
         return js_dup(obj);
 
     p = JS_VALUE_GET_OBJ(obj);
+    seal_fuel = p->class_id == JS_CLASS_PROXY ? JS_POLL_FUEL_SEAL_PROP_PROXY : JS_POLL_FUEL_SEAL_PROP;
     if (p->class_id == JS_CLASS_MODULE_NS) {
         return JS_ThrowTypeError(ctx, "cannot %s module namespace",
                                  freeze_flag ? "freeze" : "seal");
@@ -42725,10 +43207,15 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
         int prop_flags;
         JSAtom prop = props[i].atom;
 
+        if (i != 0 && (i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * seal_fuel))
+            goto exception;
         desc_flags = JS_PROP_THROW | JS_PROP_HAS_CONFIGURABLE;
         if (freeze_flag) {
             res = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, p, prop);
             if (res < 0)
+                goto exception;
+            if (unlikely(js_poll_proxy_desc(ctx, p)))
                 goto exception;
             if (res) {
                 if (prop_flags & JS_PROP_WRITABLE)
@@ -42739,6 +43226,7 @@ static JSValue js_object_seal(JSContext *ctx, JSValueConst this_val,
                               JS_UNDEFINED, JS_UNDEFINED, desc_flags) < 0)
             goto exception;
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * seal_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
     js_free_prop_enum(ctx, props, len);
     return js_dup(obj);
 
@@ -42755,11 +43243,13 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
     JSPropertyEnum *props;
     uint32_t len, i;
     int flags, res;
+    int64_t sealed_fuel;
 
     if (!JS_IsObject(obj))
         return JS_TRUE;
 
     p = JS_VALUE_GET_OBJ(obj);
+    sealed_fuel = p->class_id == JS_CLASS_PROXY ? JS_POLL_FUEL_SEALED_PROP_PROXY : JS_POLL_FUEL_SEALED_PROP;
     flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;
     if (JS_GetOwnPropertyNamesInternal(ctx, &props, &len, p, flags))
         return JS_EXCEPTION;
@@ -42768,8 +43258,13 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
         int prop_flags;
         JSAtom prop = props[i].atom;
 
+        if (i != 0 && (i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * sealed_fuel))
+            goto exception;
         res = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, p, prop);
         if (res < 0)
+            goto exception;
+        if (unlikely(js_poll_proxy_desc(ctx, p)))
             goto exception;
         if (res) {
             if ((prop_flags & JS_PROP_CONFIGURABLE)
@@ -42779,6 +43274,7 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
             }
         }
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * sealed_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
     res = JS_IsExtensible(ctx, obj);
     if (res < 0)
         return JS_EXCEPTION;
@@ -44114,12 +44610,60 @@ static JSValue js_array_at(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* Copies the n values of a fast array to dst, a chunk at a time with a poll between chunks: a copy of the length the heap
+   allows is tens of millions of fuel otherwise, and the result's later free as much again. Nonzero means the handler
+   stopped it; dst then holds what was copied and undefined after, so it can be freed as it is. */
+static int js_array_dup_range(JSContext *ctx, const JSValue *src, int64_t n, JSValue *dst)
+{
+    int64_t i;
+
+    for (i = 0; i < n; i++) {
+        if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_COPY_DUP))
+            return -1;
+        dst[i] = js_dup(src[i]);
+    }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(n) * JS_POLL_FUEL_COPY_DUP / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
+    return 0;
+}
+
+/* Charges the result array a copy has just allocated: the call, and the fill and the heap work behind its length. Nonzero means
+   the handler stopped it. */
+static int js_array_copy_begin(JSContext *ctx, int64_t len)
+{
+    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS);
+    return js_poll_work(ctx, len * JS_POLL_FUEL_COPY_ALLOC);
+}
+
+/* The free of the result the caller drops, charged where it happens. */
+static void js_array_copy_end(JSContext *ctx, int64_t len)
+{
+    js_interrupt_debit_small(ctx, len * JS_POLL_FUEL_COPY_FREE / JS_POLL_FUEL_PER_UNIT);
+}
+
+/* The same for the values obj[from..from+n) read by a generic get, which for a hole is a lookup along the prototype chain
+   and for a getter or a proxy is script. Nonzero means an exception is pending. */
+static int js_array_read_range(JSContext *ctx, JSValueConst obj, int64_t from, int64_t n, JSValue *dst)
+{
+    int64_t i;
+
+    for (i = 0; i < n; i++) {
+        if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
+            js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_COPY_READ))
+            return -1;
+        if (-1 == JS_TryGetPropertyInt64(ctx, obj, from + i, &dst[i]))
+            return -1;
+    }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(n) * JS_POLL_FUEL_COPY_READ / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
+    return 0;
+}
+
 static JSValue js_array_with(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
     JSValue arr, obj, ret, *arrp, *pval;
     JSObject *p;
-    int64_t i, len, idx;
+    int64_t len, idx;
     uint32_t count32;
 
     ret = JS_EXCEPTION;
@@ -44143,25 +44687,24 @@ static JSValue js_array_with(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(arr))
         goto exception;
 
+    if (js_array_copy_begin(ctx, len))
+        goto exception;
     p = JS_VALUE_GET_OBJ(arr);
-    i = 0;
     pval = p->u.array.u.values;
     if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
-        for (; i < idx; i++, pval++)
-            *pval = js_dup(arrp[i]);
-        *pval = js_dup(argv[1]);
-        for (i++, pval++; i < len; i++, pval++)
-            *pval = js_dup(arrp[i]);
+        if (js_array_dup_range(ctx, arrp, idx, pval))
+            goto exception;
+        pval[idx] = js_dup(argv[1]);
+        if (js_array_dup_range(ctx, arrp + idx + 1, len - idx - 1, pval + idx + 1))
+            goto exception;
     } else {
-        for (; i < idx; i++, pval++)
-            if (-1 == JS_TryGetPropertyInt64(ctx, obj, i, pval))
-                goto exception;
-        *pval = js_dup(argv[1]);
-        for (i++, pval++; i < len; i++, pval++) {
-            if (-1 == JS_TryGetPropertyInt64(ctx, obj, i, pval))
-                goto exception;
-        }
+        if (js_array_read_range(ctx, obj, 0, idx, pval))
+            goto exception;
+        pval[idx] = js_dup(argv[1]);
+        if (js_array_read_range(ctx, obj, idx + 1, len - idx - 1, pval + idx + 1))
+            goto exception;
     }
+    js_array_copy_end(ctx, len);
 
     ret = arr;
     arr = JS_UNDEFINED;
@@ -45336,9 +45879,9 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
 static JSValue js_array_toSpliced(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv)
 {
-    JSValue arr, obj, ret, *arrp, *pval, *last;
+    JSValue arr, obj, ret, *arrp, *pval;
     JSObject *p;
-    int64_t i, j, len, newlen, start, add, del;
+    int64_t j, len, newlen, start, add, del;
     uint32_t count32;
 
     ret = JS_EXCEPTION;
@@ -45374,32 +45917,32 @@ static JSValue js_array_toSpliced(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(arr))
         goto exception;
 
+    if (js_array_copy_begin(ctx, newlen))
+        goto exception;
     if (newlen <= 0)
         goto done;
 
     p = JS_VALUE_GET_OBJ(arr);
     pval = &p->u.array.u.values[0];
-    last = &p->u.array.u.values[newlen];
 
     if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
-        for (i = 0; i < start; i++, pval++)
-            *pval = js_dup(arrp[i]);
+        if (js_array_dup_range(ctx, arrp, start, pval))
+            goto exception;
+        pval += start;
         for (j = 0; j < add; j++, pval++)
             *pval = js_dup(argv[2 + j]);
-        for (i += del; i < len; i++, pval++)
-            *pval = js_dup(arrp[i]);
+        if (js_array_dup_range(ctx, arrp + start + del, len - start - del, pval))
+            goto exception;
     } else {
-        for (i = 0; i < start; i++, pval++)
-            if (-1 == JS_TryGetPropertyInt64(ctx, obj, i, pval))
-                goto exception;
+        if (js_array_read_range(ctx, obj, 0, start, pval))
+            goto exception;
+        pval += start;
         for (j = 0; j < add; j++, pval++)
             *pval = js_dup(argv[2 + j]);
-        for (i += del; i < len; i++, pval++)
-            if (-1 == JS_TryGetPropertyInt64(ctx, obj, i, pval))
-                goto exception;
+        if (js_array_read_range(ctx, obj, start + del, len - start - del, pval))
+            goto exception;
     }
-
-    assert(pval == last);
+    js_array_copy_end(ctx, newlen);
 
 done:
     ret = arr;
@@ -45796,7 +46339,7 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
 {
     JSValue arr, obj, ret, *arrp, *pval;
     JSObject *p;
-    int64_t i, len;
+    int64_t len;
     uint32_t count32;
 
     if (!JS_IsUndefined(argv[0]))
@@ -45813,18 +46356,17 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(arr))
         goto exception;
 
+    if (js_array_copy_begin(ctx, len))
+        goto exception;
     if (len > 0) {
         p = JS_VALUE_GET_OBJ(arr);
-        i = 0;
         pval = p->u.array.u.values;
         if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
-            for (; i < len; i++, pval++)
-                *pval = js_dup(arrp[i]);
+            if (js_array_dup_range(ctx, arrp, len, pval))
+                goto exception;
         } else {
-            for (; i < len; i++, pval++) {
-                if (-1 == JS_TryGetPropertyInt64(ctx, obj, i, pval))
-                    goto exception;
-            }
+            if (js_array_read_range(ctx, obj, 0, len, pval))
+                goto exception;
         }
     }
 
@@ -45832,6 +46374,7 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(ret))
         goto exception;
     JS_FreeValue(ctx, ret);
+    js_array_copy_end(ctx, len);
 
     ret = arr;
     arr = JS_UNDEFINED;
@@ -47988,13 +48531,26 @@ static JSValue js_string_fromCodePoint(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 
+static inline __attribute__((always_inline)) int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSString *p);
+
+/* Appends v to b as string_buffer_concat_value does. A string is copied in pieces, charged as they go; a rope is charged by its
+   length. Nonzero means the handler stopped it or the copy failed, with the exception pending. */
+static int js_string_raw_append(JSContext *ctx, StringBuffer *b, JSValueConst v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING)
+        return string_buffer_concat_value_poll(ctx, b, JS_VALUE_GET_STRING(v));
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE)
+        js_interrupt_debit_small(ctx, string_rope_get_len(v) >> JS_POLL_BULK_CHARS_SHIFT);
+    return string_buffer_concat_value(b, v);
+}
+
 static JSValue js_string_raw(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
     // raw(temp,...a)
     JSValue cooked, val, raw;
     StringBuffer b_s, *b = &b_s;
-    int64_t i, n;
+    int64_t i, n, work = 0;
 
     string_buffer_init(ctx, b, 0);
     raw = JS_UNDEFINED;
@@ -48006,17 +48562,32 @@ static JSValue js_string_raw(JSContext *ctx, JSValueConst this_val,
         goto exception;
     if (js_get_length64(ctx, &n, raw) < 0)
         goto exception;
+    if (js_poll_work(ctx, (int64_t)argc * JS_POLL_FUEL_RAW_ARG))
+        goto exception;
 
     for (i = 0; i < n; i++) {
         val = JS_ToStringFree(ctx, JS_GetPropertyInt64(ctx, raw, i));
         if (JS_IsException(val))
             goto exception;
-        string_buffer_concat_value_free(b, val);
+        if (js_string_raw_append(ctx, b, val)) {
+            JS_FreeValue(ctx, val);
+            goto exception;
+        }
+        JS_FreeValue(ctx, val);
+        work += JS_POLL_FUEL_RAW_INDEX;
         if (i < n - 1 && i + 1 < argc) {
-            if (string_buffer_concat_value(b, argv[i + 1]))
+            if (js_string_raw_append(ctx, b, argv[i + 1]))
                 goto exception;
+            work += JS_POLL_FUEL_RAW_SUBST;
+        }
+        /* the template's length is not bounded by what it holds: a chunk of indices, then a poll */
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == JS_POLL_GENERIC_CHUNK - 1) {
+            if (js_poll_work(ctx, work))
+                goto exception;
+            work = 0;
         }
     }
+    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the indices since the last poll */
     JS_FreeValue(ctx, cooked);
     JS_FreeValue(ctx, raw);
     return string_buffer_end(b);
@@ -52674,7 +53245,12 @@ static JSONParseRecord *json_parse_record_find(JSONParseRecord *pr, JSAtom key)
     return NULL;
 }
 
-static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
+typedef struct {
+    uint32_t count; /* records freed so far */
+    int stopped;
+} JSONParseRecordFree;
+
+static void json_free_parse_record_walk(JSContext *ctx, JSONParseRecord *pr, JSONParseRecordFree *fs)
 {
     int i;
     if (!pr)
@@ -52682,13 +53258,13 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
     if (JS_IsObject(pr->value)) {
         if (js_is_array(ctx, pr->value)) {
             for(i = 0; i < pr->u.array.count; i++) {
-                json_free_parse_record(ctx, &pr->u.array.elements[i]);
+                json_free_parse_record_walk(ctx, &pr->u.array.elements[i], fs);
             }
             js_free(ctx, pr->u.array.elements);
         } else {
             for(i = 0; i < pr->u.obj.count; i++) {
                 JS_FreeAtom(ctx, pr->u.obj.entries[i].atom);
-                json_free_parse_record(ctx, &pr->u.obj.entries[i].parse_record);
+                json_free_parse_record_walk(ctx, &pr->u.obj.entries[i].parse_record, fs);
             }
             js_free(ctx, pr->u.obj.entries);
             js_free(ctx, pr->u.obj.hash_table);
@@ -52696,6 +53272,18 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
     }
     JS_FreeValue(ctx, pr->value);
     pr->value = JS_UNDEFINED; /* fail safe */
+    if (++fs->count % JS_POLL_GENERIC_CHUNK == 0 && !fs->stopped)
+        fs->stopped = js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_PARSE_RECORD) != 0;
+}
+
+/* Frees the records, polling after every chunk of them: the walk builds one per value. It always frees all of them;
+   nonzero means the handler stopped it and the rest was freed without a poll. 'pr' can be NULL. */
+static int json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
+{
+    JSONParseRecordFree fs = { 0, 0 };
+    json_free_parse_record_walk(ctx, pr, &fs);
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(fs.count) * JS_POLL_FUEL_PARSE_RECORD / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
+    return fs.stopped;
 }
 
 /* 'pr' can be NULL */
@@ -52903,8 +53491,9 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
         if (s->token.val == TOK_EOF) {
             js_parse_error(s, "Unexpected end of JSON input");
         } else {
+            /* the message holds 255 characters, so a longer token is not measured to its end */
             js_parse_error(s, "unexpected token: '%.*s'",
-                           (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
+                           s->buf_ptr - s->token.ptr > 256 ? 256 : (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
         }
         goto fail;
     }
@@ -52964,6 +53553,9 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
     if (js_check_stack_overflow(ctx->rt, 0)) {
         return JS_ThrowStackOverflow(ctx);
     }
+    /* each value costs the same wherever it sits in the walk, and nothing is held yet */
+    if (js_poll_work(ctx, JS_POLL_FUEL_REVIVE))
+        return JS_EXCEPTION;
 
     val = JS_GetProperty(ctx, holder, name);
     if (JS_IsException(val))
@@ -53055,30 +53647,115 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
     return JS_EXCEPTION;
 }
 
+/* JS_ToCStringLen of the text, with a poll after every chunk of characters: the conversion is linear in the text
+   (about 16 fuel a character to count the non-ASCII ones, 48 more to copy, 57 for a 16-bit one). It frees what it
+   made when the handler stops it; the caller releases the result with JS_FreeCString. */
+static no_inline const char *js_json_text_to_utf8(JSContext *ctx, size_t *plen, JSValueConst val1)
+{
+    JSValue val;
+    JSString *str, *str_new;
+    int pos, start, end, len, c, c1;
+    uint8_t *q;
+
+    *plen = 0;
+    val = js_force_tostring(ctx, val1);
+    if (JS_IsException(val))
+        return NULL;
+    str = JS_VALUE_GET_STRING(val);
+    len = str->len;
+    if (!str->is_wide_char) {
+        const uint8_t *src = str8(str);
+        int count = 0;
+
+        for (pos = 0; pos < len; pos = end) {
+            end = len - pos > JS_POLL_TEXT_CHUNK ? pos + JS_POLL_TEXT_CHUNK : len;
+            start = pos;
+            for (; pos < end; pos++)
+                count += src[pos] >> 7;
+            if (js_poll_work(ctx, (int64_t)(end - start) * JS_POLL_FUEL_TEXT_SCAN))
+                goto fail_val;
+        }
+        if (count == 0 && str->kind == JS_STRING_KIND_NORMAL) {
+            *plen = len;
+            return (const char *)src;
+        }
+        str_new = js_alloc_string(ctx, len + count, 0);
+        if (!str_new)
+            goto fail_val;
+        q = str8(str_new);
+        for (pos = 0; pos < len; pos = end) {
+            end = len - pos > JS_POLL_TEXT_CHUNK ? pos + JS_POLL_TEXT_CHUNK : len;
+            start = pos;
+            for (; pos < end; pos++) {
+                c = src[pos];
+                if (c < 0x80) {
+                    *q++ = c;
+                } else {
+                    *q++ = (c >> 6) | 0xc0;
+                    *q++ = (c & 0x3f) | 0x80;
+                }
+            }
+            if (js_poll_work(ctx, (int64_t)(end - start) * JS_POLL_FUEL_TEXT_COPY))
+                goto fail_new;
+        }
+    } else {
+        const uint16_t *src = str16(str);
+
+        str_new = js_alloc_string(ctx, len * 3, 0);
+        if (!str_new)
+            goto fail_val;
+        q = str8(str_new);
+        pos = 0;
+        while (pos < len) {
+            end = len - pos > JS_POLL_TEXT_CHUNK ? pos + JS_POLL_TEXT_CHUNK : len;
+            start = pos;
+            while (pos < end) {
+                c = src[pos++];
+                if (c < 0x80) {
+                    *q++ = c;
+                } else {
+                    if (is_hi_surrogate(c) && pos < len) {
+                        c1 = src[pos];
+                        if (is_lo_surrogate(c1)) {
+                            pos++;
+                            c = from_surrogate(c, c1);
+                        }
+                    }
+                    q += utf8_encode(q, c);
+                }
+            }
+            if (js_poll_work(ctx, (int64_t)(pos - start) * JS_POLL_FUEL_TEXT_WIDE))
+                goto fail_new;
+        }
+    }
+    *q = '\0';
+    str_new->len = q - str8(str_new);
+    JS_FreeValue(ctx, val);
+    *plen = str_new->len;
+    return (const char *)str8(str_new);
+ fail_new:
+    JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, str_new));
+ fail_val:
+    JS_FreeValue(ctx, val);
+    return NULL;
+}
+
 static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
     JSValue obj;
     const char *str;
     size_t len;
-    int64_t text_len = 0;
 
-    /* The UTF-8 conversion below is linear in the text and polls nothing: a long
-       text is charged before it (its length is known without converting, for a
-       rope too) and after it, so the conversion lies between two clock reads. */
-    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING)
-        text_len = JS_VALUE_GET_STRING(argv[0])->len;
-    else if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING_ROPE)
-        text_len = JS_VALUE_GET_STRING_ROPE(argv[0])->len;
-    if (text_len >= JS_POLL_CONVERT_MIN_UNITS * JS_POLL_CHARS_PER_UNIT &&
-        js_poll_interrupts_n(ctx, text_len / JS_POLL_CHARS_PER_UNIT))
+    /* A rope is flattened before the conversion below, and that flatten is charged after it has run: a long one is charged
+       first (its length is known without flattening), so the flatten starts just after a clock read. */
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING_ROPE &&
+        JS_VALUE_GET_STRING_ROPE(argv[0])->len >= JS_POLL_ROPE_TEXT_UNITS * JS_POLL_CHARS_PER_UNIT &&
+        js_poll_interrupts_n(ctx, JS_VALUE_GET_STRING_ROPE(argv[0])->len / JS_POLL_CHARS_PER_UNIT))
         return JS_EXCEPTION;
-    str = JS_ToCStringLen(ctx, &len, argv[0]);
+    str = js_json_text_to_utf8(ctx, &len, argv[0]);
     if (!str)
         return JS_EXCEPTION;
-    if (len >= JS_POLL_CONVERT_MIN_UNITS * JS_POLL_CHARS_PER_UNIT &&
-        js_poll_interrupts_n(ctx, len / JS_POLL_CHARS_PER_UNIT))
-        goto fail;
     if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
         JSONParseRecord pr_s, *pr = &pr_s, *pr1;
         JSValue root;
@@ -53109,7 +53786,10 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
 
         obj = internalize_json_property(ctx, root, JS_ATOM_empty_string,
                                         reviver, str, pr);
-        json_free_parse_record(ctx, pr);
+        if (json_free_parse_record(ctx, pr) && !JS_IsException(obj)) {
+            JS_FreeValue(ctx, obj);
+            obj = JS_EXCEPTION;
+        }
         JS_FreeValue(ctx, root);
     } else {
         obj = JS_ParseJSON_internal(ctx, str, len, "<input>", NULL);
@@ -53252,6 +53932,41 @@ exception:
     return JS_EXCEPTION;
 }
 
+/* Releases the leading names of the array js_object_keys made for JSON.stringify that are strings of their own. Integer-index names
+   come first in it, and each is a string made for the array, freed whole at about three times what a name shared with the atom
+   table costs, so they are freed a chunk at a time with a poll between chunks: freeing the array in one stretch is as long as
+   the array. The rest, shared names that cost a decrement each, is charged together and freed with the array. The array is held
+   only by the caller. 0, or -1 if the handler stopped the script; what is left is freed with the array. */
+static no_inline int js_json_free_keys_poll(JSContext *ctx, JSValueConst tab)
+{
+    JSObject *p;
+    JSValue v;
+    uint32_t i, n;
+    int64_t work = 0;
+
+    if (JS_VALUE_GET_TAG(tab) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(tab);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array)
+        return 0;
+    n = p->u.array.count;
+    for (i = 0; i < n; i++) {
+        v = p->u.array.u.values[i];
+        if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING || JS_REF_COUNT(JS_VALUE_GET_STRING(v)) != 1)
+            break;
+        p->u.array.u.values[i] = JS_UNDEFINED;
+        JS_FreeValue(ctx, v);
+        work += JS_POLL_FUEL_NAMES_STRING;
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == JS_POLL_GENERIC_CHUNK - 1) {
+            if (js_poll_work(ctx, work))
+                return -1;
+            work = 0;
+        }
+    }
+    js_interrupt_debit_small(ctx, (work + (int64_t)(n - i) * JS_POLL_FUEL_NAMES_RESULT) / JS_POLL_FUEL_PER_UNIT);
+    return 0;
+}
+
 static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                           JSValueConst holder, JSValue val,
                           JSValueConst indent)
@@ -53362,7 +54077,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 tab = js_dup(jsc->property_list);
             else
                 tab = js_object_keys(ctx, JS_UNDEFINED, 1, vc(&val),
-                                     JS_ITERATOR_KIND_KEY);
+                                     JS_ITERATOR_KIND_KEY | JS_NAMES_RESULT_UNCHARGED);
             if (JS_IsException(tab))
                 goto exception;
             if (js_get_length64(ctx, &len, tab))
@@ -53408,6 +54123,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 string_buffer_concat_value(jsc->b, indent);
             }
             string_buffer_putc8(jsc->b, '}');
+            /* the key array js_object_keys made is released here with polls; the replacer's list is the caller's */
+            if (JS_IsUndefined(jsc->property_list) && js_json_free_keys_poll(ctx, tab))
+                goto exception;
         }
         if (check_exception_free(ctx, js_array_pop(ctx, jsc->stack, 0, NULL, 0)))
             goto exception;
@@ -62385,6 +63103,57 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
     return ret;
 }
 
+/* The fuel a value costs to convert beyond a number's: a string is parsed and an object goes through its primitive value. */
+static inline int64_t js_typed_elem_fuel(JSValueConst val)
+{
+    int tag = JS_VALUE_GET_TAG(val);
+
+    if (tag == JS_TAG_OBJECT)
+        return JS_POLL_FUEL_TYPED_OBJECT;
+    if (tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE)
+        return JS_POLL_FUEL_TYPED_STRING + (int64_t)string_rope_get_len(val) * JS_POLL_FUEL_TYPED_CHAR;
+    return 0;
+}
+
+/* Frees the array an iterable was collected into, a chunk at a time with a poll between chunks: the free of a million
+   elements is one stretch of tens of millions of fuel. Always frees `arr`; nonzero means the handler stopped it and the
+   rest was freed without a poll. An array another reference holds, such as a source the caller passed, is only released. */
+static int js_free_collected_array(JSContext *ctx, JSValue arr)
+{
+    JSObject *p;
+    JSValue *values;
+    uint32_t n;
+    int64_t work = 0;
+    int ret = 0;
+
+    if (JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT) {
+        p = JS_VALUE_GET_OBJ(arr);
+        if (p->class_id == JS_CLASS_ARRAY && p->fast_array && JS_REF_COUNT(p) == 1) {
+            values = p->u.array.u.values;
+            n = p->u.array.count;
+            while (n > 0 && !ret) {
+                uint32_t lo = n > JS_POLL_GENERIC_CHUNK ? n - JS_POLL_GENERIC_CHUNK : 0;
+                while (n > lo) {
+                    JSValue v = values[--n];
+                    values[n] = JS_UNDEFINED;
+                    work += JS_VALUE_HAS_REF_COUNT(v) ? JS_POLL_FUEL_FREE_REF : JS_POLL_FUEL_FREE;
+                    JS_FreeValue(ctx, v);
+                }
+                /* the array stays valid between chunks, as set_array_length leaves it */
+                p->u.array.count = n;
+                p->prop[0].u.value = js_uint32(n);
+                if (n > 0) {
+                    ret = js_poll_work(ctx, work);
+                    work = 0;
+                }
+            }
+            js_interrupt_debit_small(ctx, work / JS_POLL_FUEL_PER_UNIT); /* the chunk since the last poll */
+        }
+    }
+    JS_FreeValue(ctx, arr);
+    return ret;
+}
+
 static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
 {
@@ -62393,8 +63162,8 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
     JSValueConst args[2];
     JSValue stack[2];
     JSValue iter, arr, r, v, v2;
-    int64_t k, len;
-    int done, mapping;
+    int64_t k, len, work = 0;
+    int done, mapping, stopped;
 
     mapping = false;
     mapfn = JS_UNDEFINED;
@@ -62441,6 +63210,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
                 goto exception_close;
             if (done)
                 break;
+            js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS); /* the define and the later free, beside the step's */
             if (JS_DefinePropertyValueInt64(ctx, arr, k, v, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                 goto exception_close;
         }
@@ -62469,9 +63239,23 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
             if (JS_IsException(v))
                 goto exception;
         }
+        /* an array-like is as long as its length says, and the conversion of each element is charged before it is made */
+        work += JS_POLL_FUEL_TYPED_READ + js_typed_elem_fuel(v);
+        if (work >= JS_POLL_TYPED_WORK) {
+            if (js_poll_work(ctx, work)) {
+                JS_FreeValue(ctx, v);
+                goto exception;
+            }
+            work = 0;
+        }
         if (JS_SetPropertyInt64(ctx, r, k, v) < 0)
             goto exception;
     }
+    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the elements since the last poll */
+    stopped = js_free_collected_array(ctx, arr);
+    arr = JS_UNDEFINED;
+    if (stopped)
+        goto exception;
     goto done;
 
  exception_close:
@@ -62481,7 +63265,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
     JS_FreeValue(ctx, r);
     r = JS_EXCEPTION;
  done:
-    JS_FreeValue(ctx, arr);
+    js_free_collected_array(ctx, arr); /* a throw leaves the collected array to be freed too */
     JS_FreeValue(ctx, stack[0]);
     JS_FreeValue(ctx, stack[1]);
     return r;
@@ -62492,6 +63276,7 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
 {
     JSValue v, obj;
     int i;
+    int64_t work = 0;
 
     v = js_int32(argc);
     obj = js_typed_array_create(ctx, this_val, 1, vc(&v), true);
@@ -62499,11 +63284,21 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
         return obj;
 
     for(i = 0; i < argc; i++) {
+        /* up to 65,535 arguments through apply or a spread */
+        work += JS_POLL_FUEL_TYPED_STORE + js_typed_elem_fuel(argv[i]);
+        if (work >= JS_POLL_TYPED_WORK) {
+            if (js_poll_work(ctx, work)) {
+                JS_FreeValue(ctx, obj);
+                return JS_EXCEPTION;
+            }
+            work = 0;
+        }
         if (JS_SetPropertyUint32(ctx, obj, i, js_dup(argv[i])) < 0) {
             JS_FreeValue(ctx, obj);
             return JS_EXCEPTION;
         }
     }
+    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the elements since the last poll */
     return obj;
 }
 
@@ -63003,6 +63798,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
     JSObject *p;
     int i, len, oldlen, newlen;
     int c;
+    int64_t work = 0, per;
 
     p = get_typed_array(ctx, this_val);
     if (!p)
@@ -63010,6 +63806,15 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
     if (typed_array_is_oob(p))
         return JS_ThrowTypeErrorArrayBufferOOB(ctx);
     len = oldlen = newlen = p->u.array.count;
+    /* what an element costs to read, convert and append, by its type */
+    if (p->class_id >= JS_CLASS_FLOAT16_ARRAY && p->class_id <= JS_CLASS_FLOAT64_ARRAY)
+        per = JS_POLL_FUEL_JOIN_FLOAT;
+    else if (p->class_id == JS_CLASS_BIG_INT64_ARRAY || p->class_id == JS_CLASS_BIG_UINT64_ARRAY)
+        per = JS_POLL_FUEL_JOIN_BIGINT;
+    else
+        per = JS_POLL_FUEL_JOIN_INT;
+    if (toLocaleString)
+        per += JS_POLL_FUEL_JOIN_LOCALE;
 
     c = ',';    /* default separator */
     if (!toLocaleString && argc > 0 && !JS_IsUndefined(argv[0])) {
@@ -63034,7 +63839,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
                 if (string_buffer_putc8(b, c))
                     goto fail;
             } else {
-                if (string_buffer_concat(b, s, 0, s->len))
+                if (string_buffer_concat_poll(ctx, b, s, s->len))
                     goto fail;
             }
         }
@@ -63046,22 +63851,41 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
             if (toLocaleString) {
                 el = JS_ToLocaleStringFree(ctx, el);
             }
-            if (string_buffer_concat_value_free(b, el))
+            /* a localized string is as long as its override makes it */
+            if (js_string_raw_append(ctx, b, el)) {
+                JS_FreeValue(ctx, el);
                 goto fail;
+            }
+            JS_FreeValue(ctx, el);
+        }
+        /* a chunk of elements, then a poll: the length is as large as the buffer; a long separator or element string is
+           charged as it is copied */
+        work += per;
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == JS_POLL_GENERIC_CHUNK - 1) {
+            if (js_poll_work(ctx, work))
+                goto fail;
+            work = 0;
         }
     }
 
     // add extra separators in case RAB was resized by evil .valueOf method
     i = max_int(1, newlen);
     for(/*empty*/; i < oldlen; i++) {
+        work += JS_POLL_FUEL_JOIN_SEP;
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == JS_POLL_GENERIC_CHUNK - 1) {
+            if (js_poll_work(ctx, work))
+                goto fail;
+            work = 0;
+        }
         if (c >= 0) {
             if (string_buffer_putc8(b, c))
                 goto fail;
         } else {
-            if (string_buffer_concat(b, s, 0, s->len))
+            if (string_buffer_concat_poll(ctx, b, s, s->len))
                 goto fail;
         }
     }
+    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, whose result is allocated, and the elements since the last poll */
 
     JS_FreeValue(ctx, sep);
     return string_buffer_end(b);
@@ -63223,6 +64047,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
     arr = js_typed_array___speciesCreate(ctx, JS_UNDEFINED, 2, args, true);
     if (JS_IsException(arr))
         goto exception;
+    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS); /* the call, whose result is allocated */
 
     if (count > 0) {
         if (validate_typed_array(ctx, this_val)
@@ -63271,7 +64096,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
                                         JS_PROP_THROW) < 0)
                     goto exception;
             }
-            js_interrupt_debit(ctx, JS_POLL_CALL_UNITS + JS_POLL_TAIL(count) * JS_POLL_PROP_OP_UNITS);
+            js_interrupt_debit(ctx, JS_POLL_TAIL(count) * JS_POLL_PROP_OP_UNITS);
         }
     }
     return arr;
@@ -63782,7 +64607,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
             goto fail;
         if (done)
             break;
-        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
+        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS); /* the conversion is charged where the typed array is filled */
         if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
             goto fail;
         k++;
@@ -63794,7 +64619,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
  fail:
     JS_FreeValue(ctx, next_method);
     JS_FreeValue(ctx, iter);
-    JS_FreeValue(ctx, arr);
+    js_free_collected_array(ctx, arr);
     return JS_EXCEPTION;
 }
 
@@ -63806,7 +64631,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
     JSValue iter, ret, arr = JS_UNDEFINED, val, buffer;
     uint32_t i;
     int size_log2;
-    int64_t len;
+    int64_t len, work = 0;
 
     size_log2 = typed_array_size_log2(classid);
     ret = js_create_from_ctor(ctx, new_target, classid);
@@ -63841,13 +64666,27 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
         val = JS_GetPropertyUint32(ctx, arr, i);
         if (JS_IsException(val))
             goto fail;
+        /* the source is an array-like of any length, or the array an iterable was collected into; the conversion of
+           each element is charged before it is made */
+        work += JS_POLL_FUEL_TYPED_READ + js_typed_elem_fuel(val);
+        if (work >= JS_POLL_TYPED_WORK) {
+            if (js_poll_work(ctx, work)) {
+                JS_FreeValue(ctx, val);
+                goto fail;
+            }
+            work = 0;
+        }
         if (JS_SetPropertyUint32(ctx, ret, i, val) < 0)
             goto fail;
     }
-    JS_FreeValue(ctx, arr);
+    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the elements since the last poll */
+    if (js_free_collected_array(ctx, arr)) {
+        arr = JS_UNDEFINED;
+        goto fail;
+    }
     return ret;
  fail:
-    JS_FreeValue(ctx, arr);
+    js_free_collected_array(ctx, arr); /* a borrowed source is only released */
     JS_FreeValue(ctx, ret);
     return JS_EXCEPTION;
 }
@@ -63863,6 +64702,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
     uint32_t i;
     int size_log2;
     JSArrayBuffer *src_abuf, *abuf;
+    int64_t work = 0;
 
     obj = js_create_from_ctor(ctx, new_target, classid);
     if (JS_IsException(obj))
@@ -63909,12 +64749,19 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
     } else {
         for(i = 0; i < len; i++) {
             JSValue val;
+            work += JS_POLL_FUEL_TYPED_STORE;
+            if (work >= JS_POLL_TYPED_WORK) {
+                if (js_poll_work(ctx, work))
+                    goto fail;
+                work = 0;
+            }
             val = JS_GetPropertyUint32(ctx, src_obj, i);
             if (JS_IsException(val))
                 goto fail;
             if (JS_SetPropertyUint32(ctx, obj, i, val) < 0)
                 goto fail;
         }
+        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the elements since the last poll */
     }
     return obj;
  fail:

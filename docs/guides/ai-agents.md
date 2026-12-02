@@ -69,6 +69,8 @@ The `subject` is the pairwise identifier a verb reads by default (opaque; the re
 
 For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
 
+Give an agent a delegated token, not the user's own. An agent holding the user's own bearer has the user's whole authority. A delegated token acts as the user within a grant the user made and can revoke ([Add authentication](authentication.md#revoking-access)), and the facet admits one while delegation is on (discovery lists `mcp-delegated-tokens`). Each tool then has the outcome of the equivalent HTTP request made with that token. Under a read-only grant `invoke_verb` runs functions but refuses an action with a tool error whose problem is `403` `delegation-bound`; once the user deletes the grant, the next call is a tool error `unauthorized`. `list_verbs` still lists the actions the grant refuses, and a read-only grant limits changes only, so the agent can read whatever the user can, including text other principals wrote. A path-scoped sub-token is refused at `/mcp`.
+
 ## 2. Use the restact mcp bridge
 
 `restact mcp` is a subcommand of the `restact` client that translates between MCP and a restactd server. It works against any REST:ACT server, because it builds its tools from the discovery document. It gives the agent more than the built-in endpoint:

@@ -12,7 +12,7 @@ advertises.
   "service": {
     "version": "0.1.0",
     "consistency": "conditional | atomic-invocation",
-    "objectBinding": "implicit | auto-create | strict",
+    "objectBinding": "implicit | strict",
     "accessorDispatch": true,
     "lifecycleHooks": true,
     "openapi": "/openapi.json",
@@ -39,7 +39,7 @@ owner-only, `403` for others).
 | Field | Acting on it |
 |---|---|
 | `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together; `conditional` = per-key last-writer-wins |
-| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns — `PUT /v1/<obj>` first, then deploy, else `409`. `auto-create`: deploy creates the object. `implicit`: independent planes |
+| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /v1/<obj>` first, then deploy, else `409`. `implicit`: independent planes |
 | `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
 | `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |
 | `acceptedSourceLanguages` | the ONLY upload `Content-Type`s that won't `415`. No `text/javascript` here = no JS tier on this host |
@@ -62,7 +62,7 @@ owner-only, `403` for others).
 | `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
 | `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |
-| `object-binding` | a coupled verb↔object mode (`auto-create`/`strict`) is in effect (see `objectBinding`) |
+| `object-binding` | the coupled verb↔object mode (`strict`) is in effect (see `objectBinding`) |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
@@ -82,6 +82,7 @@ owner-only, `403` for others).
 | `delegated-tokens` | grants API `/v1/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /v1/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens) |
 | `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /v1/tokens/grants/redeem` |
 | `identity-actor` | `identity.actor()` returns `delegated` under a delegation (the actor id on a disclosing host) |
+| `mcp-delegated-tokens` | the `/mcp` facet admits a delegated token, each tool bounded as the equivalent HTTP request (a read-only grant refuses an action there); with `mcp-facet` and `delegated-tokens`; a path-scoped sub-token stays refused |
 | `identity-subject-kind` / `identity-real` | `identity.subject-kind()` (always advertised); `identity-real` only when the operator discloses real subjects (`RESTACT_IDENTITY_DISCLOSE_REAL`), else verbs read pairwise ids (ADR-0173) |
 | `object-set-subject` | verbs store the caller's real subject in a property with `set-subject`/`set-subject-at` |
 | `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |

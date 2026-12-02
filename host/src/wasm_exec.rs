@@ -91,7 +91,6 @@ pub use types::*;
 pub(crate) use data::WritePrecondition;
 pub(crate) use data::BlobReadError;
 pub(crate) use data::MALFORMED_PRECONDITION;
-pub(crate) use data::capture_store_fault;
 use data::store_fault;
 pub(crate) use data::store_fault_def_key;
 

@@ -7,9 +7,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+#[path = "support/bound_port.rs"]
+mod bound_port;
 
 const SECRET: &str = "dumpable-1517-secret-padding-to-32-bytes!";
 
@@ -26,27 +31,24 @@ impl Drop for Host {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-fn spawn(env: &[(&str, &str)]) -> (Child, u16, std::path::PathBuf, tempfile::TempDir) {
+fn spawn(env: &[(&str, &str)]) -> (Child, std::path::PathBuf, tempfile::TempDir) {
     spawn_with(env, true)
 }
 
 /// `secret` false leaves the host unauthenticated, so a test can deploy a verb without minting a token.
-fn spawn_with(env: &[(&str, &str)], secret: bool) -> (Child, u16, std::path::PathBuf, tempfile::TempDir) {
-    let port = free_port();
+/// Binds `:0`; a host that gets as far as binding reports the port the OS chose on its boot line, so no
+/// port is reserved here and handed over after a window in which a parallel test could take it.
+fn spawn_with(env: &[(&str, &str)], secret: bool) -> (Child, std::path::PathBuf, tempfile::TempDir) {
     let td = tempfile::tempdir().unwrap();
     let dir = td.path().to_path_buf();
     let log = dir.join("host.log");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", dir.join("data"))
         .env("RESTACT_COMPILE_CACHE_DIR", dir.join("cc"))
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(std::fs::File::create(&log).unwrap());
     if secret {
         cmd.env("RESTACT_JWT_SECRET", SECRET);
@@ -54,7 +56,7 @@ fn spawn_with(env: &[(&str, &str)], secret: bool) -> (Child, u16, std::path::Pat
     for (k, v) in env {
         cmd.env(k, v);
     }
-    (cmd.spawn().expect("spawn restactd"), port, log, td)
+    (cmd.spawn().expect("spawn restactd"), log, td)
 }
 
 fn healthz(port: u16) -> bool {
@@ -74,8 +76,11 @@ fn start(env: &[(&str, &str)]) -> (Host, std::path::PathBuf) {
 }
 
 fn start_with(env: &[(&str, &str)], secret: bool) -> (Host, std::path::PathBuf) {
-    let (child, port, log, dir) = spawn_with(env, secret);
-    let mut h = Host { child, port, _dir: dir };
+    let (child, log, dir) = spawn_with(env, secret);
+    let mut h = Host { child, port: 0, _dir: dir };
+    let (stdout, _reader) = bound_port::spawn_reader(h.child.stdout.take().unwrap());
+    let port = bound_port::wait_for_bound_port_logged(&mut h.child, &stdout, &log, Duration::from_secs(60));
+    h.port = port;
     let end = Instant::now() + Duration::from_secs(60);
     while Instant::now() < end {
         if let Some(st) = h.child.try_wait().unwrap() {
@@ -130,8 +135,9 @@ fn dumpable_opt_out_keeps_the_parent_dumpable_and_warns() {
 
 /// Wait for a host that must refuse to start; the guard kills it if it does not.
 fn expect_refusal(env: &[(&str, &str)], what: &str) -> String {
-    let (child, port, log, dir) = spawn(env);
-    let mut h = Host { child, port, _dir: dir };
+    let (child, log, dir) = spawn(env);
+    // It never binds, so there is no port.
+    let mut h = Host { child, port: 0, _dir: dir };
     let end = Instant::now() + Duration::from_secs(10);
     let st = loop {
         if let Some(st) = h.child.try_wait().unwrap() {

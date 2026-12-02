@@ -141,7 +141,8 @@ host import, so no runner code changes.
 ### D6 — The `/mcp` facet
 
 `list_verbs` takes the principal `call_tool_impl` has already authenticated and uses the same
-filter; sub-tokens and delegated tokens are refused before it, as today. `tools/list` stays fixed and
+filter; sub-tokens are refused before it, as today, and a delegated token gets the subject's view, as in discovery
+([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D4). `tools/list` stays fixed and
 identical for every caller (ADR-0093 D4). The tool description becomes: "Lists the verbs you may read
 or invoke: each one's route, kind (function/action) and descriptor, as GET /.well-known/restact
 returns them to you, as data." `invoke_verb` keeps unfiltered kind resolution, so a hidden verb gets

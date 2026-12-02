@@ -49,6 +49,8 @@ mod heap_cap_tests;
 #[cfg(test)]
 mod heap_code_tests;
 #[cfg(test)]
+mod oom_shape_tests;
+#[cfg(test)]
 mod stack_overflow_tests;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
@@ -221,8 +223,11 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     let mut after_trip: u32 = 0;
     let mut after_overflow: u32 = 0;
     rt.set_interrupt_handler(Some(Box::new(move || {
+        // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
+        // script by trapping in the import (ADR-0182, the clock-trap contract).
+        core::hint::black_box(std::time::Instant::now());
         // After an overflow the engine polls at every call and backward branch, and this stops the script
-        // first, before a tick is counted: the overflow is not a trip, so a swallow on a host with a small
+        // before a tick is counted: the overflow is not a trip, so a swallow on a host with a small
         // cap still ends `memory-limit` (`run_mode`). The calls count toward the backstop, with its own allowance.
         if stack_overflowed_in_engine() {
             after_overflow += 1;
@@ -232,11 +237,6 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
             return true;
         }
         ticks = ticks.saturating_add(1);
-        // Read the monotonic clock and discard it, so a host with no fuel or epochs can end a
-        // runaway script by trapping in its clock import at its deadline. On the costliest simple
-        // loop measured the handler runs about every 7.8M fuel (under a millisecond), and the read
-        // costs well under 1%.
-        core::hint::black_box(std::time::Instant::now());
         if ticks > max_ticks {
             flag.set(true);
         }
@@ -2592,6 +2592,65 @@ mod builtin_abort_tests {
         sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); Array(4096).fill(s).sort()";
     }
 
+    // The TypedArray constructors from an array-like and from another element type, and TypedArray.from, each element read
+    // and converted in one native loop. The sources are as large as the 24 MiB heap allows.
+    abort_cases! {
+        typedarray_new_from_arraylike_holes => "new Uint8Array({ length: 1 << 22 })";
+        typedarray_new_from_arraylike_wide_elements => "new Float64Array({ length: 1 << 20 })";
+        typedarray_new_from_typedarray_u8_to_f64 => "var u = new Uint8Array(1 << 20); new Float64Array(u)";
+        typedarray_new_from_typedarray_u8_to_u16 => "var u = new Uint8Array(1 << 21); new Uint16Array(u)";
+        typedarray_new_from_typedarray_f64_to_i32 => "var f = new Float64Array(1 << 19); new Int32Array(f)";
+        typedarray_new_from_typedarray_bigint_to_biguint => "var b = new BigInt64Array(1 << 19); new BigUint64Array(b)";
+        typedarray_from_arraylike => "Uint8Array.from({ length: 1 << 21 })";
+        typedarray_from_typedarray => "var u = new Uint8Array(1 << 20); Uint8Array.from(u)";
+        // The 31 and 33 element cases are the debit of the elements after the last poll, which the loop around them would not
+        // otherwise reach.
+        typedarray_new_from_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { new Uint8Array(o); }";
+        typedarray_new_from_33_element_arraylike_in_a_loop => "var o = { length: 33 }; for (var j = 0; j < 3000; j++) { new Uint8Array(o); }";
+        typedarray_new_from_31_element_typedarray_in_a_loop => "var u = new Uint8Array(31); for (var j = 0; j < 3000; j++) { new Float64Array(u); }";
+        typedarray_from_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Uint8Array.from(o); }";
+    }
+
+    // An Array with its iterator removed is read as an array-like; the dense one is built by `dense!`, under `DENSE_CAP`.
+    dense_abort_cases! {
+        typedarray_new_from_dense_array_without_iterator => concat!("var a = ", dense!("19"), "; a[Symbol.iterator] = undefined; new Uint8Array(a)");
+        typedarray_from_dense_array => concat!("var a = ", dense!("19"), "; Uint8Array.from(a)");
+    }
+
+    // Array with, toSpliced and toSorted copy their source an index at a time, String.raw appends a template string per index,
+    // TypedArray join reads and converts each element: one native loop each, over a source as large as the heap allows.
+    abort_cases! {
+        array_with_arraylike => "Array.prototype.with.call({ length: 1 << 20 }, 0, 1)";
+        array_to_spliced_arraylike => "Array.prototype.toSpliced.call({ length: 1 << 20 }, 0, 0, 1)";
+        array_to_sorted_arraylike => "Array.prototype.toSorted.call({ length: 1 << 20 })";
+        array_with_holey_array => "new Array(1 << 20).with(0, 1)";
+        array_to_spliced_holey_array => "new Array(1 << 20).toSpliced(0, 0, 1)";
+        array_to_sorted_holey_array => "new Array(1 << 20).toSorted()";
+        string_raw_arraylike => "String.raw({ raw: { length: 1 << 20 } })";
+        string_raw_with_substitutions => "String.raw.apply(null, [{ raw: { length: 60000 } }].concat(new Array(59999).fill('s')))";
+        typedarray_join => "new Uint8Array(1 << 21).join()";
+        typedarray_join_with_separator => "new Uint8Array(1 << 20).join(', ')";
+        typedarray_join_wide_elements => "new Float64Array(1 << 19).join()";
+        typedarray_to_locale_string => "new Uint8Array(1 << 18).toLocaleString()";
+        typedarray_slice_species_of_another_type => "var u = new Uint8Array(1 << 20); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; u.slice()";
+        // The 31 and 33 element cases are the debit of the indices after the last poll, which the loop around them would not
+        // otherwise reach.
+        array_with_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.with.call(o, 0, 1); }";
+        array_with_33_element_arraylike_in_a_loop => "var o = { length: 33 }; for (var j = 0; j < 3000; j++) { Array.prototype.with.call(o, 0, 1); }";
+        array_to_spliced_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.toSpliced.call(o, 0, 0, 1); }";
+        array_to_sorted_31_element_arraylike_in_a_loop => "var o = { length: 31 }; for (var j = 0; j < 3000; j++) { Array.prototype.toSorted.call(o); }";
+        string_raw_31_element_arraylike_in_a_loop => "var t = { raw: { length: 31 } }; for (var j = 0; j < 3000; j++) { String.raw(t); }";
+        typedarray_join_31_elements_in_a_loop => "var u = new Uint8Array(31); for (var j = 0; j < 3000; j++) { u.join(); }";
+    }
+
+    // A dense array, built by dense! under DENSE_CAP: the copy of 2**19 elements.
+    dense_abort_cases! {
+        array_with_dense_array => concat!("var a = ", dense!("19"), "; a.with(0, 1)");
+        array_to_spliced_dense_array => concat!("var a = ", dense!("19"), "; a.toSpliced(0, 0, 1)");
+        array_to_sorted_dense_array => concat!("var a = ", dense!("19"), "; a.toSorted()");
+        string_raw_dense_array => concat!("var a = ", dense!("19"), "; String.raw({ raw: a })");
+    }
+
     // The sweep's sites. Setup is by doubling and by builtins that a 3-tick cap does not trip in (see
     // `the_sweep_victims_finish_under_the_cap`): a cell that ended in its own setup would pass without reaching its builtin.
     abort_cases! {
@@ -2908,6 +2967,325 @@ mod builtin_abort_tests {
         }
     }
 
+    /// A construction cut off while it fills its result frees the half-built typed array and its buffer, and the intermediate
+    /// array `TypedArray.from` collects an iterable into: the memory in use after the abort is what it was before.
+    #[test]
+    fn an_aborted_typed_array_construction_frees_what_it_holds() {
+        // An iterable whose items are strings: the collected array is cut off holding some of them.
+        const ITERABLE: &str = "var w = { [Symbol.iterator]() { var n = 0; return { next() { return n++ < (1 << 22) ? { value: 'k' + n, done: false } : { done: true }; } }; } };";
+        for (setup, script, what) in [
+            ("var o = { length: 1 << 22 }; o.length;", "new Uint8Array(o)", "constructor from an array-like"),
+            ("var o = { length: 1 << 20 }; o.length;", "new Float64Array(o)", "wide constructor from an array-like"),
+            ("var u = new Uint8Array(1 << 20); u[0] = 1;", "new Float64Array(u)", "constructor from a typed array"),
+            ("var b = new BigInt64Array(1 << 19); b[0] = 1n;", "new BigUint64Array(b)", "constructor from a bigint typed array"),
+            ("var o = { length: 1 << 21 }; o.length;", "Uint8Array.from(o)", "from an array-like"),
+            ("var u = new Uint8Array(1 << 20); u[0] = 1;", "Uint8Array.from(u)", "from a typed array"),
+            (ITERABLE, "new Uint16Array(w)", "constructor from an iterable"),
+            (ITERABLE, "Uint16Array.from(w)", "from an iterable"),
+            (ITERABLE, "Uint16Array.from(w, function (c) { return 1; })", "from an iterable with a mapping function"),
+        ] {
+            an_aborted_script_leaves_nothing_behind(setup, script, what);
+        }
+    }
+
+    /// A call cut off at any point of its work frees what it holds: a name list or an iterator in its build, its sort, its
+    /// release or the array it fills, a join or a localized string in the copy. The cap is raised one tick at a time from the
+    /// least that lets `setup` finish, so the abort lands in each phase of the call, and the memory in use after each is what
+    /// it was before (the result is dropped by the statement).
+    fn a_call_cut_off_at_every_tick_leaves_nothing_behind(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str) {
+        sweep_cuts(setup, script, what, span, step, release, false, "");
+    }
+
+    /// The same sweep from the first cap at which `plain` (the call without its callback) finishes, so every cut it counts
+    /// lies in the work the callback adds.
+    fn a_walk_cut_off_at_every_tick_leaves_nothing_behind(setup: &str, plain: &str, script: &str, what: &str, span: u32) {
+        sweep_cuts(setup, script, what, span, 1, "", false, plain);
+    }
+
+    /// The same sweep over the last `span` ticks before the call finishes, for a stage that comes after a long build.
+    fn a_call_cut_off_in_its_last_ticks_leaves_nothing_behind(setup: &str, script: &str, what: &str, span: u32) {
+        sweep_cuts(setup, script, what, span, 1, "", true, "");
+    }
+
+    // The sweeps differ in a few independent knobs, and every wrapper above fixes most of them.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_cuts(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str, from_end: bool, plain: &str) {
+        let ready = |cap: u32| {
+            let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
+            let ctx = rquickjs::Context::full(&rt).unwrap();
+            let ok = ctx.with(|c| {
+                let ok = c.eval::<(), _>(setup).is_ok();
+                let _ = c.catch();
+                ok
+            });
+            (ok, rt, ctx)
+        };
+        let first = (1u32..).find(|cap| ready(*cap).0).unwrap();
+        let first = if from_end {
+            let finishes = |cap: u32| {
+                let (_, rt, ctx) = ready(cap);
+                let _ = &rt;
+                ctx.with(|c| {
+                    let ok = c.eval::<(), _>(script).is_ok();
+                    let _ = c.catch();
+                    ok
+                })
+            };
+            let done = (first..).step_by(8).find(|cap| finishes(*cap)).unwrap();
+            done.saturating_sub(span).max(first)
+        } else {
+            first
+        };
+        let first = if plain.is_empty() {
+            first
+        } else {
+            (first..)
+                .find(|cap| {
+                    let (_, rt, ctx) = ready(*cap);
+                    let _ = &rt;
+                    ctx.with(|c| {
+                        let ok = c.eval::<(), _>(plain).is_ok();
+                        let _ = c.catch();
+                        ok
+                    })
+                })
+                .unwrap()
+        };
+        // A reference leaked to an object the script still holds frees nothing until the script lets go of it, so `release`
+        // drops the script's own references and the memory is compared with a run that never made the call.
+        let settled = |rt: &rquickjs::Runtime, ctx: &rquickjs::Context| {
+            ctx.with(|c| c.eval::<(), _>(release).unwrap());
+            rt.run_gc();
+            rt.memory_usage().malloc_size
+        };
+        let control = if release.is_empty() { 0 } else { let (_, rt, ctx) = ready(first); settled(&rt, &ctx) };
+        let mut cut = 0;
+        for cap in (first..first + span).step_by(step) {
+            let (ok, rt, ctx) = ready(cap);
+            assert!(ok, "{what}: the setup is cut off at {cap} ticks but not at {first}");
+            rt.run_gc();
+            let before = rt.memory_usage().malloc_size;
+            ctx.with(|c| {
+                if c.eval::<(), _>(script).is_err() {
+                    cut += 1;
+                }
+                let _ = c.catch();
+            });
+            rt.run_gc();
+            let after = rt.memory_usage().malloc_size;
+            assert!(after < before + (1 << 14), "{what} cut off at {cap} ticks left {} bytes behind", after.saturating_sub(before));
+            if !release.is_empty() {
+                let released = settled(&rt, &ctx);
+                assert!(released < control + (1 << 14), "{what} cut off at {cap} ticks kept {} bytes alive past its owner", released.saturating_sub(control));
+            }
+        }
+        assert!(cut > 0, "{what} was never cut off over {span} ticks from {first}");
+    }
+
+    const STRING_KEYS: &str = "var o = {}; for (var k = 0; k < 60000; k++) o['k' + k] = 1; o.k0;";
+    const INTEGER_KEYS: &str = "var o = {}; for (var k = 0; k < 60000; k++) o[k] = 1; o[0];";
+
+    /// A list of 60,000 names of each kind, through each reader of it: the count and fill passes, the sort of the integer
+    /// names, the array of values, the iterator's own table, and the release of the list.
+    #[test]
+    fn an_aborted_name_list_of_string_keys_frees_what_it_holds() {
+        for (script, what) in [
+            ("Object.keys(o)", "Object.keys"),
+            ("Object.values(o)", "Object.values"),
+            ("Object.entries(o)", "Object.entries"),
+            ("JSON.stringify(o)", "JSON.stringify"),
+            ("for (var q in o) {}", "for-in"),
+            ("Reflect.ownKeys(o)", "Reflect.ownKeys"),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(STRING_KEYS, script, what, 40, 3, "");
+        }
+    }
+
+    #[test]
+    fn an_aborted_name_list_of_integer_keys_frees_what_it_holds() {
+        for (script, what) in [
+            ("Object.keys(o)", "Object.keys of integer keys"),
+            ("Object.entries(o)", "Object.entries of integer keys"),
+            ("JSON.stringify(o)", "JSON.stringify of integer keys"),
+            ("for (var q in o) {}", "for-in over integer keys"),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(INTEGER_KEYS, script, what, 60, 3, "");
+        }
+        // JSON.stringify releases its key array a chunk at a time after it has written every member, so the cut lands inside
+        // that release only in the last ticks before the call finishes.
+        a_call_cut_off_in_its_last_ticks_leaves_nothing_behind(INTEGER_KEYS, "JSON.stringify(o)", "JSON.stringify of integer keys, near its end", 16);
+    }
+
+    /// A copy of the properties, a seal and a freeze, and the descriptor object of each property, cut off mid-loop free what they
+    /// hold: the half-filled target, and the descriptors already made. A Proxy takes the same loops with its own, dearer, charge.
+    #[test]
+    fn an_aborted_property_loop_of_spread_assign_freeze_seal_and_descriptors_frees_what_it_holds() {
+        const PROXY_KEYS: &str = "var o = {}; for (var k = 0; k < 30000; k++) o['k' + k] = 1; var p = new Proxy(o, {}); p.k0;";
+        for (setup, script, what) in [
+            (STRING_KEYS, "({ ...o })", "object spread"),
+            (STRING_KEYS, "Object.assign({}, o)", "Object.assign"),
+            (STRING_KEYS, "Object.freeze(o)", "Object.freeze"),
+            (STRING_KEYS, "Object.seal(o)", "Object.seal"),
+            (STRING_KEYS, "Object.getOwnPropertyDescriptors(o)", "Object.getOwnPropertyDescriptors"),
+            (PROXY_KEYS, "({ ...p })", "object spread of a Proxy"),
+            (PROXY_KEYS, "Object.assign({}, p)", "Object.assign of a Proxy"),
+            (PROXY_KEYS, "Object.freeze(p)", "Object.freeze of a Proxy"),
+            (PROXY_KEYS, "Object.getOwnPropertyDescriptors(p)", "Object.getOwnPropertyDescriptors of a Proxy"),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, 40, 3, "");
+        }
+    }
+
+    /// A text of many numbers that each cost strtod a charge of their own is cut off between them.
+    #[test]
+    fn an_aborted_json_parse_of_heavy_numbers_frees_what_it_holds() {
+        a_call_cut_off_at_every_tick_leaves_nothing_behind(
+            "var n = '1234567890'.repeat(60) + 'e-100', t = '[' + Array(3000).fill(n).join(',') + ']'; t.charCodeAt(0);",
+            "JSON.parse(t)",
+            "JSON.parse of heavy numbers",
+            60,
+            3,
+            "",
+        );
+    }
+
+    /// The names of a fast array and of a String object are made from its indices, and a long list of a prototype's names is
+    /// released before for-in turns to its slow path; the 200,000 names of that prototype are cut at every tick, since the
+    /// release is a short part of the call, and the prototype is dropped afterwards because a reference leaked to it frees
+    /// nothing while the script holds it.
+    #[test]
+    fn an_aborted_name_list_of_an_array_a_string_object_and_a_prototype_frees_what_it_holds() {
+        for (setup, script, what, release) in [
+            ("var a = new Array(200000).fill(0); a.length;", "Object.keys(a)", "Object.keys of a fast array", ""),
+            ("var a = new Array(200000).fill(0); a.length;", "for (var q in a) {}", "for-in over a fast array", ""),
+            ("var a = new Array(200000).fill(0); a.length;", "JSON.stringify(Object.keys(a))", "JSON.stringify of the keys of a fast array", ""),
+            ("var s = new String('a'.repeat(200000)); s.length;", "Object.keys(s)", "Object.keys of a String object", ""),
+            ("var s = new String('a'.repeat(200000)); s.length;", "for (var q in s) {}", "for-in over a String object", ""),
+            (
+                "var p = {}; for (var k = 0; k < 200000; k++) p['k' + k] = 1; var o = Object.create(p); o.x = 1; p.k0;",
+                "for (var q in o) {}",
+                "for-in over an object whose prototype holds many enumerable names",
+                "o = null; p = null;",
+            ),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, 40, 1, release);
+        }
+    }
+
+    /// A reviver walk cut off at any tick frees the parse record, the property names it listed, the context object and the
+    /// value it holds. The sweep starts at a cap the plain parse fits under, so every cut it counts lies in the walk.
+    #[test]
+    fn an_aborted_json_parse_reviver_walk_frees_what_it_holds() {
+        const RV: &str = "var rv = function (k, v) { return v; }, rvdel = function (k, v) { return k === '' ? v : undefined; };";
+        for (setup, script, what) in [
+            ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rv)", "reviver over an array"),
+            ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rvdel)", "deleting reviver over an array"),
+            ("var t = '[' + '[1,2],'.repeat(399) + '[1,2]]';", "JSON.parse(t, rv)", "reviver over nested arrays"),
+            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":\"v' + i + '\"'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rv)", "reviver over an object of strings"),
+            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":{}'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rvdel)", "deleting reviver over integer keys"),
+        ] {
+            a_walk_cut_off_at_every_tick_leaves_nothing_behind(&format!("{RV} {setup}"), "JSON.parse(t)", script, what, 40);
+        }
+    }
+
+    /// The record the parse keeps for the reviver is freed in chunks that poll, so a cut off in that free, after the walk
+    /// has finished, leaves the parse result, the record and the revived value freed too. The sweep starts at the cap the
+    /// plain parse fits under.
+    #[test]
+    fn an_aborted_json_parse_record_free_frees_what_it_holds() {
+        const RV: &str = "var rv = function (k, v) { return typeof v === 'object' && !Array.isArray(v) ? {} : v; };";
+        a_walk_cut_off_at_every_tick_leaves_nothing_behind(
+            &format!("{RV} var t = '[' + '{{}},'.repeat(9999) + '{{}}]';"),
+            "JSON.parse(t)",
+            "JSON.parse(t, rv)",
+            "reviver replacing objects",
+            60,
+        );
+    }
+
+    /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent and must round correctly.
+    /// The random cases compare with `Number`, which rounds them right; an exact halfway point and a lone digit far beyond the
+    /// kept ones decide a rounding `Number` gets wrong, so those name the correctly rounded value.
+    #[test]
+    fn json_parse_of_long_numbers_matches_number() {
+        expect_ok_at(
+            "long numbers",
+            "function invoke(i){ \
+               var seed = 12345; function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; } \
+               function digits(n) { var s = ''; for (var k = 0; k < n; k++) s += rnd(10); return s; } \
+               function check(t, want) { var a = JSON.parse(t), b = arguments.length > 1 ? want : Number(t); if (!Object.is(a, b)) throw new Error(t.length + ' chars: ' + a + ' vs ' + b + ' for ' + t.slice(0, 40)); } \
+               for (var c = 0; c < 24; c++) { \
+                 var sign = rnd(3) === 0 ? '-' : '', n = 1030 + rnd(500), t; \
+                 switch (c % 4) { \
+                   case 0: t = sign + (1 + rnd(9)) + digits(n) + 'e-' + (n - 5 + rnd(10)); break; \
+                   case 1: t = sign + '0.' + '0'.repeat(rnd(300)) + (1 + rnd(9)) + digits(n); break; \
+                   case 2: t = sign + (1 + rnd(9)) + '.' + digits(n) + 'E' + (rnd(2) ? '+' : '-') + rnd(200); break; \
+                   default: t = sign + '0.' + digits(n) + 'e' + (rnd(2) ? '+' : '-') + rnd(300); \
+                 } \
+                 check(t); \
+               } \
+               var half = '9007199254740993' + '0'.repeat(1100); \
+               check(half + 'e-1100', 9007199254740992); check(half + '1e-1101', 9007199254740994); \
+               check('-' + half + 'e-1100', -9007199254740992); check('-' + half + '1e-1101', -9007199254740994); \
+               check('0.' + '0'.repeat(1500), 0); check('-0.' + '0'.repeat(1500), -0); check('0.' + '0'.repeat(1100) + '1', 0); \
+               check('1' + '0'.repeat(1500) + 'e-1500', 1); check('1' + '0'.repeat(1500) + 'e-1501', 0.1); check('1e' + '0'.repeat(1500) + '5', 100000); \
+               check('1.5e-' + '0'.repeat(1500) + '400', 0); check('1' + '0'.repeat(400) + 'e-999999999999999', 0); \
+               return 'done'; }",
+            100,
+        );
+    }
+
+    /// Each localized string is a fresh flat copy of 40,000 characters (a slice shares its source and a repeat spends the
+    /// cut on its own copy), so the append that is cut off is the last holder of it and a leak is over the harness's margin.
+    #[test]
+    fn an_aborted_typedarray_to_locale_string_of_long_results_frees_what_it_holds() {
+        a_call_cut_off_at_every_tick_leaves_nothing_behind(
+            "var u = new Uint8Array(100), big = 'a'.repeat(40001); Number.prototype.toLocaleString = function () { return big.replace('a', 'b'); }; u[0] = 1;",
+            "u.toLocaleString()",
+            "toLocaleString",
+            8,
+            1,
+            "",
+        );
+    }
+
+    /// One test per operation, so a failure names the builtin that left memory behind.
+    macro_rules! leak_cases {
+        ($($name:ident => $setup:expr, $script:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                an_aborted_script_leaves_nothing_behind($setup, $script, stringify!($name));
+            }
+        )*};
+    }
+
+    // A copy, a template string or a join cut off while it fills its result frees the half-built array or string and, for a
+    // species slice, the typed array the constructor returned: the memory in use after the abort is what it was before.
+    leak_cases! {
+        an_aborted_array_with_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.with.call(o, 0, 1)";
+        an_aborted_array_to_spliced_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.toSpliced.call(o, 0, 0, 1)";
+        an_aborted_array_to_sorted_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "Array.prototype.toSorted.call(o)";
+        an_aborted_string_raw_of_an_arraylike_frees_what_it_holds => "var o = { length: 1 << 20 }; o.length;", "String.raw({ raw: o })";
+        an_aborted_string_raw_of_a_long_template_frees_what_it_holds => "var o = { raw: { length: 1 << 19 } }; o.raw.length;", "String.raw(o)";
+        an_aborted_typedarray_join_frees_what_it_holds => "var u = new Uint8Array(1 << 21); u[0] = 1;", "u.join()";
+        an_aborted_wide_typedarray_join_frees_what_it_holds => "var u = new Float64Array(1 << 19); u[0] = 1;", "u.join(', ')";
+        an_aborted_typedarray_join_with_a_long_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 14), s = 'a'.repeat(1 << 12); u[0] = 1;", "u.join(s)";
+        an_aborted_typedarray_join_with_a_long_wide_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 12), s = String.fromCharCode(256).repeat(1 << 12); u[0] = 1;", "u.join(s)";
+        an_aborted_json_parse_of_a_long_wide_text_frees_what_it_holds => "var s = String.fromCharCode(256); while (s.length < (1 << 20)) s = s + s; s.length;", "JSON.parse('\"' + s + '\"')";
+        an_aborted_json_parse_of_a_long_latin1_text_frees_what_it_holds => "var s = String.fromCharCode(233); while (s.length < (1 << 21)) s = s + s; s.length;", "JSON.parse('\"' + s + '\"')";
+        an_aborted_json_parse_of_a_long_ascii_literal_frees_what_it_holds => "var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_escaped_literal_frees_what_it_holds => "var s = '\\\\n'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_wide_literal_frees_what_it_holds => "var s = String.fromCharCode(256); while (s.length < (1 << 17)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_latin1_literal_frees_what_it_holds => "var s = String.fromCharCode(233); while (s.length < (1 << 17)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_long_whitespace_frees_what_it_holds => "var s = ' '; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + '1]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_long_newlines_frees_what_it_holds => "var s = '\\n'; while (s.length < (1 << 19)) s = s + s; var t = '{\"a\":[' + s + '1]}'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_number_frees_what_it_holds => "var s = '7'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + ']'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_fraction_frees_what_it_holds => "var s = '7'; while (s.length < (1 << 19)) s = s + s; var t = '[1.' + s + 'e5]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_identifier_frees_what_it_holds => "var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + ']'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_error_scan_frees_what_it_holds => "var s = '\\n'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + '-]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_typedarray_slice_into_another_type_frees_what_it_holds => "var u = new Uint8Array(1 << 20); u[0] = 1; u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } };", "u.slice()";
+    }
+
     /// The running result of `**` is freed when one of its multiplications is cut off.
     #[test]
     fn an_aborted_pow_frees_its_result() {
@@ -2954,6 +3332,38 @@ mod builtin_abort_tests {
     #[test]
     fn regexp_forward_named_back_references_finish_under_the_cap() {
         expect_ok("forward back-references", "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }");
+    }
+
+    // JSON.parse's reviver walk costs about 5,000 fuel a value (a call and a context object of its own) and polls 7 units at
+    // each. The victims hold enough values for the walk to pass the cap while the text parses under it (the cells below
+    // check that), so the cut lands in the walk.
+    abort_cases! {
+        json_parse_reviver_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return v; })";
+        json_parse_reviver_over_object => "var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_over_integer_keys => "var p = []; for (var i = 0; i < 1000; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_that_deletes_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return k === '' ? v : undefined; })";
+        json_parse_reviver_over_nested_arrays => "var t = '[' + '[1,2],'.repeat(519) + '[1,2]]'; JSON.parse(t, function (k, v) { return v; })";
+    }
+
+    /// The texts of the reviver cells parse under the cap on their own, so those cells end in the walk.
+    #[test]
+    fn the_reviver_victims_parse_under_the_cap() {
+        expect_ok("array text", "function invoke(i){ var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t); return 'done'; }");
+        expect_ok("object text", "function invoke(i){ var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("integer-key text", "function invoke(i){ var p = []; for (var i = 0; i < 1000; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("nested text", "function invoke(i){ var t = '[' + '[1,2],'.repeat(519) + '[1,2]]'; JSON.parse(t); return 'done'; }");
+    }
+
+    /// A long source is cut off by the cap while it is converted, not after: the conversion polls every chunk.
+    #[test]
+    fn json_parse_of_a_long_text_is_cut_off_in_its_conversion() {
+        expect_abort("long text", &format!("function invoke(i){{ var s = {}; JSON.parse('\"' + s + '\"'); return 'done'; }}", big!(21)));
+    }
+
+    /// A long string literal is cut off by the cap while it is read.
+    #[test]
+    fn json_parse_of_a_long_string_literal_is_cut_off_within_it() {
+        expect_abort("long literal", "function invoke(i){ var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0); JSON.parse(t); return 'done'; }");
     }
 
     /// The victim builders must themselves finish under the cap their cell runs under, or a cell would end in its builder
@@ -3025,6 +3435,15 @@ mod builtin_abort_tests {
         sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()", super::CAP;
         indexof => dense!("19"), "v.length = 0", "v.indexOf(2)", super::DENSE_CAP;
         typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")"), super::DENSE_CAP;
+        reentrant_array_with_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.with.call(v, 0, 1)", super::CAP;
+        reentrant_array_to_spliced_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSpliced.call(v, 0, 0, 1)", super::CAP;
+        reentrant_array_to_sorted_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSorted.call(v)", super::CAP;
+        reentrant_array_with_dense => dense!("19"), "v.length = 0", "v.with(0, 1)", super::DENSE_CAP;
+        reentrant_array_to_spliced_dense => dense!("19"), "v.length = 0", "v.toSpliced(0, 0, 1)", super::DENSE_CAP;
+        reentrant_string_raw => "{ length: 1 << 16 }", "v.length = 0", "String.raw({ raw: v })", super::CAP;
+        reentrant_typedarray_join => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.join()", super::CAP;
+        reentrant_typedarray_join_wide => "new Float64Array(1 << 18)", "v.buffer.transfer()", "v.join()", super::CAP;
+        reentrant_typedarray_slice_species => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; v.slice()", super::CAP;
     }
 }
 

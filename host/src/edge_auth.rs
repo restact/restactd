@@ -22,18 +22,15 @@ use crate::*;
 /// reactor or holding a blocking-pool thread.
 /// ADR-0100 D4: records onto whatever `restact.auth` span is already
 /// CURRENT, rather than minting its own — this function is shared by every
-/// authenticated call site. The span itself is
-/// NOT always minted by [`handle_v1`] specifically — most call sites mint
-/// theirs through [`authenticate_in_span`] below, and a handful that predate
-/// that helper (`handle_v1`, `list_objects_handler`, `upload_module`, and
-/// the async-operations listing/poll/cancel handlers) mint their own by
-/// hand around a direct call to this function instead; MCP's `call_tool`
-/// also calls this function directly, under `restact.mcp.call_tool` (never
-/// `restact.auth`). Either way, exactly one `restact.auth` span exists per
-/// request by the time this function records onto it — enforced by
-/// `spans_tests.rs`'s
-/// `no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_
-/// and_mcp` structural pin, not by this doc comment.
+/// authenticated call site. Most call sites mint their span through
+/// [`authenticate_in_span`] below, the MCP facet's included; a handful that
+/// predate that helper (`handle_v1`, `list_objects_handler`, `upload_module`,
+/// and the async-operations listing/poll/cancel handlers) mint their own by
+/// hand around a direct call to this function instead. Either way, exactly
+/// one `restact.auth` span exists per request by the time this function
+/// records onto it — enforced by `spans_tests.rs`'s
+/// `no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers`
+/// structural pin, not by this doc comment.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 pub(crate) async fn authenticate_request(
     state: &AppState,
@@ -73,24 +70,16 @@ pub(crate) async fn authenticate_request(
 /// ADR-0100 D4: the ONE facade helper for a call site
 /// that authenticates with no dedicated `restact.auth` span already wrapping
 /// it. `/admin/reset`, checkpoint restore, the sub-token mint, the three
-/// `/v1/schedules*`/`/v1/subscriptions*` handlers, and every
-/// embedder-registered custom route route through this instead of calling
-/// `authenticate_request` directly. This is NOT
-/// the only path onto a `restact.auth` span, and getting one is not
-/// enforced "by construction" merely by this function existing — a call
-/// site may still mint its own span by hand and call `authenticate_request`
-/// directly instead. `handle_v1`, `list_objects_handler`, `upload_module`,
-/// and the async-operations listing/poll/cancel handlers do exactly that
-/// (they predate this helper); MCP's `call_tool` calls
-/// `authenticate_request` directly too, under
-/// `restact.mcp.call_tool` (it cannot use this helper — its call runs from
-/// inside the `rmcp` SDK's own tool-call dispatch, already current under
-/// that span, so D4 documents that span as MCP's auth span instead of
-/// minting a second one). What actually closes the gap is a structural pin,
-/// `spans_tests.rs`'s `no_authenticate_request_call_outside_the_helper_the_
-/// ad_hoc_wrappers_and_mcp`: any NEW direct call to `authenticate_request`
-/// outside its fixed allowlist fails that test, so a new authenticating
-/// call site belongs here instead.
+/// `/v1/schedules*`/`/v1/subscriptions*` handlers, the MCP facet's tool calls
+/// (ADR-0188 D8) and every embedder-registered custom route route through this
+/// instead of calling `authenticate_request` directly. A call site may still
+/// mint its own span by hand and call `authenticate_request` directly
+/// (`handle_v1`, `list_objects_handler`, `upload_module`, and the
+/// async-operations listing/poll/cancel handlers do; they predate this
+/// helper). What closes the gap is a structural pin, `spans_tests.rs`'s
+/// `no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers`:
+/// any NEW direct call to `authenticate_request` outside its fixed allowlist
+/// fails that test, so a new authenticating call site belongs here instead.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 pub(crate) async fn authenticate_in_span(
     state: &AppState,

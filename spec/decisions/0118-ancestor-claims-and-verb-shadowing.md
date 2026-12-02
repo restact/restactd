@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
+Amended by [ADR-0189](0189-remove-auto-create-binding.md): the `auto-create` mode is removed, so "coupled" means `strict` and a deploy is never a creating write (D1, D2, D4 to D6).
+
 Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
 adopted amendments ([board/board-report.md](board/board-report.md); votes in
 [board/votes.md](board/votes.md)) and the rulings of the same day, C1 to C9 (C9:
