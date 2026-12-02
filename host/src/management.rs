@@ -1413,7 +1413,7 @@ async fn upload_module_inner(
         http,
         // ADR-0109 D6 c: a deployment under delegation stamps (when it leaves
         // the verb elevated) and records its provenance.
-        stamp: crate::store::StampCtx { via: delegated_write(&deleg, &principal), rollback_of: None },
+        stamp: crate::store::StampCtx { via: delegated_write(&deleg, &principal), rollback_of: None, authored: crate::store::Authored::Deployment },
     };
     // `application/wasm` is a component, deployed directly. Any other media type
     // is SOURCE for a language the host interprets via a shared runtime
