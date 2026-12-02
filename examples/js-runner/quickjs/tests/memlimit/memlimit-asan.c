@@ -1114,6 +1114,71 @@ static void cd128cac_weak_map_symbol_key_teardown(void)
     }
 }
 
+/* Calls f(arg) with only `headroom` bytes left under the memory limit, then tears the runtime down: a reference a
+ * failed call leaked keeps the realm and with it every large block. Answers whether the call threw. */
+static bool call_at_memory_limit(const char *setup, const char *arg, size_t headroom)
+{
+    JSRuntime *rt = JS_NewRuntime2(&live_blocks_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue global_object, func, argv, ret;
+    JSMemoryUsage stats;
+    bool failed;
+
+    ret = eval(ctx, setup);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    global_object = JS_GetGlobalObject(ctx);
+    func = JS_GetPropertyStr(ctx, global_object, "f");
+    assert(JS_IsFunction(ctx, func));
+    argv = JS_NewString(ctx, arg);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &stats);
+    JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+    ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&argv);
+    JS_SetMemoryLimit(rt, 0);
+    failed = JS_IsException(ret) || JS_HasException(ctx);
+    if (failed)
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, argv);
+    JS_FreeValue(ctx, func);
+    JS_FreeValue(ctx, global_object);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    if (live_blocks != 0) {
+        fprintf(stderr, "headroom %zu: %ld blocks left after JS_FreeRuntime\n", headroom, live_blocks);
+        exit(1);
+    }
+    return failed;
+}
+
+/* Sweeps the headroom so some calls run out of memory mid-way and some finish; a sweep that never did both has missed
+ * the window the cell is about. */
+static void sweep_headroom(const char *setup, const char *arg, size_t to, size_t step)
+{
+    size_t headroom;
+    bool done = false, failed = false;
+
+    for (headroom = 0; headroom < to; headroom += step) {
+        if (call_at_memory_limit(setup, arg, headroom))
+            failed = true;
+        else
+            done = true;
+    }
+    assert(failed && done);
+}
+
+/* the new prototype's reference is taken before the shape is cloned; a refused clone must release it */
+static void cc35fdd9_set_prototype_out_of_memory(void)
+{
+    static const char setup[] =
+        "function mk() { var o = {}; for (var i = 0; i < 150; i++) o['p' + i] = i; return o; }\n"
+        "var a = mk(), b = mk(), proto = { tag: 1 };\n"
+        "function f() { Object.setPrototypeOf(a, proto); }\n";
+    /* a and b share their shape: a new prototype for a clones it first */
+    sweep_headroom(setup, "", 16 * 1024, 256);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1140,6 +1205,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cfad2647_script_runs_after_an_error_is_built),
     CELL(c81226e0_finalizer_allocation_runs_no_gc),
     CELL(cd128cac_weak_map_symbol_key_teardown),
+    CELL(cc35fdd9_set_prototype_out_of_memory),
 };
 
 int main(int argc, char **argv)
