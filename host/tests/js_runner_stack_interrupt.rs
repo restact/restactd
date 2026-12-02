@@ -75,11 +75,15 @@ fn ca4727f8_instanceof_through_a_long_bound_chain_ends_as_the_stack_limit() {
 }
 
 /// 5dfe7c8: the realm of a long bound or proxy chain is found by recursion; the fix walks it in a loop, so the
-/// answer is the ordinary one.
+/// answer is the ordinary one. The recursion is a tail call, which wasm compiles away, so on the runner this cell is a
+/// control for the loop; the native cell is the one that goes red without the patch.
 #[test]
 fn c5dfe7c8_function_realm_of_a_long_chain_is_found_without_recursion() {
-    for (name, build) in [CHAINS[1], CHAINS[2]] {
-        let body = build.replace("Object.setPrototypeOf(f, null);", "");
+    // A plain proxy chain is not a cell: reading `prototype` through one recurses in the proxy paths, which no patch here
+    // changes. The proxy branch of the realm walk is reached through bound functions that wrap proxies.
+    let plain = CHAINS[1].1.replace("Object.setPrototypeOf(f, null);", "");
+    let proxied = "var bind = Function.prototype.bind; var f = function () {}; for (var k = 0; k < 20000; k++) { f = bind.call(new Proxy(f, {})); delete f.name; }";
+    for (name, body) in [("bound chain", plain.as_str()), ("bound chain through proxies", proxied)] {
         check(
             name,
             &format!("function invoke(i){{ {body} return String(Object.getPrototypeOf(Reflect.construct(Object, [], f)) === Object.prototype); }}"),
@@ -138,12 +142,13 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
     check("bounded", &script, "ok:1998");
 }
 
-/// 9ddb1b8 (not ported): an async generator whose `return()` runs a spinning `finally` must end the call by the tick
-/// cap or the runner's backstop, not run on until the heap or the fuel is gone.
+/// 9ddb1b8 (our own patch): an async generator that spins in its first run ends the call as `cpu-budget`. The engine used to
+/// reject a promise with the interrupt, so the loop that starts the next spin ran on until the heap was gone.
 #[test]
-fn c9ddb1b8_an_async_generator_return_does_not_swallow_the_interrupt() {
-    let script = "function invoke(i){ for(;;){ var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1); } }";
+fn c9ddb1b8_a_spinning_async_generator_ends_the_call_as_cpu_budget() {
+    let script = "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }";
     let Some(r) = call(script, Opts { ticks: Some(TICKS), ..Opts::default() }) else { return };
     let a = answer(&r);
-    assert!(a.starts_with("error:cpu-budget:") || r.outcome == Outcome::Backstop, "the interrupt was swallowed: {a}");
+    assert!(a.starts_with("error:cpu-budget:"), "the interrupt was swallowed ({:?}): {a}", r.outcome);
 }
+

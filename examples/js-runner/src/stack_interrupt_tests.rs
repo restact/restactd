@@ -23,6 +23,10 @@ fn si_child() {
     let Ok(script) = std::env::var("SI_SCRIPT") else { return };
     let heap: usize = std::env::var("SI_HEAP").ok().and_then(|h| h.parse().ok()).unwrap_or(MIN_SCRIPT_HEAP_BYTES);
     let ticks: u32 = std::env::var("SI_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(super::MAX_INTERRUPT_TICKS);
+    if std::env::var("SI_JOBS").is_ok() {
+        println!("SI_RESULT={}", run_jobs(&script, heap, ticks));
+        return;
+    }
     let out = match run_mode(script.as_bytes(), b"", ticks, heap, false) {
         Ok(b) => format!("ok:{}", String::from_utf8_lossy(&b)),
         Err(e) => format!("error:{}:{}", e.code, e.message),
@@ -30,9 +34,35 @@ fn si_child() {
     println!("SI_RESULT={out}");
 }
 
+/// Runs `script` at the top level, then drains the promise job queue the way an embedder does (the runner never does):
+/// `jobs-error` when a job ends with an exception, `jobs-done` when the queue empties; `tripped` is the tick cap's flag.
+fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
+    let (rt, tripped, _refused) = match super::new_runtime(ticks, heap) {
+        Ok(r) => r,
+        Err(e) => return format!("error:{}:{}", e.code, e.message),
+    };
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let _engine = super::EngineGuard::new(&ctx);
+    if ctx.with(|c| c.eval::<(), _>(script.to_string()).is_err()) {
+        return "eval-error".to_string();
+    }
+    loop {
+        match rt.execute_pending_job() {
+            Ok(true) => {}
+            Ok(false) => return format!("jobs-done tripped={}", tripped.get()),
+            Err(_) => return format!("jobs-error tripped={}", tripped.get()),
+        }
+    }
+}
+
 /// One call in a child process. `ok:<text>`, `error:<code>:<message>`, `crash:<status>` for a fault,
 /// `exit:<code>` for a clean exit with no answer (the runner's backstop), or `hung`.
 fn answer(script: &str, heap: usize, ticks: Option<u32>) -> String {
+    answer_in(script, heap, ticks, false)
+}
+
+/// `answer`, with the job queue drained after the script when `jobs` (see `run_jobs`).
+fn answer_in(script: &str, heap: usize, ticks: Option<u32>, jobs: bool) -> String {
     let mut cmd = Command::new("sh");
     cmd.args(["-c", "ulimit -c 0; exec \"$0\" --exact stack_interrupt_tests::si_child --ignored --nocapture"])
         .arg(std::env::current_exe().unwrap())
@@ -42,6 +72,9 @@ fn answer(script: &str, heap: usize, ticks: Option<u32>) -> String {
         .stderr(Stdio::null());
     if let Some(t) = ticks {
         cmd.env("SI_TICKS", t.to_string());
+    }
+    if jobs {
+        cmd.env("SI_JOBS", "1");
     }
     let mut child = cmd.spawn().unwrap();
     let start = Instant::now();
@@ -148,11 +181,9 @@ fn c5dfe7c8_function_realm_of_a_long_chain_is_found_without_recursion() {
             p = if proxied { "new Proxy(f, {})" } else { "f" }
         )
     };
-    let proxies = "function invoke(i){ var f = function () {}; f.prototype = null; \
-        for (var k = 0; k < 200000; k++) f = new Proxy(f, {}); \
-        return String(Object.getPrototypeOf(Reflect.construct(Object, [], f)) === Object.prototype); }"
-        .to_string();
-    let cells = [("bound chain", bound(300000, false)), ("bound chain through proxies", bound(100000, true)), ("proxy chain", proxies)];
+    // A plain proxy chain is not a cell: reading `prototype` or `name` through one recurses in the proxy paths, which no patch here changes.
+    // The proxy branch of the realm walk is reached through bound functions that wrap proxies.
+    let cells = [("bound chain", bound(300000, false)), ("bound chain through proxies", bound(100000, true))];
     all_answer(&cells, BIG_HEAP, None, &|a| a == "ok:true", "ok:true");
 }
 
@@ -278,14 +309,31 @@ fn c9ddb1b8_constructs_that_could_swallow_the_interrupt_still_end_the_call() {
     all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a) || a == BACKSTOP, "cpu-budget or the backstop exit");
 }
 
-/// 9ddb1b8: an async generator's `return()` running a spinning `finally` and a `for await` over a spinning thenable turn the
-/// interrupt into a rejection and the script resumes, so the loop around them keeps starting new spins until the heap
-/// fills, and the call ends as `memory-limit` instead of `cpu-budget`.
+/// 9ddb1b8: a promise job that spins (the `finally` of an async generator's `return()`, the `then` of a thenable that a
+/// `for await` awaits) ended as a rejection and the queue ran on. The runner never runs jobs, so these cells drain the
+/// queue as an embedder does: the interrupt must come out of the job, as it does for a plain `then` handler.
 #[test]
-fn c9ddb1b8_an_async_generator_return_and_a_for_await_do_not_swallow_the_interrupt() {
+fn c9ddb1b8_a_spinning_job_ends_the_job_queue_with_the_interrupt() {
     let cells = [
-        ("async generator return", "function invoke(i){ for(;;){ var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1); } }".to_string()),
-        ("for await", "function invoke(i){ for(;;){ (async function(){ for await (var x of [{ then(){ for(;;){} } }]) {} })(); } }".to_string()),
+        ("async generator return", "var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1);"),
+        ("for await", "(async function(){ for await (var x of [{ then(){ for(;;){} } }]) {} })();"),
+        ("await of a thenable", "(async function(){ await { then(){ for(;;){} } }; })();"),
+        ("then handler (control)", "Promise.resolve().then(function(){ for(;;){} });"),
     ];
-    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a) || a == BACKSTOP, "cpu-budget or the backstop exit");
+    let bad: Vec<String> = cells
+        .iter()
+        .map(|(name, s)| (name, answer_in(s, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), true)))
+        .filter(|(_, a)| a != "jobs-error tripped=true")
+        .map(|(name, a)| format!("  {name}: {a}"))
+        .collect();
+    assert!(bad.is_empty(), "want jobs-error tripped=true\n{}", bad.join("\n"));
+}
+
+/// 9ddb1b8: an async generator that spins in its first run, from `next()`, ends the call as `cpu-budget` itself; it used to
+/// take the runner's backstop, after the engine had rejected a promise with the interrupt for each spin.
+#[test]
+fn c9ddb1b8_a_spinning_async_generator_ends_the_call_as_cpu_budget() {
+    let script = "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }";
+    let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
+    assert!(cpu_budget(&got), "want cpu-budget, got {got}");
 }

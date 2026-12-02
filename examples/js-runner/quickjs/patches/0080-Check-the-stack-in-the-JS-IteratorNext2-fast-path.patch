@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:11:45 +0400
+Subject: [PATCH] Check the stack in the JS_IteratorNext2() fast path
+
+A chain of iterator helpers (map, filter, take, drop, flatMap) 100,000 deep, read once, calls the next helper from the one before it through
+the built-in-iterator fast path of JS_IteratorNext2, which called the native function with no stack check. The recursion ran off the
+native stack: an abort in a native embedder and a wasm "call stack exhausted" trap in the runner, in place of the stack-limit error
+that patch 0033 makes uncatchable. The fast path now calls js_check_stack_overflow first, as the generic path below it does. The
+fork's test file is not taken; the runner's cells cover the chain.
+
+The fork's fix alone does not bind on wasm32. The recursion runs through builtins that keep no address-taken local, so the
+shadow stack the check reads moves by about 64 bytes a level while the native stack fills at about 800: the runner's call stack is
+exhausted at about 1,250 helpers, long before the 192 KiB limit. JS_STACK_CHARGE declares a 256-byte slot in the native consumers
+(JS_IteratorNext and JS_IteratorNext2), which is the cost ratio ADR-0186 D5 assumes for an interpreted frame, so the limit binds at
+about 600 helpers. The check is taken only for a native consumer (`poll`): the bytecode for-of reaches the fast path inline in JS_CallInternal, which has its own
+check and whose frame is the one the 192 KiB limit is sized for, and a larger one leaves the stack-overflow cells of the runner short of the limit.
+
+Backported from TelegramMessenger/quickjs 57f61a1 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/57f61a1dd2ee20dd630957fa0c601873c550c71f
+License: MIT
+---
+ quickjs.c |    11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 4c57728..9ba185e 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -2397,6 +2397,11 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
+     return unlikely(sp < rt->stack_limit);
+ }
+ 
++/* A level of recursion through builtins that hold no address-taken local barely moves the shadow stack that
++   js_check_stack_overflow reads, so on wasm32 the native stack ends first. The macro declares a slot in the calling
++   frame, which charges the level to the shadow stack at about a third of its native cost (ADR-0186 D5). */
++#define JS_STACK_CHARGE(slot) char slot[256]; __asm__ volatile("" : : "r"(slot) : "memory")
++
+ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
+ {
+     JSRuntime *rt;
+@@ -17916,6 +17921,10 @@ JSValue js_iterator_next2(JSContext *ctx, JSValueConst enum_obj, JSValueConst me
+             JSCFunctionType func;
+             JSValueConst args[1];
+ 
++            if (poll && js_check_stack_overflow(ctx->rt, 0)) {
++                JS_ThrowStackOverflow(ctx);
++                goto fail;
++            }
+             /* in case the function expects one argument */
+             if (argc == 0) {
+                 args[0] = JS_UNDEFINED;
+@@ -17949,6 +17958,7 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
+                                 JSValueConst method,
+                                 int argc, JSValueConst *argv, int *pdone)
+ {
++    JS_STACK_CHARGE(slot);
+     return js_iterator_next2(ctx, enum_obj, method, argc, argv, pdone, true);
+ }
+ 
+@@ -17991,6 +18001,7 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+                                JSValueConst method,
+                                int argc, JSValueConst *argv, int *pdone)
+ {
++    JS_STACK_CHARGE(slot);
+     return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, true);
+ }
+ 
+-- 
+2.56.0
+
