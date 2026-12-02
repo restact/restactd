@@ -830,3 +830,143 @@ function objectTargetSurvivingWeakRef() {
 }
 objectTargetSurvivingWeakRef();
 "##.to_string());
+
+/// Cycle garbage past the engine's collection threshold, so a collection runs in the middle of a script. The
+/// runner exposes no gc(); the WeakRef checks below prove one ran.
+const GC_CHURN: &str = r##"
+function gc() { for (var i = 0; i < 60000; i++) { var c = {}; c.self = c; } }
+var leaked = null;
+function alive(ref, what) {
+    gc();
+    assert(ref.deref() !== undefined, true, what + ": the frame value was collected while a closure still reads it");
+}
+"##;
+
+macro_rules! gc_case {
+    ($name:ident, $body:expr) => {
+        fork_case!($name, format!("{GC_CHURN}\n{}", $body));
+    };
+}
+
+// ports TelegramMessenger/quickjs@5e4785a's test (quickjs-ng#1910): a closure opened by a generator's parameter
+// initialiser keeps the generator's frame values alive.
+gc_case!(a_generator_parameter_initialiser_closure_over_this_keeps_this_alive, r##"
+var ref;
+(function () {
+    function* gen(a = (leaked = () => this)) { yield 1; }
+    const o = { tag: "this" };
+    ref = new WeakRef(o);
+    o.g = gen.call(o);
+})();
+alive(ref, "this in a parameter initialiser");
+assert(leaked().tag, "this");
+assert(leaked().g.next().value, 1);
+"##);
+
+gc_case!(an_async_generator_parameter_initialiser_closure_over_this_keeps_this_alive, r##"
+var ref;
+(function () {
+    async function* gen(a = (leaked = () => this)) { yield 1; }
+    const o = { tag: "async this" };
+    ref = new WeakRef(o);
+    o.g = gen.call(o);
+})();
+alive(ref, "this in an async generator parameter initialiser");
+assert(leaked().tag, "async this");
+assert(typeof leaked().g.next, "function");
+"##);
+
+gc_case!(a_generator_parameter_initialiser_closure_over_its_own_name_keeps_the_frame_alive, r##"
+var ref;
+(function () {
+    const gen = function* self(o, a = (leaked = () => self)) {};
+    const o = { tag: "name" };
+    ref = new WeakRef(o);
+    o.g = gen(o);
+})();
+alive(ref, "the function name in a parameter initialiser");
+assert(typeof leaked(), "function");
+"##);
+
+gc_case!(a_generator_parameter_initialiser_closure_over_arguments_keeps_them_alive, r##"
+var ref;
+(function () {
+    function* gen(a = (leaked = () => arguments)) {}
+    const g = gen(undefined, 2);
+    const args = leaked();
+    ref = new WeakRef(args);
+    args.g = g;
+})();
+alive(ref, "arguments in a parameter initialiser");
+assert(leaked().length, 2);
+"##);
+
+gc_case!(a_mapped_argument_shared_with_a_generator_body_closure_survives_a_collection, r##"
+var GeneratorFunction = (function* () {}).constructor;
+var AsyncGeneratorFunction = (async function* () {}).constructor;
+[GeneratorFunction, AsyncGeneratorFunction].forEach(function (ctor) {
+    var ref;
+    (function () {
+        const gen = ctor("a", "arguments; leaked = (v) => (v ? (a = v) : a); yield;");
+        const g = gen(0);
+        g.next();
+        const o = { g, tag: "mapped" };
+        ref = new WeakRef(o);
+        leaked(o);
+    })();
+    alive(ref, "a mapped argument shared with a closure of the body");
+    assert(leaked().tag, "mapped");
+});
+"##);
+
+gc_case!(a_mapped_arguments_object_outliving_its_generator_survives_a_collection, r##"
+var GeneratorFunction = (function* () {}).constructor;
+var ref;
+(function () {
+    const gen = GeneratorFunction("a", "leaked = arguments; yield;");
+    const g = gen(0);
+    g.next();
+    const o = { g, tag: "arguments" };
+    ref = new WeakRef(o);
+    leaked[0] = o;
+})();
+alive(ref, "the mapped arguments object");
+assert(leaked[0].tag, "arguments");
+assert(leaked[0].g.next().done, true);
+"##);
+
+// Controls: the shapes the fix must keep working.
+gc_case!(a_generator_whose_initialiser_closure_reads_a_parameter_still_runs_after_a_collection, r##"
+(function () {
+    function* gen(a = (leaked = () => a)) { yield a; }
+    const g = gen();
+    leaked = null;
+    gc();
+    assert(g.next().done, false);
+})();
+"##);
+
+gc_case!(a_generator_whose_prologue_throws_leaves_its_initialiser_closure_usable, r##"
+const o = { tag: "throw" };
+(function () {
+    function* gen(a = (leaked = () => this), b = (() => { throw o; })()) {}
+    let thrown;
+    try { gen.call(o); } catch (e) { thrown = e; }
+    assert(thrown, o);
+})();
+gc();
+assert(leaked().tag, "throw");
+"##);
+
+gc_case!(a_dropped_generator_with_an_initialiser_closure_is_still_reclaimed, r##"
+var ref;
+(function () {
+    function* gen(a = (leaked = () => this)) {}
+    const o = {};
+    ref = new WeakRef(o);
+    o.g = gen.call(o);
+})();
+leaked = null;
+gc();
+assert(ref.deref(), undefined, "the cycle is garbage once nothing reads it, so the churn collected it");
+"##);
