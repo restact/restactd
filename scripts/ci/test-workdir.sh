@@ -291,7 +291,9 @@ for f in target/debug/restactd target/debug/restactd.d target/debug/.cargo-lock 
          examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm; do
   gone "$f" && ok "scrubbed uplifted artifact: $f" || bad "scrubbed uplifted artifact: $f"
 done
-for f in target/test-compile-cache target/tmp target/loose-file target/odd-dir target/debug/deps/stale.cwasm; do
+[ -d "$P/target/tmp" ] && [ -z "$(ls -A "$P/target/tmp")" ] \
+  && ok "target/tmp is present and empty" || bad "target/tmp is present and empty"
+for f in target/test-compile-cache target/tmp/t target/loose-file target/odd-dir target/debug/deps/stale.cwasm; do
   gone "$f" && ok "scrubbed cache/dropping: $f" || bad "scrubbed cache/dropping: $f"
 done
 [ -z "$(find "$P" -name '*.cwasm' -print -quit)" ] && [ -z "$(find "$P" -name test-compile-cache -print -quit)" ] \
