@@ -173,8 +173,7 @@ pub(crate) struct AppState {
     /// `RESTACT_MAX_SSE_STREAMS`.
     pub(crate) sse_limiter: Arc<tokio::sync::Semaphore>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
-    /// not-yet-existing object is a no-op (`Implicit`), creates the object
-    /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
+    /// not-yet-existing object is a no-op (`Implicit`) or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
     /// advertised in discovery. Drives the deploy-time gate (`management`) and the
     /// object-DELETE cascade (`data_plane`).
     pub(crate) object_binding: crate::policy::ObjectBinding,
