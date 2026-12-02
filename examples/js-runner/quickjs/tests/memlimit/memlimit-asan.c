@@ -1050,6 +1050,70 @@ static void c81226e0_finalizer_allocation_runs_no_gc(void)
     JS_FreeRuntime(rt);
 }
 
+/* Counts the blocks the allocator still holds, so a leak is an assert on the count and not only on the engine's own
+ * teardown check. The count is shared by the four teardown-leak cells below. */
+static long live_blocks;
+
+static void *live_blocks_calloc(void *opaque, size_t count, size_t size)
+{
+    void *ptr = alloc_failure_calloc(opaque, count, size);
+    if (ptr) live_blocks++;
+    return ptr;
+}
+static void *live_blocks_malloc(void *opaque, size_t size)
+{
+    void *ptr = alloc_failure_malloc(opaque, size);
+    if (ptr) live_blocks++;
+    return ptr;
+}
+static void live_blocks_free(void *opaque, void *ptr)
+{
+    if (ptr) live_blocks--;
+    alloc_failure_free(opaque, ptr);
+}
+static void *live_blocks_realloc(void *opaque, void *ptr, size_t size)
+{
+    void *ret = alloc_failure_realloc(opaque, ptr, size);
+    if (!ptr && ret) live_blocks++;
+    return ret;
+}
+static const JSMallocFunctions live_blocks_mf = {
+    live_blocks_calloc, live_blocks_malloc, live_blocks_free, live_blocks_realloc, alloc_failure_usable_size,
+};
+
+/* A symbol is not a collected object, so the value of an entry it keys is a counted reference the final collection
+ * never sees; the heap of the runtime has to be gone after JS_FreeRuntime anyway. */
+static void cd128cac_weak_map_symbol_key_teardown(void)
+{
+    static const char *const codes[] = {
+        "var big = new Uint8Array(1 << 16); var s = Symbol('key'); var wm = new WeakMap(); wm.set(s, {});",
+        "var big = new Uint8Array(1 << 16); var wm = new WeakMap(); wm.set(Symbol.iterator, [big]);",
+        "var big = new Uint8Array(1 << 16); var wm = new WeakMap();\n"
+        "(function () { var s = Symbol('own'); wm.set(s, { s, big }); })();",
+        "var big = new Uint8Array(1 << 16); var s = Symbol('all');\n"
+        "var wm = new WeakMap(), ws = new WeakSet(), ref = new WeakRef(s);\n"
+        "var fr = new FinalizationRegistry(function () {});\n"
+        "wm.set(s, { ref, fr, wm, ws }); ws.add(s);\n"
+        "fr.register(s, { wm }, s); fr.register(s, ref);\n"
+        "wm.set(wm, s); wm.set(Symbol('gone'), big);",
+    };
+    size_t i;
+
+    for (i = 0; i < countof(codes); i++) {
+        JSRuntime *rt = JS_NewRuntime2(&live_blocks_mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, codes[i]);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        if (live_blocks != 0) {
+            fprintf(stderr, "source %zu: %ld blocks left after JS_FreeRuntime\n", i, live_blocks);
+            exit(1);
+        }
+    }
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1075,6 +1139,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cfad2647_building_an_error_leaves_nothing_pending),
     CELL(cfad2647_script_runs_after_an_error_is_built),
     CELL(c81226e0_finalizer_allocation_runs_no_gc),
+    CELL(cd128cac_weak_map_symbol_key_teardown),
 };
 
 int main(int argc, char **argv)

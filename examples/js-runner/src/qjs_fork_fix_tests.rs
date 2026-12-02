@@ -830,3 +830,14 @@ function objectTargetSurvivingWeakRef() {
 }
 objectTargetSurvivingWeakRef();
 "##.to_string());
+
+// ports TelegramMessenger/quickjs@d128cac's test: a symbol-keyed WeakMap value must not survive the runtime
+fork_case!(a_weakmap_entry_keyed_by_a_live_symbol_does_not_keep_the_heap_at_teardown, r##"
+var big = new Uint8Array(1 << 16);
+var s = Symbol("key");
+var wm = new WeakMap();
+wm.set(s, {});
+var wm2 = new WeakMap();
+wm2.set(Symbol.iterator, [big]);
+(function () { var own = Symbol("own"); wm.set(own, { own, big }); })();
+"##.to_string());
