@@ -841,3 +841,22 @@ var wm2 = new WeakMap();
 wm2.set(Symbol.iterator, [big]);
 (function () { var own = Symbol("own"); wm.set(own, { own, big }); })();
 "##.to_string());
+
+// ports TelegramMessenger/quickjs@b163d1c's test: every scope operand is 16 bits wide, so scope 65536 used to alias scope 0
+fork_case!(a_function_with_more_than_65535_scopes_is_a_syntax_error, r##"
+const blocks = n => "{;}".repeat(n);
+function rejected(body) {
+    try { Function(body); } catch (e) { return e instanceof SyntaxError; }
+    return false;
+}
+assert(rejected(blocks(65536) + "{ let x = 1; return x; }"), true);
+assert(rejected(blocks(65536) + "{ class C { #p = 1; static t(o) { return o.#p; } } return C.t(new C); }"), true);
+assert(rejected(blocks(70000)), true);
+// class expressions in a default parameter push the body scope past the limit
+assert(rejected("return function (a = [" + "class {},".repeat(33000) + "]) { function f() {} return f; }"), true);
+"##.to_string());
+
+fork_case!(a_function_within_the_scope_limit_still_compiles_and_closes_over_its_blocks, r##"
+const blocks = n => "{;}".repeat(n);
+assert(Function(blocks(65000) + "{ let x = 1; { let y = 2; return (() => x + y)(); } }")(), 3);
+"##.to_string());

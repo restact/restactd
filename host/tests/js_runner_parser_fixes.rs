@@ -48,3 +48,17 @@ wm.set(s, {});
 function invoke(i) { return "done"; }"##;
     assert_eq!(answer(verb, ""), "done");
 }
+
+// ports TelegramMessenger/quickjs@b163d1c: scope 65536 was emitted as scope 0 and resolved names in an unrelated block
+#[test]
+fn a_snippet_with_more_than_65535_scopes_is_refused_as_a_syntax_error() {
+    let blocks = "{;}".repeat(65536);
+    assert_eq!(compile_answer(&format!("{blocks}{{ let x = 1; return x; }}")), "SyntaxError");
+    assert_eq!(compile_answer(&"{;}".repeat(70000)), "SyntaxError");
+}
+
+#[test]
+fn a_snippet_within_the_scope_limit_still_compiles() {
+    let blocks = "{;}".repeat(65000);
+    assert_eq!(compile_answer(&format!("{blocks}{{ let x = 1; {{ let y = 2; return x + y; }} }}")), "accepted");
+}
