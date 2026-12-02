@@ -2993,15 +2993,23 @@ mod builtin_abort_tests {
     /// least that lets `setup` finish, so the abort lands in each phase of the call, and the memory in use after each is what
     /// it was before (the result is dropped by the statement).
     fn a_call_cut_off_at_every_tick_leaves_nothing_behind(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str) {
-        sweep_cuts(setup, script, what, span, step, release, false);
+        sweep_cuts(setup, script, what, span, step, release, false, "");
+    }
+
+    /// The same sweep from the first cap at which `plain` (the call without its callback) finishes, so every cut it counts
+    /// lies in the work the callback adds.
+    fn a_walk_cut_off_at_every_tick_leaves_nothing_behind(setup: &str, plain: &str, script: &str, what: &str, span: u32) {
+        sweep_cuts(setup, script, what, span, 1, "", false, plain);
     }
 
     /// The same sweep over the last `span` ticks before the call finishes, for a stage that comes after a long build.
     fn a_call_cut_off_in_its_last_ticks_leaves_nothing_behind(setup: &str, script: &str, what: &str, span: u32) {
-        sweep_cuts(setup, script, what, span, 1, "", true);
+        sweep_cuts(setup, script, what, span, 1, "", true, "");
     }
 
-    fn sweep_cuts(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str, from_end: bool) {
+    // The sweeps differ in a few independent knobs, and every wrapper above fixes most of them.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_cuts(setup: &str, script: &str, what: &str, span: u32, step: usize, release: &str, from_end: bool, plain: &str) {
         let ready = |cap: u32| {
             let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
             let ctx = rquickjs::Context::full(&rt).unwrap();
@@ -3027,6 +3035,21 @@ mod builtin_abort_tests {
             done.saturating_sub(span).max(first)
         } else {
             first
+        };
+        let first = if plain.is_empty() {
+            first
+        } else {
+            (first..)
+                .find(|cap| {
+                    let (_, rt, ctx) = ready(*cap);
+                    let _ = &rt;
+                    ctx.with(|c| {
+                        let ok = c.eval::<(), _>(plain).is_ok();
+                        let _ = c.catch();
+                        ok
+                    })
+                })
+                .unwrap()
         };
         // A reference leaked to an object the script still holds frees nothing until the script lets go of it, so `release`
         // drops the script's own references and the memory is compared with a run that never made the call.
@@ -3093,6 +3116,39 @@ mod builtin_abort_tests {
         a_call_cut_off_in_its_last_ticks_leaves_nothing_behind(INTEGER_KEYS, "JSON.stringify(o)", "JSON.stringify of integer keys, near its end", 16);
     }
 
+    /// A copy of the properties, a seal and a freeze, and the descriptor object of each property, cut off mid-loop free what they
+    /// hold: the half-filled target, and the descriptors already made. A Proxy takes the same loops with its own, dearer, charge.
+    #[test]
+    fn an_aborted_property_loop_of_spread_assign_freeze_seal_and_descriptors_frees_what_it_holds() {
+        const PROXY_KEYS: &str = "var o = {}; for (var k = 0; k < 30000; k++) o['k' + k] = 1; var p = new Proxy(o, {}); p.k0;";
+        for (setup, script, what) in [
+            (STRING_KEYS, "({ ...o })", "object spread"),
+            (STRING_KEYS, "Object.assign({}, o)", "Object.assign"),
+            (STRING_KEYS, "Object.freeze(o)", "Object.freeze"),
+            (STRING_KEYS, "Object.seal(o)", "Object.seal"),
+            (STRING_KEYS, "Object.getOwnPropertyDescriptors(o)", "Object.getOwnPropertyDescriptors"),
+            (PROXY_KEYS, "({ ...p })", "object spread of a Proxy"),
+            (PROXY_KEYS, "Object.assign({}, p)", "Object.assign of a Proxy"),
+            (PROXY_KEYS, "Object.freeze(p)", "Object.freeze of a Proxy"),
+            (PROXY_KEYS, "Object.getOwnPropertyDescriptors(p)", "Object.getOwnPropertyDescriptors of a Proxy"),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, 40, 3, "");
+        }
+    }
+
+    /// A text of many numbers that each cost strtod a charge of their own is cut off between them.
+    #[test]
+    fn an_aborted_json_parse_of_heavy_numbers_frees_what_it_holds() {
+        a_call_cut_off_at_every_tick_leaves_nothing_behind(
+            "var n = '1234567890'.repeat(60) + 'e-100', t = '[' + Array(3000).fill(n).join(',') + ']'; t.charCodeAt(0);",
+            "JSON.parse(t)",
+            "JSON.parse of heavy numbers",
+            60,
+            3,
+            "",
+        );
+    }
+
     /// The names of a fast array and of a String object are made from its indices, and a long list of a prototype's names is
     /// released before for-in turns to its slow path; the 200,000 names of that prototype are cut at every tick, since the
     /// release is a short part of the call, and the prototype is dropped afterwards because a reference leaked to it frees
@@ -3114,6 +3170,69 @@ mod builtin_abort_tests {
         ] {
             a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, 40, 1, release);
         }
+    }
+
+    /// A reviver walk cut off at any tick frees the parse record, the property names it listed, the context object and the
+    /// value it holds. The sweep starts at a cap the plain parse fits under, so every cut it counts lies in the walk.
+    #[test]
+    fn an_aborted_json_parse_reviver_walk_frees_what_it_holds() {
+        const RV: &str = "var rv = function (k, v) { return v; }, rvdel = function (k, v) { return k === '' ? v : undefined; };";
+        for (setup, script, what) in [
+            ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rv)", "reviver over an array"),
+            ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rvdel)", "deleting reviver over an array"),
+            ("var t = '[' + '[1,2],'.repeat(399) + '[1,2]]';", "JSON.parse(t, rv)", "reviver over nested arrays"),
+            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":\"v' + i + '\"'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rv)", "reviver over an object of strings"),
+            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":{}'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rvdel)", "deleting reviver over integer keys"),
+        ] {
+            a_walk_cut_off_at_every_tick_leaves_nothing_behind(&format!("{RV} {setup}"), "JSON.parse(t)", script, what, 40);
+        }
+    }
+
+    /// The record the parse keeps for the reviver is freed in chunks that poll, so a cut off in that free, after the walk
+    /// has finished, leaves the parse result, the record and the revived value freed too. The sweep starts at the cap the
+    /// plain parse fits under.
+    #[test]
+    fn an_aborted_json_parse_record_free_frees_what_it_holds() {
+        const RV: &str = "var rv = function (k, v) { return typeof v === 'object' && !Array.isArray(v) ? {} : v; };";
+        a_walk_cut_off_at_every_tick_leaves_nothing_behind(
+            &format!("{RV} var t = '[' + '{{}},'.repeat(9999) + '{{}}]';"),
+            "JSON.parse(t)",
+            "JSON.parse(t, rv)",
+            "reviver replacing objects",
+            60,
+        );
+    }
+
+    /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent and must round correctly.
+    /// The random cases compare with `Number`, which rounds them right; an exact halfway point and a lone digit far beyond the
+    /// kept ones decide a rounding `Number` gets wrong, so those name the correctly rounded value.
+    #[test]
+    fn json_parse_of_long_numbers_matches_number() {
+        expect_ok_at(
+            "long numbers",
+            "function invoke(i){ \
+               var seed = 12345; function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; } \
+               function digits(n) { var s = ''; for (var k = 0; k < n; k++) s += rnd(10); return s; } \
+               function check(t, want) { var a = JSON.parse(t), b = arguments.length > 1 ? want : Number(t); if (!Object.is(a, b)) throw new Error(t.length + ' chars: ' + a + ' vs ' + b + ' for ' + t.slice(0, 40)); } \
+               for (var c = 0; c < 24; c++) { \
+                 var sign = rnd(3) === 0 ? '-' : '', n = 1030 + rnd(500), t; \
+                 switch (c % 4) { \
+                   case 0: t = sign + (1 + rnd(9)) + digits(n) + 'e-' + (n - 5 + rnd(10)); break; \
+                   case 1: t = sign + '0.' + '0'.repeat(rnd(300)) + (1 + rnd(9)) + digits(n); break; \
+                   case 2: t = sign + (1 + rnd(9)) + '.' + digits(n) + 'E' + (rnd(2) ? '+' : '-') + rnd(200); break; \
+                   default: t = sign + '0.' + digits(n) + 'e' + (rnd(2) ? '+' : '-') + rnd(300); \
+                 } \
+                 check(t); \
+               } \
+               var half = '9007199254740993' + '0'.repeat(1100); \
+               check(half + 'e-1100', 9007199254740992); check(half + '1e-1101', 9007199254740994); \
+               check('-' + half + 'e-1100', -9007199254740992); check('-' + half + '1e-1101', -9007199254740994); \
+               check('0.' + '0'.repeat(1500), 0); check('-0.' + '0'.repeat(1500), -0); check('0.' + '0'.repeat(1100) + '1', 0); \
+               check('1' + '0'.repeat(1500) + 'e-1500', 1); check('1' + '0'.repeat(1500) + 'e-1501', 0.1); check('1e' + '0'.repeat(1500) + '5', 100000); \
+               check('1.5e-' + '0'.repeat(1500) + '400', 0); check('1' + '0'.repeat(400) + 'e-999999999999999', 0); \
+               return 'done'; }",
+            100,
+        );
     }
 
     /// Each localized string is a fresh flat copy of 40,000 characters (a slice shares its source and a repeat spends the
@@ -3152,6 +3271,18 @@ mod builtin_abort_tests {
         an_aborted_wide_typedarray_join_frees_what_it_holds => "var u = new Float64Array(1 << 19); u[0] = 1;", "u.join(', ')";
         an_aborted_typedarray_join_with_a_long_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 14), s = 'a'.repeat(1 << 12); u[0] = 1;", "u.join(s)";
         an_aborted_typedarray_join_with_a_long_wide_separator_frees_what_it_holds => "var u = new Uint8Array(1 << 12), s = String.fromCharCode(256).repeat(1 << 12); u[0] = 1;", "u.join(s)";
+        an_aborted_json_parse_of_a_long_wide_text_frees_what_it_holds => "var s = String.fromCharCode(256); while (s.length < (1 << 20)) s = s + s; s.length;", "JSON.parse('\"' + s + '\"')";
+        an_aborted_json_parse_of_a_long_latin1_text_frees_what_it_holds => "var s = String.fromCharCode(233); while (s.length < (1 << 21)) s = s + s; s.length;", "JSON.parse('\"' + s + '\"')";
+        an_aborted_json_parse_of_a_long_ascii_literal_frees_what_it_holds => "var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_escaped_literal_frees_what_it_holds => "var s = '\\\\n'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_wide_literal_frees_what_it_holds => "var s = String.fromCharCode(256); while (s.length < (1 << 17)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_latin1_literal_frees_what_it_holds => "var s = String.fromCharCode(233); while (s.length < (1 << 17)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_long_whitespace_frees_what_it_holds => "var s = ' '; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + '1]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_long_newlines_frees_what_it_holds => "var s = '\\n'; while (s.length < (1 << 19)) s = s + s; var t = '{\"a\":[' + s + '1]}'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_number_frees_what_it_holds => "var s = '7'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + ']'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_fraction_frees_what_it_holds => "var s = '7'; while (s.length < (1 << 19)) s = s + s; var t = '[1.' + s + 'e5]'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_of_a_long_identifier_frees_what_it_holds => "var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + ']'; t.charCodeAt(0);", "JSON.parse(t)";
+        an_aborted_json_parse_error_scan_frees_what_it_holds => "var s = '\\n'; while (s.length < (1 << 19)) s = s + s; var t = '[' + s + '-]'; t.charCodeAt(0);", "JSON.parse(t)";
         an_aborted_typedarray_slice_into_another_type_frees_what_it_holds => "var u = new Uint8Array(1 << 20); u[0] = 1; u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } };", "u.slice()";
     }
 
@@ -3201,6 +3332,38 @@ mod builtin_abort_tests {
     #[test]
     fn regexp_forward_named_back_references_finish_under_the_cap() {
         expect_ok("forward back-references", "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }");
+    }
+
+    // JSON.parse's reviver walk costs about 5,000 fuel a value (a call and a context object of its own) and polls 7 units at
+    // each. The victims hold enough values for the walk to pass the cap while the text parses under it (the cells below
+    // check that), so the cut lands in the walk.
+    abort_cases! {
+        json_parse_reviver_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return v; })";
+        json_parse_reviver_over_object => "var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_over_integer_keys => "var p = []; for (var i = 0; i < 1000; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}', function (k, v) { return v; })";
+        json_parse_reviver_that_deletes_over_array => "var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t, function (k, v) { return k === '' ? v : undefined; })";
+        json_parse_reviver_over_nested_arrays => "var t = '[' + '[1,2],'.repeat(519) + '[1,2]]'; JSON.parse(t, function (k, v) { return v; })";
+    }
+
+    /// The texts of the reviver cells parse under the cap on their own, so those cells end in the walk.
+    #[test]
+    fn the_reviver_victims_parse_under_the_cap() {
+        expect_ok("array text", "function invoke(i){ var t = '[' + '1,'.repeat(1499) + '1]'; JSON.parse(t); return 'done'; }");
+        expect_ok("object text", "function invoke(i){ var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("integer-key text", "function invoke(i){ var p = []; for (var i = 0; i < 1000; i++) p.push('\"' + i + '\":1'); JSON.parse('{' + p.join(',') + '}'); return 'done'; }");
+        expect_ok("nested text", "function invoke(i){ var t = '[' + '[1,2],'.repeat(519) + '[1,2]]'; JSON.parse(t); return 'done'; }");
+    }
+
+    /// A long source is cut off by the cap while it is converted, not after: the conversion polls every chunk.
+    #[test]
+    fn json_parse_of_a_long_text_is_cut_off_in_its_conversion() {
+        expect_abort("long text", &format!("function invoke(i){{ var s = {}; JSON.parse('\"' + s + '\"'); return 'done'; }}", big!(21)));
+    }
+
+    /// A long string literal is cut off by the cap while it is read.
+    #[test]
+    fn json_parse_of_a_long_string_literal_is_cut_off_within_it() {
+        expect_abort("long literal", "function invoke(i){ var s = 'x'; while (s.length < (1 << 19)) s = s + s; var t = '\"' + s + '\"'; t.charCodeAt(0); JSON.parse(t); return 'done'; }");
     }
 
     /// The victim builders must themselves finish under the cap their cell runs under, or a cell would end in its builder
