@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 22:12:15 +0400
+Subject: [PATCH] Fix NULL dereference when Function.prototype.bind() runs out of memory
+
+js_function_bind creates the JS_CLASS_BOUND_FUNCTION object first and allocates its
+JSBoundFunction record (target, this value and arguments) second. When that allocation
+fails the object is freed with u.bound_function still NULL, and
+js_bound_function_finalizer read the record through it; js_bound_function_mark did the
+same if a collection ran while the object had no record. The record takes 16 bytes per
+bound argument, so a script chooses its size: f.bind.apply(f, args) with 65000 arguments
+needs 1 MiB, and on a heap filled to within that distance of its cap exactly this
+allocation fails while the small object before it still fits.
+
+The finalizer and the mark function return when there is no record, like the finalizers
+of the other classes that keep their data in a separate block. The object never reaches a
+script in that state. Applies to this tree unchanged.
+
+Backported from TelegramMessenger/quickjs 90aae9a (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/90aae9a74e83fdbafceb2524509fb951dc2e8d53
+License: MIT
+---
+ quickjs.c |    4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index e902b44..c6d9132 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -7253,6 +7253,8 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
+     JSBoundFunction *bf = p->u.bound_function;
+     int i;
+ 
++    if (!bf)
++        return;
+     JS_FreeValueRT(rt, bf->func_obj);
+     JS_FreeValueRT(rt, bf->this_val);
+     for(i = 0; i < bf->argc; i++) {
+@@ -7268,6 +7270,8 @@ static void js_bound_function_mark(JSRuntime *rt, JSValueConst val,
+     JSBoundFunction *bf = p->u.bound_function;
+     int i;
+ 
++    if (!bf)
++        return;
+     JS_MarkValue(rt, bf->func_obj, mark_func);
+     JS_MarkValue(rt, bf->this_val, mark_func);
+     for(i = 0; i < bf->argc; i++)
+-- 
+2.56.0
+
