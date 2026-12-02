@@ -1190,6 +1190,17 @@ static void c397b59c_promise_combinator_out_of_memory(void)
     sweep_headroom(setup, "any", 64 * 1024, 48);
 }
 
+/* Object.prototype.toString is created on first use, here by the lookup of the assignment; the function being
+ * assigned is owned by the assignment and must be released when that lookup fails */
+static void c397dc5f_set_property_lazy_prototype_out_of_memory(void)
+{
+    static const char setup[] =
+        "function X() {}\n"
+        "X.prototype;\n"
+        "function f() { X.prototype.toString = function () {}; }\n";
+    sweep_headroom(setup, "", 2048, 16);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1218,6 +1229,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cd128cac_weak_map_symbol_key_teardown),
     CELL(cc35fdd9_set_prototype_out_of_memory),
     CELL(c397b59c_promise_combinator_out_of_memory),
+    CELL(c397dc5f_set_property_lazy_prototype_out_of_memory),
 };
 
 int main(int argc, char **argv)
