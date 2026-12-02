@@ -884,6 +884,7 @@ mod tests {
         let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();
         let rec = stored_like(&v, "h");
         assert_eq!(rec.deployed_by, None, "control: a boot install has no deployer");
+        assert!(v.matches_record("h", &rec), "control: the unmodified install matches");
         for field in ["code_written_by", "declarations_written_by", "props_written_by"] {
             let mut j = serde_json::to_value(&rec).unwrap();
             j[field] = serde_json::json!("alice");

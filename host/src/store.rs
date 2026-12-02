@@ -474,11 +474,8 @@ impl DeploymentRecord {
         self.dedupe_live_from_history();
     }
 
-    /// Advance the ADR-0191 D7 writer records for a write by `writer` (`None` when it was anonymous)
-    /// of the kind `authored` names, given the record stored before it. Only a deployment creates a
-    /// definition, so only it sets all three (the props writer included) without a prior record; a code
-    /// or policy write with none has no writer to name and leaves them unset, which reads false. Every
-    /// other write carries what it does not set.
+    /// Advance the ADR-0191 D7 writer records for a write by `writer` of the kind `authored`. Only a
+    /// deployment creates a definition, so a code or policy write with no prior record leaves them unset.
     pub fn apply_writers(&mut self, prior: Option<&DeploymentRecord>, authored: Authored, writer: Option<&str>) {
         let writer = writer.map(str::to_string);
         let Some(prior) = prior else {
