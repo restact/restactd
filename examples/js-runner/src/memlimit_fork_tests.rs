@@ -11,11 +11,29 @@ use std::process::{Command, Stdio};
 
 const KIB: usize = 1024;
 
+/// A red cell dies by SIGABRT or SIGSEGV; `ulimit -c 0` stops the core file but systemd-coredump still logs the crash, so the
+/// child makes itself non-dumpable.
+#[cfg(target_os = "linux")]
+fn no_core_record() {
+    extern "C" {
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    const PR_SET_DUMPABLE: std::ffi::c_int = 4;
+    // SAFETY: PR_SET_DUMPABLE takes one integer argument; the others are ignored and passed as zero.
+    unsafe {
+        prctl(PR_SET_DUMPABLE, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_core_record() {}
+
 /// Child half: runs the script in `MEMLIMIT_SCRIPT` under the heap in `MEMLIMIT_HEAP` and prints the answer on a
 /// marked line.
 #[test]
 #[ignore]
 fn memlimit_child() {
+    no_core_record();
     let (Ok(script), Ok(heap)) = (std::env::var("MEMLIMIT_SCRIPT"), std::env::var("MEMLIMIT_HEAP")) else { return };
     let heap: usize = heap.parse().unwrap_or(MIN_SCRIPT_HEAP_BYTES);
     let out = match run_with_heap(script.as_bytes(), b"", heap) {
