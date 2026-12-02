@@ -34,6 +34,8 @@ fn build_script() -> &'static PathBuf {
         // One copy under target/, renamed into place so a concurrent run never execs a half-written
         // file. The per-process name has no dot: rustc names its intermediate objects after the stem.
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        // Cargo creates it only when it compiles this test; something may have cleared it since.
+        std::fs::create_dir_all(&dir).expect("create CARGO_TARGET_TMPDIR");
         let tmp = dir.join(format!("build-script-t3-{}", std::process::id()));
         let out = dir.join("build-script-t3");
         let o = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
