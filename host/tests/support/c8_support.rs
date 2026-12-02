@@ -106,6 +106,8 @@ static BOOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// mutex alone no longer serializes anything (#874). Both drop together when the boot returns.
 fn boot_guard() -> (std::sync::MutexGuard<'static, ()>, std::fs::File) {
     let m = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Cargo creates it only when it compiles the test; something may have cleared it since.
+    std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("create CARGO_TARGET_TMPDIR");
     let f = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
