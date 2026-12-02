@@ -1,6 +1,7 @@
 //! A generator's parameter initialiser that creates a closure over `this`, `arguments` or the function's own name,
-//! and a mapped `arguments` object shared with a body closure, must keep the values it reads alive across a
-//! collection (quickjs-ng#1910). The verb is plain script with nothing hostile in it: the bug is the engine
+//! a mapped `arguments` object shared with a body closure or outliving its generator, and a generator held only by
+//! its own frame, must keep the values they read alive across a collection (quickjs-ng#1910). The verb is plain
+//! script with nothing hostile in it: the bug is the engine
 //! freeing the generator's frame values while a closure still reads them, then walking the freed object on the
 //! next collection. Runs the real js_runner.wasm, so it sees the wasm32 build. Skipped when the runner is not
 //! built; a panic under RESTACT_REQUIRE_JS=1.
@@ -74,6 +75,28 @@ fn a_mapped_argument_shared_with_a_generator_body_closure_survives_a_collection_
            var gen = ctor('a', 'arguments; leaked = (v) => (v ? (a = v) : a); yield;'); var g = gen(0); g.next(); \
            var o = {g: g, tag:'mapped'}; ref = new WeakRef(o); leaked(o); })(); \
            bad += alive(ref, 'mapped argument'); if (leaked().tag !== 'mapped') bad += 'mapped wrong;'; });",
+    );
+}
+
+#[test]
+fn a_mapped_arguments_object_outliving_its_generator_survives_a_collection_on_the_runner() {
+    cell(
+        r#"var GF = (function*(){}).constructor, ref; (function(){
+           var gen = GF('a', 'leaked = arguments; yield;'); var g = gen(0); g.next();
+           var o = {g: g, tag:'arguments'}; ref = new WeakRef(o); leaked[0] = o; })();
+           bad += alive(ref, 'the mapped arguments object');
+           if (leaked[0].tag !== 'arguments' || leaked[0].g.next().done !== true) bad += 'arguments object wrong;';"#,
+    );
+}
+
+#[test]
+fn a_generator_held_only_by_its_own_frame_survives_a_collection_on_the_runner() {
+    cell(
+        r#"var GF = (function*(){}).constructor, ref; (function(){
+           var gen = GF('self', 'leaked = arguments; self = yield 1; yield 2;'); var g = gen(0);
+           ref = new WeakRef(g); g.next(); g.next(g); })();
+           bad += alive(ref, 'a generator held by its own frame');
+           if (leaked[0].next().done !== true) bad += 'held generator wrong;';"#,
     );
 }
 

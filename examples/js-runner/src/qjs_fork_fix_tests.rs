@@ -832,7 +832,7 @@ objectTargetSurvivingWeakRef();
 "##.to_string());
 
 /// Cycle garbage past the engine's collection threshold, so a collection runs in the middle of a script. The
-/// runner exposes no gc(); the WeakRef checks below prove one ran.
+/// runner exposes no gc(); the reclaimed-generator control below proves the churn collects.
 const GC_CHURN: &str = r##"
 function gc() { for (var i = 0; i < 60000; i++) { var c = {}; c.self = c; } }
 var leaked = null;
@@ -873,7 +873,9 @@ var ref;
 })();
 alive(ref, "this in an async generator parameter initialiser");
 assert(leaked().tag, "async this");
-assert(typeof leaked().g.next, "function");
+leaked().g.next().then(
+    (r) => { if (r.value !== 1) globalThis.__err = "async this: the generator yielded " + r.value; },
+    (e) => { globalThis.__err = "async this: " + String(e); });
 "##);
 
 gc_case!(a_generator_parameter_initialiser_closure_over_its_own_name_keeps_the_frame_alive, r##"
@@ -933,6 +935,20 @@ var ref;
 alive(ref, "the mapped arguments object");
 assert(leaked[0].tag, "arguments");
 assert(leaked[0].g.next().done, true);
+"##);
+
+gc_case!(a_generator_held_only_by_its_own_frame_survives_a_collection, r##"
+var GeneratorFunction = (function* () {}).constructor;
+var ref;
+(function () {
+    const gen = GeneratorFunction("self", "leaked = arguments; self = yield 1; yield 2;");
+    const g = gen(0);
+    ref = new WeakRef(g);
+    g.next();
+    g.next(g);
+})();
+alive(ref, "a generator held by its own frame");
+assert(leaked[0].next().done, true);
 "##);
 
 // Controls: the shapes the fix must keep working.

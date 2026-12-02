@@ -3,25 +3,36 @@ From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 21:17:38 +0400
 Subject: [PATCH] Fix use-after-free of a generator captured by its parameter initialisers
 
-A generator or async generator whose parameter initialiser creates a closure
-that captures `this`, its own name or `arguments`, or whose mapped
-`arguments` is shared with a closure of its body, opened that var_ref
-during the prologue, before the generator object owned the frame. The
-var_ref was then not a GC object and held no reference to the generator, so
-a collection that reached the closure through a cycle decremented a count
-that was never incremented: heap-use-after-free in gc_decref_child() or
-js_dup(), the runner's trap on the next collection. The script is the verb
-author's own source.
+An open var_ref into a coroutine frame is a GC object holding a reference
+to the coroutine, so the collector sees closure -> var_ref -> coroutine. A
+generator or async generator gets its owner only after the initial resume,
+once the parameters are evaluated, and the code assumed nothing opened a
+var_ref before then. The prologue does: an arrow function in a parameter
+default that captures `this`, `arguments` or the function's own name, and
+every entry of a mapped `arguments` object; the closures the body makes
+later share the same var_ref.
+
+With the generator in a cycle reachable only through such a var_ref, the
+collector freed the generator and what only its frame referenced. Closing
+the var_ref then copied a frame value freed by that same collection, and
+the surviving closure or arguments object read it, or the next collection
+walked it: heap-use-after-free in gc_decref_child() or js_dup(), which
+usually ended the runner instance. It is plain script, the verb author's
+own source; a sloppy-mode generator whose `arguments` object outlives it
+needs no closure or default.
 
 js_coro_adopt_var_refs() now converts the var_refs open in the frame when
 cur_gc_obj is set, in both generator call paths, exactly as get_var_ref()
 does for the ones opened later. The comments that stated the old
 assumption are removed. The fork's tests/generator-prologue-var-ref-gc.js
-is not taken; the runner's cells cover its cases.
+is not part of this patch; its cases are in the runner's
+qjs_fork_fix_tests.rs.
 
 Backported from TelegramMessenger/quickjs 5e4785a (quickjs-ng#1917).
-quickjs-ng fixed the same bug (quickjs-ng#1910) in 9520aeb, which this tree's base lacks;
-the fork's version also covers `this` and the function name.
+quickjs-ng fixed the same bug (quickjs-ng#1910), `this` and the function name
+included, in 9520aeb with the same adoption, which this tree's base lacks;
+drop this patch when the base reaches it.
+
 Upstream: backport of https://github.com/TelegramMessenger/quickjs/commit/5e4785a0c240264df4ac117892027f214bddc6a8 (quickjs-ng fixed it in https://github.com/quickjs-ng/quickjs/commit/9520aeba5e894064f147de0eb68f674486b9b843)
 License: MIT
 ---
