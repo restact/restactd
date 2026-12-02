@@ -244,11 +244,28 @@ def cell_probe(port, pport):
         except OSError as e:
             st = f"error {e}"
         ok(f"P2 probe listener {path} -> {want}") if st and f" {want}" in st else bad(f"P2 probe listener {path}: wanted {want}, got {st}")
+    # P2's closed connections release their slots asynchronously, and a slot still held then
+    # turns one of the eight away, which lets the ninth in. So hold eight that each answer a
+    # request first, retrying until P2's slots have drained.
     probes = []
     try:
-        probes = [conn(pport) for _ in range(8)]; time.sleep(0.5)
-        r9 = refused(pport)
-        ok("P3 the probe listener's own cap of 8 holds") if r9 else bad("P3 a ninth probe connection was served")
+        t0 = time.monotonic(); served = False
+        while not served and time.monotonic() - t0 < 20:
+            for s in probes: s.close()
+            probes = []; served = True
+            for _ in range(8):
+                try:
+                    s = conn(pport); probes.append(s)
+                    s.sendall(head("/healthz", port=pport)); st, _ = read_response(s, 5)
+                except OSError:
+                    st = None
+                if not (st or "").startswith("HTTP/1.1 200"): served = False; break
+            if not served: time.sleep(0.2)
+        if not served:
+            bad("P3 eight probe connections were never all served")
+        else:
+            r9 = refused(pport)
+            ok("P3 the probe listener's own cap of 8 holds") if r9 else bad("P3 a ninth probe connection was served")
     except OSError as e:
         bad(f"P3 probe listener not reachable: {e}")
     st = healthz(port, 3)
