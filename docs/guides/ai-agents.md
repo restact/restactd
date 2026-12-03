@@ -278,7 +278,7 @@ For MCP, the documentation lists per-server network modes for local command serv
 
 Without a context the bridge falls back to the current context's stored token, which is your full authority. After starting the harness, have the agent call `put_object` on a throwaway object path, such as `scratch/grant-check`, on a read-only grant. It must fail with `403` `delegation-bound`. If it succeeds, the bridge is not on the grant context and the write landed with your full authority, so delete the object: name the context in the server's arguments as above.
 
-Where a harness gives no way to deny one directory, confines the MCP server along with the shell, or the repository is one you do not control (Cursor), run the agent as a separate operating-system user or in a container with its own home directory, and create the grant there.
+Where a harness gives no way to deny one directory, confines the MCP server along with the shell, or the repository is one you do not control, run the agent as a separate operating-system user or in a container with its own home directory, and create the grant there.
 
 Sources:
 
