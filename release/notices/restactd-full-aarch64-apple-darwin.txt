@@ -197,6 +197,8 @@ nu-ansi-term MIT
 num-bigint MIT OR Apache-2.0
 num-integer MIT OR Apache-2.0
 num-traits MIT OR Apache-2.0
+objc2-core-foundation Zlib OR Apache-2.0 OR MIT
+objc2-system-configuration Zlib OR Apache-2.0 OR MIT
 object Apache-2.0 OR MIT
 once_cell MIT OR Apache-2.0
 opentelemetry Apache-2.0
@@ -519,6 +521,8 @@ Used by:
   num-bigint
   num-integer
   num-traits
+  objc2-core-foundation
+  objc2-system-configuration
   object
   once_cell
   opentelemetry
@@ -589,10 +593,6 @@ Used by:
   smallvec
   socket2
   spki
-  sqlx-core
-  sqlx-macros
-  sqlx-macros-core
-  sqlx-postgres
   sse-stream
   stable_deref_trait
   stacker
@@ -7735,6 +7735,10 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 Used by:
   sqlx
+  sqlx-core
+  sqlx-macros
+  sqlx-macros-core
+  sqlx-postgres
 --------------------------------------------------------------------------------
 Apache License
 Version 2.0, January 2004
