@@ -122,7 +122,9 @@ lives only in that process's memory. One exchange runs at a time per process; co
 - **The bridge** takes the current token at each of its request entry points, where it already threads a
   per-request bearer into `HostClient::with_bearer`. Every host call it makes outside them, the start-up
   discovery read and the multi-route fan-out included, uses the same source. A test pins that no host call
-  leaves without it.
+  leaves without it. So the bridge skips the bearer-less shared OpenAPI lookup on a grant context and uses only
+  an operator override or the host's advertised document fetched with the grant token. Concurrent `401`s on one
+  token share a single exchange.
 
 Why: no bearer on disk, no second process, and nothing that stops working without saying so. A one-shot command
 pays one extra round trip and rotates the secret each run, which the host's failure-only limits allow.

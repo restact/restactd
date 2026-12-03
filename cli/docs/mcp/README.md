@@ -265,7 +265,10 @@ The bridge looks for an OpenAPI document to give verb tools real schemas. In ord
 `<base>/openapi.json` or `<base>/openapi.yaml`. If none is found, the tools take any object. A
 server that is down when the bridge starts is tried again on the next `tools/list`. When a request
 carries a token, the document the server advertises at its own address is fetched again with that
-token, so the schemas cover the verbs this caller can see; the token is never sent anywhere else.
+token, so the schemas cover the verbs this caller can see; the token is never sent anywhere else. On a
+grant context the bridge makes no request without the grant's token, so it skips the shared lookup and the
+`<base>/openapi.json` probe: only `RESTACT_MCP_OPENAPI` or the advertised document, fetched with the token,
+applies, and the `restact-mcp:spec/openapi` resource is absent.
 
 - `RESTACT_MCP_OPENAPI`: a file path or `http(s)://` URL to use instead. It only adds schemas to
   tools discovery already lists; it never adds tools. When it is set, it is the only source: a local
