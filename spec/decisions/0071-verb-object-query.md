@@ -233,8 +233,8 @@ for none or `0x01` then the `lp` value.
   column is ignored and the scan runs in path order. When no declaration of the column lets this
   caller read it (each is `shared`, or has a read ACL that refuses the caller without the row), a
   row whose filter hid the column reports the order value `text("")`. Every other row reports its
-  path: a row no declaration covers, a column with a declaration the caller can read, and a column
-  whose ACL depends on the row (`owner`, `prop:`, `readers:`).
+  path: a row that no declaration covers and that holds the column, a column with a declaration
+  the caller can read, and a column whose ACL depends on the row (`owner`, `prop:`, `readers:`).
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame

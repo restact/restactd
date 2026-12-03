@@ -251,7 +251,7 @@ The options, all optional:
 | Option | Meaning |
 |---|---|
 | `prefix` | Only objects whose path starts with this string. Default: the whole store. |
-| `orderBy` | A property name to sort by. Default: path order. The page is sorted by the property only if every declaration of that name is per-instance and its read ACL admits the caller on every object; otherwise `orderBy` is ignored and the page is in path order. A declaration by any verb counts. In that case a row reports `orderValue` `text("")` where the property is hidden from the caller and no declaration of that name lets the caller read it (each is `shared` or excludes them). Every other row reports its path: a row no declaration covers, a property with a declaration the caller can read, and a property whose read ACL depends on the object (`owner` or `prop:`). |
+| `orderBy` | A property name to sort by. Default: path order. The page is sorted by the property only if every declaration of that name is per-instance and its read ACL admits the caller on every object; otherwise `orderBy` is ignored and the page is in path order. A declaration by any verb counts. In that case a row reports `orderValue` `text("")` where the property is hidden from the caller and no declaration of that name lets the caller read it (each is `shared` or excludes them). Every other row reports its path: a row that no declaration covers and that holds the property, a property with a declaration the caller can read, and a property whose read ACL depends on the object (`owner` or `prop:`). |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
 | `limit` | Page size. The host clamps it to its per-call maximum. |
