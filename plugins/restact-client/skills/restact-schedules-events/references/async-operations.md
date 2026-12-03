@@ -37,8 +37,9 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
 - The key is at most **255 bytes** of printable ASCII, sent once; any other one is `400`
   `invalid-input` and nothing runs.
 - A replay with the same key returns the **original** result — safe against
-  network flakes and duplicated agents. A run that ended in an error keeps no
-  result, so a repeat after a `500`, `503` or `504` runs the action again.
+  network flakes and duplicated agents. A synchronous run that ended in an error
+  normally keeps no result, so a repeat after a `500`, `503` or `504` runs the
+  action again.
 - A repeat while the first request is still running → `409`; once it has
   finished, a repeat replays its result whatever the body. A request whose
   client timed out or disconnected keeps its key until its verb ends: `409`

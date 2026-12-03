@@ -48,7 +48,7 @@ A `500`, `503` or `504` can arrive after the write already happened. Retry witho
 
 Otherwise read back the state the call would have changed, and send it again only if the write is missing.
 
-An `Idempotency-Key` makes a resend safe only when no answer came back (a dropped connection, your own timeout) and you called with a credential: the repeat replays the first result, or answers `409` while the first still runs. It does not cover a `500`, `503` or `504` you received: a run that ended in an error keeps no result, so a repeat runs the action again. A server may ignore keys, and any server may ignore them from an anonymous caller.
+An `Idempotency-Key` makes a resend safe only when no answer came back (a dropped connection, your own timeout) and you called with a credential: the repeat normally replays the first result, or answers `409` while the first still runs. It does not cover a `500`, `503` or `504` you received: a run that ended in an error normally keeps no result, so a repeat runs the action again (when the host can't tell what was written, the key answers `409` instead). A server may ignore keys, and any server may ignore them from an anonymous caller.
 
 A node at its connection cap resets a new connection before any byte, so the client sees a connection error and no status; the request never ran, so retrying later or on another node is safe.
 
