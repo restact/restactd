@@ -12,7 +12,7 @@ advertises.
   "service": {
     "version": "0.1.0",
     "consistency": "conditional | atomic-invocation",
-    "objectBinding": "implicit | auto-create | strict",
+    "objectBinding": "implicit | strict",
     "accessorDispatch": true,
     "lifecycleHooks": true,
     "openapi": "/openapi.json",
@@ -21,7 +21,7 @@ advertises.
     "defaultCapabilities": { "world": "…", "interfaces": ["…"], "networkAccess": "none", "…": "…" }
   },
   "verbs": [
-    { "route": "docs:wordCount", "verb": { "name": "wordCount", "kind": "function",
+    { "route": "docs:wordCount", "ownedByCaller": false, "verb": { "name": "wordCount", "kind": "function",
         "binding": "collection", "capabilities": {"…": "…"}, "callGraph": [], "…": "…" } }
   ]
 }
@@ -29,7 +29,13 @@ advertises.
 
 Discovery lists only the verbs the caller may read or invoke (or owns), so two
 callers can see different lists; a bad credential gets `401`. Responses vary on
-the identity headers. Descriptors are redacted (per-property `default`/`acl`
+the identity headers. With `verb-owned-by-caller`, each entry carries `ownedByCaller`
+(beside `route` and `verb`, never inside `verb`): `true` when the caller owns the
+definition at that route and made the latest write of its code, every declaration and its data-property
+declarations (a write by another principal, changed or not, makes it `false`, as does a reown until the new owner rewrites them), `false` otherwise and always for the anonymous caller. It is
+advice, not authority; with the token absent, treat every verb as another principal's. Act on `true` only when the
+request path resolves over the listed routes to exactly one entry, the request is not on object data, the path holds no
+percent-encoded octet, and you accept that it says nothing of the verbs the entry composes (`callGraph`). Descriptors are redacted (per-property `default`/`acl`
 stripped); an authenticated read of `…:<verb>/meta` that the verb's `read`
 policy admits serves the full descriptor (a born-private verb's `meta` is
 owner-only, `403` for others).
@@ -39,7 +45,7 @@ owner-only, `403` for others).
 | Field | Acting on it |
 |---|---|
 | `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together; `conditional` = per-key last-writer-wins |
-| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns — `PUT /v1/<obj>` first, then deploy, else `409`. `auto-create`: deploy creates the object. `implicit`: independent planes |
+| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns and may write — `PUT /v1/<obj>` first, then deploy, else `409`. `implicit`: independent planes |
 | `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
 | `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |
 | `acceptedSourceLanguages` | the ONLY upload `Content-Type`s that won't `415`. No `text/javascript` here = no JS tier on this host |
@@ -62,7 +68,7 @@ owner-only, `403` for others).
 | `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
 | `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |
-| `object-binding` | a coupled verb↔object mode (`auto-create`/`strict`) is in effect (see `objectBinding`) |
+| `object-binding` | the coupled verb↔object mode (`strict`) is in effect (see `objectBinding`) |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
@@ -82,6 +88,7 @@ owner-only, `403` for others).
 | `delegated-tokens` | grants API `/v1/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /v1/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens) |
 | `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /v1/tokens/grants/redeem` |
 | `identity-actor` | `identity.actor()` returns `delegated` under a delegation (the actor id on a disclosing host) |
+| `mcp-delegated-tokens` | the `/mcp` facet admits a delegated token, each tool bounded as the equivalent HTTP request (a read-only grant refuses an action there); with `mcp-facet` and `delegated-tokens`; a path-scoped sub-token stays refused |
 | `identity-subject-kind` / `identity-real` | `identity.subject-kind()` (always advertised); `identity-real` only when the operator discloses real subjects (`RESTACT_IDENTITY_DISCLOSE_REAL`), else verbs read pairwise ids (ADR-0173) |
 | `object-set-subject` | verbs store the caller's real subject in a property with `set-subject`/`set-subject-at` |
 | `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
@@ -92,6 +99,7 @@ owner-only, `403` for others).
 | `query-input` | function input via `?input=`; a core rule, so every function path takes it and the token is always advertised |
 | `openapi-document` | `GET /openapi.json` — a generated OpenAPI 3.1 description of the live surface (always advertised on the reference host); merged with an operator-supplied base document when `RESTACT_OPENAPI_SPEC` is set (ADR-0055) |
 | `verb-schemas` | a deploy may declare `input_schema`/`output_schema` (JSON Schema 2020-12, ≤ 8 KiB each, advisory, never enforced); they appear as `inputSchema`/`outputSchema` in the verb's discovery entry and `meta`, and type `/openapi.json` and `restact mcp` tools (for an HTTP verb the declared output types `body`, not the whole tool result). Send the parameters only when this token is present |
+| `verb-owned-by-caller` | every discovery entry carries a boolean `ownedByCaller` (always advertised; ADR-0191). Absent member or token: another principal's code |
 | `verb-http-handler` | `http=true` deploys (with `request_headers`, `http_produces`, `redirects`): the verb sets its own status, `Location`, header fields and content type. `service.httpVerbs.requestHeaders` lists the request-header ceiling. An HTTP verb's descriptor carries `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) and lists `rest-act:plugin/request` and `/response` in `interfaces`. Send the parameters only when the token is present |
 | `webhook-verification` | `verify=<scheme>` and `verify_secret=<ref>` deploys: the host checks a webhook's signature and replay before the verb runs. `service.httpVerbs.webhookSchemes` lists the schemes (`github`, `stripe`, `slack`, `standard-webhooks`). Send the parameters only when the token is present; see `restact-publish-verbs/references/verifiers.md` |
 

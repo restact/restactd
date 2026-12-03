@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:41:15 +0400
+Subject: [PATCH] Throw out of memory when an atom cannot be allocated
+
+__JS_NewAtom() has no context: when the atom array cannot grow or the
+copy of the string cannot be allocated it returns JS_ATOM_NULL and throws
+nothing. JS_NewAtomStr(), under a comment that said it should generate an
+exception, JS_NewAtomUInt32() and JS_NewAtomInt64() passed that on, and
+their callers returned JS_EXCEPTION with no exception pending.
+
+Under a memory limit a script gets there with enough new property keys or
+identifiers to make the atom array grow on a nearly full heap, for example
+new Function() of a class with 65535 private fields. The result was an out
+of memory error with no exception pending, whose value was the internal
+"no exception" marker JS_UNINITIALIZED: the catch clause received a value
+of type "unknown".
+
+JS_NewAtomStr() throws the usual out of memory error now and the two
+integer variants go through it. Three callers did not look at the
+result and are made to: emit_push_const() fell back to the constant pool,
+set_array_length() went on to the next index without deleting the element
+and js_new_function_def() kept a function without a file name.
+
+Backport of the quickjs.c part of ae8e980 by John Preston, applied to this
+series: JS_NewAtomStrPoll throws the same error for a refused atom, and
+out of memory is catchable here (an InternalError), not uncatchable as in
+the fork. The fork's api-test.c cell is not taken.
+
+Upstream: backport of https://github.com/TelegramMessenger/quickjs/commit/ae8e980711dd592ca939c7484dd04b4d73c16be9 (not in quickjs-ng; quickjs-ng#1917)
+License: MIT
+---
+ quickjs.c | 31 +++++++++++++++++++++++--------
+ 1 file changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 028c419..1177c94 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -3881,6 +3881,7 @@ static void __JS_FreeAtom(JSRuntime *rt, uint32_t i)
+ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
+ {
+     JSRuntime *rt = ctx->rt;
++    JSAtom atom;
+     uint32_t n;
+     if (is_num_string(&n, p)) {
+         if (n <= JS_ATOM_MAX_INT) {
+@@ -3888,8 +3889,10 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
+             return __JS_AtomFromUInt32(n);
+         }
+     }
+-    /* XXX: should generate an exception */
+-    return __JS_NewAtom(rt, p, JS_ATOM_TYPE_STRING);
++    atom = __JS_NewAtom(rt, p, JS_ATOM_TYPE_STRING);
++    if (unlikely(atom == JS_ATOM_NULL))
++        JS_ThrowOutOfMemory(ctx);
++    return atom;
+ }
+ 
+ /* JS_NewAtomStr for a string a script chose: the hash of a long one is charged and polled a chunk at a time, so a key
+@@ -3898,6 +3901,7 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
+ static no_inline JSAtom JS_NewAtomStrPoll(JSContext *ctx, JSString *p)
+ {
+     JSRuntime *rt = ctx->rt;
++    JSAtom atom;
+     uint32_t n, h;
+     if (is_num_string(&n, p)) {
+         if (n <= JS_ATOM_MAX_INT) {
+@@ -3911,7 +3915,10 @@ static no_inline JSAtom JS_NewAtomStrPoll(JSContext *ctx, JSString *p)
+         js_free_string(rt, p);
+         return JS_ATOM_NULL;
+     }
+-    return __JS_NewAtomHashed(rt, p, JS_ATOM_TYPE_STRING, h);
++    atom = __JS_NewAtomHashed(rt, p, JS_ATOM_TYPE_STRING, h);
++    if (unlikely(atom == JS_ATOM_NULL))
++        JS_ThrowOutOfMemory(ctx);
++    return atom;
+ }
+ 
+ /* `str` may be pure ASCII or UTF-8 encoded */
+@@ -3948,8 +3955,7 @@ JSAtom JS_NewAtomUInt32(JSContext *ctx, uint32_t n)
+         JSValue val = js_new_string8_len(ctx, buf, len);
+         if (JS_IsException(val))
+             return JS_ATOM_NULL;
+-        return __JS_NewAtom(ctx->rt, JS_VALUE_GET_STRING(val),
+-                            JS_ATOM_TYPE_STRING);
++        return JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
+     }
+ }
+ 
+@@ -3963,8 +3969,7 @@ static JSAtom JS_NewAtomInt64(JSContext *ctx, int64_t n)
+         JSValue val = js_new_string8_len(ctx, buf, len);
+         if (JS_IsException(val))
+             return JS_ATOM_NULL;
+-        return __JS_NewAtom(ctx->rt, JS_VALUE_GET_STRING(val),
+-                            JS_ATOM_TYPE_STRING);
++        return JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
+     }
+ }
+ 
+@@ -11078,6 +11083,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
+                 /* faster to iterate */
+                 while (cur_len > len) {
+                     atom = JS_NewAtomUInt32(ctx, cur_len - 1);
++                    if (unlikely(atom == JS_ATOM_NULL))
++                        return -1;
+                     ret = delete_property(ctx, p, atom);
+                     JS_FreeAtom(ctx, atom);
+                     if (unlikely(!ret)) {
+@@ -25059,7 +25066,9 @@ static __exception int emit_push_const(JSParseState *s, JSValue val,
+         /* warning: JS_NewAtomStr frees the string value */
+         js_dup(val);
+         atom = JS_NewAtomStr(s->ctx, JS_VALUE_GET_STRING(val));
+-        if (atom != JS_ATOM_NULL && !__JS_AtomIsTaggedInt(atom)) {
++        if (atom == JS_ATOM_NULL)
++            return -1;
++        if (!__JS_AtomIsTaggedInt(atom)) {
+             emit_op(s, OP_push_atom_value);
+             emit_u32(s, atom);
+             return 0;
+@@ -33858,6 +33867,8 @@ static __exception int js_parse_source_element(JSParseState *s)
+     return 0;
+ }
+ 
++static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd);
++
+ /* `filename` may be pure ASCII or UTF-8 encoded */
+ static JSFunctionDef *js_new_function_def(JSContext *ctx,
+                                           JSFunctionDef *parent,
+@@ -33923,6 +33934,10 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
+     //fd->pc2line_last_line_num = line_num;
+     //fd->pc2line_last_pc = 0;
+ 
++    if (fd->filename == JS_ATOM_NULL) {
++        js_free_function_def(ctx, fd);
++        return NULL;
++    }
+     return fd;
+ }
+ 
+-- 
+2.56.0
+

@@ -153,7 +153,7 @@ fn backends() -> [(&'static str, Option<&'static str>); 2] {
     [("in-process", None), ("process", Some("process"))]
 }
 
-const MODES: [&str; 3] = ["implicit", "auto-create", "strict"];
+const MODES: [&str; 2] = ["implicit", "strict"];
 
 fn deploy(port: u16, tok: Option<&str>, verb: &str, src: &str) -> (u16, String) {
     http(port, "POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"), tok, "text/javascript", src)
@@ -378,7 +378,7 @@ fn a_leading_wildcard_root_deploy_is_refused_to_a_non_operator() {
                 if mode == "implicit" {
                     assert_eq!(s, 403, "[{tag}] wildcard root deploy by a non-operator: {s} {body}");
                 } else {
-                    // The coupled modes refuse a wildcard-rooted verb outright today (409);
+                    // `strict` refuses a wildcard-rooted verb outright today (409);
                     // that stricter answer is kept, and 403 is equally acceptable.
                     assert!(s == 403 || s == 409, "[{tag}] wildcard root deploy by a non-operator: {s} {body}");
                 }

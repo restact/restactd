@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 20:43:07 +0400
+Subject: [PATCH] Fix out-of-bounds read in the RegExp compiler after a failed write
+
+Before it compiles a quantifier, re_parse_term passes the atom it has just emitted to
+re_need_check_adv_and_capture_init, which walks the opcodes and reads the operand of a
+range or of a back reference. Nothing checked that the atom had been emitted in full.
+When the byte code buffer cannot grow between such an opcode and its operand the buffer
+ends on the opcode (a failed DynBuf takes no further writes, see the previous patch) and
+the scan read one or two bytes past the allocation. A script reaches it under a heap cap
+in a regular expression literal or in new RegExp(): fill the heap, then compile a pattern
+sized so that the opcode is the last byte the buffer has room for.
+
+re_parse_term now reports the failure before it reads the atom back. The other places that
+patch or move what was emitted already test the buffer or fail in dbuf_claim.
+Applies to this tree unchanged.
+
+Backported from TelegramMessenger/quickjs e03318f (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/e03318f8a8e8a67aaf962fe49ac64b2882dceb3e
+License: MIT
+---
+ libregexp.c |    3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/libregexp.c b/libregexp.c
+index ea967e3..2da0e9c 100644
+--- a/libregexp.c
++++ b/libregexp.c
+@@ -2387,6 +2387,9 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
+             if (last_atom_start < 0) {
+                 return re_parse_error(s, "nothing to repeat");
+             }
++            /* the atom is read back below: it must have been emitted in full */
++            if (dbuf_error(&s->byte_code))
++                goto out_of_memory;
+             {
+                 bool need_capture_init, add_zero_advance_check;
+                 int len, pos;
+-- 
+2.56.0
+

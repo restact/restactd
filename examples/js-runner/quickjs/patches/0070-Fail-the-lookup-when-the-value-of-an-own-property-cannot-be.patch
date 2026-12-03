@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:42:35 +0400
+Subject: [PATCH] Fail the lookup when the value of an own property cannot be allocated
+
+Two own property readers create the value on demand and ignored a failed allocation:
+js_string_get_own_property, for the one character string of a String object index, and the
+fast array branch of JS_GetOwnPropertyInternal2, for the BigInt of a 64-bit typed array
+element. Both put JS_EXCEPTION in desc->value and answered "found", so
+Object.getOwnPropertyDescriptor returned a descriptor whose value is the engine's
+no-exception marker with the out of memory error pending. The script stores the descriptor
+before the next interrupt poll ends it, and a later job reads the marker as an ordinary
+value: typeof gives "unknown" and a for-in loop over it dereferences a NULL object.
+
+Both readers now return -1, which their callers already handle. Applies to this tree
+unchanged.
+
+Backported from TelegramMessenger/quickjs fe59eed (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/fe59eed74233b5b8690427f66e313997b9f5ff31
+License: MIT
+---
+ quickjs.c |    4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index c6d9132..6fcc0b9 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -10514,6 +10514,8 @@ retry:
+                         desc->getter = JS_UNDEFINED;
+                         desc->setter = JS_UNDEFINED;
+                         desc->value = JS_GetPropertyUint32(ctx, JS_MKPTR(JS_TAG_OBJECT, p), idx);
++                        if (unlikely(JS_IsException(desc->value)))
++                            return -1;
+                     } else if (flags_only) {
+                         *pflags = JS_PROP_WRITABLE | JS_PROP_ENUMERABLE |
+                             JS_PROP_CONFIGURABLE;
+@@ -48427,6 +48429,8 @@ static int js_string_get_own_property(JSContext *ctx,
+                     ch = string_get(p1, idx);
+                     desc->flags = JS_PROP_ENUMERABLE;
+                     desc->value = js_new_string_char(ctx, ch);
++                    if (unlikely(JS_IsException(desc->value)))
++                        return -1;
+                     desc->getter = JS_UNDEFINED;
+                     desc->setter = JS_UNDEFINED;
+                 }
+-- 
+2.56.0
+

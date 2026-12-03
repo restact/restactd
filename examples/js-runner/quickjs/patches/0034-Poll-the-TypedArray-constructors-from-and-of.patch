@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Tue, 1 Dec 2026 07:30:00 -0600
+Subject: [PATCH] Poll the TypedArray constructors, from and of
+
+new Uint8Array(arraylike), new T(typedArray) of another element type,
+TypedArray.from and TypedArray.of each ran a native loop over every
+element with no poll: 250 to 460 fuel an element for a number from an
+array-like, 190 to 245 for a conversion between element types, so a
+source of a million elements was one stretch of hundreds of millions of
+fuel (1.47G for new Uint8Array({length: 4 << 20})). An iterable was
+collected by a polled loop and then copied by the same unpolled one,
+and the intermediate array was freed in one run.
+
+The loops now add up the fuel of the elements they store and poll once
+that reaches 32,768 (41 units), debiting the rest after the loop without a poll.
+An element is weighed at what it was measured to cost: 500 fuel for a
+read, conversion and store from an array-like or collected array (253 to
+461 measured), 275 for a copy from another typed array and for an
+argument of of (189 to 245, about 230), plus 1,500 and 150 a character
+for a string element (1,792 for '12', 4,235 for 20 digits, 44,792 for
+300 characters) and 3,500 for an object element (1,130 with a valueOf,
+3,750 for a plain object). A call costs 8 units beside that, so a
+source of a few elements is not free.
+
+The array an iterable was collected into is freed a chunk of 32 at a
+time with a poll between chunks (45 fuel a number, 500 a string or an
+object), the array valid between chunks as set_array_length leaves it.
+A call that throws frees it the same way (the free of 64 Ki strings after
+a throw on the last item was 19M fuel), and a source the caller passed is
+only released. A stopped call frees what it holds and returns the
+exception, which the handler's caller already treats as the end of the run.
+
+No result changes.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 125 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 116 insertions(+), 9 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index ac388a7..13ecdc4 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -9018,10 +9018,18 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+ #define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
+ #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
+-#define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
++#define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the AggregateError constructor's conversion (1,000 to 4,500 fuel), beside the step's */
+ #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
+ #define JS_POLL_ARGLIST_COPY_UNITS 3 /* a chunk of an argument list copied from a fast array, with its later free (67 fuel an element measured; 3 units a chunk is 75) */
+ #define JS_POLL_ARGLIST_READ_UNITS 20 /* a chunk of an argument list read from an array-like or a holey array: a generic Get an element and its free (390 fuel a hole and 284 an array-like index measured; 20 units a chunk is 500) */
++#define JS_POLL_FUEL_TYPED_READ  500 /* an element a typed array constructor or from reads from an array-like or a collected iterable, with a number's conversion and store (253 to 461 fuel measured) */
++#define JS_POLL_FUEL_TYPED_STORE 275 /* an element copied from another typed array, or an argument of of (189 to 245 and about 230 measured) */
++#define JS_POLL_FUEL_TYPED_STRING 1500 /* a string element converted to a number, beside that and the 150 fuel a character costs (1,792 for '12', 4,235 for 20 digits, 44,792 for 300) */
++#define JS_POLL_FUEL_TYPED_CHAR   150 /* a character of a string element, parsed (about 150 fuel) */
++#define JS_POLL_FUEL_TYPED_OBJECT 3500 /* an object element, converted through its primitive value (1,130 with a valueOf, 3,750 for a plain object) */
++#define JS_POLL_TYPED_WORK      32768 /* fuel of elements stored that build up before they are charged and polled */
++#define JS_POLL_FUEL_FREE         45 /* a number or other value with no reference count freed with the array that held it (40 measured) */
++#define JS_POLL_FUEL_FREE_REF    500 /* a string or object freed with it (250 for a one-character string, 500 for an empty object) */
+ #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
+ #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
+ #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
+@@ -62385,6 +62393,57 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
+     return ret;
+ }
+ 
++/* The fuel a value costs to convert beyond a number's: a string is parsed and an object goes through its primitive value. */
++static inline int64_t js_typed_elem_fuel(JSValueConst val)
++{
++    int tag = JS_VALUE_GET_TAG(val);
++
++    if (tag == JS_TAG_OBJECT)
++        return JS_POLL_FUEL_TYPED_OBJECT;
++    if (tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE)
++        return JS_POLL_FUEL_TYPED_STRING + (int64_t)string_rope_get_len(val) * JS_POLL_FUEL_TYPED_CHAR;
++    return 0;
++}
++
++/* Frees the array an iterable was collected into, a chunk at a time with a poll between chunks: the free of a million
++   elements is one stretch of tens of millions of fuel. Always frees `arr`; nonzero means the handler stopped it and the
++   rest was freed without a poll. An array another reference holds, such as a source the caller passed, is only released. */
++static int js_free_collected_array(JSContext *ctx, JSValue arr)
++{
++    JSObject *p;
++    JSValue *values;
++    uint32_t n;
++    int64_t work = 0;
++    int ret = 0;
++
++    if (JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT) {
++        p = JS_VALUE_GET_OBJ(arr);
++        if (p->class_id == JS_CLASS_ARRAY && p->fast_array && JS_REF_COUNT(p) == 1) {
++            values = p->u.array.u.values;
++            n = p->u.array.count;
++            while (n > 0 && !ret) {
++                uint32_t lo = n > JS_POLL_GENERIC_CHUNK ? n - JS_POLL_GENERIC_CHUNK : 0;
++                while (n > lo) {
++                    JSValue v = values[--n];
++                    values[n] = JS_UNDEFINED;
++                    work += JS_VALUE_HAS_REF_COUNT(v) ? JS_POLL_FUEL_FREE_REF : JS_POLL_FUEL_FREE;
++                    JS_FreeValue(ctx, v);
++                }
++                /* the array stays valid between chunks, as set_array_length leaves it */
++                p->u.array.count = n;
++                p->prop[0].u.value = js_uint32(n);
++                if (n > 0) {
++                    ret = js_poll_work(ctx, work);
++                    work = 0;
++                }
++            }
++            js_interrupt_debit_small(ctx, work / JS_POLL_FUEL_PER_UNIT); /* the chunk since the last poll */
++        }
++    }
++    JS_FreeValue(ctx, arr);
++    return ret;
++}
++
+ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+ {
+@@ -62393,8 +62452,8 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+     JSValueConst args[2];
+     JSValue stack[2];
+     JSValue iter, arr, r, v, v2;
+-    int64_t k, len;
+-    int done, mapping;
++    int64_t k, len, work = 0;
++    int done, mapping, stopped;
+ 
+     mapping = false;
+     mapfn = JS_UNDEFINED;
+@@ -62441,6 +62500,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+                 goto exception_close;
+             if (done)
+                 break;
++            js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS); /* the define and the later free, beside the step's */
+             if (JS_DefinePropertyValueInt64(ctx, arr, k, v, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                 goto exception_close;
+         }
+@@ -62469,9 +62529,23 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+             if (JS_IsException(v))
+                 goto exception;
+         }
++        /* an array-like is as long as its length says, and the conversion of each element is charged before it is made */
++        work += JS_POLL_FUEL_TYPED_READ + js_typed_elem_fuel(v);
++        if (work >= JS_POLL_TYPED_WORK) {
++            if (js_poll_work(ctx, work)) {
++                JS_FreeValue(ctx, v);
++                goto exception;
++            }
++            work = 0;
++        }
+         if (JS_SetPropertyInt64(ctx, r, k, v) < 0)
+             goto exception;
+     }
++    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the elements since the last poll */
++    stopped = js_free_collected_array(ctx, arr);
++    arr = JS_UNDEFINED;
++    if (stopped)
++        goto exception;
+     goto done;
+ 
+  exception_close:
+@@ -62481,7 +62555,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+     JS_FreeValue(ctx, r);
+     r = JS_EXCEPTION;
+  done:
+-    JS_FreeValue(ctx, arr);
++    js_free_collected_array(ctx, arr); /* a throw leaves the collected array to be freed too */
+     JS_FreeValue(ctx, stack[0]);
+     JS_FreeValue(ctx, stack[1]);
+     return r;
+@@ -62492,6 +62566,7 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
+ {
+     JSValue v, obj;
+     int i;
++    int64_t work = 0;
+ 
+     v = js_int32(argc);
+     obj = js_typed_array_create(ctx, this_val, 1, vc(&v), true);
+@@ -62499,11 +62574,21 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
+         return obj;
+ 
+     for(i = 0; i < argc; i++) {
++        /* up to 65,535 arguments through apply or a spread */
++        work += JS_POLL_FUEL_TYPED_STORE + js_typed_elem_fuel(argv[i]);
++        if (work >= JS_POLL_TYPED_WORK) {
++            if (js_poll_work(ctx, work)) {
++                JS_FreeValue(ctx, obj);
++                return JS_EXCEPTION;
++            }
++            work = 0;
++        }
+         if (JS_SetPropertyUint32(ctx, obj, i, js_dup(argv[i])) < 0) {
+             JS_FreeValue(ctx, obj);
+             return JS_EXCEPTION;
+         }
+     }
++    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the elements since the last poll */
+     return obj;
+ }
+ 
+@@ -63782,7 +63867,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+             goto fail;
+         if (done)
+             break;
+-        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
++        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS); /* the conversion is charged where the typed array is filled */
+         if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
+             goto fail;
+         k++;
+@@ -63794,7 +63879,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+  fail:
+     JS_FreeValue(ctx, next_method);
+     JS_FreeValue(ctx, iter);
+-    JS_FreeValue(ctx, arr);
++    js_free_collected_array(ctx, arr);
+     return JS_EXCEPTION;
+ }
+ 
+@@ -63806,7 +63891,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
+     JSValue iter, ret, arr = JS_UNDEFINED, val, buffer;
+     uint32_t i;
+     int size_log2;
+-    int64_t len;
++    int64_t len, work = 0;
+ 
+     size_log2 = typed_array_size_log2(classid);
+     ret = js_create_from_ctor(ctx, new_target, classid);
+@@ -63841,13 +63926,27 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
+         val = JS_GetPropertyUint32(ctx, arr, i);
+         if (JS_IsException(val))
+             goto fail;
++        /* the source is an array-like of any length, or the array an iterable was collected into; the conversion of
++           each element is charged before it is made */
++        work += JS_POLL_FUEL_TYPED_READ + js_typed_elem_fuel(val);
++        if (work >= JS_POLL_TYPED_WORK) {
++            if (js_poll_work(ctx, work)) {
++                JS_FreeValue(ctx, val);
++                goto fail;
++            }
++            work = 0;
++        }
+         if (JS_SetPropertyUint32(ctx, ret, i, val) < 0)
+             goto fail;
+     }
+-    JS_FreeValue(ctx, arr);
++    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the elements since the last poll */
++    if (js_free_collected_array(ctx, arr)) {
++        arr = JS_UNDEFINED;
++        goto fail;
++    }
+     return ret;
+  fail:
+-    JS_FreeValue(ctx, arr);
++    js_free_collected_array(ctx, arr); /* a borrowed source is only released */
+     JS_FreeValue(ctx, ret);
+     return JS_EXCEPTION;
+ }
+@@ -63863,6 +63962,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+     uint32_t i;
+     int size_log2;
+     JSArrayBuffer *src_abuf, *abuf;
++    int64_t work = 0;
+ 
+     obj = js_create_from_ctor(ctx, new_target, classid);
+     if (JS_IsException(obj))
+@@ -63909,12 +64009,19 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+     } else {
+         for(i = 0; i < len; i++) {
+             JSValue val;
++            work += JS_POLL_FUEL_TYPED_STORE;
++            if (work >= JS_POLL_TYPED_WORK) {
++                if (js_poll_work(ctx, work))
++                    goto fail;
++                work = 0;
++            }
+             val = JS_GetPropertyUint32(ctx, src_obj, i);
+             if (JS_IsException(val))
+                 goto fail;
+             if (JS_SetPropertyUint32(ctx, obj, i, val) < 0)
+                 goto fail;
+         }
++        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + work / JS_POLL_FUEL_PER_UNIT); /* the call, and the elements since the last poll */
+     }
+     return obj;
+  fail:
+-- 
+2.56.0
+

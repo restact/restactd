@@ -57,7 +57,7 @@ not accept deployment this way, and do not retry.
 | `400` | bad param (an unrecognised query parameter, `request_headers`/`http_produces`/`redirects` without `http=true`, a header name outside the ceiling, named in `detail`; unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` or `verb` over 1024 bytes, `calls` over 256 entries or an entry over `RESTACT_MAX_ROUTE_BYTES`, `produces` over 256 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
 | `400` | `verify` refused: not an action, a pattern route, a reserved accessor or lifecycle leaf, `redirects` other than none, an anonymous owner, `exec` not public, no `http=true`, `requires=object-cas` on any HTTP verb, `llm` granted (deploy a receiver with `llm=deny`), or `verify=none` on an owner-run verb without `runs_as`; `403` `secret-not-mount`, `secret-denied`, `secret-not-bound` or `secret-too-short` for the reference (see `references/verifiers.md`) |
 | `401` | anonymous mutation on an authed server — send a bearer token |
-| `403` | not the owner of the existing route/object; or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
+| `403` | not the owner of the existing route/object, or an owner the object's `$policy.write` leaves out (`strict`); or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
 | `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |
 | `409` | object-binding `strict`: the target object doesn't exist or isn't yours — `PUT /v1/<obj>` first |
 | `413` | module/source over the size cap (`payload-too-large`) |
@@ -65,12 +65,10 @@ not accept deployment this way, and do not retry.
 | `422` | `invalid-source` — the JS/Python failed the deploy-time parse; `detail` carries the engine message + line |
 | `503` | `unavailable` + `Retry-After` — the syntax check timed out (host busy / very large source); nothing stored, the source was not judged: retry the same upload |
 
-## Coupled binding modes (check `service.objectBinding`)
+## Binding modes (check `service.objectBinding`)
 
 - `implicit` (default only when the host has no authentication configured): verbs and object data are independent planes. An authenticated host defaults to `strict`.
-- `auto-create`: deploying onto a missing object creates an empty, caller-owned one.
-- `strict`: deploy requires the object to exist AND be owned by the deployer
-  (`409` otherwise). In both coupled modes, `DELETE /v1/<obj>` cascades to every
+- `strict`: deploy requires the object to exist (`409` otherwise) AND be owned by the deployer, who must also be allowed to write it (`403` when its `$policy.write` leaves the owner out). `DELETE /v1/<obj>` cascades to every
   verb anchored at the object (bound to it, or an `{id}` pattern beneath it); all-or-nothing, `403`
   unless you may manage (own) every one.
 

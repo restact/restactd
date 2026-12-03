@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Tue, 10 Nov 2026 13:02:48 +0400
+Subject: [PATCH] Detach a WeakRef in the first pass of reset_weak_ref()
+
+reset_weak_ref() cleared a WeakRef's target in its first pass but detached
+the WeakRef object only in the second, after the WeakMap values and
+FinalizationRegistry held values of that target were freed. When such a
+value was the last reference to a WeakRef for the same target, freeing it
+ran js_weakref_finalizer() with an undefined target while its record was
+still in the list being walked: abort() in get_first_weak_ref(). Symbol
+targets reach it because JS_FreeAtomStruct() runs with no GC phase active.
+
+The sentinel is now installed in the first pass, before any value is
+freed, so the second pass only frees the data.
+
+Backported from TelegramMessenger/quickjs 45c5b9b (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/45c5b9b734a30f8f61a06c434e6a8c9aceee334f
+License: MIT
+---
+ quickjs.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 87cd645..b2a2532 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -66068,6 +66068,12 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+         case JS_WEAK_REF_KIND_WEAK_REF:
+             wrd = wr->u.weak_ref_data;
+             wrd->target = JS_UNDEFINED;
++            /* Detach the WeakRef object now: the second pass can drop its
++               last reference (it may be a WeakMap value or a held value
++               for this same target, freed synchronously when the target is
++               a symbol), and its finalizer must then find the sentinel, not
++               a cleared target and a record still in this list. */
++            JS_SetOpaqueInternal(wrd->obj, &js_weakref_sentinel);
+             break;
+         case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY:
+             fre = wr->u.fin_rec_entry;
+@@ -66089,9 +66095,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+             js_free_rt(rt, mr);
+             break;
+         case JS_WEAK_REF_KIND_WEAK_REF:
+-            wrd = wr->u.weak_ref_data;
+-            JS_SetOpaqueInternal(wrd->obj, &js_weakref_sentinel);
+-            js_free_rt(rt, wrd);
++            /* the WeakRef object may already be freed, do not touch it */
++            js_free_rt(rt, wr->u.weak_ref_data);
+             break;
+         case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY: {
+             fre = wr->u.fin_rec_entry;

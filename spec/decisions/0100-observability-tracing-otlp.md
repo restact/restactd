@@ -216,8 +216,11 @@ isolation `invoke_core` runs in the child, which exports nothing (D9), and a spa
 hardened posture with no invocation span. The only roots are `http.server`, `restact.schedule.fire` and
 `restact.subscription.deliver`; verb lifecycle spans (`restact.verb.deploy`/`.property`/`.rollback`),
 `restact.object.delete` and `restact.mcp.call_tool` are children of a request. `restact.mcp.call_tool`
-is a child of `http.server` only (the `/mcp` transport is owned by the `rmcp` SDK, so there is no
-dedicated `restact.auth` seam). The blocking-pool hop `run_wasm_blocking` captures `Span::current()` and
+is a child of `http.server` only, and a `restact.auth` span is its child: the facet authenticates through
+`authenticate_in_span` like every other caller. *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D8):
+this note said the `/mcp` transport, owned by the `rmcp` SDK, left no dedicated `restact.auth` seam; the span now
+records `enduser.id`, the actor and the grant id for a facet call, and `restact.mcp.call_tool` carries no
+`enduser.id` field of its own.* The blocking-pool hop `run_wasm_blocking` captures `Span::current()` and
 enters it inside the task. SSE subscriptions get an event and a gauge, never a long-lived span (it
 would not export until it closes and is lost on `SIGKILL`). An async operation's continuation is a new
 root linked to its kickoff (D8).
@@ -235,7 +238,7 @@ root linked to its kickoff (D8).
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
 | `restact.isolation` | `in-process`/`process` | resource; metric | As a metric it is a per-point label on `restact.invoke.inflight` only. |
 | `restact.caller.kind` | `anonymous`, `user`, `sub-token`, `delegated` | span, metric | Derived from the principal's shape (`is_anonymous()`, `sub_scope`), never its id; `delegated` (changed by ADR-0109) for a request authenticated through a delegated token. `Principal` has no agent class, so there is no `agent` value. |
-| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | `Principal` carries no mechanism, so it is recorded inside `authenticate_request` onto the already-current `restact.auth` span; the span is minted by the caller (the shared `authenticate_in_span` helper, a few hand-minted sites, and MCP under `restact.mcp.call_tool`), and a source-shape test closes the set of direct callers. **Absent when no credential was presented** (anonymity belongs to `caller.kind`), so `restact.auth.decisions` counts presented credentials only and no metric counts unauthenticated requests; they are visible on spans and in the access log. |
+| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | `Principal` carries no mechanism, so it is recorded inside `authenticate_request` onto the already-current `restact.auth` span; the span is minted by the caller (the shared `authenticate_in_span` helper, a few hand-minted sites), and a source-shape test closes the set of direct callers. **Absent when no credential was presented** (anonymity belongs to `caller.kind`), so `restact.auth.decisions` counts presented credentials only and no metric counts unauthenticated requests; they are visible on spans and in the access log. |
 | `restact.auth.actor`, `restact.auth.grant_id` | delegated actor id; grant id | span (`restact.auth`), log only | Delegated requests only (ADR-0109). **Never a metric attribute** (cardinality). |
 | `enduser.id` | authenticated subject, **raw** | span, log only | Never on a metric. One facade function produces it. |
 | `restact.trace.parent_source` | `local`/`remote` | span | `remote` on every adopted parent (D8). |

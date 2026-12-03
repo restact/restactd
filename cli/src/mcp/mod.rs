@@ -14,6 +14,7 @@ mod blobs;
 mod bridge;
 mod config;
 mod forge;
+mod foreign;
 mod guide;
 mod listen;
 mod openapi;
@@ -224,6 +225,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.page_size,
                 docs,
                 openapi_env_configured,
+                config.foreign_actions,
             )
             .with_opt_in(
                 config.allow_verb_admin,
@@ -277,6 +279,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                 config.max_source_bytes,
                 config.max_blob_bytes,
                 config.file_root.clone(),
+                config.foreign_actions,
             )
             .await?;
         }

@@ -1,0 +1,214 @@
+//! Shared harness for the JS-runner tests that watch the runner's `monotonic-clock.now` reads: the real
+//! `js_runner.wasm` under wasmtime with a shadowed clock import that records the store's fuel at every
+//! read, a `log` import that records markers, and an optional trap in the clock at a chosen read after
+//! the `hot` marker (what a deadline-enforcing embedder's clock import does).
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::disallowed_methods)] // test code compiles the runner directly (ADR-0119 D1 pins production code)
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use wasmtime::component::{Component, Linker, Val};
+use wasmtime::{Config, Engine, Store, StoreContextMut, Trap};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+/// The host's guest stack ceiling.
+const HOST_GUEST_STACK_BYTES: usize = 1024 * 1024;
+
+/// Reads from the first `log('hot')` call at which a script's clock trap ends the instance.
+pub const HOT: &str = "hot";
+
+pub struct St {
+    wasi: WasiCtx,
+    table: ResourceTable,
+    reads: Vec<u64>,
+    /// Every `log` call: the message, the store's fuel and the number of clock reads so far.
+    logs: Vec<(String, u64, usize)>,
+    marker: Option<usize>,
+    trap_after_marker: Option<u64>,
+}
+impl WasiView for St {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+    }
+}
+
+#[derive(Debug)]
+struct ClockTrap;
+impl std::fmt::Display for ClockTrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("test deadline in the clock import")
+    }
+}
+impl std::error::Error for ClockTrap {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The call returned; the payload is the component's return value.
+    Returned(String),
+    /// The test's clock import ended the call.
+    ClockTrap,
+    /// The runner's own backstop (`unreachable`).
+    Backstop,
+    OutOfFuel,
+    Other(String),
+}
+
+pub struct Run {
+    pub outcome: Outcome,
+    /// Remaining fuel at each clock read.
+    pub reads: Vec<u64>,
+    /// Every `log` message with the fuel left and the reads seen when it was called.
+    pub logs: Vec<(String, u64, usize)>,
+    pub marker: Option<usize>,
+    pub fuel_used: u64,
+    /// Whether a second call on the same store was refused (true once an instance has trapped).
+    pub reentry_refused: bool,
+}
+impl Run {
+    pub fn logged(&self, msg: &str) -> bool {
+        self.logs.iter().any(|(m, _, _)| m == msg)
+    }
+    pub fn reads_after_marker(&self) -> usize {
+        self.marker.map_or(0, |m| self.reads.len() - m)
+    }
+}
+
+pub struct Opts {
+    pub fuel: u64,
+    /// `RESTACT_JS_MAX_TICKS`.
+    pub ticks: Option<u32>,
+    /// End the call in the clock import at this many reads after the `hot` marker.
+    pub trap_after_marker: Option<u64>,
+    /// The request input, the bytes after the script in the frame.
+    pub input: Vec<u8>,
+}
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { fuel: 1_500_000_000, ticks: None, trap_after_marker: None, input: Vec::new() }
+    }
+}
+
+pub fn runner_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+}
+
+pub struct Shared {
+    pub engine: Engine,
+    pub component: Component,
+    pub sha256: String,
+}
+
+/// The runner, or None when it is not built (a panic under `RESTACT_REQUIRE_JS=1`).
+pub fn shared() -> Option<&'static Shared> {
+    static S: OnceLock<Option<Shared>> = OnceLock::new();
+    S.get_or_init(|| {
+        let p = runner_path();
+        let wasm = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(_) if std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1") => {
+                eprintln!("skipping: js runner not built at {}", p.display());
+                return None;
+            }
+            Err(e) => panic!("RESTACT_REQUIRE_JS=1 but js_runner.wasm unavailable: {e}"),
+        };
+        // The host gives a guest 1 MiB of stack (host/src/wasm_exec/lifecycle.rs, `engine_config`); wasmtime's default is 512 KiB, which
+        // traps recursion the host's runner would end with its own stack limit.
+        assert!(
+            include_str!("../../src/wasm_exec/lifecycle.rs").contains("config.max_wasm_stack(1024 * 1024)"),
+            "the host's guest stack ceiling moved: update HOST_GUEST_STACK_BYTES"
+        );
+        let mut cfg = Config::new();
+        cfg.consume_fuel(true);
+        cfg.max_wasm_stack(HOST_GUEST_STACK_BYTES);
+        let engine = Engine::new(&cfg).unwrap();
+        let component = Component::new(&engine, &wasm).unwrap();
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&wasm).iter().map(|b| format!("{b:02x}")).collect()
+        };
+        Some(Shared { engine, component, sha256 })
+    })
+    .as_ref()
+}
+
+fn frame(script: &str, input: &[u8]) -> Val {
+    let mut f = vec![0x52, 0x41, 0x01];
+    f.extend_from_slice(&(script.len() as u32).to_le_bytes());
+    f.extend_from_slice(script.as_bytes());
+    f.extend_from_slice(input);
+    Val::List(f.into_iter().map(Val::U8).collect())
+}
+
+pub fn run(sh: &Shared, script: &str, o: &Opts) -> Run {
+    let mut linker = Linker::<St>::new(&sh.engine);
+    wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
+    linker.allow_shadowing(true);
+    linker
+        .instance("wasi:clocks/monotonic-clock@0.2.12")
+        .unwrap()
+        .func_wrap("now", |mut c: StoreContextMut<'_, St>, (): ()| -> wasmtime::Result<(u64,)> {
+            let fuel = c.get_fuel()?;
+            let st = c.data_mut();
+            st.reads.push(fuel);
+            if let (Some(m), Some(n)) = (st.marker, st.trap_after_marker) {
+                if (st.reads.len() - m) as u64 >= n {
+                    return Err(wasmtime::Error::new(ClockTrap));
+                }
+            }
+            Ok((st.reads.len() as u64,))
+        })
+        .unwrap();
+    linker.allow_shadowing(false);
+    linker
+        .instance("rest-act:plugin/host@0.1.0")
+        .unwrap()
+        .func_new("log", |mut c, _ty, args, _res| {
+            let fuel = c.get_fuel()?;
+            let st = c.data_mut();
+            let msg = match args.last() {
+                Some(Val::String(s)) => s.to_string(),
+                _ => String::new(),
+            };
+            if msg == HOT && st.marker.is_none() {
+                st.marker = Some(st.reads.len());
+            }
+            let n = st.reads.len();
+            st.logs.push((msg, fuel, n));
+            Ok(())
+        })
+        .unwrap();
+    linker.define_unknown_imports_as_traps(&sh.component).unwrap();
+
+    let mut wasi = WasiCtxBuilder::new();
+    if let Some(t) = o.ticks {
+        wasi.env("RESTACT_JS_MAX_TICKS", t.to_string());
+    }
+    let st = St {
+        wasi: wasi.build(),
+        table: ResourceTable::new(),
+        reads: Vec::new(),
+        logs: Vec::new(),
+        marker: None,
+        trap_after_marker: o.trap_after_marker,
+    };
+    let mut store = Store::new(&sh.engine, st);
+    store.set_fuel(o.fuel).unwrap();
+    let instance = linker.instantiate(&mut store, &sh.component).expect("instantiate runner");
+    let invoke = instance.get_func(&mut store, "invoke").expect("runner exports invoke");
+    let mut out = [Val::Bool(false)];
+    let outcome = match invoke.call(&mut store, &[frame(script, &o.input)], &mut out) {
+        Ok(()) => Outcome::Returned(format!("{:?}", out[0])),
+        Err(e) if e.downcast_ref::<ClockTrap>().is_some() => Outcome::ClockTrap,
+        Err(e) => match e.downcast_ref::<Trap>() {
+            Some(Trap::OutOfFuel) => Outcome::OutOfFuel,
+            Some(Trap::UnreachableCodeReached) => Outcome::Backstop,
+            _ => Outcome::Other(format!("{e:?}")),
+        },
+    };
+    let fuel_used = o.fuel - store.get_fuel().unwrap_or(0);
+    let reentry_refused = {
+        let mut out2 = [Val::Bool(false)];
+        invoke.call(&mut store, &[frame("function invoke(i){ return 'again'; }", b"")], &mut out2).is_err()
+    };
+    let st = store.into_data();
+    Run { outcome, reads: st.reads, logs: st.logs, marker: st.marker, fuel_used, reentry_refused }
+}
