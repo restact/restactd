@@ -3,7 +3,7 @@
 # CI has no macOS job, so this is the check for that store.
 #
 # Builds restactd and restact, runs `cargo test -p restact`, starts a local restactd (HS256 auth,
-# delegation on), then drives `restact grant create | get | rm` and checks with `security` that the secret
+# delegation on), then drives `restact grant create | get | mcp | rm` and checks with `security` that the secret
 # sits in the login Keychain (service restact, account the grant id) and never in grants/AGENT.toml.
 #
 # Needs cargo, curl and the `security` tool, and an unlocked login Keychain (an ssh session usually has none).
@@ -124,6 +124,26 @@ cli --context agent put gdemo "$TMP/gdata.json"
 rc_is "a write under a read-only grant is refused" 4
 if grep -qi 'secret' "$FILE" 2>/dev/null; then bad "the rotated secret reached grants/agent.toml"; else ok "still no secret in the file after the exchange"; fi
 if [ -n "$GID" ] && in_keychain "$GID"; then ok "the Keychain item survives the rotation"; else bad "the Keychain item is gone after the exchange"; fi
+
+say "restact mcp on the grant context (exchange through the Keychain)"
+secret_of() { security find-generic-password -s restact -a "$1" -w 2>/dev/null; }
+BEFORE="$(secret_of "$GID")"
+# The sleep keeps stdin open until the replies are written; the bridge exits when it closes.
+{
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mac-grant-check","version":"0"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_object","arguments":{"path":"gdemo"}}}'
+  sleep 8
+} | env -i PATH="$PATH" HOME="$HOME" RESTACT_CONFIG="$CFG" XDG_CONFIG_HOME="$TMP/xdg" "$CLI" --context agent mcp \
+  >"$TMP/mcp.out" 2>"$TMP/mcp.err"
+if grep -q '"id":2' "$TMP/mcp.out" && ! grep -q '"isError":true' "$TMP/mcp.out" && grep -q '\\"n\\":1' "$TMP/mcp.out"; then
+  ok "the bridge reads gdemo with the grant's token"
+else
+  bad "the bridge call failed: $(head -c 300 "$TMP/mcp.out") $(head -c 300 "$TMP/mcp.err")"
+fi
+AFTER="$(secret_of "$GID")"
+if [ -n "$BEFORE" ] && [ -n "$AFTER" ] && [ "$BEFORE" != "$AFTER" ]; then ok "the exchange rotated the secret in the Keychain"; else bad "the Keychain secret did not change through the bridge"; fi
+if grep -qi 'secret' "$FILE" 2>/dev/null; then bad "the bridge wrote a secret to grants/agent.toml"; else ok "still no secret in the file after the bridge"; fi
 
 say "create --force replaces the context and drops the old Keychain item"
 cli --context real grant create agent --label mac-check --force
