@@ -237,6 +237,30 @@ async fn no_host_call_goes_out_without_the_grants_bearer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_grant_context_enriches_tool_schemas_from_the_hosts_own_document_fetched_with_the_grants_bearer() {
+    let h = bridge_host(900).await;
+    h.with(|s| {
+        s.openapi = Some(json!({"openapi": "3.1.0", "paths": {"/v1/demo:greet": {"get": {
+            "x-restact-verb": {},
+            "requestBody": {"content": {"application/json": {"schema": {
+                "type": "object", "properties": {"grant_doc_marker": {"type": "string"}}}}}}}}}}))
+    });
+    let d = setup(&h);
+    let mut b = Bridge::start(&d, &[]);
+    let listed = b.rpc("tools/list", json!({}));
+    assert_ok(&listed, "tools/list");
+    assert!(listed.to_string().contains("grant_doc_marker"), "tools/list carries no schema from the host's document");
+    let (err, _) = b.close_and_collect();
+    no_secret(&err, "stderr");
+    let docs = h.to("GET", "/openapi.json");
+    assert!(!docs.is_empty(), "the document was never fetched: {:?}", h.requests());
+    for r in &docs {
+        n_of(r.header("authorization").expect("the document fetch carried no bearer"));
+    }
+    assert_eq!(h.errors(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_context_can_come_from_the_environment() {
     let h = bridge_host(900).await;
     let d = setup(&h);
