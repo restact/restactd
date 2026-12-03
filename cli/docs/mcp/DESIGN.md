@@ -616,7 +616,8 @@ seen caller's token. The real operational risk is the *opposite* direction: a no
 any network caller that simply omits the header acts with that env identity. Operators binding
 non-loopback should treat an env bearer as "default identity for anyone who can reach this port,"
 not as a private secret the bridge protects on their behalf — the bridge forwards headers
-verbatim and never mints, validates, or exchanges tokens itself.
+verbatim and never mints, validates, or exchanges tokens itself. The one exception is a stdio bridge on a
+`restact` grant context, which exchanges the grant for its own short-lived token; a listening bridge never does.
 
 Loopback is no boundary either: every local user and process can connect to a listener. So
 `RESTACT_MCP_LISTEN` together with `RESTACT_MCP_FILE_ROOT` or a fallback bearer (`RESTACT_MCP_BEARER`

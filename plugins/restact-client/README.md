@@ -29,7 +29,7 @@ required. The bridge picks its host in this order:
 Whatever the chosen host, a set `RESTACT_MCP_BEARER` is the token. Under `RESTACT_MCP_HOSTS`, give each
 host its own, `RESTACT_MCP_BEARER_<NAME>`; a global `RESTACT_MCP_BEARER` beside a host with no token of
 its own refuses to start, over stdio and under `RESTACT_MCP_LISTEN`, unless `RESTACT_MCP_SHARED_BEARER=1` shares it. The bridge prints
-one stderr line per host naming the token source (own, shared or none). `RESTACT_TOKEN` applies in step 2. Under `RESTACT_MCP_LISTEN` a
+one stderr line per host naming the token source (own, shared or none). `RESTACT_TOKEN` applies in step 2. A grant context chosen in step 2 (`RESTACT_CONTEXT=AGENT`) gives a stdio bridge its own exchanged token, and `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` beside it exits 2. Under `RESTACT_MCP_LISTEN` a
 context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds. Under `RESTACT_MCP_LISTEN`, `RESTACT_MCP_BEARER` (and `RESTACT_MCP_FILE_ROOT`) also need `RESTACT_MCP_ALLOW_SHARED_LISTENER=1` (with several hosts and a shared token, `RESTACT_MCP_SHARED_BEARER=1` too), because every local process can reach a listener. `RESTACT_MCP_LISTEN` needs a chosen server (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a context); with none the bridge exits 2.
 
 With a token, the bridge gates another principal's stateful actions: `RESTACT_MCP_FOREIGN_ACTIONS` is `refuse`, `read-only`
