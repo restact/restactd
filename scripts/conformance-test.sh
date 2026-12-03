@@ -368,7 +368,7 @@ webhook_leg() {
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
   grep -qE '^ +PASS OPT/SECRETS-BIRTH-POLICY ' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIRTH-POLICY must PASS"; RC=1; }
-  if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 4 ]; then echo "FAIL ($label webhook): all four OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
+  if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 5 ]; then echo "FAIL ($label webhook): all five OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
   rm -f "$out"
   stop_host

@@ -722,3 +722,57 @@ async fn a_natives_edges_do_not_depend_on_the_registry_it_registers_into() {
     assert_eq!(graphs[0], graphs[1], "the same edge kind whatever the target was when the native registered");
     assert_eq!(graphs[0], vec![edge(&format!("{t}nv:target"), "action")]);
 }
+
+/// A scheme-qualified entry names no verb on this host and used to be rewritten into a route-shaped
+/// string, so it is refused whole and nothing is deployed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let ns = ns();
+        for (i, entry) in ["https://other.example/v1/a:b", "http://other.example/a:b", "ftp://h/a:b"].into_iter().enumerate() {
+            let route = format!("{ns}u{i}:a");
+            let before = st.store.deployments().expect("deployments").len();
+            let r = deploy(&st, &tok, &format!("verb={route}&kind=action&calls={entry}")).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] calls={entry}: {}", be.name, r.text);
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{}] calls={entry}: {}", be.name, r.text);
+            assert_eq!(st.store.deployments().expect("deployments").len(), before, "[{}] calls={entry} deployed nothing", be.name);
+        }
+        // Guard: the scheme refusal is about `://`, so an ordinary entry beside it still deploys.
+        let route = format!("{ns}ok:a");
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=action&calls={ns}x:y")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+    }
+}
+
+/// A path that is not valid UTF-8 once decoded is the client's mistake and answers a JSON problem,
+/// never the extractor's plain-text rejection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let n = ns();
+        for (method, body) in [("GET", Vec::new()), ("PUT", b"{\"k\":\"v\"}".to_vec())] {
+            let r = send(&st, method, &format!("/v1/{n}%FF"), &tok, "application/json", body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] {method}: {}", be.name, r.text);
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{}] {method} answers a problem body, got: {}", be.name, r.text);
+        }
+    }
+}
+
+/// The `verb=` route is decoded strictly like `calls`: an invalid byte is refused, not turned into U+FFFD.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let n = ns();
+        let before = st.store.deployments().expect("deployments").len();
+        let r = deploy(&st, &tok, &format!("verb={n}%FF:x&kind=action")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] {}", be.name, r.text);
+        assert_eq!(r.json["restact_code"], "invalid-input", "[{}] {}", be.name, r.text);
+        assert_eq!(st.store.deployments().expect("deployments").len(), before, "[{}] deployed nothing", be.name);
+    }
+}

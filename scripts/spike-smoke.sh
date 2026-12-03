@@ -495,6 +495,17 @@ check_code "upload with 257 calls entries -> 400" 400 -X POST --data-binary @"$D
 PROD257="text/plain;x=$(printf 'a%.0s' $(seq 1 244))"
 check_code "upload with a 257-byte produces -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bound:prod&$WALL&produces=$PROD257"
 
+say "Deploy and path strictness: a URL in calls, bytes that are not UTF-8"
+check_code "upload with calls=https://... -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=strict:scheme&kind=action&calls=https://other.example/v1/a:b&$WALL"
+check_body "... and names invalid-input" "invalid-input" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=strict:scheme&kind=action&calls=https://other.example/v1/a:b&$WALL"
+check_nbody "... and the refused verb is not in discovery" "strict:scheme" "$B/.well-known/restact"
+check_code "upload with verb=a%FF:x -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=strictu8%FF:x&$WALL"
+check_nbody "... and nothing named strictu8 is in discovery" "strictu8" "$B/.well-known/restact"
+check_code "GET /v1/a%FF -> 400" 400 -X GET "$B/v1/strictu8%FF"
+check_body "... with an invalid-input problem body" '"restact_code":"invalid-input"' -X GET "$B/v1/strictu8%FF"
+check_code "PUT /v1/a%FF -> 400" 400 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/strictu8%FF"
+check_body "... with an invalid-input problem body (PUT)" '"restact_code":"invalid-input"' -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/strictu8%FF"
+
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
 check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"
 check_body "description reaches discovery" '"description":"Counts the words."' "$B/.well-known/restact"
@@ -1150,6 +1161,7 @@ check_body "discovery advertises object-policy"        '"object-policy"' "$B/.we
 check_body "discovery advertises property-inheritance" '"property-inheritance"' "$B/.well-known/restact"
 check_body "discovery advertises accessor dispatch"    '"bare-path-accessor-dispatch"' "$B/.well-known/restact"
 check_body "discovery advertises accessorDispatch flag" '"accessorDispatch":true' "$B/.well-known/restact"
+check_json "discovery advertises idempotency-key" "'idempotency-key' in d['service']['features']" "$B/.well-known/restact"
 
 say "Caller identity (ambient; ADR-0027) — anonymous on this host"
 IDP=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm

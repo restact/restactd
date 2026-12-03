@@ -1669,22 +1669,53 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 204).and_then(|_| contains(&r.allow.clone().unwrap_or_default(), "POST"))
     });
 
-    // Draft §taxonomy (Idempotency-Key): honouring the key is optional and has no feature token, so a
-    // server that re-executes is skipped; one that honours it must replay the original.
-    r.run_cond("REC/IDEM-01", |c| {
+    // Draft §taxonomy (Idempotency-Key): a server that advertises `idempotency-key` honours the key, so a
+    // repeat with the same key replays the original result (or is refused for a different payload).
+    r.run("REC/IDEM-01", Level::Optional("idempotency-key"), |c| {
         let h = &[("idempotency-key", "conf-K1")];
         c.send("POST", "/v1/conf:run", h, Some(b"echo one"))?;
         let replay = c.send("POST", "/v1/conf:run", h, Some(b"echo two"))?;
         if replay.status == 200 && replay.body.contains("two") && !replay.body.contains("one") {
-            return Ok(Some("the server does not honour Idempotency-Key (the repeat re-executed)".into()));
+            return Err("the server advertises idempotency-key but the repeat re-executed".into());
         }
         // The repeat carries a different payload, which the draft lets a server refuse.
         if replay.status == 422 {
-            return contains(&replay.body, "invalid-input").map(|_| None);
+            return contains(&replay.body, "invalid-input");
         }
         status(&replay, 200)?;
-        contains(&replay.body, "one")?;
-        Ok(None)
+        contains(&replay.body, "one")
+    });
+
+    // A deploy's `calls` entry is a verb route on this server, never a URL: a scheme-qualified entry is refused
+    // whole and nothing is deployed. A path that is not UTF-8 once decoded is a client error with a problem body
+    // on the data plane, and a `verb=` route that is not UTF-8 is refused at deploy.
+    r.run("CORE/CALLS-SCHEME-01", Must, |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let d = c.send("POST", "/v1/modules?verb=conf-cs:a&kind=action&calls=https://other.example/v1/a:b", &ct, Some(&wc))?;
+        vnd_problem(&d, 400, "invalid-input")?;
+        let disc = c.send("GET", "/.well-known/restact", &[], None)?;
+        if disc.body.contains("conf-cs:a") {
+            return Err("the refused deploy reached discovery".into());
+        }
+        Ok(())
+    });
+    r.run("CORE/PATH-UTF8-01", Must, |c| {
+        let g = c.send("GET", "/v1/conf-u8%FF", &[], None)?;
+        vnd_problem(&g, 400, "invalid-input").map_err(|e| format!("GET: {e}"))?;
+        let p = c.send("PUT", "/v1/conf-u8%FF", &[("content-type", "application/json")], Some(b"{\"k\":\"v\"}"))?;
+        vnd_problem(&p, 400, "invalid-input").map_err(|e| format!("PUT: {e}"))
+    });
+    r.run("CORE/PATH-UTF8-02", Must, |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let d = c.send("POST", "/v1/modules?verb=conf-u8d%FF:x&kind=action", &ct, Some(&wc))?;
+        vnd_problem(&d, 400, "invalid-input")?;
+        let disc = c.send("GET", "/.well-known/restact", &[], None)?;
+        if disc.body.contains("conf-u8d") {
+            return Err("the refused deploy reached discovery".into());
+        }
+        Ok(())
     });
 
     // Optional features, gated on the advertised set. Draft §Conformance.
@@ -4686,6 +4717,42 @@ fn webhook_headers(scheme: &str, key: &[u8], ts: u64, msg_id: &str, body: &[u8])
     }
 }
 
+/// A verify-gated action accepts POST only: any other method is `405` with `Allow` before verification, so the
+/// refusal needs no signature and carries no `signature-invalid` code.
+fn webhook_method_check(c: &Client) -> Result<(), String> {
+    let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
+        return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
+    };
+    let owner = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_OWNER").ok().filter(|p| !p.is_empty()).ok_or_else(|| {
+        format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_OWNER names no subject for the secret's verifiers member")
+    })?;
+    let key = format!("conformance-webhook-key-{}-padding", httpv_fresh_key("method"));
+    let route = "confwhmethod:recv";
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
+    let put = c.send(
+        "PUT",
+        &format!("/v1/{mount}/confwhmethod"),
+        &[("content-type", "application/json")],
+        Some(serde_json::json!({"value": key, "verifiers": verifiers}).to_string().as_bytes()),
+    )?;
+    if !(200..300).contains(&put.status) {
+        return Err(format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", put.status, truncate(&put.body)));
+    }
+    httpv_deploy(c, route, "action", &format!("&exec=public&runs_as=owner&verify=github&verify_secret={mount}/confwhmethod"))?;
+    let anon = c.anonymous();
+    for method in ["GET", "PUT", "DELETE"] {
+        let r = anon.send(method, &format!("/v1/{route}"), &[], None)?;
+        status(&r, 405).map_err(|e| format!("{method} with no signature: {e}"))?;
+        if r.body.contains("signature-invalid") {
+            return Err(format!("{method}: the refusal came from verification, not method routing: {}", truncate(&r.body)));
+        }
+        if !r.allow.clone().unwrap_or_default().contains("POST") {
+            return Err(format!("{method}: the 405 carries no Allow naming POST"));
+        }
+    }
+    Ok(())
+}
+
 /// One scheme: a correctly signed delivery runs the verb and its redelivery is the replay; a bad signature, a
 /// missing field and (where the scheme has a timestamp) a stale timestamp are `403` `signature-invalid` with
 /// the draft's reason.
@@ -5553,6 +5620,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/WEBHOOK-STRIPE", wtok, |c| webhook_scheme_check(c, "stripe", &listed));
         r.run("OPT/WEBHOOK-SLACK", wtok, |c| webhook_scheme_check(c, "slack", &listed));
         r.run("OPT/WEBHOOK-STANDARD", wtok, |c| webhook_scheme_check(c, "standard-webhooks", &listed));
+        r.run("OPT/WEBHOOK-METHOD", wtok, webhook_method_check);
     }
 
     // Discovery: an HTTP verb's descriptor carries `httpVerb`, and names the world and interfaces it imports.

@@ -5652,6 +5652,36 @@ mod tests {
         assert!(!head.contains("transfer-encoding"), "framing smuggled in: {head}");
     }
 
+    /// A server sends none of the reserved composition-budget headers until an extension defines them, so
+    /// a connector owner cannot name one in `splice.headers`, in any letter case.
+    #[test]
+    fn a_splice_header_named_a_reserved_restact_budget_field_is_refused() {
+        for name in ["restact-hop-limit", "restact-budget", "restact-deadline", "Restact-Hop-Limit", "RESTACT-BUDGET", "Restact-Deadline"] {
+            let raw = format!(r#"{{"headers":{{"{name}":"1"}}}}"#);
+            assert!(parse_splice(&raw).is_err(), "splice header {name} was accepted");
+        }
+        // Control: an ordinary lowercase header still parses.
+        assert!(parse_splice(r#"{"headers":{"x-api-key":"${secret:ws/1/secrets/k}"}}"#).is_ok());
+    }
+
+    /// The same names set by an embedder handler (or any caller of the mediated call) never reach the wire.
+    #[test]
+    fn a_handler_set_reserved_restact_budget_field_is_not_sent() {
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let mut r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"abc".to_vec());
+        for n in ["restact-hop-limit", "Restact-Budget", "RESTACT-DEADLINE"] {
+            r.headers.push((n.to_string(), "1".to_string()));
+        }
+        r.headers.push(("x-control".to_string(), "kept".to_string()));
+        dispatch(&st, &cfg, &alice(), &r).expect("performed");
+        let head = listener.requests()[0].to_ascii_lowercase();
+        assert!(head.contains("x-control: kept"), "the control header travels: {head}");
+        for n in ["restact-hop-limit", "restact-budget", "restact-deadline"] {
+            assert!(!head.contains(n), "{n} was sent: {head}");
+        }
+    }
+
     #[test]
     fn a_bodyless_request_carries_no_framing_headers() {
         // RFC 9110 8.6: a GET/DELETE with no content sends no `content-length: 0`.

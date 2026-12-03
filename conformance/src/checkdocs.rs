@@ -243,6 +243,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/ADDR-03" Core "Grammar";
     "CORE/ADDR-04" Core "Grammar";
     "CORE/ADDR-05" Core "Grammar";
+    "CORE/CALLS-SCHEME-01" Core "Errors";
+    "CORE/PATH-UTF8-01" Core "Grammar";
+    "CORE/PATH-UTF8-02" Core "Grammar";
     "CORE/BASE-01" Core "Base URL";
     "CORE/BASE-02" Core "Base URL";
     "CORE/BASE-03" Core "Base URL";
@@ -407,6 +410,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/JS-COMPOSE-DENY" Core "Composition";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-METHOD" HttpVerbs "Codes";
     "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
