@@ -192,7 +192,7 @@ Sources:
 
 - Claude Code: [Sandboxing](https://code.claude.com/docs/en/sandboxing) and [Settings](https://code.claude.com/docs/en/settings).
 - Codex: [Permissions](https://learn.chatgpt.com/docs/permissions) and [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
-- Cursor: [Sandbox](https://docs.grok.com/build/agents-window/reference/sandbox), [MCP](https://docs.grok.com/build/agents-window/mcp) and [Security](https://docs.grok.com/build/agents-window/agent/security), where cursor.com/docs redirects.
+- Cursor: [Sandbox](https://cursor.com/docs/reference/sandbox), [MCP](https://cursor.com/docs/mcp) and [Security](https://cursor.com/docs/agent/security), where cursor.com/docs redirects.
 
 ## Models in verbs
 
