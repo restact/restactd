@@ -76,6 +76,22 @@ check "a named limit below the default budget binds: 1.6% under 1.5 fails" 1 'FA
 d="$tmp/e4"; fx "$d" named_row/16 3.5 3.5 3.5 1.0 1.0 1.0 1.0
 check "a named row is judged on its median too" 0 '' "$d" "$lim"
 
+# precedence: a named limit beats COST_EXCEPTIONS and the regexp_replace_delete budget, and a control stays exact
+d="$tmp/h1"; fx "$d" tight_row/2047 1.6 1.6 1.6
+check "a named row also matched by COST_EXCEPTIONS keeps its named limit" 1 'FAIL' "$d" "$lim" 'COST_EXCEPTIONS=^tight_row'
+d="$tmp/h2"; fx "$d" regexp_replace_delete/2047 2.5 2.5 2.5
+check "a named limit on regexp_replace_delete beats its 3% budget" 1 'FAIL' "$d" 'QUICKJS_DIFF_EXCEPTION_LIMITS=regexp_replace_delete/2047=2.0'
+d="$tmp/h3"; fx "$d" control_loop/2047 0.5 0.5 0.5
+check "a control named in the limits list stays exact" 1 'FAIL: an interpreter-only control changed' "$d" 'QUICKJS_DIFF_EXCEPTION_LIMITS=control_loop/2047=1.0'
+d="$tmp/h4"; fx "$d" control_loop/2047 0.5 0.5 0.5
+check "the environment cannot loosen the control tolerance" 1 'FAIL: an interpreter-only control changed' "$d" $none CONTROL_TOLERANCE_PCT=5
+
+# a shipped limit
+d="$tmp/i1"; fx "$d" map_has_rope/16 3.7 3.7 3.7
+check "map_has_rope/16 at 3.7% passes its shipped limit" 0 'budget 3.8%' "$d"
+d="$tmp/i2"; fx "$d" map_has_rope/16 3.9 3.9 3.9
+check "map_has_rope/16 at 3.9% fails its shipped limit" 1 'FAIL: over the cost budget' "$d"
+
 # controls match at every offset, so the median does not excuse one
 d="$tmp/f1"; fx "$d" control_loop/2047 0 0 0 0
 check "a control that matches at every offset: pass" 0 'control_loop/2047 +median +\+0\.00%' "$d" $none
@@ -88,11 +104,15 @@ check "a control 0.0005% off (inside CONTROL_TOLERANCE_PCT): pass" 0 '' "$d" $no
 
 # a table that cannot be judged fails closed
 d="$tmp/g1"; fx "$d" row_a/2047 1.0 1.0; printf 'row_b/2047\t5\n' >>"$d/cost-patched-0.tsv"
-check "a patched row with no pristine figure: fail" 1 'no pristine figure' "$d" $none
+check "a patched row with no pristine figure: fail" 1 'FAIL: a row is on one side only' "$d" $none
+d="$tmp/g1b"; fx "$d" row_a/2047 1.0 1.0; printf 'row_b/2047\t5\n' >>"$d/cost-pristine-0.tsv"
+check "a pristine row with no patched figure: fail" 1 'FAIL: a row is on one side only' "$d" $none
 d="$tmp/g2"; fx "$d" row_a/2047 1.0 1.0 1.0; printf 'row_b/2047\t5\n' >>"$d/cost-pristine-0.tsv"; printf 'row_b/2047\t5\n' >>"$d/cost-patched-0.tsv"
 check "a row missing from some offsets: fail" 1 'measured at 1 of 3 offsets' "$d" $none
 d="$tmp/g3"; fx "$d" row_a/2047 1.0 1.0; rm "$d/cost-patched-16.tsv"
 check "an offset with no patched table: fail" 1 'offset 16 has no pristine and patched table' "$d" $none
+d="$tmp/g3b"; fx "$d" row_a/2047 1.0 1.0; rm "$d/cost-pristine-16.tsv"
+check "an offset with no pristine table: fail" 1 'offset 16 has no pristine and patched table' "$d" $none
 mkdir -p "$tmp/g4"
 check "no tables at all: fail" 1 'no cost tables' "$tmp/g4" $none
 

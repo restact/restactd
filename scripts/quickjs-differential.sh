@@ -19,9 +19,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
 OFFSETS="${QUICKJS_DIFF_OFFSETS:-0 16 32 48 64 80 96 112}"
 [ -n "${OFFSETS// /}" ] || { echo "quickjs-differential: QUICKJS_DIFF_OFFSETS is empty" >&2; exit 2; }
+norm=""
 for off in $OFFSETS; do
   case "$off" in ''|*[!0-9]*) echo "quickjs-differential: heap offset '$off' is not a number of bytes" >&2; exit 2 ;; esac
+  off=$((10#$off))
+  case " $norm " in *" $off "*) echo "quickjs-differential: heap offset $off is listed twice" >&2; exit 2 ;; esac
+  norm="$norm $off"
 done
+OFFSETS="${norm# }"
 W="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-differential.XXXXXX")"
 if [ "${KEEP:-0}" = 1 ]; then echo "work dir kept: $W"; else trap 'rm -rf "$W"' EXIT; fi
 mkdir -p "$W/wasm" "$W/cost"
@@ -43,6 +48,9 @@ P="$W/p"; Q="$W/q"
 echo "== pristine tree (the vendored layout with an empty series)"
 layout "$P"
 { cat examples/js-runner/quickjs/SOURCE; echo ALLOW_EMPTY_SERIES=1; } >"$P/examples/js-runner/quickjs/SOURCE"
+# The crate-level series carries the build.rs change that makes cargo rescan the crate when quickjs.c changes; without it
+# the padded source is never rebuilt after the first offset.
+cp -R examples/js-runner/quickjs/crate-patches "$P/examples/js-runner/quickjs/"
 QUICKJS_VENDOR_DIR="$P/examples/js-runner/quickjs" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
   >"$W/pristine-vendor.log" 2>&1 || { tail -n 30 "$W/pristine-vendor.log" >&2; echo "quickjs-differential: the pristine crate could not be vendored" >&2; exit 1; }
 # The runner reads the overflow flag patch 0033 adds; the unpatched engine never overflows (no stack limit on wasm32),
@@ -55,16 +63,22 @@ cp "$P/$QC" "$W/quickjs.c.pristine"
 cp "$Q/$QC" "$W/quickjs.c.patched"
 
 # build LABEL TREE OFFSET: the runner of one side at one offset. The pad is a zero-initialised array, so it lands in .bss
-# after all the data and moves only the heap start; the code is the same at every offset, and the build directory is
-# reused, so only quickjs.c and the link rebuild.
+# after all the data and moves the .bss that follows it and the heap start; the code is the same at every offset, and
+# the build directory is reused, so only quickjs.c and the link rebuild. A runner byte-identical to the previous
+# offset's means the pad did not reach the build.
 build() {
   local label="$1" tree="$2" off="$3"
-  cp "$W/quickjs.c.$label" "$tree/$QC"
-  [ "$off" -eq 0 ] || printf '\nchar restact_heap_pad[%s] __attribute__((aligned(16), used));\n' "$off" >>"$tree/$QC"
+  cp "$W/quickjs.c.$label" "$tree/$QC" || return 1
+  if [ "$off" -ne 0 ]; then
+    printf '\nchar restact_heap_pad[%s] __attribute__((aligned(16), used));\n' "$off" >>"$tree/$QC" || return 1
+  fi
   ( cd "$tree" && env -u CARGO_TARGET_DIR ./scripts/build-js-runner.sh ) >"$W/build-$label-$off.log" 2>&1 \
     || { tail -n 30 "$W/build-$label-$off.log" >&2; echo "quickjs-differential: the $label build failed at offset $off" >&2; return 1; }
   cp "$tree/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm" "$W/wasm/$label-$off.wasm" \
     || { echo "quickjs-differential: no $label runner at offset $off" >&2; return 1; }
+  if [ -n "${prev_off:-}" ] && cmp -s "$W/wasm/$label-$off.wasm" "$W/wasm/$label-$prev_off.wasm"; then
+    echo "quickjs-differential: the $label runner at offset $off is byte-identical to the one at offset $prev_off; the pad did not reach the build" >&2; return 1
+  fi
 }
 # measure LABEL TREE OFFSET: build, then run the cost corpus on the runner
 measure() {
@@ -79,6 +93,7 @@ run() { # $1 = runner, $2 = label
 }
 
 first=1
+prev_off=""
 start=$SECONDS
 for off in $OFFSETS; do
   t0=$SECONDS
@@ -96,6 +111,7 @@ for off in $OFFSETS; do
     run "$W/wasm/pristine-$off.wasm" pristine
     UPDATE='' run "$W/wasm/patched-$off.wasm" patched
   fi
+  prev_off="$off"
 done
 echo "== cost corpus: $(echo "$OFFSETS" | wc -w) heap offsets in $((SECONDS - start)) s"
 ./scripts/quickjs-differential-gate.sh "$W/cost" || { echo "quickjs-differential: the cost corpus is over budget" >&2; exit 1; }
