@@ -187,6 +187,13 @@ fn declared_call_entries(raw_query: Option<&str>) -> Result<Vec<String>, ()> {
     Ok(out)
 }
 
+/// Whether `s` begins with a URI scheme and `://` (RFC 3986 scheme grammar, any letter case).
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else { return false };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// A declared entry in the one spelling a discovery entry writes: the `/a/:x` alias joined as a route's
 /// is, then the object path without empty segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name.
 /// A `*:` pattern (`*/:x` joins to `*:x`) and an entry with no `:` are otherwise left as written; `{x}` is
@@ -1174,6 +1181,10 @@ async fn upload_module_inner(
         let which = q.split('&').find(|pair| pair.contains("%00")).and_then(|pair| pair.split('=').next()).unwrap_or("");
         return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("upload parameter '{which}' may not contain U+0000"), "");
     }
+    // `Query<UploadParams>` decodes `verb` lossily; the route is refused, not mangled, when it is not UTF-8.
+    if strict_decode_all(raw_query.as_deref(), "verb").is_err() {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "verb is not valid UTF-8".to_string(), "");
+    }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if non_canonical_object_path(&p.verb) {
         return non_canonical_problem(&p.verb);
@@ -1184,6 +1195,16 @@ async fn upload_module_inner(
     let Ok(call_entries) = declared_call_entries(raw_query.as_deref()) else {
         return problem(StatusCode::BAD_REQUEST, "invalid-input", "calls is not valid UTF-8".to_string(), &p.verb);
     };
+    // A scheme-qualified entry names no verb on this host; the grammar reserves the form for calls to other servers.
+    if let Some(e) = call_entries.iter().find(|e| has_uri_scheme(e)) {
+        let shown: String = e.chars().take(64).collect();
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("calls entry '{shown}' begins with a URI scheme; a calls entry names a route on this host"),
+            &p.verb,
+        );
+    }
     if let Some(resp) = declared_bounds_problem(&state, &p, &call_entries) {
         return resp;
     }

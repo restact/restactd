@@ -2658,6 +2658,11 @@ fn parse_splice(raw: &str) -> Result<Splice, String> {
                     "`splice.headers` name {name:?} is not a lowercase header name"
                 ));
             }
+            if is_reserved_budget_header(name) {
+                return Err(format!(
+                    "`splice.headers` name {name:?} is reserved for an extension this host does not offer"
+                ));
+            }
             let t = template
                 .as_str()
                 .ok_or_else(|| format!("`splice.headers.{name}` is not a string template"))?;
@@ -2976,7 +2981,7 @@ pub(crate) fn send(
     let framed: Vec<&(String, zeroize::Zeroizing<String>)> = spliced
         .headers
         .iter()
-        .filter(|(n, _)| !is_host_owned_header(n))
+        .filter(|(n, _)| !is_host_owned_header(n) && !is_reserved_budget_header(n))
         .collect();
     if framed.len() > cfg.ceilings.max_request_headers {
         return Err(EgressError::new(
@@ -3110,7 +3115,7 @@ pub(crate) fn send(
         .uri(url.as_str());
     for (name, value) in &spliced.headers {
         // D6: the host owns the framing headers; a caller may not set them.
-        if is_host_owned_header(name) {
+        if is_host_owned_header(name) || is_reserved_budget_header(name) {
             continue;
         }
         match (
@@ -3293,6 +3298,12 @@ fn is_host_owned_header(name: &str) -> bool {
         name,
         "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade"
     )
+}
+
+/// The composition-budget fields the protocol reserves for an extension that defines calls between
+/// servers: this host sends none of them, whatever case a handler spells the name in.
+fn is_reserved_budget_header(name: &str) -> bool {
+    ["restact-hop-limit", "restact-budget", "restact-deadline"].iter().any(|r| name.eq_ignore_ascii_case(r))
 }
 
 /// The reason a ureq failure happened, without its URL (which could carry a

@@ -101,13 +101,18 @@ async fn list_objects_handler_inner(
 pub(crate) async fn handle_v1(
     method: Method,
     state: State<Arc<AppState>>,
-    path: Path<String>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     params: Query<HashMap<String, String>>,
     headers: HeaderMap,
     deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     body: Bytes,
 ) -> Response {
     use tracing::Instrument as _;
+    // A path that is not valid UTF-8 once decoded is the client's mistake: a problem body, not the
+    // extractor's plain-text rejection, for every method alike.
+    let Ok(path) = path else {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "object path is not valid UTF-8".into(), "");
+    };
     let is_head = method == Method::HEAD;
     let eff_method = if is_head { Method::GET } else { method };
     // ADR-0100 D4: the ONE `restact.auth` span for this request, entered
