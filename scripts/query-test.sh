@@ -376,6 +376,7 @@ order_scope_leg() {
   case "$g" in *'"m"'*) bad "[$p] shared P: precondition, a row shows m: '$g'";; *) ok "[$p] shared P: precondition, no row shows m";; esac
   case "$g" in *"$SEC"*) bad "[$p] shared P: bob's verb query discloses the stale instance value: '$g'";; *) ok "[$p] shared P: no stale value in bob's verb page";; esac
   case "$g" in *'"path":"ordo/1"'*'"path":"ordo/2"'*'"path":"ordo/3"'*) ok "[$p] shared P: verb rows in path order";; *) bad "[$p] shared P: verb rows must be in path order, got '$g'";; esac
+  [ "$(printf '%s' "$g" | grep -o '"orderValue":""' | wc -l)" -eq 3 ] && ok "[$p] shared P: every orderValue is text(\"\")" || bad "[$p] shared P: wanted three orderValue \"\", got '$g'"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","descending":true,"limit":10}' "${BOB[@]}")"
   case "$g" in *"$SEC"*) bad "[$p] shared P desc: verb page discloses the stale value: '$g'";; *) ok "[$p] shared P desc: no stale value";; esac
   case "$g" in *'"path":"ordo/3"'*'"path":"ordo/2"'*'"path":"ordo/1"'*) ok "[$p] shared P desc: path order reversed";; *) bad "[$p] shared P desc: wanted ordo/3,2,1, got '$g'";; esac
@@ -386,6 +387,17 @@ order_scope_leg() {
   code "[$p] P redeployed instance, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *'"path":"ordo/2"'*'"path":"ordo/1"'*'"path":"ordo/3"'*) ok "[$p] public instance P: rows ordered by m";; *) bad "[$p] public instance P: wanted ordo/2,1,3 (m order), got '$g'";; esac
+
+  # (c) a read ACL that statically excludes bob on every row: the column sorts as absent, so each
+  # row reports orderValue text("") (not its path) and descending reverses the path tie-break.
+  code "[$p] P redeployed instance, read sub:alice" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["sub:alice"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
+  case "$g" in *"$SEC"*) bad "[$p] static-deny P: bob's verb page leaks the value: '$g'";; *) ok "[$p] static-deny P: no value in bob's verb page";; esac
+  case "$g" in *'"path":"ordo/1"'*'"path":"ordo/2"'*'"path":"ordo/3"'*) ok "[$p] static-deny P: path order";; *) bad "[$p] static-deny P: wanted ordo/1,2,3, got '$g'";; esac
+  [ "$(printf '%s' "$g" | grep -o '"orderValue":""' | wc -l)" -eq 3 ] && ok "[$p] static-deny P: every orderValue is text(\"\")" || bad "[$p] static-deny P: wanted three orderValue \"\", got '$g'"
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","descending":true,"limit":10}' "${BOB[@]}")"
+  case "$g" in *'"path":"ordo/3"'*'"path":"ordo/2"'*'"path":"ordo/1"'*) ok "[$p] static-deny P desc: path order reversed";; *) bad "[$p] static-deny P desc: wanted ordo/3,2,1, got '$g'";; esac
+  [ "$(printf '%s' "$g" | grep -o '"orderValue":""' | wc -l)" -eq 3 ] && ok "[$p] static-deny P desc: every orderValue is text(\"\")" || bad "[$p] static-deny P desc: wanted three orderValue \"\", got '$g'"
 }
 
 matrix "inproc"

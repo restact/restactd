@@ -23502,7 +23502,8 @@ async fn query_order_by_owner_does_not_leak_owner() {
 /// #261: a member hidden by a property read ACL orders as ABSENT and never appears
 /// in `orderValue`. bob cannot read `secret` (declared `read:[sub:alice]`); raw order
 /// would be 2 (aaa), 1 (bbb), 3 (ccc) with the values exposed. Expected: no value in
-/// the body and the rows in path order (all absent -> tied). RED today. The control
+/// the body and the rows in path order (all absent -> tied), each reporting the
+/// order-value text(""). RED today. The control
 /// asserts alice, who CAN read it, still gets the real ordering.
 #[tokio::test]
 async fn query_order_by_read_hidden_member_orders_as_absent() {
@@ -23520,6 +23521,20 @@ async fn query_order_by_read_hidden_member_orders_as_absent() {
         p1 < p2 && p2 < p3,
         "all rows are tied (member absent for bob), so they come back in path order, not hidden-value order: {body}"
     );
+    // An unreadable order-by property reports the order-value text(""), never the row's path.
+    assert_eq!(
+        body.matches(r#""orderValue":"""#).count(),
+        3,
+        "every row reports the absent order-value: {body}"
+    );
+    assert!(!body.contains(r#""orderValue":"ordq/"#), "orderValue must not fall back to the path: {body}");
+    // Descending reverses the whole order, the path tie-break included.
+    let (s, body) =
+        post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"secret","descending":true}"#).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (p1, p2, p3) = (body.find("ordq/1").unwrap(), body.find("ordq/2").unwrap(), body.find("ordq/3").unwrap());
+    assert!(p3 < p2 && p2 < p1, "descending reverses the path tie-break: {body}");
+    assert_eq!(body.matches(r#""orderValue":"""#).count(), 3, "descending reports text(\"\") too: {body}");
     // Control: the reader of the member keeps the real ordering and value.
     let alice = tok("alice");
     let (s, body) = post_as(&st, "/v1/ordq:run", &alice, br#"{"prefix":"ordq/","orderBy":"secret"}"#).await;
