@@ -51,7 +51,8 @@ layout "$P"
 # The crate-level series carries the build.rs change that makes cargo rescan the crate when quickjs.c changes; without it
 # the padded source is never rebuilt after the first offset.
 cp -R examples/js-runner/quickjs/crate-patches "$P/examples/js-runner/quickjs/"
-QUICKJS_VENDOR_DIR="$P/examples/js-runner/quickjs" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
+# The vendor script joins a patch path onto the working directory, so the tree is given relative to it.
+QUICKJS_VENDOR_DIR="$(realpath --relative-to="$ROOT" "$P/examples/js-runner/quickjs")" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
   >"$W/pristine-vendor.log" 2>&1 || { tail -n 30 "$W/pristine-vendor.log" >&2; echo "quickjs-differential: the pristine crate could not be vendored" >&2; exit 1; }
 # The runner reads the overflow flag patch 0033 adds; the unpatched engine never overflows (no stack limit on wasm32),
 # so a stub that says so lets the same runner source link against it.
