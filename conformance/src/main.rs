@@ -1921,7 +1921,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // The verb tier's `query` prefix is empty or ends in '/', as the object-listing prefix; any other
     // prefix returns a `query-page` with no rows and no cursor (Objects, Object Data Access). The
     // control proves the probe verb reaches the query, so the empty pages are the prefix rule's.
-    if r.features.contains("source-languages") {
+    if r.features.contains("source-languages") && disc.body.contains("text/javascript") {
         r.run("OPT/OBJQUERY-PREFIX-01", Optional("verb-object-query"), |c| {
             let hj = [("content-type", "application/json")];
             for p in ["confqpfx/a/1", "confqpfx/a/2", "confqpfx/ab/1", "confqpfxz/1"] {

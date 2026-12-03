@@ -302,7 +302,8 @@ impl NativeCtx {
     /// an uploaded `timeline:list` composes). Returns each readable object + an opaque,
     /// SEALED continuation token when more remain (ADR-0071 amendment); pass it back as
     /// `cursor` unchanged. A cursor this host did not issue for this exact query and caller
-    /// is `InvocationError { code: "invalid-input" }`.
+    /// is `InvocationError { code: "invalid-input" }`. A non-empty `prefix` must end in `/`, as the
+    /// object-listing prefix; any other prefix returns an empty page with no cursor and reads nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn query(
         &self,

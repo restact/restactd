@@ -156,7 +156,7 @@ The `obj` object has these methods:
 | `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host). Returns nothing. Feature `object-set-subject`. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
-| `obj.query(options)` | A page of objects under a path prefix. See [Store and query object data](object-data.md). |
+| `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix gives an empty page). See [Store and query object data](object-data.md). |
 
 A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes:
 

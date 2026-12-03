@@ -1404,9 +1404,9 @@ async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_o
         assert_eq!(fx.stored(&o).expect("stored")["$owner"], "alice", "[{n}] with its owner");
         assert_eq!(fx.prov(&o).await["updated"]["subject"], "bob", "[{n}] and its provenance");
         let as_bob = fx.run("bob", "run", &probe, &format!("query {dir}"));
-        assert!(!as_bob.iter().any(|l| l.contains(&o)), "[{n}] with no readable member, another caller does not list it: {as_bob:?}");
+        assert_eq!(as_bob, [format!("{probe}=p")], "[{n}] with no readable member, another caller does not list it (only the probe row): {as_bob:?}");
         let as_alice = fx.run("alice", "run", &probe, &format!("query {dir}"));
-        assert!(as_alice[0].starts_with(&format!("{o}=")), "[{n}] its owner still does: {as_alice:?}");
+        assert_eq!(as_alice, [format!("{o}=;{probe}=p")], "[{n}] its owner still does: {as_alice:?}");
         fx.must_put(&fx.alice, &o, r#"{"only":"2"}"#).await;
         assert_eq!(fx.members(&o).await["only"], "2", "[{n}] and it can be set again");
     }

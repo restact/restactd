@@ -213,6 +213,10 @@ prefix_grammar_leg() {
       qbody "[$p] prefix '$pre' (limit $limit): no cursor" '"cursor":null' q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
     done
   done
+  # An ungrammatical prefix is an empty page whatever the cursor holds, even one a grammatical prefix refuses.
+  qbody "[$p] prefix 't/rows' with a forged cursor: no rows" '"objects":[]' q:one '{"prefix":"t/rows","limit":5,"cursor":{"orderValue":"garbage","path":"x"}}'
+  qbody "[$p] prefix 't/rows' with a forged cursor: no cursor" '"cursor":null' q:one '{"prefix":"t/rows","limit":5,"cursor":{"orderValue":"garbage","path":"x"}}'
+  qrefused "[$p] control: the same forged cursor under a grammatical prefix is still refused" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"orderValue":"garbage","path":"x"}}'
   # A caller-chosen order and predicate do not rescue an ungrammatical prefix.
   qbody "[$p] prefix 't/rows' with order and predicate: no rows" '"objects":[]' \
         q:one '{"prefix":"t/rows","orderBy":"ord","predicate":{"key":"slot","value":"A"},"limit":50}'

@@ -422,6 +422,8 @@ pub(crate) mod wall_rig;
 
 #[cfg(test)]
 pub(crate) mod query_prefix_grammar_tests;
+
+#[cfg(test)]
 pub(crate) mod query_wall_tests;
 
 #[cfg(test)]
