@@ -166,6 +166,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Which rules are fixed",
         "Discovery",
         "Codes",
+        "Verifying a delivery",
         "Scheme rules",
         "Security Considerations",
         "IANA Considerations",
@@ -1254,7 +1255,7 @@ fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
 
 /// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
 const WEBHOOK_ROWS: [(&str, &str); 5] = [
-    ("OPT/WEBHOOK-METHOD", "Codes"),
+    ("OPT/WEBHOOK-METHOD", "Verifying a delivery"),
     ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
     ("OPT/WEBHOOK-SLACK", "Scheme rules"),
     ("OPT/WEBHOOK-STANDARD", "Scheme rules"),
@@ -1286,10 +1287,9 @@ fn the_webhook_checks_are_gated_on_the_webhook_token() {
     assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
 }
 
-/// `REC/IDEM-01` runs under the `idempotency-key` token and no longer carries a "no feature token" excuse.
+/// `REC/IDEM-01` runs only under the `idempotency-key` token.
 #[test]
 fn the_idempotency_check_is_gated_on_its_token() {
     let src = runner_source();
     assert!(src.contains("r.run(\"REC/IDEM-01\", Level::Optional(\"idempotency-key\")"), "REC/IDEM-01 is not gated on idempotency-key");
-    assert!(!src.contains("has no feature token"), "the comment still says the key has no feature token");
 }

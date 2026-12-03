@@ -814,7 +814,7 @@ A URL path containing `%00` (a decoded U+0000) is `400 invalid-input` on every r
 deletes included, before authentication; the query string is not checked, because verb input travels there.
 The upload parameters of `POST /v1/modules` (`verb`, `description`, `calls`, the schemas) may not contain `%00` either.
 
-A URL path that is not valid UTF-8 once decoded (`/v1/a%FF`) is `400 invalid-input` with a problem body on every data-plane method, and a deploy whose `verb` is not valid UTF-8 is refused the same way and deploys nothing.
+A URL path that is not valid UTF-8 once decoded (`/v1/a%FF`) is `400 invalid-input` with a problem body on every `/v1` route, and a deploy whose `verb` is not valid UTF-8 is refused the same way and deploys nothing.
 
 A JSON request body the host parses must not repeat a member name in any object, at any depth. Such a
 body is refused `400 invalid-input`, naming the member, after authentication and before any authorization

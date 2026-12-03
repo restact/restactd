@@ -108,10 +108,20 @@ pub(crate) async fn handle_v1(
     body: Bytes,
 ) -> Response {
     use tracing::Instrument as _;
-    // A path that is not valid UTF-8 once decoded is the client's mistake: a problem body, not the
-    // extractor's plain-text rejection, for every method alike.
-    let Ok(path) = path else {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", "object path is not valid UTF-8".into(), "");
+    // A path the extractor cannot read (not valid UTF-8 once decoded) is the client's mistake: a problem
+    // body, not the extractor's plain-text rejection, for every method alike.
+    let path = match path {
+        Ok(p) => p,
+        Err(rejection) => {
+            use axum::extract::{path::ErrorKind, rejection::PathRejection};
+            let detail = match &rejection {
+                PathRejection::FailedToDeserializePathParams(e) if matches!(e.kind(), ErrorKind::InvalidUtf8InPathParam { .. }) => {
+                    "object path is not valid UTF-8"
+                }
+                _ => "object path could not be read",
+            };
+            return problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), "");
+        }
     };
     let is_head = method == Method::HEAD;
     let eff_method = if is_head { Method::GET } else { method };

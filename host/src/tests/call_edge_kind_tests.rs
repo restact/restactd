@@ -723,8 +723,7 @@ async fn a_natives_edges_do_not_depend_on_the_registry_it_registers_into() {
     assert_eq!(graphs[0], vec![edge(&format!("{t}nv:target"), "action")]);
 }
 
-/// A scheme-qualified entry names no verb on this host and used to be rewritten into a route-shaped
-/// string, so it is refused whole and nothing is deployed.
+/// A scheme-qualified entry names no verb on this host: it is refused whole and nothing is deployed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing() {
     for be in backends() {
@@ -879,7 +878,8 @@ async fn a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing() {
             for route in [format!("{form}:go"), form.to_string()] {
                 let before = st.store.deployments().expect("deployments").len();
                 let r = deploy(&st, &tok, &format!("verb={route}&kind=action")).await;
-                assert!(r.status.is_client_error(), "[{}] verb={route} answered {}: {}", be.name, r.status, r.text);
+                assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] verb={route}: {}", be.name, r.text);
+                assert_eq!(r.json["restact_code"], "invalid-input", "[{}] verb={route}: {}", be.name, r.text);
                 assert_eq!(st.store.deployments().expect("deployments").len(), before, "[{}] verb={route} deployed something", be.name);
             }
         }

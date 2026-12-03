@@ -1671,7 +1671,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     // Draft §taxonomy (Idempotency-Key): a server that advertises `idempotency-key` honours the key, so a
     // repeat with the same key replays the original result (or is refused for a different payload).
+    // The draft lets a server ignore the key of the anonymous principal, so with no token a repeat that
+    // re-executes is the server declining, not a failure.
+    let idem_anon = r.anonymous;
     r.run("REC/IDEM-01", Level::Optional("idempotency-key"), |c| {
+        if idem_anon {
+            return Err(format!("{UNAVAILABLE}no RESTACT_CONFORMANCE_TOKEN: a server may ignore an Idempotency-Key from the anonymous principal"));
+        }
         let h = &[("idempotency-key", "conf-K1")];
         c.send("POST", "/v1/conf:run", h, Some(b"echo one"))?;
         let replay = c.send("POST", "/v1/conf:run", h, Some(b"echo two"))?;

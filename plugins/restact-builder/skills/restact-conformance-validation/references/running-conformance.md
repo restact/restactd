@@ -108,7 +108,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   required resource limits (wall-clock `504`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
-  refuses the changed payload with `422`); runs only on a server that advertises `idempotency-key`, else a SKIP.
+  refuses the changed payload with `422`); runs only on a server that advertises `idempotency-key`, else a SKIP; with no `RESTACT_CONFORMANCE_TOKEN` it also skips, because a server may ignore an anonymous caller's key.
 - **`SHOULD`:** a compute limit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`); a WARN
   if not. A server with no per-verb compute limit answers the setup's `fuel` declaration with `501`; the
   setup then deploys that fixture again without it.
