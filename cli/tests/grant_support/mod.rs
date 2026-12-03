@@ -77,6 +77,10 @@ pub struct St {
     pub delete_status: u16,
     pub protocol_errors: Vec<String>,
     pub exchanges: u32,
+    /// A field the create reply leaves out.
+    pub create_omit: Option<String>,
+    /// Runs when a redeem arrives, the way another process's write would.
+    pub redeem_hook: Option<Box<dyn Fn() + Send>>,
 }
 
 pub struct GrantHost {
@@ -159,6 +163,8 @@ pub async fn grant_host(expires_in: u64) -> GrantHost {
         delete_status: 204,
         protocol_errors: Vec::new(),
         exchanges: 0,
+        create_omit: None,
+        redeem_hook: None,
     }));
     let s = st.clone();
     let host = mock_router(move |req| handle(&s, req)).await;
@@ -191,11 +197,17 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             let label = c["label"].as_str().unwrap_or("").to_string();
             let mut g = grant_json(read_only, &label, now() + ttl);
             g["code"] = json!("code-1");
+            if let (Some(k), Some(o)) = (s.create_omit.clone(), g.as_object_mut()) {
+                o.remove(&k);
+            }
             json_reply(201, &g)
         }
         ("POST", "/v1/tokens/grants/redeem") => {
             if auth.is_some() {
                 s.protocol_errors.push("redeem carried an Authorization header".into());
+            }
+            if let Some(hook) = &s.redeem_hook {
+                hook();
             }
             let ok = body["code"] == "code-1"
                 && body["code_verifier"]

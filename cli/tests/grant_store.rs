@@ -195,6 +195,31 @@ fn a_held_lock_makes_a_second_one_wait_and_then_fail_with_a_clear_message() {
 }
 
 #[test]
+fn a_lock_timeout_names_the_context_and_the_lock_file() {
+    let d = Dir::new("lockmsg");
+    let s = FileStore::new(&d.config());
+    let _held = s.lock("agent", Duration::from_secs(1)).unwrap();
+    let e = s.lock("agent", Duration::from_millis(50)).err().expect("a second lock must fail").to_string();
+    assert!(e.contains("agent") && e.contains(&d.grants().join("agent.lock").display().to_string()), "{e}");
+}
+
+#[test]
+fn delete_waits_for_the_lock_and_never_unlinks_the_lock_file() {
+    let d = Dir::new("dellock");
+    let s = FileStore::new(&d.config());
+    s.save("agent", &record(SECRET0)).unwrap();
+    let held = s.lock("agent", Duration::from_secs(1)).unwrap();
+    let s2 = s.clone();
+    let t = std::thread::spawn(move || s2.delete("agent"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(d.grant_file("agent").exists(), "delete ran while another process held the lock");
+    drop(held);
+    t.join().unwrap().unwrap();
+    assert!(!d.grant_file("agent").exists());
+    assert!(d.grants().join("agent.lock").exists(), "a later locker must meet the same inode");
+}
+
+#[test]
 fn a_dropped_lock_can_be_taken_again() {
     let d = Dir::new("relock");
     let s = FileStore::new(&d.config());

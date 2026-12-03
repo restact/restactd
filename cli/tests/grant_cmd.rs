@@ -171,6 +171,94 @@ async fn a_failed_redeem_revokes_the_grant_and_leaves_no_local_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn create_on_a_host_without_delegated_tokens_is_exit_3_before_any_grant_request() {
+    let h = grant_host(900).await;
+    h.with(|s| s.features = vec!["delegated-client-actors".into()]);
+    let d = Dir::new("notokens");
+    user_setup(&d, &h.url(), true);
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
+    assert_eq!(o.code, 3, "{}", o.all());
+    assert!(o.err.contains("delegated-tokens"), "{}", o.err);
+    assert_eq!(grants_requests(&h), 0);
+    assert!(!d.grant_file("agent").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_reply_missing_a_field_revokes_the_grant_and_leaves_no_local_state() {
+    for field in ["code", "subject", "expires_at"] {
+        let h = grant_host(900).await;
+        h.with(|s| s.create_omit = Some(field.to_string()));
+        let d = Dir::new("omit");
+        user_setup(&d, &h.url(), true);
+        let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
+        assert_ne!(o.code, 0, "{field}: {}", o.all());
+        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len(), 1, "{field}: the grant must be revoked");
+        assert!(!d.grant_file("agent").exists(), "{field}");
+        assert!(!std::fs::read_to_string(d.config()).unwrap().contains("agent"), "{field}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_that_fails_after_a_failed_create_names_the_grant_and_the_command() {
+    let h = grant_host(900).await;
+    h.with(|s| {
+        s.redeem_status = 500;
+        s.delete_status = 500;
+    });
+    let d = Dir::new("stranded");
+    user_setup(&d, &h.url(), true);
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
+    assert_ne!(o.code, 0, "{}", o.all());
+    assert!(
+        o.err.contains(&format!("restact grant rm {GRANT_ID}")),
+        "the grant is live and the user needs the command to end it: {}",
+        o.err
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_save_revokes_the_grant_and_a_failed_revoke_is_reported() {
+    for delete_status in [204u16, 500] {
+        let h = grant_host(900).await;
+        h.with(|s| s.delete_status = delete_status);
+        let d = Dir::new("savefail");
+        user_setup(&d, &h.url(), true);
+        // A grants directory nobody can write to makes the save fail after the redeem.
+        std::fs::create_dir(d.grants()).unwrap();
+        std::fs::set_permissions(d.grants(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
+        std::fs::set_permissions(d.grants(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_ne!(o.code, 0, "{delete_status}: {}", o.all());
+        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len(), 1, "{delete_status}");
+        if delete_status != 204 {
+            assert!(o.err.contains(&format!("restact grant rm {GRANT_ID}")), "{}", o.err);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_force_restores_the_record_as_it_is_then_not_as_it_was_read_first() {
+    let h = grant_host(900).await;
+    let d = Dir::new("stale");
+    both(&d, &h.url());
+    let rotated = record_toml(&h.url(), "secret-rotated-by-another-process");
+    let (grant_file, dir) = (d.grant_file("agent"), d.0.clone());
+    // While the new grant is being redeemed, another process rotates the old secret and the
+    // directory of config.toml turns read-only, so the context entry cannot be written.
+    h.with(|s| {
+        s.redeem_hook = Some(Box::new(move || {
+            std::fs::write(&grant_file, &rotated).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }))
+    });
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent", "--force"]);
+    std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ne!(o.code, 0, "{}", o.all());
+    let after = std::fs::read_to_string(d.grant_file("agent")).unwrap();
+    assert!(after.contains("secret-rotated-by-another-process"), "the newer secret was overwritten: {after}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn create_refuses_a_context_name_that_is_not_a_valid_name() {
     let h = grant_host(900).await;
     let d = Dir::new("badname");
@@ -310,6 +398,64 @@ async fn parallel_commands_on_one_grant_context_leave_the_grant_live() {
     }
     assert!(!h.with(|s| s.revoked), "two processes exchanged one secret");
     assert_eq!(h.exchange_requests().len(), 12);
+}
+
+// ---- the bridge on a grant context ----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bridge_on_a_grant_context_is_exit_2_and_sends_nothing() {
+    let h = grant_host(900).await;
+    let d = Dir::new("bridge");
+    both(&d, &h.url());
+    let env = [("RESTACT_TOKEN", "full-authority-token"), ("RESTACT_MCP_BEARER", "full-authority-bearer")];
+    let o = restact(&d, &env, None, &["--context", "agent", "mcp"]);
+    assert_eq!(o.code, 2, "{}", o.all());
+    assert!(o.err.contains("grant context") && o.err.contains("bridge"), "{}", o.err);
+    let mut with_env = env.to_vec();
+    with_env.push(("RESTACT_CONTEXT", "agent"));
+    let o = restact(&d, &with_env, None, &["mcp"]);
+    assert_eq!(o.code, 2, "{}", o.all());
+    assert!(o.err.contains("grant context") && o.err.contains("bridge"), "{}", o.err);
+    for leak in ["full-authority-token", "full-authority-bearer"] {
+        assert!(!o.all().contains(leak), "{}", o.all());
+    }
+    assert!(h.requests().is_empty(), "nothing may reach the host: {:?}", h.requests());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bridge_on_the_users_own_context_is_not_refused_for_a_grant_beside_it() {
+    let h = grant_host(900).await;
+    let d = Dir::new("bridgeown");
+    both(&d, &h.url());
+    let o = restact(&d, &[], None, &["--context", "main", "mcp"]);
+    assert!(!o.err.contains("grant context"), "{}", o.err);
+}
+
+// ---- macOS keeps no grant until the Keychain store exists ---------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn on_macos_create_refuses_with_exit_3_before_any_request() {
+    let h = grant_host(900).await;
+    let d = Dir::new("macos-create");
+    user_setup(&d, &h.url(), true);
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
+    assert_eq!(o.code, 3, "{}", o.all());
+    assert!(o.err.contains("Keychain"), "{}", o.err);
+    assert!(h.requests().is_empty(), "{:?}", h.requests());
+    assert!(!d.grant_file("agent").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn on_macos_a_grant_file_is_not_used() {
+    let h = grant_host(900).await;
+    let d = Dir::new("macos-use");
+    both(&d, &h.url());
+    let o = restact(&d, &[], None, &["--context", "agent", "get", "x"]);
+    assert_eq!(o.code, 3, "{}", o.all());
+    assert!(o.err.contains("Keychain"), "{}", o.err);
+    assert!(h.requests().is_empty(), "{:?}", h.requests());
 }
 
 // ---- context show and rm ---------------------------------------------------------------------------------------------

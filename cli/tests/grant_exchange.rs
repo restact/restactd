@@ -149,9 +149,42 @@ async fn a_reply_about_another_subject_is_refused_and_its_token_never_returned()
     let h = grant_host(900).await;
     h.with(|s| s.reply_subject = "mallory".into());
     let d = Dir::new("subject");
-    let e = bounded(session(&d, &h.url()).token()).await.unwrap_err();
+    let s = session(&d, &h.url());
+    let e = bounded(s.token()).await.unwrap_err();
     assert!(matches!(e, GrantError::SubjectMismatch), "{e:?}");
     assert!(!e.to_string().contains("access-token"), "{e}");
+    // The host already retired the secret that was presented, so the grant is over.
+    let r = on_disk(&d);
+    assert!(r.ended && r.secret.is_none(), "{r:?}");
+    let before = h.requests().len();
+    let e = bounded(s.token()).await.unwrap_err();
+    assert_eq!(e.exit_code(), 4, "{e}");
+    assert_eq!(h.requests().len(), before, "an ended grant must not reach the host again");
+}
+
+#[tokio::test]
+async fn a_reply_that_carries_a_rotated_secret_saves_it_before_any_other_check() {
+    // No access token: the reply is unusable, but the old secret is spent.
+    let h = grant_host(900).await;
+    h.with(|s| s.script.push_back(Script::Reply(200, json!({"subject": SUBJECT, "grant_secret": "rotated-secret-xyz"}))));
+    let d = Dir::new("rotated-no-token");
+    let e = bounded(session(&d, &h.url()).token()).await.unwrap_err();
+    assert!(!matches!(e, GrantError::SubjectMismatch), "{e:?}");
+    assert_eq!(on_disk(&d).secret.unwrap().expose(), "rotated-secret-xyz");
+
+    // A wrong subject ends the grant, and the secret it carried is not kept.
+    let h = grant_host(900).await;
+    h.with(|s| {
+        s.script.push_back(Script::Reply(
+            200,
+            json!({"subject": "mallory", "access_token": "t", "grant_secret": "rotated-secret-abc"}),
+        ))
+    });
+    let d = Dir::new("rotated-mismatch");
+    let e = bounded(session(&d, &h.url()).token()).await.unwrap_err();
+    assert!(matches!(e, GrantError::SubjectMismatch), "{e:?}");
+    let r = on_disk(&d);
+    assert!(r.ended && r.secret.is_none(), "{r:?}");
 }
 
 // ---- save before use ---------------------------------------------------------------------------------
@@ -193,6 +226,49 @@ async fn a_token_is_never_returned_when_the_new_secret_could_not_be_saved() {
     assert!(!e.to_string().contains("access-token") && !e.to_string().contains("grant-secret-1"), "{e}");
     // The exchange was spent, so the grant is stranded; the disk still holds the old secret.
     assert_eq!(on_disk(&d).secret.unwrap().expose(), SECRET0);
+}
+
+// ---- removal and the lock ------------------------------------------------------------------------------------
+
+struct SlowSave {
+    inner: FileStore,
+}
+
+impl SecretStore for SlowSave {
+    fn load(&self, c: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.inner.load(c)
+    }
+    fn save(&self, c: &str, r: &GrantRecord) -> Result<(), GrantError> {
+        std::thread::sleep(Duration::from_millis(300));
+        self.inner.save(c, r)
+    }
+    fn delete(&self, c: &str) -> Result<(), GrantError> {
+        self.inner.delete(c)
+    }
+    fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> {
+        self.inner.lock(c, w)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_during_a_refresh_leaves_no_record_behind() {
+    let h = grant_host(900).await;
+    let d = Dir::new("delrace");
+    let inner = FileStore::new(&d.config());
+    inner.save("agent", &rec(&h.url())).unwrap();
+    let s = GrantSession::new(SlowSave { inner: inner.clone() }, "agent", &h.url(), false);
+    let refresh = tokio::spawn(async move { s.token().await.map(|_| ()) });
+    // The refresh holds the lock while its save sleeps; the delete comes in the middle.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let del = tokio::task::spawn_blocking(move || inner.delete("agent"));
+    let refreshed = refresh.await.unwrap();
+    del.await.unwrap().unwrap();
+    assert!(refreshed.is_ok(), "{refreshed:?}");
+    assert!(!d.grant_file("agent").exists(), "the refresh wrote the record back after the delete");
+    // A later refresh finds nothing and says so, rather than writing a record.
+    let s = GrantSession::new(FileStore::new(&d.config()), "agent", &h.url(), false);
+    assert!(bounded(s.token()).await.is_err());
+    assert!(!d.grant_file("agent").exists());
 }
 
 // ---- transport errors -----------------------------------------------------------------------------------
