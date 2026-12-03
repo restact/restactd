@@ -815,3 +815,43 @@ fn format_json_prints_one_object_per_check_matching_the_text_run() {
     assert!(seen.values().any(|r| r == "FAIL"), "the stub fails at least one check");
     assert_eq!(out.status.code(), text.code, "the exit code does not depend on the format");
 }
+
+// ---- OPT/JS-COMPOSE-DENY gate ------------------------------------------------------------------
+
+/// A stub that runs JavaScript and, when `composition` is off, grants a script no `compose`: the
+/// call answers `501`, as the draft's capability rules allow. With it on, the undeclared call is
+/// the `403` `not-declared` the check wants.
+fn js_compose_server(composition: bool) -> stub::Stub {
+    let mut features = vec!["source-languages"];
+    if composition {
+        features.push("composition");
+    }
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(features);
+    serve(move |req: &Req| match req.path() {
+        "/.well-known/restact" => Reply::json(200, doc.clone()),
+        "/v1/modules" => Reply::json(201, json!({})),
+        "/v1/jsx-nc:go" if composition => Reply::json(403, json!({"title": "forbidden", "restact_code": "not-declared"})),
+        "/v1/jsx-nc:go" => Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"})),
+        _ => Reply::json(404, json!({"title": "not found"})),
+    })
+}
+
+#[test]
+fn js_compose_deny_skips_when_composition_is_not_advertised() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = with_all_fixtures(dir.path());
+    let srv = js_compose_server(false);
+    let r = run_conformance(&srv.base, &as_env(&env));
+    assert_eq!(r.tag("OPT/JS-COMPOSE-DENY"), "SKIP", "{}", r.dump());
+    assert!(r.detail("OPT/JS-COMPOSE-DENY").contains("composition"), "{}", r.dump());
+}
+
+#[test]
+fn js_compose_deny_runs_when_composition_is_advertised() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = with_all_fixtures(dir.path());
+    let srv = js_compose_server(true);
+    let r = run_conformance(&srv.base, &as_env(&env));
+    assert_eq!(r.tag("OPT/JS-COMPOSE-DENY"), "PASS", "{}", r.dump());
+}
