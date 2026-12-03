@@ -77,17 +77,20 @@ else bad "ci.yml has no step running 'make package-check' on an arc-* (self-host
 # The real flow against a scratch git repo of this tree. Control: untouched tree passes. Mutant: dropping
 # "wit/**" from host/Cargo.toml's include must fail it, naming wit.
 scratch="$tmp/scratch"; mkdir -p "$scratch"
-( cd "$R" && git ls-files -z --cached --others --exclude-standard | tar --null --ignore-failed-read -T - -cf - 2>/dev/null ) | tar -xf - -C "$scratch"
+# Committed content, as package-check.sh packages it: earlier CI job steps can modify tracked files or leave unignored ones.
+git -C "$R" archive HEAD | tar -x -C "$scratch"
 ( cd "$scratch" && git init -q && git add -A && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q -m base ) >/dev/null 2>&1
 pc() { ( cd "$scratch" && timeout 600 make package-check 2>&1 ); }
+# Enough of a failing run to diagnose it: cargo's error lines, else the last lines.
+why() { { printf '%s\n' "$1" | grep -E 'error|failed|lock file|package-check:' | tail -15; printf '%s\n' "$1" | tail -5; } | tr '\n' '|'; }
 OUT="$(pc)"; RC=$?
-if [ "$RC" -eq 0 ]; then ok "make package-check passes on the real tree (control)"; else bad "make package-check must pass on the real tree; rc=$RC out: $(printf '%s' "$OUT" | tail -3 | tr '\n' '|')"; fi
+if [ "$RC" -eq 0 ]; then ok "make package-check passes on the real tree (control)"; else bad "make package-check must pass on the real tree; rc=$RC out: $(why "$OUT")"; fi
 sed -i 's|"wit/\*\*", ||' "$scratch/host/Cargo.toml"
 if grep -q '"wit/\*\*"' "$scratch/host/Cargo.toml"; then bad "mutation did not apply (host/Cargo.toml include)"; fi
 ( cd "$scratch" && git add -A && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q -m mut ) >/dev/null 2>&1
 OUT="$(pc)"; RC=$?
 if [ "$RC" -ne 0 ] && [ "$RC" -ne 127 ] && printf '%s' "$OUT" | grep -q 'package-check: restactd: .*wit'; then ok "include without wit/**: make package-check refuses, names restactd and wit"
-else bad "dropping wit/** from host/Cargo.toml include must fail make package-check naming restactd and wit; rc=$RC out: $(printf '%s' "$OUT" | tail -3 | tr '\n' '|')"; fi
+else bad "dropping wit/** from host/Cargo.toml include must fail make package-check naming restactd and wit; rc=$RC out: $(why "$OUT")"; fi
 
 # No subdirectory README rides along: an unanchored "README.md" include matches cli/docs/mcp/README.md.
 cd "$R" || exit 2
