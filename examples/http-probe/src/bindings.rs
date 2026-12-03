@@ -801,14 +801,17 @@ pub mod rest_act {
                         .finish()
                 }
             }
-            /// A keyset continuation cursor for `query`. OPAQUE to the guest: a verb
-            /// threads the `cursor` it received back into the next `query` unmodified and never
-            /// constructs or interprets one. The host seals the scan position with authenticated
-            /// encryption: `order-value` carries the sealed
-            /// token and `path` is always empty. The token is bound to the query (`prefix`,
-            /// ordering, `descending`, `predicate`) and to the subject the query runs as; a cursor
-            /// the host did not issue for that query and subject, or one whose `path` is not
-            /// empty, fails the invocation with `invalid-input`. The first page is `none`.
+            /// A keyset continuation cursor for `query`. OPAQUE to the guest: the server
+            /// chooses what both members hold, and a verb threads the `cursor` it received
+            /// back into the next `query` unchanged and never constructs or interprets one.
+            /// A server may refuse a cursor it did not issue with `invalid-input`. The first
+            /// page is `none`.
+            ///
+            /// The reference host seals the scan position with authenticated encryption,
+            /// puts the token in `order-value` and leaves `path` empty. That encoding is its
+            /// own choice, not the contract: the token is bound to the query (`prefix`,
+            /// ordering, `descending`, `predicate`) and to the subject the query runs as, and
+            /// any other cursor fails the invocation with `invalid-input`.
             #[derive(Clone)]
             pub struct QueryCursor {
                 pub order_value: _rt::String,
@@ -2977,8 +2980,10 @@ pub mod rest_act {
             use super::super::super::_rt;
             /// The form of every subject this interface returns on this host: `real`
             /// (the authenticated identifier) or `pairwise` (an opaque identifier per
-            /// verb owner and caller). Anonymous callers have no subject and the form
-            /// does not change. Added additively after `actor`; advertised as the
+            /// verb owner and caller). `real` is the subject that policy matchers compare,
+            /// whatever shape it has; a later distinction between kinds of real subject
+            /// arrives as a new function, never a new case. Anonymous callers have no
+            /// subject and the form does not change. Added additively after `actor`; advertised as the
             /// `identity-subject-kind` feature.
             #[repr(u8)]
             #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
