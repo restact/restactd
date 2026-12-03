@@ -129,6 +129,10 @@ reserves (`unauthorized`, `quota`, `cpu-budget`, an `egress-*` code, and so on) 
 those. A code the host raised in the same request, such as a refusal from a call the verb made and
 passed up, keeps its status.
 
+The record has no field for structured error detail, such as a list of field errors. A verb that needs to
+return one declares itself an HTTP verb and answers `400` or `422` with a JSON body it designs
+([Shape the response](#shape-the-response)); it cannot use `application/problem+json` there.
+
 ### 3. Build and deploy
 
 ```sh
@@ -198,7 +202,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
-  ones among them. To see every child, page with `obj.query`.
+  ones among them, so the bound counts children the caller cannot read. Use `obj.query` to see them all.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
 - `query` reads a page of objects under a path prefix. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.

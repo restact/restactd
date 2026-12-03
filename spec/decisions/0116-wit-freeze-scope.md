@@ -74,7 +74,7 @@ against the new. The set covers:
 3. the Rust SDK and its vendored copy under `sdk/rust/wit/` (`make check-sdk-wit`), and the
    script-visible surface in `sdk/bindings.json` with the JS and Python stubs
    (`make check-verb-types`) when that surface changes;
-4. both runner components, `examples/js-runner` and `examples/py-runner`, rebuilt;
+4. the three runner components, `examples/js-runner`, `examples/py-runner` and `examples/wasm-runner`, rebuilt;
 5. every example and its committed bindings (`make check-bindings`);
 6. the conformance suite;
 7. the protocol draft and any registry row in restact-specs, through a restact-specs PR approved
@@ -83,8 +83,9 @@ against the new. The set covers:
 
 After such a change, a stored component verb must be rebuilt and redeployed if it imports a
 declaration the change touched; one that imports none of them keeps linking. A stored script verb
-keeps the runner blob it was deployed with (`host/src/wasm_exec/deploy.rs:707`), and both runners
-are built against the superset world `plugin-object-compose-event-llm`, so in practice every stored
+keeps the runner blob it was deployed with (`deploy_source_bound` in `host/src/wasm_exec/deploy.rs`),
+and both script runners are built against the superset world
+`plugin-object-compose-event-llm-http-handler`, so in practice every stored
 script verb must be redeployed to pick up the rebuilt runner. D4 says what happens to one that is
 not.
 
@@ -105,7 +106,7 @@ The reference host's behaviour, covered by tests on both executor backends:
   process-isolation worker reports the failure to its parent.
 - **Script verbs.** A script verb's record names the runner blob it was deployed with, so a stored
   JavaScript or Python verb keeps its old runner. After a breaking change that runner fails to link
-  until the verb's source is redeployed; rebinding such verbs is restact#517.
+  until the verb's source is redeployed; rebinding such verbs is restactd#517.
 
 ### D5. After adoption
 

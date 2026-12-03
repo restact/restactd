@@ -121,7 +121,7 @@ Gated. Present only in the `plugin-llm`, `plugin-object-llm`, `plugin-object-com
 |---|---|
 | `complete(req)` | One bounded, synchronous, text-only model completion through a connector object. Returns the text, a stop reason, the model that answered and token usage. |
 
-A completion request names the connector path, an optional system prompt, a list of role/content messages, and optionally a model, an output-token limit and a temperature. `complete` has side effects, so deploy refuses a `function` verb that imports it. It is also refused under process isolation. Needs `llm-connector`. See [Outbound calls and secrets](../guides/egress.md).
+A completion request names the connector path, an optional system prompt, a list of role/content messages, and optionally a model, an output-token limit and a temperature (finite, passed to the provider as given). `complete` has side effects, so deploy refuses a `function` verb that imports it. It is also refused under process isolation. Needs `llm-connector`. See [Outbound calls and secrets](../guides/egress.md).
 
 ## Stability
 
