@@ -130,6 +130,7 @@ host import, so no runner code changes.
 - **`Vary`** goes on every `200`, `304` and `401` from both endpoints, appended to any a CORS layer
   sets. It names `Authorization`, the OIDC header when configured to another name, and each
   configured trusted identity, roles, scopes and groups header (`state.trusted_headers`).
+- (ADR-0191 amends this for discovery: the anonymous document carries `Cache-Control: no-cache` too, as it holds per-caller markers.)
 - **`Cache-Control: private, no-cache`** goes on a response computed for a non-anonymous principal.
   That is the function-response rule (draft §Invocation, `invoke.rs` MOD-S1). A cache in front of an
   identity proxy never sees the header the proxy adds, so `Vary` alone cannot key it. The anonymous
@@ -141,7 +142,8 @@ host import, so no runner code changes.
 ### D6 — The `/mcp` facet
 
 `list_verbs` takes the principal `call_tool_impl` has already authenticated and uses the same
-filter; sub-tokens and delegated tokens are refused before it, as today. `tools/list` stays fixed and
+filter; sub-tokens are refused before it, as today, and a delegated token gets the subject's view, as in discovery
+([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D4). `tools/list` stays fixed and
 identical for every caller (ADR-0093 D4). The tool description becomes: "Lists the verbs you may read
 or invoke: each one's route, kind (function/action) and descriptor, as GET /.well-known/restact
 returns them to you, as data." `invoke_verb` keeps unfiltered kind resolution, so a hidden verb gets

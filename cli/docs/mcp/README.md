@@ -224,6 +224,12 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
   while off). Off by default.
 - `RESTACT_MCP_ALLOW_REGISTRATIONS`: on lists `create_schedule`, `create_subscription` and
   `delete_registration` when the server advertises the feature. Off by default.
+- `RESTACT_MCP_FOREIGN_ACTIONS`: `refuse`, `read-only` or `allow` (default `read-only`; any other value exits 2). It decides what the
+  bridge does with a stateful action that is not provably the caller's own: another principal's, or one that composes (ADR-0190).
+  `allow` runs it as the caller. `read-only` runs it with `Restact-Write-Scope: none`, so it can read but not write, and refuses it
+  where the host does not advertise `invocation-write-scope`. `refuse` refuses it. Ownership comes from the host's
+  `ownedByCaller` marker (`verb-owned-by-caller`); a host that sends none makes every stateful action foreign, so set `allow` for
+  such a host. Functions, inert actions and anonymous calls are never gated.
 - A tool that a setting hides is refused if a client calls it anyway.
 - `RESTACT_MCP_FILE_ROOT`: a directory. Together with `RESTACT_MCP_LISTEN` it needs
   `RESTACT_MCP_ALLOW_SHARED_LISTENER`, because every local process that reaches the listener can use
@@ -303,6 +309,8 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   Either this session's delegated grant does not allow the action, or the call reached a verb
   installed under a delegation that is now paused. The host's detail says which, and what ends it
   (for a paused stamp, its owner re-saving it).
+  The host's own `/mcp` facet admits the same delegated token where the host advertises
+  `mcp-delegated-tokens`.
 - **A tool call returns a tool error naming an HTTP status from discovery.** The host answered the
   discovery fetch with a failure (a `401` or `503`, say). A problem body comes back as the problem; a
   non-problem body as an `HTTP <status>` problem line. This covers every tool, including
@@ -319,7 +327,7 @@ cargo clippy -p restact --all-targets -- -D warnings
 make mcp-black-box                                     # end-to-end suites, from the repo root
 ```
 
-The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m15-bearer-per-host.sh`) start a real
+The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m16-foreign-actions.sh`) start a real
 restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 

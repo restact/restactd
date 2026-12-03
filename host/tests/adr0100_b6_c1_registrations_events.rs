@@ -876,14 +876,11 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
 /// line (WARN, per the 2026-09-22 refinement above) once it is a real
 /// `tracing` event.
 ///
-/// m-4: the absence pin alone can pass VACUOUSLY under load
-/// if no tick ever actually reaches the quota check inside `fire` in the
-/// 2500ms window. `fire_due_schedules` advances and PERSISTS
-/// `last_fired_unix` to `now` (via `claim_schedule`) BEFORE calling `fire`,
-/// which is where the quota check runs — so a `GET` showing `lastFiredAt`
-/// advanced past its creation-time value is positive proof a tick reached
-/// (and, since the quota line stays absent, was swallowed by) that check,
-/// pairing the absence with a same-run presence observation.
+/// The absence alone could pass vacuously if no firing reached the quota
+/// check, so the test first waits, with a deadline rather than a fixed sleep,
+/// until the schedule records a `quota` skip. `fire` logs the line before
+/// that outcome is stored, so by then the line would already be on stderr if
+/// the filter let it through.
 #[test]
 fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
     let runner = require_js_runner!();
@@ -909,13 +906,23 @@ fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
     );
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
-    let before = host.get_json(&format!("/v1/schedules/{id}"));
-    let before_last_fired = before["lastFiredAt"].as_u64();
 
-    // Wait past two ~1s ticks (the window the byte-identical sibling test
-    // proved is enough to observe the line under the default filter), then
-    // assert it is ABSENT.
-    std::thread::sleep(Duration::from_millis(2500));
+    // The first firing lands up to ~2 s after the create (due at the next whole
+    // second, swept once a second), later on a loaded runner.
+    let path = format!("/v1/schedules/{id}");
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let v = host.get_json(&path);
+        if v["lastOutcome"] == "skipped" && v["lastError"]["code"] == "quota" {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "no firing recorded a quota skip within 15 s, so the absence below would prove nothing: {v}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    host.settle();
     let stderr = host.stderr_text();
     assert!(
         !stderr.contains("not fired: registrant 'anonymous' over quota"),
@@ -923,18 +930,6 @@ fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
          full stderr:\n{stderr}"
     );
 
-    // Positive proof (m-4): a tick actually claimed and ran `fire` (reaching
-    // the quota check the absence above relies on), not merely that the
-    // schedule timer never ticked at all in this run.
-    let after = host.get_json(&format!("/v1/schedules/{id}"));
-    let after_last_fired = after["lastFiredAt"].as_u64();
-    assert!(
-        after_last_fired.is_some() && after_last_fired > before_last_fired,
-        "lastFiredAt must ADVANCE across the wait (before={before_last_fired:?}, \
-         after={after_last_fired:?}) — proof that a schedule tick claimed and called `fire`, \
-         which is where the quota check that must be skipping (and logging) actually runs; \
-         otherwise the absence assertion above could pass vacuously because no tick ran at all"
-    );
 }
 
 /// The positive control: `RESTACT_LOG=error` must NOT hide the firing-failed

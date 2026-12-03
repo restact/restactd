@@ -12,7 +12,7 @@
 # Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
 # the cases; it defaults to none) and for a global regexp replace with an empty replacement (below).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
-# Ten rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
+# Fourteen rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
 # Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels;
 # the baseline below holds the layout equal.
 set -euo pipefail
@@ -66,7 +66,11 @@ for r in pristine patched; do
 done
 CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
 # Named exceptions, each the measured figure rounded up; the cause of each row is its own, listed here:
-# - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
+# - proxy_own_keys_non_extensible/16 (+2.92%): the ownKeys checks charge each key, and each key's atom pays the hash check
+#   (+2.63%); 0035 adds a flag test and an item-weight choice to every call, and the returned
+#   list's charge and chunked release, which a list of 16 names does not amortise. No sort runs: the keys are not integers.
+# - proxy_own_keys/16 (+2.55%): 0038's out-of-memory check on each key's atom allocation, 50 fuel a key, which a
+#   16-key list cannot spread; the /2047 row stays within budget.
 # - map_has_short_keys/2047 and /2049 (+4.06%): 0024's check, 3 fuel a call as at /16, 64 from 0005 to 0008 and 0020, and a
 #   step of 1,831 that arrives with 0018 and that its code does not explain (it touches no Map, hash or string
 #   comparison); the rest of the figure is runner-source layout (ADR-0186 D8).
@@ -79,8 +83,11 @@ CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020
 #   (ADR-0186 D8).
 # - ta_copywithin/2047 and /2049 (+2.28%): data layout. Rows that touch no stack, typed-array copy or Map code of the
 #   series move by about 2% in either direction with the runner build, while every interpreter-only control stays within
-#   0.001%. Patch 0033 moves none of the ten rows (the series without it, with the same runner source, measures the same fuel).
-EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=4.1 map_has_short_keys/2049=4.1 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.4 ab_resize/2049=2.4 ta_copywithin/2047=2.3 ta_copywithin/2049=2.3"
+#   0.001%. Patch 0033 moves none of the rows above (the series without it, with the same runner source, measures the same fuel).
+# - json_parse/2047 and /2049 (+2.40%) and /100000 (+2.69%): the number lexer keeps the mantissa end and tests for a token
+#   over 16 characters or with an exponent, about 9 fuel on every plain number; such a token is charged for its conversion
+#   out of line (json_number_finish), so a document of many costly numbers cannot run one stretch past the tick bound.
+EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=3.0 proxy_own_keys/16=2.6 map_has_short_keys/2047=4.1 map_has_short_keys/2049=4.1 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.4 ab_resize/2049=2.4 ta_copywithin/2047=2.3 ta_copywithin/2049=2.3 json_parse/2047=2.4 json_parse/2049=2.4 json_parse/100000=2.7"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   NR == FNR { base[$1] = $2; next }

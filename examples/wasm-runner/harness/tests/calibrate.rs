@@ -15,12 +15,13 @@
 //! are wall clock around instantiate and call on an outer engine with fuel and epochs off.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use wasm_runner_harness::bindings::{rest_act::plugin, runner, PluginObjectComposeEventLlmHttpHandlerPre};
-use wasm_runner_harness::calibration_shapes::{self as shapes, Burn, Pair as Adapt};
+use wasm_runner_harness::calibration_shapes::{self as shapes, Bulk, Burn, Pair as Adapt};
 use wasm_runner_harness::engine::{self, Env};
 use wasm_runner_harness::frame::{self, Envelope, RunHeader};
 use wasm_runner_harness::{artifact, fixtures, pool_shapes, validate_trap, Doubles};
@@ -134,6 +135,8 @@ struct Meas {
     denied: bool,
     wall: Duration,
     stderr: Vec<u8>,
+    /// The fuel the frame handed back to the host (`fuel.settle`), when it settled.
+    left: Option<u64>,
 }
 
 /// One frame into a fresh instance of `component`.
@@ -144,9 +147,11 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
         .spawn(move || {
             let l = linker(&engine);
             let capture = engine::Capture::new(validate_trap::CAPTURE_BYTES);
+            let settled = Arc::new(AtomicU64::new(u64::MAX));
+            let settle_into = settled.clone();
             let mut store = Store::new(
                 &engine,
-                St { wasi: engine::wasi_ctx_capturing(&Env::default(), Some(&capture)), table: ResourceTable::new(), doubles: Doubles::default(), peaks: Peaks { total: 0, peak: 0, denied: false, before: (0, 0) } },
+                St { wasi: engine::wasi_ctx_capturing(&Env::default(), Some(&capture)), table: ResourceTable::new(), doubles: Doubles::default().with_settle(move |n| settle_into.store(n, Ordering::Relaxed)), peaks: Peaks { total: 0, peak: 0, denied: false, before: (0, 0) } },
             );
             store.limiter(|s| &mut s.peaks);
             let pre = l.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmHttpHandlerPre::new).expect("link");
@@ -158,7 +163,8 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
                 Ok(Err(e)) => Err((e.code, e.message)),
                 Err(e) => Err(("trap".to_string(), format!("{e:#}").chars().take(200).collect())),
             };
-            Meas { result, peak: store.data().peaks.peak, denied: store.data().peaks.denied, wall, stderr: capture.contents() }
+            let left = Some(settled.load(Ordering::Relaxed)).filter(|n| *n != u64::MAX);
+            Meas { result, peak: store.data().peaks.peak, denied: store.data().peaks.denied, wall, stderr: capture.contents(), left }
         })
         .expect("spawn")
         .join()
@@ -696,6 +702,46 @@ fn calibrate_inner_fuel_per_second() {
     emit("inner_fuel_per_second", l0, json!(points));
 }
 
+/// `limits.max_inner_memory` of wasm-runner.json: the cap the bulk fixtures are sized to.
+fn inner_memory_cap() -> u64 {
+    let path = fixtures::repo_root().join("examples/wasm-runner/wasm-runner.json");
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).expect("wasm-runner.json");
+    json["limits"]["max_inner_memory"].as_u64().expect("limits.max_inner_memory")
+}
+
+/// Wasmtime checks no fuel while one bulk operation runs, so each of these is one stretch of work the host cannot
+/// stop: a 512 MiB fill, copy and grow, and the instantiation of a 512 MiB memory. `CALIBRATION_POINTS=fill_512mib|...`
+/// picks some. The time is the whole frame (an instantiation of the 512 MiB memory is in every one but the grow's);
+/// the fuel is what the frame settled, so what the operation was charged afterwards.
+#[test]
+#[ignore = "measurement"]
+fn calibrate_bulk() {
+    let r = rig();
+    let cap = inner_memory_cap();
+    assert_eq!(cap, 512 * MIB as u64, "the bulk items are named for a 512 MiB inner cap");
+    let l0 = load1();
+    let mut points = Vec::new();
+    for (name, op) in [("fill_512mib", Bulk::Fill), ("copy_512mib", Bulk::Copy), ("grow_to_512mib", Bulk::Grow), ("instantiate_512mib", Bulk::Instantiate)].into_iter().filter(|c| wanted(c.0)) {
+        let env = r.compiler_validate(&shapes::bulk(op)).unwrap_or_else(|| panic!("{name}: VALIDATE refused the fixture"));
+        let header = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, fixtures::FUEL, cap) };
+        let frame = frame::run_frame(&header, &env.artifact, b"");
+        let mut times = Vec::new();
+        let mut charged = None;
+        for _ in 0..repeat().unwrap_or(5) {
+            let m = call(&r.engine, &r.runner, &frame);
+            if let Err((code, message)) = &m.result {
+                panic!("{name}: the fixture did not return: {code}: {message}");
+            }
+            let used = fixtures::FUEL - m.left.unwrap_or_else(|| panic!("{name}: the frame never settled"));
+            assert_eq!(*charged.get_or_insert(used), used, "{name}: the fuel charged differs between identical calls");
+            times.push(ms(m.wall));
+        }
+        points.push(json!({ "name": name, "time_ms": min(&times), "times_ms": times, "fuel_charged": charged }));
+        eprintln!("  {}", points.last().expect("point"));
+    }
+    emit("bulk_ops", l0, json!(points));
+}
+
 #[test]
 #[ignore = "measurement"]
 fn calibrate_baselines() {
@@ -793,6 +839,21 @@ fn calibrate_anchors() {
     }
 }
 
+/// The bulk fixtures, which are not VALIDATE points, so they stay out of the manifest the Node and workerd drivers walk.
+fn write_bulk_inputs(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).expect("inputs dir");
+    for (file, op) in [("bulk-fill.wasm", Bulk::Fill), ("bulk-copy.wasm", Bulk::Copy), ("bulk-grow.wasm", Bulk::Grow), ("bulk-instantiate.wasm", Bulk::Instantiate)] {
+        std::fs::write(dir.join(file), shapes::bulk(op)).expect("write bulk input");
+    }
+}
+
+/// Writes only the bulk fixtures into `calibration/node/inputs/`, for a bulk-only run that needs neither the runners' builds nor the rest.
+#[test]
+#[ignore = "measurement input"]
+fn calibrate_export_bulk_inputs() {
+    write_bulk_inputs(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../calibration/node/inputs"));
+}
+
 /// Writes the components the Node driver compiles and runs into `calibration/node/inputs/`, so both
 /// engines see byte-identical inputs.
 #[test]
@@ -822,6 +883,7 @@ fn calibrate_export_inputs() {
     put("echo-1MiB.wasm", "echo verb, 1 MiB", &echo);
     put("burn-spin.wasm", "burner, spin", &shapes::burner(Burn::Spin));
     put("burn-mixed.wasm", "burner, mixed", &shapes::burner(Burn::Mixed));
+    write_bulk_inputs(&dir);
     // The shapes VALIDATE accepts that the workerd driver also runs, flagged so the Node driver skips them.
     const ACCEPTED: [(&str, &[&str]); 10] = [
         ("live_values", &["4 KiB", "8 KiB", "16 KiB", "32 KiB", "64 KiB", "256 KiB", "512 KiB", "1 MiB", "2 MiB"]),

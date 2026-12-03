@@ -1,0 +1,381 @@
+//! Native stack and interrupt bypasses in the engine, one cell per Telegram quickjs fork commit that closes one
+//! (quickjs-ng/quickjs#1917, section C). A recursion the engine does not guard exhausts the native stack and
+//! faults; an interpreter branch that never polls lets a script outrun the tick cap. Each cell runs the script in a
+//! child process with core dumps off, so a fault or a hang is a named red assertion instead of a dead harness.
+//! A stack the engine refuses ends the call as `memory-limit` (ADR-0186); a recursion the fix makes
+//! iterative returns its answer.
+
+use super::{run_mode, MIN_SCRIPT_HEAP_BYTES, STACK_LIMIT_DETAIL};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Room for the fork's 100000..300000-link chains: the cells test the stack, not the heap cap.
+const BIG_HEAP: usize = 1 << 30;
+/// A child that has not answered by now never polled the interrupt handler.
+const HANG_AFTER: Duration = Duration::from_secs(8);
+/// The runner's own backstop exit code (`BACKSTOP_EXIT`): a script that swallows the tick cap's trip ends this way.
+const BACKSTOP: &str = "exit:97";
+
+/// A red cell dies by SIGABRT or SIGSEGV; `ulimit -c 0` stops the core file but systemd-coredump still logs the crash, so the
+/// child makes itself non-dumpable.
+#[cfg(target_os = "linux")]
+fn no_core_record() {
+    extern "C" {
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    const PR_SET_DUMPABLE: std::ffi::c_int = 4;
+    // SAFETY: PR_SET_DUMPABLE takes one integer argument; the others are ignored and passed as zero.
+    unsafe {
+        prctl(PR_SET_DUMPABLE, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong, 0 as std::ffi::c_ulong);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_core_record() {}
+
+/// Child half: runs `SI_SCRIPT` under the heap and tick cap in the environment and prints the answer on a marked line.
+#[test]
+#[ignore]
+fn si_child() {
+    let Ok(script) = std::env::var("SI_SCRIPT") else { return };
+    no_core_record();
+    let heap: usize = std::env::var("SI_HEAP").ok().and_then(|h| h.parse().ok()).unwrap_or(MIN_SCRIPT_HEAP_BYTES);
+    let ticks: u32 = std::env::var("SI_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(super::MAX_INTERRUPT_TICKS);
+    if std::env::var("SI_JOBS").is_ok() {
+        println!("SI_RESULT={}", run_jobs(&script, heap, ticks));
+        return;
+    }
+    let out = match run_mode(script.as_bytes(), b"", ticks, heap, false) {
+        Ok(b) => format!("ok:{}", String::from_utf8_lossy(&b)),
+        Err(e) => format!("error:{}:{}", e.code, e.message),
+    };
+    println!("SI_RESULT={out}");
+}
+
+/// Runs `script` at the top level, then drains the promise job queue the way an embedder does (the runner never does):
+/// `jobs-error` when a job ends with an exception, `jobs-done` when the queue empties; `tripped` is the tick cap's flag.
+fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
+    let (rt, tripped, _refused) = match super::new_runtime(ticks, heap) {
+        Ok(r) => r,
+        Err(e) => return format!("error:{}:{}", e.code, e.message),
+    };
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let _engine = super::EngineGuard::new(&ctx);
+    if ctx.with(|c| c.eval::<(), _>(script.to_string()).is_err()) {
+        return "eval-error".to_string();
+    }
+    loop {
+        match rt.execute_pending_job() {
+            Ok(true) => {}
+            Ok(false) => return format!("jobs-done tripped={}", tripped.get()),
+            Err(_) => return format!("jobs-error tripped={}", tripped.get()),
+        }
+    }
+}
+
+/// One call in a child process. `ok:<text>`, `error:<code>:<message>`, `crash:<status>` for a fault,
+/// `exit:<code>` for a clean exit with no answer (the runner's backstop), or `hung`.
+fn answer(script: &str, heap: usize, ticks: Option<u32>) -> String {
+    answer_in(script, heap, ticks, false)
+}
+
+/// `answer`, with the job queue drained after the script when `jobs` (see `run_jobs`).
+fn answer_in(script: &str, heap: usize, ticks: Option<u32>, jobs: bool) -> String {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "ulimit -c 0; exec \"$0\" --exact stack_interrupt_tests::si_child --ignored --nocapture"])
+        .arg(std::env::current_exe().unwrap())
+        .env("SI_SCRIPT", script)
+        .env("SI_HEAP", heap.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(t) = ticks {
+        cmd.env("SI_TICKS", t.to_string());
+    }
+    if jobs {
+        cmd.env("SI_JOBS", "1");
+    }
+    let mut child = cmd.spawn().unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() > HANG_AFTER {
+            let _ = child.kill();
+            let _ = child.wait();
+            return "hung".to_string();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut text = String::new();
+    std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut text).unwrap();
+    match text.lines().find_map(|l| l.strip_prefix("SI_RESULT=")) {
+        Some(a) => a.to_string(),
+        None => match status.code() {
+            Some(c) => format!("exit:{c}"),
+            None => format!("crash:{status:?}"),
+        },
+    }
+}
+
+fn stack_limit_answer() -> String {
+    format!("error:memory-limit:{STACK_LIMIT_DETAIL}")
+}
+
+/// Runs every `(name, script)` and panics with all the answers that differ from `want`, so one red run names each
+/// variant that is still unguarded.
+fn all_answer(cells: &[(&str, String)], heap: usize, ticks: Option<u32>, want: &dyn Fn(&str) -> bool, expected: &str) {
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script)| {
+            let a = answer(script, heap, ticks);
+            (!want(&a)).then(|| format!("  {name}: {a}"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "expected {expected}:\n{}", bad.join("\n"));
+}
+
+/// 57f61a1: a chain of iterator helpers steps the one below it through the built-in iterator fast path, which
+/// calls the native step without a stack check, so a long chain recursed until the native stack ended.
+#[test]
+fn c57f61a1_iterator_helper_chains_end_as_the_stack_limit() {
+    let chain = |step: &str| {
+        format!(
+            "function invoke(i){{ var it = [1, 2].values(); for (var k = 0; k < 100000; k++) it = {step}; return String(it.next().done); }}"
+        )
+    };
+    let wrap = "function invoke(i){ var it = [1, 2].values(); for (var k = 0; k < 100000; k++) { var next = it.next; \
+        Object.setPrototypeOf(it, null); it.next = next; it = Iterator.from(it); } return String(it.next().done); }"
+        .to_string();
+    let cells = [
+        ("map", chain("it.map(function (x) { return x; })")),
+        ("filter", chain("it.filter(function (x) { return true; })")),
+        ("take", chain("it.take(1)")),
+        ("drop", chain("it.drop(0)")),
+        ("flatMap", chain("it.flatMap(function (x) { return [x]; })")),
+        ("Iterator.from wrapper", wrap),
+    ];
+    let limit = stack_limit_answer();
+    all_answer(&cells, BIG_HEAP, None, &|a| a == limit, &limit);
+}
+
+/// Control for 57f61a1: a short chain steps to its end.
+#[test]
+fn c57f61a1_a_short_iterator_helper_chain_still_steps() {
+    let script = "function invoke(i){ var it = [1, 2].values(); for (var k = 0; k < 100; k++) it = it.map(function (x) { return x; }); \
+        return String(it.next().value) + String(it.next().value) + String(it.next().done); }";
+    assert_eq!(answer(script, BIG_HEAP, None), "ok:12true");
+}
+
+/// a4727f8: `instanceof` through a chain of bound functions with no prototype (so no `Symbol.hasInstance` to call)
+/// recurses once per link in the engine without a stack check.
+#[test]
+fn ca4727f8_instanceof_through_a_long_bound_chain_ends_as_the_stack_limit() {
+    let script = "function invoke(i){ var bind = Function.prototype.bind; var f = function () {}; \
+        for (var k = 0; k < 200000; k++) { f = bind.call(f); delete f.name; Object.setPrototypeOf(f, null); } \
+        return String({} instanceof f); }";
+    assert_eq!(answer(script, BIG_HEAP, None), stack_limit_answer());
+}
+
+/// Control for a4727f8: short chains answer, and the answer is right.
+#[test]
+fn ca4727f8_short_bound_chains_answer_instanceof() {
+    let script = "function invoke(i){ var bind = Function.prototype.bind; function Base() {} \
+        var bound = bind.call(Base); Object.setPrototypeOf(bound, null); bound = bind.call(bound); Object.setPrototypeOf(bound, null); \
+        var f = function () {}; for (var k = 0; k < 100; k++) { f = bind.call(f); delete f.name; Object.setPrototypeOf(f, null); } \
+        return [new Base() instanceof bound, {} instanceof bound, {} instanceof f, 1 instanceof f].join(); }";
+    assert_eq!(answer(script, BIG_HEAP, None), "ok:true,false,false,false");
+}
+
+/// 5dfe7c8: `Reflect.construct` with a `newTarget` that is a long chain of bound functions or proxies looks up its realm
+/// recursively. The fix walks the chain in a loop, so a long chain answers instead of ending the call.
+#[test]
+fn c5dfe7c8_function_realm_of_a_long_chain_is_found_without_recursion() {
+    let bound = |n: u32, proxied: bool| {
+        format!(
+            "function invoke(i){{ var bind = Function.prototype.bind; var f = function () {{}}; \
+            for (var k = 0; k < {n}; k++) {{ f = bind.call({p}); delete f.name; }} \
+            return String(Object.getPrototypeOf(Reflect.construct(Object, [], f)) === Object.prototype); }}",
+            p = if proxied { "new Proxy(f, {})" } else { "f" }
+        )
+    };
+    // A plain proxy chain is not a cell: reading `prototype` or `name` through one recurses in the proxy paths, which no patch here changes.
+    // The proxy branch of the realm walk is reached through bound functions that wrap proxies.
+    let cells = [("bound chain", bound(300000, false)), ("bound chain through proxies", bound(100000, true))];
+    all_answer(&cells, BIG_HEAP, None, &|a| a == "ok:true", "ok:true");
+}
+
+/// Control for 5dfe7c8: short chains give the same answer, and a revoked proxy in the chain still throws a TypeError.
+#[test]
+fn c5dfe7c8_short_chains_and_a_revoked_proxy_in_the_chain() {
+    let script = "function invoke(i){ var bind = Function.prototype.bind; var f = function () {}; \
+        for (var k = 0; k < 3; k++) { f = bind.call(new Proxy(f, {})); delete f.name; } \
+        var ok = Object.getPrototypeOf(Reflect.construct(Object, [], f)) === Object.prototype; \
+        var r = Proxy.revocable(function () {}, {}); var through = bind.call(r.proxy); r.revoke(); \
+        var err; try { Reflect.construct(Object, [], through); } catch (e) { err = e; } \
+        return ok + ':' + (err instanceof TypeError); }";
+    assert_eq!(answer(script, BIG_HEAP, None), "ok:true:true");
+}
+
+/// cfb7229: freeing a symbol that is the last reference to the next one, through a WeakMap value or a
+/// FinalizationRegistry token, frees them all by recursion, once a link. The fix queues the weak records.
+#[test]
+fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
+    let map = "function invoke(i){ var map = new WeakMap(); var first = Symbol('first'); var last = first; var middle; \
+        for (var k = 0; k < 100000; k++) { var next = Symbol(); map.set(last, next); if (k == 50000) middle = new WeakRef(next); last = next; next = undefined; } \
+        var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
+    let registry = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; var middle; \
+        for (var k = 0; k < 100000; k++) { var next = Symbol(); registry.register(last, undefined, next); if (k == 50000) middle = new WeakRef(next); last = next; next = undefined; } \
+        var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
+    let cells = [("WeakMap value chain", map.to_string()), ("FinalizationRegistry token chain", registry.to_string())];
+    all_answer(&cells, BIG_HEAP, None, &|a| a == "ok:symbol:undefined", "ok:symbol:undefined (the chain is released)");
+}
+
+/// cfb7229, the fork's `mixedRecords` control: a key that is a WeakMap key, a WeakSet member and a registry target at once, and
+/// whose value is a WeakMap key and the registry's held value and token. The key's weak reference clears when the key goes,
+/// and the held value survives for the cleanup callback.
+#[test]
+fn ccfb7229_mixed_weak_records_clear_the_key_and_keep_the_held_value() {
+    let script = "function invoke(i){ var map = new WeakMap(); var set = new WeakSet(); var registry = new FinalizationRegistry(function () {}); \
+        var key = Symbol('key'); var value = Symbol('value'); var ref = new WeakRef(key); var valueRef = new WeakRef(value); \
+        map.set(key, value); map.set(value, {}); set.add(key); registry.register(key, value, value); \
+        value = undefined; var before = typeof valueRef.deref(); key = undefined; \
+        return before + ':' + ref.deref() + ':' + typeof valueRef.deref(); }";
+    assert_eq!(answer(script, BIG_HEAP, None), "ok:symbol:undefined:symbol");
+}
+
+/// cfb7229: a registry's held values are kept for its cleanup callback while it lives, so a chain of them held by the runtime's
+/// globals is freed when the runtime is, which runs past the call's answer.
+#[test]
+fn ccfb7229_a_symbol_chain_freed_with_the_runtime_does_not_overflow_the_stack() {
+    let script = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
+        for (var k = 0; k < 100000; k++) { var next = Symbol(); registry.register(last, next); last = next; next = undefined; } \
+        globalThis.keepFirst = first; globalThis.keepRegistry = registry; return 'built'; }";
+    assert_eq!(answer(script, BIG_HEAP, None), "ok:built");
+}
+
+/// Control for cfb7229: a short chain frees and the weak references clear.
+#[test]
+fn ccfb7229_a_short_symbol_chain_is_released() {
+    let script = "function invoke(i){ var map = new WeakMap(); var first = Symbol('first'); var last = first; var middle; \
+        for (var k = 0; k < 100; k++) { var next = Symbol(); map.set(last, next); if (k == 50) middle = new WeakRef(next); last = next; next = undefined; } \
+        last = undefined; first = undefined; return String(middle.deref()); }";
+    assert_eq!(answer(script, BIG_HEAP, None), "ok:undefined");
+}
+
+/// Control for the deep cells above: each chain builds to the same depth and is dropped without the call that recurses,
+/// so a red cell is the recursion and not the heap or the build.
+#[test]
+fn the_deep_chains_build_and_drop_without_the_recursing_call() {
+    let cells = [
+        (
+            "iterator helper chain",
+            "function invoke(i){ var it = [1, 2].values(); for (var k = 0; k < 100000; k++) it = it.map(function (x) { return x; }); return 'built'; }",
+        ),
+        (
+            "bound chain",
+            "function invoke(i){ var bind = Function.prototype.bind; var f = function () {}; \
+             for (var k = 0; k < 300000; k++) { f = bind.call(f); delete f.name; } return 'built'; }",
+        ),
+        (
+            "proxy chain",
+            "function invoke(i){ var f = function () {}; for (var k = 0; k < 200000; k++) f = new Proxy(f, {}); return 'built'; }",
+        ),
+    ];
+    let cells: Vec<(&str, String)> = cells.into_iter().map(|(n, s)| (n, s.to_string())).collect();
+    all_answer(&cells, BIG_HEAP, None, &|a| a == "ok:built", "ok:built");
+}
+
+/// Tick cap for the interrupt cells: small, so a script that polls is stopped within a moment.
+const TICKS: u32 = 3;
+
+fn cpu_budget(a: &str) -> bool {
+    a.starts_with("error:cpu-budget:")
+}
+
+/// A script runs as strict code, where `with` and an eval that declares variables in its caller do not exist; sloppy code
+/// is reachable through the `Function` constructor, so a hostile script builds its loop there.
+fn sloppy(body: &str) -> String {
+    format!("function invoke(i){{ return new Function({body:?})(); }}")
+}
+
+/// 5fd1959: a taken `OP_with_*` branch (a `with` object, or a variable the direct eval declared) jumps without
+/// polling the interrupt handler, so a loop whose only backward branch it is runs past the tick cap.
+#[test]
+fn c5fd1959_a_loop_on_a_with_branch_is_stopped_by_the_tick_cap() {
+    let cells = [
+        ("eval var store", sloppy("eval('for(;;) var x = 0;')")),
+        ("eval var store, indexed", sloppy("var a = [{v:1}]; eval('var j = 0; for(;;) var x = a[j++ & 0].v;')")),
+        ("eval var read", sloppy("eval('var x = 0; for(;;) x;')")),
+        ("with store", sloppy("var o = { x: 0 }; with (o) { for(;;) x = 1; }")),
+        ("with read", sloppy("var o = { x: 0 }; with (o) { for(;;) x; }")),
+        ("with call", sloppy("var o = { f: function () {} }; with (o) { for(;;) f(); }")),
+        ("with delete", sloppy("var o = { x: 0 }; with (o) { for(;;) delete x; }")),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (the loop polls)");
+}
+
+/// Control for 5fd1959: the same shapes with a bounded loop finish with their answer under the cap, so the cells above
+/// reach the branches they name.
+#[test]
+fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
+    let script = sloppy(
+        "eval('for (var j = 0; j < 1000; j++) var x = j;'); var o = { y: 0 }; with (o) { for (var k = 0; k < 1000; k++) y = k; } return String(x + o.y);",
+    );
+    assert_eq!(answer(&script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), "ok:1998");
+}
+
+/// Patch 0085 takes only the async-generator resume and the thenable job; the builtins below still take the pending error
+/// and rely on patch 0002 and the runner's backstop. Each construct that could turn the uncatchable interrupt into a value
+/// must still end the call as `cpu-budget` or through the backstop, never by running on.
+#[test]
+fn builtins_that_swallow_the_interrupt_still_end_the_call() {
+    let cells = [
+        ("async generator", "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }".to_string()),
+        ("Array.fromAsync", "function invoke(i){ for(;;){ Array.fromAsync({ [Symbol.asyncIterator](){ for(;;){} } }); } }".to_string()),
+        ("prepareStackTrace", "function invoke(i){ Error.prepareStackTrace = function(){ for(;;){} }; for(;;){ try { new Error('x').stack; } catch (e) {} } }".to_string()),
+        ("Promise.allSettled", "function invoke(i){ for(;;){ Promise.allSettled({ [Symbol.iterator](){ for(;;){} } }); } }".to_string()),
+        ("Promise.any", "function invoke(i){ for(;;){ Promise.any({ [Symbol.iterator](){ for(;;){} } }); } }".to_string()),
+        ("Promise.resolve with a spinning executor", "function invoke(i){ for(;;){ Promise.resolve.call(function(e){ for(;;){} }, 1); } }".to_string()),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a) || a == BACKSTOP, "cpu-budget or the backstop exit");
+}
+
+/// Patch 0085: an interrupt in an async-generator resume or a thenable job (the `finally` of an async generator's `return()`,
+/// the `then` of a thenable that a `for await` awaits) comes out of the job, as it does for a plain `then` handler, and the
+/// queue does not run on. The runner never runs jobs, so these cells drain the queue as an embedder does.
+#[test]
+fn an_interrupt_in_an_async_generator_resume_or_a_thenable_job_ends_the_job_queue() {
+    let cells = [
+        ("async generator return", "var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1);"),
+        ("for await", "(async function(){ for await (var x of [{ then(){ for(;;){} } }]) {} })();"),
+        ("await of a thenable", "(async function(){ await { then(){ for(;;){} } }; })();"),
+        ("then handler (control)", "Promise.resolve().then(function(){ for(;;){} });"),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .map(|(name, s)| (name, answer_in(s, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), true)))
+        .filter(|(_, a)| a != "jobs-error tripped=true")
+        .map(|(name, a)| format!("  {name}: {a}"))
+        .collect();
+    assert!(bad.is_empty(), "want jobs-error tripped=true\n{}", bad.join("\n"));
+}
+
+/// Patch 0085: an async generator that spins in its first run, from `next()`, ends the call as `cpu-budget` itself, not through
+/// the runner's backstop after a promise was rejected with the interrupt for each spin.
+#[test]
+fn an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget() {
+    let script = "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }";
+    let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
+    assert!(cpu_budget(&got), "want cpu-budget, got {got}");
+}
+
+/// Patch 0085, the thenable half alone: a thenable that `Promise.resolve` resolves with spins in its `then`, and the promise has
+/// a catch handler. Rejecting the promise with the interrupt would hand it to the handler and the queue would empty; the job
+/// must end with the interrupt instead. The cells above reach the same job but end in `jobs-error` either way.
+#[test]
+fn an_interrupt_in_a_thenable_job_is_not_a_rejection_a_catch_handler_sees() {
+    let script = "Promise.resolve({ then(){ for(;;){} } }).catch(function(e){});";
+    let got = answer_in(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), true);
+    assert_eq!(got, "jobs-error tripped=true");
+}

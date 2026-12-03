@@ -300,6 +300,9 @@ pub(crate) mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 pub(crate) mod strict_deploy_params_1153_tests;
+// A verb definition under a coupled binding mode needs write authority over the object, not only ownership.
+#[cfg(test)]
+pub(crate) mod binding_write_gate_1834_tests;
 
 // The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
 #[cfg(test)]

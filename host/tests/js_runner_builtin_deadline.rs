@@ -112,6 +112,10 @@ fn run(sh: &Shared, script: &str, deadline_after_marker: Option<u64>) -> Run {
 
 /// `run` under an embedder's interrupt-tick cap (`RESTACT_JS_MAX_TICKS`, the runner's own bound).
 fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, ticks: Option<u32>) -> Run {
+    run_with_fuel(sh, script, deadline_after_marker, ticks, FUEL)
+}
+
+fn run_with_fuel(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, ticks: Option<u32>, fuel: u64) -> Run {
     let mut linker = Linker::<St>::new(&sh.engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
     linker.allow_shadowing(true);
@@ -159,7 +163,7 @@ fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>,
         callbacks: 0,
     };
     let mut store = Store::new(&sh.engine, st);
-    store.set_fuel(FUEL).unwrap();
+    store.set_fuel(fuel).unwrap();
     let instance = linker.instantiate(&mut store, &sh.component).expect("instantiate runner");
     let invoke = instance.get_func(&mut store, "invoke").expect("runner exports invoke");
     let mut frame = vec![0x52, 0x41, 0x01];
@@ -175,7 +179,7 @@ fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>,
             _ => Outcome::Other(format!("{e:?}")),
         },
     };
-    let fuel_used = FUEL - store.get_fuel().unwrap_or(0);
+    let fuel_used = fuel - store.get_fuel().unwrap_or(0);
     let st = store.into_data();
     let answer = outcome.to_string();
     Run { answer, callbacks: st.callbacks, outcome, reads: st.reads, marker: st.marker, fuel_used }
@@ -248,6 +252,80 @@ fn hot_checked(name: &str, body: &str, floor: u64, ceiling: bool) {
         "{name}: a gap of {low} fuel between clock reads is under the {floor} floor \
          (legitimate builtin work is charged faster than interpreted work)"
     );
+}
+
+/// `hot`, for a victim whose build is interpreted code of its own: the build's gaps are the interpreter's, not the
+/// builtin's, so the ceiling and the floor are read from the reads after the `log('hot')` marker, with the build before it.
+fn hot_after_setup(name: &str, setup: &str, body: &str) {
+    let Some(sh) = shared() else { return };
+    let r = run(sh, &format!("function invoke(i){{ {WARMUP}{setup} log('hot'); {body} }}"), None);
+    assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
+    assert!(
+        matches!(r.outcome, Outcome::OutOfFuel),
+        "{name}: expected the script to run until the fuel safety net, got: {}",
+        r.outcome
+    );
+    let mut gaps = steady_gaps(&r);
+    if let Some(last) = r.reads.last() {
+        gaps.push(*last);
+    }
+    let gap = gaps.iter().max().copied().unwrap_or(0);
+    eprintln!("gaps {name}: min {} max {gap} over {} reads", gaps.iter().min().copied().unwrap_or(0), r.reads.len());
+    assert!(
+        gap <= MAX_GAP_FUEL,
+        "{name}: max gap {gap} fuel between clock reads exceeds {MAX_GAP_FUEL} ({} reads, {})",
+        r.reads.len(),
+        r.outcome
+    );
+    assert!(gaps.len() >= MIN_STEADY_GAPS, "{name}: only {} steady-state gaps, too few to check the floor", gaps.len());
+    let low = gaps[..gaps.len() - 1].iter().min().copied().unwrap_or(0);
+    assert!(low >= MIN_FUEL_PER_TICK, "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor");
+}
+
+macro_rules! hot_setup_cases {
+    ($($name:ident => $setup:expr, $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_after_setup(stringify!($name), $setup, $body); }
+    )*};
+}
+
+// These build their object before the measured loop: the build's own gaps are 14 to 36M whatever the call does (the same build
+// with no call reads the same maximum; the interpreter's property adds are charged below what they cost), so they are not
+// the call's gap.
+hot_setup_cases! {
+    json_stringify_100k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_replacer_array_of_32k_keys_in_a_loop => "var o = {}, ks = []; for (var k = 0; k < 32768; k++) { o['k' + k] = 1; ks.push('k' + k); }", "for (;;) { JSON.stringify(o, ks); }";
+    json_stringify_getters_in_a_loop => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true });", "for (;;) { JSON.stringify(o); }";
+    json_stringify_to_json_members_in_a_loop => "var o = {}, t = { toJSON: function () { return 1; } }; for (var k = 0; k < 50000; k++) o['k' + k] = t;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_with_indent_in_a_loop => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", "for (;;) { JSON.stringify(o, null, 2); }";
+}
+
+// The name list is one stretch of tens of millions of fuel at 200k properties; what stays above the ceiling there is the free of
+// the dropped result array or iterator, one stretch of a huge object (#1489), so the cells stop at the size the free fits in.
+hot_setup_cases! {
+    object_keys_50k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 50000; k++) o['k' + k] = 1;", "for (;;) { Object.keys(o); }";
+    for_in_30k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o['k' + k] = 1;", "for (;;) { for (var q in o) {} }";
+    object_entries_5k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 5000; k++) o['k' + k] = 1;", "for (;;) { Object.entries(o); }";
+    object_values_20k_properties_in_a_loop => "var o = {}; for (var k = 0; k < 20000; k++) o['k' + k] = 1;", "for (;;) { Object.values(o); }";
+}
+
+// The array-index names are sorted before they are listed, and the sort is a native call that only its own compares can stop.
+hot_setup_cases! {
+    object_keys_30k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o[k] = 1;", "for (;;) { Object.keys(o); }";
+    for_in_30k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o[k] = 1;", "for (;;) { for (var q in o) { break; } }";
+    for_in_50k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 50000; k++) o[k] = 1;", "for (;;) { for (var q in o) { break; } }";
+    json_stringify_30k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 30000; k++) o[k] = 1;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_60k_integer_keys_in_a_loop => "var o = {}; for (var k = 0; k < 60000; k++) o[k] = 1;", "for (;;) { JSON.stringify(o); }";
+}
+
+// A separator or a localized element is copied once an element, and a long one is a long copy: wide text widens the buffer and
+// costs the most a character.
+hot_setup_cases! {
+    typedarray_join_long_narrow_separator_in_a_loop => "var u = new Uint8Array(100), s = 'a'.repeat(50000);", "for (;;) { u.join(s); }";
+    typedarray_join_long_wide_separator_in_a_loop => "var u = new Uint8Array(1000), s = String.fromCharCode(256).repeat(1000);", "for (;;) { u.join(s); }";
+    typedarray_join_few_elements_with_a_huge_wide_separator_in_a_loop => "var u = new Uint8Array(40), s = String.fromCharCode(256).repeat(100000);", "for (;;) { u.join(s); }";
+    typedarray_to_locale_string_long_results_in_a_loop => "var u = new Uint8Array(500), r = 'a'.repeat(20000); Number.prototype.toLocaleString = function () { return r; };", "for (;;) { u.toLocaleString(); }";
+    typedarray_to_locale_string_wide_results_in_a_loop => "var u = new Uint8Array(2000), r = String.fromCharCode(256).repeat(2000); Number.prototype.toLocaleString = function () { return r; };", "for (;;) { u.toLocaleString(); }";
 }
 
 fn deadline(name: &str, body: &str) {
@@ -709,6 +787,19 @@ fn the_victim_builders_finish_under_the_tick_cap() {
     for (name, build) in [("2**22 string", big!(22)), ("2**21 string", big!(21)), ("2**20 string", big!(20))] {
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the {name} builder does not finish under the 3-tick cap: {}", r.answer);
+    }
+}
+
+/// The victims of the reviver reentrancy cells parse under the cap on their own, so those cells end in the walk.
+#[test]
+fn the_reviver_victims_parse_under_the_tick_cap() {
+    let Some(sh) = shared() else { return };
+    for (name, victim) in [
+        ("array text", r#"'[' + '1,'.repeat(1499) + '1]'"#),
+        ("object text", r#"(function () { var p = []; for (var i = 0; i < 1000; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#),
+    ] {
+        let r = run_with_ticks(sh, &format!("var v = {victim}; function invoke(i){{ JSON.parse(v); return 'done'; }}"), None, Some(3));
+        assert!(builder_ok(&r), "the {name} does not parse under the 3-tick cap: {}", r.answer);
     }
 }
 
@@ -1434,4 +1525,702 @@ hot_cases! {
     reflect_construct_holey_array_in_a_loop => "var holes = new Array(60000); function f() {} for (;;) { Reflect.construct(f, holes); }";
     function_apply_arraylike_in_a_loop => "var like = { length: 60000 }; function f() {} for (;;) { f.apply(null, like); }";
     function_apply_dense_array_in_a_loop => "var d = new Array(60000).fill(0); function f() {} for (;;) { f.apply(null, d); }";
+}
+
+// The TypedArray constructors from an array-like and from a typed array of another element type, and TypedArray.from,
+// read and convert every element in one native loop. An array-like with no iterator is read one index at a time through
+// the generic property read, a typed array through a conversion per element, so a source of a million elements is a
+// stretch of hundreds of millions of fuel with no clock read.
+hot_cases! {
+    typedarray_new_from_arraylike_holes_in_a_loop => "for (;;) { new Uint8Array({ length: 1 << 20 }); }";
+    typedarray_new_from_arraylike_holes_4m => "new Uint8Array({ length: 4 << 20 }); for (;;) {}";
+    typedarray_new_from_arraylike_data_in_a_loop => "var o = { length: 1 << 15 }; for (var j = 0; j < (1 << 15); j++) o[j] = j & 255; for (;;) { new Uint8Array(o); }";
+    typedarray_new_from_arraylike_wide_elements_in_a_loop => "for (;;) { new Float64Array({ length: 1 << 19 }); }";
+    // An Array whose iterator is removed takes the array-like path: a dense one and a holey one.
+    typedarray_new_from_dense_array_without_iterator_in_a_loop => "var a = new Array(1 << 17).fill(1); a[Symbol.iterator] = undefined; for (;;) { new Uint8Array(a); }";
+    typedarray_new_from_holey_array_without_iterator_in_a_loop => "var a = new Array(1 << 20); a[Symbol.iterator] = undefined; for (;;) { new Uint8Array(a); }";
+    typedarray_new_from_typedarray_u8_to_f64_in_a_loop => "var u = new Uint8Array(2 << 20); for (;;) { new Float64Array(u); }";
+    typedarray_new_from_typedarray_u8_to_u16_in_a_loop => "var u = new Uint8Array(2 << 20); for (;;) { new Uint16Array(u); }";
+    typedarray_new_from_typedarray_f64_to_i32_in_a_loop => "var f = new Float64Array(1 << 20); for (;;) { new Int32Array(f); }";
+    typedarray_new_from_typedarray_f64_to_f16_in_a_loop => "var f = new Float64Array(1 << 20); for (;;) { new Float16Array(f); }";
+    typedarray_new_from_typedarray_i32_to_u8c_in_a_loop => "var i = new Int32Array(1 << 20); for (;;) { new Uint8ClampedArray(i); }";
+    // The two BigInt types are different element types: the copy converts each element.
+    typedarray_new_from_typedarray_bigint_to_biguint_in_a_loop => "var b = new BigInt64Array(1 << 19); for (;;) { new BigUint64Array(b); }";
+    typedarray_from_arraylike_in_a_loop => "for (;;) { Uint8Array.from({ length: 1 << 20 }); }";
+    typedarray_from_typedarray_in_a_loop => "var u = new Uint8Array(1 << 17); for (;;) { Uint8Array.from(u); }";
+    typedarray_from_array_in_a_loop => "var a = new Array(1 << 16).fill(1); for (;;) { Uint8Array.from(a); }";
+    // `of` stores its arguments one at a time; an apply list is at most 65,535 long.
+    typedarray_of_many_arguments_in_a_loop => "var a = new Array(60000).fill(1); for (;;) { Uint8Array.of.apply(Uint8Array, a); }";
+    // 31 elements are one short of a chunk of 32: the debit after the last poll is the whole charge of the call.
+    typedarray_new_from_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (var j = 0; j < 31; j++) a[j] = j; for (;;) { new Uint8Array(a); }";
+    control_typedarray_new_from_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (var j = 0; j < 33; j++) a[j] = j; for (;;) { new Uint8Array(a); }";
+    typedarray_new_from_31_element_typedarray_in_a_loop => "var u = new Uint8Array(31); for (;;) { new Float64Array(u); }";
+    control_typedarray_new_from_33_element_typedarray_in_a_loop => "var u = new Uint8Array(33); for (;;) { new Float64Array(u); }";
+    typedarray_from_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (var j = 0; j < 31; j++) a[j] = j; for (;;) { Uint8Array.from(a); }";
+    control_typedarray_from_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (var j = 0; j < 33; j++) a[j] = j; for (;;) { Uint8Array.from(a); }";
+}
+
+// The live source stays under 128 Ki elements in these cells: a collection pass over more is its own unpolled stretch (#1473).
+// An iterable source is collected into an array, copied into the typed array and the array freed: the copy and the free
+// are polled in chunks. A same-type copy is a charged memmove and stays a control.
+hot_cases! {
+    typedarray_new_from_iterable_of_64k_in_a_loop => "var s = '\\u0100'.repeat(65536), o = { [Symbol.iterator]() { return s[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
+    control_typedarray_new_from_typedarray_same_type_in_a_loop => "var u = new Float64Array(1 << 20); for (;;) { new Float64Array(u); }";
+}
+
+// A throw leaves the array an iterable was collected into to be freed, 64 Ki strings in each of these: the free is
+// polled in chunks on this path too. The strings are not objects, so the cells do not also meet a collection pass.
+hot_cases! {
+    typedarray_from_mapfn_throwing_on_the_last_of_64k_in_a_loop => "var s = String.fromCharCode(256).repeat(65536), f = function (c, i) { if (i === 65535) throw 1; return 0; }; for (;;) { try { Uint16Array.from(s, f); } catch (e) {} }";
+    typedarray_new_from_iterator_whose_last_item_is_a_symbol_in_a_loop => "var g = function* () { for (var j = 0; j < 65535; j++) yield 'k' + j; yield Symbol(); }; for (;;) { try { new Uint8Array(g()); } catch (e) {} }";
+    typedarray_new_from_iterator_throwing_after_64k_in_a_loop => "var g = function* () { for (var j = 0; j < 65536; j++) yield 'k' + j; throw 1; }; for (;;) { try { new Uint8Array(g()); } catch (e) {} }";
+}
+
+// Tiny sources in a loop: a charge for work not done would show as a tick that costs too little fuel (ADR-0182 D3's floor).
+floor_cases! {
+    typedarray_new_from_tiny_arraylike_in_a_loop => "var o = { length: 4 }; for (;;) { new Uint8Array(o); }";
+    typedarray_new_from_tiny_typedarray_conversion_in_a_loop => "var u = new Uint8Array(4); for (;;) { new Float64Array(u); }";
+    typedarray_from_tiny_arraylike_in_a_loop => "var o = { length: 4 }; for (;;) { Uint8Array.from(o); }";
+    typedarray_from_tiny_typedarray_in_a_loop => "var u = new Uint8Array(4); for (;;) { Uint8Array.from(u); }";
+}
+
+// A deadline in the clock import ends each constructor from an array-like or another element type, and TypedArray.from.
+deadline_cases! {
+    deadline_ends_typedarray_new_from_arraylike => "new Uint8Array({ length: 4 << 20 });";
+    deadline_ends_typedarray_new_from_arraylike_wide => "new Float64Array({ length: 1 << 20 });";
+    deadline_ends_typedarray_new_from_holey_array_without_iterator => "var a = new Array(1 << 21); a[Symbol.iterator] = undefined; new Uint8Array(a);";
+    deadline_ends_typedarray_new_from_typedarray_conversion => "var u = new Uint8Array(2 << 20); new Float64Array(u);";
+    deadline_ends_typedarray_new_from_typedarray_bigint_conversion => "var b = new BigInt64Array(1 << 20); new BigUint64Array(b);";
+    deadline_ends_typedarray_from_arraylike => "Uint8Array.from({ length: 4 << 20 });";
+    deadline_ends_typedarray_from_holey_array => "var a = new Array(1 << 21); a[Symbol.iterator] = undefined; Uint8Array.from(a);";
+}
+
+// The same under an interrupt-tick cap, with the hooks of the interrupt error shrinking or detaching the source: the
+// construction ends with cpu-budget and no hook callback runs in the middle of it.
+reentrancy_cases! {
+    reentrancy_typedarray_new_from_arraylike => "{ length: 1 << 20 }", "v.length = 0", "new Uint8Array(v)";
+    reentrancy_typedarray_new_from_typedarray => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "new Float64Array(v)";
+    reentrancy_typedarray_from_arraylike => "{ length: 1 << 20 }", "v.length = 0", "Uint8Array.from(v)";
+    reentrancy_typedarray_from_typedarray => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "Uint8Array.from(v)";
+}
+
+/// Runs the body of an invoke and returns what it answered. Every body ends in a string, 'ok:...' for a value and
+/// 'threw:Name' for an error, so a crash, a trap or a corrupted result shows as neither.
+fn script_answer(name: &str, body: &str) -> String {
+    let Some(sh) = shared() else { return String::new() };
+    let r = run(sh, &format!("function invoke(i){{ try {{ {body} }} catch (e) {{ return 'threw:' + e.name; }} }}"), None);
+    assert!(
+        matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")),
+        "{name}: the call did not return a value: {}",
+        r.answer
+    );
+    // The answer's Debug form lists the returned string as bytes.
+    r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect()
+}
+
+fn assert_one_of(name: &str, answer: &str, accepted: &[&str]) {
+    // script_answer answers an empty string only when there is no runner to run on.
+    if shared().is_none() {
+        return;
+    }
+    assert!(!answer.is_empty(), "{name}: the script answered nothing");
+    assert!(accepted.iter().any(|a| answer.contains(a)), "{name}: expected one of {accepted:?}, got: {answer}");
+}
+
+// Script that runs while a constructor reads its source (a getter, a valueOf, a proxy trap) may delete elements, set
+// length and throw. The answer stays the one the element reads give, whatever the patch does with polls: these cells
+// hold before and after it.
+#[test]
+fn typedarray_from_arraylike_whose_getter_shrinks_it_mid_read() {
+    let body = "var o = { length: 8 }; for (var k = 0; k < 8; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 2) { delete o[5]; o.length = 0; } return k + 1; }, configurable: true }); })(k); } return 'ok:' + Array.from(new Uint8Array(o)).join();";
+    let a = script_answer("getter shrinks the array-like", body);
+    assert_one_of("getter shrinks the array-like", &a, &["ok:1,2,3,4,5,0,7,8"]);
+}
+
+#[test]
+fn typedarray_from_arraylike_whose_valueof_throws_mid_read() {
+    let body = "var o = { length: 100 }; for (var k = 0; k < 100; k++) o[k] = k === 60 ? { valueOf: function () { throw new RangeError('stop'); } } : k; new Uint8Array(o); return 'ok:no throw';";
+    let a = script_answer("valueOf throws", body);
+    assert_one_of("valueOf throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn typedarray_from_arraylike_whose_valueof_runs_script_that_rebuilds_the_source() {
+    let body = "var o = { length: 70 }, seen = 0; for (var k = 0; k < 70; k++) o[k] = { valueOf: function () { seen++; if (k === 10) { o.length = 3; for (var j = 0; j < 70; j++) delete o[j]; new Uint8Array(o); } return 7; } }; var t = new Uint8Array(o); return 'ok:' + t.length + ',' + seen;";
+    let a = script_answer("valueOf rebuilds the source", body);
+    // The inner construction reads 3 deleted elements (no valueOf), the outer one went on to 70 elements read already.
+    assert_one_of("valueOf rebuilds the source", &a, &["ok:70,"]);
+}
+
+#[test]
+fn typedarray_from_arraylike_proxy_trap_that_throws_mid_read() {
+    let body = "var n = 0, p = new Proxy({ length: 200 }, { get: function (t, k) { if (k === Symbol.iterator) return undefined; if (k === 'length') return 200; if (++n === 100) throw new TypeError('trap'); return 1; } }); new Uint8Array(p); return 'ok:no throw';";
+    let a = script_answer("proxy trap throws", body);
+    assert_one_of("proxy trap throws", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_from_with_a_species_constructor_whose_mapfn_detaches_the_target() {
+    // The target is reachable through the constructor, so its buffer is detached under the loop that fills it. A write to a
+    // detached typed array is ignored; an engine that throws instead must throw a clean error.
+    let body = "var t; function C(n) { t = new Uint8Array(n); return t; } Uint8Array.from.call(C, { length: 100 }, function (v, k) { if (k === 40) t.buffer.transfer(); return 7; }); return 'ok:' + t.length + ',' + t.byteLength;";
+    let a = script_answer("mapfn detaches the target", body);
+    assert_one_of("mapfn detaches the target", &a, &["ok:0,0", "threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_constructor_whose_new_target_prototype_getter_detaches_the_source() {
+    // The prototype getter runs before the source is read, so the source is out of bounds by then: a clean TypeError.
+    let body = "var u = new Uint8Array(1 << 16); var nt = function () {}; Object.defineProperty(nt, 'prototype', { get: function () { u.buffer.transfer(); return Float64Array.prototype; } }); Reflect.construct(Float64Array, [u], nt); return 'ok:no throw';";
+    let a = script_answer("prototype getter detaches the source", body);
+    assert_one_of("prototype getter detaches the source", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_constructor_whose_new_target_prototype_getter_shrinks_the_source() {
+    let body = "var rab = new ArrayBuffer(1 << 16, { maxByteLength: 1 << 17 }), u = new Uint8Array(rab); var nt = function () {}; Object.defineProperty(nt, 'prototype', { get: function () { rab.resize(8); return Float64Array.prototype; } }); var t = Reflect.construct(Float64Array, [u], nt); return 'ok:' + (t.length === 8 || t.length === (1 << 16));";
+    let a = script_answer("prototype getter shrinks the source", body);
+    assert_one_of("prototype getter shrinks the source", &a, &["ok:true", "threw:RangeError", "threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_conversion_between_types_keeps_the_values() {
+    let body = "var f = new Float64Array([1.5, -2.5, 300, NaN, 2 ** 40]); var i = new Int32Array(f), c = new Uint8ClampedArray(f), h = new Float16Array(f), b = new BigUint64Array(new BigInt64Array([-1n, 5n])); return 'ok:' + [Array.from(i).join(), Array.from(c).join(), Array.from(h).join(), Array.from(b).join()].join('|');";
+    let a = script_answer("conversion values", body);
+    assert_one_of("conversion values", &a, &["ok:1,-2,300,0,0|2,0,255,0,255|1.5,-2.5,300,NaN,Infinity|18446744073709551615,5"]);
+}
+
+#[test]
+fn typedarray_from_and_constructor_agree_on_array_likes_of_every_length_around_a_chunk() {
+    let body = "var out = []; for (var n = 0; n < 70; n += 1) { var o = { length: n }; for (var k = 0; k < n; k++) o[k] = k; var a = new Uint8Array(o), b = Uint8Array.from(o), c = new Float32Array(a); if (a.length !== n || b.length !== n || c.length !== n || a.join() !== b.join() || a.join() !== c.join()) out.push(n); } return 'ok:' + out.length;";
+    let a = script_answer("lengths around a chunk", body);
+    assert_one_of("lengths around a chunk", &a, &["ok:0"]);
+}
+
+// Array with, toSpliced and toSorted copy their source one element at a time: a fast array with a js_dup each, an array-like
+// or holey array through the generic property read (300 fuel an index), so a source of 64 Ki indices is a stretch of tens of
+// millions of fuel with no clock read. String.raw reads and appends one template string per index.
+hot_cases! {
+    array_with_arraylike_in_a_loop => "var o = { length: 1 << 16 }; for (;;) { Array.prototype.with.call(o, 0, 1); }";
+    array_with_holey_array_in_a_loop => "var a = new Array(1 << 16); for (;;) { a.with(0, 1); }";
+    array_with_dense_array_in_a_loop => "var a = new Array(1 << 17).fill(1); for (;;) { a.with(0, 1); }";
+    array_to_spliced_arraylike_in_a_loop => "var o = { length: 1 << 16 }; for (;;) { Array.prototype.toSpliced.call(o, 0, 0, 1); }";
+    array_to_spliced_arraylike_middle_in_a_loop => "var o = { length: 1 << 16 }; for (;;) { Array.prototype.toSpliced.call(o, 100, 50, 1, 2); }";
+    array_to_spliced_holey_array_in_a_loop => "var a = new Array(1 << 16); for (;;) { a.toSpliced(0, 0, 1); }";
+    array_to_spliced_dense_array_in_a_loop => "var a = new Array(1 << 17).fill(1); for (;;) { a.toSpliced(0, 0, 1); }";
+    array_to_sorted_arraylike_in_a_loop => "var o = { length: 1 << 16 }; for (;;) { Array.prototype.toSorted.call(o); }";
+    array_to_sorted_holey_array_in_a_loop => "var a = new Array(1 << 16); for (;;) { a.toSorted(); }";
+    array_to_sorted_dense_array_in_a_loop => "var a = new Array(1 << 17).fill(1); for (;;) { a.toSorted(); }";
+    string_raw_arraylike_in_a_loop => "var r = { length: 1 << 17 }; for (;;) { String.raw({ raw: r }); }";
+    string_raw_array_of_strings_in_a_loop => "var r = new Array(1 << 17).fill('ab'); for (;;) { String.raw({ raw: r }); }";
+    string_raw_with_substitutions_in_a_loop => "var a = [{ raw: { length: 60000 } }].concat(new Array(59999).fill('s')); for (;;) { String.raw.apply(null, a); }";
+    typedarray_join_in_a_loop => "var u = new Uint8Array(1 << 18); for (;;) { u.join(); }";
+    typedarray_join_with_separator_in_a_loop => "var u = new Uint8Array(1 << 18); for (;;) { u.join(', '); }";
+    typedarray_join_wide_elements_in_a_loop => "var u = new Float64Array(1 << 17); for (;;) { u.join(); }";
+    typedarray_to_locale_string_in_a_loop => "var u = new Uint8Array(1 << 16); for (;;) { u.toLocaleString(); }";
+    typedarray_slice_species_of_another_type_in_a_loop => "var u = new Uint8Array(1 << 19); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
+    typedarray_slice_species_of_a_shorter_view_in_a_loop => "var u = new Uint8Array(1 << 19); u.constructor = { [Symbol.species]: function (n) { return new Uint8Array(n); } }; for (;;) { u.slice(); }";
+}
+
+// A loop of 31 stays under one chunk of 32 and a loop of 33 polls once inside the call: the 33 stays a control, the 31 is
+// charged only by the debit after the loop.
+hot_cases! {
+    array_with_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (;;) { Array.prototype.with.call(a, 0, 1); }";
+    control_array_with_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (;;) { Array.prototype.with.call(a, 0, 1); }";
+    array_to_spliced_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (;;) { Array.prototype.toSpliced.call(a, 0, 0, 1); }";
+    control_array_to_spliced_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (;;) { Array.prototype.toSpliced.call(a, 0, 0, 1); }";
+    array_to_sorted_31_element_arraylike_in_a_loop => "var a = { length: 31 }; for (;;) { Array.prototype.toSorted.call(a); }";
+    control_array_to_sorted_33_element_arraylike_in_a_loop => "var a = { length: 33 }; for (;;) { Array.prototype.toSorted.call(a); }";
+    string_raw_31_element_arraylike_in_a_loop => "var a = { raw: { length: 31 } }; for (;;) { String.raw(a); }";
+    control_string_raw_33_element_arraylike_in_a_loop => "var a = { raw: { length: 33 } }; for (;;) { String.raw(a); }";
+    typedarray_join_31_elements_in_a_loop => "var u = new Uint8Array(31); for (;;) { u.join(); }";
+    control_typedarray_join_33_elements_in_a_loop => "var u = new Uint8Array(33); for (;;) { u.join(); }";
+    typedarray_slice_species_31_elements_in_a_loop => "var u = new Uint8Array(31); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
+    control_typedarray_slice_species_33_elements_in_a_loop => "var u = new Uint8Array(33); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
+    json_stringify_31_property_object_in_a_loop => "var o = {}; for (var k = 0; k < 31; k++) o['k' + k] = 1; for (;;) { JSON.stringify(o); }";
+    control_json_stringify_33_property_object_in_a_loop => "var o = {}; for (var k = 0; k < 33; k++) o['k' + k] = 1; for (;;) { JSON.stringify(o); }";
+}
+
+// Tiny sources in a loop: a charge for work not done would show as a tick that costs too little fuel (ADR-0182 D3's floor).
+floor_cases! {
+    array_with_tiny_in_a_loop => "var a = [1, 2, 3, 4]; for (;;) { a.with(0, 1); }";
+    array_to_spliced_tiny_in_a_loop => "var a = [1, 2, 3, 4]; for (;;) { a.toSpliced(0, 1); }";
+    array_to_sorted_tiny_in_a_loop => "var a = [3, 1, 2, 4]; for (;;) { a.toSorted(); }";
+    array_with_tiny_arraylike_in_a_loop => "var o = { length: 4 }; for (;;) { Array.prototype.with.call(o, 0, 1); }";
+    string_raw_tiny_in_a_loop => "var t = { raw: ['a', 'b', 'c'] }; for (;;) { String.raw(t, 1, 2); }";
+    typedarray_join_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.join(); }";
+    typedarray_slice_species_tiny_in_a_loop => "var u = new Uint8Array(4); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
+}
+
+// The call's own allocation (a JSON string, a typed array) is over the ceiling before the site is called: the floor is what a
+// charge at the site could break.
+floor_only_cases! {
+    json_stringify_tiny_object_in_a_loop => "var o = { a: 1, b: 2 }; for (;;) { JSON.stringify(o); }";
+    json_stringify_tiny_object_with_replacer_array_in_a_loop => "var o = { a: 1, b: 2, c: 3 }, k = ['a', 'c']; for (;;) { JSON.stringify(o, k); }";
+}
+
+/// A deadline cell whose operands are built before the marker: the build is interpreted code, and its own clock reads
+/// would otherwise end the call before the builtin starts.
+fn deadline_after_setup(name: &str, setup: &str, body: &str) {
+    let Some(sh) = shared() else { return };
+    let r = run(sh, &format!("function invoke(i){{ {WARMUP}{setup} log('hot'); {body} }}"), Some(DEADLINE_READS));
+    assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
+    assert!(
+        matches!(r.outcome, Outcome::Deadline),
+        "{name}: the clock import's error must end the call within {DEADLINE_READS} reads of the builtin starting, got: {} ({} reads, {} after the marker)",
+        r.outcome,
+        r.reads.len(),
+        r.reads.len() - r.marker.unwrap_or(0)
+    );
+}
+
+macro_rules! deadline_setup_cases {
+    ($($name:ident => $setup:expr, $body:expr;)*) => {$(
+        #[test]
+        fn $name() { deadline_after_setup(stringify!($name), $setup, $body); }
+    )*};
+}
+
+// A deadline in the clock import ends each loop.
+deadline_cases! {
+    deadline_ends_array_with_arraylike => "Array.prototype.with.call({ length: 1 << 20 }, 0, 1);";
+    deadline_ends_array_to_spliced_arraylike => "Array.prototype.toSpliced.call({ length: 1 << 20 }, 0, 0, 1);";
+    deadline_ends_array_to_sorted_arraylike => "Array.prototype.toSorted.call({ length: 1 << 20 });";
+    deadline_ends_string_raw_arraylike => "String.raw({ raw: { length: 1 << 20 } });";
+    deadline_ends_typedarray_join => "new Uint8Array(1 << 21).join();";
+    deadline_ends_typedarray_join_wide_elements => "new Float64Array(1 << 19).join();";
+    deadline_ends_typedarray_slice_species_of_another_type => "var u = new Uint8Array(1 << 20); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; u.slice();";
+}
+
+deadline_setup_cases! {
+    deadline_ends_array_with_dense_array => "var a = new Array(1 << 19).fill(1);", "a.with(0, 1);";
+    deadline_ends_json_stringify_100k_properties => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", "JSON.stringify(o);";
+    deadline_ends_object_keys_integer_keys => "var o = {}; for (var k = 0; k < 400000; k++) o[k] = 1;", "Object.keys(o);";
+    deadline_ends_for_in_integer_keys => "var o = {}; for (var k = 0; k < 400000; k++) o[k] = 1;", "for (var q in o) {}";
+    deadline_ends_json_stringify_integer_keys => "var o = {}; for (var k = 0; k < 400000; k++) o[k] = 1;", "JSON.stringify(o);";
+    deadline_ends_typedarray_join_wide_separator => "var u = new Uint8Array(1 << 12), s = String.fromCharCode(256).repeat(1 << 12);", "u.join(s);";
+    deadline_ends_json_stringify_replacer_array => "var o = {}, ks = []; for (var k = 0; k < 32768; k++) { o['k' + k] = 1; ks.push('k' + k); }", "JSON.stringify(o, ks);";
+    deadline_ends_json_stringify_getters => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true });", "JSON.stringify(o);";
+}
+
+// The interrupt error's hooks shrink or detach the source mid-loop: the call ends with cpu-budget and no callback runs.
+reentrancy_cases! {
+    reentrancy_array_with_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.with.call(v, 0, 1)";
+    reentrancy_array_to_spliced_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSpliced.call(v, 0, 0, 1)";
+    reentrancy_array_to_sorted_arraylike => "{ length: 1 << 16 }", "v.length = 0", "Array.prototype.toSorted.call(v)";
+    reentrancy_string_raw => "{ length: 1 << 16 }", "v.length = 0", "String.raw({ raw: v })";
+    reentrancy_typedarray_join => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.join()";
+    reentrancy_typedarray_join_wide => "new Float64Array(1 << 18)", "v.buffer.transfer()", "v.join()";
+    reentrancy_typedarray_slice_species => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; v.slice()";
+}
+
+reentrancy_cases_at! {
+    reentrancy_array_with_dense => dense!("19"), "v.length = 0", "v.with(0, 1)", DENSE_TICKS;
+    reentrancy_array_to_spliced_dense => dense!("19"), "v.length = 0", "v.toSpliced(0, 0, 1)", DENSE_TICKS;
+    reentrancy_array_to_sorted_dense => dense!("19"), "v.length = 0", "v.toSorted()", DENSE_TICKS;
+    reentrancy_json_stringify_properties => JSON_VICTIM, "delete v.k5; v.k70000 = 2", "JSON.stringify(v)", JSON_TICKS;
+    reentrancy_json_stringify_replacer_array => JSON_VICTIM, "delete v.k5", "JSON.stringify(v, Object.keys(v))", JSON_TICKS;
+}
+
+/// An object of 100,000 properties, built by an interpreted loop: it takes about 25 ticks, so the JSON cells run under a cap
+/// above that and their stringify (well over a hundred ticks) must take the call past it.
+const JSON_VICTIM: &str = "(function () { var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1; return o; })()";
+const JSON_TICKS: u32 = 60;
+
+/// The victims of the cells above, built by code their cap does not trip in: a cell that ended in its own setup would
+/// answer cpu-budget without reaching the builtin it is about.
+#[test]
+fn the_array_string_join_and_json_victims_finish_under_their_tick_caps() {
+    let Some(sh) = shared() else { return };
+    for (name, build, ticks) in [
+        ("array-like of 64 Ki", "{ length: 1 << 16 }", 3),
+        ("2**19 typed array", "new Uint8Array(1 << 19)", 3),
+        ("2**18 wide typed array", "new Float64Array(1 << 18)", 3),
+        ("dense array", dense!("19"), DENSE_TICKS),
+        ("100k property object", JSON_VICTIM, JSON_TICKS),
+    ] {
+        let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(ticks));
+        assert!(builder_ok(&r), "the {name} victim does not finish under the {ticks}-tick cap: {}", r.answer);
+    }
+}
+
+// Script that runs while a loop reads its source (a getter, a valueOf, a replacer, a proxy trap) may delete elements, set
+// length and throw. The answer stays the one the reads give, whatever the patch does with polls: these cells hold before
+// and after it.
+#[test]
+fn array_with_arraylike_whose_getter_deletes_a_later_element() {
+    let body = "var o = { length: 8 }; for (var k = 0; k < 8; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 2) { delete o[5]; o.length = 0; } return k + 1; }, configurable: true }); })(k); } return 'ok:' + Array.prototype.with.call(o, 1, 99).join();";
+    let a = script_answer("with: getter deletes a later element", body);
+    assert_one_of("with: getter deletes a later element", &a, &["ok:1,99,3,4,5,,7,8"]);
+}
+
+#[test]
+fn array_to_spliced_arraylike_whose_getter_deletes_a_later_element() {
+    let body = "var o = { length: 8 }; for (var k = 0; k < 8; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 2) { delete o[5]; o.length = 0; } return k + 1; }, configurable: true }); })(k); } return 'ok:' + Array.prototype.toSpliced.call(o, 1, 1, 'x').join();";
+    let a = script_answer("toSpliced: getter deletes a later element", body);
+    assert_one_of("toSpliced: getter deletes a later element", &a, &["ok:1,x,3,4,5,,7,8"]);
+}
+
+#[test]
+fn array_to_sorted_arraylike_whose_getter_throws_mid_read() {
+    let body = "var o = { length: 100 }; for (var k = 0; k < 100; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 60) throw new RangeError('stop'); return k; } }); })(k); } Array.prototype.toSorted.call(o); return 'ok:no throw';";
+    let a = script_answer("toSorted: getter throws", body);
+    assert_one_of("toSorted: getter throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn array_with_and_to_spliced_proxy_trap_that_throws_mid_read() {
+    for op in ["Array.prototype.with.call(p, 0, 1)", "Array.prototype.toSpliced.call(p, 0, 0, 1)", "Array.prototype.toSorted.call(p)"] {
+        let body = format!("var n = 0, p = new Proxy({{ length: 200 }}, {{ has: function () {{ return true; }}, get: function (t, k) {{ if (k === 'length') return 200; if (++n === 100) throw new TypeError('trap'); return 1; }} }}); {op}; return 'ok:no throw';");
+        let a = script_answer(op, &body);
+        assert_one_of(op, &a, &["threw:TypeError"]);
+    }
+}
+
+#[test]
+fn array_to_sorted_whose_comparator_empties_the_source_keeps_the_copy() {
+    let body = "var a = []; for (var k = 0; k < 100; k++) a.push((k * 37) % 101); var r = a.toSorted(function (x, y) { a.length = 0; return x - y; }); return 'ok:' + r.length + ',' + a.length + ',' + (r[0] === 0 && r[99] === 100);";
+    let a = script_answer("toSorted: comparator empties the source", body);
+    assert_one_of("toSorted: comparator empties the source", &a, &["ok:100,0,true"]);
+}
+
+#[test]
+fn array_copies_agree_with_the_in_place_forms_for_every_length_around_a_chunk() {
+    // The reference is Array.from + the in-place operation; the array-like and the holey array go through the generic read.
+    let body = "var bad = []; for (var n = 0; n < 70; n++) { var o = { length: n }, h = new Array(n), d = []; for (var k = 0; k < n; k++) { o[k] = (k * 7) % 11; h[k] = (k * 7) % 11; d.push((k * 7) % 11); } for (var src of [o, h, d]) { var ref = Array.from(src); var w = ref.slice(), s = ref.slice(), t = ref.slice().sort(); if (n > 0) w[n - 1] = 'w'; s.splice(1, 2, 'a', 'b', 'c'); var A = Array.prototype; if (n > 0 && A.with.call(src, n - 1, 'w') + '' !== w + '') bad.push('with' + n); if (A.toSpliced.call(src, 1, 2, 'a', 'b', 'c') + '' !== s + '') bad.push('spliced' + n); if (A.toSorted.call(src) + '' !== t + '') bad.push('sorted' + n); } } return 'ok:' + bad.join();";
+    let a = script_answer("copies around a chunk", body);
+    assert_one_of("copies around a chunk", &a, &["ok:"]);
+    if !a.is_empty() {
+        assert_eq!(a, "ok:", "a copy differs from its in-place form for these lengths");
+    }
+}
+
+#[test]
+fn array_with_out_of_range_index_throws_before_reading() {
+    let body = "var n = 0, o = { length: 8, get 0() { n++; return 1; } }; try { Array.prototype.with.call(o, 8, 1); } catch (e) { return 'ok:' + e.name + ',' + n; } return 'ok:no throw';";
+    let a = script_answer("with: out of range", body);
+    assert_one_of("with: out of range", &a, &["ok:RangeError,0"]);
+}
+
+#[test]
+fn string_raw_whose_raw_element_getter_deletes_a_later_one() {
+    let body = "var o = { length: 8 }; for (var k = 0; k < 8; k++) { (function (k) { Object.defineProperty(o, k, { get: function () { if (k === 2) { delete o[5]; o.length = 0; } return k + 1; }, configurable: true }); })(k); } return 'ok:' + String.raw({ raw: o }, 'a', 'b', 'c', 'd', 'e', 'f', 'g');";
+    let a = script_answer("String.raw: element deleted mid-read", body);
+    assert_one_of("String.raw: element deleted mid-read", &a, &["ok:1a2b3c4d5eundefinedf7g8"]);
+}
+
+#[test]
+fn string_raw_whose_element_conversion_throws_mid_read() {
+    let body = "var o = { length: 100 }; for (var k = 0; k < 100; k++) o[k] = k === 60 ? { toString: function () { throw new RangeError('stop'); } } : 'x'; String.raw({ raw: o }); return 'ok:no throw';";
+    let a = script_answer("String.raw: toString throws", body);
+    assert_one_of("String.raw: toString throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn string_raw_whose_substitution_conversion_throws_mid_read() {
+    let body = "var o = { length: 100 }, s = []; for (var k = 0; k < 100; k++) { o[k] = 'x'; s.push(k === 70 ? { toString: function () { throw new TypeError('stop'); } } : 'y'); } String.raw.apply(null, [{ raw: o }].concat(s)); return 'ok:no throw';";
+    let a = script_answer("String.raw: substitution throws", body);
+    assert_one_of("String.raw: substitution throws", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn string_raw_agrees_with_a_manual_build_for_every_length_around_a_chunk() {
+    let body = "var bad = []; for (var n = 0; n < 70; n++) { var o = { length: n }, subs = [], want = ''; for (var k = 0; k < n; k++) { o[k] = k % 3 ? 'r' + k : { toString: function () { return 'T'; } }; subs.push('s' + k); } for (var i = 0; i < n; i++) { want += String(o[i]); if (i < n - 1 && i < subs.length) want += subs[i]; } if (String.raw.apply(null, [{ raw: o }].concat(subs)) !== want) bad.push(n); } return 'ok:' + bad.join();";
+    let a = script_answer("String.raw around a chunk", body);
+    assert_one_of("String.raw around a chunk", &a, &["ok:"]);
+    if !a.is_empty() {
+        assert_eq!(a, "ok:", "String.raw differs from a manual build for these lengths");
+    }
+}
+
+#[test]
+fn typedarray_join_whose_separator_detaches_the_buffer() {
+    // ToString(separator) runs script before the loop: the loop reads no element and adds the separators of the old length.
+    let body = "var u = new Uint8Array(1 << 16); var r = u.join({ toString: function () { u.buffer.transfer(); return '-'; } }); return 'ok:' + r.length + ',' + (r.indexOf('0') < 0);";
+    let a = script_answer("join: separator detaches", body);
+    assert_one_of("join: separator detaches", &a, &["ok:65535,true"]);
+}
+
+#[test]
+fn typedarray_join_whose_separator_shrinks_the_buffer() {
+    let body = "var rab = new ArrayBuffer(1 << 16, { maxByteLength: 1 << 17 }), u = new Uint8Array(rab); var r = u.join({ toString: function () { rab.resize(8); return '-'; } }); return 'ok:' + r.length + ',' + r.slice(0, 15);";
+    let a = script_answer("join: separator shrinks", body);
+    assert_one_of("join: separator shrinks", &a, &["ok:65543,0-0-0-0-0-0-0-0"]);
+}
+
+#[test]
+fn typedarray_to_locale_string_whose_element_method_detaches_the_buffer() {
+    let body = "var u = new Uint8Array(100), old = Number.prototype.toLocaleString; Number.prototype.toLocaleString = function () { u.buffer.transfer(); return 'x'; }; var r; try { r = u.toLocaleString(); } finally { Number.prototype.toLocaleString = old; } return 'ok:' + r.length + ',' + r[0];";
+    let a = script_answer("toLocaleString: element method detaches", body);
+    assert_one_of("toLocaleString: element method detaches", &a, &["ok:100,x", "threw:TypeError"]);
+}
+
+#[test]
+fn typedarray_join_and_slice_agree_with_a_manual_build_for_every_length_around_a_chunk() {
+    let body = "var bad = []; for (var n = 0; n < 70; n++) { var u = new Uint8Array(n), f = new Float32Array(n), want = [], wantf = []; for (var k = 0; k < n; k++) { u[k] = k * 5; f[k] = k + 0.5; want.push(k * 5 & 255); wantf.push(k + 0.5); } if (u.join() !== want.join(',') || u.join('--') !== want.join('--') || f.join(' ') !== wantf.join(' ')) bad.push('join' + n); u.constructor = { [Symbol.species]: function (m) { return new Float64Array(m); } }; var s = u.slice(); if (!(s instanceof Float64Array) || s.length !== n || Array.from(s).join() !== want.join(',')) bad.push('slice' + n); var s2 = u.slice(1, n - 1 < 1 ? 1 : n - 1); if (s2.length !== Math.max(0, n - 2) && n > 1) bad.push('slice2-' + n); } return 'ok:' + bad.join();";
+    let a = script_answer("typed array join and slice around a chunk", body);
+    assert_one_of("typed array join and slice around a chunk", &a, &["ok:"]);
+    if !a.is_empty() {
+        assert_eq!(a, "ok:", "a join or slice differs from a manual build for these lengths");
+    }
+}
+
+#[test]
+fn typedarray_slice_species_that_detaches_the_source_mid_construction() {
+    let body = "var u = new Uint8Array(1 << 16); u.constructor = { [Symbol.species]: function (n) { u.buffer.transfer(); return new Float64Array(n); } }; var r = u.slice(); return 'ok:' + r.length;";
+    let a = script_answer("slice: species detaches the source", body);
+    assert_one_of("slice: species detaches the source", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn json_stringify_whose_to_json_deletes_the_later_properties() {
+    let body = "var o = {}; for (var k = 0; k < 100; k++) o['k' + k] = k === 5 ? { toJSON: function () { for (var j = 6; j < 100; j++) delete o['k' + j]; return 't'; } } : k; var r = JSON.parse(JSON.stringify(o)); return 'ok:' + Object.keys(r).length + ',' + r.k5;";
+    let a = script_answer("JSON: toJSON deletes later properties", body);
+    assert_one_of("JSON: toJSON deletes later properties", &a, &["ok:6,t"]);
+}
+
+#[test]
+fn json_stringify_whose_getter_adds_and_deletes_properties_mid_loop() {
+    let body = "var o = {}; for (var k = 0; k < 100; k++) o['k' + k] = k; Object.defineProperty(o, 'k3', { get: function () { delete o.k50; o.added = 1; return 'g'; }, enumerable: true, configurable: true }); var r = JSON.parse(JSON.stringify(o)); return 'ok:' + Object.keys(r).length + ',' + r.k3 + ',' + ('added' in r);";
+    let a = script_answer("JSON: getter edits the object", body);
+    assert_one_of("JSON: getter edits the object", &a, &["ok:99,g,false"]);
+}
+
+#[test]
+fn json_stringify_whose_replacer_function_throws_mid_loop() {
+    let body = "var o = {}; for (var k = 0; k < 100; k++) o['k' + k] = k; JSON.stringify(o, function (key, v) { if (key === 'k60') throw new RangeError('stop'); return v; }); return 'ok:no throw';";
+    let a = script_answer("JSON: replacer throws", body);
+    assert_one_of("JSON: replacer throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn json_stringify_whose_replacer_array_is_emptied_by_a_getter_mid_read() {
+    let body = "var r = []; for (var k = 0; k < 100; k++) r.push('k' + k); Object.defineProperty(r, 50, { get: function () { r.length = 0; return 'k50'; } }); var o = {}; for (var k = 0; k < 100; k++) o['k' + k] = k; var out = JSON.parse(JSON.stringify(o, r)); return 'ok:' + Object.keys(out).length;";
+    let a = script_answer("JSON: replacer array emptied", body);
+    assert_one_of("JSON: replacer array emptied", &a, &["ok:51"]);
+}
+
+#[test]
+fn json_stringify_replacer_array_of_numbers_strings_wrappers_and_duplicates() {
+    let body = "var o = {}; for (var k = 0; k < 70; k++) o['k' + k] = k; o[1] = 'one'; var r = ['k1', 1, 'k1', new String('k2'), new Number(7), {}, 'absent', 'k69']; return 'ok:' + JSON.stringify(o, r);";
+    let a = script_answer("JSON: replacer array forms", body);
+    assert_one_of("JSON: replacer array forms", &a, &["ok:{\"k1\":1,\"1\":\"one\",\"k2\":2,\"k69\":69}"]);
+}
+
+#[test]
+fn json_stringify_of_an_object_with_a_proxy_that_throws_in_get() {
+    let body = "var n = 0, p = new Proxy({}, { ownKeys: function () { var k = []; for (var i = 0; i < 100; i++) k.push('k' + i); return k; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; }, get: function () { if (++n === 70) throw new TypeError('trap'); return 1; } }); JSON.stringify(p); return 'ok:no throw';";
+    let a = script_answer("JSON: proxy get throws", body);
+    assert_one_of("JSON: proxy get throws", &a, &["threw:TypeError"]);
+}
+
+#[test]
+fn json_stringify_agrees_with_a_manual_build_for_every_property_count_around_a_chunk() {
+    let body = "var bad = []; for (var n = 0; n < 70; n++) { var o = {}, parts = [], listed = []; for (var k = 0; k < n; k++) { o['p' + k] = k % 2 ? k : 's' + k; parts.push('\"p' + k + '\":' + (k % 2 ? k : '\"s' + k + '\"')); if (k % 3 === 0) listed.push('p' + k); } if (JSON.stringify(o) !== '{' + parts.join(',') + '}') bad.push('all' + n); var want = parts.filter(function (_, k) { return k % 3 === 0; }); if (JSON.stringify(o, listed) !== '{' + want.join(',') + '}') bad.push('list' + n); if (n > 0 && JSON.stringify(o, null, 1) !== '{\\n ' + parts.map(function (p) { return p.replace(':', ': '); }).join(',\\n ') + '\\n}') bad.push('indent' + n); } return 'ok:' + bad.join();";
+    let a = script_answer("JSON around a chunk", body);
+    assert_one_of("JSON around a chunk", &a, &["ok:"]);
+    if !a.is_empty() {
+        assert_eq!(a, "ok:", "JSON.stringify differs from a manual build for these property counts");
+    }
+}
+
+// JSON.parse converts its source to UTF-8 in chunks of 4,096 characters, each charged and polled, so a source of a million
+// characters is a few hundred polls, not one stretch of 15 to 70M fuel. The sources are flat strings before the marker, so the
+// rope's flatten is not part of the call, and their results are small or cheap to free.
+hot_setup_cases! {
+    json_parse_text_of_300_long_strings_in_a_loop => r#"var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 300; i++) p.push('"' + x + '"'); var t = '[' + p.join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_text_of_300_long_wide_strings_in_a_loop => r#"var x = String.fromCharCode(256).repeat(4096), p = []; for (var i = 0; i < 300; i++) p.push('"' + x + '"'); var t = '[' + p.join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_text_of_300_long_latin1_strings_in_a_loop => r#"var x = String.fromCharCode(233).repeat(4096), p = []; for (var i = 0; i < 300; i++) p.push('"' + x + '"'); var t = '[' + p.join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_text_of_200k_integer_keys_in_a_loop => r#"var t = '{'; for (var b = 0; b < 2000; b++) { var p = []; for (var j = 0; j < 100; j++) p.push('"' + (b * 100 + j) + '":1'); t += p.join(',') + ','; } t += '"z":1}'; var p = null; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    // A text of about 600k characters converts in one stretch under the ceiling; the pieces a fix cuts the conversion into
+    // must not charge it twice.
+    control_json_parse_text_of_150_long_strings_in_a_loop => r#"var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 150; i++) p.push('"' + x + '"'); var t = '[' + p.join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+}
+
+// One string literal is parsed in a single stretch (json_parse_string builds the whole value before returning), so a literal of
+// a million characters is one stretch of 30 to 190M fuel whatever the text around it costs. The text is a flat string before the
+// marker and the result is one string, so its free is cheap.
+hot_setup_cases! {
+    json_parse_one_ascii_string_literal_of_1mi_in_a_loop => r#"var t = '"' + 'x'.repeat(1 << 20) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_one_latin1_string_literal_of_1mi_in_a_loop => r#"var t = '"' + String.fromCharCode(233).repeat(1 << 20) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_one_wide_string_literal_of_1mi_in_a_loop => r#"var t = '"' + String.fromCharCode(256).repeat(1 << 20) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_one_string_literal_of_1mi_escapes_in_a_loop => r#"var t = '"' + '\\n'.repeat(1 << 19) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_one_string_literal_of_1mi_hex_escapes_in_a_loop => r#"var t = '"' + '\\u00e9'.repeat(1 << 17) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+}
+
+// A literal of 300k characters (about 10M fuel unpolled) is one stretch under the ceiling; the pieces a fix cuts the literal into
+// must not charge it twice.
+hot_setup_cases! {
+    control_json_parse_one_ascii_string_literal_of_300k_in_a_loop => r#"var t = '"' + 'x'.repeat(300000) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    control_json_parse_one_wide_string_literal_of_100k_in_a_loop => r#"var t = '"' + String.fromCharCode(256).repeat(100000) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+}
+
+// 200k string-named properties are about 35 MiB of heap in the runner, over its 24 MiB script cap, so JSON.parse of one ends in a
+// catchable out-of-memory error (an uncaught one is a memory-limit answer) instead of a long stretch; 100k fit.
+#[test]
+fn json_parse_of_string_keys_fits_the_script_heap_at_100k_and_not_at_200k() {
+    let Some(sh) = shared() else { return };
+    for (n, expect) in [(100_000, "ok:parsed"), (200_000, "threw:InternalError")] {
+        let body = format!(
+            "var t = '{{'; for (var b = 0; b < {}; b++) {{ var p = []; for (var j = 0; j < 100; j++) p.push('\"k' + (b * 100 + j) + '\":1'); t += p.join(',') + ','; }} t += '\"z\":1}}'; p = null; t.charCodeAt(0); try {{ JSON.parse(t); return 'ok:parsed'; }} catch (e) {{ return 'threw:' + e.name; }}",
+            n / 100
+        );
+        // Building the 200k-key text costs about 2G fuel, over the default budget.
+        let r = run_with_fuel(sh, &format!("function invoke(i){{ {body} }}"), None, None, 6_000_000_000);
+        let answer: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
+        assert!(answer.contains(expect), "{n} string keys: expected {expect}, got {answer:?} ({})", r.outcome);
+    }
+}
+
+// A text is charged for its own characters at any length: the controls straddle 1,024 characters, where nothing changes.
+hot_cases! {
+    control_json_parse_text_of_1023_chars_in_a_loop => r#"var t = '[' + '1,'.repeat(510) + '1]'; for (;;) { JSON.parse(t); }"#;
+    control_json_parse_text_of_1025_chars_in_a_loop => r#"var t = '[' + '1,'.repeat(511) + '1]'; for (;;) { JSON.parse(t); }"#;
+}
+
+// The reviver walk (internalize_json_property) calls the reviver for every value, with a fresh context object and an atom per
+// index or name: about 5k fuel a value, charged and polled at each value, so a walk of any length is cut into polls.
+hot_setup_cases! {
+    json_parse_reviver_over_array_of_5k_in_a_loop => r#"var t = '[' + '1,'.repeat(4999) + '1]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_over_array_of_50k_in_a_loop => r#"var t = '[' + '1,'.repeat(49999) + '1]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_over_object_of_5k_properties_in_a_loop => r#"var p = []; for (var i = 0; i < 5000; i++) p.push('"k' + i + '":1'); var t = '{' + p.join(',') + '}', rv = function (k, v) { return v; }; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_over_object_of_5k_integer_keys_in_a_loop => r#"var p = []; for (var i = 0; i < 5000; i++) p.push('"' + i + '":1'); var t = '{' + p.join(',') + '}', rv = function (k, v) { return v; }; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_that_deletes_over_array_of_5k_in_a_loop => r#"var t = '[' + '1,'.repeat(4999) + '1]', rv = function (k, v) { return k === '' ? v : undefined; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    json_parse_reviver_over_nested_arrays_in_a_loop => r#"var t = '[' + '[1,2],'.repeat(1999) + '[1,2]]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+}
+
+// A walk of 31 values and one of 33 are both charged at each value, so neither length needs a debit of its own.
+hot_setup_cases! {
+    json_parse_reviver_over_31_element_array_in_a_loop => r#"var t = '[' + '1,'.repeat(30) + '1]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+    control_json_parse_reviver_over_33_element_array_in_a_loop => r#"var t = '[' + '1,'.repeat(32) + '1]', rv = function (k, v) { return v; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+}
+
+// A tiny source with a reviver: a charge for work not done would show as a tick that costs too little fuel (ADR-0182 D3's floor).
+floor_cases! {
+    json_parse_reviver_tiny_in_a_loop => r#"var rv = function (k, v) { return v; }; for (;;) { JSON.parse('[1]', rv); }"#;
+    json_parse_reviver_tiny_object_in_a_loop => r#"var rv = function (k, v) { return v; }; for (;;) { JSON.parse('{"a":1}', rv); }"#;
+}
+
+// A Proxy's own-key list is read through its ownKeys trap, then each key's descriptor through getOwnPropertyDescriptor for
+// the readers that keep enumerable names only: one call into script from C per key, about 5k fuel each, with no poll between
+// them (Reflect.ownKeys makes no such call and stays under the ceiling). The group is named so it can be dropped as one.
+hot_setup_cases! {
+    proxy_own_keys_object_keys_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Object.keys(px); }"#;
+    proxy_own_keys_json_stringify_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { JSON.stringify(px); }"#;
+    proxy_own_keys_object_entries_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 3000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Object.entries(px); }"#;
+    proxy_own_keys_for_in_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { for (var q in px) {} }"#;
+    control_proxy_own_keys_reflect_own_keys_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Reflect.ownKeys(px); }"#;
+}
+
+// What the walk and the key reads answer does not depend on where they are polled: a reviver that throws, deletes the
+// holder's other members or shortens it mid-walk, and a trap that throws or reports fewer keys on a later call.
+#[test]
+fn json_parse_reviver_that_throws_mid_walk() {
+    let body = r#"var n = 0, t = '[' + '1,'.repeat(299) + '1]'; JSON.parse(t, function (k, v) { if (++n === 200) throw new RangeError('stop'); return v; }); return 'ok:no throw';"#;
+    let a = script_answer("reviver throws", body);
+    assert_one_of("reviver throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn json_parse_reviver_that_shortens_the_array_it_walks() {
+    let body = r#"var t = '[' + '1,'.repeat(99) + '1]', seen = 0; var r = JSON.parse(t, function (k, v) { if (k === '10') this.length = 5; if (k !== '') seen++; return v; }); return 'ok:' + r.length + ',' + seen;"#;
+    let a = script_answer("reviver shortens the array", body);
+    assert_one_of("reviver shortens the array", &a, &["ok:11,100"]);
+}
+
+#[test]
+fn json_parse_reviver_that_deletes_the_members_not_yet_walked() {
+    let body = r#"var p = []; for (var i = 0; i < 100; i++) p.push('"k' + i + '":' + i); var seen = []; var r = JSON.parse('{' + p.join(',') + '}', function (k, v) { if (k === 'k3') { for (var j = 4; j < 100; j++) delete this['k' + j]; } if (k !== '') seen.push(k); return v; }); return 'ok:' + Object.keys(r).length + ',' + seen.length;"#;
+    let a = script_answer("reviver deletes the rest", body);
+    assert_one_of("reviver deletes the rest", &a, &["ok:4,100"]);
+}
+
+#[test]
+fn json_parse_reviver_over_a_large_array_returns_what_it_is_given_and_what_it_replaces() {
+    let body = r#"var t = '[' + '1,'.repeat(9999) + '1]'; var a = JSON.parse(t, function (k, v) { return k === '' ? v : v + 1; }); var b = JSON.parse(t, function (k, v) { return k === '' || Number(k) % 2 ? v : undefined; }); var c = 0; for (var i = 0; i < a.length; i++) c += a[i]; return 'ok:' + a.length + ',' + c + ',' + (b.length) + ',' + (0 in b);"#;
+    let a = script_answer("reviver result", body);
+    assert_one_of("reviver result", &a, &["ok:10000,20000,10000,false"]);
+}
+
+#[test]
+fn json_parse_reviver_over_a_large_object_keeps_the_member_order() {
+    let body = r#"var p = []; for (var i = 0; i < 3000; i++) p.push('"k' + i + '":' + i); var order = []; var r = JSON.parse('{' + p.join(',') + '}', function (k, v) { if (k !== '') order.push(k); return k === 'k7' ? undefined : v; }); var bad = 0; for (var i = 0; i < 3000; i++) if (order[i] !== 'k' + i) bad++; return 'ok:' + bad + ',' + order.length + ',' + Object.keys(r).length + ',' + ('k7' in r);"#;
+    let a = script_answer("reviver order", body);
+    assert_one_of("reviver order", &a, &["ok:0,3000,2999,false"]);
+}
+
+#[test]
+fn proxy_own_keys_trap_that_throws_in_the_descriptor_read_mid_list() {
+    let body = r#"var n = 0, ks = []; for (var i = 0; i < 300; i++) ks.push('k' + i); var p = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { if (++n === 200) throw new RangeError('stop'); return { value: 1, enumerable: true, configurable: true }; } }); Object.keys(p); return 'ok:no throw';"#;
+    let a = script_answer("descriptor trap throws", body);
+    assert_one_of("descriptor trap throws", &a, &["threw:RangeError"]);
+}
+
+#[test]
+fn proxy_own_keys_list_shortened_by_a_descriptor_trap_mid_list() {
+    let body = r#"var ks = []; for (var i = 0; i < 300; i++) ks.push('k' + i); var p = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function (t, k) { if (k === 'k10') ks.length = 0; return { value: 1, enumerable: true, configurable: true }; } }); return 'ok:' + Object.keys(p).length;"#;
+    let a = script_answer("descriptor trap shortens the list", body);
+    assert_one_of("descriptor trap shortens the list", &a, &["ok:300"]);
+}
+
+// A Proxy's getOwnPropertyDescriptor trap is called once per name by every builtin that copies or lists its own properties, so each
+// loop charges the call and polls (a trap that does nothing costs about 5,600 fuel a name).
+hot_setup_cases! {
+    proxy_own_keys_object_spread_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { ({ ...px }); }"#;
+    proxy_own_keys_object_rest_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { var { ...r } = px; }"#;
+    proxy_own_keys_object_assign_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Object.assign({}, px); }"#;
+    proxy_own_keys_get_own_property_descriptors_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 2000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Object.getOwnPropertyDescriptors(px); }"#;
+    proxy_own_keys_is_frozen_with_descriptor_trap_in_a_loop => r#"var t = {}; for (var i = 0; i < 5000; i++) t['k' + i] = 1; Object.freeze(t); var px = new Proxy(t, { getOwnPropertyDescriptor: function () { return { value: 1, writable: false, enumerable: true, configurable: false }; } });"#, r#"for (;;) { Object.isFrozen(px); }"#;
+    proxy_own_keys_freeze_with_descriptor_trap_in_a_loop => r#"var t = {}; for (var i = 0; i < 5000; i++) t['k' + i] = 1; Object.freeze(t); var px = new Proxy(t, { getOwnPropertyDescriptor: function () { return { value: 1, writable: false, enumerable: true, configurable: false }; } });"#, r#"for (;;) { Object.freeze(px); }"#;
+    proxy_own_keys_object_values_with_descriptor_trap_in_a_loop => r#"var ks = []; for (var i = 0; i < 5000; i++) ks.push('k' + i); var px = new Proxy({}, { ownKeys: function () { return ks; }, getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; } });"#, r#"for (;;) { Object.values(px); }"#;
+}
+
+// The same loops over a plain object: each name costs the copy, the descriptor object or the redefinition, in a name list as long as the
+// object's properties.
+hot_setup_cases! {
+    object_spread_of_12k_properties_in_a_loop => r#"var o = {}; for (var i = 0; i < 12000; i++) o['k' + i] = i;"#, r#"for (;;) { ({ ...o }); }"#;
+    object_assign_of_12k_properties_in_a_loop => r#"var o = {}; for (var i = 0; i < 12000; i++) o['k' + i] = i;"#, r#"for (;;) { Object.assign({}, o); }"#;
+    object_get_own_property_descriptors_of_2k_properties_in_a_loop => r#"var o = {}; for (var i = 0; i < 2000; i++) o['k' + i] = i;"#, r#"for (;;) { Object.getOwnPropertyDescriptors(o); }"#;
+    object_freeze_of_40k_properties_in_a_loop => r#"var o = {}; for (var i = 0; i < 40000; i++) o['k' + i] = i;"#, r#"for (;;) { Object.freeze(o); }"#;
+}
+
+// The lexer's loops run over a text of millions of characters with no value boundary to poll at: runs of whitespace, the digits of
+// a number, the characters of an identifier, and the scan for a syntax error's line and column.
+hot_setup_cases! {
+    json_parse_4mi_of_spaces_in_a_loop => r#"var t = ' '.repeat(1 << 22) + '1'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_4mi_of_newlines_in_a_loop => r#"var t = '\n'.repeat(1 << 22) + '1'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_number_of_1mi_digits_in_a_loop => r#"var t = '1'.repeat(1 << 20); t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_number_with_1mi_fraction_digits_in_a_loop => r#"var t = '1.' + '1'.repeat(1 << 20); t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_number_with_1mi_exponent_digits_in_a_loop => r#"var t = '1e' + '1'.repeat(1 << 20); t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_identifier_of_1mi_characters_in_a_loop => r#"var t = 'a'.repeat(1 << 20); t.charCodeAt(0);"#, r#"for (;;) { try { JSON.parse(t); } catch (e) {} }"#;
+    json_parse_number_error_after_4mi_of_newlines_in_a_loop => r#"var t = '\n'.repeat(1 << 22) + '-'; t.charCodeAt(0);"#, r#"for (;;) { try { JSON.parse(t); } catch (e) {} }"#;
+    json_parse_number_error_after_4mi_of_spaces_in_a_loop => r#"var t = ' '.repeat(1 << 22) + '-'; t.charCodeAt(0);"#, r#"for (;;) { try { JSON.parse(t); } catch (e) {} }"#;
+    json_parse_number_error_after_4mi_of_crlf_in_a_loop => r#"var t = '\r\n'.repeat(1 << 21) + '-'; t.charCodeAt(0);"#, r#"for (;;) { try { JSON.parse(t); } catch (e) {} }"#;
+    json_parse_syntax_error_after_4mi_of_newlines_in_a_loop => r#"var t = '\n'.repeat(1 << 22) + 'x'; t.charCodeAt(0);"#, r#"for (;;) { try { JSON.parse(t); } catch (e) {} }"#;
+}
+
+// strtod's time follows the digits it reads and the exponent it scales by, not the token's length: a number of 17 digits and an
+// exponent of 300 costs 380k fuel, one of 600 digits 1.3M, so a text of many of them runs far past what its bytes are charged.
+hot_setup_cases! {
+    json_parse_100k_numbers_of_17_digits_and_e300_in_a_loop => r#"var n = '1.2345678901234567e300', t = '[' + Array(100000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_100k_numbers_of_e_minus_300_in_a_loop => r#"var t = '[' + Array(100000).fill('1e-300').join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_100k_numbers_of_e500_in_a_loop => r#"var t = '[' + Array(100000).fill('1e500').join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_5k_integers_of_600_digits_and_e_minus_100_in_a_loop => r#"var n = '1234567890'.repeat(60) + 'e-100', t = '[' + Array(5000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_5k_integers_of_800_digits_and_e_minus_300_in_a_loop => r#"var n = '1234567890'.repeat(80) + 'e-300', t = '[' + Array(5000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_5k_integers_of_300_digits_in_a_loop => r#"var n = '1234567890'.repeat(30), t = '[' + Array(5000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_3k_integers_of_1100_digits_and_e_minus_900_in_a_loop => r#"var n = '1234567890'.repeat(110) + 'e-900', t = '[' + Array(3000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_5k_fractions_of_800_digits_and_e300_in_a_loop => r#"var n = '1.' + '1234567890'.repeat(80) + 'e300', t = '[' + Array(5000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+    json_parse_3k_fractions_of_1000_leading_zeros_in_a_loop => r#"var n = '0.' + '0'.repeat(1000) + '1', t = '[' + Array(3000).fill(n).join(',') + ']'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
+}
+
+// The parse records a reviver walk builds are freed after the walk, one per value and nested like the value, and a reviver that
+// replaces a value leaves the record holding the last reference to the original.
+hot_setup_cases! {
+    json_parse_reviver_replacing_20k_objects_in_a_loop => r#"var t = '[' + '{"a":1},'.repeat(19999) + '{"a":1}]', rv = function (k, v) { return k === '' ? v : 0; };"#, r#"for (;;) { JSON.parse(t, rv); }"#;
+}
+
+// A reviver's hooks, as for every builtin that calls script: the interrupt error runs none, and the call answers cpu-budget.
+reentrancy_cases! {
+    reentrancy_json_parse_reviver_over_array => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; return '[' + '1,'.repeat(1499) + '1]'; })()"#, "h.length = 0", "JSON.parse(v, rv)";
+    reentrancy_json_parse_reviver_over_object => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; var p = []; for (var i = 0; i < 1000; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#, "for (var q in h) delete h[q]", "JSON.parse(v, rv)";
 }

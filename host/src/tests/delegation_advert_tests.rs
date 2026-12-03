@@ -360,6 +360,59 @@ async fn d12_identity_actor_is_advertised_only_alongside_delegated_tokens() {
     }
 }
 
+/// ADR-0188 D1: `mcp-delegated-tokens` is advertised exactly when the MCP facet is mounted AND
+/// delegation is live, and the strict schema's `features` enum declares it. Kills: an always-on
+/// token, one keyed on the facet or on delegation alone, or one missing from the schema.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_delegated_tokens_is_advertised_only_with_the_facet_and_live_delegation() {
+    for b in backends() {
+        let n = b.name;
+        for (signing, enabled, mcp) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let mut st = state(b.store.clone(), signing, enabled);
+            Arc::get_mut(&mut st).expect("unshared").mcp_enabled = mcp;
+            let f = features(&crate::discovery::service_config_json(&st));
+            assert_eq!(
+                f.contains(&"mcp-facet".to_string()),
+                mcp,
+                "[{n}/signing={signing}/enabled={enabled}/mcp={mcp}] control: mcp-facet: {f:?}"
+            );
+            assert_eq!(
+                f.contains(&"mcp-delegated-tokens".to_string()),
+                signing && enabled && mcp,
+                "[{n}/signing={signing}/enabled={enabled}/mcp={mcp}] mcp-delegated-tokens: {f:?}"
+            );
+        }
+    }
+}
+
+/// The token is a member of the schema's `features` enum (the array that lists `mcp-facet`).
+#[test]
+fn mcp_delegated_tokens_is_declared_in_the_schema_features_enum() {
+    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    fn enums<'a>(v: &'a Value, out: &mut Vec<&'a Vec<Value>>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Array(a)) = m.get("enum") {
+                    out.push(a);
+                }
+                m.values().for_each(|x| enums(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| enums(x, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    enums(&schema, &mut all);
+    let features = all.into_iter().find(|a| a.iter().any(|x| x == "mcp-facet")).expect("the features enum");
+    assert!(features.iter().any(|x| x == "mcp-delegated-tokens"), "the features enum must declare mcp-delegated-tokens");
+}
+
 /// The advertisement reaches clients through the real discovery document: the on node
 /// lists `identity-actor`, the off and no-secret nodes do not. Red today (on node).
 #[tokio::test(flavor = "multi_thread")]

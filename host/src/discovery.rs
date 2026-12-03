@@ -33,7 +33,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(permit, move || {
         visible_descriptors(&st, &pr)
             .iter()
-            .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(vi) }))
+            .map(|vi| verb_entry_json(vi, &pr))
             .collect()
     })
     .await
@@ -51,7 +51,17 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
         "service": service_config_json(&state),
         "verbs": verbs,
     }));
-    with_identity_headers(&state, body.into_response(), principal.subject.is_some())
+    let mut resp = with_identity_headers(&state, body.into_response(), principal.subject.is_some());
+    // The list is per caller and carries ownership bits, so a shared cache must revalidate it.
+    resp.headers_mut().entry(axum::http::header::CACHE_CONTROL).or_insert(axum::http::HeaderValue::from_static("no-cache"));
+    resp
+}
+
+/// One discovery `verbs` entry, shared with the `/mcp` facet's `list_verbs` (ADR-0191). The marker is the
+/// entry's, never the descriptor's; it names no principal (ADR-0173) and is false for the anonymous principal.
+pub(crate) fn verb_entry_json(vi: &crate::registry::VerbInfo, principal: &Principal) -> serde_json::Value {
+    let owned = vi.owner_authored && principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
+    serde_json::json!({ "route": vi.route, "ownedByCaller": owned, "verb": verb_descriptor_redacted(vi) })
 }
 
 /// A memoizing `readers:<path>` resolver: asks the wrapped resolver once per distinct path and
@@ -229,6 +239,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "typed-values",
         // Declared input/output JSON Schemas on a verb (ADR-0137). Always on; documentation only.
         "verb-schemas",
+        // Each discovery entry carries `ownedByCaller` (ADR-0191). Always on: it carries no authority.
+        "verb-owned-by-caller",
         // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.
@@ -318,7 +330,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if !langs.is_empty() {
         features.push("source-languages");
     }
-    // A coupled binding mode (`auto-create` / `strict`) is in effect: deploying a verb
+    // A coupled binding mode (`strict`) is in effect: deploying a verb
     // relates to its object's existence and `DELETE` cascades. Not under `implicit`.
     if state.object_binding != crate::policy::ObjectBinding::Implicit {
         features.push("object-binding");
@@ -497,6 +509,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.mcp_enabled {
         features.push("mcp-facet");
     }
+    // The facet admits a delegated token exactly when its router recognises delegation, the
+    // predicate that pushes `delegated-tokens` above (ADR-0188 D1).
+    if state.mcp_enabled && delegation_on {
+        features.push("mcp-delegated-tokens");
+    }
     // Mediated outbound calls (ADR-0094 D8): advertised ONLY when the feature
     // actually exists — `state.egress` is the SAME captured configuration
     // `RouteContext::mediated_call` itself reads, so this token can never
@@ -541,7 +558,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "version": EXT_VERSION,
         "consistency": crate::wasm_exec::consistency_from_env(),
         // How deploying a verb relates to the object it binds to (ADR-0030):
-        // implicit (independent planes), auto-create, or strict.
+        // implicit (independent planes) or strict.
         "objectBinding": state.object_binding.as_str(),
         // Whether a bare-object CRUD request dispatches to a defined accessor
         // verb (ADR-0031). When false, CRUD always serves stored object data.
@@ -954,6 +971,7 @@ mod tests {
         );
 
         let vi = crate::registry::VerbInfo {
+            owner_authored: false,
             http: None,
             route: "t8:probe".to_string(),
             name: "probe".to_string(),
@@ -1192,6 +1210,7 @@ mod tests {
     /// record).
     fn source_verb_info(granted_llm: bool) -> crate::registry::VerbInfo {
         crate::registry::VerbInfo {
+            owner_authored: false,
             http: None,
             route: "ws:summarize".to_string(),
             name: "summarize".to_string(),

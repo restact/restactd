@@ -101,7 +101,7 @@ pub(crate) fn mk_state(
 }
 
 /// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
-/// tests can exercise the coupled (`auto-create`/`strict`) deploy gate + DELETE
+/// tests can exercise the coupled (`strict`) deploy gate + DELETE
 /// cascade.
 pub(crate) fn mk_state_bound(
     exec: Arc<dyn crate::executors::Executor>,
@@ -555,7 +555,7 @@ async fn put_source_code_as(
 
 /// A fresh ephemeral state with an explicit object-binding mode (ADR-0030).
 /// `pub(crate)` (ADR-0100 D4) so `spans_tests.rs`'s own router-level tests can
-/// drive the strict/auto-create deploy gate and DELETE cascade under the
+/// drive the strict deploy gate and DELETE cascade under the
 /// capture layer — the same visibility rationale as `mk_state`'s own comment
 /// above, extended to this sibling builder.
 pub(crate) fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
@@ -3470,10 +3470,11 @@ async fn rollback_object_binding_ownership_exempt_for_write_grantee() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, "/v1/obr", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=obr:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     assert_eq!(put_code_as(&st, "/v1/obr:v/code", &alice, &wc).await, StatusCode::NO_CONTENT);
     // Open the verb's OWN write policy to the world — bob's rollback is
@@ -3579,8 +3580,8 @@ async fn object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback(
 /// Chris-ruled 2026-08-12): under `RESTACT_OBJECT_BINDING=strict`, a
 /// non-owner caller holding an ORDINARY registration `write` grant on the
 /// verb (not the object, and not a public grant) may roll it back — the
-/// exemption holds under `strict`, not just `auto-create` (the previous test
-/// above uses `auto-create`; this is the mode the live finding was against).
+/// exemption holds for an ordinary write grantee under `strict` (the previous test
+/// above covers the same rule with the verb's own policy opened to the world).
 /// The exemption is narrow: the SAME caller, on the SAME verb, is still
 /// refused a REAL code replacement (`PUT :verb/code`) — proving the
 /// exemption does not leak from rollback to deployment.
@@ -4496,41 +4497,6 @@ async fn strict_binding_root_owner_defines_behavior_for_foreign_entities() {
             .await
             .0,
         StatusCode::FORBIDDEN
-    );
-}
-
-/// `auto-create` covers the same fresh-key attack for an EXISTING object, and
-/// differs only where the object is absent: it mints it caller-owned instead of
-/// refusing. So it is the weaker of the two coupled modes for this threat — a
-/// squatter reaches any path that is not yet an object — and `strict` is the one
-/// to recommend when the application creates its own object graph.
-#[tokio::test]
-async fn auto_create_binding_gates_a_fresh_key_on_an_existing_foreign_object() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = auth_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    assert_eq!(
-        put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await,
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        upload_as(&st, "verb=ws/alicews:evil&kind=action", &bob, &demo)
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    // The absent-object half: bob mints (and owns) the object he deploys on.
-    assert_eq!(
-        upload_as(&st, "verb=ws/notyet:squat&kind=action", &bob, &demo)
-            .await
-            .0,
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        get_as(&st, "/v1/ws/notyet", &bob).await.0,
-        StatusCode::OK,
-        "auto-create minted the object it deployed on"
     );
 }
 
@@ -14723,10 +14689,7 @@ async fn object_binding_advertised_in_discovery() {
     );
 
     // A coupled server advertises its mode and the token.
-    for (mode, name) in [
-        (crate::policy::ObjectBinding::Strict, "strict"),
-        (crate::policy::ObjectBinding::AutoCreate, "auto-create"),
-    ] {
+    for (mode, name) in [(crate::policy::ObjectBinding::Strict, "strict")] {
         let st = fresh_state_bound(mode);
         let (_, body) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -14800,55 +14763,12 @@ async fn object_binding_strict_allows_after_object_created() {
 }
 
 #[tokio::test]
-async fn object_binding_autocreate_materializes_object() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    // Absent before deploy.
-    assert_eq!(get(&st, "/v1/aaa").await.0, StatusCode::NOT_FOUND);
-    deploy_demo(&st, "verb=aaa:do&kind=action", &demo).await;
-    // GET now returns 200 {} (auto-created, empty, caller-owned).
-    let (s, body) = get(&st, "/v1/aaa").await;
-    assert_eq!(
-        s,
-        StatusCode::OK,
-        "auto-created object should be GETable: {body}"
-    );
-    assert_eq!(body.trim(), "{}");
-    // …and is listed in the object collection (anonymous-owned, anonymous caller).
-    let (s, body) = get(&st, "/v1").await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(
-        body.contains("\"aaa\""),
-        "auto-created object should be listed: {body}"
-    );
-}
-
-/// N4 (ADR-0109 D12): the reserved delegation namespace (`tokens/grants…`,
-/// `tokens/exchange…`) is never materialized as an object by a verb deploy under
-/// `auto-create`, exactly as the data plane refuses to write it. The verb itself
-/// still deploys (201), and a sibling path (`tokens/grantsx`) still auto-creates.
-#[tokio::test]
-async fn n4_autocreate_never_materializes_reserved_delegation_objects() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    deploy_demo(&st, "verb=tokens/grants:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/grants/a:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/exchange:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/exchange/x:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/grantsx:do&kind=action", &demo).await;
-    for p in ["tokens/grants", "tokens/grants/a", "tokens/exchange", "tokens/exchange/x", "tokens/gr%61nts"] {
-        let (s, body) = get(&st, &format!("/v1/{p}")).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{p} must not have been auto-created: {body}");
-    }
-    assert_eq!(get(&st, "/v1/tokens/grantsx").await.0, StatusCode::OK, "a sibling path still auto-creates");
-}
-
-#[tokio::test]
 async fn object_binding_coupled_delete_cascades_to_verbs() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    assert_eq!(send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
     deploy_demo(&st, "verb=obj:act&kind=action", &demo).await;
-    // The object exists (auto-created) and the verb's code is readable.
+    // The object exists and the verb's code is readable.
     assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::OK);
     assert_eq!(get(&st, "/v1/obj:act/code").await.0, StatusCode::OK);
     // DELETE the object → 204, cascading to the bound verb (coupled mode).
@@ -14876,7 +14796,7 @@ async fn object_binding_implicit_delete_keeps_verbs() {
     assert_eq!(
         get(&st, "/v1/obj").await.0,
         StatusCode::NOT_FOUND,
-        "no auto-create in implicit"
+        "implicit does not create the object a verb is deployed on"
     );
     assert_eq!(
         send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0,
@@ -14905,12 +14825,13 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let st = with_reset_policy(st, &["sub:ops"]);
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys a verb → auto-creates object `proj`, owned by Alice.
+    // Alice creates object `proj` (hers), then deploys a verb on it.
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     let (s, b) = upload_as(&st, "verb=proj:a&kind=action", &alice, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     // Bob may NOT add a verb to Alice's object → 403 (no cross-owner verb table).
@@ -15127,11 +15048,12 @@ async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys a verb → auto-creates object `proj` (owned by Alice).
+    // Alice creates object `proj` (hers), then deploys a verb on it.
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(
         upload_as(&st, "verb=proj:v&kind=action", &alice, &demo)
             .await
@@ -15185,11 +15107,12 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys (auto-creates object `ob`) and opens the verb to world-write.
+    // Alice creates object `ob`, deploys on it and opens the verb to world-write.
+    assert_eq!(put_json_as(&st, "/v1/ob", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(
         upload_as(&st, "verb=ob:v&kind=action", &alice, &demo)
             .await
@@ -15229,30 +15152,6 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
     }
     // A READ is governed by the verb's read policy (public), NOT object ownership.
     assert_eq!(get_as(&st, "/v1/ob:v/meta", &bob).await.0, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn object_binding_autocreate_rejected_upload_leaves_no_object() {
-    // SEC-3: auto-create happens only AFTER a successful deploy, so a rejected
-    // (invalid) upload does not mint a permanent squatted object.
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    let (s, _) = upload(
-        &st,
-        "verb=ghost:do&kind=action",
-        Some("application/wasm"),
-        b"not a component",
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        get(&st, "/v1/ghost").await.0,
-        StatusCode::NOT_FOUND,
-        "rejected upload must not mint an object"
-    );
-    assert!(
-        !get(&st, "/v1").await.1.contains("ghost"),
-        "ghost object must not be listed"
-    );
 }
 
 // ---- operator clean-reset (POST /admin/reset, ADR-0047) -------------------
@@ -16756,34 +16655,237 @@ async fn secret_slot_one_shot_value_put_stays_owner_only() {
     assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
 }
 
-/// A creating write carrying its OWN `$policy` keeps it: the explicit policy
-/// stands, the host does not overwrite it with the birth policy. (Today's
-/// behaviour; the fix must preserve it.)
+/// A creating write carrying its OWN owner-only `$policy` stands: the host stores it, and the
+/// reference stays unreadable to an editor the anchor would otherwise admit.
 #[tokio::test]
-async fn secret_slot_creating_write_with_explicit_policy_keeps_it() {
+async fn secret_slot_creating_write_with_explicit_owner_only_policy_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let explicit = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let explicit = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::CREATED);
-    let (s, b) = get_as(&st, &uri, &bob).await;
-    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
-    assert_eq!(
-        put_json_as(&st, &uri, &bob, br#"{"value":"sk_x"}"#).await,
-        StatusCode::FORBIDDEN,
-        "the explicit policy withholds write from bob"
-    );
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
 }
 
-/// An explicit `$policy` alongside other members in a creating value-less PUT
-/// also stands (the exception is "carries its own `$policy`", not "`$policy` only").
+/// An owner-only `$policy` alongside other members in a creating value-less PUT also stands.
 #[tokio::test]
-async fn secret_slot_creating_write_with_explicit_policy_and_other_members_keeps_it() {
+async fn secret_slot_creating_write_with_explicit_owner_only_policy_and_other_members_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let body = br#"{"notes":"shared","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let body = br#"{"notes":"shared","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
-    let (s, b) = get_as(&st, &uri, &bob).await;
-    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
+    let (s, b) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("shared"), "{b}");
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+// ---- A creating write at the mount may not carry a policy broader than owner-only ----
+//
+// "Owner-only" is judged by what the policy would grant: each of `read`, `write` and `delete` admits
+// only the `owner` matcher. An omitted or empty `write` or `delete` list takes the owner-only default, so
+// it is not broader; an omitted or empty `read` list takes the public default, so it is. Any other
+// matcher (`public`, `sub:x`, `role:x`, `*`) is broader.
+
+/// Policies a creating write at the mount must be refused for.
+const BROADER_BIRTH_POLICIES: &[(&str, &str)] = &[
+    ("public read", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
+    ("star read", r#"{"read":["*"],"write":["owner"],"delete":["owner"]}"#),
+    ("subject read", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#),
+    ("role read", r#"{"read":["owner","role:ops"],"write":["owner"],"delete":["owner"]}"#),
+    ("subject write", r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#),
+    ("subject delete", r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#),
+    ("subject read only", r#"{"read":["sub:bob"]}"#),
+    ("owner by subject name", r#"{"read":["sub:alice"],"write":["owner"],"delete":["owner"]}"#),
+    ("omitted read", r#"{"write":["owner"],"delete":["owner"]}"#),
+    ("empty read", r#"{"read":[],"write":["owner"],"delete":["owner"]}"#),
+];
+
+/// The refusal is the data plane's 400 `invalid-input`, and nothing is stored: neither the owner
+/// nor the would-be reader finds the reference, and the backend never heard of it.
+async fn assert_birth_refused(
+    st: &Arc<AppState>,
+    backend: &TestSecretsBackend,
+    alice: &str,
+    bob: &str,
+    uri: &str,
+    body: &str,
+    what: &str,
+) {
+    let (s, text) = put_json_body(st, uri, alice, body.as_bytes()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {text}");
+    assert!(text.contains("invalid-input"), "{what}: {text}");
+    assert_eq!(get_as(st, uri, alice).await.0, StatusCode::NOT_FOUND, "{what}: the owner finds a reference");
+    assert_eq!(get_as(st, uri, bob).await.0, StatusCode::NOT_FOUND, "{what}: the grantee finds a reference");
+    assert!(backend.versions.lock().unwrap().is_empty(), "{what}: the backend was written");
+}
+
+/// Without `value`: the creating write's own broader `$policy` is refused, under an anchor with
+/// inheritance on.
+#[tokio::test]
+async fn secret_slot_valueless_create_with_broader_policy_is_refused() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
+        let with_other = format!(r#"{{"notes":"n","$policy":{policy}}}"#);
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &with_other, &format!("{label} + other member")).await;
+    }
+}
+
+/// The same refusal on a host with no anchor and no inheritance.
+#[tokio::test]
+async fn secret_slot_valueless_create_with_broader_policy_is_refused_without_inheritance() {
+    let (st, backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
+    }
+}
+
+/// With `value`: refused before the value reaches the backend (the `$`-member refusal, kept).
+#[tokio::test]
+async fn secret_slot_value_create_with_broader_policy_is_refused() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"value":"{SENTINEL}","$policy":{policy}}}"#);
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &body, label).await;
+    }
+}
+
+/// `inherit: true` widens no access to the reference itself, so an owner-only policy carrying it stands.
+#[tokio::test]
+async fn secret_slot_create_with_an_owner_only_inherit_marked_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A caller who may not read a stored reference gets the answer an empty path gives, so a broader
+/// birth policy is `400` at Alice's existing reference and at an absent one alike, and an owner-only
+/// one stays `404` at the existing reference: the answer does not tell which names exist.
+#[tokio::test]
+async fn secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_refusal() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    let absent = format!("/v1/{MOUNT_PATH}-absent");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"$policy":{policy}}}"#);
+        let (s_stored, text_stored) = put_json_body(&st, &uri, &bob, body.as_bytes()).await;
+        let (s_absent, text_absent) = put_json_body(&st, &absent, &bob, body.as_bytes()).await;
+        assert_eq!(s_stored, StatusCode::BAD_REQUEST, "{label}, stored: {text_stored}");
+        assert_eq!(s_absent, StatusCode::BAD_REQUEST, "{label}, absent: {text_absent}");
+        assert!(text_stored.contains("invalid-input"), "{label}: {text_stored}");
+        assert!(text_absent.contains("invalid-input"), "{label}: {text_absent}");
+    }
+    let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_body(&st, &uri, &bob, owner_only).await.0, StatusCode::NOT_FOUND, "an owner-only write at a stored reference");
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice's reference is untouched");
+}
+
+/// An omitted `write` or `delete` list takes the owner-only default, so a partial owner-only policy is not broader and stands.
+#[tokio::test]
+async fn secret_slot_create_with_a_partial_owner_only_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"$policy":{"read":["owner"]}}"#).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A creating write with no policy is still born owner-only (the stamp), and the owner may widen
+/// it afterwards through the ordinary `$policy` write.
+#[tokio::test]
+async fn secret_slot_born_owner_only_then_widened_by_the_owner_after_birth() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+    for (label, policy) in BROADER_BIRTH_POLICIES.iter().take(1) {
+        let grant = format!(r#"{{"$policy":{policy}}}"#);
+        assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT, "{label}");
+    }
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the widened policy took effect");
+}
+
+/// The rule is the mount's: the same broader policy on a creating write elsewhere is ordinary.
+#[tokio::test]
+async fn a_broader_policy_on_a_creating_write_outside_the_mount_is_unaffected() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let body = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/pages/p1", &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, "/v1/ws/w1/pages/p1", &bob).await.0, StatusCode::OK);
+}
+
+/// PATCH is accessor-only and no method dispatches an accessor on a mount path, so it cannot
+/// create a reference with a policy of its own.
+#[tokio::test]
+async fn secret_slot_patch_cannot_create_a_reference_with_a_broader_policy() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "PATCH created a mount object");
+    assert_ne!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the grantee reads what PATCH created");
+}
+
+/// A verb names no `$` member on a mount path, in either consistency mode, so a verb cannot give a
+/// reference it creates a policy of its own: the write is refused and nothing is created.
+#[tokio::test]
+async fn secret_slot_verb_tier_cannot_create_a_reference_with_a_policy() {
+    for atomic in [false, true] {
+        let store = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("exec");
+        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+        exec.set_atomic_invocation(atomic);
+        exec.set_secrets_backend(TestSecretsBackend::new());
+        let plant: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            ctx.set_at(MOUNT_PATH, "$policy", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#)?;
+            Ok(b"ok".to_vec())
+        });
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        );
+        spec.granted_data = true;
+        exec.register_native_verb("ws/{ws}/pages/{id}:plantpolicy", spec, plant);
+        let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+        let r = st.exec.invoke("ws/w1/pages/p1:plantpolicy", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+        assert!(r.is_err(), "atomic={atomic}: a verb set a `$policy` on a mount path: {r:?}");
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+    }
+}
+
+/// A deployed Wasm verb's `set-at` of `$policy` on a mount path is refused and creates nothing.
+#[tokio::test]
+async fn secret_slot_wasm_verb_set_at_policy_on_the_mount_is_refused() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=tool:probe&kind=action", &alice, &obj).await;
+    let cmd = format!(r#"setat {MOUNT_PATH} $policy {{"read":["public"],"write":["owner"],"delete":["owner"]}}"#);
+    let (_, b) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
+    assert!(b.contains("forbidden") || b.contains("reserved"), "{b}");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
 }
 
 // ---- Fix round 1: the reviewer's probes, kept as pins (F1/F2, M6/M8) ----
@@ -21103,12 +21205,13 @@ async fn readers_in_write_policy_do_not_gate_the_object_delete_cascade() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
     // The gate object is bob's and private to him.
     rd_put_object(&st, "rdx/gate", &bob, &["owner"]).await;
-    // Alice's verb on alice's auto-created object `rdx`; its write list is ONLY readers:.
+    assert_eq!(put_json_as(&st, "/v1/rdx", &alice, br#"{}"#).await, StatusCode::CREATED);
+    // Alice's verb on alice's object `rdx`; its write list is ONLY readers:.
     rd_deploy_with_policy(
         &st,
         &demo,
@@ -26818,9 +26921,10 @@ async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/r3proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=r3proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     // The verb on alice's object is bob's, so alice may delete the object, not the verb.
     let mut rec = store.deployment("r3proj:v").unwrap().expect("record exists");
@@ -26954,9 +27058,10 @@ async fn coupled_cascade_refusal_to_a_non_reader_is_not_found() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/r3np", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=r3np:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     let mut rec = store.deployment("r3np:v").unwrap().expect("record exists");
     rec.owner = "bob".to_string();
@@ -27706,30 +27811,8 @@ async fn r3_strict_deploy_onto_a_hidden_object_equals_the_absent_object_answer()
     }
 }
 
-/// Under `auto-create`, the same deploy is `not-found`: it neither registers a verb nor touches the object.
-#[tokio::test]
-async fn r3_auto_create_deploy_onto_a_hidden_object_is_not_found_and_changes_nothing() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    for b in crate::tests::grants_tests::backends() {
-        let n = b.name;
-        let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::AutoCreate, &demo).await;
-        let (hidden, nope) = (fx.p("priv"), fx.p("nope"));
-        let before = fx.snapshot(&hidden).await;
-        let (s, b2) = upload_as(&fx.st, &format!("verb={nope}:x&kind=action"), &fx.bob, &demo).await;
-        assert_eq!(s, StatusCode::CREATED, "[{n}] vacuity: an absent object is auto-created: {b2}");
-        let h = r3_upload_answer(&fx.st, &format!("{hidden}:x"), &hidden, &fx.bob, &demo).await;
-        assert_eq!(h.status, StatusCode::NOT_FOUND, "[{n}] {}", h.body);
-        assert!(h.body.contains("not-found"), "[{n}] {}", h.body);
-        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}:x/code"), &fx.alice).await.0, StatusCode::NOT_FOUND, "[{n}] no verb registered");
-        assert!(!get(&fx.st, "/.well-known/restact").await.1.contains(&format!("{hidden}:x")), "[{n}] not in discovery");
-        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] the object is untouched");
-        let reader = r3_upload_answer(&fx.st, &format!("{}:x", fx.p("pub")), &fx.p("pub"), &fx.bob, &demo).await;
-        assert_eq!(reader.status, StatusCode::FORBIDDEN, "[{n}] a reader keeps the honest 403: {}", reader.body);
-    }
-}
-
 /// A verb-property write by a non-owner who cannot read the object is answered as for an absent
-/// object, in both coupled modes; a reader keeps the 403.
+/// object; a reader keeps the 403.
 async fn r3_property_plane(binding: crate::policy::ObjectBinding) {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     for b in crate::tests::grants_tests::backends() {
@@ -27767,11 +27850,6 @@ async fn r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_obje
     r3_property_plane(crate::policy::ObjectBinding::Strict).await;
 }
 
-#[tokio::test]
-async fn r3_auto_create_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer() {
-    r3_property_plane(crate::policy::ObjectBinding::AutoCreate).await;
-}
-
 /// `implicit` is ungated: a deploy onto someone else's hidden object is accepted. In the coupled
 /// modes an owner whose own `$policy.read` excludes them still deploys (authorized requests proceed
 /// whatever the caller may read).
@@ -27784,10 +27862,10 @@ async fn r3_implicit_stays_ungated_and_an_owner_who_cannot_read_still_deploys() 
         let (s, body) = upload_as(&fx.st, &format!("verb={}:x&kind=action", fx.p("priv")), &fx.bob, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] implicit: {body}");
     }
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+    {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
-            let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, binding).unwrap();
+            let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, crate::policy::ObjectBinding::Strict).unwrap();
             let fx = r3_fx(st);
             let own = fx.p("own");
             fx.must_put(&fx.alice, &own, r#"{"k":"v","$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#).await;
@@ -27954,16 +28032,12 @@ macro_rules! overlap_tests {
     ($($name:ident, $pname:ident: $w:expr),* $(,)?) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
-            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-                overlap_case(binding, false, $w).await;
-            }
+            overlap_case(crate::policy::ObjectBinding::Strict, false, $w).await;
         }
         /// The same rule for a pattern definition anchored at the object (`o1/{id}:w`).
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $pname() {
-            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-                overlap_case(binding, true, $w).await;
-            }
+            overlap_case(crate::policy::ObjectBinding::Strict, true, $w).await;
         }
     )*};
 }
@@ -27982,26 +28056,24 @@ overlap_tests! {
 /// The other order: the write completes first, then the DELETE removes what it wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coupled_delete_removes_a_definition_whose_write_completed_first() {
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        for w in ALL_PROP_WRITES {
-            let Some(fx) = anchor_fx(binding, false).await else { return };
-            let ctx = format!("{binding:?} write={w:?}");
-            assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
-            assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
-            assert_no_definition(&fx, &ctx).await;
-        }
+    let binding = crate::policy::ObjectBinding::Strict;
+    for w in ALL_PROP_WRITES {
+        let Some(fx) = anchor_fx(binding, false).await else { return };
+        let ctx = format!("write={w:?}");
+        assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
+        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+        assert_no_definition(&fx, &ctx).await;
     }
 }
 
 /// A pattern definition anchored at the object goes with it, as an exact one does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coupled_delete_removes_a_pattern_definition_anchored_at_the_object() {
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        let Some(fx) = anchor_fx(binding, true).await else { return };
-        let ctx = format!("{binding:?} pattern");
-        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
-        assert_no_definition(&fx, &ctx).await;
-    }
+    let binding = crate::policy::ObjectBinding::Strict;
+    let Some(fx) = anchor_fx(binding, true).await else { return };
+    let ctx = "pattern";
+    assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+    assert_no_definition(&fx, ctx).await;
 }
 
 // =========================================================================
@@ -28212,22 +28284,21 @@ async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not
     assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
 }
 
-/// In the coupled binding modes, deleting a secrets-mount object removes every verb definition
+/// Under `strict` binding, deleting a secrets-mount object removes every verb definition
 /// anchored at it, as the ordinary data-plane DELETE does.
 #[tokio::test]
-async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_in_coupled_modes() {
+async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_under_strict() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
-        let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
-        assert_eq!(s, StatusCode::CREATED, "{binding:?}: deploy a verb anchored at the slot: {b}");
-        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "{binding:?}: the definition exists");
-        assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "{binding:?}: DELETE the slot");
-        let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{binding:?}: the definition must not outlive the slot: {b}");
-        let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "{binding:?}: discovery still lists the definition");
-    }
+    let binding = crate::policy::ObjectBinding::Strict;
+    let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
+    let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy a verb anchored at the slot: {b}");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "the definition exists");
+    assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "DELETE the slot");
+    let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the definition must not outlive the slot: {b}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "discovery still lists the definition");
 }
 
 /// A coordinator whose locks cannot be taken, with an internal-looking error text.
@@ -31190,65 +31261,6 @@ mod issue_999_native_blob_read {
         fs.hide_blob(&sha);
         assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
     }
-}
-
-// ---- restact#1020: a deploy's auto-create event is recorded in the critical section ----
-
-/// An `auto-create` host (executor and state share one coordinator, as the running host wires them) whose
-/// bus records into a [`crate::tests::test_support::OrderProbe`]; `armed` starts the racing delete of `ws/notyet`.
-fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::tests::fault_store_tests::FaultStore>, Arc<crate::tests::test_support::OrderProbe>) {
-    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
-    let store: Arc<dyn crate::store::Store> = fs.clone();
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
-    let exec = Arc::new(
-        WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
-            .expect("exec"),
-    );
-    let probe = Arc::new(crate::tests::test_support::OrderProbe {
-        armed: std::sync::atomic::AtomicBool::new(armed),
-        delete: Default::default(),
-        order: Default::default(),
-        deleter: Default::default(),
-    });
-    let e = exec.clone();
-    let del: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let _ = e.object_delete("ws/notyet", &crate::auth::Principal::anonymous(), false, None);
-    });
-    assert!(probe.delete.set(del).is_ok());
-    exec.event_bus().set_transport(probe.clone());
-    let st = mk_state_bound(exec, None, Default::default(), crate::policy::ObjectBinding::AutoCreate);
-    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-    st.coordinator = coord;
-    (Arc::new(st), fs, probe)
-}
-
-#[tokio::test]
-async fn issue_1020_deploy_auto_create_event_precedes_a_racing_delete() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let (st, _fs, probe) = deploy_order_fx(true);
-    deploy_demo(&st, "verb=ws/notyet:squat&kind=action", &demo).await;
-    let h = probe.deleter.lock().unwrap().take().expect("the intercept fired: the auto-create published an event");
-    h.join().expect("the racing delete thread");
-    assert_eq!(
-        *probe.order.lock().unwrap(),
-        ["onCreate", "onDelete"],
-        "the auto-create's onCreate must be on the bus before a racing delete's boundary"
-    );
-}
-
-#[tokio::test]
-async fn issue_1020_failed_deploy_publishes_no_oncreate_for_the_object_it_removes() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let (st, fs, probe) = deploy_order_fx(false);
-    fs.fail_put_deployment();
-    let (s, body) = upload(&st, "verb=ws/notyet:squat&kind=action&wall_ms=30000", Some("application/wasm"), &demo).await;
-    assert!(!s.is_success(), "the injected put_deployment fault must fail the deploy: {s} {body}");
-    assert_eq!(get(&st, "/v1/ws/notyet").await.0, StatusCode::NOT_FOUND, "the failed deploy removed the object it auto-created");
-    assert!(
-        !probe.order.lock().unwrap().iter().any(|n| n == "onCreate"),
-        "a discarded auto-create must leave no onCreate on the bus: {:?}",
-        probe.order.lock().unwrap()
-    );
 }
 
 // =========================================================================
