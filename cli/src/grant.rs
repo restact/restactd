@@ -1,8 +1,8 @@
 //! Grant contexts: a delegated grant held by a client actor, exchanged for short-lived tokens.
 //!
-//! A grant context keeps one rotating secret, on disk or in the login Keychain on macOS. Every exchange retires the secret it
-//! presents, so the exchange runs under a per-context file lock, re-reads the secret inside it
-//! and saves the new one before the token is used (ADR-0192, ADR-0109 D8).
+//! A grant context keeps one rotating secret, on disk or in the login Keychain on macOS. Every exchange
+//! retires the secret it presents, so the exchange runs under a per-context file lock, re-reads the
+//! secret inside it and saves the new one before the token is used (ADR-0192, ADR-0109 D8).
 
 use crate::config;
 use crate::discovery::DiscoveryDoc;
@@ -112,6 +112,11 @@ pub struct GrantRecord {
     pub secret: Option<Secret>,
 }
 
+/// A grant id a route can carry; the host's ids are of this shape, and a record or argument outside it is refused.
+pub fn valid_grant_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
+}
+
 impl GrantRecord {
     pub fn to_toml(&self) -> String {
         // Plain scalars and strings: serialization cannot fail.
@@ -123,6 +128,10 @@ impl GrantRecord {
             .map_err(|e| anyhow::anyhow!("invalid grant record: {}", e.message()))?;
         if r.format != GRANT_FORMAT {
             anyhow::bail!("unsupported grant record format {}", r.format);
+        }
+        // The id reaches a request path and a shell line; the message never carries it.
+        if !valid_grant_id(&r.grant_id) {
+            anyhow::bail!("invalid grant record: the grant id has characters a route cannot carry");
         }
         Ok(r)
     }
@@ -410,15 +419,7 @@ impl<V: SecretVault> SecretStore for KeychainStore<V> {
 
     /// The secret goes to the Keychain first, so a failure there writes no record.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
-        if let Some(secret) = &record.secret {
-            self.vault
-                .set(&record.grant_id, secret)
-                .map_err(|e| Self::vault_err("save", &format!("context {context}"), e))?;
-        }
-        let mut meta = record.clone();
-        meta.secret = None;
-        meta.store = StoreKind::Keychain;
-        self.files.save(context, &meta)
+        self.save_noting(context, record, &mut false)
     }
 
     fn delete(&self, context: &str) -> Result<(), GrantError> {
@@ -440,6 +441,14 @@ pub trait GrantStore: SecretStore {
     fn delete_locked(&self, context: &str, held: &Lock) -> Result<(), GrantError>;
     /// Drop the secret of a grant that no context holds any more. Absent is fine.
     fn forget_secret(&self, grant_id: &str) -> Result<(), GrantError>;
+    /// [`SecretStore::save`], setting `reached_secret_store` once the secret is written to a separate
+    /// store, so a caller that undoes the save removes an item only if one exists.
+    fn save_noting(
+        &self,
+        context: &str,
+        record: &GrantRecord,
+        reached_secret_store: &mut bool,
+    ) -> Result<(), GrantError>;
 }
 
 impl GrantStore for FileStore {
@@ -454,6 +463,10 @@ impl GrantStore for FileStore {
     }
     fn forget_secret(&self, _grant_id: &str) -> Result<(), GrantError> {
         Ok(())
+    }
+    /// The secret lives in the record, so there is no separate item to track.
+    fn save_noting(&self, context: &str, record: &GrantRecord, _reached: &mut bool) -> Result<(), GrantError> {
+        self.save(context, record)
     }
 }
 
@@ -478,15 +491,33 @@ impl<V: SecretVault> GrantStore for KeychainStore<V> {
             .delete(grant_id)
             .map_err(|e| Self::delete_err(&format!("grant {grant_id}"), grant_id, e))
     }
+    fn save_noting(&self, context: &str, record: &GrantRecord, reached_secret_store: &mut bool) -> Result<(), GrantError> {
+        if let Some(secret) = &record.secret {
+            self.vault
+                .set(&record.grant_id, secret)
+                .map_err(|e| Self::vault_err("save", &format!("context {context}"), e))?;
+            *reached_secret_store = true;
+        }
+        let mut meta = record.clone();
+        meta.secret = None;
+        meta.store = StoreKind::Keychain;
+        self.files.save(context, &meta)
+    }
 }
 
 /// A Keychain failure, `code` being its OSStatus, as exit 2 with what to do about it; the OS text never holds the secret.
 pub fn keychain_error(code: i32, os_text: &str) -> GrantError {
-    // errSecInteractionNotAllowed, errSecInteractionRequired, errSecAuthFailed, errSecUserCanceled, errSecNoDefaultKeychain.
-    const LOCKED: [i32; 5] = [-25308, -25315, -25293, -128, -25307];
+    // errSecInteractionNotAllowed, errSecInteractionRequired, errSecNoDefaultKeychain, errSecNotAvailable.
+    const LOCKED: [i32; 4] = [-25308, -25315, -25307, -25291];
+    // errSecAuthFailed, errSecUserCanceled: the user answered a prompt, so the Keychain is not locked.
+    const DENIED: [i32; 2] = [-25293, -128];
     if LOCKED.contains(&code) {
         GrantError::Store(format!(
             "the login Keychain is locked or unavailable: {os_text}; run `security unlock-keychain`"
+        ))
+    } else if DENIED.contains(&code) {
+        GrantError::Store(format!(
+            "the login Keychain refused access, a dialog was denied or cancelled: {os_text}"
         ))
     } else {
         GrantError::Store(format!("the login Keychain refused: {os_text}"))
@@ -1006,11 +1037,7 @@ pub async fn revoke(
     allow_plaintext: bool,
 ) -> Result<Revoked, GrantError> {
     check_url(url, allow_plaintext)?;
-    if grant_id.is_empty()
-        || !grant_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
-    {
+    if !valid_grant_id(grant_id) {
         return Err(GrantError::Usage("the grant id has characters a route cannot carry".into()));
     }
     let base = trim_url(url);

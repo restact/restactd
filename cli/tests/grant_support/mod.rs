@@ -163,7 +163,8 @@ pub async fn grant_host_unique(expires_in: u64) -> GrantHost {
 #[cfg(target_os = "macos")]
 impl Drop for GrantHost {
     fn drop(&mut self) {
-        let id = self.id();
+        // Never panic in a drop: a poisoned lock while unwinding would abort the test binary.
+        let id = self.st.lock().unwrap_or_else(|p| p.into_inner()).grant_id.clone();
         if id == GRANT_ID {
             return;
         }

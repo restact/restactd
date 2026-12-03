@@ -15,7 +15,7 @@ use restact::config::{
 };
 use restact::grant::{
     create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning, CreateOpts,
-    FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _, LOCK_WAIT_SECS,
+    valid_grant_id, FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _, LOCK_WAIT_SECS,
 };
 use restact::output::{json_text, sanitize_line};
 use serde_json::{json, Map, Value};
@@ -409,7 +409,7 @@ impl UserCtx {
 }
 
 fn check_id(id: &str) -> Result<(), CliError> {
-    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~')) {
+    if valid_grant_id(id) {
         Ok(())
     } else {
         Err(CliError::usage(format!(
@@ -512,8 +512,9 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
 fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Option<GrantRecord>, CliError> {
     let lock = cx.store.lock(name, Duration::from_secs(LOCK_WAIT_SECS))?;
     let old = cx.store.files().load(name).ok().flatten();
+    let mut reached_secret_store = false;
     let written = (|| -> Result<(), CliError> {
-        cx.store.save(name, rec)?;
+        cx.store.save_noting(name, rec, &mut reached_secret_store)?;
         let mut cfg = restact::config::load_config(&cx.cfg_path)?;
         cfg.contexts.insert(
             name.to_string(),
@@ -530,9 +531,12 @@ fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Optio
         if let Err(r) = restored {
             eprintln!("restact: could not restore the previous grant record for context {name}: {r}");
         }
-        // The caller revokes the new grant, so the secret saved for it is of no use; absent is fine.
-        if let Err(f) = cx.store.forget_secret(&rec.grant_id) {
-            eprintln!("restact: {f}");
+        // The caller revokes the new grant, so the secret saved for it is of no use. A save that failed
+        // before the vault wrote anything left no item to remove.
+        if reached_secret_store {
+            if let Err(f) = cx.store.forget_secret(&rec.grant_id) {
+                eprintln!("restact: {f}");
+            }
         }
         return Err(e);
     }
