@@ -100,6 +100,10 @@ impl Credentials {
     pub fn remove(&mut self, context: &str) {
         self.contexts.remove(context);
     }
+
+    pub fn has_tokens(&self) -> bool {
+        !self.contexts.is_empty()
+    }
 }
 
 fn non_empty(v: Option<&str>) -> Option<&str> {

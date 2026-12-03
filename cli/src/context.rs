@@ -2,7 +2,9 @@
 //! server.
 
 use crate::client::CliError;
+use crate::grantcmd::{is_grant_context, local_record, utc, GrantView};
 use crate::Env;
+use restact::grant::{FileStore, SecretStore as _};
 use restact::config::{
     credentials_path, load_config, load_credentials, origin_of, parse_server_url, save_config,
     save_credentials, ConfigFile, ContextEntry, Credentials,
@@ -47,7 +49,7 @@ const MAX_TOKEN_LINE: u64 = 8192;
 
 /// One line from stdin, without its line ending. A line longer than the limit is refused rather
 /// than truncated.
-fn read_token_line() -> Result<String, CliError> {
+pub(crate) fn read_token_line() -> Result<String, CliError> {
     let mut buf = Vec::new();
     std::io::stdin()
         .lock()
@@ -210,6 +212,22 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
         save_credentials(&cred_path, c)?;
     }
     save_config(&cfg_path, &cfg)?;
+    // The grant file goes with the context, but the host's grant is untouched.
+    let store = FileStore::new(&cfg_path);
+    if is_grant_context(&store, name)? {
+        let held = store.load(name).ok().flatten();
+        store.delete(name)?;
+        match held {
+            Some(r) => eprintln!(
+                "restact: the grant {id} stays live on the host until {until}; `restact grant rm {id}` revokes it",
+                id = sanitize_line(&r.grant_id),
+                until = utc(r.expires_at)
+            ),
+            None => eprintln!(
+                "restact: the grant this context held stays live on the host until it ends; find it with `restact grant ls` and revoke it with `restact grant rm GRANT_ID`"
+            ),
+        }
+    }
     Ok(Printed {
         human: String::new(),
         json: json!({ "removed": name }),
@@ -233,7 +251,10 @@ pub fn show(env: &Env, name: Option<&str>) -> Result<Printed, CliError> {
             sanitize(&name)
         ))
     })?;
-    let (token_human, token_json) = if env.token.as_deref().is_some_and(|t| !t.is_empty()) {
+    let grant = local_record(&cfg_path, &name)?;
+    let (token_human, token_json) = if grant.is_some() {
+        ("grant, exchanged for short-lived tokens", "grant")
+    } else if env.token.as_deref().is_some_and(|t| !t.is_empty()) {
         ("from RESTACT_TOKEN", "env")
     } else if load_credentials(&credentials_path(&cfg_path))?
         .token(&name)
@@ -248,10 +269,16 @@ pub fn show(env: &Env, name: Option<&str>) -> Result<Printed, CliError> {
         human.push_str("allow-plaintext: true\n");
     }
     human.push_str(&format!("token: {token_human}\n"));
+    let mut doc = json!({ "name": name, "url": entry.url, "allowPlaintext": entry.allow_plaintext,
+                      "token": token_json, "current": cfg.current_context.as_deref() == Some(name.as_str()) });
+    if let Some(r) = &grant {
+        let view = GrantView::from_record(&name, r);
+        human.push_str(&view.show_lines(r));
+        doc["grant"] = view.show_json(r);
+    }
     Ok(Printed {
         human: sanitize(&human),
-        json: json!({ "name": name, "url": entry.url, "allowPlaintext": entry.allow_plaintext,
-                      "token": token_json, "current": cfg.current_context.as_deref() == Some(name.as_str()) }),
+        json: doc,
     })
 }
 
