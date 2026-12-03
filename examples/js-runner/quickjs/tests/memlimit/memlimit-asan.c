@@ -1050,6 +1050,181 @@ static void c81226e0_finalizer_allocation_runs_no_gc(void)
     JS_FreeRuntime(rt);
 }
 
+/* Counts the blocks the allocator still holds, so a leak is an assert on the count and not only on the engine's own
+ * teardown check. The count is shared by the four teardown-leak cells below. */
+static long live_blocks;
+
+static void *live_blocks_calloc(void *opaque, size_t count, size_t size)
+{
+    void *ptr = alloc_failure_calloc(opaque, count, size);
+    if (ptr) live_blocks++;
+    return ptr;
+}
+static void *live_blocks_malloc(void *opaque, size_t size)
+{
+    void *ptr = alloc_failure_malloc(opaque, size);
+    if (ptr) live_blocks++;
+    return ptr;
+}
+static void live_blocks_free(void *opaque, void *ptr)
+{
+    if (ptr) live_blocks--;
+    alloc_failure_free(opaque, ptr);
+}
+static void *live_blocks_realloc(void *opaque, void *ptr, size_t size)
+{
+    void *ret = alloc_failure_realloc(opaque, ptr, size);
+    if (!ptr && ret) live_blocks++;
+    return ret;
+}
+static const JSMallocFunctions live_blocks_mf = {
+    live_blocks_calloc, live_blocks_malloc, live_blocks_free, live_blocks_realloc, alloc_failure_usable_size,
+};
+
+/* A symbol is not a collected object, so the value of an entry it keys is a counted reference the final collection
+ * never sees; the heap of the runtime has to be gone after JS_FreeRuntime anyway. */
+static void cd128cac_weak_map_symbol_key_teardown(void)
+{
+    static const char *const codes[] = {
+        "var big = new Uint8Array(1 << 16); var s = Symbol('key'); var wm = new WeakMap(); wm.set(s, {});",
+        "var big = new Uint8Array(1 << 16); var wm = new WeakMap(); wm.set(Symbol.iterator, [big]);",
+        "var big = new Uint8Array(1 << 16); var wm = new WeakMap();\n"
+        "(function () { var s = Symbol('own'); wm.set(s, { s, big }); })();",
+        "var big = new Uint8Array(1 << 16); var s = Symbol('all');\n"
+        "var wm = new WeakMap(), ws = new WeakSet(), ref = new WeakRef(s);\n"
+        "var fr = new FinalizationRegistry(function () {});\n"
+        "wm.set(s, { ref, fr, wm, ws }); ws.add(s);\n"
+        "fr.register(s, { wm }, s); fr.register(s, ref);\n"
+        "wm.set(wm, s); wm.set(Symbol('gone'), big);",
+    };
+    size_t i;
+
+    for (i = 0; i < countof(codes); i++) {
+        JSRuntime *rt = JS_NewRuntime2(&live_blocks_mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, codes[i]);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        if (live_blocks != 0) {
+            fprintf(stderr, "source %zu: %ld blocks left after JS_FreeRuntime\n", i, live_blocks);
+            exit(1);
+        }
+    }
+}
+
+/* Calls f(arg) with only `headroom` bytes left under the memory limit, then tears the runtime down: a reference a
+ * failed call leaked keeps the realm and with it every large block. Answers whether the call threw. */
+static bool call_at_memory_limit(const char *setup, const char *arg, size_t headroom)
+{
+    JSRuntime *rt = JS_NewRuntime2(&live_blocks_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue global_object, func, argv, ret;
+    JSMemoryUsage stats;
+    bool failed;
+
+    ret = eval(ctx, setup);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    global_object = JS_GetGlobalObject(ctx);
+    func = JS_GetPropertyStr(ctx, global_object, "f");
+    assert(JS_IsFunction(ctx, func));
+    argv = JS_NewString(ctx, arg);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &stats);
+    JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+    ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&argv);
+    JS_SetMemoryLimit(rt, 0);
+    failed = JS_IsException(ret) || JS_HasException(ctx);
+    if (failed)
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, argv);
+    JS_FreeValue(ctx, func);
+    JS_FreeValue(ctx, global_object);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    if (live_blocks != 0) {
+        fprintf(stderr, "headroom %zu: %ld blocks left after JS_FreeRuntime\n", headroom, live_blocks);
+        exit(1);
+    }
+    return failed;
+}
+
+/* Sweeps the headroom so some calls run out of memory mid-way and some finish; a sweep that never did both has missed
+ * the window the cell is about. */
+static void sweep_headroom(const char *setup, const char *arg, size_t to, size_t step)
+{
+    size_t headroom;
+    bool done = false, failed = false;
+
+    for (headroom = 0; headroom < to; headroom += step) {
+        if (call_at_memory_limit(setup, arg, headroom))
+            failed = true;
+        else
+            done = true;
+    }
+    assert(failed && done);
+}
+
+/* the new prototype's reference is taken before the shape is cloned; a refused clone must release it */
+static void cc35fdd9_set_prototype_out_of_memory(void)
+{
+    static const char setup[] =
+        "function mk() { var o = {}; for (var i = 0; i < 150; i++) o['p' + i] = i; return o; }\n"
+        "var a = mk(), b = mk(), proto = { tag: 1 };\n"
+        "function f() { Object.setPrototypeOf(a, proto); }\n";
+    /* a and b share their shape: a new prototype for a clones it first */
+    sweep_headroom(setup, "", 16 * 1024, 256);
+}
+
+/* allSettled can fail at every element, any only where its array of errors grows */
+static void c397b59c_promise_combinator_out_of_memory(void)
+{
+    static const char setup[] =
+        "var items = [];\n"
+        "for (var i = 0; i < 64; i++) items.push(Promise.resolve(i));\n"
+        "function f(name) { Promise[name](items); }\n";
+    sweep_headroom(setup, "allSettled", 64 * 1024, 192);
+    sweep_headroom(setup, "any", 64 * 1024, 48);
+}
+
+/* Object.prototype.toString is created on first use, here by the lookup of the assignment; the function being
+ * assigned is owned by the assignment and must be released when that lookup fails */
+static void c397dc5f_set_property_lazy_prototype_out_of_memory(void)
+{
+    static const char setup[] =
+        "function X() {}\n"
+        "X.prototype;\n"
+        "function f() { X.prototype.toString = function () {}; }\n";
+    sweep_headroom(setup, "", 2048, 16);
+}
+
+/* freeing a WeakMap whose values are symbols that are also its keys: a value's last reference to a symbol resets
+ * the map's records keyed by it, so the finalizer must drop every weak reference before it frees any value
+ * (quickjs-ng#1844) */
+static void cng1844_weak_map_symbol_values_finalizer(void)
+{
+    static const char *const codes[] = {
+        "(function () { var o = {}; var m = new WeakMap(), b = Symbol('b');\n"
+        "  m.set(o, b); m.set(b, 1); b = undefined; m = undefined; })();",
+        "(function () { var o = {}; var m = new WeakMap(), a = Symbol('a'), b = Symbol('b'), c = Symbol('c');\n"
+        "  m.set(o, a); m.set(a, b); m.set(b, c); m.set(c, 1); a = b = c = undefined; m = undefined; })();",
+        "var m = new WeakMap(); var a = Symbol('a'), b = Symbol('b'); m.set(a, b); m.set(b, a);",
+    };
+    size_t i;
+    for (i = 0; i < countof(codes); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, codes[i]);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1075,6 +1250,11 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cfad2647_building_an_error_leaves_nothing_pending),
     CELL(cfad2647_script_runs_after_an_error_is_built),
     CELL(c81226e0_finalizer_allocation_runs_no_gc),
+    CELL(cd128cac_weak_map_symbol_key_teardown),
+    CELL(cc35fdd9_set_prototype_out_of_memory),
+    CELL(c397b59c_promise_combinator_out_of_memory),
+    CELL(c397dc5f_set_property_lazy_prototype_out_of_memory),
+    CELL(cng1844_weak_map_symbol_values_finalizer),
 };
 
 int main(int argc, char **argv)

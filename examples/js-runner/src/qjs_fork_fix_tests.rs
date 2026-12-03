@@ -831,6 +831,203 @@ function objectTargetSurvivingWeakRef() {
 objectTargetSurvivingWeakRef();
 "##.to_string());
 
+// ports TelegramMessenger/quickjs@d128cac's test: a symbol-keyed WeakMap value must not survive the runtime
+fork_case!(a_weakmap_entry_keyed_by_a_live_symbol_does_not_keep_the_heap_at_teardown, r##"
+var big = new Uint8Array(1 << 16);
+var s = Symbol("key");
+var wm = new WeakMap();
+wm.set(s, {});
+var wm2 = new WeakMap();
+wm2.set(Symbol.iterator, [big]);
+(function () { var own = Symbol("own"); wm.set(own, { own, big }); })();
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@b163d1c's test: every scope operand is 16 bits wide, so a function with more than
+// 65536 scopes is a SyntaxError and no scope number can alias another
+fork_case!(a_function_with_more_than_65536_scopes_is_a_syntax_error, r##"
+const blocks = n => "{;}".repeat(n);
+function rejected(body) {
+    try { Function(body); } catch (e) { return e instanceof SyntaxError; }
+    return false;
+}
+assert(rejected(blocks(65536) + "{ let x = 1; return x; }"), true);
+assert(rejected(blocks(65536) + "{ class C { #p = 1; static t(o) { return o.#p; } } return C.t(new C); }"), true);
+assert(rejected(blocks(70000)), true);
+// loop heads and catch clauses push scopes through other callers of push_scope; these forms declare too few
+// variables to reach the variable limit first, so only the scope limit refuses them
+assert(rejected("for (;;) ;".repeat(70000)), true);
+assert(rejected("try {} catch (e) {}".repeat(40000)), true);
+"##.to_string());
+
+// a function body holds two scopes of its own, so 65534 empty blocks reach the limit exactly
+fork_case!(the_scope_limit_is_exact_at_65534_blocks_in_a_function_body, r##"
+const blocks = n => "{;}".repeat(n);
+function rejected(body) {
+    try { Function(body); } catch (e) { return e instanceof SyntaxError; }
+    return false;
+}
+assert(rejected(blocks(65534)), false);
+assert(rejected(blocks(65535)), true);
+"##.to_string());
+
+fork_case!(a_function_within_the_scope_limit_still_compiles_and_closes_over_its_blocks, r##"
+const blocks = n => "{;}".repeat(n);
+assert(Function(blocks(65000) + "{ let x = 1; { let y = 2; return (() => x + y)(); } }")(), 3);
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@481af72's test: the short-circuit path of `f?.()` through a `with` object leaves the same stack depth as the call path
+fork_case!(an_optional_call_through_a_with_scope_compiles_and_short_circuits, r##"
+var call = new Function("o", "with (o) { var r = f?.(1, 2); } return r;");
+assert(call({ f: null }), undefined);
+assert(call({ f: undefined }), undefined);
+assert(call({ f(a, b) { return this.k + a + b; }, k: 10 }), 13);
+
+var chain = new Function("o", "with (o) { return [f?.(), g?.(3)?.x, typeof h?.()]; }");
+var r = chain({ f() { return 1; }, g(v) { return { x: v }; }, h: null });
+assert(r[0], 1);
+assert(r[1], 3);
+assert(r[2], "undefined");
+
+var outer = new Function("o", "var f = null; with (o) { for (var i = 0; i < 3; i++) f?.(); } return i;");
+assert(outer({}), 3);
+
+var ev = new Function("o", "with (o) { return eval?.('1 + 1'); }");
+assert(ev({}), 2);
+"##.to_string());
+
+fork_case!(a_plain_call_through_a_with_scope_still_works, r##"
+var call = new Function("o", "with (o) { return f(1, 2); }");
+assert(call({ f(a, b) { return this.k + a + b; }, k: 10 }), 13);
+"##.to_string());
+
+// ports TelegramMessenger/quickjs@2e52302's test: the ':' of a pattern key is required, so no other token stands in for it
+fork_case!(a_destructuring_pattern_key_without_a_colon_is_a_syntax_error, r##"
+function compile_error(src) {
+    try { new Function(src); } catch (e) { return e.name; }
+    return "none";
+}
+assert(compile_error('var {"a" + x} = {};'), "SyntaxError");
+assert(compile_error('var {if + x} = {};'), "SyntaxError");
+assert(compile_error('var {0 ...x} = [];'), "SyntaxError");
+assert(compile_error('var x; ({[0] ...x} = []);'), "SyntaxError");
+assert(compile_error('for (var {0 ...x} of []) ;'), "SyntaxError");
+assert(compile_error('try {} catch ({0 ...x}) {}'), "SyntaxError");
+assert(compile_error('function f({if { b, ...rest}) {}'), "SyntaxError");
+// the look-ahead takes this regexp for a division and misses the rest element: an error a script can catch
+var r = compile_error('function f({ a = function(){ if (x) /{/.test(y); }, ...r }) {}');
+assert(r === "none" || r === "SyntaxError");
+"##.to_string());
+
+fork_case!(destructuring_patterns_with_string_numeric_computed_and_keyword_keys_still_bind, r##"
+var { "a": a, 0: b, [1 + 1]: c, if: d, e, f = 6, ...rest } =
+    { a: 1, 0: 2, 2: 3, if: 4, e: 5, z: 7 };
+assert(a, 1);
+assert(b, 2);
+assert(c, 3);
+assert(d, 4);
+assert(e, 5);
+assert(f, 6);
+assert(rest.z, 7);
+function g({ "k": [k0, ...ks], while: w = 9 }) { return k0 + ks.length + w; }
+assert(g({ k: [1, 2, 3] }), 12);
+"##.to_string());
+
+/// The 0093 cells' shared script: the `log` array and the helpers that push to it.
+const USING_HELPERS: &str = r##"
+var log = [];
+function res(name) { return { [Symbol.dispose]() { log.push("dispose " + name); } }; }
+function closable() {
+    return { [Symbol.iterator]() { return {
+        next() { return { value: 1, done: false }; },
+        return() { log.push("closed"); return {}; },
+    }; } };
+}
+// each generator is suspended in the first `using` statement of a scope, then left with return(), throw() or next()
+function leave(gen, how) {
+    var g = gen(), r;
+    log = [];
+    g.next();
+    try {
+        r = how == "throw" ? g.throw("thrown") : how == "return" ? g.return(7) : g.next(res("b"));
+        r = r.done + " " + r.value;
+    } catch (e) { r = "caught " + e; }
+    return r + ": " + log.join();
+}
+"##;
+
+// ports TelegramMessenger/quickjs@c5ae9de's test: a `yield` in the first `using` of a scope still disposes and closes
+// through return(), throw() and next()
+fork_case!(a_yield_in_the_first_using_of_a_block_disposes_the_earlier_resources, [USING_HELPERS, r##"
+function* block() { { using a = res("a"), b = yield 1; log.push("body"); } }
+assert(leave(block, "return"), "true 7: dispose a");
+assert(leave(block, "throw"), "caught thrown: dispose a");
+assert(leave(block, "next"), "true undefined: body,dispose b,dispose a");
+
+function* body() { using a = res("a"), b = yield 1; log.push("body"); }
+assert(leave(body, "return"), "true 7: dispose a");
+assert(leave(body, "next"), "true undefined: body,dispose b,dispose a");
+
+function* for_head() { for (using a = res("a"), b = yield 1; ; ) { log.push("body"); break; } }
+assert(leave(for_head, "return"), "true 7: dispose a");
+assert(leave(for_head, "next"), "true undefined: body,dispose b,dispose a");
+
+function* later() { { using a = res("a"); using b = yield 1; log.push("body"); } }
+assert(leave(later, "return"), "true 7: dispose a");
+"##].concat());
+fork_case!(a_yield_in_a_using_inside_for_of_still_closes_the_iterator, [USING_HELPERS, r##"
+function* in_for_of() { for (var x of closable()) { using a = yield 1; } }
+assert(leave(in_for_of, "return"), "true 7: closed");
+assert(leave(in_for_of, "throw"), "caught thrown: closed");
+"##].concat());
+fork_case!(a_yield_in_a_using_inside_try_finally_compiles_and_runs_the_finally, [USING_HELPERS, r##"
+function* in_try() { try { { using a = yield 1; } } finally { log.push("finally"); } }
+assert(leave(in_try, "return"), "true 7: finally");
+assert(leave(in_try, "throw"), "caught thrown: finally");
+"##].concat());
+fork_case!(a_yield_in_a_using_inside_for_of_in_try_disposes_closes_and_finalizes, [USING_HELPERS, r##"
+function* nested() {
+    try {
+        for (var x of closable()) { using a = res("a"), b = yield 1; }
+    } finally {
+        log.push("finally");
+    }
+}
+assert(leave(nested, "return"), "true 7: dispose a,closed,finally");
+"##].concat());
+
+// ports quickjs-ng@25a005b4c's test (tests/bug1835.js, ng#1844): freeing a WeakMap whose values are symbols that are also its keys
+fork_case!(freeing_a_weakmap_whose_values_are_symbols_that_are_also_its_keys_is_sound, r##"
+function f() {
+    var o = {};
+    var m = new WeakMap(), b = Symbol("b");
+    m.set(o, b);
+    m.set(b, 1);
+    assert(m.get(o), b);
+    assert(m.get(b), 1);
+    b = undefined;
+    m = undefined;
+}
+f();
+function g() {
+    var o = {};
+    var m = new WeakMap(), a = Symbol("a"), b = Symbol("b"), c = Symbol("c");
+    m.set(o, a);
+    m.set(a, b);
+    m.set(b, c);
+    m.set(c, 1);
+    a = b = c = undefined;
+    m = undefined;
+}
+g();
+// freed when the runtime is freed
+const m = new WeakMap();
+const a = Symbol("a"), b = Symbol("b");
+m.set(a, b);
+m.set(b, a);
+assert(m.get(a), b);
+assert(m.get(b), a);
+"##.to_string());
+
 /// Cycle garbage past the engine's collection threshold, so a collection runs in the middle of a script. The
 /// runner exposes no gc(); the reclaimed-generator control below proves the churn collects.
 const GC_CHURN: &str = r##"
