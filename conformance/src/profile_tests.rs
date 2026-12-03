@@ -73,6 +73,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Asynchronous Operations",
         "Errors",
         "Discovery",
+        "Ownership marker",
         "Security Considerations",
         "IANA Considerations",
         "Guest Contract (WIT package `rest-act:plugin`)",
@@ -199,6 +200,9 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/DELEG-CLIENT",
     "AUTHZ/DELEG-CLIENT-SUBJECT",
     "AUTHZ/DELEG-ELEVATED-DOOR",
+    "AUTHZ/DELEG-MCP-READONLY",
+    "AUTHZ/DELEG-MCP-REVOKE",
+    "AUTHZ/DELEG-MCP-WRITE",
     "AUTHZ/DELEG-ELEVATED-DOOR-POLICY",
     "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE",
     "AUTHZ/DELEG-EVENT-ACTOR-FRAMES",
@@ -229,6 +233,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/JS-COMPOSE-CALLER",
     "AUTHZ/JS-OTHER-403",
     "AUTHZ/KEEP-ON-REPLACE",
+    "AUTHZ/MCP-SUBTOKEN-REFUSED",
     "AUTHZ/OBJLIST-FILTER",
     "AUTHZ/OBJLIST-PREFIX",
     "AUTHZ/NONREADER-PRECONDITION",
@@ -263,6 +268,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/VND-EXEC",
     "AUTHZ/VND-EXEC-COMPOSE",
     "AUTHZ/VND-HIDDEN",
+    "AUTHZ/WRITE-AUTHORITY-OWNER-403",
     "COMPOSE/CALLS-COMMA",
     "COMPOSE/EDGE-KIND",
     "COMPOSE/PATTERN-RAO",
@@ -435,6 +441,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-SETTER-STICKY",
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
+    "OPT/SECRETS-BIRTH-POLICY",
     "OPT/WEBHOOK-GITHUB",
     "OPT/WEBHOOK-SLACK",
     "OPT/WEBHOOK-STANDARD",
@@ -479,6 +486,10 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/TYPED-02",
     "OPT/TYPED-03",
     "OPT/VERB-DESCRIPTION",
+    "OPT/VERB-OWNED-01",
+    "OPT/VERB-OWNED-02",
+    "OPT/VERB-OWNED-03",
+    "OPT/VERB-OWNED-04",
     "OPT/VERB-SCHEMAS-01",
     "OPT/VERB-SCHEMAS-02",
     "OPT/VND-01",
@@ -645,7 +656,7 @@ fn event_reserved_names_is_core_grammar() {
 #[test]
 fn the_delegation_checks_map_to_delegation_sections() {
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
-    assert_eq!(deleg.len(), 31, "the base has 31 AUTHZ/DELEG-* checks");
+    assert_eq!(deleg.len(), 34, "the base has 34 AUTHZ/DELEG-* checks");
     for id in deleg {
         let want = match id {
             "AUTHZ/DELEG-CLIENT" | "AUTHZ/DELEG-CLIENT-SUBJECT" => "Client actors",
@@ -660,6 +671,7 @@ fn the_delegation_checks_map_to_delegation_sections() {
         ("OPT/ADMIN-REOWN-01", "Operator ownership recovery"),
         ("OPT/ADMIN-REOWN-02", "Operator ownership recovery"),
         ("DISCOVERY/SUBTOKEN-EMPTY", "Path-scoped sub-tokens"),
+        ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Path-scoped sub-tokens"),
     ] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Delegation, want), "{id}");

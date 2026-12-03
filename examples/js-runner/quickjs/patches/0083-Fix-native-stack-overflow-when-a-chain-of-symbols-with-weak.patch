@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:39:14 +0400
+Subject: [PATCH] Fix native stack overflow when a chain of symbols with weak refs is freed
+
+Freeing a long chain of symbols held through WeakMap values, unregister tokens or held values freed each record from inside the free of
+the one before it (reset_weak_ref), so dropping a chain of 100,000 ran the native stack out in the collector, whatever the stack
+limit said, since it runs outside any script. The outermost call now keeps the records in a list and frees them one at a time;
+the first pass still runs at once for every target, so nothing else can reach a queued record. The fork's test file is not taken.
+
+Backported from TelegramMessenger/quickjs cfb7229 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/cfb72299fc2cb438866b0367c510d928ae67e690
+License: MIT
+---
+ quickjs.c |   23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 140cf8a3d..2a04cd15e 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -418,6 +418,8 @@ struct JSRuntime {
+     bool in_build_stack_trace;
+     /* true if inside JS_FreeRuntime */
+     bool in_free;
++    bool in_reset_weak_ref;
++    struct JSWeakRefRecord *pending_weak_refs;
+ 
+     struct JSStackFrame *current_stack_frame;
+ 
+@@ -64705,7 +64707,7 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
+ 
+ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+ {
+-    JSWeakRefRecord *wr, *wr_next;
++    JSWeakRefRecord *wr, *wr_last;
+     JSWeakRefData *wrd;
+     JSMapRecord *mr;
+     JSMapState *s;
+@@ -64713,7 +64715,9 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+ 
+     /* first pass to remove the records from the WeakMap/WeakSet
+        lists */
++    wr_last = NULL;
+     for(wr = *first_weak_ref; wr != NULL; wr = wr->next_weak_ref) {
++        wr_last = wr;
+         switch(wr->kind) {
+         case JS_WEAK_REF_KIND_MAP:
+             mr = wr->u.map_record;
+@@ -64743,10 +64747,20 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+         }
+     }
+ 
++    if (!wr_last)
++        return;
++    /* a freed value can be a symbol with weak references of its own: queue them, do not recurse */
++    wr_last->next_weak_ref = rt->pending_weak_refs;
++    rt->pending_weak_refs = *first_weak_ref;
++    *first_weak_ref = NULL;
++    if (rt->in_reset_weak_ref)
++        return;
++    rt->in_reset_weak_ref = true;
++
+     /* second pass to free the values to avoid modifying the weak
+        reference list while traversing it. */
+-    for(wr = *first_weak_ref; wr != NULL; wr = wr_next) {
+-        wr_next = wr->next_weak_ref;
++    while ((wr = rt->pending_weak_refs) != NULL) {
++        rt->pending_weak_refs = wr->next_weak_ref;
+         switch(wr->kind) {
+         case JS_WEAK_REF_KIND_MAP:
+             mr = wr->u.map_record;
+@@ -64792,8 +64806,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+         }
+         js_free_rt(rt, wr);
+     }
+-
+-    *first_weak_ref = NULL; /* fail safe */
++    rt->in_reset_weak_ref = false;
+ }
+ 
+ static bool is_valid_weakref_target(JSValueConst val)

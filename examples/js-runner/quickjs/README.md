@@ -13,11 +13,36 @@ workspace `exclude` so clippy and the manifest guards never treat third-party co
 | `crate-patches/NNNN-<slug>.patch` | A second series, relative to the crate root and applied there, for `build.rs` alone (ADR-0182). It only tells cargo which files the build compiles, so it never changes what is compiled or how. Each carries `Upstream:` and `License: MIT` trailers. |
 | `POLL-INVENTORY.md` | Every audited loop and bulk call: where it is at the base commit, its class, the patch that polls it or the follow-up issue, and the test cells that cover it. Hand-written; update it with every series change. |
 | `tests/bug1672/` | The tests the backported upstream PRs add for the hunks the series took, byte for byte as the PRs have them, under quickjs-ng's licence (MIT, `rquickjs-sys/quickjs/LICENSE`). From #1756 @ `95c68fb9b28eaa73c173cdba5530dce32dee29c8`: `Array.prototype.{concat,copyWithin,flat,join,reverse,sort}.js`. From #1857 @ `109ec0a2ebb01c5897a506d75ddf1a567e1ee45e`: `Array.prototype.sort-default-comparison.js`, `JSON.{parse,rawJSON,rawJSON-1,rawJSON-2,rawJSON-3,stringify}.js`, `TypedArray.prototype.set.js`. They are not part of the crate, and `check-quickjs-vendor` does not cover them; `make quickjs-upstream-test` copies them into upstream's `tests/bug1672/` before it runs the suite. |
+| `tests/memlimit/` | The memory-limit cells: `memlimit-asan.c` fails the engine's allocator at every point of a script, a parse or a finalizer and checks that nothing crashes, leaks or hands script the exception marker. `run.sh` builds the vendored engine with clang under ASan and UBSan and runs one process per cell (`make quickjs-memlimit-asan`; ADR-0182). `cae8e980_atom_allocation_failure` (its fix is not in the series yet) and `cd4a9d4c_exception_value_not_stored` (a stored marker is a wrong value, not a memory fault, and the catch-all fix costs more than the budget, so it is left out) are skipped by name. |
 | `LICENSE-rquickjs` | The rquickjs MIT notice (the crate ships none). QuickJS's own licence stays at `rquickjs-sys/quickjs/LICENSE`. |
 
 Left out (`EXCLUDE`): the 2.8 MB prebuilt `vendor/wasi-libc/lib/libc.a` (the runner builds against the WASI SDK, never
 this), the docs site, upstream CI files, the crate's `Cargo.lock`, and the version-control metadata files, which would
 change what git tracks or ignores.
+
+## Memory-safety fixes ported from the Telegram fork
+
+Patches 0060 onward carry the fixes of TelegramMessenger/quickjs (John Preston, with two by Artem Kolnogorov), published in
+quickjs-ng/quickjs#1917 under "under a memory limit", for a script that fills the heap cap and so picks which allocation fails.
+One patch is one fork commit (or two that touch the same lines) and its header names the commit and the author. Out of memory
+stays a catchable `InternalError` here (ADR-0171); the fork's change that makes it uncatchable is not ported. The one guard that
+differs is the backstop for a native that returns an exception with nothing thrown: it throws an error marked uncatchable, as
+patch 0002 does for an interrupt, so a returned marker never reaches script as an error (a native that stores the marker as a property value is the case the cd4a9d4c skip leaves open). It runs where an exception is read (`JS_GetException`, the
+catch decision in `JS_CallInternal`), and the promise paths that would run a handler stop on it instead. Async generators and
+async-from-sync iterators still reject with that error as an ordinary object. Two fork changes are left out because they cost more
+than the 2% budget of `make quickjs-differential`: the catch-all refusal of the marker in the property stores (3 to 7% of
+the fuel of `fill`, typed-array `set`, `concat`, splice and `JSON.parse`; its cell is skipped by name in `run.sh`) and the
+bytecode hold in `js_regexp_exec` (1% of a global match, unreachable once the constructor refuses a RegExp without its own
+`lastIndex`). `make quickjs-memlimit-asan` runs the cells; CI runs it on a change under this directory and nightly.
+
+## Teardown, leak and parser fixes
+
+Patches 0086 to 0093 are more Telegram-fork fixes: the teardown of a `WeakMap` entry keyed by a symbol, three leaks on
+out-of-memory paths (`setPrototypeOf`, `Promise.allSettled` and `any`, a lazy prototype property assigned), and four
+parser fixes (the 16-bit scope count, `f?.()` through `with`, the colon after a destructuring key, `yield` in the
+first `using` declaration). Patch 0094 is quickjs-ng's own fix for freeing a `WeakMap` whose values are symbols.
+quickjs-ng's master has none of the fixes in 0086 to 0093, so a rebase onto it keeps them; 0093 does not apply there as written and
+is ported by hand at that rebase.
 
 ## The check
 
@@ -66,3 +91,16 @@ reruns it, and rebuilds `libquickjs.a`, whenever one of them changes, for every 
    commits, and run the runner's tests.
 5. When the series is empty, delete the vendored tree, `SOURCE`, the `[patch]` and the workspace `exclude`.
    (`--check` fails on a tree with an empty series unless `SOURCE` says `ALLOW_EMPTY_SERIES=1`.)
+
+## Stack and interrupt paths
+
+A script runs inside the runner's stack cap and tick cap, and both rest on the engine's own checks, so a path the engine
+leaves unchecked is a path out of the sandbox. Patches 0080 to 0084 close the ones the Telegram fork found: the stack check
+in `JS_IteratorNext2`'s fast path and in the bound-function branch of `instanceof` (each level also takes a 256-byte slot of the
+shadow stack, since these recursions barely move it and the wasm call stack would end first), `JS_GetFunctionRealm` and the weak-reference
+reset walking a chain in a loop instead of recursing, and the interrupt poll on a taken `OP_with_*` branch. Patch 0085 is ours:
+an interrupt or stack overflow that reaches an async generator's resume or a thenable job stays pending and ends the call,
+where the engine used to reject a promise with it and let the script start the spin again. The other builtins that take a
+pending error (the `Promise` constructor and combinators, the async-from-sync iterator) still swallow it, and the runner's
+backstop ends the call there; the fork's runtime-wide pending flag is not taken. The runner never runs the promise job
+queue itself, so a spinning job is reached only from the call that starts it.

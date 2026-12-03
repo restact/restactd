@@ -69,21 +69,6 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::commit_deploy(self, route, bytes, prepared, opts)
     }
-    fn object_create_held(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_create_held(self, object_path, principal)
-    }
-    fn object_create_held_origin(&self, object_path: &str, principal: &Principal, origin: crate::ancestry_guard::CreateOrigin) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_create_held_origin(self, object_path, principal, origin)
-    }
-    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        WasmtimeExecutor::object_fire_created(self, object_path, principal)
-    }
-    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
-        WasmtimeExecutor::object_publish_created(self, object_path, principal)
-    }
-    fn object_discard_created(&self, object_path: &str) {
-        WasmtimeExecutor::object_discard_created(self, object_path)
-    }
     fn register_script_runtime(
         &self,
         media_type: &str,
@@ -363,6 +348,9 @@ impl Executor for WasmtimeExecutor {
     }
     fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
+    }
+    fn object_write_allowed_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_write_allowed_checked(self, object_path, principal)
     }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)

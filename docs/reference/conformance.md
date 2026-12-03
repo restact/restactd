@@ -6,7 +6,7 @@ The source is in [`conformance/`](../../conformance/). The suite is the executab
 
 ## Run it against restactd
 
-From a checkout, one script builds the host, the runner and the fixture verbs, then runs the suite against both executor backends, the in-process executor and the per-request process-isolation worker, and then two object-binding legs, `strict` in-process and `auto-create` under process isolation. `RESTACT_CONFORMANCE_LEGS` (`inproc`, `iso`, `objbind` or `all`) picks the legs, and `RESTACT_CONFORMANCE_PORT` sets the port the host binds.
+From a checkout, one script builds the host, the runner and the fixture verbs, then runs the suite against both executor backends, the in-process executor and the per-request process-isolation worker, and then two object-binding legs, `strict` in-process and again under process isolation. `RESTACT_CONFORMANCE_LEGS` (`inproc`, `iso`, `objbind` or `all`) picks the legs, and `RESTACT_CONFORMANCE_PORT` sets the port the host binds.
 
 ```sh
 ./scripts/conformance-test.sh
@@ -59,7 +59,7 @@ The authorization checks need one token per subject, signed so the server accept
 | `RESTACT_TOKEN_CLIENT` | A subject that starts with `client:`, for the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | Alice's subject with `aud: ["restact-delegated"]`, validly signed and unexpired. `CORE/RESERVED-DELEG-AUD-01` expects a server that does not advertise `delegated-tokens` to refuse it with `401`; it skips on a server that advertises the feature, or when the variable is unset. |
 | `RESTACT_TOKEN_DELEG_REG`, `RESTACT_TOKEN_DELEG_DOOR` | Optional separate owner tokens for the two delegated registration checks. Without them those checks reuse the shared token and wait 61 seconds first, to stay under the grant routes' rate limit of 30 writes per subject per minute. |
-| `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the secret-value check. |
+| `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the secret-value check and the born-owner-only check (`OPT/SECRETS-BIRTH-POLICY`). |
 
 ## How checks are gated
 
@@ -118,7 +118,7 @@ Every check id maps to one document of the specification, except the few `restac
 | Core (`draft-byrd-restact-protocol-00`) | Yes | Addressing, verb resolution, HTTP method semantics, errors, resource limits, composition, consistency, caller and execution identity, native representation, verb declaration (deployment profile), verb properties, ownership, grammar, the capability model, base URL, the object-data noun, discovery, asynchronous operations and authorization policy. This is the `--profile core` set. |
 | Objects | Yes | Declared data properties, object binding, accessor verbs, object listing, object data access, conditional verb management and binary values. |
 | Events | Yes | Publishing events, verb subscriptions, triggers and schedules, registration resources and delivery over server-sent events. |
-| Delegation | Yes | Delegated tokens, client actors, grants, operator ownership recovery, path-scoped sub-tokens and the provenance facet. They need the per-subject tokens above, so they skip without them. |
+| Delegation | Yes | Delegated tokens, client actors, grants, operator ownership recovery, path-scoped sub-tokens and the provenance facet. They need the per-subject tokens above, so they skip without them. Where the server advertises `mcp-facet`, the checks also cover the `/mcp` facet: a sub-token is refused on every tool, and, with `mcp-delegated-tokens`, a delegated token is bound as over HTTP (read-only, write and revoked grants); without it a delegated token is refused `403` `delegation-bound` there. |
 | HTTP Verbs | Yes | Verb HTTP handlers: request access, status, headers, content type, the commit predicate, and webhook verification schemes. The webhook checks need a secrets mount and run only in their own leg. |
 | restactd's own behavior | A few | Four checks of reference-host behavior that no draft defines yet: admin reset, operations listing, and two event-subscription rules. |
 | Connectors | None | No check is defined by this draft. |
@@ -132,7 +132,7 @@ The per-check table is `CHECK_DOCS` in [`conformance/src/checkdocs.rs`](../../co
 | Leg | What runs |
 |---|---|
 | In-process executor and process-isolation worker | Every check, with HS256 tokens for the subjects above, then `--profile core` again, then `--profile core` on a host with eventing and delegation switched off. |
-| Strict binding (in-process) and auto-create binding (process isolation) | Only the object-binding, fresh-key, cascade and ancestor-claim checks. |
+| Strict binding (in-process and process isolation) | Only the object-binding, fresh-key, cascade and ancestor-claim checks. |
 | Webhook verification, both backends | Only the webhook checks and the discovery check that lists the schemes. |
 | HTTP verbs switched off, both backends | Only the check that the `verb-http-handler` token is absent. |
 | Disclosing host, both backends | Only the identity checks, on a host that discloses the real subject. |

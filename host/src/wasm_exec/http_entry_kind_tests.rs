@@ -40,10 +40,6 @@ impl Executor for RecordExec {
     fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> { self.inner.register_script_runtime(mt, wasm) }
     fn prepare_deploy(&self, route: &str, bytes: &[u8], want_wasm: bool, opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> { self.inner.prepare_deploy(route, bytes, want_wasm, opts) }
     fn commit_deploy(&self, route: &str, bytes: &[u8], prepared: crate::wasm_exec::PreparedDeploy, opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.commit_deploy(route, bytes, prepared, opts) }
-    fn object_create_held(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_create_held(p, who) }
-    fn object_fire_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_fire_created(p, who) }
-    fn object_publish_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_publish_created(p, who) }
-    fn object_discard_created(&self, p: &str) { self.inner.object_discard_created(p) }
     fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> { self.inner.replay_floor(topic) }
     fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)
@@ -104,6 +100,7 @@ impl Executor for RecordExec {
     fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_directly_readable_checked(p, who) }
+    fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_write_allowed_checked(p, who) }
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
     fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> { self.inner.object_owner(p) }
@@ -128,6 +125,7 @@ fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
         object,
         verb,
         DeployedVerb {
+            owner_authored: false,
             sha256: "entry-kind-test".to_string(),
             kind,
             limits: Limits::default(),

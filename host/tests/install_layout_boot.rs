@@ -96,6 +96,8 @@ impl Prefix {
     fn new(share: bool, js: Option<&Path>, py: Option<&Path>) -> Self {
         // Under the target dir, the binary's own filesystem: a hard link there is free, whereas a
         // copy of the debug binary per test fills a tmpfs /tmp.
+        // Cargo creates it only when it compiles the test; something may have cleared it since.
+        std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("create CARGO_TARGET_TMPDIR");
         let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("prefix tempdir");
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();

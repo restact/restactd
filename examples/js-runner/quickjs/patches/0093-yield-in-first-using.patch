@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:35:54 +0400
+Subject: [PATCH] Fix `yield` in the first `using` declaration of a scope
+
+js_parse_var emits the catch at the first `using` declaration of a scope before it parses the initialiser, but the
+block environment that tells the return path about that catch is pushed only after the whole statement, so a `yield`
+inside it (`using a = yield 1`, `for (using a = yield 1;;)`) compiled generator.return() without it. In a try/finally
+the two paths met at different depths and the function was refused with the InternalError "inconsistent stack size",
+which a script cannot catch; elsewhere the resources declared earlier in the statement went undisposed and an
+enclosing for-of iterator was not closed. js_parse_var now keeps a block environment of its own from the catch to the
+end of the statement. The fork's test file is not taken. quickjs-ng master (a36054a06) has the same bug: its
+js_parse_var still emits the first-using catch before the initialiser and js_parse_block still pushes its entry after
+the statement. The fork's diff does not apply there, because quickjs-ng added a hidden dispose-method local
+(using_method_idx) that moves the context lines, so this patch needs a hand port when the series is rebased onto
+quickjs-ng.
+
+Backported from TelegramMessenger/quickjs c5ae9de (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/c5ae9dedb83dfa4464028059794b91cb59d4b8f6
+License: MIT
+---
+ quickjs.c |   10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 0b8e0cfc5..64cd28aec 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -29643,6 +29643,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+     JSContext *ctx = s->ctx;
+     JSFunctionDef *fd = s->cur_func;
+     JSAtom name = JS_ATOM_NULL;
++    BlockEnv using_be;
++    bool has_using_be = false;
+ 
+     for (;;) {
+         if (s->token.val == TOK_IDENT) {
+@@ -29720,6 +29722,12 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+                                stack instead of catch_offset. */
+                             emit_goto(s, OP_catch,
+                                 fd->scopes[fd->scope_level].using_label_catch);
++                            /* the caller adds its entry after this statement: a `yield` in the rest of it needs one too */
++                            push_break_entry(fd, &using_be, JS_ATOM_NULL,
++                                             -1, -1, 1);
++                            using_be.has_using = true;
++                            using_be.using_scope_level = fd->scope_level;
++                            has_using_be = true;
+                         }
+                         if (is_await)
+                             fd->scopes[fd->scope_level].is_await_using = 1;
+@@ -29779,6 +29787,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+         if (next_token(s))
+             return -1;
+     }
++    if (has_using_be)
++        pop_break_entry(fd);
+     return 0;
+ 
+  var_error:

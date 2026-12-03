@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 22:01:43 +0400
+Subject: [PATCH] Release the arguments of a bytecode builtin that fails to
+ load
+
+Not memory corruption: a leak of a whole runtime's heap into the host, and
+an abort in builds that keep assert().
+
+Array.fromAsync, Iterator.zip and Iterator.zipKeyed are bytecode loaded on
+first use. js_bytecode_autoinit() creates the C functions the bytecode
+needs and hands them to js_bytecode_eval(), which owns them, but its two
+early returns (JS_ReadObject() or JS_EvalFunction() failed) did not
+release them. Both fail under the memory limit, the second also when the
+CPU interrupt fires at the loader's entry, so a script picks the moment:
+fill the heap to within about 2 KB of the limit, then touch
+Array.fromAsync. Each leaked function holds a reference to its realm and
+is a root the collector cannot free: the last JS_RunGC() keeps the context
+and all it reaches. With assert() JS_FreeRuntime() aborts on
+list_empty(&rt->gc_obj_list); with NDEBUG every large block of the runtime
+stays allocated.
+
+Both paths now free the arguments.
+
+Backport of the quickjs.c part of 8ceed75 by John Preston; the fork's
+api-test.c cell is not taken.
+
+Upstream: backport of https://github.com/TelegramMessenger/quickjs/commit/8ceed75159a861728ba2e6f8c218e4ae048e25d4 (not in quickjs-ng; quickjs-ng#1917)
+License: MIT
+---
+ quickjs.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 1177c94..6f50402 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -9582,10 +9582,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
+ 
+     obj = JS_ReadObject(ctx, bytecode, len, JS_READ_OBJ_BYTECODE);
+     if (JS_IsException(obj))
+-        return JS_EXCEPTION;
++        goto fail;
+     fun = JS_EvalFunction(ctx, obj);
+     if (JS_IsException(fun))
+-        return JS_EXCEPTION;
++        goto fail;
+     assert(JS_IsFunction(ctx, fun));
+     result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
+     for (i = 0; i < argc; i++)
+@@ -9597,6 +9597,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
+         return JS_EXCEPTION;
+     }
+     return result;
++ fail:
++    for (i = 0; i < argc; i++)
++        JS_FreeValue(ctx, argv[i]);
++    return JS_EXCEPTION;
+ }
+ 
+ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
+-- 
+2.56.0
+

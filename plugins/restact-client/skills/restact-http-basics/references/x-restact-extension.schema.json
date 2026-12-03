@@ -42,9 +42,9 @@
       "enum": ["eventual", "conditional", "atomic-invocation", "transactional"]
     },
     "objectBindingMode": {
-      "description": "How deploying a verb relates to the existence of the object it binds to (Objects draft §Object Binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
+      "description": "How deploying a verb relates to the existence of the object it binds to (Objects draft §Object Binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `strict`: the object is the entity that owns its verbs — deploying a verb on a missing object is refused, and deleting an object cascades to the verbs bound to it.",
       "type": "string",
-      "enum": ["implicit", "auto-create", "strict"]
+      "enum": ["implicit", "strict"]
     },
     "featureToken": {
       "description": "An independently-advertised optional feature (draft §Conformance, ADR-0015).",
@@ -119,6 +119,7 @@
         "verb-reference-deployment",
         "path-scoped-tokens",
         "mcp-facet",
+        "mcp-delegated-tokens",
         "mediated-egress",
         "llm-connector",
         "delegated-tokens",
@@ -126,6 +127,7 @@
         "identity-actor",
         "object-provenance",
         "verb-schemas",
+        "verb-owned-by-caller",
         "verb-http-handler",
         "webhook-verification"
       ]
@@ -576,6 +578,30 @@
       "type": "object",
       "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$" },
       "additionalProperties": { "$ref": "#/$defs/verb" }
+    },
+    "discoveryVerbEntry": {
+      "description": "One entry of the discovery document's `verbs` array: a route and its verb descriptor. `ownedByCaller` is the entry's, never the descriptor's, so `meta` and an OpenAPI `x-restact-verb` do not carry it. A server advertising `verb-owned-by-caller` sends it on every entry (draft §Ownership marker, ADR-0191).",
+      "type": "object",
+      "required": ["route", "verb"],
+      "properties": {
+        "route": { "type": "string" },
+        "ownedByCaller": {
+          "description": "True when the caller, other than the anonymous principal, owns the definition at this route (for a delegated token, the grant's subject) and its current owner made the latest write of its code, of each declaration and of its data-property declarations; false otherwise. Advice for a client, never an authorization: the server consults it for no decision.",
+          "type": "boolean"
+        },
+        "verb": { "$ref": "#/$defs/verb" }
+      },
+      "additionalProperties": false
+    },
+    "discoveryDocument": {
+      "description": "The discovery document served at /.well-known/restact: the service configuration and the verbs the caller may see.",
+      "type": "object",
+      "required": ["service", "verbs"],
+      "properties": {
+        "service": { "$ref": "#/$defs/serviceConfig" },
+        "verbs": { "type": "array", "items": { "$ref": "#/$defs/discoveryVerbEntry" } }
+      },
+      "additionalProperties": false
     },
     "operation": {
       "$comment": "An OpenAPI Operation Object; this schema constrains only the x-restact-verb keyword on it.",

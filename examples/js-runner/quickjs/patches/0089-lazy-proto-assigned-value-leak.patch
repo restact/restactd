@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 22:16:25 +0400
+Subject: [PATCH] Release the assigned value when a lazy prototype property fails to load
+
+Assigning `X.prototype.toString = function () {}` while Object.prototype.toString is still a lazy property
+instantiates it from the prototype-chain branch of JS_SetPropertyInternal2; when that instantiation failed for lack of
+memory the branch returned without freeing the assigned value, which holds its realm, so the realm was never freed.
+The own-property branch already leaves through the fail label; the chain branch now does too. The fork's api-test case
+is not taken. quickjs-ng master (a36054a06) does not have this fix.
+
+Backported from TelegramMessenger/quickjs 397dc5f (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/397dc5f8ed981fa3ba84e331f347ac232b709232
+License: MIT
+---
+ quickjs.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index a3342c10c..b59c2d040 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -11261,7 +11261,7 @@ static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop
+             } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+                 /* Instantiate property and retry (potentially useless) */
+                 if (JS_AutoInitProperty(ctx, p1, prop, pr, prs))
+-                    return -1;
++                    goto fail;
+                 goto retry2;
+             } else if (!(prs->flags & JS_PROP_WRITABLE)) {
+                 goto read_only_prop;

@@ -37,7 +37,7 @@ The URL a client is given is a base URL: a scheme, an authority and, for a serve
 |---|---|
 | `features` | Tokens naming each optional capability the server implements. |
 | `consistency` | The guarantee for object writes: `conditional` (per-object, with `ETag` and `If-Match`) or `atomic-invocation` (a verb's whole write set commits or none of it does). |
-| `objectBinding` | How deploying a verb relates to its object: `implicit`, `auto-create` or `strict`. |
+| `objectBinding` | How deploying a verb relates to its object: `implicit` or `strict`. |
 | `accessorDispatch`, `lifecycleHooks` | Whether accessor verbs and lifecycle hooks are active. |
 | `acceptedSourceLanguages` | The source media types an upload may name, in `?lang=` on `POST /v1/modules`: always `application/wasm`, plus `text/javascript` and `text/x-python` when their runner is loaded. |
 | `defaultCapabilities` | The baseline world and limits for a verb. |

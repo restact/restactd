@@ -4,7 +4,7 @@
 //! configured only the operator (the `RESTACT_ADMIN_RESET` matcher list) may define,
 //! replace, roll back or declare data properties there; anyone else is `403`.
 //! The table below is the single source of truth for every observed answer,
-//! including which gate answers first in the coupled modes on a leading wildcard.
+//! including which gate answers first under `strict` on a leading wildcard.
 //!
 //! Needs the JS runner (skips loudly without it, panics under `RESTACT_REQUIRE_JS=1`).
 
@@ -36,9 +36,8 @@ fn have_runner() -> bool {
     false
 }
 
-const BINDINGS: [(ObjectBinding, &str); 3] = [
+const BINDINGS: [(ObjectBinding, &str); 2] = [
     (ObjectBinding::Implicit, "implicit"),
-    (ObjectBinding::AutoCreate, "auto-create"),
     (ObjectBinding::Strict, "strict"),
 ];
 
@@ -250,22 +249,21 @@ async fn root_scope_is_operator_only_in_every_binding_mode() {
 /// registered. The operator on the same routes gets the `409`, which shows the binding gate
 /// is live there and the `403` is the gate answering first.
 #[tokio::test(flavor = "multi_thread")]
-async fn root_scope_refusal_comes_before_the_coupled_modes_wildcard_conflict() {
+async fn root_scope_refusal_comes_before_the_strict_wildcard_conflict() {
     if !have_runner() {
         return;
     }
-    for (binding, bname) in [(ObjectBinding::AutoCreate, "auto-create"), (ObjectBinding::Strict, "strict")] {
-        let (_, store, _g) = fresh_stores().remove(0);
-        let st = build(store, binding, Auth::On(Some(&["sub:ops"])));
-        for (_, enc) in &ROUTES[1..] {
-            let carol = run(&st, Op::Define, enc, Some(&token("carol"))).await;
-            assert_eq!(carol, (403, "forbidden".to_string()), "{bname} {enc}: non-operator define");
-            let ops = run(&st, Op::Define, enc, Some(&token("ops"))).await;
-            assert_eq!(ops, (409, "object-binding".to_string()), "{bname} {enc}: operator define reaches the binding gate");
-        }
-        let leaked: Vec<String> = st.store.deployments().expect("deployments").into_iter().map(|d| d.route).filter(|r| r.ends_with(":d")).collect();
-        assert!(leaked.is_empty(), "{bname}: a refused or conflicting define registered {leaked:?}");
+    let binding = ObjectBinding::Strict;
+    let (_, store, _g) = fresh_stores().remove(0);
+    let st = build(store, binding, Auth::On(Some(&["sub:ops"])));
+    for (_, enc) in &ROUTES[1..] {
+        let carol = run(&st, Op::Define, enc, Some(&token("carol"))).await;
+        assert_eq!(carol, (403, "forbidden".to_string()), "{enc}: non-operator define");
+        let ops = run(&st, Op::Define, enc, Some(&token("ops"))).await;
+        assert_eq!(ops, (409, "object-binding".to_string()), "{enc}: operator define reaches the binding gate");
     }
+    let leaked: Vec<String> = st.store.deployments().expect("deployments").into_iter().map(|d| d.route).filter(|r| r.ends_with(":d")).collect();
+    assert!(leaked.is_empty(), "a refused or conflicting define registered {leaked:?}");
 }
 
 /// With no operator configured nobody may: the would-be operator's subject is refused like

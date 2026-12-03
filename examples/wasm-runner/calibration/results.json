@@ -14173,5 +14173,246 @@
    }
   }
  },
- "published_unresolved": []
+ "published_unresolved": [],
+ "bulk_ops": {
+  "native": {
+   "fill_512mib": {
+    "ms": 97.609,
+    "fuel_charged": 536869905,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 3,
+    "run_ids": [
+     "b1",
+     "b2",
+     "b3"
+    ],
+    "runs_ms": [
+     178.42,
+     97.552,
+     97.609
+    ],
+    "load1_start": 3.43
+   },
+   "copy_512mib": {
+    "ms": 104.33,
+    "fuel_charged": 536805393,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 3,
+    "run_ids": [
+     "b1",
+     "b2",
+     "b3"
+    ],
+    "runs_ms": [
+     178.667,
+     104.33,
+     102.936
+    ],
+    "load1_start": 3.43
+   },
+   "grow_to_512mib": {
+    "ms": 66.038,
+    "fuel_charged": 8209,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 3,
+    "run_ids": [
+     "b1",
+     "b2",
+     "b3"
+    ],
+    "runs_ms": [
+     143.163,
+     66.038,
+     66.018
+    ],
+    "load1_start": 3.43
+   },
+   "instantiate_512mib": {
+    "ms": 66.289,
+    "fuel_charged": 13,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 3,
+    "run_ids": [
+     "b1",
+     "b2",
+     "b3"
+    ],
+    "runs_ms": [
+     147.866,
+     66.289,
+     65.946
+    ],
+    "load1_start": 3.43
+   }
+  },
+  "node": {
+   "fill_512mib": {
+    "ms": 111.16,
+    "fuel_charged": 536869905,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 3,
+    "run_ids": [
+     "b1",
+     "b2",
+     "b3"
+    ],
+    "runs_ms": [
+     181.538,
+     111.16,
+     108.957
+    ],
+    "load1_start": 3.43
+   },
+   "copy_512mib": {
+    "ms": 119.266,
+    "fuel_charged": 536805393,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 3,
+    "run_ids": [
+     "b1",
+     "b2",
+     "b3"
+    ],
+    "runs_ms": [
+     198.74,
+     117.785,
+     119.266
+    ],
+    "load1_start": 3.43
+   },
+   "grow_to_512mib": {
+    "ms": 76.036,
+    "fuel_charged": 8209,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 3,
+    "run_ids": [
+     "b1",
+     "b2",
+     "b3"
+    ],
+    "runs_ms": [
+     136.911,
+     76.036,
+     75.823
+    ],
+    "load1_start": 3.43
+   },
+   "instantiate_512mib": {
+    "ms": 76.43,
+    "fuel_charged": 13,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 3,
+    "run_ids": [
+     "b1",
+     "b2",
+     "b3"
+    ],
+    "runs_ms": [
+     112.433,
+     76.43,
+     75.901
+    ],
+    "load1_start": 3.43
+   }
+  },
+  "workerd": {
+   "fill_512mib": {
+    "ms": 103.958,
+    "fuel_charged": null,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 2,
+    "run_ids": [
+     "wb1",
+     "wb2"
+    ],
+    "runs_ms": [
+     103.958,
+     104.833
+    ],
+    "load1_start": 3.11
+   },
+   "copy_512mib": {
+    "ms": 110.981,
+    "fuel_charged": null,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 2,
+    "run_ids": [
+     "wb1",
+     "wb2"
+    ],
+    "runs_ms": [
+     110.981,
+     111.022
+    ],
+    "load1_start": 3.11
+   },
+   "grow_to_512mib": {
+    "ms": 69.405,
+    "fuel_charged": null,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 2,
+    "run_ids": [
+     "wb1",
+     "wb2"
+    ],
+    "runs_ms": [
+     69.405,
+     69.416
+    ],
+    "load1_start": 3.11
+   },
+   "instantiate_512mib": {
+    "ms": 69.429,
+    "fuel_charged": null,
+    "pair_sha256": {
+     "compiler": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
+     "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
+    },
+    "runs": 2,
+    "run_ids": [
+     "wb1",
+     "wb2"
+    ],
+    "runs_ms": [
+     69.429,
+     72.62
+    ],
+    "load1_start": 3.11
+   }
+  }
+ },
+ "bulk_ops_missing": []
 }

@@ -165,6 +165,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/DELEG-CLIENT" Delegation "Client actors";
     "AUTHZ/DELEG-CLIENT-SUBJECT" Delegation "Client actors";
     "AUTHZ/DELEG-ELEVATED-DOOR" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-MCP-READONLY" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-MCP-REVOKE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-MCP-WRITE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-ELEVATED-DOOR-POLICY" Delegation "Delegated tokens";
     "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-EVENT-ACTOR-FRAMES" Delegation "Delegated tokens";
@@ -195,6 +198,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/JS-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/JS-OTHER-403" Core "Execution identity";
     "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/MCP-SUBTOKEN-REFUSED" Delegation "Path-scoped sub-tokens";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
     "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
@@ -229,6 +233,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/VND-EXEC" Core "Errors";
     "AUTHZ/VND-EXEC-COMPOSE" Core "Errors";
     "AUTHZ/VND-HIDDEN" Core "Errors";
+    "AUTHZ/WRITE-AUTHORITY-OWNER-403" Objects "Object Binding";
     "COMPOSE/CALLS-COMMA" Core "Verb declaration (deployment profile)";
     "COMPOSE/EDGE-KIND" Core "Composition";
     "COMPOSE/PATTERN-RAO" Core "Composition";
@@ -400,6 +405,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
+    "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
@@ -445,6 +451,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/TYPED-02" Core "Native representation";
     "OPT/TYPED-03" Core "Native representation";
     "OPT/VERB-DESCRIPTION" Core "Verb declaration (deployment profile)";
+    "OPT/VERB-OWNED-01" Core "Ownership marker";
+    "OPT/VERB-OWNED-02" Core "Ownership marker";
+    "OPT/VERB-OWNED-03" Core "Ownership marker";
+    "OPT/VERB-OWNED-04" Core "Ownership marker";
     "OPT/VERB-SCHEMAS-01" Core "Verb declaration (deployment profile)";
     "OPT/VERB-SCHEMAS-02" Core "Verb declaration (deployment profile)";
     "OPT/VND-01" Core "Errors";

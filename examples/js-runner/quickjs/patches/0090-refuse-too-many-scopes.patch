@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:16:04 +0400
+Subject: [PATCH] Refuse more than 65536 scopes in a function
+
+push_scope numbers the scopes of a function without a limit, while every scope operand in the bytecode is 16 bits
+wide, so scope 65536 + k was emitted as scope k and names resolved in an unrelated block: closures read the wrong
+slots and `using` resources went undisposed. A source of 65536 non-empty blocks (`{;}` repeated) reaches it, and a
+verb author's script or an uploaded snippet is parsed by the runner. push_scope now fails with a SyntaxError once a
+function has 65536 scopes; its callers already propagate the failure. The fork's test file is not taken. quickjs-ng
+master (a36054a06) does not have this fix.
+
+Backported from TelegramMessenger/quickjs b163d1c (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/b163d1c120e46da19934202c539baa581e415ecf
+License: MIT
+---
+ quickjs.c |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 61a668b0a..b5e303acf 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -25145,7 +25145,8 @@ static int push_scope(JSParseState *s) {
+     if (s->cur_func) {
+         JSFunctionDef *fd = s->cur_func;
+         int scope = fd->scope_count;
+-        /* XXX: should check for scope overflow */
++        if (scope > 0xffff)
++            return js_parse_error(s, "too many scopes in function (only %d allowed)", 0x10000);
+         if ((fd->scope_count + 1) > fd->scope_size) {
+             int new_size;
+             JSVarScope *new_buf;

@@ -1,5 +1,5 @@
 // Node 22 calibration of the wasm-runner pair, the counterpart of harness/tests/calibrate.rs:
-//   node --expose-gc calibrate.mjs --run run1 [--only validate,hash,fuel,d13]
+//   node --expose-gc calibrate.mjs --run run1 [--only validate,hash,fuel,bulk,d13]
 // Writes ../runs/<run>/node-<item>.json. Needs `npm run transpile` and the harness's
 // `calibrate_export_inputs` test first (see README.md). Memory figures: the core memories'
 // byte length after the call (they never shrink, so that is the instance's peak, and it must equal
@@ -11,6 +11,8 @@ import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { isTrap, trappedRecord } from '../trapped.mjs';
 import { here, load, frame, runScript, parseEnvelope, MODE_RUN, MODE_VALIDATE, MIB } from './lib.mjs';
+import { settled } from './imports/fuel.js';
+import { BULK_FIXTURES, BULK_REPEATS } from '../bulk.mjs';
 
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
 const runId = arg('run', 'scratch');
@@ -25,7 +27,7 @@ const load1 = () => Number(readFileSync('/proc/loadavg', 'utf8').split(' ')[0]);
 const mib = (n) => +(n / MIB).toFixed(3);
 const min = (a) => Math.min(...a);
 const input = (f) => new Uint8Array(readFileSync(join(here, 'inputs', f)));
-const manifest = JSON.parse(readFileSync(join(here, 'inputs', 'manifest.json'), 'utf8'));
+const manifest = () => JSON.parse(readFileSync(join(here, 'inputs', 'manifest.json'), 'utf8'));
 
 const compiler = await load('compiler');
 const runner = await load('runner');
@@ -59,7 +61,7 @@ function timed(comp, f, warm = 3) {
 const items = {
   // VALIDATE at the sizes of the native run, with the shapes' functions.
   validate() {
-    return manifest.filter((m) => m.name.includes(nameFilter) && (withAdversarial || !m.adversarial)).map((m) => {
+    return manifest().filter((m) => m.name.includes(nameFilter) && (withAdversarial || !m.adversarial)).map((m) => {
       const wasm = input(m.file);
       const r = timed(compiler, frame(MODE_VALIDATE, wasm));
       const row = { name: m.name, bytes: m.bytes, functions: m.functions, cold_ms: r.cold_ms, warm_ms: r.warm_ms, times_ms: r.times_ms,
@@ -107,6 +109,30 @@ const items = {
       });
       const [r1, r2] = runs;
       return { verb: f, runs, fuel_per_second_slope: (r2.fuel - r1.fuel) / ((r2.time_ms - r1.time_ms) / 1000), fuel_per_second_large_run: r2.fuel / (r2.time_ms / 1000) };
+    });
+  },
+
+  // One bulk operation per frame, each a stretch of work Wasmtime checks no fuel in: the time of the frame and the fuel
+  // it settled with, so the fuel it was charged.
+  bulk() {
+    return BULK_FIXTURES.filter((b) => b.name.includes(nameFilter)).map((b) => {
+      const v = call(compiler, frame(MODE_VALIDATE, input(b.file)));
+      if (!v.out.ok) throw new Error(`${b.name}: VALIDATE refused the fixture: ${v.out.err}`);
+      const e = parseEnvelope(v.out.ok);
+      const grant = 10_000_000_000n;
+      const fr = frame(MODE_RUN, runScript(e.artifact, { sha256: e.sha256, fuel: grant, memory: BigInt(b.capMiB) * BigInt(MIB) }));
+      const times = [], charged = [];
+      for (let i = 0; i < BULK_REPEATS; i++) {
+        settled.left = null;
+        const r = call(runner, fr);
+        if (!r.out.ok) throw new Error(`${b.name}: the fixture did not return: ${r.out.err}`);
+        if (settled.left == null) throw new Error(`${b.name}: the frame never settled`);
+        times.push(r.wall);
+        charged.push(Number(grant - BigInt(settled.left)));
+      }
+      if (new Set(charged).size !== 1) throw new Error(`${b.name}: the fuel charged differs between identical calls: ${charged}`);
+      console.error(`  bulk ${b.name}: ${min(times).toFixed(1)} ms, ${charged[0]} fuel`);
+      return { name: b.name, time_ms: min(times), times_ms: times, fuel_charged: charged[0] };
     });
   },
 

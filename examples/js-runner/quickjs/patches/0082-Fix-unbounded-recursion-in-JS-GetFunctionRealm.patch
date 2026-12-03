@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:23:42 +0400
+Subject: [PATCH] Fix unbounded recursion in JS_GetFunctionRealm()
+
+JS_GetFunctionRealm recursed through every bound function and proxy of a chain, and `Reflect.construct` with a newTarget, a derived
+class and an Array species each call it, so a chain of 300,000 links ran the native stack out before any script ran again. The
+function follows the chain in a loop now. No script runs in between and a chain cannot contain a cycle, so it needs neither a depth
+limit nor a new error. A revoked proxy still throws its TypeError. The fork's test file is not taken.
+
+Backported from TelegramMessenger/quickjs 5dfe7c8 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/5dfe7c874d6e85aa7616728b1b2fd02b4a0a3e2b
+License: MIT
+---
+ quickjs.c |   13 +++++--------
+ 1 file changed, 5 insertions(+), 8 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 7cb26f57c..445fd2364 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -21805,6 +21805,7 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
+     JSObject *p;
+     JSContext *realm;
+ 
++ again:
+     if (JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)
+         return ctx;
+     p = JS_VALUE_GET_OBJ(func_obj);
+@@ -21830,17 +21831,13 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
+             if (s->is_revoked) {
+                 JS_ThrowTypeErrorRevokedProxy(ctx);
+                 return NULL;
+-            } else {
+-                realm = JS_GetFunctionRealm(ctx, s->target);
+             }
++            func_obj = s->target;
+         }
+-        break;
++        goto again;
+     case JS_CLASS_BOUND_FUNCTION:
+-        {
+-            JSBoundFunction *bf = p->u.bound_function;
+-            realm = JS_GetFunctionRealm(ctx, bf->func_obj);
+-        }
+-        break;
++        func_obj = p->u.bound_function->func_obj;
++        goto again;
+     default:
+         realm = ctx;
+         break;

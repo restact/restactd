@@ -7,9 +7,15 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+#[path = "support/bound_port.rs"]
+mod bound_port;
 
 const VAR: &str = "RESTACT_WORKER_PHASE_TIMING";
 
@@ -17,6 +23,7 @@ struct Host {
     child: Child,
     port: u16,
     dir: tempfile::TempDir,
+    stdout: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Drop for Host {
@@ -30,10 +37,10 @@ impl Host {
     fn log(&self, name: &str) -> String {
         std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
     }
-}
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned()
+    }
 }
 
 fn get(port: u16, path: &str) -> Option<(u16, Vec<u8>)> {
@@ -62,18 +69,17 @@ fn start(timing: Option<&str>) -> Host {
 
 /// [`start`] with extra environment, such as a log format or filter.
 fn start_with(timing: Option<&str>, extra: &[(&str, &str)]) -> Host {
-    let port = free_port();
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", dir.path().join("data"))
         .env("RESTACT_COMPILE_CACHE_DIR", dir.path().join("cc"))
         .env("RESTACT_ISOLATION", "process")
         .env("RESTACT_WORKER_CONFINEMENT", "off")
         .env("RESTACT_DEMO_NATIVE", "1")
-        .stdout(std::fs::File::create(dir.path().join("host.out")).unwrap())
+        .stdout(Stdio::piped())
         .stderr(std::fs::File::create(dir.path().join("host.err")).unwrap());
     if let Some(v) = timing {
         cmd.env(VAR, v);
@@ -81,7 +87,11 @@ fn start_with(timing: Option<&str>, extra: &[(&str, &str)]) -> Host {
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let mut host = Host { child: cmd.spawn().expect("spawn restactd"), port, dir };
+    let mut child = cmd.spawn().expect("spawn restactd");
+    // The port is the one the OS bound, read off the boot line; the drain also keeps stdout for the tests that assert on it.
+    let (stdout, _reader) = bound_port::spawn_reader(child.stdout.take().unwrap());
+    let port = bound_port::wait_for_bound_port_logged(&mut child, &stdout, &dir.path().join("host.err"), Duration::from_secs(60));
+    let mut host = Host { child, port, dir, stdout };
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(st) = host.child.try_wait().unwrap() {
@@ -101,7 +111,7 @@ fn call(host: &Host) -> (Vec<u8>, String, String) {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     // The worker's last lines are written before the parent returns; the parent's `settle` line goes at its return.
     std::thread::sleep(Duration::from_millis(300));
-    (body, host.log("host.err"), host.log("host.out"))
+    (body, host.log("host.err"), host.stdout())
 }
 
 struct Line {
