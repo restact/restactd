@@ -31,7 +31,7 @@ The HTTP client itself is the `restact` library core in `cli/src/`: `HostClient`
 (`cli/src/problem.rs`), whose error an HTTP verb's answer is and the discovery lookup behind it (`cli/src/http_verb.rs`), the route rules, `resolve_route_kind` and `resolve_route_entry` (`cli/src/route.rs`). `cli/src/mcp/` keeps the
 rmcp half, in the same crate.
 
-A grant context (`restact grant create`) holds a rotating grant secret in a per-context store (`cli/src/grant.rs`: a 0600 file under `grants/` next to `config.toml`, locked so only one process exchanges at a time) and trades it for a 15-minute access token on demand. The commands use it; the bridge refuses a grant context (exit 2), since it has no exchange and would send another token to the grant's URL.
+A grant context (`restact grant create`) holds a rotating grant secret in a per-context store (`cli/src/grant.rs`: a 0600 file under `grants/` next to `config.toml`, locked so only one process exchanges at a time; on macOS the secret is in the login Keychain and the TOML record holds only metadata) and trades it for a 15-minute access token on demand. The commands use it; the bridge refuses a grant context (exit 2), since it has no exchange and would send another token to the grant's URL.
 
 The mapping: MCP `tools/list` ← the host's discovery document (`cli/src/host.rs` `discover`,
 `cli/src/discovery.rs`, encoded into tool names by `cli/src/mcp/tools.rs`); the bridge builds the catalog per request from the calling

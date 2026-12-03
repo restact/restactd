@@ -472,9 +472,11 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
         drop_stored_token(&cx.cfg_path, name);
     }
     if let Some(o) = &old {
-        // The replaced grant's secret goes with the context; the grant itself is revoked by id.
-        if let Err(e) = cx.store.forget_secret(&o.grant_id) {
-            eprintln!("restact: {e}");
+        // The replaced grant's secret goes with the context; the grant itself stays live until `grant rm <id>`.
+        if o.grant_id != rec.grant_id {
+            if let Err(e) = cx.store.forget_secret(&o.grant_id) {
+                eprintln!("restact: {e}");
+            }
         }
         eprintln!(
             "restact: the grant {} that context {} held before stays live until {}; `restact grant rm {}` revokes it",
@@ -527,6 +529,10 @@ fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Optio
         };
         if let Err(r) = restored {
             eprintln!("restact: could not restore the previous grant record for context {name}: {r}");
+        }
+        // The caller revokes the new grant, so the secret saved for it is of no use; absent is fine.
+        if let Err(f) = cx.store.forget_secret(&rec.grant_id) {
+            eprintln!("restact: {f}");
         }
         return Err(e);
     }
@@ -655,6 +661,9 @@ fn rm(cli: &Cli, env: &Env, a: &RmArgs) -> Result<(), CliError> {
         None => rt.block_on(revoke(cx.url(), &bearer, &id, allow)),
     };
     let revoked = outcome.map_err(|e| {
+        if matches!(e, restact::grant::GrantError::RevokedKept(_)) {
+            return CliError::from(e);
+        }
         let until = holder
             .as_ref()
             .map(|(_, r)| format!(" (it expires {})", utc(r.expires_at)))

@@ -1,6 +1,6 @@
 //! Grant contexts: a delegated grant held by a client actor, exchanged for short-lived tokens.
 //!
-//! A grant context keeps one rotating secret on disk. Every exchange retires the secret it
+//! A grant context keeps one rotating secret, on disk or in the login Keychain on macOS. Every exchange retires the secret it
 //! presents, so the exchange runs under a per-context file lock, re-reads the secret inside it
 //! and saves the new one before the token is used (ADR-0192, ADR-0109 D8).
 
@@ -141,8 +141,8 @@ pub enum GrantError {
     Plaintext(String),
     Store(String),
     LockTimeout { context: String, path: String },
-    /// This build cannot keep the grant secret on this platform.
-    Unavailable(String),
+    /// The host revoked the grant but its local copy could not be removed.
+    RevokedKept(String),
     Usage(String),
 }
 
@@ -154,10 +154,11 @@ impl GrantError {
             | GrantError::Server { .. }
             | GrantError::SubjectMismatch => exit::FAILED,
             GrantError::Refused { status, .. } => exit::for_http_status(*status),
-            GrantError::Unsupported { .. } | GrantError::Unavailable(_) => exit::UNSUPPORTED,
+            GrantError::Unsupported { .. } => exit::UNSUPPORTED,
             GrantError::Transport(_) => exit::TRANSPORT,
             GrantError::Plaintext(_)
             | GrantError::Store(_)
+            | GrantError::RevokedKept(_)
             | GrantError::LockTimeout { .. }
             | GrantError::Usage(_) => exit::USAGE,
         }
@@ -195,7 +196,7 @@ impl fmt::Display for GrantError {
                 "timed out waiting for the lock on the grant for context {context} ({path}); another restact process is refreshing it"
             ),
             GrantError::Transport(m)
-            | GrantError::Unavailable(m)
+            | GrantError::RevokedKept(m)
             | GrantError::Plaintext(m)
             | GrantError::Store(m)
             | GrantError::Usage(m) => f.write_str(m),
@@ -217,6 +218,10 @@ impl Drop for Lock {
 /// Where a context's grant record lives.
 pub trait SecretStore: Send + Sync {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError>;
+    /// The record without its secret, for callers that never use it, so a Keychain store asks for nothing.
+    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.load(context)
+    }
     /// Durable: temp file, fsync, rename, fsync the directory.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError>;
     /// Takes the context's lock, so it waits for a refresh in flight; the lock file stays.
@@ -375,9 +380,20 @@ impl<V: SecretVault> KeychainStore<V> {
     fn vault_err(what: &str, whose: &str, e: GrantError) -> GrantError {
         GrantError::Store(format!("the Keychain could not {what} the grant secret of {whose}: {e}"))
     }
+
+    /// A failed delete leaves an item only the user can remove, so the message carries the command.
+    fn delete_err(whose: &str, account: &str, e: GrantError) -> GrantError {
+        GrantError::Store(format!(
+            "the Keychain could not delete the grant secret of {whose}: {e}; remove the item with `security delete-generic-password -s restact -a {account}`"
+        ))
+    }
 }
 
 impl<V: SecretVault> SecretStore for KeychainStore<V> {
+    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.files.load(context)
+    }
+
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
         let Some(mut rec) = self.files.load(context)? else {
             return Ok(None);
@@ -453,14 +469,27 @@ impl<V: SecretVault> GrantStore for KeychainStore<V> {
         if let Some(rec) = self.files.load(context)? {
             self.vault
                 .delete(&rec.grant_id)
-                .map_err(|e| Self::vault_err("delete", &format!("context {context}"), e))?;
+                .map_err(|e| Self::delete_err(&format!("context {context}"), &rec.grant_id, e))?;
         }
         self.files.delete_held(context, held)
     }
     fn forget_secret(&self, grant_id: &str) -> Result<(), GrantError> {
         self.vault
             .delete(grant_id)
-            .map_err(|e| Self::vault_err("delete", &format!("grant {grant_id}"), e))
+            .map_err(|e| Self::delete_err(&format!("grant {grant_id}"), grant_id, e))
+    }
+}
+
+/// A Keychain failure, `code` being its OSStatus, as exit 2 with what to do about it; the OS text never holds the secret.
+pub fn keychain_error(code: i32, os_text: &str) -> GrantError {
+    // errSecInteractionNotAllowed, errSecInteractionRequired, errSecAuthFailed, errSecUserCanceled, errSecNoDefaultKeychain.
+    const LOCKED: [i32; 5] = [-25308, -25315, -25293, -128, -25307];
+    if LOCKED.contains(&code) {
+        GrantError::Store(format!(
+            "the login Keychain is locked or unavailable: {os_text}; run `security unlock-keychain`"
+        ))
+    } else {
+        GrantError::Store(format!("the login Keychain refused: {os_text}"))
     }
 }
 
@@ -481,7 +510,7 @@ impl SecretVault for KeychainSecrets {
                 .map(|s| Some(Secret::new(s)))
                 .map_err(|_| GrantError::Store("the Keychain item is not text".into())),
             Err(e) if e.code() == security_framework_sys::base::errSecItemNotFound => Ok(None),
-            Err(e) => Err(GrantError::Store(e.to_string())),
+            Err(e) => Err(keychain_error(e.code(), &e.to_string())),
         }
     }
     fn set(&self, account: &str, secret: &Secret) -> Result<(), GrantError> {
@@ -490,12 +519,12 @@ impl SecretVault for KeychainSecrets {
             account,
             secret.expose().as_bytes(),
         )
-        .map_err(|e| GrantError::Store(e.to_string()))
+        .map_err(|e| keychain_error(e.code(), &e.to_string()))
     }
     fn delete(&self, account: &str) -> Result<(), GrantError> {
         match security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, account) {
             Err(e) if e.code() == security_framework_sys::base::errSecItemNotFound => Ok(()),
-            r => r.map_err(|e| GrantError::Store(e.to_string())),
+            r => r.map_err(|e| keychain_error(e.code(), &e.to_string())),
         }
     }
 }
@@ -526,27 +555,6 @@ pub fn secret_location_warning(kind: StoreKind, location: &str) -> Option<String
         )),
         StoreKind::Keychain => None,
     }
-}
-
-/// `create_and_redeem`, then save the record through `store` under the context's lock. A save
-/// that fails revokes the grant, so none is left that nobody holds.
-pub async fn create_and_store(
-    store: &dyn SecretStore,
-    context: &str,
-    url: &str,
-    bearer: &str,
-    opts: &CreateOpts,
-    allow_plaintext: bool,
-) -> Result<GrantRecord, GrantError> {
-    let rec = create_and_redeem(url, bearer, opts, allow_plaintext).await?;
-    let saved = store
-        .lock(context, Duration::from_secs(LOCK_WAIT_SECS))
-        .and_then(|_held| store.save(context, &rec));
-    if let Err(e) = saved {
-        revoke_reporting(&rec.url, bearer, &rec.grant_id, allow_plaintext).await;
-        return Err(e);
-    }
-    Ok(rec)
 }
 
 /// An in-memory vault for tests; clones share one state.
@@ -717,7 +725,7 @@ impl<S: SecretStore> GrantSession<S> {
     /// A new token whatever is cached: the answer to a 401 on an ordinary call.
     pub async fn refresh(&self) -> Result<Token, GrantError> {
         check_url(&self.url, self.allow_plaintext)?;
-            let _lock = self.acquire().await?;
+        let _lock = self.acquire().await?;
         // The secret is read inside the lock: another process may have rotated it since.
         let mut rec = self.store.load(&self.context)?.ok_or_else(|| {
             GrantError::Store(format!(
@@ -1030,11 +1038,16 @@ pub async fn remove(
     bearer: &str,
     allow_plaintext: bool,
 ) -> Result<Revoked, GrantError> {
-    let rec = store.load(context)?.ok_or_else(|| {
+    let rec = store.load_meta(context)?.ok_or_else(|| {
         GrantError::Usage(format!("no grant is stored for context {context}"))
     })?;
     let r = revoke(&rec.url, bearer, &rec.grant_id, allow_plaintext).await?;
-    store.delete(context)?;
+    store.delete(context).map_err(|e| {
+        GrantError::RevokedKept(format!(
+            "grant {} was revoked on the host; only its local copy for context {context} remains: {e}",
+            rec.grant_id
+        ))
+    })?;
     Ok(r)
 }
 

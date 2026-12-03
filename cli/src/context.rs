@@ -200,6 +200,16 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     if cfg.current_context.as_deref() == Some(name) {
         cfg.current_context = None;
     }
+    // The grant's record and Keychain item go first: if the item cannot be deleted nothing else has changed.
+    // The host's grant is untouched.
+    let store = platform_store(&cfg_path);
+    let held_grant = if is_grant_context(store.files(), name)? {
+        let held = store.files().load(name).ok().flatten();
+        store.delete(name)?;
+        Some(held)
+    } else {
+        None
+    };
     let cred_path = credentials_path(&cfg_path);
     let creds = if cred_path.exists() {
         let mut c: Credentials = load_credentials(&cred_path)?;
@@ -212,11 +222,7 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
         save_credentials(&cred_path, c)?;
     }
     save_config(&cfg_path, &cfg)?;
-    // The grant file goes with the context, but the host's grant is untouched.
-    let store = platform_store(&cfg_path);
-    if is_grant_context(store.files(), name)? {
-        let held = store.files().load(name).ok().flatten();
-        store.delete(name)?;
+    if let Some(held) = held_grant {
         match held {
             Some(r) => eprintln!(
                 "restact: the grant {id} stays live on the host until {until}; `restact grant rm {id}` revokes it",

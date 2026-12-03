@@ -6,7 +6,8 @@
 # delegation on), then drives `restact grant create | get | rm` and checks with `security` that the secret
 # sits in the login Keychain (service restact, account the grant id) and never in grants/AGENT.toml.
 #
-# Needs cargo, curl, python3 and the `security` tool. RESTACT_TEST_PORT (default 9181) is the host's port.
+# Needs cargo, curl and the `security` tool, and an unlocked login Keychain (the cargo test step writes and deletes
+# Keychain items too, one per test under its own grant id; an ssh session usually has none). RESTACT_TEST_PORT (default 9181) is the host's port.
 # RESTACT_MAC_CHECK_NO_BUILD=1 skips the builds and the cargo test run. The Keychain items it makes are
 # removed on exit, also after a failure. Not part of `make ci`.
 #
@@ -17,7 +18,7 @@ set -u
 if [ "$(uname -s)" != Darwin ]; then
   echo "mac-grant-check: this check is macOS-only (it needs the Keychain)"; exit 2
 fi
-for tool in security curl python3 cargo; do
+for tool in security curl cargo; do
   command -v "$tool" >/dev/null 2>&1 || { echo "mac-grant-check: needs $tool on PATH"; exit 2; }
 done
 
@@ -27,7 +28,7 @@ P="${RESTACT_TEST_PORT:-9181}"
 HOSTBIN="${RESTACTD_BIN:-$ROOT/target/debug/restactd}"
 CLI="${RESTACT_BIN:-$ROOT/target/debug/restact}"
 SECRET="mac-grant-check-secret-$$-padding-to-32-bytes"
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/restact-mac-grant.XXXXXX")"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/restact-mac-grant.XXXXXX")" || { echo "mac-grant-check: mktemp failed"; exit 2; }
 CFGDIR="$TMP/cfg"; CFG="$CFGDIR/config.toml"; DATA="$TMP/data"; HLOG="$TMP/host.log"
 mkdir -p "$CFGDIR" "$DATA" "$TMP/xdg"
 PASS=0; FAIL=0; HOST=; GIDS=()
@@ -70,7 +71,8 @@ if lsof -nP -iTCP:"$P" -sTCP:LISTEN >/dev/null 2>&1; then
 fi
 
 say "start restactd on 127.0.0.1:$P (HS256 auth, delegation on)"
-env RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict RESTACT_DATA_DIR="$DATA" \
+# env -i: nothing of the caller's RESTACT_* (a database URL, process isolation) reaches the host.
+env -i PATH="$PATH" HOME="$HOME" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict RESTACT_DATA_DIR="$DATA" \
   RESTACT_BIND="127.0.0.1:$P" "$HOSTBIN" >"$HLOG" 2>&1 &
 HOST=$!
 up=
@@ -81,7 +83,7 @@ for _ in $(seq 1 300); do
 done
 [ -n "$up" ] || { echo "mac-grant-check: restactd did not come up: $(tail -3 "$HLOG")"; exit 1; }
 
-TOKEN="$(RESTACT_JWT_SECRET="$SECRET" "$HOSTBIN" token mint --sub alice --ttl 1h)" || { echo "mac-grant-check: token mint failed"; exit 1; }
+TOKEN="$(env -i PATH="$PATH" HOME="$HOME" RESTACT_JWT_SECRET="$SECRET" "$HOSTBIN" token mint --sub alice --ttl 1h)" || { echo "mac-grant-check: token mint failed"; exit 1; }
 printf '%s\n' "$TOKEN" | env -i PATH="$PATH" HOME="$HOME" RESTACT_CONFIG="$CFG" XDG_CONFIG_HOME="$TMP/xdg" \
   "$CLI" context add real --url "http://127.0.0.1:$P" --token-stdin --use >/dev/null 2>&1 \
   || { echo "mac-grant-check: context add failed"; exit 1; }
