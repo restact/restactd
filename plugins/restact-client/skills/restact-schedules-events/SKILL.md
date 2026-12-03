@@ -50,7 +50,7 @@ scripts/watch-operation.sh <base-url> <Location-as-received> --token "$TOKEN"
 Polls until `done: true`, prints the final `{result}` or `{error}`, exits
 nonzero on error/timeout. **Operations are owner-scoped** — poll with the same
 identity that invoked, or you'll see `404`. For actions you might retry, always
-send an `Idempotency-Key` (same key → same result, no double execution).
+send an `Idempotency-Key` (same key → same result, no double execution after a lost answer; a synchronous run that ended in an error keeps no result, so a repeat runs it again).
 Full semantics + the retry pattern: `references/async-operations.md`.
 
 ## Schedules (periodic server-side work)
