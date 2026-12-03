@@ -7,7 +7,7 @@ mod grant_support;
 
 use grant_support::*;
 use restact::grant::{
-    create_and_store, remove, secret_location_warning, CreateOpts, FileStore, GrantRecord,
+    keychain_error, remove, secret_location_warning, FileStore, GrantRecord,
     GrantSession, KeychainStore, MemoryVault, Secret, SecretStore, StoreKind,
 };
 use restact::testing::bounded;
@@ -28,10 +28,6 @@ fn store(d: &Dir, v: &MemoryVault) -> KeychainStore<MemoryVault> {
 
 fn file_text(d: &Dir) -> String {
     std::fs::read_to_string(d.grant_file(CTX)).unwrap()
-}
-
-fn opts() -> CreateOpts {
-    CreateOpts { label: "my agent".into(), write: false, ttl_secs: None }
 }
 
 /// A session on a Keychain grant: metadata in the file, the secret only in the vault.
@@ -246,46 +242,57 @@ fn a_vault_delete_failure_is_exit_2_naming_the_keychain_and_keeps_the_file() {
     assert!(d.grant_file(CTX).exists(), "the record that names the Keychain item stays");
 }
 
-// ---- create ----------------------------------------------------------------------------------------------
+// ---- remove, the finer points ----------------------------------------------------------------------
 
 #[tokio::test]
-async fn create_puts_the_secret_in_the_vault_and_none_in_the_file() {
+async fn remove_never_reads_the_secret_from_the_vault() {
     let h = grant_host(900).await;
-    let d = Dir::new("kc-create");
+    let d = Dir::new("kc-rm-noread");
     let v = MemoryVault::new();
     let s = store(&d, &v);
-    let r = bounded(create_and_store(&s, CTX, &h.url(), USER_TOKEN, &opts(), false)).await.unwrap();
-    assert_eq!(r.grant_id, GRANT_ID);
-    assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0));
-    let t = file_text(&d);
-    assert!(!t.contains(SECRET0) && t.contains("store = \"keychain\""), "{t}");
+    s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
+    bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap();
+    let reads: Vec<_> = v.ops().into_iter().filter(|o| o.starts_with("get ")).collect();
+    assert!(reads.is_empty(), "removal needs no secret: {reads:?}");
 }
 
 #[tokio::test]
-async fn create_that_cannot_save_the_secret_revokes_the_grant() {
+async fn a_failed_item_delete_after_the_revoke_says_the_grant_is_revoked_and_names_the_command() {
     let h = grant_host(900).await;
-    let d = Dir::new("kc-create-fail");
+    let d = Dir::new("kc-rm-revoked");
     let v = MemoryVault::new();
-    v.fail_set(true);
     let s = store(&d, &v);
-    let e = bounded(create_and_store(&s, CTX, &h.url(), USER_TOKEN, &opts(), false)).await.unwrap_err();
-    assert_eq!(e.exit_code(), 2, "{e}");
-    assert!(e.to_string().contains("Keychain"), "{e}");
-    assert!(!e.to_string().contains(SECRET0));
-    let del = h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}"));
-    assert_eq!(del.len(), 1, "a grant nobody holds must be revoked");
-    assert_eq!(del[0].header("authorization"), Some(format!("Bearer {USER_TOKEN}").as_str()));
-    assert!(!d.grant_file(CTX).exists());
+    s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
+    v.fail_delete(true);
+    let e = bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap_err();
+    let t = e.to_string();
+    assert_eq!(e.exit_code(), 2, "{t}");
+    assert!(t.contains("was revoked"), "{t}");
+    assert!(t.contains(&format!("security delete-generic-password -s restact -a {GRANT_ID}")), "{t}");
+    assert!(!t.contains(SECRET0));
+    assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len(), 1);
 }
 
-#[tokio::test]
-async fn create_on_the_file_store_still_keeps_the_secret_in_the_file() {
-    let h = grant_host(900).await;
-    let d = Dir::new("kc-create-file");
-    let s = FileStore::new(&d.config());
-    bounded(create_and_store(&s, CTX, &h.url(), USER_TOKEN, &opts(), false)).await.unwrap();
-    assert!(file_text(&d).contains(SECRET0));
-    assert!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).is_empty());
+// ---- the OS error text -----------------------------------------------------------------------------
+
+#[test]
+fn a_locked_keychain_is_exit_2_with_the_unlock_command() {
+    for code in [-25308, -25293] {
+        let e = keychain_error(code, "User interaction is not allowed.");
+        let t = e.to_string();
+        assert_eq!(e.exit_code(), 2, "{t}");
+        assert!(t.contains("locked or unavailable") && t.contains("security unlock-keychain"), "{t}");
+        assert!(t.contains("User interaction is not allowed."), "{t}");
+    }
+}
+
+#[test]
+fn any_other_keychain_failure_is_a_refusal_naming_the_os_text() {
+    let e = keychain_error(-50, "One or more parameters passed to a function were not valid.");
+    let t = e.to_string();
+    assert_eq!(e.exit_code(), 2, "{t}");
+    assert!(t.starts_with("the login Keychain refused: "), "{t}");
+    assert!(!t.contains("unlock-keychain"), "{t}");
 }
 
 // ---- the warning ------------------------------------------------------------------------------------------
