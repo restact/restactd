@@ -48,7 +48,7 @@ fn save_keeps_the_secret_in_the_vault_and_out_of_the_toml_file() {
     let d = Dir::new("kc-save");
     let v = MemoryVault::new();
     store(&d, &v).save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap();
-    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0));
+    assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0));
     let t = file_text(&d);
     assert!(!t.contains(SECRET0), "{t}");
     assert!(!t.contains("secret"), "no secret key at all: {t}");
@@ -64,7 +64,7 @@ fn a_record_saved_as_a_file_grant_is_written_as_keychain_with_no_secret() {
     r.store = StoreKind::File;
     store(&d, &v).save(CTX, &r).unwrap();
     assert!(!file_text(&d).contains(SECRET0));
-    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0));
+    assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0));
 }
 
 #[test]
@@ -126,7 +126,7 @@ async fn an_exchange_presents_the_vault_secret_and_stores_the_rotated_one_there(
     let f = form(&h.exchange_requests()[0].body);
     let sent = f.iter().find(|(k, _)| k == "actor_token").map(|(_, v)| v.as_str());
     assert_eq!(sent, Some(SECRET0));
-    assert_eq!(v.peek(CTX).as_deref(), Some("grant-secret-1-do-not-leak"));
+    assert_eq!(v.peek(GRANT_ID).as_deref(), Some("grant-secret-1-do-not-leak"));
     bounded(s.refresh()).await.unwrap();
     let f = form(&h.exchange_requests()[1].body);
     let sent = f.iter().find(|(k, _)| k == "actor_token").map(|(_, v)| v.as_str());
@@ -149,7 +149,7 @@ async fn a_rotated_secret_the_vault_cannot_save_means_no_token_and_exit_2_naming
     assert!(e.to_string().contains("Keychain"), "{e}");
     assert!(!e.to_string().contains("access-token") && !e.to_string().contains("grant-secret-1"), "{e}");
     // The exchange was spent; the vault still holds the old secret and the next call finds that out.
-    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0));
+    assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0));
 }
 
 #[tokio::test]
@@ -206,7 +206,7 @@ async fn remove_revokes_then_deletes_the_vault_secret_and_the_file() {
     s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
     bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap();
     assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len(), 1);
-    assert_eq!(v.peek(CTX), None, "the Keychain item is deleted");
+    assert_eq!(v.peek(GRANT_ID), None, "the Keychain item is deleted");
     assert!(!d.grant_file(CTX).exists());
 }
 
@@ -219,7 +219,7 @@ async fn remove_keeps_the_secret_when_the_host_refuses_the_revoke() {
     let s = store(&d, &v);
     s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
     bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap_err();
-    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0), "the user can retry");
+    assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0), "the user can retry");
     assert!(d.grant_file(CTX).exists());
 }
 
@@ -256,7 +256,7 @@ async fn create_puts_the_secret_in_the_vault_and_none_in_the_file() {
     let s = store(&d, &v);
     let r = bounded(create_and_store(&s, CTX, &h.url(), USER_TOKEN, &opts(), false)).await.unwrap();
     assert_eq!(r.grant_id, GRANT_ID);
-    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0));
+    assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0));
     let t = file_text(&d);
     assert!(!t.contains(SECRET0) && t.contains("store = \"keychain\""), "{t}");
 }

@@ -14,8 +14,8 @@ use restact::config::{
     ConfigFile, ContextEntry, Credentials, FileMeta, Target,
 };
 use restact::grant::{
-    check_platform, create_and_redeem, remove, revoke, revoke_reporting, CreateOpts, FileStore, GrantRecord, Revoked, SecretStore,
-    LOCK_WAIT_SECS,
+    create_and_redeem, platform_store, remove, revoke, revoke_reporting, secret_location_warning, CreateOpts,
+    FileStore, GrantRecord, GrantStore as _, PlatformStore, Revoked, SecretStore as _, LOCK_WAIT_SECS,
 };
 use restact::output::{json_text, sanitize_line};
 use serde_json::{json, Map, Value};
@@ -296,7 +296,7 @@ struct UserCtx {
     target: Target,
     /// The URL a context made from this target stores.
     stored_url: String,
-    store: FileStore,
+    store: PlatformStore,
 }
 
 impl UserCtx {
@@ -306,10 +306,10 @@ impl UserCtx {
             CliError::usage("cannot find a config location: set RESTACT_CONFIG, XDG_CONFIG_HOME or HOME")
         })?;
         let (cfg, meta) = load_config_with_mode(&cfg_path)?;
-        let store = FileStore::new(&cfg_path);
+        let store = platform_store(&cfg_path);
         let target = resolve_target(&env.inputs(), &cfg)?;
         if let Some(c) = &target.context {
-            if is_grant_context(&store, c)? {
+            if is_grant_context(store.files(), c)? {
                 return Err(CliError::usage(format!(
                     "context {} is a grant context; grant commands run with your own credential, so select your own context with --context",
                     sanitize_line(c)
@@ -382,8 +382,10 @@ impl UserCtx {
 
     /// A local grant context for a name or a grant id: (grant id, the context holding it).
     fn find(&self, arg: &str) -> Result<(String, Option<(String, GrantRecord)>), CliError> {
-        if self.store.path(arg).is_ok() {
-            if let Some(rec) = self.store.load(arg)? {
+        // Metadata only: finding a grant never reads its secret, so a locked Keychain does not block it.
+        let files = self.store.files();
+        if files.path(arg).is_ok() {
+            if let Some(rec) = files.load(arg)? {
                 if origin_of(&rec.url) != origin_of(&self.target.url) {
                     return Err(CliError::usage(format!(
                         "the grant for context {} lives on a different server than the one selected; select a context for that server with --context",
@@ -399,7 +401,7 @@ impl UserCtx {
                 sanitize_line(arg)
             )));
         }
-        let holder = local_grants(&self.store)
+        let holder = local_grants(files)
             .into_iter()
             .find(|(_, r)| r.grant_id == arg && origin_of(&r.url) == origin_of(&self.target.url));
         Ok((arg.to_string(), holder))
@@ -432,8 +434,7 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     let name = a.name.as_str();
     let cx = UserCtx::resolve(env)?;
     // An invalid name is refused before anything is read or sent.
-    let path = cx.store.path(name)?;
-    check_platform()?;
+    let path = cx.store.files().path(name)?;
     let label = a.label.clone().unwrap_or_else(|| name.to_string());
     if label.chars().count() > LABEL_MAX_CHARS {
         return Err(CliError::usage(format!("--label is at most {LABEL_MAX_CHARS} characters")));
@@ -444,7 +445,7 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
             sanitize_line(name)
         )));
     }
-    let exists = cx.cfg.contexts.contains_key(name) || is_grant_context(&cx.store, name)?;
+    let exists = cx.cfg.contexts.contains_key(name) || is_grant_context(cx.store.files(), name)?;
     if exists && !a.force {
         return Err(CliError::usage(format!(
             "context {} already exists; pass --force to replace it (a grant it holds stays live until it ends or you run `restact grant rm`)",
@@ -471,6 +472,10 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
         drop_stored_token(&cx.cfg_path, name);
     }
     if let Some(o) = &old {
+        // The replaced grant's secret goes with the context; the grant itself is revoked by id.
+        if let Err(e) = cx.store.forget_secret(&o.grant_id) {
+            eprintln!("restact: {e}");
+        }
         eprintln!(
             "restact: the grant {} that context {} held before stays live until {}; `restact grant rm {}` revokes it",
             sanitize_line(&o.grant_id),
@@ -479,11 +484,9 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
             sanitize_line(&o.grant_id)
         );
     }
-    eprintln!(
-        "restact: the grant secret is stored in {}. Programs that run as you, an agent's shell included, may be able to read it and act with this grant until it ends; keep the agent from reading {}.",
-        path.display(),
-        cx.store.dir().display()
-    );
+    if let Some(w) = secret_location_warning(cx.store.kind(), &path.display().to_string()) {
+        eprintln!("{w}");
+    }
     if own_tokens {
         eprintln!(
             "restact: {} holds your own token, which an agent that can read it can use in place of this grant; next time pass --token-stdin and keep the token in a password manager.",
@@ -506,7 +509,7 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
 /// network calls, and that grant is returned.
 fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Option<GrantRecord>, CliError> {
     let lock = cx.store.lock(name, Duration::from_secs(LOCK_WAIT_SECS))?;
-    let old = cx.store.load(name).ok().flatten();
+    let old = cx.store.files().load(name).ok().flatten();
     let written = (|| -> Result<(), CliError> {
         cx.store.save(name, rec)?;
         let mut cfg = restact::config::load_config(&cx.cfg_path)?;
@@ -520,7 +523,7 @@ fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Optio
     if let Err(e) = written {
         let restored = match &old {
             Some(o) => cx.store.save(name, o),
-            None => cx.store.delete_held(name, &lock),
+            None => cx.store.delete_locked(name, &lock),
         };
         if let Err(r) = restored {
             eprintln!("restact: could not restore the previous grant record for context {name}: {r}");
@@ -559,7 +562,7 @@ fn ls(cli: &Cli, env: &Env) -> Result<(), CliError> {
     let bearer = cx.bearer(env, false)?;
     let client = cx.client(cli, bearer)?;
     let rt = crate::runtime()?;
-    let held = local_grants(&cx.store);
+    let held = local_grants(cx.store.files());
     let mut views = Vec::new();
     let mut token: Option<String> = None;
     for _ in 0..MAX_PAGES {
@@ -745,12 +748,14 @@ fn set(cli: &Cli, env: &Env, a: &SetArgs) -> Result<(), CliError> {
         .ok_or_else(|| CliError::transport("the grant reply was not understood"))?;
     if let Some(ctx) = &ctx_name {
         // The secret rotates under this lock, so the copy is changed inside it.
+        // The record file alone: a Keychain secret is neither read nor rewritten.
         let _lock = cx.store.lock(ctx, Duration::from_secs(LOCK_WAIT_SECS))?;
-        if let Some(mut rec) = cx.store.load(ctx)? {
+        let files = cx.store.files();
+        if let Some(mut rec) = files.load(ctx)? {
             rec.read_only = view.read_only;
             rec.expires_at = view.expires_at;
             rec.label = view.label.clone();
-            cx.store.save(ctx, &rec)?;
+            files.save(ctx, &rec)?;
         }
     }
     if cli.json {

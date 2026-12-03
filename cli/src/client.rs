@@ -124,7 +124,7 @@ pub struct Client {
     base: String,
     bearer: Option<String>,
     /// A grant context's token source; it replaces `bearer` and renews it once on a 401.
-    grant: Option<restact::grant::GrantSession<restact::grant::FileStore>>,
+    grant: Option<restact::grant::GrantSession<restact::grant::PlatformStore>>,
     max_bytes: u64,
     verbose: bool,
 }
@@ -177,7 +177,7 @@ impl Client {
     /// Send the grant's exchanged token instead of a stored one.
     pub fn with_grant(
         mut self,
-        grant: restact::grant::GrantSession<restact::grant::FileStore>,
+        grant: restact::grant::GrantSession<restact::grant::PlatformStore>,
     ) -> Client {
         self.grant = Some(grant);
         self

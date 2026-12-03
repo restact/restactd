@@ -4,7 +4,7 @@
 use crate::client::CliError;
 use crate::grantcmd::{is_grant_context, local_record, utc, GrantView};
 use crate::Env;
-use restact::grant::{FileStore, SecretStore as _};
+use restact::grant::{platform_store, GrantStore as _, SecretStore as _};
 use restact::config::{
     credentials_path, load_config, load_credentials, origin_of, parse_server_url, save_config,
     save_credentials, ConfigFile, ContextEntry, Credentials,
@@ -213,9 +213,9 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     }
     save_config(&cfg_path, &cfg)?;
     // The grant file goes with the context, but the host's grant is untouched.
-    let store = FileStore::new(&cfg_path);
-    if is_grant_context(&store, name)? {
-        let held = store.load(name).ok().flatten();
+    let store = platform_store(&cfg_path);
+    if is_grant_context(store.files(), name)? {
+        let held = store.files().load(name).ok().flatten();
         store.delete(name)?;
         match held {
             Some(r) => eprintln!(
