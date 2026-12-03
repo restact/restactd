@@ -103,7 +103,7 @@ toml = { version = "1", optional = true }
 # `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP request's
 # extensions, which is how `bearer::bearer_override` sees the caller's own `Authorization` header
 # per request with no extra middleware.
-rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
+rmcp = { version = "=3.12.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
 # Hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when `RESTACT_MCP_LISTEN` is set
 # (transport.rs). `default-features = false`: just `http1` and `tokio` to nest a tower service
 # behind a TCP listener; all request handling stays inside rmcp.
