@@ -58,6 +58,8 @@ fn spawn(d: &Dir, args: &[&str], env: &[(&str, &str)]) -> Bridge {
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &d.0)
         .env("RESTACT_CONFIG", d.config())
+        // A Mac test run never reaches the login Keychain.
+        .env("RESTACT_TEST_GRANT_STORE", "file")
         .envs(env.iter().copied())
         .args(args)
         .arg("mcp")
