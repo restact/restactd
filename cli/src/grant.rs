@@ -392,6 +392,9 @@ impl<V: SecretVault> KeychainStore<V> {
 
     /// A failed delete leaves an item only the user can remove, so the message carries the command.
     fn delete_err(whose: &str, account: &str, e: GrantError) -> GrantError {
+        if !valid_grant_id(account) {
+            return GrantError::Store(format!("the Keychain could not delete the grant secret of {whose}: {e}"));
+        }
         GrantError::Store(format!(
             "the Keychain could not delete the grant secret of {whose}: {e}; remove the item with `security delete-generic-password -s restact -a {account}`"
         ))
@@ -561,16 +564,80 @@ impl SecretVault for KeychainSecrets {
 }
 
 /// The store this platform keeps grant secrets in: the Keychain on macOS, a file elsewhere (ADR-0192).
-#[cfg(target_os = "macos")]
-pub type PlatformStore = KeychainStore<KeychainSecrets>;
 #[cfg(not(target_os = "macos"))]
 pub type PlatformStore = FileStore;
 
+/// The store this platform keeps grant secrets in: the Keychain on macOS, a file elsewhere (ADR-0192).
+/// A build with the `testing` feature can also hold the file store, see [`platform_store`].
+#[cfg(target_os = "macos")]
+pub enum PlatformStore {
+    Keychain(KeychainStore<KeychainSecrets>),
+    #[cfg(feature = "testing")]
+    File(FileStore),
+}
+
+#[cfg(target_os = "macos")]
+impl PlatformStore {
+    fn inner(&self) -> &dyn GrantStore {
+        match self {
+            PlatformStore::Keychain(s) => s,
+            #[cfg(feature = "testing")]
+            PlatformStore::File(s) => s,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SecretStore for PlatformStore {
+    fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.inner().load(context)
+    }
+    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.inner().load_meta(context)
+    }
+    fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
+        self.inner().save(context, record)
+    }
+    fn delete(&self, context: &str) -> Result<(), GrantError> {
+        self.inner().delete(context)
+    }
+    fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError> {
+        self.inner().lock(context, wait)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl GrantStore for PlatformStore {
+    fn kind(&self) -> StoreKind {
+        self.inner().kind()
+    }
+    fn files(&self) -> &FileStore {
+        self.inner().files()
+    }
+    fn delete_locked(&self, context: &str, held: &Lock) -> Result<(), GrantError> {
+        self.inner().delete_locked(context, held)
+    }
+    fn forget_secret(&self, grant_id: &str) -> Result<(), GrantError> {
+        self.inner().forget_secret(grant_id)
+    }
+    fn save_noting(&self, context: &str, record: &GrantRecord, reached: &mut bool) -> Result<(), GrantError> {
+        self.inner().save_noting(context, record, reached)
+    }
+}
+
 /// The [`PlatformStore`] beside the config file at `config`.
+///
+/// A build with the `testing` feature (the crate's own tests, never a release build) takes
+/// `RESTACT_TEST_GRANT_STORE=file` to use the file store on macOS too, so a test process never
+/// reaches the login Keychain, where an unsigned binary raises an access dialog per item.
 pub fn platform_store(config: &Path) -> PlatformStore {
     #[cfg(target_os = "macos")]
     {
-        KeychainStore::new(config, KeychainSecrets)
+        #[cfg(feature = "testing")]
+        if std::env::var_os("RESTACT_TEST_GRANT_STORE").is_some_and(|v| v == "file") {
+            return PlatformStore::File(FileStore::new(config));
+        }
+        PlatformStore::Keychain(KeychainStore::new(config, KeychainSecrets))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -945,6 +1012,12 @@ pub async fn create_and_redeem(
     let g: Value = serde_json::from_slice(&a.body).map_err(|_| unreadable())?;
     let text = |k: &str| g.get(k).and_then(Value::as_str).map(str::to_string);
     let id = text("id");
+    // The id reaches the record and copy-paste lines; one a route cannot carry also cannot be revoked by.
+    if id.as_deref().is_some_and(|i| !valid_grant_id(i)) {
+        return Err(GrantError::Transport(
+            "the host returned an unusable grant id, so a grant it made cannot be revoked from here".into(),
+        ));
+    }
     let (Some(subject), Some(code), Some(expires_at), Some(id)) = (
         text("subject"),
         text("code"),
@@ -984,9 +1057,13 @@ pub async fn create_and_redeem(
 /// the id and the command that ends it go to stderr.
 pub async fn revoke_reporting(url: &str, bearer: &str, grant_id: &str, allow_plaintext: bool) {
     if let Err(e) = revoke(url, bearer, grant_id, allow_plaintext).await {
-        let id = crate::output::sanitize_line(grant_id);
+        // No id outside the route alphabet is printed, so the line is never a command to paste.
+        if !valid_grant_id(grant_id) {
+            eprintln!("restact: a grant with an unusable id could not be revoked ({e}) and stays live until it ends");
+            return;
+        }
         eprintln!(
-            "restact: grant {id} could not be revoked ({e}) and stays live until it ends; revoke it with `restact grant rm {id}`"
+            "restact: grant {grant_id} could not be revoked ({e}) and stays live until it ends; revoke it with `restact grant rm -- {grant_id}`"
         );
     }
 }
@@ -1018,6 +1095,9 @@ async fn redeem(
         v.get("actor").and_then(|a| field(a, "id")),
         field(&v, "grant_secret"),
     ) {
+        (Some(id), Some(_), Some(_)) if !valid_grant_id(&id) => {
+            Err(GrantError::Transport("the redeem reply carried an unusable grant id".into()))
+        }
         (Some(id), Some(actor), Some(secret)) => Ok((id, actor, Secret::new(secret))),
         _ => Err(GrantError::Transport("the redeem reply was not understood".into())),
     }

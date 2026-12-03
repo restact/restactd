@@ -81,8 +81,10 @@ pub struct St {
     pub create_omit: Option<String>,
     /// Runs when a redeem arrives, the way another process's write would.
     pub redeem_hook: Option<Box<dyn Fn() + Send>>,
-    /// The id the host hands out; [`GRANT_ID`] unless the host is made with [`grant_host_unique`].
+    /// The id the host hands out, [`GRANT_ID`] to start with.
     pub grant_id: String,
+    /// A different `grant_id` for the redeem reply only.
+    pub redeem_grant_id: Option<String>,
 }
 
 pub struct GrantHost {
@@ -151,31 +153,6 @@ pub fn discovery(features: &[String]) -> Value {
     d
 }
 
-/// A host whose grant id is its own, for tests that reach the real Keychain on macOS (one item per
-/// grant id): dropping it deletes that item, on failure too.
-pub async fn grant_host_unique(expires_in: u64) -> GrantHost {
-    let h = grant_host(expires_in).await;
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    h.with(|s| s.grant_id = format!("g-test-{}-{n}", std::process::id()));
-    h
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for GrantHost {
-    fn drop(&mut self) {
-        // Never panic in a drop: a poisoned lock while unwinding would abort the test binary.
-        let id = self.st.lock().unwrap_or_else(|p| p.into_inner()).grant_id.clone();
-        if id == GRANT_ID {
-            return;
-        }
-        let _ = std::process::Command::new("security")
-            .args(["delete-generic-password", "-s", "restact", "-a", &id])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-}
-
 /// A host with delegation on. `expires_in` is what each exchange reports.
 pub async fn grant_host(expires_in: u64) -> GrantHost {
     let st = Arc::new(Mutex::new(St {
@@ -196,6 +173,7 @@ pub async fn grant_host(expires_in: u64) -> GrantHost {
         create_omit: None,
         redeem_hook: None,
         grant_id: GRANT_ID.to_string(),
+        redeem_grant_id: None,
     }));
     let s = st.clone();
     let host = mock_router(move |req| handle(&s, req)).await;
@@ -250,7 +228,7 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             }
             json_reply(
                 200,
-                &json!({"grant_id": s.grant_id, "grant_secret": s.secret,
+                &json!({"grant_id": s.redeem_grant_id.clone().unwrap_or_else(|| s.grant_id.clone()), "grant_secret": s.secret,
                         "actor": {"kind": "client", "id": ACTOR, "label": "x"}}),
             )
         }

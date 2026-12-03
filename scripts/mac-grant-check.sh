@@ -6,8 +6,12 @@
 # delegation on), then drives `restact grant create | get | rm` and checks with `security` that the secret
 # sits in the login Keychain (service restact, account the grant id) and never in grants/AGENT.toml.
 #
-# Needs cargo, curl and the `security` tool, and an unlocked login Keychain (the cargo test step writes and deletes
-# Keychain items too, one per test under its own grant id; an ssh session usually has none). RESTACT_TEST_PORT (default 9181) is the host's port.
+# Needs cargo, curl and the `security` tool, and an unlocked login Keychain (an ssh session usually has none).
+# Only the live leg touches the Keychain: `cargo test -p restact` keeps grant secrets in files (the test
+# builds honour RESTACT_TEST_GRANT_STORE=file) and needs no Keychain access. The live leg's binary is
+# unsigned, so macOS may ask to allow it for each item; answer "Always Allow". The script says so and waits
+# for Enter unless RESTACT_MAC_CHECK_YES=1 is set or stdin is not a terminal.
+# RESTACT_TEST_PORT (default 9181) is the host's port.
 # RESTACT_MAC_CHECK_NO_BUILD=1 skips the builds and the cargo test run. The Keychain items it makes are
 # removed on exit, also after a failure. Not part of `make ci`.
 #
@@ -57,6 +61,16 @@ rc_is() {
 }
 gid_of() { sed -n 's/^grant_id = "\(.*\)"/\1/p' "$CFGDIR/grants/$1.toml" 2>/dev/null; }
 in_keychain() { security find-generic-password -s restact -a "$1" >/dev/null 2>&1; }
+
+cat <<'NOTICE'
+Note: the live leg stores grant secrets in your login Keychain. macOS may show a Keychain access
+dialog for the unsigned restact binary, once per item. Allow each one ("Always Allow"); a denied
+dialog fails the leg. Items are removed when the script exits.
+NOTICE
+if [ "${RESTACT_MAC_CHECK_YES:-}" != 1 ] && [ -t 0 ]; then
+  printf 'Press Enter to continue, Ctrl-C to stop: '
+  read -r _ || true
+fi
 
 if [ "${RESTACT_MAC_CHECK_NO_BUILD:-}" != 1 ]; then
   say "build restactd and restact"

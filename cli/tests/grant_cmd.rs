@@ -27,6 +27,7 @@ fn restact(d: &Dir, env: &[(&str, &str)], stdin: Option<&str>, args: &[&str]) ->
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &d.0)
         .env("RESTACT_CONFIG", d.config())
+        .env("RESTACT_TEST_GRANT_STORE", "file")
         .envs(env.iter().copied())
         .args(args)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -88,7 +89,7 @@ fn grants_requests(h: &GrantHost) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_stores_the_secret_privately_and_adds_an_ordinary_context() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("create");
     user_setup(&d, &h.url(), true);
@@ -96,11 +97,7 @@ async fn create_stores_the_secret_privately_and_adds_an_ordinary_context() {
     assert_eq!(o.code, 0, "{}", o.all());
     let text = std::fs::read_to_string(d.grant_file("agent")).unwrap();
     assert!(text.contains(id.as_str()) && text.contains(ACTOR), "{text}");
-    // On macOS the secret is in the login Keychain, not the file.
-    #[cfg(not(target_os = "macos"))]
     assert!(text.contains(SECRET0), "{text}");
-    #[cfg(target_os = "macos")]
-    assert!(!text.contains(SECRET0), "{text}");
     let fm = std::fs::metadata(d.grant_file("agent")).unwrap().permissions().mode() & 0o777;
     let dm = std::fs::metadata(d.grants()).unwrap().permissions().mode() & 0o777;
     assert_eq!((fm, dm), (0o600, 0o700));
@@ -116,7 +113,7 @@ async fn create_stores_the_secret_privately_and_adds_an_ordinary_context() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_reports_the_grant_and_warns_that_the_agents_tools_may_read_the_file() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("report");
     user_setup(&d, &h.url(), true);
@@ -125,11 +122,7 @@ async fn create_reports_the_grant_and_warns_that_the_agents_tools_may_read_the_f
     for want in [id.as_str(), ACTOR, "read-only"] {
         assert!(o.out.contains(want), "stdout lacks {want}: {}", o.out);
     }
-    // The warning is for the file store; the Keychain store prints none.
-    #[cfg(not(target_os = "macos"))]
     assert!(o.err.contains("may be able to read"), "the storage warning goes to stderr: {}", o.err);
-    #[cfg(target_os = "macos")]
-    assert!(!o.err.contains("may be able to read"), "{}", o.err);
     for leak in [SECRET0, USER_TOKEN] {
         assert!(!o.all().contains(leak), "output shows a secret: {}", o.all());
     }
@@ -142,7 +135,7 @@ async fn create_reports_the_grant_and_warns_that_the_agents_tools_may_read_the_f
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_refuses_an_existing_agent_without_force_and_changes_nothing() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("force");
     both(&d, &h);
     let before = std::fs::read_to_string(d.grant_file("agent")).unwrap();
@@ -158,7 +151,7 @@ async fn create_refuses_an_existing_agent_without_force_and_changes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_with_token_stdin_uses_that_token_and_stores_nothing_of_it() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("stdin");
     user_setup(&d, &h.url(), false);
     let o = restact(
@@ -174,7 +167,7 @@ async fn create_with_token_stdin_uses_that_token_and_stores_nothing_of_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_on_a_host_without_client_actors_is_exit_3_and_leaves_no_context() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     h.with(|s| s.features = vec![]);
     let d = Dir::new("off");
     user_setup(&d, &h.url(), true);
@@ -188,7 +181,7 @@ async fn create_on_a_host_without_client_actors_is_exit_3_and_leaves_no_context(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_redeem_revokes_the_grant_and_leaves_no_local_state() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     h.with(|s| s.redeem_status = 500);
     let d = Dir::new("redeemfail");
@@ -202,7 +195,7 @@ async fn a_failed_redeem_revokes_the_grant_and_leaves_no_local_state() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_on_a_host_without_delegated_tokens_is_exit_3_before_any_grant_request() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     h.with(|s| s.features = vec!["delegated-client-actors".into()]);
     let d = Dir::new("notokens");
     user_setup(&d, &h.url(), true);
@@ -216,7 +209,7 @@ async fn create_on_a_host_without_delegated_tokens_is_exit_3_before_any_grant_re
 #[tokio::test(flavor = "multi_thread")]
 async fn a_create_reply_missing_a_field_revokes_the_grant_and_leaves_no_local_state() {
     for field in ["code", "subject", "expires_at"] {
-        let h = grant_host_unique(900).await;
+        let h = grant_host(900).await;
         let id = h.id();
         h.with(|s| s.create_omit = Some(field.to_string()));
         let d = Dir::new("omit");
@@ -231,7 +224,7 @@ async fn a_create_reply_missing_a_field_revokes_the_grant_and_leaves_no_local_st
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revoke_that_fails_after_a_failed_create_names_the_grant_and_the_command() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     h.with(|s| {
         s.redeem_status = 500;
@@ -242,16 +235,73 @@ async fn a_revoke_that_fails_after_a_failed_create_names_the_grant_and_the_comma
     let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
     assert_ne!(o.code, 0, "{}", o.all());
     assert!(
-        o.err.contains(&format!("restact grant rm {id}")),
+        o.err.contains(&format!("restact grant rm -- {id}")),
         "the grant is live and the user needs the command to end it: {}",
         o.err
     );
 }
 
+const HOSTILE_ID: &str = "g;touch-pwned";
+
+// A grant id outside the route alphabet reaches a copy-paste line and a record the parser refuses, so it
+// is refused where the reply is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_reply_with_an_unusable_grant_id_writes_nothing_and_never_prints_the_id() {
+    let h = grant_host(900).await;
+    h.with(|s| s.grant_id = HOSTILE_ID.into());
+    let d = Dir::new("badcreateid");
+    user_setup(&d, &h.url(), true);
+    let before = std::fs::read_to_string(d.config()).unwrap();
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
+    assert_eq!(o.code, 5, "{}", o.all());
+    assert!(o.err.contains("unusable grant id"), "{}", o.err);
+    assert!(!o.all().contains("touch-pwned") && !o.all().contains("grant rm"), "{}", o.all());
+    assert!(h.to("POST", "/v1/tokens/grants/redeem").is_empty(), "a grant with no usable id is not redeemed");
+    assert!(!d.grant_file("agent").exists());
+    assert_eq!(std::fs::read_to_string(d.config()).unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redeem_reply_with_an_unusable_grant_id_revokes_by_the_create_id_and_writes_nothing() {
+    for delete_status in [204u16, 500] {
+        let h = grant_host(900).await;
+        let id = h.id();
+        h.with(|s| {
+            s.redeem_grant_id = Some(HOSTILE_ID.into());
+            s.delete_status = delete_status;
+        });
+        let d = Dir::new("badredeemid");
+        user_setup(&d, &h.url(), true);
+        let before = std::fs::read_to_string(d.config()).unwrap();
+        let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
+        assert_eq!(o.code, 5, "{delete_status}: {}", o.all());
+        assert!(o.err.contains("unusable grant id"), "{}", o.err);
+        assert!(!o.all().contains("touch-pwned"), "{}", o.all());
+        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "{delete_status}");
+        assert!(!d.grant_file("agent").exists(), "{delete_status}");
+        assert_eq!(std::fs::read_to_string(d.config()).unwrap(), before, "{delete_status}");
+    }
+}
+
+// A valid id can start with '-', so the hints and the parser use `--`.
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_rm_takes_an_id_that_starts_with_a_dash_after_a_double_dash() {
+    let h = grant_host(900).await;
+    h.with(|s| s.grant_id = "-dash-1".into());
+    let d = Dir::new("dashid");
+    user_setup(&d, &h.url(), true);
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "--yes", "--", "-dash-1"]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(h.to("DELETE", "/v1/tokens/grants/-dash-1").len(), 1);
+    assert!(!d.grant_file("agent").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_save_revokes_the_grant_and_a_failed_revoke_is_reported() {
     for delete_status in [204u16, 500] {
-        let h = grant_host_unique(900).await;
+        let h = grant_host(900).await;
         let id = h.id();
         h.with(|s| s.delete_status = delete_status);
         let d = Dir::new("savefail");
@@ -264,17 +314,16 @@ async fn a_failed_save_revokes_the_grant_and_a_failed_revoke_is_reported() {
         assert_ne!(o.code, 0, "{delete_status}: {}", o.all());
         assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "{delete_status}");
         if delete_status != 204 {
-            assert!(o.err.contains(&format!("restact grant rm {id}")), "{}", o.err);
+            assert!(o.err.contains(&format!("restact grant rm -- {id}")), "{}", o.err);
         }
     }
 }
 
-// Asserts the file store's record. On macOS the restore writes the secret to the Keychain; nothing
-// automated drives save_new_context there (grant_keychain.rs covers the store, not this command path).
-#[cfg(not(target_os = "macos"))]
+// Asserts the file store's record. On macOS save_new_context writes the secret to the Keychain, which no
+// cargo test touches; the live leg of scripts/mac-grant-check.sh is what drives it there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_force_restores_the_record_as_it_is_then_not_as_it_was_read_first() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("stale");
     both(&d, &h);
     let rotated = record_toml_for(&h.url(), "secret-rotated-by-another-process", &h.id());
@@ -295,10 +344,9 @@ async fn a_failed_force_restores_the_record_as_it_is_then_not_as_it_was_read_fir
 }
 
 // A failed config write after the record was saved revokes the new grant and puts the old record back.
-#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_config_write_on_force_revokes_the_new_grant_and_restores_the_old_record() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("cfgfail");
     both(&d, &h);
@@ -328,7 +376,7 @@ async fn a_failed_config_write_on_force_revokes_the_new_grant_and_restores_the_o
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_refuses_a_context_name_that_is_not_a_valid_name() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("badname");
     user_setup(&d, &h.url(), true);
     let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "../evil"]);
@@ -341,7 +389,7 @@ async fn create_refuses_a_context_name_that_is_not_a_valid_name() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_grant_command_on_a_grant_context_is_exit_2_before_any_request() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("selfmanage");
     both(&d, &h);
     for args in [
@@ -361,7 +409,7 @@ async fn every_grant_command_on_a_grant_context_is_exit_2_before_any_request() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restact_token_on_a_grant_context_is_refused_and_nothing_is_sent() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("envtoken");
     both(&d, &h);
     let o = restact(&d, &[("RESTACT_TOKEN", "full-authority-token")], None, &["--context", "agent", "get", "x"]);
@@ -378,7 +426,7 @@ async fn restact_token_on_a_grant_context_is_refused_and_nothing_is_sent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_on_a_grant_context_exchanges_and_sends_the_access_token() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("use");
     both(&d, &h);
     let o = restact(&d, &[], None, &["--context", "agent", "get", "x"]);
@@ -389,12 +437,9 @@ async fn a_command_on_a_grant_context_exchanges_and_sends_the_access_token() {
     let gets = h.to("GET", "/v1/x");
     assert_eq!(gets.len(), 1);
     assert_eq!(gets[0].header("authorization"), Some("Bearer access-token-1-do-not-leak"));
-    // The rotated secret is saved before the token is used: in the file, or on macOS in the Keychain.
+    // The rotated secret is saved before the token is used.
     let saved = std::fs::read_to_string(d.grant_file("agent")).unwrap();
-    #[cfg(not(target_os = "macos"))]
     assert!(saved.contains("grant-secret-1-do-not-leak"), "{saved}");
-    #[cfg(target_os = "macos")]
-    assert!(saved.contains("store = \"keychain\"") && !saved.contains("grant-secret"), "{saved}");
     assert!(!o.all().contains("access-token") && !o.all().contains("grant-secret"));
     assert_eq!(h.errors(), Vec::<String>::new());
     for r in h.requests() {
@@ -404,7 +449,7 @@ async fn a_command_on_a_grant_context_exchanges_and_sends_the_access_token() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_401_on_an_ordinary_call_triggers_one_new_exchange_and_one_retry() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     h.with(|s| s.data_script.push_back(401));
     let d = Dir::new("reexchange");
     both(&d, &h);
@@ -418,7 +463,7 @@ async fn a_401_on_an_ordinary_call_triggers_one_new_exchange_and_one_retry() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_401_is_final_and_there_is_no_third_exchange() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     h.with(|s| s.data_script.extend([401, 401, 401]));
     let d = Dir::new("twice");
     both(&d, &h);
@@ -430,7 +475,7 @@ async fn a_second_401_is_final_and_there_is_no_third_exchange() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ended_grant_fails_locally_with_the_recreate_hint() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     h.with(|s| s.revoked = true);
     let d = Dir::new("endedcmd");
     both(&d, &h);
@@ -447,7 +492,7 @@ async fn an_ended_grant_fails_locally_with_the_recreate_hint() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_commands_on_one_grant_context_leave_the_grant_live() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("parallel");
     both(&d, &h);
     let bin = env!("CARGO_BIN_EXE_restact");
@@ -458,6 +503,7 @@ async fn parallel_commands_on_one_grant_context_leave_the_grant_live() {
                 .env_clear()
                 .env("HOME", &home)
                 .env("RESTACT_CONFIG", &cfg)
+                .env("RESTACT_TEST_GRANT_STORE", "file")
                 .args(["--context", "agent", "get", "x"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -477,7 +523,7 @@ async fn parallel_commands_on_one_grant_context_leave_the_grant_live() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_bridge_on_a_grant_context_is_exit_2_and_sends_nothing() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("bridge");
     both(&d, &h);
     let env = [("RESTACT_TOKEN", "full-authority-token"), ("RESTACT_MCP_BEARER", "full-authority-bearer")];
@@ -497,37 +543,18 @@ async fn the_bridge_on_a_grant_context_is_exit_2_and_sends_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_bridge_on_the_users_own_context_is_not_refused_for_a_grant_beside_it() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("bridgeown");
     both(&d, &h);
     let o = restact(&d, &[], None, &["--context", "main", "mcp"]);
     assert!(!o.err.contains("grant context"), "{}", o.err);
 }
 
-// ---- macOS keeps the secret in the login Keychain ------------------------------------------------------------------
-// Run by hand on a Mac with an unlocked login keychain; CI has no macOS test job.
-
-#[cfg(target_os = "macos")]
-#[tokio::test(flavor = "multi_thread")]
-async fn on_macos_create_works_keeps_no_secret_in_the_file_and_prints_no_file_warning() {
-    let h = grant_host_unique(900).await;
-    let d = Dir::new("macos-create");
-    user_setup(&d, &h.url(), true);
-    let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
-    assert_eq!(o.code, 0, "{}", o.all());
-    assert!(!o.err.contains("may be able to read"), "{}", o.err);
-    let t = std::fs::read_to_string(d.grant_file("agent")).unwrap();
-    assert!(t.contains("store = \"keychain\"") && !t.contains(SECRET0) && !t.contains("secret"), "{t}");
-    let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "agent", "--yes"]);
-    assert_eq!(o.code, 0, "{}", o.all());
-    assert!(!d.grant_file("agent").exists());
-}
-
 // ---- context show and rm ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn context_show_names_the_grant_and_never_the_secret() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("show");
     both(&d, &h);
@@ -544,7 +571,7 @@ async fn context_show_names_the_grant_and_never_the_secret() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn context_rm_is_local_forgets_the_secret_and_says_the_grant_stays_live() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("ctxrm");
     both(&d, &h);
     let o = restact(&d, &[], None, &["context", "rm", "agent"]);
@@ -557,7 +584,7 @@ async fn context_rm_is_local_forgets_the_secret_and_says_the_grant_stays_live() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn context_rm_changes_nothing_when_the_grant_record_cannot_be_removed() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("ctxrmro");
     both(&d, &h);
     let files = [d.config(), d.0.join("credentials.toml"), d.grant_file("agent")];
@@ -572,7 +599,7 @@ async fn context_rm_changes_nothing_when_the_grant_record_cannot_be_removed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn context_rm_with_an_unreadable_credentials_file_changes_nothing() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("ctxrmcred");
     both(&d, &h);
     let creds = d.0.join("credentials.toml");
@@ -590,7 +617,7 @@ async fn context_rm_with_an_unreadable_credentials_file_changes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn context_rm_says_the_grant_stays_live_even_when_a_later_write_fails() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("ctxrmlate");
     both(&d, &h);
@@ -600,14 +627,14 @@ async fn context_rm_says_the_grant_stays_live_even_when_a_later_write_fails() {
     drop(guard);
     assert_ne!(o.code, 0, "{}", o.all());
     assert!(!d.grant_file("agent").exists(), "the record was deleted before the failure");
-    assert!(o.err.contains("stays live") && o.err.contains(&format!("restact grant rm {id}")), "{}", o.err);
+    assert!(o.err.contains("stays live") && o.err.contains(&format!("restact grant rm -- {id}")), "{}", o.err);
 }
 
 // ---- grant rm, set, ls -----------------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grant_rm_revokes_then_forgets_the_context() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("grm");
     both(&d, &h);
@@ -622,7 +649,7 @@ async fn grant_rm_revokes_then_forgets_the_context() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grant_rm_keeps_the_local_state_when_the_revoke_fails() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     h.with(|s| s.delete_status = 500);
     let d = Dir::new("grmfail");
@@ -637,7 +664,7 @@ async fn grant_rm_keeps_the_local_state_when_the_revoke_fails() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grant_rm_without_yes_off_a_terminal_revokes_nothing() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("grmyes");
     both(&d, &h);
@@ -650,7 +677,7 @@ async fn grant_rm_without_yes_off_a_terminal_revokes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grant_set_patches_the_grant_and_updates_the_local_copy() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("set");
     both(&d, &h);
@@ -675,7 +702,7 @@ async fn grant_set_patches_the_grant_and_updates_the_local_copy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grant_set_refuses_read_only_with_write() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("setboth");
     both(&d, &h);
     let o = restact(&d, &[], None, &["--context", "main", "grant", "set", "agent", "--read-only", "--write"]);
@@ -686,7 +713,7 @@ async fn grant_set_refuses_read_only_with_write() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grant_ls_lists_grants_and_the_local_context_holding_each() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let id = h.id();
     let d = Dir::new("ls");
     both(&d, &h);
@@ -714,7 +741,7 @@ fn a_record_with_a_grant_id_a_route_cannot_carry_does_not_parse_and_never_shows_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_record_is_exit_2_for_the_commands_that_read_it_and_its_id_is_never_printed() {
-    let h = grant_host_unique(900).await;
+    let h = grant_host(900).await;
     let d = Dir::new("badid");
     user_setup(&d, &h.url(), true);
     let mut cfg = std::fs::read_to_string(d.config()).unwrap();

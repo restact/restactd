@@ -232,12 +232,12 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
 fn say_grant_stays_live(held: Option<&restact::grant::GrantRecord>) {
     match held {
         Some(r) => eprintln!(
-            "restact: the grant {id} stays live on the host until {until}; `restact grant rm {id}` revokes it",
+            "restact: the grant {id} stays live on the host until {until}; `restact grant rm -- {id}` revokes it",
             id = sanitize_line(&r.grant_id),
             until = utc(r.expires_at)
         ),
         None => eprintln!(
-            "restact: the grant this context held stays live on the host until it ends; find it with `restact grant ls` and revoke it with `restact grant rm GRANT_ID`"
+            "restact: the grant this context held stays live on the host until it ends; find it with `restact grant ls` and revoke it with `restact grant rm -- GRANT_ID`"
         ),
     }
 }

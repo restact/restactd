@@ -479,7 +479,7 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
             }
         }
         eprintln!(
-            "restact: the grant {} that context {} held before stays live until {}; `restact grant rm {}` revokes it",
+            "restact: the grant {} that context {} held before stays live until {}; `restact grant rm -- {}` revokes it",
             sanitize_line(&o.grant_id),
             sanitize_line(name),
             utc(o.expires_at),
