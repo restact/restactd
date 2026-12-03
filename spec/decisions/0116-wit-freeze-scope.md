@@ -83,7 +83,8 @@ against the new. The set covers:
 
 After such a change, a stored component verb must be rebuilt and redeployed if it imports a
 declaration the change touched; one that imports none of them keeps linking. A stored script verb
-keeps the runner blob it was deployed with (`deploy_source_bound` in `host/src/wasm_exec/deploy.rs`),
+keeps the runner blob it was deployed with (`deploy_source_bound` in `host/src/wasm_exec/deploy.rs`
+keeps it across a policy-only rewrite, and `verb_pre` in `host/src/wasm_exec.rs` links it at invoke time),
 and both script runners are built against the superset world
 `plugin-object-compose-event-llm-http-handler`, so in practice every stored
 script verb must be redeployed to pick up the rebuilt runner. D4 says what happens to one that is

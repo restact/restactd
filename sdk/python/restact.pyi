@@ -145,7 +145,7 @@ class Obj:
     ) -> QueryPage:
         """Read one page of the objects under a path prefix that the caller can read.
 
-        `predicate` is `{"key": name, "value": text}`. Pass the previous page's `cursor` (or a dict with `order_value` and `path`) to continue."""
+        `predicate` is `{"key": name, "value": text}`. Pass the previous page's `cursor` (or a dict holding both of its members exactly as received) to continue."""
         ...
 
     def shape(self, /) -> ObjShape:

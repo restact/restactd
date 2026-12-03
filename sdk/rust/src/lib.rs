@@ -413,7 +413,7 @@ pub mod object {
     pub fn shape() -> ObjectShape {
         raw::shape()
     }
-    /// The shape of ANOTHER object by path.
+    /// The shape of ANOTHER object by path, with the same 10,000-child bound as [`shape`].
     pub fn shape_at(path: &str) -> ObjectShape {
         raw::shape_at(path)
     }
