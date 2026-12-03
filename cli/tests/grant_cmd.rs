@@ -431,31 +431,23 @@ async fn the_bridge_on_the_users_own_context_is_not_refused_for_a_grant_beside_i
     assert!(!o.err.contains("grant context"), "{}", o.err);
 }
 
-// ---- macOS keeps no grant until the Keychain store exists ---------------------------------------------------------
+// ---- macOS keeps the secret in the login Keychain ------------------------------------------------------------------
+// Run by hand on a Mac with an unlocked login keychain; CI has no macOS test job.
 
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
-async fn on_macos_create_refuses_with_exit_3_before_any_request() {
+async fn on_macos_create_works_keeps_no_secret_in_the_file_and_prints_no_file_warning() {
     let h = grant_host(900).await;
     let d = Dir::new("macos-create");
     user_setup(&d, &h.url(), true);
     let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
-    assert_eq!(o.code, 3, "{}", o.all());
-    assert!(o.err.contains("Keychain"), "{}", o.err);
-    assert!(h.requests().is_empty(), "{:?}", h.requests());
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(!o.err.contains("may be able to read"), "{}", o.err);
+    let t = std::fs::read_to_string(d.grant_file("agent")).unwrap();
+    assert!(t.contains("store = \"keychain\"") && !t.contains(SECRET0) && !t.contains("secret"), "{t}");
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "rm", "agent", "--yes"]);
+    assert_eq!(o.code, 0, "{}", o.all());
     assert!(!d.grant_file("agent").exists());
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test(flavor = "multi_thread")]
-async fn on_macos_a_grant_file_is_not_used() {
-    let h = grant_host(900).await;
-    let d = Dir::new("macos-use");
-    both(&d, &h.url());
-    let o = restact(&d, &[], None, &["--context", "agent", "get", "x"]);
-    assert_eq!(o.code, 3, "{}", o.all());
-    assert!(o.err.contains("Keychain"), "{}", o.err);
-    assert!(h.requests().is_empty(), "{:?}", h.requests());
 }
 
 // ---- context show and rm ---------------------------------------------------------------------------------------------

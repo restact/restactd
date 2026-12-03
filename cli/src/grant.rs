@@ -362,6 +362,141 @@ impl SecretStore for FileStore {
     }
 }
 
+// ---- the Keychain seam ----------------------------------------------------------------------
+
+/// Where the secret of a Keychain-stored grant lives, by context name. The macOS Keychain
+/// implements it; tests drive the same store logic through `MemoryVault`.
+pub trait SecretVault: Send + Sync {
+    fn get(&self, context: &str) -> Result<Option<Secret>, GrantError>;
+    fn set(&self, context: &str, secret: &Secret) -> Result<(), GrantError>;
+    /// Deleting a secret that is not there is fine.
+    fn delete(&self, context: &str) -> Result<(), GrantError>;
+}
+
+/// The record store for `store = "keychain"`: the non-secret record in `grants/AGENT.toml`, the
+/// secret in the vault.
+pub struct KeychainStore<V: SecretVault> {
+    files: FileStore,
+    vault: V,
+}
+
+impl<V: SecretVault> KeychainStore<V> {
+    /// `config` is the path of `config.toml`, as for [`FileStore::new`].
+    pub fn new(config: &Path, vault: V) -> KeychainStore<V> {
+        KeychainStore { files: FileStore::new(config), vault }
+    }
+}
+
+impl<V: SecretVault> SecretStore for KeychainStore<V> {
+    fn load(&self, _context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        let _ = (&self.files, &self.vault);
+        todo!("keychain store")
+    }
+    fn save(&self, _context: &str, _record: &GrantRecord) -> Result<(), GrantError> {
+        todo!("keychain store")
+    }
+    fn delete(&self, _context: &str) -> Result<(), GrantError> {
+        todo!("keychain store")
+    }
+    fn lock(&self, _context: &str, _wait: Duration) -> Result<Lock, GrantError> {
+        todo!("keychain store")
+    }
+}
+
+/// The stderr warning for a grant secret kept at `location`; none when the store is bound to the program.
+pub fn secret_location_warning(_kind: StoreKind, _location: &str) -> Option<String> {
+    todo!("secret location warning")
+}
+
+/// `create_and_redeem`, then save the record through `store` under the context's lock. A save
+/// that fails revokes the grant, so none is left that nobody holds.
+pub async fn create_and_store(
+    _store: &dyn SecretStore,
+    _context: &str,
+    _url: &str,
+    _bearer: &str,
+    _opts: &CreateOpts,
+    _allow_plaintext: bool,
+) -> Result<GrantRecord, GrantError> {
+    todo!("create and store")
+}
+
+/// An in-memory vault for tests; clones share one state.
+#[cfg(feature = "testing")]
+#[derive(Clone, Default)]
+pub struct MemoryVault(std::sync::Arc<Mutex<MemoryVaultState>>);
+
+#[cfg(feature = "testing")]
+#[derive(Default)]
+struct MemoryVaultState {
+    secrets: std::collections::HashMap<String, String>,
+    fail_get: bool,
+    fail_set: bool,
+    fail_delete: bool,
+    ops: Vec<String>,
+}
+
+#[cfg(feature = "testing")]
+#[allow(clippy::unwrap_used)]
+impl MemoryVault {
+    pub fn new() -> MemoryVault {
+        MemoryVault::default()
+    }
+    fn state(&self) -> std::sync::MutexGuard<'_, MemoryVaultState> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// What the vault holds for `context`, without going through the trait.
+    pub fn peek(&self, context: &str) -> Option<String> {
+        self.state().secrets.get(context).cloned()
+    }
+    pub fn put(&self, context: &str, secret: &str) {
+        self.state().secrets.insert(context.to_string(), secret.to_string());
+    }
+    pub fn fail_get(&self, on: bool) {
+        self.state().fail_get = on;
+    }
+    pub fn fail_set(&self, on: bool) {
+        self.state().fail_set = on;
+    }
+    pub fn fail_delete(&self, on: bool) {
+        self.state().fail_delete = on;
+    }
+    /// Every trait call so far, as `get CTX`, `set CTX` or `delete CTX`.
+    pub fn ops(&self) -> Vec<String> {
+        self.state().ops.clone()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl SecretVault for MemoryVault {
+    fn get(&self, context: &str) -> Result<Option<Secret>, GrantError> {
+        let mut s = self.state();
+        s.ops.push(format!("get {context}"));
+        if s.fail_get {
+            return Err(GrantError::Store("simulated vault failure".into()));
+        }
+        Ok(s.secrets.get(context).map(Secret::new))
+    }
+    fn set(&self, context: &str, secret: &Secret) -> Result<(), GrantError> {
+        let mut s = self.state();
+        s.ops.push(format!("set {context}"));
+        if s.fail_set {
+            return Err(GrantError::Store("simulated vault failure".into()));
+        }
+        s.secrets.insert(context.to_string(), secret.expose().to_string());
+        Ok(())
+    }
+    fn delete(&self, context: &str) -> Result<(), GrantError> {
+        let mut s = self.state();
+        s.ops.push(format!("delete {context}"));
+        if s.fail_delete {
+            return Err(GrantError::Store("simulated vault failure".into()));
+        }
+        s.secrets.remove(context);
+        Ok(())
+    }
+}
+
 /// A token for one request run.
 #[derive(Clone, Debug)]
 pub struct Token {

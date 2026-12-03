@@ -1,0 +1,298 @@
+//! The Keychain-backed grant store, driven through an in-memory vault: the secret stays out of the
+//! TOML file, rotation saves it before the token is used, removal and a failed create clean up
+//! both halves, and every vault failure is exit 2 naming the Keychain.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod grant_support;
+
+use grant_support::*;
+use restact::grant::{
+    create_and_store, remove, secret_location_warning, CreateOpts, FileStore, GrantRecord,
+    GrantSession, KeychainStore, MemoryVault, Secret, SecretStore, StoreKind,
+};
+use restact::testing::bounded;
+use std::time::Duration;
+
+const CTX: &str = "agent";
+
+fn rec(url: &str, secret: Option<&str>) -> GrantRecord {
+    let mut r = GrantRecord::parse(&record_toml(url, "x")).unwrap();
+    r.store = StoreKind::Keychain;
+    r.secret = secret.map(Secret::new);
+    r
+}
+
+fn store(d: &Dir, v: &MemoryVault) -> KeychainStore<MemoryVault> {
+    KeychainStore::new(&d.config(), v.clone())
+}
+
+fn file_text(d: &Dir) -> String {
+    std::fs::read_to_string(d.grant_file(CTX)).unwrap()
+}
+
+fn opts() -> CreateOpts {
+    CreateOpts { label: "my agent".into(), write: false, ttl_secs: None }
+}
+
+/// A session on a Keychain grant: metadata in the file, the secret only in the vault.
+fn session(d: &Dir, v: &MemoryVault, url: &str) -> GrantSession<KeychainStore<MemoryVault>> {
+    let s = store(d, v);
+    s.save(CTX, &rec(url, Some(SECRET0))).unwrap();
+    GrantSession::new(s, CTX, url, false)
+}
+
+// ---- the secret stays out of the file --------------------------------------------------------------
+
+#[test]
+fn save_keeps_the_secret_in_the_vault_and_out_of_the_toml_file() {
+    let d = Dir::new("kc-save");
+    let v = MemoryVault::new();
+    store(&d, &v).save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap();
+    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0));
+    let t = file_text(&d);
+    assert!(!t.contains(SECRET0), "{t}");
+    assert!(!t.contains("secret"), "no secret key at all: {t}");
+    assert!(t.contains("store = \"keychain\""), "{t}");
+    assert!(t.contains(GRANT_ID) && t.contains(ACTOR), "the metadata stays in the file: {t}");
+}
+
+#[test]
+fn a_record_saved_as_a_file_grant_is_written_as_keychain_with_no_secret() {
+    let d = Dir::new("kc-force");
+    let v = MemoryVault::new();
+    let mut r = rec("http://127.0.0.1:1", Some(SECRET0));
+    r.store = StoreKind::File;
+    store(&d, &v).save(CTX, &r).unwrap();
+    assert!(!file_text(&d).contains(SECRET0));
+    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0));
+}
+
+#[test]
+fn load_joins_the_file_and_the_vault() {
+    let d = Dir::new("kc-load");
+    let v = MemoryVault::new();
+    let s = store(&d, &v);
+    s.save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap();
+    let r = s.load(CTX).unwrap().unwrap();
+    assert_eq!(r.secret.as_ref().map(Secret::expose), Some(SECRET0));
+    assert_eq!(r.store, StoreKind::Keychain);
+    assert_eq!(s.load("other").unwrap(), None);
+}
+
+#[test]
+fn a_vault_failure_on_save_is_exit_2_and_names_the_keychain_and_writes_no_file() {
+    let d = Dir::new("kc-saveerr");
+    let v = MemoryVault::new();
+    v.fail_set(true);
+    let e = store(&d, &v).save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("Keychain"), "{e}");
+    assert!(!e.to_string().contains(SECRET0));
+    assert!(!d.grant_file(CTX).exists(), "no half-saved record");
+}
+
+#[test]
+fn a_vault_failure_on_load_is_exit_2_and_names_the_keychain() {
+    let d = Dir::new("kc-loaderr");
+    let v = MemoryVault::new();
+    let s = store(&d, &v);
+    s.save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap();
+    v.fail_get(true);
+    let e = s.load(CTX).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("Keychain"), "{e}");
+}
+
+#[test]
+fn the_lock_is_still_the_per_context_file_lock() {
+    let d = Dir::new("kc-lock");
+    let v = MemoryVault::new();
+    let s = store(&d, &v);
+    let _held = s.lock(CTX, Duration::ZERO).unwrap();
+    let e = s.lock(CTX, Duration::from_millis(100)).err().expect("second lock waits then fails");
+    assert_eq!(e.exit_code(), 2);
+    assert!(d.grants().join("agent.lock").exists());
+}
+
+// ---- rotation --------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_exchange_presents_the_vault_secret_and_stores_the_rotated_one_there() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-rotate");
+    let v = MemoryVault::new();
+    let s = session(&d, &v, &h.url());
+    bounded(s.token()).await.unwrap();
+    let f = form(&h.exchange_requests()[0].body);
+    let sent = f.iter().find(|(k, _)| k == "actor_token").map(|(_, v)| v.as_str());
+    assert_eq!(sent, Some(SECRET0));
+    assert_eq!(v.peek(CTX).as_deref(), Some("grant-secret-1-do-not-leak"));
+    bounded(s.refresh()).await.unwrap();
+    let f = form(&h.exchange_requests()[1].body);
+    let sent = f.iter().find(|(k, _)| k == "actor_token").map(|(_, v)| v.as_str());
+    assert_eq!(sent, Some("grant-secret-1-do-not-leak"), "the second exchange reads the rotated secret");
+    for secret in [SECRET0, "grant-secret-1-do-not-leak", "grant-secret-2-do-not-leak"] {
+        assert!(!file_text(&d).contains(secret), "no secret in the file");
+    }
+    assert_eq!(h.errors(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_rotated_secret_the_vault_cannot_save_means_no_token_and_exit_2_naming_the_keychain() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-rotate-fail");
+    let v = MemoryVault::new();
+    let s = session(&d, &v, &h.url());
+    v.fail_set(true);
+    let e = bounded(s.token()).await.unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("Keychain"), "{e}");
+    assert!(!e.to_string().contains("access-token") && !e.to_string().contains("grant-secret-1"), "{e}");
+    // The exchange was spent; the vault still holds the old secret and the next call finds that out.
+    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0));
+}
+
+#[tokio::test]
+async fn a_locked_keychain_is_exit_2_naming_the_keychain_before_any_request() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-locked");
+    let v = MemoryVault::new();
+    let s = session(&d, &v, &h.url());
+    v.fail_get(true);
+    let e = bounded(s.token()).await.unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("Keychain"), "{e}");
+    assert!(h.requests().is_empty(), "{:?}", h.requests());
+}
+
+#[tokio::test]
+async fn a_record_with_no_secret_in_the_keychain_is_exit_2_naming_it_and_sends_nothing() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-missing");
+    let v = MemoryVault::new();
+    // Metadata present, the vault entry gone (deleted by hand, or a new login keychain).
+    FileStore::new(&d.config()).save(CTX, &rec(&h.url(), None)).unwrap();
+    let s = GrantSession::new(store(&d, &v), CTX, &h.url(), false);
+    let e = bounded(s.token()).await.unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    let m = e.to_string();
+    assert!(m.contains("Keychain") && m.contains("grant create agent"), "{m}");
+    assert!(!m.contains("grant file"), "must not blame a file the secret is not in: {m}");
+    assert!(h.requests().is_empty(), "{:?}", h.requests());
+}
+
+#[tokio::test]
+async fn an_ended_record_is_ended_even_with_no_secret_in_the_keychain() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-ended");
+    let v = MemoryVault::new();
+    let mut r = rec(&h.url(), None);
+    r.ended = true;
+    FileStore::new(&d.config()).save(CTX, &r).unwrap();
+    let s = GrantSession::new(store(&d, &v), CTX, &h.url(), false);
+    let e = bounded(s.token()).await.unwrap_err();
+    assert_eq!(e.exit_code(), 4, "{e}");
+    assert!(h.requests().is_empty());
+}
+
+// ---- remove ----------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn remove_revokes_then_deletes_the_vault_secret_and_the_file() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-rm");
+    let v = MemoryVault::new();
+    let s = store(&d, &v);
+    s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
+    bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap();
+    assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len(), 1);
+    assert_eq!(v.peek(CTX), None, "the Keychain item is deleted");
+    assert!(!d.grant_file(CTX).exists());
+}
+
+#[tokio::test]
+async fn remove_keeps_the_secret_when_the_host_refuses_the_revoke() {
+    let h = grant_host(900).await;
+    h.with(|s| s.delete_status = 500);
+    let d = Dir::new("kc-rm-keep");
+    let v = MemoryVault::new();
+    let s = store(&d, &v);
+    s.save(CTX, &rec(&h.url(), Some(SECRET0))).unwrap();
+    bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap_err();
+    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0), "the user can retry");
+    assert!(d.grant_file(CTX).exists());
+}
+
+#[tokio::test]
+async fn remove_works_on_a_grant_whose_keychain_item_is_gone() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-rm-damaged");
+    let v = MemoryVault::new();
+    FileStore::new(&d.config()).save(CTX, &rec(&h.url(), None)).unwrap();
+    bounded(remove(&store(&d, &v), CTX, USER_TOKEN, false)).await.unwrap();
+    assert!(!d.grant_file(CTX).exists());
+}
+
+#[test]
+fn a_vault_delete_failure_is_exit_2_naming_the_keychain_and_keeps_the_file() {
+    let d = Dir::new("kc-rm-err");
+    let v = MemoryVault::new();
+    let s = store(&d, &v);
+    s.save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap();
+    v.fail_delete(true);
+    let e = s.delete(CTX).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("Keychain"), "{e}");
+    assert!(d.grant_file(CTX).exists(), "the record that names the Keychain item stays");
+}
+
+// ---- create ----------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn create_puts_the_secret_in_the_vault_and_none_in_the_file() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-create");
+    let v = MemoryVault::new();
+    let s = store(&d, &v);
+    let r = bounded(create_and_store(&s, CTX, &h.url(), USER_TOKEN, &opts(), false)).await.unwrap();
+    assert_eq!(r.grant_id, GRANT_ID);
+    assert_eq!(v.peek(CTX).as_deref(), Some(SECRET0));
+    let t = file_text(&d);
+    assert!(!t.contains(SECRET0) && t.contains("store = \"keychain\""), "{t}");
+}
+
+#[tokio::test]
+async fn create_that_cannot_save_the_secret_revokes_the_grant() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-create-fail");
+    let v = MemoryVault::new();
+    v.fail_set(true);
+    let s = store(&d, &v);
+    let e = bounded(create_and_store(&s, CTX, &h.url(), USER_TOKEN, &opts(), false)).await.unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("Keychain"), "{e}");
+    assert!(!e.to_string().contains(SECRET0));
+    let del = h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}"));
+    assert_eq!(del.len(), 1, "a grant nobody holds must be revoked");
+    assert_eq!(del[0].header("authorization"), Some(format!("Bearer {USER_TOKEN}").as_str()));
+    assert!(!d.grant_file(CTX).exists());
+}
+
+#[tokio::test]
+async fn create_on_the_file_store_still_keeps_the_secret_in_the_file() {
+    let h = grant_host(900).await;
+    let d = Dir::new("kc-create-file");
+    let s = FileStore::new(&d.config());
+    bounded(create_and_store(&s, CTX, &h.url(), USER_TOKEN, &opts(), false)).await.unwrap();
+    assert!(file_text(&d).contains(SECRET0));
+    assert!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).is_empty());
+}
+
+// ---- the warning ------------------------------------------------------------------------------------------
+
+#[test]
+fn the_readable_by_the_agent_warning_is_for_the_file_store_only() {
+    let w = secret_location_warning(StoreKind::File, "/home/u/.config/restact/grants/agent.toml").unwrap();
+    assert!(w.contains("may be able to read") && w.contains("/home/u/.config/restact/grants/agent.toml"), "{w}");
+    assert_eq!(secret_location_warning(StoreKind::Keychain, "/home/u/.config/restact/grants"), None);
+}
