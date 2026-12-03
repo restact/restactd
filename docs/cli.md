@@ -18,8 +18,12 @@ The examples below use a host on the default address, `http://127.0.0.1:8080`.
 | `restact context add NAME --url URL [--token-stdin] [--use] [--allow-plaintext]` | Add or update a named server. |
 | `restact context use NAME` | Make a context current. |
 | `restact context ls` | List contexts. |
-| `restact context rm NAME` | Remove a context and its stored token. |
-| `restact context show [NAME]` | Show a context (the current one by default). |
+| `restact context rm NAME` | Remove a context and its stored token. For a grant context, forget its secret locally; the grant stays live. |
+| `restact context show [NAME]` | Show a context (the current one by default). A grant context also shows its grant id, actor, read-only flag and where the secret is stored, never the secret. |
+| `restact grant create AGENT [--write] [--ttl DURATION] [--label TEXT] [--token-stdin] [--force]` | Create a grant for an agent and a context `AGENT` that uses it. |
+| `restact grant ls` | List your live grants and the local context that holds each. |
+| `restact grant rm AGENT_OR_ID [--yes]` | Revoke a grant and forget its local context. |
+| `restact grant set AGENT_OR_ID [--read-only \| --write] [--ttl DURATION] [--label TEXT]` | Change or renew a grant. |
 | `restact discover [--raw]` | Show the server's version, binding mode, features, accepted languages and verbs. `--raw` prints the discovery document. |
 | `restact deploy FILE --verb ROUTE:NAME [options]` | Deploy a verb from a `.wasm`, `.js` or `.py` file. |
 | `restact call ROUTE:VERB [options]` | Call a verb. A function is a `GET`, an action a `POST`, taken from discovery. |
@@ -51,6 +55,24 @@ These work on every command.
 | `-v`, `--verbose` | Log each request line and response status on stderr. The token is never logged. |
 | `--timeout SECS` | Whole-request timeout, 30 by default. For `events tail` it is the idle timeout. |
 | `--max-bytes N` | Largest body, 64 MiB by default. It caps request bodies, response bodies and the total of a listing. |
+
+### Grants
+
+A grant lets an agent act for you with less authority than you have. `restact grant create` makes a read-only grant on the server, signs `restact` in as the grant's client actor, and writes a context named `AGENT` for the agent to run on. It needs your own credential (a stored context token, `RESTACT_TOKEN` or `--token-stdin`) and a server that advertises `delegated-client-actors`; otherwise it exits 3 and creates nothing.
+
+```sh
+restact grant create agent --ttl 8h --label "docs agent"
+restact --context agent ls verbs
+restact grant ls
+restact grant set agent --write --ttl 2h
+restact grant rm agent --yes
+```
+
+- `--write` makes the grant allow changes; without it the grant is read-only. `--ttl` is a number of seconds or a number with `s`, `m`, `h` or `d`; the server clamps it to its own maximum.
+- `create` refuses an existing context name unless you pass `--force`, and refuses a name outside 1 to 64 of `A-Za-z0-9._-` (exit 2). It prints the grant id, the actor and, for a read-only grant, `read-only`. With `--json` it prints no secret.
+- `rm` revokes the grant on the server, then deletes the local secret and context. If the revoke fails it exits 1 and keeps the local state. Off a terminal it needs `--yes`.
+- `set` accepts a grant id as well as a context name. It also renews the grant's roles and scopes to yours as they are now.
+- Every `grant` command uses your own credential, so on a grant context it exits 2 before sending anything.
 
 ### Deploy
 
@@ -151,7 +173,7 @@ allow-plaintext = true
 
 ## Tokens
 
-A token comes from `RESTACT_TOKEN` first, then from the stored token of the selected context. There is no `--token` flag, because command-line arguments are visible to every local user.
+A token comes from `RESTACT_TOKEN` first, then from the stored token of the selected context. A grant context is a third source: the context holds a grant secret instead of a token, and `restact` exchanges it for its own access token when a command needs one. There is no `--token` flag, because command-line arguments are visible to every local user.
 
 - An environment token goes only to a server someone chose. When nothing names one (no `--url`, `--context`, `RESTACT_URL`, `RESTACT_CONTEXT` or current context), the built-in `http://127.0.0.1:8080` gets no `RESTACT_TOKEN`: another local process may be listening there. The command runs without a token and prints one line on stderr naming `RESTACT_TOKEN` and saying to set `RESTACT_URL`. Writing `--url http://127.0.0.1:8080` or `RESTACT_URL=http://127.0.0.1:8080` is a chosen server and gets the token.
 - A stored token goes only to its own context's URL. With `--url` or `RESTACT_URL`, only `RESTACT_TOKEN` is used, so `restact --url https://other.example get x` cannot leak the current context's token.
@@ -160,6 +182,11 @@ A token comes from `RESTACT_TOKEN` first, then from the stored token of the sele
 - When a token would be sent to a URL that came from the config file, the config file must belong to you or to root and must not be writable by group or others. Otherwise whoever can edit it could redirect your token. The refusal is exit 2 and names the `chmod` to run.
 - Redirects are not followed. A `3xx` is reported with its `Location` and exits 1.
 - A token is never printed. `context show` says `token: stored`, and `-v` leaves out the `Authorization` header.
+- On a grant context the access token lasts at most 15 minutes and lives only in the running process. Each exchange returns a new grant secret and retires the old one, and `restact` saves the new one before it uses the token. A lock keeps parallel commands from exchanging the same secret, because presenting a retired secret revokes the grant. A `401` on an ordinary call triggers one new exchange and one retry.
+- Once the grant has expired or been revoked, the context is marked ended and every command on it exits 4 with `the grant for context AGENT has ended; run `restact grant create AGENT` again`, without contacting the server.
+- `RESTACT_TOKEN` set while a grant context is selected is refused (exit 2), so a leftover variable cannot swap the grant for your full authority. Unset it or pick another context.
+- On Linux the grant secret is a file in `~/.config/restact/grants/` (mode 0600, directory 0700), next to `config.toml`. A file the agent's shell can read can be used by the agent, so `grant create` says so on stderr. On macOS the secret is meant for the Keychain once that store lands.
+- **The limit.** A grant narrows an agent only if the agent cannot read your own token. That token is in `credentials.toml` in the same directory, or in the agent's environment. Keep it out of reach: pipe it with `--token-stdin` (from a password manager, for example) instead of storing it, and run the agent's shell so it cannot read `~/.config/restact`. An agent that reads `credentials.toml` has your full authority, grant or not.
 
 To make an HS256 token for a server you operate, use `restactd token mint` (see [Authentication](guides/authentication.md)). Pipe it into the context:
 
@@ -177,9 +204,9 @@ restactd token mint --sub alice --ttl 1h | restact context add local --url http:
 |---|---|
 | 0 | Success. |
 | 1 | The server refused or failed the request (4xx or 5xx not listed below), or a 3xx was not followed. A verb that answers with an error also exits 1. |
-| 2 | Usage or local configuration error: a bad flag, a bad config file, an unsafe credentials file, a refused plaintext token, a missing `--yes`. |
+| 2 | Usage or local configuration error: a bad flag, a bad config file, an unsafe credentials or grant file, a refused plaintext token, a missing `--yes`, a `grant` command or `RESTACT_TOKEN` on a grant context. |
 | 3 | The server does not support what you asked: a required feature is not advertised, a `501`, or a `404`/`405` where absence is not proof (deploy, verb properties), or a source language the server does not accept. |
-| 4 | Authentication or authorization: `401` or `403`. |
+| 4 | Authentication or authorization: `401` or `403`, or a grant context whose grant has ended. |
 | 5 | Transport: connect, TLS, timeout, a response over `--max-bytes`, or an unreadable response. A request body over `--max-bytes` (`put`, `deploy --lib`, stdin) is a usage error, exit 2. |
 | 130 | Interrupted. |
 
@@ -192,9 +219,9 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 | Variable | Meaning |
 |---|---|
 | `RESTACT_URL` | Server base URL, which may carry a path (`https://h.example/restact`). Below `--url` and `--context` in precedence. A target set this way gets no stored token. |
-| `RESTACT_TOKEN` | Bearer token. Beats the stored token. Not sent to the built-in default `http://127.0.0.1:8080`; set `RESTACT_URL` to send it. |
+| `RESTACT_TOKEN` | Bearer token. Beats the stored token. Not sent to the built-in default `http://127.0.0.1:8080`; set `RESTACT_URL` to send it. Refused (exit 2) when the selected context is a grant context. |
 | `RESTACT_CONTEXT` | Context name, below `--url`, `--context` and `RESTACT_URL`. |
-| `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |
+| `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` and the `grants/` directory sit next to it. |
 | `RESTACT_MCP_*` | The bridge's settings, listed in the [bridge README](../cli/docs/mcp/README.md#configuration). |
 
 `restactd` reads none of these. The one similar name `restactd` reads is `RESTACT_MCP` (exactly that name), which switches on the server's own MCP facet and is documented in [Configuration](configuration.md). `restactd checkpoint` takes its bearer from `--token-stdin`, never from `RESTACT_TOKEN`.
