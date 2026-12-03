@@ -1450,7 +1450,8 @@ default open with their M2/M7 meaning:
 | `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
 | `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
-| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
+| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature; a foreign stateful target is also refused under `refuse` and `read-only` (D34) |
+| a stateful action another principal owns (or not provably the caller's) | `FOREIGN_ACTIONS` (default `read-only`, D34) |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
 | `get_blob` `overwrite: true` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
@@ -1660,7 +1661,7 @@ bridge-side, so one rule holds on every path-shaped argument.
   its value on the host. A non-object policy is `invalid_params`. An `owner` key (any case) is
   refused with a tool error: a verb's owner is fixed on the host (ownership never changes hands, so there is
   no ownership transfer) and the web UI has none, so channel parity holds by omission.
-- **`set_verb_props`** takes an ARRAY (the host's body; an object is a 400 there), sent bare.
+- **`set_verb_props`** takes an ARRAY of declarations and sends it as the host's `{"dataProperties": [...]}` body (a bare array is a 400 there).
 - **`if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb` and `delete_verb` needs
   `verb-conditional-requests`. A host without it ignores `If-Match` on those routes, so there the
   option is refused at call time (D22) and left out of the schema.
@@ -1990,3 +1991,23 @@ fresh server, so the state is one `Arc` shared by every server of the process: a
 reaches the stream another POST holds open. The notification carries no data, so sharing it across
 callers discloses only the timing of a tool-list change, which discovery already exposes; each
 client re-lists under its own bearer.
+
+### D34 — another principal's stateful actions: `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190, restactd#1844)
+
+**Decision.** The bridge runs a caller's own actions as they are and gates every other stateful action. `RESTACT_MCP_FOREIGN_ACTIONS`
+is `refuse`, `read-only` (the default) or `allow`, parsed strictly; an error names the variable, never the value. It lives in
+`cli/src/mcp/foreign.rs`, and the two layers are D22's: `tools/list` hides or marks (advisory), and the call-time check decides
+from the discovery fetched for that call with the call's own bearer.
+
+- **Gated** are actions with a bearer that are stateful (an interface outside `host`, `identity`, `request`, `response`, or no
+  `capabilities`) and not provably the caller's. Functions, inert actions and anonymous calls are never gated.
+- **Provably the caller's** is the discovery entry's `ownedByCaller` being JSON `true` (feature `verb-owned-by-caller`) and the
+  action not composing. No marker (or an unadvertised token), a percent-encoded route, a route with an empty object segment, a duplicate or tied entry, or no entry at all is foreign.
+- **`refuse`** refuses the call and hides the tool. **`read-only`** sends the call with `Restact-Write-Scope: none` when the host
+  advertises `invocation-write-scope`, listing the tool with a note; without the token it refuses and hides. A foreign
+  `runs_as=owner` action is refused locally. On a host with the token `put_object` and `delete_object` are always scoped to their own
+  target path and the paths under it (a data request names no verb); without it they are refused only when a listed foreign
+  accessor resolves, and under `refuse` a listed foreign accessor is refused even then. Registrations of a foreign target are refused.
+- The write-scope echo is checked: a missing echo adds a warning, a 403 under a scope adds a note.
+- The marker names are the draft's (stackumi/restact#241) and are two constants. The shadow race and an inherited
+  verb's false positive wait for the host's pin (#390); an inherited accessor with no token is not refused.

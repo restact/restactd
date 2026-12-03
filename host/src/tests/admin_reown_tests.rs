@@ -1053,7 +1053,7 @@ impl Store for FailStore {
     fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
     fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
         if self.fail_deployments.load(Ordering::SeqCst) {
@@ -1089,6 +1089,7 @@ impl Store for FailStore {
     fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
@@ -1320,14 +1321,14 @@ impl Store for ProbeStore {
     fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> {
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> {
         if self.fail_blob.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("injected blob read failure"));
         }
         if self.junk_blob_next.swap(false, Ordering::SeqCst) {
-            return Ok(Some(b"not a wasm component".to_vec()));
+            return Ok(crate::store::BlobRead::Found(b"not a wasm component".to_vec()));
         }
-        self.inner.get_blob(a)
+        self.inner.get_blob_bounded(a, max)
     }
     fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> {
         match self.put_dep_fault.swap(0, Ordering::SeqCst) {
@@ -1397,6 +1398,7 @@ impl Store for ProbeStore {
     fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
@@ -1491,13 +1493,9 @@ impl Executor for ConflictExec {
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
     fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
     fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
-    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, DeployError> { self.inner.register_script_runtime(mt, wasm) }
+    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> { self.inner.register_script_runtime(mt, wasm) }
     fn prepare_deploy(&self, route: &str, bytes: &[u8], want_wasm: bool, opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> { self.inner.prepare_deploy(route, bytes, want_wasm, opts) }
     fn commit_deploy(&self, route: &str, bytes: &[u8], prepared: crate::wasm_exec::PreparedDeploy, opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.commit_deploy(route, bytes, prepared, opts) }
-    fn object_create_held(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_create_held(p, who) }
-    fn object_fire_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_fire_created(p, who) }
-    fn object_publish_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_publish_created(p, who) }
-    fn object_discard_created(&self, p: &str) { self.inner.object_discard_created(p) }
     fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> { self.inner.replay_floor(topic) }
     fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)
@@ -1559,6 +1557,7 @@ impl Executor for ConflictExec {
     fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_directly_readable_checked(p, who) }
+    fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_write_allowed_checked(p, who) }
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
     fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> { self.inner.object_owner(p) }

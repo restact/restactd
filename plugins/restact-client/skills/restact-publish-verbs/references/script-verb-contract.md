@@ -109,7 +109,7 @@ invoker's rights.
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}` |
 | `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous; by default an opaque PAIRWISE id (stable per user per verb owner, ADR-0173), not the login name |
 | `caller.subjectKind()` | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` (feature `identity-subject-kind`); an older runner lacks it |
-| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | stores the caller's REAL subject in a property (a `set` of it); feature `object-set-subject`; anonymous caller refused; an older runner lacks it |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | stores the caller's REAL subject in a property (a `set` of it); feature `object-set-subject`; anonymous caller refused; on a pairwise host the caller's token needs scope `identity:disclose` (never a delegated one; a frame on a chain rooted in its verb's owner, such as `runs_as=owner`, a hook, or the owner's own verb called by the owner, is exempt, delegated or not; on OIDC the IdP must issue the scope); an older runner lacks it |
 | `caller.isAnonymous()` | `caller.is_anonymous()` | `identity.is-anonymous` | |
 | `caller.roles()` / `caller.scopes()` | `caller.roles()` / `caller.scopes()` | `identity.roles/scopes` | arrays/lists |
 | `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
@@ -135,7 +135,8 @@ scales to dozens of verbs sharing one helper file).
   **caller-visible** — never put secrets in error messages; do use it as your
   debugging channel.
 - A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
-  (a script that catches the failure and returns still succeeds); Python's heap
-  limit raises `MemoryError`, a `422` `script-error`.
+  (a script that catches the failure and returns still succeeds). Recursing past the runner's
+  192 KiB stack (about 680 plain frames) is also `507` `memory-limit`, but uncatchable: no `catch` runs.
+  Python's heap limit raises `MemoryError`, a `422` `script-error`.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
   hot verbs small.

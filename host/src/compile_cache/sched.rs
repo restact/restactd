@@ -157,7 +157,7 @@ pub struct Scheduler {
     slots: usize,
     cpu_seconds: u32,
     state: Mutex<State>,
-    /// Under isolation the instance's slot files: a lease also holds one, so the parent and its workers share a pool.
+    /// Under isolation the instance's slot files: a lease also holds one.
     files: Option<SlotFiles>,
 }
 
@@ -181,6 +181,19 @@ impl Drop for Lease {
 impl Scheduler {
     pub fn new(slots: usize, cpu_seconds: u32) -> Arc<Self> {
         Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: None })
+    }
+
+    /// The ring keys whose FIFOs hold a waiter.
+    #[cfg(test)]
+    pub(crate) fn queued_keys(&self) -> Vec<String> {
+        let st = self.state.lock_safe();
+        st.ring.iter().filter(|k| st.queues.get(*k).is_some_and(|q| !q.is_empty())).cloned().collect()
+    }
+
+    /// Askers waiting in the priority class (a first load's turn), which `queued_keys` does not list.
+    #[cfg(test)]
+    pub(crate) fn priority_waiters(&self) -> usize {
+        self.state.lock_safe().priority.len()
     }
 
     /// A scheduler whose every lease also holds one of `files`' slots (isolation).
@@ -368,7 +381,7 @@ impl Scheduler {
 impl Scheduler {
     /// The longest the priority class waits for a slot: one compile's wall backstop (`2 x CPU limit + 1 s`).
     pub fn backstop(&self) -> Duration {
-        Duration::from_secs(2 * u64::from(self.cpu_seconds) + 1)
+        crate::compile_child::wall_backstop(self.cpu_seconds)
     }
 
     /// A slot in the priority class: ahead of every deploy queue, behind nobody but earlier priority waiters,

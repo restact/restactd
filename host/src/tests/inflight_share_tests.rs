@@ -440,7 +440,7 @@ impl Store for PingStore {
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> { self.inner.deployment(route) }
@@ -468,8 +468,10 @@ impl Store for PingStore {
         self.inner.probe_foreign_descendant(prefix, owner, bound)
     }
     fn note_foreign_write(&self) { self.inner.note_foreign_write() }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }

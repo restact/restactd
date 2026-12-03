@@ -31,12 +31,13 @@ use crate::store::Store;
 struct Node {
     st: Arc<AppState>,
     store: Arc<dyn Store>,
+    backend: Arc<crate::pg::PgBackend>,
 }
 
 fn node(budget: crate::pg::test_support::Budget, url: &str, native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Node {
     let pg = crate::pg::test_support::connect_in(budget, url).expect("connect the PostgreSQL test backend");
     let st = crate::tests::anchored_definitions_tests::shared_coordinator_state_on(pg.store.clone(), pg.coordinator.clone(), native, binding);
-    Node { st, store: pg.store }
+    Node { st, store: pg.store.clone(), backend: crate::pg::test_support::node_of(&pg) }
 }
 
 /// Two nodes over one database, or `None` (skip) without a URL. Holds the shared PG guard.
@@ -129,6 +130,12 @@ fn v1() -> Vec<u8> {
 }
 fn v2() -> Vec<u8> {
     verb_component("(core module)")
+}
+
+/// A component no other test deploys. Blobs are content-addressed and the database is shared, so a test that removes
+/// its verb's blob must not use `v1()`: that sha is the code of every verb the other tests deploy from it.
+fn unique_component() -> Vec<u8> {
+    verb_component(&format!("(@custom \"fixture\" \"{}\")", obj()))
 }
 
 async fn policy_put(n: &Node, route: &str, tok: &str, if_match: Option<&str>, body: serde_json::Value) -> StatusCode {
@@ -227,12 +234,13 @@ async fn pg_vcr_native_default_survives_refresh() {
 }
 
 /// Coupled binding: the deploy takes the anchor's object lock AND the verb key in one `with_locks`
-/// call on PgCoordinator; one create-only wins and the backing object is made once.
+/// call on PgCoordinator; one create-only wins and the backing object is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pg_vcr_create_only_auto_create_two_keys() {
-    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::AutoCreate) else { return };
+async fn pg_vcr_strict_create_only_two_keys() {
+    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
     let alice = token("alice");
     let o = obj();
+    put_json(&a, &o, "alice").await;
     let r = format!("{o}:go");
     let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
     let mut got = [sa, sb];
@@ -240,7 +248,7 @@ async fn pg_vcr_create_only_auto_create_two_keys() {
     assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "exactly one 201 and one 412 ({ba} / {bb})");
     assert!(
         a.store.list_objects().expect("list objects").iter().any(|p| p.trim_matches('/') == o),
-        "the winner's backing object exists"
+        "the backing object still exists"
     );
 }
 
@@ -316,7 +324,7 @@ async fn pg_vcr_instance_write_sees_peer_specific_definition() {
 // ---- restact#1168: property declarations are checked against the store, under a per-pattern lock ----
 
 async fn props_put(n: &Node, route: &str, tok: &str) -> (StatusCode, String) {
-    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"[{"name":"count"}]"#.to_vec()).await;
+    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"{"dataProperties":[{"name":"count"}]}"#.to_vec()).await;
     (s, b)
 }
 
@@ -444,6 +452,11 @@ async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
     assert_eq!(h.get(header::ETAG).expect("GET ETag").to_str().unwrap(), put_tag, "the PUT's tag is the committed row's");
 }
 
+/// How long a management write or deploy gets to finish, once its lock is released or when no lock is
+/// held against it. The cells prove the lock wait, not how fast the body (validation, compile) runs on a
+/// loaded shared database; a write that never finishes still fails, after this bound.
+const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A management write waits for the verb's cluster lock (every spelling of a wildcard route shares
 /// the canonical key), and an unrelated advisory-lock key does not block it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -467,13 +480,13 @@ async fn pg_vcr_verb_lock_is_cluster_wide() {
         let blocked = !w.is_finished();
         assert_eq!(serde_json::to_value(stored(&a, &defined)).unwrap(), before, "the write committed while the lock was held ({what})");
         unlock_key(&mut conn, &key).await;
-        let s = tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("finishes once released").unwrap();
+        let s = tokio::time::timeout(RELEASE_WAIT, w).await.unwrap_or_else(|_| panic!("the PUT policy through {what} finishes once released")).unwrap();
         assert!(blocked, "a write through {what} must wait for the verb's cluster lock");
         assert_eq!(s, StatusCode::NO_CONTENT);
     }
 
     lock_key(&mut conn, &format!("verb:{o}/other:go")).await;
-    let s = tokio::time::timeout(std::time::Duration::from_secs(5), policy_put(&a, &defined, &alice, None, json!({"execute": ["owner", "sub:bob"]})))
+    let s = tokio::time::timeout(RELEASE_WAIT, policy_put(&a, &defined, &alice, None, json!({"execute": ["owner", "sub:bob"]})))
         .await
         .expect("another verb's lock must not block this write");
     unlock_key(&mut conn, &format!("verb:{o}/other:go")).await;
@@ -509,7 +522,7 @@ async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
         let blocked = !w.is_finished();
         assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "[{op}] the write committed while the anchor was held");
         unlock_key(&mut anchor, &tag).await;
-        let s = tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("finishes once released").unwrap();
+        let s = tokio::time::timeout(RELEASE_WAIT, w).await.unwrap_or_else(|_| panic!("[{op}] finishes once released")).unwrap();
         assert!(blocked, "[{op}] a coupled-mode write must wait for its anchor's lock");
         assert!(s.is_success(), "[{op}] {s}");
     }
@@ -527,7 +540,7 @@ async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
         put_json(&a, &tag, "alice").await;
         let d = { let (b, route, alice) = (b.clone(), route.clone(), alice.clone()); tokio::spawn(async move { deploy(&b, &route, &alice, true, v1()).await.0 }) };
         let x = { let (a, tag, alice) = (a.clone(), tag.clone(), alice.clone()); tokio::spawn(async move { send(&a, "DELETE", &format!("/v1/{tag}"), &alice, None, &[], vec![]).await.0 }) };
-        let bound = std::time::Duration::from_secs(20);
+        let bound = RELEASE_WAIT;
         let d = tokio::time::timeout(bound, d).await.expect("the create-only deploy finishes (no deadlock)").unwrap();
         let x = tokio::time::timeout(bound, x).await.expect("the DELETE finishes (no deadlock)").unwrap();
         assert_eq!(x, StatusCode::NO_CONTENT, "[{round}]");
@@ -559,4 +572,111 @@ async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
     let (s, _, body) = send(&b, "POST", &format!("/v1/{route}/rollback"), &bob, Some("application/json"), &[], json!({"sha256": first}).to_string().into_bytes()).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "bob's rollback after the revocation, strict: {body}");
     assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "a refused rollback changed the row");
+}
+
+// ---- a verb whose stored code is gone (ADR-0016) ----------------------------------------------------
+
+/// Remove a code blob from the shared database, as a lost backup or a manual cleanup would ([`unique_component`]).
+fn drop_blob(n: &Node, sha: &str) {
+    assert!(
+        sha != crate::store::sha256_hex(&v1()) && sha != crate::store::sha256_hex(&v2()),
+        "drop_blob on a shared fixture blob takes other tests' code (#1876)"
+    );
+    let pool = n.backend.pool();
+    let sha = sha.to_string();
+    n.backend
+        .block(async move {
+            sqlx::query("DELETE FROM blobs WHERE sha256 = $1").bind(sha).execute(&pool).await.map_err(std::io::Error::other)?;
+            Ok(())
+        })
+        .expect("delete the blob");
+}
+
+/// Deploy `route` as alice on `a`, remove its blob, and let `b` learn the record: a reconcile fences it.
+/// Returns the removed blob's sha and bytes.
+async fn fenced_on(a: &Node, b: &Node, route: &str) -> (String, Vec<u8>) {
+    let code = unique_component();
+    let (s, body) = deploy(a, route, &token("alice"), false, code.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let sha = sha_of(&body);
+    drop_blob(a, &sha);
+    crate::executors::Executor::reload_all(b.st.exec.as_ref());
+    let (s, _, t) = send(b, "POST", &format!("/v1/{route}"), &token("alice"), None, &[], Vec::new()).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "control: the verb whose code is gone answers 503: {t}");
+    (sha, code)
+}
+
+/// A verb deployed beforehand still takes a props write after a peer fixture fences its own verb (#1876).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_a_fixture_removing_its_blob_leaves_another_verbs_props_write_alone() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    let bystander = format!("{}:a", obj());
+    assert_eq!(deploy(&a, &bystander, &alice, false, v1()).await.0, StatusCode::CREATED);
+    fenced_on(&a, &b, &route()).await;
+    let (s, body) = props_put(&a, &bystander, &alice).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "a props write on a verb whose own code was never removed: {body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice, bob) = (route(), token("alice"), token("bob"));
+    fenced_on(&a, &b, &route).await;
+    let (s, _, t) = send(&b, "DELETE", &format!("/v1/{route}/code"), &bob, None, &[], Vec::new()).await;
+    assert!(!s.is_success(), "a non-owner deleted a fenced verb: {s} {t}");
+    assert!(a.store.deployment(&route).unwrap().is_some(), "a refused delete removed the record");
+    let (s, _, t) = send(&b, "DELETE", &format!("/v1/{route}/code"), &alice, None, &[], Vec::new()).await;
+    assert!(s.is_success(), "the owner could not delete a fenced verb on a multi-node store: {s} {t}");
+    assert!(a.store.deployment(&route).unwrap().is_none(), "the record survived the owner's delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice, bob) = (route(), token("alice"), token("bob"));
+    let (sha, _) = fenced_on(&a, &b, &route).await;
+    let (s, t) = deploy(&b, &route, &bob, false, v2()).await;
+    assert!(!s.is_success(), "a non-owner redeployed over a fenced verb: {s} {t}");
+    assert_eq!(stored(&a, &route).sha256, sha, "a refused redeploy changed the record");
+    let (s, t) = deploy(&b, &route, &alice, false, v2()).await;
+    assert_eq!(s, StatusCode::CREATED, "the owner could not redeploy over a fenced verb on a multi-node store: {t}");
+    let (s, _, t) = send(&b, "POST", &format!("/v1/{route}"), &alice, None, &[], Vec::new()).await;
+    assert!(s.is_success(), "the fence lifted with the redeploy, so the verb runs: {s} {t}");
+}
+
+/// A fenced verb on a reconcile once its code is readable again: the fence lifts with no redeploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice) = (route(), token("alice"));
+    let (sha, code) = fenced_on(&a, &b, &route).await;
+    a.store.put_blob(&sha, &code).expect("restore the blob");
+    crate::executors::Executor::reload_all(b.st.exec.as_ref());
+    let (s, _, t) = send(&b, "POST", &format!("/v1/{route}"), &alice, None, &[], Vec::new()).await;
+    assert!(s.is_success(), "the reconcile did not lift the fence: {s} {t}");
+}
+
+/// A server that restarts while a blob is gone still applies the verb's declared property ACLs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_blob_is_gone() {
+    let Some((_g, a, _b, mut budget)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
+    let (alice, bob, tag) = (token("alice"), token("bob"), obj());
+    let route = format!("{tag}/%7Bid%7D:open");
+    let (s, body) = deploy(&a, &route, &alice, false, unique_component()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let props = json!({"dataProperties": [{"name": "secret", "acl": {"read": ["owner"], "write": ["owner"]}}]});
+    let (s, _, t) = send(&a, "PUT", &format!("/v1/{route}/props"), &alice, Some("application/json"), &[], props.to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "declare: {t}");
+    let obj_body = json!({"secret": "S3CRET-1769", "note": "open", "$policy": {"read": ["public"], "write": ["public"], "delete": ["owner"]}});
+    let (s, _, t) = send(&a, "PUT", &format!("/v1/{tag}/1"), &alice, Some("application/json"), &[], obj_body.to_string().into_bytes()).await;
+    assert!(s.is_success(), "seed the object: {s} {t}");
+    drop_blob(&a, &sha_of(&body));
+    let url = std::env::var("RESTACT_DATABASE_URL").expect("the node pair already required the URL");
+    let restarted = node(budget.split(crate::pg::test_support::POOLS_WEIGHT), &url, None, crate::policy::ObjectBinding::Implicit);
+    let (s, _, t) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &bob, None, &[], Vec::new()).await;
+    assert!(s.is_success() && t.contains("open"), "control: the object is readable: {s} {t}");
+    assert!(!t.contains("S3CRET-1769"), "a restarted server served an owner-only property after the declaring blob went missing: {t}");
+    let (_, _, own) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &alice, None, &[], Vec::new()).await;
+    assert!(own.contains("S3CRET-1769"), "control: the owner still reads it: {own}");
 }

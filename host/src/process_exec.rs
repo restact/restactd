@@ -8,7 +8,6 @@
 //! reach the host or another request's worker. Requires a durable data dir
 //! (`RESTACT_DATA_DIR`), since the worker reaches the verbs through the store.
 
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -20,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
+use crate::phase_timing::{self, Side};
 use crate::policy::{Action, Policy};
 use crate::registry::VerbInfo;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
@@ -49,28 +49,19 @@ pub struct WireRequest {
     /// without it is an undelegated request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
-    /// ADR-0119 D3: the compile-cache root the parent already checked, or absent for "no disk
-    /// cache". The worker reads and writes the same root.
+    /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
+    /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile_cache_root: Option<String>,
-    /// ADR-0119 D3: the cache key, base64. It travels on the worker's stdin and never enters
-    /// its environment; the worker never reads the key file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
-    /// ADR-0172 D5: the parent's cache cap, so the worker enforces the same bound. Absent: the default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile_cache_max_bytes: Option<u64>,
-    /// ADR-0172 D5: the parent's pinned runner shas (a malformed one names nothing).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub compile_cache_pins: Vec<String>,
-    /// ADR-0172 D2: the parent's lock probe failed, so the worker writes nothing either.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub compile_cache_read_only: bool,
+    pub artifact_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// ADR-0180 D4: the most an `artifact` answer can hold (the largest entry, its overhead and the JSON head);
+    /// the worker refuses an answer over it. 0: no artifact server.
+    #[serde(default)]
+    pub artifact_answer_cap: usize,
     /// ADR-0168 D7: the parent's loaded-component bound; the worker builds its cache with it, unchecked.
     /// A payload without it means the default, never 0.
     #[serde(default = "default_loaded_bound")]
     pub loaded_components_max_bytes: u64,
-    /// ADR-0173 D8: the identity key, base64. Like the cache key it travels on stdin only, and the worker never
+    /// ADR-0173 D8: the identity key, base64. It travels on stdin only, and the worker never
     /// reads it from the store or its environment. Absent when the host discloses real identities (the worker has no use for it) or holds none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_key_b64: Option<zeroize::Zeroizing<String>>,
@@ -102,10 +93,6 @@ pub struct WireRequest {
     /// The parent's event epoch, which the worker's `pending` replay-floor marks carry (ADR-0158 D11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_epoch: Option<String>,
-    /// ADR-0164 D5: the parent's resolved compile limits and pool, so a worker's cache-miss compile runs under
-    /// them and never under its own environment. Absent when the parent compiles in process.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile: Option<WireCompile>,
     /// The parent's resolved connector prefix (ADR-0094): the worker's environment holds no egress setting, and
     /// without the prefix a verb's create under it would skip the born-governed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,24 +118,6 @@ pub struct WireRequest {
 
 fn default_loaded_bound() -> u64 {
     crate::wasm_exec::component_charge::default_bound()
-}
-
-/// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct WireCompile {
-    /// The compile child the parent resolved (`HostBuilder::compile_child_exe` or its own binary); a worker spawns it.
-    pub exe: std::path::PathBuf,
-    pub memory_mb: u64,
-    pub cpu_seconds: u32,
-    pub artifact_cap: u64,
-    /// The pool's slot count.
-    pub slots: usize,
-    /// The parent's instance id (128 random bits, lowercase hex): the worker's slot and marker directories.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<String>,
-    /// Unix-epoch milliseconds at which the request that caused this run ends, so a lazy compile stops by it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_deadline_unix_ms: Option<u64>,
 }
 
 /// The only value of `WireHttpEntry.mark` the worker honours.
@@ -458,6 +427,40 @@ pub struct WireResponse {
     /// sets it falsely gains nothing a crash would not: the edge keeps its claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown_outcome: bool,
+    /// The worker refused the request because stored code or the deployment list could not be read (ADR-0016).
+    /// Set only by the worker host's own restore and fence checks, never from a verb's reply or an error text;
+    /// the parent answers with its own detail and `Retry-After`, as it does for `superseded`. The verb never
+    /// ran, so nothing was committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_fault: Option<StoreFaultKind>,
+}
+
+/// Why a worker refused a request over the store (see [`WireResponse::store_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreFaultKind {
+    /// A read failed: retryable.
+    ReadError,
+    /// The code blob is absent: needs an operator.
+    Missing,
+}
+
+impl From<crate::registry::CodeFault> for StoreFaultKind {
+    fn from(f: crate::registry::CodeFault) -> Self {
+        match f {
+            crate::registry::CodeFault::ReadError => Self::ReadError,
+            crate::registry::CodeFault::Missing => Self::Missing,
+        }
+    }
+}
+
+impl From<StoreFaultKind> for crate::registry::CodeFault {
+    fn from(k: StoreFaultKind) -> Self {
+        match k {
+            StoreFaultKind::ReadError => Self::ReadError,
+            StoreFaultKind::Missing => Self::Missing,
+        }
+    }
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -465,6 +468,17 @@ pub struct WireResponse {
 /// never more than half the timeout so a short timeout still leaves wasm time to run.
 fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
     (timeout_ms / 20).clamp(100, 1_000).min(timeout_ms / 2)
+}
+
+/// A worker killed within its commit grace of a grant: the batch may be torn on a filesystem store (ADR-0185), so the
+/// operator hears of it. Silent when no grant was given or the kill came well after it.
+fn log_commit_overrun(kill_at: &crate::frames::ExchangeDeadline) {
+    if kill_at.commit_in_flight(Instant::now()) {
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_WORKER,
+            "worker-commit-overrun: a worker was killed past its commit grace; its write set may be partly written and the outcome is unknown"
+        );
+    }
 }
 
 /// The worker's wasm deadline as unix-epoch milliseconds, measured from now.
@@ -479,12 +493,6 @@ fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
 /// The identity key a worker request carries: none when the host discloses real identities (ADR-0173 D8).
 fn identity_key_wire(ic: &crate::identity::IdentityConfig) -> Option<zeroize::Zeroizing<String>> {
     ic.key.as_ref().filter(|_| !ic.disclose_real).map(|k| zeroize::Zeroizing::new(b64(&k[..])))
-}
-
-/// The unix-epoch milliseconds at which the monotonic `at` falls.
-fn unix_ms_of(at: std::time::Instant) -> u64 {
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    now_ms.saturating_add(at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64)
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -536,19 +544,19 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_EVENT_MAX_DATA_BYTES",
     "RESTACT_EVENT_RING_MAX_BYTES",
     "RESTACT_EVENT_TOTAL_MAX_BYTES",
-    // Debug builds only: the compile suites park a worker's compile hand-off.
-    #[cfg(debug_assertions)]
-    "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR",
-    #[cfg(debug_assertions)]
-    "RESTACT_TEST_COMPILE_HIT_PAUSE_DIR",
-    // Debug builds only: the leading worker's delay before its cache entry is written.
-    #[cfg(debug_assertions)]
-    "RESTACT_TEST_COMPILE_STORE_DELAY_MS",
+    // The benchmark's per-phase timing lines on stderr (`phase_timing.rs`); a worker writes its own.
+    "RESTACT_WORKER_PHASE_TIMING",
     // Debug builds only: the confinement suites make a worker's plan unavailable, and read its self-description.
     #[cfg(debug_assertions)]
     "RESTACT_TEST_CONFINEMENT_UNAVAILABLE",
     #[cfg(debug_assertions)]
     "RESTACT_TEST_WORKER_PROBE",
+    // Debug builds only: parks a worker's atomic batch after its first key, so a test can outlast the kill deadline.
+    #[cfg(debug_assertions)]
+    "RESTACT_TEST_FS_BATCH_PAUSE_DIR",
+    // Debug builds only: the object path whose state write fails inside a worker's atomic batch (#1793).
+    #[cfg(debug_assertions)]
+    "RESTACT_TEST_FS_BATCH_FAIL_AT",
 ];
 
 /// A PostgreSQL parent's worker opens its own connection, so it also takes the URL, the pool and timeout
@@ -605,8 +613,8 @@ const WORKER_NEVER: &[&str] = &[
     "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
     "OTEL_SDK_DISABLED",
     "TRACEPARENT",
-    // The compile cache root, key and limits, and the loaded-component bound, travel in the stdin request
-    // (ADR-0119 D3, ADR-0164 D5, ADR-0168 D7).
+    // The parent alone holds the compile cache root, key and limits (ADR-0180 D3, D5); the loaded-component
+    // bound travels in the stdin request (ADR-0168 D7).
     "RESTACT_COMPILE_CACHE_DIR",
     "RESTACT_COMPILE_CACHE_KEY_FILE",
     "RESTACT_COMPILE_CACHE_MAX_BYTES",
@@ -645,6 +653,15 @@ fn worker_inherited_vars(
 
 /// Poll interval while waiting for the worker to exit.
 const WORKER_POLL_MS: u64 = 5;
+
+/// The largest request frame a worker reads: the verb input at the host's body limit, base64 encoded, and a
+/// fixed allowance for the rest of the envelope (principal, claims, hook allowances, an HTTP entry). Both sides
+/// compute it from this constant, so a request over it is refused before a worker spawns and an oversize
+/// header is refused by a worker before it allocates for it. The envelope allowance is fixed so the cap stays
+/// bounded: a non-HTTP embedder input whose encoded request goes past it is refused under isolation (500
+/// `internal`) though it runs in process.
+pub(crate) const WORKER_REQUEST_CAP: usize =
+    (crate::MAX_REQUEST_BODY_BYTES / 3 + 1) * 4 + 16 * 1024 * 1024;
 
 /// Retires the parent's cached parse of shared on-disk state the moment a worker
 /// subprocess is gone (ADR-0077 amendment 2). A worker opens its own `Store` over
@@ -707,6 +724,9 @@ impl Drop for ReapGuard<'_> {
     }
 }
 
+/// What a worker is told of a stored component over the upload cap; it names no principal or sha.
+const OVERSIZED_BLOB_DETAIL: &str = "the stored component is larger than this host accepts";
+
 pub struct ProcessExecutor {
     inner: WasmtimeExecutor,
     /// The durable data dir handed to the worker as `RESTACT_DATA_DIR`. `None` when the
@@ -715,8 +735,9 @@ pub struct ProcessExecutor {
     /// needs no filesystem store.
     data_dir: Option<String>,
     exe: PathBuf,
-    /// This host's slice of the compile-cache root; `None` when it has no compile pool or no cache.
-    instance: Option<crate::compile_cache::instance::Instance>,
+    /// This host's slice of the compile-cache root, kept so its liveness lock lasts the host's life; `None` when
+    /// it has no compile pool or no cache.
+    _instance: Option<crate::compile_cache::instance::Instance>,
     worker_timeout_ms: u64,
     /// The most worker stdout the parent reads (see [`worker_stdout_limit`]).
     stdout_limit: usize,
@@ -726,6 +747,12 @@ pub struct ProcessExecutor {
     loaded_bound: u64,
     /// What every worker does with its confinement plan (ADR-0177); decided once at boot.
     confinement: crate::confine::WireConfinement,
+    /// Serves a worker's `artifact` queries (ADR-0180); `None` without a compile child and a disk cache.
+    artifact: Option<crate::compile_cache::artifact::ArtifactServer>,
+    /// The parent's engine fingerprint as 64 lowercase hex, which an `artifact` query must name.
+    engine_fp_hex: String,
+    /// The fingerprint-mismatch warning is logged once per executor.
+    warned_fp_mismatch: std::sync::atomic::AtomicBool,
     /// Every worker pid this executor spawned, so a test can signal its own worker: a non-dumpable worker's
     /// `/proc/<pid>/environ` is unreadable, so nothing else tells it apart from a concurrent test's.
     #[cfg(test)]
@@ -746,10 +773,10 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -
 
 impl ProcessExecutor {
     pub fn new(mut inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
-        // ADR-0164 D4: with a compile pool and a cache root, this host's workers share the pool through lock files
-        // under its own instance directory, and the parent's own compiles take the same files.
-        let instance = match (inner.compile_cache_root(), inner.compile_handoff()) {
-            (Some(root), Some((_, cpu_seconds, _, slots, _))) => {
+        // ADR-0164 D4: with a compile pool and a cache root, the parent's compiles take their slots through lock
+        // files under this host's own instance directory.
+        let instance = match (inner.compile_cache_root(), inner.compile_limits()) {
+            (Some(root), Some((cpu_seconds, slots))) => {
                 let instance = crate::compile_cache::instance::Instance::create(&root)?;
                 let files = crate::compile_cache::slots::SlotFiles::new(instance.slots_dir().to_path_buf(), slots);
                 inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::with_slot_files(slots, cpu_seconds, files));
@@ -757,6 +784,13 @@ impl ProcessExecutor {
             }
             _ => None,
         };
+        // Built after the scheduler above, so the accessor compiles in the pool the parent's own loads use.
+        let artifact = inner
+            .artifact_compiler()
+            .map(crate::compile_cache::artifact::ArtifactServer::try_new)
+            .transpose()
+            .map_err(|e| std::io::Error::other(format!("artifact accessor: {e}")))?;
+        let engine_fp_hex = inner.engine_fingerprint().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
         inner.set_warm_on_deploy(false);
         let loaded_bound = inner.loaded_bound();
         let worker_timeout_ms = worker_timeout_ms_from_env();
@@ -772,12 +806,15 @@ impl ProcessExecutor {
             inner,
             data_dir,
             exe: std::env::current_exe()?,
-            instance,
+            _instance: instance,
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
             loaded_bound,
             confinement: crate::confine::WireConfinement::Undecided,
+            artifact,
+            engine_fp_hex,
+            warned_fp_mismatch: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             spawned_pids: std::sync::Arc::default(),
         })
@@ -790,12 +827,62 @@ impl ProcessExecutor {
         self.confinement = plan.map_or(crate::confine::WireConfinement::Skip, crate::confine::WireConfinement::Apply);
     }
 
+    /// Pin `sha` in the parent's compile cache the way a registered script runner is.
+    #[cfg(test)]
+    pub(crate) fn pin_runner(&self, sha: &str) {
+        self.inner.pin_runner(sha);
+    }
+
+    /// The scheduler the parent's own compiles queue in, to hold a slot or read the ring.
+    #[cfg(test)]
+    pub(crate) fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
+        self.inner.compile_scheduler()
+    }
+
+    /// The executor a booted isolating host serves with. Without an artifact server a worker could load no
+    /// component (ADR-0180 D5), so a host that cannot build one refuses rather than answer `internal` to every
+    /// verb. [`Self::new`] stays lenient for harnesses whose workers never load a component.
+    pub(crate) fn for_boot(inner: WasmtimeExecutor, data_dir: Option<String>) -> Result<Self, crate::BootError> {
+        let pe = Self::new(inner, data_dir)?;
+        if pe.artifact.is_none() {
+            let text = "RESTACT_ISOLATION=process needs a usable compile cache and compile child: a worker loads components only from the parent";
+            tracing::error!(target: crate::telemetry::facade::TARGET_BOOT, "fatal: {text}");
+            return Err(crate::BootError::refused(text));
+        }
+        Ok(pe)
+    }
+
     /// Point the worker-spawn at a specific executable. Test-only: a test cannot
     /// use `current_exe()` (that is the libtest harness, which would re-run the
     /// suite), so it redirects the spawn at the real built `restactd` binary.
     #[cfg(test)]
     pub(crate) fn set_exe(&mut self, exe: PathBuf) {
         self.exe = exe;
+    }
+
+    /// Test-only: give an executor built over a bare `WasmtimeExecutor` the compile child a booted host
+    /// always has, so a real worker has a parent to load components from (ADR-0180 D5). A fixture without a
+    /// compile cache or the built binary is misbuilt, so it panics rather than run a worker that loads nothing.
+    #[cfg(test)]
+    pub(crate) fn with_test_compile_child(&mut self) {
+        if self.inner.compile_limits().is_some() {
+            return;
+        }
+        assert!(self.inner.compile_cache_root().is_some(), "a fixture that runs workers needs a compile cache");
+        let real = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+        let child = crate::compile_child::ChildConfig::new(real)
+            .memory_mb(512)
+            .cpu_seconds(60)
+            .deadline(std::time::Duration::from_secs(120));
+        self.inner.set_compile_mode(crate::compile_child::CompileMode::Child(child));
+        self.inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(2, 60));
+        self.artifact = self.inner.artifact_compiler().map(|c| crate::compile_cache::artifact::ArtifactServer::try_new(c).expect("artifact server"));
+    }
+
+    /// The artifact server's own counters, `None` when this executor serves none.
+    #[cfg(test)]
+    pub(crate) fn artifact_stats(&self) -> Option<crate::compile_cache::artifact::ArtifactStats> {
+        self.artifact.as_ref().map(|a| a.stats())
     }
 
     #[cfg(test)]
@@ -948,8 +1035,6 @@ impl ProcessExecutor {
         http: Option<&HttpRun>,
         blob_scope: &str,
     ) -> WireRequest {
-        let cache_wire = self.inner.compile_cache_for_worker();
-        let bound_wire = self.inner.compile_cache_bound_for_worker();
         let hook_allowance = self.inner.hook_allowances();
         let (egress_connector_prefix, secrets_mount_pattern) = self.inner.worker_hand_over();
         WireRequest {
@@ -962,11 +1047,11 @@ impl ProcessExecutor {
             groups: principal.groups.clone(),
             claims: principal.claims.clone(),
             actor: crate::delegation::invoke_actor(),
-            compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
-            compile_cache_key_b64: cache_wire.map(|(_, k)| k),
-            compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
-            compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
-            compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
+            artifact_key_b64: self.artifact.as_ref().map(|a| {
+                use base64::Engine as _;
+                zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
+            }),
+            artifact_answer_cap: self.artifact.as_ref().map_or(0, |a| a.answer_cap()),
             loaded_components_max_bytes: self.loaded_bound,
             identity_key_b64: identity_key_wire(self.inner.identity()),
             identity_disclose_real: self.inner.identity().disclose_real,
@@ -976,20 +1061,123 @@ impl ProcessExecutor {
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.to_string(),
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
-            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
-                exe,
-                memory_mb,
-                cpu_seconds,
-                artifact_cap,
-                slots,
-                instance: self.instance.as_ref().map(|i| i.id().to_string()),
-                request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
-            }),
             egress_connector_prefix,
             secrets_mount_pattern,
             http_entry: http.map(|r| r.wire.clone()),
             parent_pid: std::process::id(),
             confinement: self.confinement.clone(),
+        }
+    }
+
+    /// The answer to a worker's `artifact` query (ADR-0180 D2, D3). A malformed query is a protocol fault
+    /// (`ok:false`), decided before anything is compiled. The class and ring key are the parent's own: a worker
+    /// cannot ask for a first load's priority twice, nor queue under another principal. Blocks on a compile, so
+    /// the exchange's calling thread (which may block) runs it.
+    fn answer_artifact(
+        &self,
+        id: u64,
+        body: &serde_json::Value,
+        principal: &Principal,
+        asked: &mut std::collections::HashSet<String>,
+        deadline_at: Instant,
+        worker_pid: u32,
+    ) -> crate::frames::Answer {
+        let mut phase = phase_timing::parent(worker_pid, "artifact_answer");
+        let loaded = std::cell::Cell::new(false);
+        let answer = self.answer_artifact_inner(id, body, principal, asked, deadline_at, &loaded);
+        // `miss` read the blob to compile; `hit` answered an entry without reading it (a cached one, or another
+        // request's compile); `error` answered a failure or an absent blob.
+        if phase.is_on() {
+            let entry = matches!(&answer, crate::frames::Answer::Ok { fields, .. } if fields["outcome"] == "entry");
+            let cache = if loaded.get() { "miss" } else if entry { "hit" } else { "error" };
+            phase.note(format_args!("cache={cache}"));
+        }
+        answer
+    }
+
+    fn answer_artifact_inner(
+        &self,
+        id: u64,
+        body: &serde_json::Value,
+        principal: &Principal,
+        asked: &mut std::collections::HashSet<String>,
+        deadline_at: Instant,
+        loaded: &std::cell::Cell<bool>,
+    ) -> crate::frames::Answer {
+        use crate::compile_cache::artifact::{Answer as Got, AskClass};
+        use crate::frames::Answer;
+        let fault = || Answer::Err { id, code: "internal".to_string() };
+        let Some(server) = &self.artifact else { return fault() };
+        let member = |name: &str| body.get(name).and_then(|v| v.as_str()).filter(|s| crate::compile_cache::bound::is_hex64(s));
+        let (Some(sha), Some(fp)) = (member("sha"), member("fp")) else { return fault() };
+        if fp != self.engine_fp_hex {
+            // Once per executor: a worker of another engine would otherwise log on every ask.
+            if !self.warned_fp_mismatch.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WORKER,
+                    "artifact query: the worker's engine fingerprint {} is not the parent's {}",
+                    &fp[..16],
+                    &self.engine_fp_hex[..16]
+                );
+            }
+            return fault();
+        }
+        let failed = |f: &crate::compile_cache::lazy::LazyFailure| {
+            let mut fields = serde_json::json!({
+                "outcome": "failed",
+                "class": crate::compile_cache::lazy::class_name(f.class),
+                "detail": f.detail,
+                "retry_after": f.retry_after,
+            });
+            // A refusal for the compiled form's charge says so: the worker answers it as an in-process load does.
+            if f.charge {
+                fields["charge"] = true.into();
+            }
+            Answer::Ok { id, fields, tail: std::sync::Arc::from(Vec::new()) }
+        };
+        // A charge refusal this executor remembers answers without a compile child, as an in-process load does.
+        if let Some(f) = self.inner.remembered_charge(sha) {
+            return failed(&f);
+        }
+        let class = if asked.insert(sha.to_string()) { AskClass::First } else { AskClass::Reload };
+        let deadline = crate::wasm_exec::request_deadline().map_or(deadline_at, |d| d.min(deadline_at));
+        let store = self.inner.store();
+        // A component past the upload cap is never held: the store bounds the read itself. A store error
+        // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
+        // operator's only sight of it.
+        let too_big = std::cell::Cell::new(false);
+        let load = |s: &str| {
+            loaded.set(true);
+            match crate::store::read_blob(&**store, s, crate::store::BlobClass::Component) {
+                Ok(b) => b,
+                Err(e) if crate::store::blob_oversize_len(&e).is_some() => {
+                    too_big.set(true);
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
+                    None
+                }
+            }
+        };
+        let got = server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load);
+        if let (Got::Missing, true) = (&got, too_big.get()) {
+            return failed(&crate::compile_cache::lazy::LazyFailure {
+                class: crate::compile_child::Class::Refused,
+                detail: OVERSIZED_BLOB_DETAIL.to_string(),
+                retry_after: 0,
+                charge: false,
+            });
+        }
+        match got {
+            Got::Entry(bytes) => Answer::Ok { id, fields: serde_json::json!({"outcome": "entry"}), tail: bytes },
+            Got::Failed(f) => {
+                if f.charge {
+                    self.inner.remember_charge(sha, &f);
+                }
+                failed(&f)
+            }
+            Got::Missing => Answer::Ok { id, fields: serde_json::json!({"outcome": "missing"}), tail: std::sync::Arc::from(Vec::new()) },
         }
     }
 
@@ -1013,6 +1201,7 @@ impl ProcessExecutor {
         Option<crate::telemetry::facade::InvokeOutcome>,
     ) {
         use crate::telemetry::facade::WorkerExit;
+        let prepare = phase_timing::stamp();
         static WORKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let blob_scope = format!(
             "{}/w{}",
@@ -1053,11 +1242,19 @@ impl ProcessExecutor {
                 }
             }
         };
+        // A request the worker would refuse for its size never spawns one.
+        if req_json.len() > WORKER_REQUEST_CAP {
+            return (Err(host_err(format!("worker request is over the {WORKER_REQUEST_CAP} bytes a worker reads"))), 0, WorkerExit::SpawnFailed, None);
+        }
         // Taken before the worker exists: a topic deleted after this point may be one the worker wrote to
         // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
         let spawn_mark = self.inner.event_bus().deletion_mark();
         let s0 = self.inner.event_bus().dispatch_mark();
+        let prepared = prepare.map(|s| s.stop());
+        let command_phase = phase_timing::stamp();
         let mut cmd = self.worker_command();
+        let command_built = command_phase.map(|s| s.stop());
+        let spawn_phase = phase_timing::stamp();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1069,6 +1266,14 @@ impl ProcessExecutor {
                 )
             }
         };
+        let spawned = spawn_phase.map(|s| s.stop());
+        let worker_pid = child.id();
+        if let (Some(p), Some(c), Some(s)) = (&prepared, &command_built, &spawned) {
+            p.emit(Side::Parent, worker_pid, "prepare", "");
+            c.emit(Side::Parent, worker_pid, "command", "");
+            s.emit(Side::Parent, worker_pid, "spawn", "");
+        }
+        let write_phase = phase_timing::stamp();
         #[cfg(test)]
         self.spawned_pids.lock().unwrap().push(child.id());
         // From here on a worker process EXISTS and may write the shared store, so
@@ -1083,113 +1288,167 @@ impl ProcessExecutor {
             clean_exit: false,
         };
 
-        // Send the request and close stdin so the worker's `read_to_end` returns.
-        match child.stdin.take() {
-            Some(mut stdin) => {
-                if let Err(e) = stdin.write_all(&req_json) {
-                    // `spawn()` already returned, so the child EXISTS — an
-                    // EPIPE (or any other write error) here means it exited
-                    // or closed its read end before reading, never that it
-                    // "never started". That is not a spawn failure: drop
-                    // `stdin` (closing the pipe, same as the success path)
-                    // and fall through to the wait/drain/decode logic below
-                    // unchanged, so the class comes from what the child
-                    // actually did (`killed`/`decode-failed`/`ok`), never
-                    // folded into `SpawnFailed`. Diagnostic only, and never
-                    // on stdout (worker stdout is sacred on the OTHER side of
-                    // this boundary too, but this is the PARENT's own
-                    // diagnostic channel) — a `tracing` event on target
-                    // `restact.worker` rather than a raw `eprintln!`, so it
-                    // is subject to the same export-filter admission rule
-                    // (D1) as every other diagnostic this crate emits.
+        // One deadline covers the request write, every answer and the reply. It is taken as soon as the worker
+        // exists, so a worker that never reads its request is cut at the same time as one that never replies.
+        let start = Instant::now();
+        let deadline_at = start + Duration::from_millis(self.worker_timeout_ms);
+
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (Err(host_err("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
+        };
+
+        // The request goes out as one `request` frame on a helper thread, so a worker that never reads it
+        // cannot hold this thread past the deadline when a large input fills the pipe. stdin stays open for
+        // the worker's queries; the thread hands it back. The buffer is wiped when the thread drops it.
+        let (wtx, wrx) = std::sync::mpsc::sync_channel::<(std::process::ChildStdin, Result<(), crate::frames::FrameError>)>(1);
+        let writer = std::thread::Builder::new().name("worker-request".into()).spawn(move || {
+            let mut stdin = stdin;
+            let res = crate::frames::write_frame_parts(&mut stdin, crate::frames::FrameType::Request, &[&req_json[..]]);
+            drop(req_json);
+            let _ = wtx.send((stdin, res));
+        });
+        if let Err(e) = writer {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (Err(host_err(format!("spawn request writer: {e}"))), 0, WorkerExit::SpawnFailed, None);
+        }
+        let stdin = match wrx.recv_timeout(deadline_at.saturating_duration_since(Instant::now())) {
+            Ok((stdin, res)) => {
+                if let Err(e) = res {
+                    // The child exists, so a failed write (a worker that exited before it read) is not a
+                    // spawn failure: the class comes from what the exchange below finds.
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_WORKER,
-                        "write worker stdin: {e} (worker spawned; classifying from its exit)"
+                        "write worker request: {e} (worker spawned; classifying from its exit)"
                     );
                 }
-                // `stdin` drops here on EITHER path (success or a write
-                // error), closing the pipe so the worker's `read_to_end`
-                // returns.
+                if let Some(s) = &write_phase {
+                    s.emit(Side::Parent, worker_pid, "request_write", "");
+                }
+                stdin
             }
-            None => {
+            Err(_) => {
+                // Killing the worker closes the pipe, which ends the blocked write.
                 let _ = child.kill();
                 let _ = child.wait();
-                return (
-                    Err(host_err("worker stdin unavailable".into())),
-                    0,
-                    WorkerExit::SpawnFailed,
-                    None,
-                );
-            }
-        }
-
-        // Drain stdout on a thread so a full pipe can't deadlock the wait loop.
-        let mut stdout = match child.stdout.take() {
-            Some(s) => s,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (
-                    Err(host_err("worker stdout unavailable".into())),
-                    0,
-                    WorkerExit::SpawnFailed,
-                    None,
-                );
+                reap.fire();
+                crate::request::mark_unknown_outcome();
+                return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
             }
         };
-        // Read at most what a legitimate reply can hold. Dropping the pipe at the limit ends a worker
-        // that keeps writing.
-        let limit = self.stdout_limit;
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = (&mut stdout).take(limit as u64 + 1).read_to_end(&mut buf);
-            drop(stdout);
-            buf
-        });
 
-        // Hard parent-side deadline: kill a worker that outlives the timeout so a
-        // hang outside wasm can't pin this blocking thread indefinitely (PERF-C1).
-        let deadline = Duration::from_millis(self.worker_timeout_ms);
-        let start = Instant::now();
-        // ADR-0100 D4: captured so the decode-failure
-        // arm below can tell a SIGNAL-killed child (`WorkerExit::Killed`)
-        // apart from a clean exit with unparseable stdout
-        // (`WorkerExit::DecodeFailed`) — both leave `out` empty/garbage, so
-        // only the OS exit status distinguishes them. Every OTHER early
-        // return above this point (serialize/spawn/stdout-take/wait/reader)
-        // means the worker never PRODUCED ANY OUTPUT AT ALL — it never
-        // started, or the parent lost its own handle to it — and is
-        // classified `WorkerExit::SpawnFailed` instead. A stdin-write
-        // failure is deliberately NOT in that list: the child already
-        // spawned by the time a write to it can fail, so it falls through
-        // to this SAME wait/drain/decode path rather than returning early.
+        // A pairwise query ends the exchange (BadAnswer: its answer is over the cap of 0). An artifact query is
+        // served only when the parent holds an artifact server, and otherwise ends it the same way.
+        let limit = self.stdout_limit;
+        let limits = crate::frames::ExchangeLimits {
+            reply_cap: limit,
+            pairwise_answer_cap: 0,
+            artifact_answer_cap: self.artifact.as_ref().map_or(0, |a| a.answer_cap()),
+        };
+        // The shas this exchange has asked for: a repeat is a reload, whatever the worker says.
+        let mut asked = std::collections::HashSet::new();
+        let exchange_phase = phase_timing::stamp();
+        // A granted `commit` request moves the kill later, within a cap (ADR-0185); every kill below reads it.
+        let kill_at = crate::frames::ExchangeDeadline::with_commit_grace(deadline_at, crate::frames::COMMIT_GRACE, crate::frames::COMMIT_GRACE_CAP);
+        let exchange = crate::frames::serve_exchange(stdout, stdin, kill_at.clone(), &limits, |q| match q.kind {
+            crate::frames::QueryKind::Artifact => self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at, worker_pid),
+            crate::frames::QueryKind::Pairwise => crate::frames::Answer::Err { id: q.id, code: "internal".to_string() },
+        });
+        if let Some(s) = &exchange_phase {
+            s.emit(Side::Parent, worker_pid, "exchange", "");
+        }
+
+        // How the worker left, for the exit class: a signal-killed child (`WorkerExit::Killed`) is told apart
+        // from a clean exit with a bad reply (`WorkerExit::DecodeFailed`) only by the OS exit status.
         let mut exit_status: Option<std::process::ExitStatus> = None;
-        let timed_out = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_status = Some(status);
-                    break false;
-                }
-                Ok(None) => {
-                    if start.elapsed() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break true;
+        let mut timed_out = false;
+        let out = match exchange {
+            Ok(payload) => {
+                // The reply is complete. The worker may still be tearing down, so wait for it to exit within the
+                // deadline: a kill that lands now still finds the whole reply, which is used.
+                let exit_wait = phase_timing::parent(worker_pid, "exit_wait");
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            exit_status = Some(status);
+                            break;
+                        }
+                        Ok(None) if Instant::now() >= kill_at.at() => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            timed_out = true;
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            crate::request::mark_unknown_outcome();
+                            return (Err(host_err(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(WORKER_POLL_MS));
                 }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    crate::request::mark_unknown_outcome();
-                    return (
-                        Err(host_err(format!("worker wait: {e}"))),
-                        0,
-                        WorkerExit::SpawnFailed,
-                        None,
-                    );
+                drop(exit_wait);
+                payload
+            }
+            Err(e) => {
+                use crate::frames::{ExchangeError, FrameError};
+                // A worker that closed its stdout without a reply (it crashed, or its answer was lost after it
+                // committed) is waited for until the deadline, so a worker that is still running is not cut
+                // before it finishes; anything else is a protocol fault and is killed now.
+                let eof = matches!(&e, ExchangeError::Frame(FrameError::Io(io)) if io.kind() == std::io::ErrorKind::UnexpectedEof);
+                let mut cut_at_deadline = false;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            exit_status = Some(status);
+                            break;
+                        }
+                        Ok(None) if !eof || Instant::now() >= kill_at.at() => {
+                            cut_at_deadline = eof;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            if eof {
+                                log_commit_overrun(&kill_at);
+                            }
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
                 }
+                // The worker is gone: retire the parent's cached object-index parse BEFORE anything a client
+                // could observe depends on it.
+                reap.fire();
+                crate::request::mark_unknown_outcome();
+                if matches!(e, ExchangeError::Deadline) {
+                    log_commit_overrun(&kill_at);
+                }
+                return match e {
+                    ExchangeError::Deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
+                    _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
+                    // A reply frame over the limit is refused from its header, so the hook usage in it is never
+                    // read: the registrants of hooks it ran are not charged for them. The root verb is charged
+                    // its whole fuel limit (see `charged_fuel`).
+                    ExchangeError::Frame(FrameError::TooLarge { ty: crate::frames::FrameType::Reply, .. }) => {
+                        (Err(over_limit_err(limit)), 0, WorkerExit::DecodeFailed, None)
+                    }
+                    other => {
+                        #[cfg(unix)]
+                        let killed_by_signal =
+                            exit_status.map(|s| std::os::unix::process::ExitStatusExt::signal(&s).is_some()).unwrap_or(false);
+                        #[cfg(not(unix))]
+                        let killed_by_signal = false;
+                        let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
+                        (Err(host_err(format!("worker exchange: {other}; stderr was inherited"))), 0, exit, None)
+                    }
+                };
             }
         };
 
@@ -1197,32 +1456,12 @@ impl ProcessExecutor {
         // anything a client could observe (the events republished below, the
         // response returned after) can depend on it.
         reap.clean_exit = !timed_out && exit_status.is_some_and(|s| s.success());
-        reap.fire();
-
-        let out = match reader.join() {
-            Ok(b) => b,
-            Err(_) => {
-                crate::request::mark_unknown_outcome();
-                return (
-                    Err(host_err("worker stdout reader panicked".into())),
-                    0,
-                    WorkerExit::SpawnFailed,
-                    None,
-                )
-            }
-        };
-        // The reply is cut at the limit, so it cannot be parsed and the hook usage in it is lost: the
-        // registrants of hooks it ran are not charged for them. The root verb is charged its whole fuel
-        // limit (see `charged_fuel`).
-        if out.len() > limit {
-            crate::request::mark_unknown_outcome();
-            return (
-                Err(over_limit_err(limit)),
-                0,
-                WorkerExit::DecodeFailed,
-                None,
-            );
+        {
+            let _reap = phase_timing::parent(worker_pid, "reap");
+            reap.fire();
         }
+        let _settle = phase_timing::parent(worker_pid, "settle");
+
         // A worker killed at the deadline may already have written its whole response; that
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
@@ -1255,6 +1494,11 @@ impl ProcessExecutor {
         };
         if resp.unknown_outcome {
             crate::request::mark_unknown_outcome();
+        }
+        // The worker could not read the store and ran nothing. The answer, detail and `Retry-After` are the
+        // parent's own, the ones the in-process executor gives a fenced verb.
+        if let Some(kind) = resp.store_fault {
+            return (Err(crate::wasm_exec::code_fault_error(kind.into())), 0, WorkerExit::Ok, None);
         }
         // The worker ran nothing: its record differed from the pin. The detail is the parent's own.
         if resp.superseded && http.is_some() {
@@ -1534,6 +1778,10 @@ impl Executor for ProcessExecutor {
     fn identity_disclosed(&self) -> bool {
         self.inner.identity_disclosed()
     }
+    // The parent's own registry and data plane are the inner executor's, so its refusal is the parent's.
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        self.inner.restore_refusal()
+    }
     // State + management plane stay in the parent process.
     fn deploy(
         &self,
@@ -1591,22 +1839,7 @@ impl Executor for ProcessExecutor {
     ) -> Result<DeployInfo, DeployError> {
         self.inner.commit_deploy(route, bytes, prepared, opts)
     }
-    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError> {
-        self.inner.object_create_held(object_path, principal)
-    }
-    fn object_create_held_origin(&self, object_path: &str, principal: &Principal, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
-        self.inner.object_create_held_origin(object_path, principal, origin)
-    }
-    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        self.inner.object_fire_created(object_path, principal)
-    }
-    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
-        self.inner.object_publish_created(object_path, principal)
-    }
-    fn object_discard_created(&self, object_path: &str) {
-        self.inner.object_discard_created(object_path)
-    }
-    fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, DeployError> {
+    fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> {
         self.inner.register_script_runtime(media_type, wasm)
     }
     fn descriptors(&self) -> Vec<VerbInfo> {
@@ -1907,6 +2140,9 @@ impl Executor for ProcessExecutor {
     fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
         self.inner.object_directly_readable_checked(object_path, principal)
     }
+    fn object_write_allowed_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        self.inner.object_write_allowed_checked(object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }
@@ -2173,6 +2409,7 @@ impl ProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::BlobUnbounded;
     use crate::store::{FsStore, Store};
     use crate::wasm_exec::Limits;
     use std::collections::{BTreeMap, HashSet};
@@ -2195,21 +2432,17 @@ mod tests {
             groups: vec!["platform".to_string(), "oncall".to_string()],
             claims,
             actor: None,
-            compile_cache_root: None,
-            compile_cache_key_b64: None,
+            artifact_key_b64: None,
+            artifact_answer_cap: 0,
             identity_key_b64: None,
             identity_disclose_real: false,
             identity_claims: Vec::new(),
-            compile_cache_max_bytes: None,
-            compile_cache_pins: Vec::new(),
-            compile_cache_read_only: false,
             loaded_components_max_bytes: default_loaded_bound(),
             hook_allowance: None,
             deadline_unix_ms: None,
             advertised_features: None,
             blob_scope: String::new(),
             replay_epoch: None,
-            compile: None,
             egress_connector_prefix: Some("connectors/".to_string()),
             secrets_mount_pattern: Some("secrets/{id}".to_string()),
             http_entry: None,
@@ -2350,18 +2583,9 @@ mod tests {
         }
     }
 
-    // ---- ADR-0119 D3 + D8: the compile cache across the worker boundary ----------------
+    // ---- ADR-0119 D3 + D8, ADR-0180: the compile cache and the worker boundary ----------
     //
-    // Compile-red until HE-2 lands. API named here (fixed for HE-2):
-    //   * `WireRequest` gains `compile_cache_root: Option<String>` and
-    //     `compile_cache_key_b64: Option<Zeroizing<String>>` (both `#[serde(default)]`, so a payload without
-    //     them is "no cache"); the parent fills them from its resolved config, the worker builds
-    //     its engine from the same `Config` and reads/writes the same root with that key.
-    //   * `ProcessExecutor::worker_command(&self) -> std::process::Command` (`#[cfg(test)]` is
-    //     fine): the fully-built worker `Command` BEFORE spawn, so a test can read `get_envs()`;
-    //     `run_in_worker_inner` must spawn exactly this command.
-    //   * `WasmtimeExecutor::new_with_compile_cache` / `compile_cache_stats`, as in
-    //     `compile_cache_tests.rs`.
+    // The request carries no cache root, key or compile hand-over; a worker gets components from the parent.
 
     fn cc_tiny_cfg(dir: &std::path::Path) -> crate::compile_cache::CompileCacheConfig {
         let root = dir.join("cc");
@@ -2382,6 +2606,7 @@ mod tests {
         let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         Some(pe)
     }
@@ -2399,56 +2624,45 @@ mod tests {
     }
 
     #[test]
-    fn wire_request_round_trips_the_cache_root_and_key_and_defaults_to_none() {
-        // The key travels on the worker's stdin, never in its environment (D3). Built from JSON so
-        // this pins the WIRE names, not a struct literal.
+    fn the_wire_request_has_no_compile_cache_member() {
+        // A worker holds no compile-cache key, root or compile hand-off (the parent answers its component
+        // queries), so none of those members may exist on the wire, whatever a payload carries.
         let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
             "scopes":[],"roles":[],"claims":{},
-            "compile_cache_root":"/some/cache/root","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+            "compile_cache_root":"/some/cache/root","compile_cache_key_b64":"a2V5LWJ5dGVz",
+            "compile_cache_max_bytes":123456,"compile_cache_pins":["ab"],"compile_cache_read_only":true,
+            "compile":{"exe":"/usr/bin/restactd","memory_mb":256,"cpu_seconds":60,"artifact_cap":1048576,"slots":2}}"#;
         let req: WireRequest = serde_json::from_str(json).unwrap();
-        let again: serde_json::Value = serde_json::to_value(&req).unwrap();
-        assert_eq!(again["compile_cache_root"], "/some/cache/root");
-        assert_eq!(again["compile_cache_key_b64"], "a2V5LWJ5dGVz");
-        let back: WireRequest = serde_json::from_value(again).unwrap();
-        let again2 = serde_json::to_value(&back).unwrap();
-        assert_eq!(again2["compile_cache_root"], "/some/cache/root");
-        // A payload without them (cache off) still decodes: the worker compiles without a disk cache.
-        let legacy = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
-            "scopes":[],"roles":[],"claims":{}}"#;
-        let req: WireRequest = serde_json::from_str(legacy).unwrap();
-        let v = serde_json::to_value(&req).unwrap();
-        assert!(v.get("compile_cache_root").is_none_or(|x| x.is_null()));
-        assert!(v.get("compile_cache_key_b64").is_none_or(|x| x.is_null()));
+        let again = serde_json::to_value(&req).unwrap();
+        for member in [
+            "compile_cache_root",
+            "compile_cache_key_b64",
+            "compile_cache_max_bytes",
+            "compile_cache_pins",
+            "compile_cache_read_only",
+            "compile",
+        ] {
+            assert!(again.get(member).is_none(), "the worker request must not carry `{member}`: {again}");
+        }
     }
 
+    /// ADR-0180 D5: a booted isolating host whose executor cannot serve artifacts refuses, and one that can does not.
     #[test]
-    fn the_worker_request_carries_the_cache_bound() {
-        // ADR-0172 D5: a worker enforces the parent's cap and keeps the parent's runners, so the
-        // request carries both, and whether the parent's lock probe failed. Built from JSON so this
-        // pins the wire names.
-        let pin = "ab".repeat(32);
-        let json = format!(
-            r#"{{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{{}},
-            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz",
-            "compile_cache_max_bytes":123456,"compile_cache_pins":["{pin}","not-a-sha"],"compile_cache_read_only":true}}"#
-        );
-        let req: WireRequest = serde_json::from_str(&json).unwrap();
-        let again: serde_json::Value = serde_json::to_value(&req).unwrap();
-        assert_eq!(again["compile_cache_max_bytes"], 123456, "the cap survives a round trip: {again}");
-        assert_eq!(again["compile_cache_pins"], serde_json::json!([pin, "not-a-sha"]), "the pin set survives, undecided");
-        assert_eq!(again["compile_cache_read_only"], true, "the read-only flag survives");
-        let back: WireRequest = serde_json::from_value(again).unwrap();
-        let twice = serde_json::to_value(&back).unwrap();
-        assert_eq!(twice["compile_cache_max_bytes"], 123456);
-        assert_eq!(twice["compile_cache_read_only"], true);
-
-        // A payload without them is the default cap, no pins and a writable cache.
-        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
-            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
-        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
-        assert!(v.get("compile_cache_max_bytes").is_none_or(|x| x.is_null()), "no cap on the wire means the default: {v}");
-        assert!(v.get("compile_cache_pins").is_none_or(|x| x.is_null() || x == &serde_json::json!([])), "no pins: {v}");
-        assert!(v.get("compile_cache_read_only").is_none_or(|x| x == &serde_json::json!(false)), "writable: {v}");
+    fn a_booted_host_without_an_artifact_server_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let bare = WasmtimeExecutor::new(store).unwrap();
+        let err = ProcessExecutor::for_boot(bare, Some(dir.path().to_str().unwrap().to_string())).err().expect("a bare executor has no artifact server");
+        assert!(err.to_string().contains("compile cache and compile child"), "{err}");
+        let Some(host) = host_binary() else {
+            eprintln!("  (skip) restactd binary not built");
+            return;
+        };
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cc_tiny_cfg(dir.path()))).unwrap();
+        inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host).memory_mb(512).cpu_seconds(60)));
+        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
+        ProcessExecutor::for_boot(inner, Some(dir.path().to_str().unwrap().to_string())).expect("control: a compile cache and child serve artifacts");
     }
 
     const LOADED_BOUND_WIRE: &str = "loaded_components_max_bytes";
@@ -2555,22 +2769,18 @@ mod tests {
         }
     }
 
-    /// restact#386: the base64 key the parent builds for each worker request is a secret copy of
-    /// the cache key, so it is held in `Zeroizing` and wiped when the request drops. Pinned on
-    /// the type: this stops compiling if the field goes back to a plain `String`.
+    /// restact#386: the base64 key the parent builds for each worker request is a secret, so it is held in
+    /// `Zeroizing` and wiped when the request drops. Pinned on the type: this stops compiling if the field goes
+    /// back to a plain `String`.
     #[test]
     fn the_worker_wire_key_is_held_in_a_zeroizing_string() {
         fn takes_zeroizing(_: &Option<zeroize::Zeroizing<String>>) {}
         let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
             "scopes":[],"roles":[],"claims":{},
-            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+            "artifact_key_b64":"a2V5LWJ5dGVz","artifact_answer_cap":1024}"#;
         let req: WireRequest = serde_json::from_str(json).unwrap();
-        takes_zeroizing(&req.compile_cache_key_b64);
-        assert_eq!(req.compile_cache_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
-        // The parent-side producer hands the same wiped type over, not a bare String.
-        fn producer_is_zeroizing(_: Option<(String, zeroize::Zeroizing<String>)>) {}
-        let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).unwrap();
-        producer_is_zeroizing(exec.compile_cache_for_worker());
+        takes_zeroizing(&req.artifact_key_b64);
+        assert_eq!(req.artifact_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
     }
 
     #[test]
@@ -2656,7 +2866,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_reuses_the_parents_entry_and_recompiles_a_tampered_one() {
+    fn a_workers_invoke_leaves_a_good_entry_alone_and_the_parent_replaces_a_tampered_one() {
         let Some(demo) = demo_bytes() else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
@@ -2675,13 +2885,13 @@ mod tests {
         let warm_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
 
-        // A worker invocation is correct and leaves the verified entry untouched (a hit).
+        // A worker invocation is correct and leaves the verified entry untouched (the parent's hit).
         let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke");
         assert!(String::from_utf8_lossy(&out).contains("hi"));
-        assert_eq!(std::fs::read(&path).unwrap(), warm, "the worker did not rewrite a good entry");
+        assert_eq!(std::fs::read(&path).unwrap(), warm, "a good entry was not rewritten");
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), warm_mtime);
 
-        // Tamper. The worker must still answer correctly (D5) and rewrite the entry.
+        // Tamper. The invocation must still answer correctly (D5) and the parent rewrites the entry.
         let mut bad = warm.clone();
         let i = bad.len() - 1;
         bad[i] ^= 0xFF;
@@ -2689,7 +2899,7 @@ mod tests {
         let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke after tamper");
         assert!(String::from_utf8_lossy(&out).contains("hi"), "still correct after tamper");
         let healed = std::fs::read(&path).unwrap();
-        assert_ne!(healed, bad, "the worker overwrote the tampered entry (it shares the parent's root and key)");
+        assert_ne!(healed, bad, "the parent overwrote the tampered entry");
 
         // The rewritten entry verifies for a fresh process-side load.
         let probe_dir = tempfile::tempdir().unwrap();
@@ -2700,13 +2910,13 @@ mod tests {
         .unwrap();
         probe.compile(&demo).unwrap();
         let s = probe.compile_cache_stats();
-        assert_eq!((s.hits, s.rejected), (1, 0), "the worker's rewrite is sealed under the parent's key");
+        assert_eq!((s.hits, s.rejected), (1, 0), "the rewrite is sealed under the cache key");
     }
 
     #[test]
-    fn a_worker_cannot_use_an_entry_planted_without_the_key() {
+    fn an_entry_planted_without_the_key_is_replaced_by_the_parent_for_a_worker() {
         // A filesystem attacker plants a valid-looking entry for the right component, sealed under
-        // a key of their own. The worker (key from the parent) must not load it.
+        // a key of their own. The parent must not load it, so the worker gets a fresh one.
         let Some(demo) = demo_bytes() else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
@@ -3013,6 +3223,7 @@ mod tests {
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         Some((pe, dir))
     }
@@ -3056,6 +3267,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.with_test_compile_child();
         pe.set_exe(host);
         pe.deploy("pw:undecided", &demo, opts()).expect("deploy");
         let anon = Principal::anonymous();
@@ -3138,6 +3350,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         let anon = Principal::anonymous();
 
@@ -3162,35 +3375,30 @@ mod tests {
     }
 
     /// A worker whose wasm deadline has already passed starts no frame: the response is a
-    /// timeout (504) that consumed no fuel. Drives the real worker binary with a raw request, so
-    /// it pins the call site in `invoke_core`, not only the deadline helper.
+    /// timeout (504) that consumed no fuel. Drives the real worker binary behind a proxy that overrides the
+    /// request's deadline, so it pins the call site in `invoke_core`, not only the deadline helper.
     #[test]
     fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
         let Some(demo) = demo_bytes() else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
-        let Some((pe, _dir)) = process_executor_with_host() else {
+        let Some((mut pe, dir)) = process_executor_with_host() else {
             require_llm_test_artifacts_or_skip("restactd binary not built");
             return;
         };
+        let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(dir.path(), &host_binary().expect("restactd binary"));
+        pe.set_exe(proxy);
         pe.deploy("pw:echo", &demo, opts()).expect("deploy");
-        let mut req = serde_json::json!({
-            "root": "pw:echo", "input_b64": b64(b"echo hi"), "principal": null, "required": null,
-            "parent_pid": std::process::id(), "confinement": "skip",
-        });
-        let run = |req: &serde_json::Value| -> WireResponse {
-            let mut child = pe.worker_command().spawn().expect("spawn worker");
-            child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
-            let mut out = Vec::new();
-            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
-            let _ = child.wait();
-            serde_json::from_slice(&out).expect("a WireResponse on stdout")
+        let run = |patch: &serde_json::Value| -> (Result<Vec<u8>, InvokeError>, WireResponse) {
+            std::fs::write(out.join("patch.json"), patch.to_string()).unwrap();
+            let got = pe.invoke("pw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec());
+            let reply = std::fs::read(out.join("reply.json")).expect("the worker's reply frame");
+            (got, serde_json::from_slice(&reply).expect("a WireResponse in the reply frame"))
         };
-        let ok = run(&req);
+        let (_, ok) = run(&serde_json::json!({}));
         assert!(ok.ok, "control: with no deadline the verb runs: {:?}", ok.detail);
-        req["deadline_unix_ms"] = serde_json::json!(1);
-        let late = run(&req);
+        let (_, late) = run(&serde_json::json!({"deadline_unix_ms": 1}));
         assert!(!late.ok);
         assert_eq!(late.status, Some(504), "{:?}", late.detail);
         assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
@@ -3447,6 +3655,7 @@ mod tests {
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
         let src = r#"function invoke(i) {
@@ -3523,6 +3732,7 @@ mod tests {
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         pe.deploy("pw:reap", &demo, opts()).expect("deploy");
 
@@ -3602,6 +3812,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         let mut o = opts();
         o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
@@ -3638,7 +3849,7 @@ mod tests {
         assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "the worker never wrote its blob before the kill, so the case is vacuous");
         assert!(!store.get_attrs("pw/e5").unwrap().contains_key("$blob"), "the killed worker committed no reference");
         assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
-        assert!(store.get_blob(&sha).unwrap().is_none(), "and the store agrees");
+        assert!(store.blob_unbounded(&sha).unwrap().is_none(), "and the store agrees");
     }
 
     /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.
@@ -3672,6 +3883,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         let mut o = opts();
         o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
@@ -3712,9 +3924,9 @@ mod tests {
             .expect_err("the killed worker answers no result");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         watcher.join().unwrap();
-        // A SIGKILLed worker writes nothing, so its reply cannot be decoded: not the deadline's `Timeout`.
+        // A SIGKILLed worker writes no reply frame, so the exchange breaks: not the deadline's `Timeout`.
         assert!(
-            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("decode worker response")),
+            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("worker exchange: frame i/o")),
             "the worker must die by the kill, not its own deadline: got {err:?}"
         );
         let planted = worker_tmp.lock().unwrap().clone().expect("the watcher never found the live worker, so the case is vacuous");
@@ -4632,10 +4844,15 @@ mod tests {
             // tag"). The kernel execs it directly off its shebang line
             // (`Command::new` passes no args); it ignores stdin.
             let responder = dir.path().join("no_tag_responder.sh");
-            let body = format!(
-                "#!/bin/sh\ncat <<'EOF'\n{{\"ok\":false,\"output_b64\":null,\"status\":500,\
-                 \"code\":\"{code}\",\"detail\":\"d\",\"consumed_fuel\":0,\"events\":[]}}\nEOF\n"
+            let reply_file = dir.path().join("no_tag_reply.bin");
+            write_framed(
+                &reply_file,
+                format!(
+                    "{{\"ok\":false,\"output_b64\":null,\"status\":500,\"code\":\"{code}\",\"detail\":\"d\",\"consumed_fuel\":0,\"events\":[]}}"
+                )
+                .as_bytes(),
             );
+            let body = format!("#!/bin/sh\ncat '{}'\n", reply_file.display());
             std::fs::write(&responder, body).expect("write no-tag responder script");
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -4681,7 +4898,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reply = r#"{"ok":true,"output_b64":"","consumed_fuel":0,"hook_usage":[["bob",1000],["mallory",1000]]}"#;
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
+        let reply_file = dir.path().join("reply.bin");
+        write_framed(&reply_file, reply.as_bytes());
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply_file.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -4769,7 +4988,7 @@ mod tests {
     fn stub_worker(reply: &str) -> (ProcessExecutor, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         stub_worker_sh(dir, &format!("cat '{}'", body.display()))
     }
 
@@ -4778,7 +4997,7 @@ mod tests {
     fn stub_worker_sh(dir: tempfile::TempDir, script_body: &str) -> (ProcessExecutor, tempfile::TempDir) {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\n{script_body}\n")).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\n{script_body}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
@@ -4840,7 +5059,7 @@ mod tests {
     fn gated_stub_worker(reply: &str) -> (ProcessExecutor, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         let (started, go) = (dir.path().join("started"), dir.path().join("go"));
         let script = format!(
             "touch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'",
@@ -4947,13 +5166,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         let (started, go) = (dir.path().join("started"), dir.path().join("go"));
         let script = dir.path().join("stub-worker.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
                 started.display(),
                 go.display(),
                 body.display()
@@ -5245,13 +5464,13 @@ mod tests {
             [keep, "note", "{}", true]
         ]));
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         let (started, go) = (dir.path().join("started"), dir.path().join("go"));
         let script = dir.path().join("stub-worker.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
                 started.display(),
                 go.display(),
                 body.display()
@@ -5309,13 +5528,13 @@ mod tests {
             [keep, "note", "{}", true]
         ]));
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         let (started, go) = (dir.path().join("started"), dir.path().join("go"));
         let script = dir.path().join("stub-worker.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
                 started.display(),
                 go.display(),
                 body.display()
@@ -5379,16 +5598,16 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let body = dir.path().join("reply.json");
-        std::fs::write(
+        write_framed(
             &body,
             events_reply(serde_json::json!([
                 [raced, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
                 [kept, "note", "{}", true]
-            ])),
-        )
-        .unwrap();
+            ]))
+            .as_bytes(),
+        );
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", body.display())).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", body.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
         inner.event_bus().set_transport(pg.event_transport.clone());
@@ -5598,9 +5817,15 @@ mod tests {
     #[cfg(unix)]
     fn the_parent_stops_reading_a_worker_that_never_stops_writing() {
         let pad = "x".repeat(1024);
+        // A reply frame header that claims a megabyte, then padding for as long as the pipe stays open.
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("header.bin");
+        let mut head = (1u32 + 1024 * 1024).to_be_bytes().to_vec();
+        head.push(crate::frames::FrameType::Reply.byte());
+        std::fs::write(&header, head).unwrap();
         let (mut pe, _dir) = stub_worker_sh(
-            tempfile::tempdir().unwrap(),
-            &format!("while :; do printf '%s' '{pad}' || exit 1; sleep 0.01; done"),
+            dir,
+            &format!("cat '{}'; while :; do printf '%s' '{pad}' || exit 1; sleep 0.01; done", header.display()),
         );
         pe.set_stdout_limit(4 * 1024);
         pe.set_worker_timeout_ms(4000);
@@ -5632,8 +5857,11 @@ mod tests {
         let pad = "x".repeat(8 * 1024);
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("stub-worker.sh");
-        let flood = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{pad}'\n");
-        let quiet = "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"ok\":true,\"output_b64\":\"\",\"consumed_fuel\":0}'\n";
+        let (flood_file, quiet_file) = (dir.path().join("flood.bin"), dir.path().join("quiet.bin"));
+        write_framed(&flood_file, pad.as_bytes());
+        write_framed(&quiet_file, br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#);
+        let flood = format!("#!/bin/sh\ncat '{}'\n", flood_file.display());
+        let quiet = format!("#!/bin/sh\ncat '{}'\n", quiet_file.display());
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(Some(500), None); // far below the verb's fuel limit
@@ -5657,7 +5885,7 @@ mod tests {
         let who = tenant("flooder");
 
         // Control: a worker that answers within the limit and reports no fuel is charged nothing.
-        write_script(quiet);
+        write_script(&quiet);
         let _ = pe.invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new());
         assert!(pe.quota_exceeded("flooder").is_none(), "control: a reply within the limit is charged what it measured");
 
@@ -5699,6 +5927,7 @@ mod tests {
             http: None,
             superseded: false,
             unknown_outcome: false,
+            store_fault: None,
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
         assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
@@ -5721,7 +5950,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reply = r#"{"ok":true,"output_b64":"","consumed_fuel":0,"hook_usage":[["peer",1000]]}"#;
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
+        let reply_file = dir.path().join("reply.bin");
+        write_framed(&reply_file, reply.as_bytes());
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply_file.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -5998,11 +6229,11 @@ mod tests {
         );
     }
 
-    // ---- ADR-0164 D5: the worker's environment carries no compile limit ------------
+    // ---- ADR-0180 D5: the worker's environment carries no compile setting ------------
 
     #[test]
     fn the_worker_command_removes_every_compile_variable() {
-        // The hand-off carries the limits, so the environment must carry none (ADR-0164 D5). The worker starts from
+        // A worker compiles nothing and holds no cache (ADR-0180), so the environment carries none. It starts from
         // a cleared environment, so none of them is set on the command, whatever the test's own environment holds.
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(tmp.path())).unwrap());
@@ -6569,6 +6800,7 @@ mod tests {
         ("management.rs", "the serving parent's management handlers"),
         ("mcp_facet.rs", "the serving parent's router"),
         ("origin_guard.rs", "the serving parent's transport guard"),
+        ("claim_limiter.rs", "the serving parent's claim limiter: permits are taken only in its HTTP handlers, never in a worker"),
         ("principal_inflight.rs", "the serving parent's per-principal slots"),
         ("registrations.rs", "the serving parent's schedule and subscription timers"),
         ("response_budget.rs", "the serving parent's response-byte budget"),
@@ -6655,14 +6887,14 @@ mod tests {
         ("RESTACT_BIND", "only the serving parent binds; a worker serves no HTTP"),
         ("RESTACT_BUILTIN_SITE", "only the server's router mounts the site; a worker serves no HTTP"),
         ("RESTACT_CHECKPOINT_DIR", "only the serving parent checkpoints"),
-        ("RESTACT_COMPILE_ALLOW_UNENFORCED", "a worker compiles in a child under the limits the parent sends on stdin"),
-        ("RESTACT_COMPILE_CACHE_DIR", "the cache root travels in the request, never the environment"),
-        ("RESTACT_COMPILE_CACHE_KEY_FILE", "the cache key travels in the request; a worker never reads the key file"),
-        ("RESTACT_COMPILE_CACHE_MAX_BYTES", "the cap travels in the request"),
+        ("RESTACT_COMPILE_ALLOW_UNENFORCED", "only the parent compiles; a worker asks it for components (ADR-0180 D5)"),
+        ("RESTACT_COMPILE_CACHE_DIR", "only the parent holds a cache root; a worker holds none (ADR-0180 D3)"),
+        ("RESTACT_COMPILE_CACHE_KEY_FILE", "only the parent reads the cache key; a worker holds none (ADR-0180 D3)"),
+        ("RESTACT_COMPILE_CACHE_MAX_BYTES", "only the parent bounds the cache"),
         ("RESTACT_COMPILE_CHILD", "marks a compile child, which the parent starts with its own cleared environment; a worker must never carry it"),
-        ("RESTACT_COMPILE_CONCURRENCY", "the pool size travels in the request"),
-        ("RESTACT_COMPILE_CPU_SECONDS", "the compile limit travels in the request"),
-        ("RESTACT_COMPILE_MAX_MEMORY_MB", "the compile limit travels in the request"),
+        ("RESTACT_COMPILE_CONCURRENCY", "only the parent has a compile pool"),
+        ("RESTACT_COMPILE_CPU_SECONDS", "only the parent compiles"),
+        ("RESTACT_COMPILE_MAX_MEMORY_MB", "only the parent compiles"),
         ("RESTACT_CONFINE_PROBE_CHILD", "the parent sets it on its boot probe child alone, whose environment is otherwise empty; a worker never holds it"),
         ("RESTACT_DURABLE_EVENTS", "only the serving parent opens the durable event log"),
         ("RESTACT_EGRESS_ALLOW", "the worker's own read finds nothing; the parent hands over the resolved connector prefix"),
@@ -6706,6 +6938,8 @@ mod tests {
         ("RESTACT_SSE_MAX_SECS", "the serving parent bounds one SSE stream; a worker serves none"),
         ("RESTACT_TEST_CHECKPOINT_PAUSE_DIR", "a test hook in the checkpoint, which only the server runs"),
         ("RESTACT_TEST_COMPILE_CHILD", "a debug-only seam the parent sets on a compile child it builds; the child's environment is otherwise empty, so no worker holds it"),
+        ("RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR", "a debug-only pause in the parent's compile hand-off; a worker compiles nothing"),
+        ("RESTACT_TEST_COMPILE_HIT_PAUSE_DIR", "a debug-only pause in the parent's cache hit; a worker holds no cache"),
         ("RESTACT_TEST_COMPILE_PROBE_FAIL", "a debug-only hook in the parent's boot probe"),
         ("RESTACT_TEST_READ_PAUSE_DIR", "a debug-only pause inside the parent's covered reads, which hold their permit in the request path"),
         ("RESTACT_TRUSTED_GROUPS_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
@@ -6862,6 +7096,245 @@ mod tests {
                 !WORKER_INHERITED.contains(name) && !WORKER_INHERITED_PG.contains(name) && !HANDED_OVER.contains(name),
                 "{name} is both parent-only and given to the worker"
             );
+        }
+    }
+
+    // ---- the worker holds no compile-cache key: what its stdin carries and how it answers ----
+
+    /// Writes a reply as a worker does: one `reply` frame.
+    fn write_framed(path: &std::path::Path, reply: &[u8]) {
+        std::fs::write(path, crate::frames::reply_frame(reply)).unwrap();
+    }
+
+    /// A `#!/bin/sh` worker stand-in: the shell script `body` under `dir`. The worker environment is cleared,
+    /// so the script uses absolute paths only.
+    fn fake_worker(dir: &std::path::Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-worker.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn abs_cat() -> &'static str {
+        ["/usr/bin/cat", "/bin/cat"].into_iter().find(|p| std::path::Path::new(p).exists()).expect("a cat binary")
+    }
+
+    /// Invokes the deployed demo against a worker that copies its stdin to a file, and returns those bytes.
+    /// The worker is killed at the short deadline, so a parent that keeps stdin open still yields a capture.
+    fn capture_worker_stdin(mut pe: ProcessExecutor, dir: &std::path::Path, demo: &[u8]) -> Option<Vec<u8>> {
+        let out = dir.join("captured");
+        pe.set_exe(fake_worker(dir, &format!("exec {} > {}", abs_cat(), out.display())));
+        pe.set_worker_timeout_ms(2000);
+        if pe.deploy("ccw:echo", demo, opts()).is_err() {
+            eprintln!("SKIP: the deploy did not complete here");
+            return None;
+        }
+        let _ = pe.invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec());
+        Some(std::fs::read(&out).expect("the fake worker captured its stdin"))
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn the_worker_request_on_stdin_carries_no_cache_key() {
+        use base64::Engine as _;
+        let Some(demo) = demo_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let key = std::fs::read(cfg.root().join("key")).unwrap();
+        assert_eq!(key.len(), 32);
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let needles: Vec<Vec<u8>> = vec![
+            key.clone(),
+            hex.into_bytes(),
+            base64::engine::general_purpose::STANDARD.encode(&key).into_bytes(),
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(&key).into_bytes(),
+            base64::engine::general_purpose::URL_SAFE.encode(&key).into_bytes(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key).into_bytes(),
+        ];
+        let Some(bytes) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+        assert!(!bytes.is_empty(), "the capture saw the request (so the check below is not vacuous)");
+        assert!(contains(&bytes, b"\"root\""), "the capture holds the request's members");
+        for n in &needles {
+            assert!(!contains(&bytes, n), "the request carries the compile-cache key");
+        }
+        for member in ["compile_cache_root", "compile_cache_key_b64", "compile_cache_max_bytes", "compile_cache_pins", "compile_cache_read_only"] {
+            assert!(!contains(&bytes, member.as_bytes()), "the request carries `{member}`");
+        }
+    }
+
+    #[test]
+    fn the_worker_request_carries_no_compile_hand_off() {
+        let Some(demo) = demo_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg)).unwrap();
+        inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host.clone())));
+        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
+        let Some(bytes) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+        assert!(contains(&bytes, b"\"root\""), "the capture holds the request's members");
+        assert!(!contains(&bytes, b"\"compile\""), "the request carries a compile hand-off");
+        assert!(!contains(&bytes, host.to_string_lossy().as_bytes()), "the request names the compile child's binary");
+    }
+
+    #[test]
+    fn the_worker_request_is_one_request_frame() {
+        let Some(demo) = demo_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let Some(b) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+        assert!(b.len() > 5, "the capture holds a frame header and a payload: {} bytes", b.len());
+        let len = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, b.len() - 4, "the length prefix counts the type byte and the payload, and nothing follows");
+        assert_eq!(b[4], crate::frames::FrameType::Request.byte(), "the first frame is a request");
+        let v: serde_json::Value = serde_json::from_slice(&b[5..]).expect("the payload is the request JSON");
+        assert!(v.is_object(), "{v}");
+    }
+
+    /// Runs the demo against a worker that prints `reply` (a file the test wrote) and exits.
+    fn invoke_against_canned_reply(reply: &[u8]) -> Option<Result<Vec<u8>, InvokeError>> {
+        let demo = demo_bytes().or_else(|| {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            None
+        })?;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(mut pe) = cc_process_executor(dir.path(), &cfg) else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return None;
+        };
+        let canned = dir.path().join("canned-reply");
+        std::fs::write(&canned, reply).unwrap();
+        pe.set_exe(fake_worker(dir.path(), &format!("exec {} {}", abs_cat(), canned.display())));
+        pe.set_worker_timeout_ms(5000);
+        pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
+        Some(pe.invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec()))
+    }
+
+    fn canned_response() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "ok": true, "output_b64": b64(b"framed ok"), "status": null, "code": null, "detail": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_unframed_worker_reply_fails_internal() {
+        // Only a typed reply frame is a reply: a worker that writes bare JSON is a
+        // protocol fault, never a success.
+        let Some(r) = invoke_against_canned_reply(&canned_response()) else { return };
+        match r {
+            Err(InvokeError::Remote { status: 500, code, .. }) => assert_eq!(code, "internal"),
+            other => panic!("an unframed reply must fail 500 internal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reply_frame_from_the_worker_is_accepted() {
+        let Some(r) = invoke_against_canned_reply(&crate::frames::reply_frame(&canned_response())) else { return };
+        let out = r.expect("a reply frame around a valid response is the worker's answer");
+        assert_eq!(out, b"framed ok");
+    }
+
+    // ---- the frames on the pipes, with no query kind enabled ----
+
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_that_stalls_before_replying_is_cut_at_the_worker_timeout() {
+        let (mut pe, _dir) = stub_worker_sh(tempfile::tempdir().unwrap(), "exec sleep 30");
+        pe.set_worker_timeout_ms(500);
+        let t0 = Instant::now();
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a worker that never replies is a failure");
+        assert!(matches!(err, InvokeError::Timeout), "{err:?}");
+        assert!(t0.elapsed() < Duration::from_secs(10), "cut at the deadline: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_that_dies_mid_reply_fails_internal() {
+        // A complete, valid reply under a header that claims 100 more bytes than it carries: the worker is
+        // gone before the rest arrives, so only a short read can make this fail.
+        let dir = tempfile::tempdir().unwrap();
+        let reply = br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#;
+        let mut bytes = (u32::try_from(reply.len() + 100 + 1).unwrap()).to_be_bytes().to_vec();
+        bytes.push(crate::frames::FrameType::Reply.byte());
+        bytes.extend_from_slice(reply);
+        let partial = dir.path().join("partial.bin");
+        std::fs::write(&partial, bytes).unwrap();
+        let (pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'; kill -9 $$", partial.display()));
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("half a reply is a failure");
+        assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_reply_after_a_refused_query_is_never_accepted() {
+        // The query ends the exchange: the valid reply right behind it is not read.
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        let json = crate::frames::encode_query(1, crate::frames::QueryKind::Pairwise, &serde_json::json!({})).unwrap();
+        crate::frames::write_frame(&mut bytes, crate::frames::FrameType::Query, &json).unwrap();
+        bytes.extend(crate::frames::reply_frame(br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#));
+        let both = dir.path().join("both.bin");
+        std::fs::write(&both, bytes).unwrap();
+        let (pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'", both.display()));
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a reply behind a refused query is not an answer");
+        assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_query_from_a_worker_is_refused_and_ends_the_invocation_at_once() {
+        for kind in [crate::frames::QueryKind::Pairwise, crate::frames::QueryKind::Artifact] {
+            let dir = tempfile::tempdir().unwrap();
+            let query = dir.path().join("query.bin");
+            let mut bytes = Vec::new();
+            let json = crate::frames::encode_query(1, kind, &serde_json::json!({})).unwrap();
+            crate::frames::write_frame(&mut bytes, crate::frames::FrameType::Query, &json).unwrap();
+            std::fs::write(&query, bytes).unwrap();
+            // The worker asks and then waits for its answer, as a real one does.
+            let (mut pe, dir) = stub_worker_sh(dir, &format!("cat '{}'; exec sleep 30", query.display()));
+            pe.set_worker_timeout_ms(20_000);
+            let t0 = Instant::now();
+            let err = pe
+                .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("no query kind is enabled, so none is answered");
+            assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{kind:?}: {err:?}");
+            assert!(t0.elapsed() < Duration::from_secs(10), "{kind:?}: the refusal ended the worker, not the deadline: {:?}", t0.elapsed());
+            drop(dir);
         }
     }
 }

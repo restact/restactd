@@ -90,6 +90,22 @@ pub(crate) mod compile_child_domain_tests;
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+#[cfg(test)]
+mod runner_compile_limit_tests;
+/// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
+#[cfg(test)]
+pub(crate) mod process_artifact_tests;
+#[cfg(test)]
+pub(crate) mod artifact_accessor_tests;
+/// The worker side of the artifact query (ADR-0180 D2, D3).
+#[cfg(test)]
+pub(crate) mod worker_artifact_tests;
+/// A real worker whose artifact channel breaks ends at once with no reply (ADR-0180 D4).
+#[cfg(test)]
+pub(crate) mod worker_channel_break_tests;
+/// A real worker holds no cache root, key or compile hand-over, and refuses a half-open artifact channel (ADR-0180 D5).
+#[cfg(test)]
+pub(crate) mod worker_no_cache_key_tests;
 /// The operator's log line for a deploy refused for its charge.
 #[cfg(test)]
 pub(crate) mod compile_charge_log_tests;
@@ -125,6 +141,8 @@ pub(crate) mod schedule_delete_tests;
 #[cfg(test)]
 pub(crate) mod registration_blocking_tests;
 pub(crate) mod registration_churn_tests;
+#[cfg(test)]
+pub(crate) mod registration_read_blocking_tests;
 #[cfg(test)]
 pub(crate) mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
@@ -174,7 +192,13 @@ pub(crate) mod delegation_client_subject_tests;
 #[cfg(test)]
 pub(crate) mod fault_store_tests;
 #[cfg(test)]
+pub(crate) mod fenced_record_tests;
+#[cfg(test)]
+pub(crate) mod registry_restore_work_tests;
+#[cfg(test)]
 pub(crate) mod blocking_offload_tests;
+#[cfg(test)]
+pub(crate) mod idem_runtime_thread_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -187,6 +211,16 @@ pub(crate) mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 pub(crate) mod dropped_write_tests;
+// restactd#1793: a refused batch on the filesystem store leaves none of its rows behind.
+#[cfg(test)]
+pub(crate) mod fs_batch_rollback_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_tests;
+#[cfg(test)]
+pub(crate) mod fs_batch_isolation_tests;
+// restactd#1793: an isolated worker is never killed part-way through its commit.
+#[cfg(test)]
+pub(crate) mod fs_batch_commit_grace_tests;
 #[cfg(test)]
 pub(crate) mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
@@ -253,6 +287,8 @@ pub(crate) mod source_validate_budget_tests;
 #[cfg(test)]
 pub(crate) mod sec_principal_tests;
 #[cfg(test)]
+pub(crate) mod root_scope_matrix_tests;
+#[cfg(test)]
 pub(crate) mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
@@ -264,6 +300,9 @@ pub(crate) mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 pub(crate) mod strict_deploy_params_1153_tests;
+// A verb definition under a coupled binding mode needs write authority over the object, not only ownership.
+#[cfg(test)]
+pub(crate) mod binding_write_gate_1834_tests;
 
 // The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
 #[cfg(test)]
@@ -305,6 +344,8 @@ pub(crate) mod webhook_verify_tests;
 pub(crate) mod requires_features_1159_tests;
 #[cfg(test)]
 pub(crate) mod requires_invoke_paths_tests;
+#[cfg(test)]
+pub(crate) mod object_read_tier_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -312,9 +353,15 @@ pub(crate) mod compile_cache_tests;
 // The secrets-mount DELETE is one critical section (restact#584).
 #[cfg(test)]
 pub(crate) mod secret_mount_lock_tests;
+/// restactd#1690: blob reads are bounded by their class ceiling.
+#[cfg(test)]
+pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
+/// restactd#1816: a worker's restore reads no deployed code it does not run; every writer records the kind.
+#[cfg(test)]
+pub(crate) mod restore_blob_read_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 pub(crate) mod blob_write_tests;
@@ -387,6 +434,9 @@ pub(crate) mod confine_tests;
 #[cfg(test)]
 pub(crate) mod identity_key_tests;
 
+/// ADR-0181: `set-subject` needs the caller's consent unless the frame is on an owner-rooted chain.
+#[cfg(test)]
+pub(crate) mod set_subject_consent_tests;
 /// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
 #[cfg(test)]
 pub(crate) mod set_subject_tests;
@@ -398,3 +448,21 @@ pub(crate) mod sse_event_gate_tests;
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]
 pub(crate) mod frames_tests;
+
+/// A stored blob read with no bound, for tests that inspect what a store holds. Production reads always pass a
+/// class ceiling, so this exists only here.
+#[cfg(test)]
+pub(crate) trait BlobUnbounded {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>>;
+}
+
+#[cfg(test)]
+impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(match self.get_blob_bounded(sha256, u64::MAX)? {
+            crate::store::BlobRead::Found(b) => Some(b),
+            crate::store::BlobRead::Missing => None,
+            crate::store::BlobRead::TooLarge { .. } => unreachable!("no blob exceeds u64::MAX"),
+        })
+    }
+}

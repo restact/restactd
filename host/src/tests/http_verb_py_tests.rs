@@ -612,11 +612,13 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
         let root = uniq("t15f").replace('-', "");
         let log = format!("{root}log");
         let q = format!("{HTTP_ACTION}&request_headers=x-a&object=allow&exec=public");
+        // A hook fired by a write inside a verb runs within what is left of that root verb's wall, so the root gets the long limit too.
+        let wq = format!("{q}&wall_ms=30000");
         let hook = format!("def invoke(i):\n    try:\n        v = str(request.header('x-a'))\n    except Exception:\n        v = 'ERR'\n    obj.set_at('{log}', 'seen', v)\n    return 'ok'\n");
-        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &q, &hook).await;
+        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &wq, &hook).await;
         let src = format!("def handle(i):\n    obj.set_at('{root}/w1', 'k', 'v')\n    return {{'body': 'self=' + str(request.header('x-a'))}}\n");
         let route = format!("{root}x:run");
-        deploy(&st, &route, &q, &src).await;
+        deploy(&st, &route, &wq, &src).await;
         let o = post_headers(&st, &route, &[("x-a", "alpha")]).await;
         assert_eq!(o.text, "self=alpha", "[{be}] control: {}", o.text);
         let req = Request::builder()
@@ -627,8 +629,9 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
             .body(Body::empty())
             .expect("request");
         let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
-        assert_eq!(resp.status(), StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired)");
+        let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        assert_eq!(status, StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired; a hook that did not fire logs `[hook ...] not fired: <reason>` on the host's stderr): {}", String::from_utf8_lossy(&bytes));
         let t = String::from_utf8_lossy(&bytes).into_owned();
         assert!(t.contains("None") && !t.contains("alpha") && !t.contains("ERR"), "[{be}] the hook read none: {t}");
     }

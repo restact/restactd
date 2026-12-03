@@ -40,6 +40,7 @@ fn declare(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, read:
 
 fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, inherit: bool, read: Subject, write: Subject) {
     let dv = DeployedVerb {
+        owner_authored: false,
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,
         limits: Limits::default(),
@@ -71,6 +72,7 @@ fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, 
         invoker_grant: false,
         elevated: None,
         paused: false,
+        code_fault: None,
         native: None,
     };
     exec.ctx.registry.insert(route, "decl", dv);

@@ -241,7 +241,7 @@ impl Store for HookStore {
     fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
     fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
     fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
@@ -261,6 +261,7 @@ impl Store for HookStore {
     fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }

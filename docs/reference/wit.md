@@ -63,9 +63,9 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 
 | Function | Meaning | Feature |
 |---|---|---|
-| `get(name)` | Read a property of the bound object. `none` when absent or not readable. | `object-data-access` |
+| `get(name)` | Read a property of the bound object. `none` when absent or not readable. | `object-data-read` |
 | `set(name, value)` | Write a property of the bound object. Buffered and merged only if the invocation succeeds. | `object-data-access` |
-| `get-at(path, name)` | Read a property of another object. | `object-data-access` |
+| `get-at(path, name)` | Read a property of another object. | `object-data-read` |
 | `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
 | `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. | `object-remove` |
 | `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. | `object-remove` |
@@ -75,7 +75,7 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 | `set-bytes(content-type, data)` / `set-bytes-at(path, content-type, data)` | Write a binary value, authorized as a binary `PUT` by the caller. A JSON media type is `invalid-input`; over the size cap is `object-too-large`. | `object-binary-write` |
 | `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix. The host caps `limit`. | `verb-object-query` |
 | `path()` | The concrete path of the object the verb was invoked on, not the route pattern it is deployed at. `none` for an unbound verb, or when the object grant is withheld. | `object-self-path` |
-| `set-subject(name)` / `set-subject-at(path, name)` | Write the frame's runs-as principal's **real** subject as the text value of a property, as `set` / `set-at` would, and return nothing. An anonymous caller is `forbidden`: "the anonymous caller has no subject to write". See [Store and query object data](../guides/object-data.md#record-the-caller). | `object-set-subject` |
+| `set-subject(name)` / `set-subject-at(path, name)` | Write the frame's runs-as principal's **real** subject as the text value of a property, as `set` / `set-at` would, and return nothing. An anonymous caller is `forbidden`: "the anonymous caller has no subject to write". On a host with pairwise subjects a caller whose credential lacks the `identity:disclose` scope is `forbidden` too, unless the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a caller using their own verb, and the owner's own verbs composed below those). A delegated credential's scope never counts, so a delegated caller is refused except where the owner's chain applies, as when it runs its grantor's own verb or a `runs_as=owner` verb. See [Store and query object data](../guides/object-data.md#record-the-caller). | `object-set-subject` |
 
 A property value is a `property-value` variant (feature `typed-values`): `text(string)` for a JSON string, carried raw, and `json(string)` for any other JSON value as JSON text, which the host emits in RFC 8785 canonical form. A stored string reads as `text`; anything else reads as `json`. On a write, `json` must parse and a number whose value is a whole number must lie within ±(2^53−1) (so `1e21` is refused) and nesting is bounded at 64 levels, else `invalid-input`; `json("null")` is refused with `invalid-input` (a stored property is never null); a `json` payload that parses to a string is stored as that string; the host folds integral doubles to integers and `-0` to `0`. `set-at-if` compares stored forms: `text` byte for byte, `json` by canonical form, and a `text` never equals a `json`. A `query` row's `properties` and `order-value` carry `property-value` too: the order value is `text` for a string, an absent property (`text("")`) or the path, and `json` otherwise.
 
@@ -125,7 +125,7 @@ A completion request names the connector path, an optional system prompt, a list
 
 ## Stability
 
-The package is `0.1.0` and is not frozen yet. It freezes at outside adoption: the first public release, or earlier if the maintainer declares it. Until then a change to any file under `wit/` needs the maintainer's approval, and a change to an existing declaration lands together with every component built against the package. After the freeze `world.wit` (the `plugin` and `plugin-compose` worlds) is not edited at all, so components compiled then keep linking. A breaking change after the freeze means a new package version.
+The package is `0.1.0` and is not frozen yet. It freezes at outside adoption: the first release that is not a release candidate, or earlier if a maintainer declares it. A release candidate does not freeze it. Until then a change to any file under `wit/` needs a maintainer's approval, and a change to an existing declaration lands together with every component built against the package. After the freeze `world.wit` (the `plugin` and `plugin-compose` worlds) is not edited at all, so components compiled then keep linking. A breaking change after the freeze means a new package version.
 
 New capabilities, before and after the freeze, arrive as additions in the same package `0.1.0`, each behind its own feature token: a new interface in its own file, a new world that includes an existing one, or a new method on an existing interface (every interface is in its own file, none in `world.wit`). Adding an import never breaks an existing component, because the host binds the superset world.
 

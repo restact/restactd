@@ -1487,8 +1487,8 @@ impl Fx {
     }
 }
 
-const PROBE_PROPS: &str = r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}},{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]"#;
-const PROBE_CHILD_PROPS: &str = r#"[{"name":"inh","inherit":true,"default":"dflt","acl":{"read":["public"],"write":["public"]}}]"#;
+const PROBE_PROPS: &str = r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}},{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]}"#;
+const PROBE_CHILD_PROPS: &str = r#"{"dataProperties":[{"name":"inh","inherit":true,"default":"dflt","acl":{"read":["public"],"write":["public"]}}]}"#;
 
 /// A guest component links against the new imports and removes a property of its bound object
 /// and of another object, seeing the refusals the WIT contract names.

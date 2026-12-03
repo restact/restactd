@@ -67,6 +67,7 @@ mod canonical_json;
 mod cron;
 mod verb_schema;
 mod checkpoint;
+mod claim_limiter;
 mod compile_cache;
 // The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
 #[allow(dead_code)]
@@ -109,6 +110,7 @@ mod mcp_facet;
 mod object_list;
 mod origin_guard;
 mod page_token;
+mod phase_timing;
 mod preconditions;
 /// restact#1026: per-principal in-flight wasm cap.
 mod principal_inflight;

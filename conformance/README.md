@@ -69,9 +69,10 @@ stdout is a terminal and `NO_COLOR` is unset or empty.
 {"id":"OPT/VND-01","result":"SKIP","detail":"feature 'verb-not-deployed' not advertised"}
 ```
 
-`result` is `PASS`, `FAIL`, `WARN` or `SKIP`; `detail` is the reason, or `null` for a `PASS`. The
-exit code and stderr are the same in both formats. `RESTACT_CONFORMANCE_TIMING` applies only to the
-table.
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`; `detail` is the reason, or `null` for a `PASS`,
+unless the check adds a note: which of several allowed outcomes the server gave, or a leg it did
+not run. The exit code and stderr are the same in both formats. `RESTACT_CONFORMANCE_TIMING`
+applies only to the table.
 
 ## Coverage
 
@@ -85,7 +86,9 @@ table.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
   (or refuses the changed payload with `422`); one that re-executes is skipped, since honouring it is optional.
 - **`SHOULD`:** a compute limit in a deterministic
-  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`).
+  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
+  limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture
+  again without it.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
@@ -125,7 +128,7 @@ and pass `RESTACT_CONFORMANCE_NO_SETUP=1`. `RESTACT_CONFORMANCE_REQUIRE_FEATURES
 skipped feature into a failure when the server does not advertise it. The authorization checks need
 the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delegation checks need
 their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
-checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
+checks and the root-scope replace check (which skips unless its subject is a `sub:` entry of the server's `RESTACT_ADMIN_RESET`), `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
 checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
 `CORE/RESERVED-DELEG-AUD-01`.
@@ -142,12 +145,13 @@ checks after the summary. It times the check's own body; fixture setup isn't cou
 shows 0 ms. The output is unchanged when the variable is unset or has any other value.
 Dot-segment checks (`CORE/ADDR-03` to `-05`) send `.` and `..` segments, literal and percent-encoded, unnormalized, and expect `400 invalid-input`. Set `RESTACT_CONFORMANCE_NORMALIZED_PATHS=1` for a server whose platform normalizes the path first: `ADDR-03` and `-04` then probe the deployed `conf:wc` (they SKIP when it is not deployed or does not answer 2xx) and pass when each dotted path answers what the clean path answers, or `400 invalid-input`. `ADDR-05` sends a dot name that remains, literal or percent-encoded (`..:noise`, `%2E%2E:noise`, `%2e:noise`), and needs `400 invalid-input` in both modes.
 The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size every quiet window as that interval plus 6 s. A stock host (floor 10 s) therefore sees 10 s schedules and 16 s windows; `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. There is no variable for it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
+Against a server whose discovery document reports `objectBinding` `strict`, the runner creates the object a verb route hangs from (its literal prefix before the first `{id}` segment) before each deploy, as the deploying principal: it reads the object and, on a `404`, creates it with a create-only `PUT` of `{}` (`If-None-Match: *`), so a check measures its own behaviour and not the `409 object-binding` of an absent object. The checks that assert the binding refusals (`OPT/OBJBIND-*`, `AUTHZ/FRESHKEY-*`, `AUTHZ/WRITE-AUTHORITY-*`, `AUTHZ/CASCADE-*`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`) are exempt, since the absent object is what they measure. Two checks whose meaning needs a non-owner to deploy onto another principal's object SKIP under a coupled mode: `AUTHZ/REDEPLOY-GRANTEE` and `AUTHZ/REDEPLOY-MANAGE-403` (`AUTHZ/REDEPLOY-NONGRANTEE` still runs). Two others run a coupled variant, since the object gate refuses a non-owner's deploy before the rule they measure: `AUTHZ/HOOK-CODE-OWNER-ONLY` compares bob's rollback of the hook (`403`, rollback being exempt from the object gate) with his rollback of a plain verb (`204`), and `AUTHZ/DELEG-ROLLBACK-RESTAMP` makes the groups principal the owner of the anchor and the verb, with bob as its delegate, and checks the stamp on the delegate's own rollback; the stamp re-applied after another principal's rollback is checked only under `implicit`. A leading-wildcard route has no anchor to create. Under `implicit`, or with no `objectBinding`, nothing is created.
 `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `AUTHZ/FRESHKEY-*`,
-`AUTHZ/CASCADE-FAILCLOSED`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
+`AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
 description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip) and `OPT/VERB-SCHEMAS-02` (refusals), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
-secrets mount for the secret-value check.
+secrets mount for the secret-value check and for `OPT/SECRETS-BIRTH-POLICY` (a creating write there with a `$policy` broader than owner-only is `400`).
 
 ## Status
 

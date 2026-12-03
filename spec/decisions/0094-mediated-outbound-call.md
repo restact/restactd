@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0094 — The mediated outbound call: the host-side splice-and-send consumer of `resolve()` (feature `mediated-egress`)
 
+Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18): D2.2's worker channel is a framed exchange, not one request and one reply.
+
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `resolve`, and `SecretValue` moves to `secrets.rs`.
 
 - Env flags: `RESTACT_EGRESS_ALLOW` (the operator destination allowlist; unset by default — unset
@@ -200,8 +202,7 @@ Normative obligations on the surface, independent of its exact Rust shape:
    ([ADR-0095] D7 states the same rule from the verb tier's side): the value must never exist in a
    process that `process_exec` re-execs per invocation with stdout as its response channel. The
    surface is therefore **not** offered on `NativeCtx` in v1 (a native verb runs in workers too,
-   ADR-0052). The worker↔parent channel is one-shot — a `WireRequest` on stdin, stdin closed, a
-   `WireResponse` on stdout (`process_exec.rs`) — so there is no mid-invocation path by which a worker could ask the parent to perform the call on its behalf.
+   ADR-0052). The worker↔parent channel is a request frame on stdin, the worker's artifact queries and the parent's answers, and a reply frame on stdout (`process_exec.rs`, `frames.rs`); stdin stays open for that exchange (amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md)). It has no query kind for a call, so there is no mid-invocation path by which a worker could ask the parent to perform the call on its behalf.
    Offering the surface to native verbs, and typed calls under process isolation, share one
    prerequisite: a bidirectional worker↔parent channel over which the **parent** performs the call
    and returns the bounded, scrubbed response (restact#196). Until it exists, the answer under

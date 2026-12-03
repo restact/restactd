@@ -22,10 +22,11 @@ cd "$(dirname "$0")/../.." || exit 2
 fail=0
 
 # Black-box scripts/*-test.sh that are NOT lane suites. Each needs a reason.
-EXCLUDE="postgres-test.sh check-verb-types-test.sh js-runner-repro-test.sh"
+EXCLUDE="postgres-test.sh check-verb-types-test.sh js-runner-repro-test.sh quickjs-upstream-test.sh"
 #   postgres-test.sh          own CI job (postgres), needs a database service
 #   check-verb-types-test.sh  a static-gate self-test (Makefile check-verb-types), starts no host
 #   js-runner-repro-test.sh   builds the JS runner twice from source and starts no host (make js-runner-repro)
+#   quickjs-upstream-test.sh  a native ASan+UBSan build of the vendored QuickJS, starts no host (make quickjs-upstream-test)
 
 suites() { # the expected placed set: every scripts/*-test.sh minus EXCLUDE, plus spike-smoke.sh
   local f b
@@ -114,7 +115,7 @@ check_lanes() {
     lg="${line#*RESTACT_CONFORMANCE_LEGS=}"; lg="${lg%%[[:space:]]*}"; l="${line%%|*}"
     for s in $(tr ',' ' ' <<<"$lg"); do legs="$legs $s"; lanes_in="$lanes_in $s=$l"; done
   done <<<"$conf"
-  for s in inproc iso objbind; do case " $legs " in *" $s "*) ;; *) err "conformance leg '$s' is not covered" ;; esac; done
+  for s in inproc iso objbind strict; do case " $legs " in *" $s "*) ;; *) err "conformance leg '$s' is not covered" ;; esac; done
   li="$(tr ' ' '\n' <<<"$lanes_in" | sed -n 's/^inproc=//p' | sort -u)"
   lo="$(tr ' ' '\n' <<<"$lanes_in" | sed -n 's/^iso=//p' | sort -u)"
   { [ -n "$li" ] && [ -n "$lo" ] && [ "$li" != "$lo" ]; } || err "conformance inproc (lane '$li') and iso (lane '$lo') must be in DIFFERENT lanes"
@@ -160,7 +161,7 @@ good="$T/good.txt"
   echo "warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh"
   echo "warmup|settle|cargo build -p restactd"
   echo "A|conformance-iso|RESTACT_CONFORMANCE_LEGS=iso,objbind ./scripts/conformance-test.sh"
-  echo "B|conformance-inproc|RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh"
+  echo "B|conformance-inproc|RESTACT_CONFORMANCE_LEGS=inproc,strict ./scripts/conformance-test.sh"
   echo "C|cli-test|RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh"
   echo "C|mcp?mcp|make mcp-black-box"
   for s in $(suites); do

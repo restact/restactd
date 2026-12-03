@@ -20,6 +20,8 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // an exit code, so there is no caller to return to.
     ("confine.rs", "std::process::exit(0)", "the boot probe child: the plan applied and was reported"),
     ("confine.rs", "std::process::exit(1)", "the boot probe child: the plan could not be applied"),
+    // A worker is a re-exec entry too. A returned error would reach the guest, which could catch it and write.
+    ("worker.rs", "std::process::exit(1)", "the artifact ask: a broken exchange ends the worker before the guest sees it (ADR-0180 D4)"),
 ];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

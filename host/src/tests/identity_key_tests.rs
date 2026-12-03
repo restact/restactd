@@ -470,6 +470,7 @@ impl Store for RacedStore {
         self.tick();
         r
     }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let r = self.inner.query(q);
         self.tick();
@@ -502,7 +503,7 @@ impl Store for RacedStore {
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(sha256) }
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(sha256, max) }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(rec) }
     fn delete_deployment(&self, route: &str) -> io::Result<()> { self.inner.delete_deployment(route) }
     fn label(&self) -> &'static str { self.inner.label() }
@@ -518,6 +519,7 @@ impl Store for RacedStore {
     fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(rec) }
+    fn create_registration(&self, rec: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(rec, cap) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }

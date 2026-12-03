@@ -41,11 +41,11 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_CONFORMANCE_TOKEN` | *(unset)* | The bearer the runner itself uses for SETUP (fixture deploys, prop declarations). Required once the target host has auth configured — anonymous deploys are `401` and setup aborts. Without it, `OPT/ASYNC-01..03` SKIP when the server declines `Prefer: respond-async` for the anonymous principal. |
 | `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects (the delegation checks need them to be literally `alice` and `bob`), enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | *(unset)* | Comma-separated feature tokens (`a,b`). A named feature the server does not advertise FAILS instead of SKIPping. |
-| `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks. |
+| `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks and the root-scope replace check (which skips unless its subject is a `sub:` entry of the server's `RESTACT_ADMIN_RESET`). |
 | `RESTACT_TOKEN_GROUPS` | *(unset)* | A bearer whose subject is `gina` with a `groups` claim containing `builders`, enabling the group, delegation and subscription checks. |
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | *(unset)* | Alice with `aud: ["restact-delegated"]`, validly signed; `CORE/RESERVED-DELEG-AUD-01` expects `401` from a server that does not advertise `delegated-tokens`. |
-| `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
+| `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check and the born-owner-only check (`OPT/SECRETS-BIRTH-POLICY`). |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
 | `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; with neither it nor the shipped `counter.js` the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
@@ -65,6 +65,9 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
 - **Runner deploys fixtures (default).** The suite deploys the `conf:*` verbs it needs via the
   management plane, using `RESTACT_CONFORMANCE_TOKEN` (or anonymously on an open host). The runner's
   principal must be allowed to deploy.
+- **Strict binding.** Against a server reporting `objectBinding` `strict`, the runner
+  creates the object a verb's route hangs from (create-only, as the deploying principal) before each deploy;
+  the checks that assert the binding refusals are exempt and a few non-owner-deploy checks SKIP.
 - **Pre-deployed fixtures.** Deploy the `conf:*` verbs yourself and set
   `RESTACT_CONFORMANCE_NO_SETUP=1`. The suite then only invokes them.
 
@@ -93,8 +96,9 @@ profile or flag exits 2 before any request. Two core checks assert the reserved 
 The table is coloured only when stdout is a terminal and `NO_COLOR` is unset or empty.
 `--format json` prints one JSON object per line for each check instead of the table, and nothing
 else on stdout: `{"id":"CORE/DISC-03","result":"PASS","detail":null}`. `result` is
-`PASS`/`FAIL`/`WARN`/`SKIP`; `detail` is the reason, `null` on a PASS. The exit code and stderr do
-not change; an unknown format exits 2 like an unknown profile.
+`PASS`/`FAIL`/`WARN`/`SKIP`; `detail` is the reason, `null` on a PASS unless the check adds a note:
+which of several allowed outcomes the server gave, or a leg it did not run. The exit code and
+stderr do not change; an unknown format exits 2 like an unknown profile.
 
 ## Coverage (what it asserts)
 
@@ -106,7 +110,8 @@ not change; an unknown format exits 2 like an unknown profile.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
   refuses the changed payload with `422`); a server that re-executes is a SKIP.
 - **`SHOULD`:** a compute limit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`); a WARN
-  if not.
+  if not. A server with no per-verb compute limit answers the setup's `fuel` declaration with `501`; the
+  setup then deploys that fixture again without it.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —

@@ -11,9 +11,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
 leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
-[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, webhook, httpoff, identreal or all)"; exit 2; }
+[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, strict, webhook, httpoff, identreal or all)"; exit 2; }
 for l in $(echo "$LEGS" | tr ',' ' '); do
-  case "$l" in all|inproc|iso|objbind|webhook|httpoff|identreal) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, webhook, httpoff, identreal or all)"; exit 2 ;; esac
+  case "$l" in all|inproc|iso|objbind|strict|webhook|httpoff|identreal) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, strict, webhook, httpoff, identreal or all)"; exit 2 ;; esac
 done
 # MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
@@ -60,7 +60,9 @@ mint_with() {
 }
 ALICE=""; BOB=""; GINA=""; CLIENT=""; OPERATOR=""; DELEG_REG=""; DELEG_DOOR=""; DELEG_AUD=""
 if command -v openssl >/dev/null 2>&1; then
-  ALICE="$(mint alice)"; BOB="$(mint bob)"
+  # Both carry identity:disclose: a server that requires the caller's consent before a verb stores their real subject
+  # (OBJ/SET-SUBJECT) gets it; one that does not require it ignores the scope. No check reads or matches scopes.
+  ALICE="$(mint_with alice '"scope":"identity:disclose"')"; BOB="$(mint_with bob '"scope":"identity:disclose"')"
   GINA="$(mint_with gina '"groups":["builders"]')"
   # An ordinary bearer whose subject begins `client:` (ADR-0109 D8's reservation: AUTHZ/DELEG-CLIENT-SUBJECT).
   CLIENT="$(mint client:conformance)"
@@ -126,7 +128,7 @@ conf() {
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,verb-owned-by-caller,object-data-read,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -n "${HV_REQ-$HV_DEFAULT}" ] && echo mcp-delegated-tokens),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" RESTACT_TOKEN_DELEGATED_AUD="$DELEG_AUD" \
     RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
@@ -197,7 +199,22 @@ run_against() {
   local label="$1"; shift
   say "Backend: $label"
   start_host "$label" "$@"
-  conf
+  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ] && [ -n "$FIX_COUNTER" ]; then
+    # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
+    # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
+    local out; out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-full.XXXXXX")"
+    conf >"$out" 2>&1
+    sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+    cat "$out"
+    # restactd refuses a repeated single-value field; the check also accepts a combined read, so only this pins the host's 400.
+    if http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out"; then
+      echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS refused 400 (a SKIP means verb-http-handler is not advertised; a combined read means the host stopped refusing a repeated field)"; RC=1
+    fi
+    grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    rm -f "$out"
+  else
+    conf
+  fi
   # The core profile (restact#811): the same host, only the checks whose defining document is the
   # core. Every result line is labelled `core §...`, none names an extension check, and the run
   # passes. Skipped on the coupled-binding legs, which pin RESTACT_CONFORMANCE_ONLY.
@@ -241,7 +258,7 @@ core_minimal() {
 export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:-2}"
 
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
-# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|webhook, default all) picks the legs so scripts/ci/lanes.sh
+# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|strict|webhook|httpoff|identreal, default all) picks the legs so scripts/ci/lanes.sh
 # can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 if leg inproc; then
@@ -265,20 +282,67 @@ core_minimal "process-isolation worker" \
 rm -rf "$DATA"
 fi
 
-# Coupled binding modes (restact#214, #242). The shared fixtures deploy onto absent objects, which a
+# The strict binding mode (restact#214, #242). The shared fixtures deploy onto absent objects, which a
 # coupled host refuses, so these legs run only the object-binding items, with no fixture setup, and
 # require the `object-binding` token so a leg that stops advertising it fails instead of skipping.
-# strict runs in-process and auto-create under process isolation: each mode and each backend once.
+# strict runs once per executor backend: in-process and under process isolation.
 if [ -n "$ALICE" ] && leg objbind; then
-  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM' RESTACT_CONFORMANCE_NO_SETUP=1
+  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/WRITE-AUTHORITY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM,AUTHZ/ROOT-SCOPE' RESTACT_CONFORMANCE_NO_SETUP=1
   CONF_REQUIRE=object-binding,ancestor-creation-guard HV_REQ=
   run_against "strict binding, in-process executor" \
-    env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
-  run_against "auto-create binding, process-isolation worker" \
-    env RESTACT_OBJECT_BINDING=auto-create RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  run_against "strict binding, process-isolation worker" \
+    env RESTACT_OBJECT_BINDING=strict RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   rm -rf "$DATA"
   unset RESTACT_CONFORMANCE_ONLY RESTACT_CONFORMANCE_NO_SETUP CONF_REQUIRE HV_REQ
+fi
+
+# A strict-binding host with the normal fixture setup. The checks that deploy a verb must first create the object its
+# route hangs from, or a strict host refuses the deploy before the check measures anything; the coupled-binding leg above
+# skips that setup, so only this leg catches it. Each run must pass with no failure: the core profile, the HTTP-verb
+# checks, the object read tier and the two security checks that run a coupled variant (hook code owner-only, delegated
+# rollback restamp). A check that skips by design under a coupled mode is not a failure. The in-process
+# run also holds RESTACT_CONSISTENCY=atomic-invocation, so CONS/ATOMIC-DISCARD runs under a strict host, where its
+# probe's object already exists.
+strict_leg() {
+  local label="$1" iso="$2" atomic="$3" out data run
+  say "Strict binding, full setup ($label)"
+  data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-strict.XXXXXX")"
+  start_host "strict $label" \
+    env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
+    RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
+    ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  for run in core http-verbs read-tier coupled-authz; do
+    out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
+    case "$run" in
+      core) conf --profile core >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      http-verbs) RESTACT_CONFORMANCE_ONLY=OPT/HTTPV conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      read-tier) RESTACT_CONFORMANCE_ONLY='OBJ/READ-TIER-GET' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+    esac
+    sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+    grep -E '^ +FAIL ' "$out"
+    if grep -qE '^ +FAIL ' "$out"; then RC=1; fi
+    echo "  strict $label $run: $(grep -E '^[0-9]+ passed' "$out")"
+    case "$run" in
+      core) [ -z "$atomic" ] || grep -qE '^ +PASS CONS/ATOMIC-DISCARD ' "$out" || { echo "FAIL ($label strict $run): CONS/ATOMIC-DISCARD must PASS"; RC=1; } ;;
+      http-verbs) grep -qE '^ +PASS OPT/HTTPV-' "$out" || { echo "FAIL ($label strict $run): no OPT/HTTPV-* check passed (all skipped proves nothing)"; RC=1; } ;;
+      read-tier) grep -qE '^ +PASS OBJ/READ-TIER-GET ' "$out" || { echo "FAIL ($label strict $run): OBJ/READ-TIER-GET must PASS"; RC=1; } ;;
+      coupled-authz)
+        for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP; do
+          grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (a SKIP means its coupled variant did not run)"; RC=1; }
+        done ;;
+    esac
+    grep -E '^(fatal|error)' "$out" || true
+    rm -f "$out"
+  done
+  stop_host
+  rm -rf "$data"
+}
+if [ -n "$ALICE" ] && leg strict; then
+  strict_leg "in-process executor" "" 1
+  strict_leg "process-isolation worker" 1 ""
 fi
 
 # Webhook verification (HTTP Verbs extension). The other legs boot no secrets mount, so the webhook checks cannot run
@@ -297,11 +361,13 @@ webhook_leg() {
     RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
     RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
-  RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE' RESTACT_CONFORMANCE_NO_SETUP=1 \
+  RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS-BIRTH' RESTACT_CONFORMANCE_NO_SETUP=1 \
     RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH=ws/1/secrets RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
+    RESTACT_CONFORMANCE_SECRETS_PATH=ws/1/secrets/conf-birth \
     CONF_REQUIRE=webhook-verification conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
+  grep -qE '^ +PASS OPT/SECRETS-BIRTH-POLICY ' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIRTH-POLICY must PASS"; RC=1; }
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 4 ]; then echo "FAIL ($label webhook): all four OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
   rm -f "$out"

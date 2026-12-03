@@ -22,23 +22,29 @@ use crate::policy::Policy;
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
 /// Wraps a store and counts `get_blob` calls per sha256.
-struct CountingStore {
+pub(crate) struct CountingStore {
     inner: Arc<dyn Store>,
     reads: Mutex<HashMap<String, usize>>,
+    bytes: std::sync::atomic::AtomicU64,
 }
 
 impl CountingStore {
-    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, reads: Mutex::new(HashMap::new()) })
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, reads: Mutex::new(HashMap::new()), bytes: Default::default() })
     }
-    fn reads_of(&self, sha: &str) -> usize {
+    /// Blob bytes handed back to callers since the last reset.
+    pub(crate) fn bytes_read(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(crate) fn reads_of(&self, sha: &str) -> usize {
         self.reads.lock().unwrap().get(sha).copied().unwrap_or(0)
     }
     fn snapshot(&self) -> HashMap<String, usize> {
         self.reads.lock().unwrap().clone()
     }
-    fn reset(&self) {
+    pub(crate) fn reset(&self) {
         self.reads.lock().unwrap().clear();
+        self.bytes.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -49,9 +55,13 @@ impl Store for CountingStore {
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
         *self.reads.lock().unwrap().entry(a.to_string()).or_insert(0) += 1;
-        self.inner.get_blob(a)
+        let r = self.inner.get_blob_bounded(a, max)?;
+        if let crate::store::BlobRead::Found(b) = &r {
+            self.bytes.fetch_add(b.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(r)
     }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
@@ -72,8 +82,10 @@ impl Store for CountingStore {
     fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
     fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }

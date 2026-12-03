@@ -938,8 +938,8 @@ fn absolute(p: &str) -> std::io::Result<std::path::PathBuf> {
 }
 
 /// The secret files the operator pointed the host at: the secrets backend's file and token, and an explicit
-/// compile-cache key. The default cache key lives inside the cache root and is handed to workers on stdin, so it
-/// is not listed.
+/// compile-cache key. The cache root itself is withheld through `PlanInputs::compile_cache_root`, which covers the
+/// default key inside it.
 fn operator_secret_paths() -> std::io::Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     if let Some(p) = env_opt("RESTACT_SECRETS_TOKEN_FILE") {
@@ -1039,7 +1039,6 @@ pub(crate) fn worker_plan_inputs(
     data_dir: Option<&str>,
     pg_url: Option<&str>,
     compile_cache_root: Option<std::path::PathBuf>,
-    exe: std::path::PathBuf,
 ) -> Result<confine::PlanInputs, String> {
     let mut withheld = operator_secret_paths().map_err(|e| format!("worker confinement: cannot resolve a secret path: {e}"))?;
     let store = match (pg_url, data_dir) {
@@ -1052,20 +1051,23 @@ pub(crate) fn worker_plan_inputs(
         }
         _ => confine::StoreInputs::Mem,
     };
-    Ok(confine::PlanInputs { abi: abi.unwrap_or(1), store, compile_cache_root, exe, withheld })
+    // `CompileCacheConfig::resolve` keeps a relative RESTACT_COMPILE_CACHE_DIR as written, and the plan needs absolute paths.
+    let compile_cache_root = compile_cache_root
+        .map(|r| std::path::absolute(&r).map_err(|e| format!("worker confinement: cannot resolve RESTACT_COMPILE_CACHE_DIR: {e}")))
+        .transpose()?;
+    Ok(confine::PlanInputs { abi: abi.unwrap_or(1), store, compile_cache_root, withheld })
 }
 
 /// Under process isolation, decide whether the workers will be confined.
 /// Builds the plan from the real configuration, refuses when a secret lies beneath a grant, probes the kernel and
-/// applies the mode. `compile_child_exe` is the resolved compile-child binary. Returns the plan the workers will
-/// apply when the kernel offers Landlock; [`confirm_worker_confinement`] then proves it applies. The parent never
+/// applies the mode. Returns the plan the workers will apply
+/// when the kernel offers Landlock; [`confirm_worker_confinement`] then proves it applies. The parent never
 /// restricts itself; each worker does, in its own process.
 pub(crate) fn plan_worker_confinement(
     mode: confine::ConfinementMode,
     data_dir: Option<&str>,
     pg_url: Option<&str>,
     compile_cache_root: Option<std::path::PathBuf>,
-    compile_child_exe: std::path::PathBuf,
 ) -> Result<Option<confine::ConfinePlan>, BootError> {
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let refuse = |text: String| {
@@ -1082,9 +1084,7 @@ pub(crate) fn plan_worker_confinement(
     }
     let abi = probe_landlock();
     // D5 runs whether or not the kernel can enforce, so a secret placed under a grant is refused on every host.
-    // The binary the worker's compile handoff carries was already resolved by the compile-ceiling probe: the
-    // grant and the child's exec name the same file.
-    let plan = worker_plan_inputs(abi, data_dir, pg_url, compile_cache_root, compile_child_exe).map_err(refuse)?;
+    let plan = worker_plan_inputs(abi, data_dir, pg_url, compile_cache_root).map_err(refuse)?;
     let plan = confine::ConfinePlan::for_worker(&plan).map_err(|e| refuse(format!("worker confinement: {e}")))?;
     match decide_confinement(mode, abi) {
         ConfinementDecision::Off => Ok(None),
@@ -1212,7 +1212,11 @@ pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard),
     let oidc = build_oidc_config()?;
     let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
     let auth = policy::auth_configured(secret.is_some(), oidc.is_some(), trusted);
-    let (binding, _) = policy::resolve_object_binding(env_opt("RESTACT_OBJECT_BINDING").as_deref(), auth);
+    let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    if let Some(msg) = policy::removed_binding_value(raw_binding.as_deref()) {
+        return Err(msg.to_string());
+    }
+    let (binding, _) = policy::resolve_object_binding(raw_binding.as_deref(), auth);
     let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
     Ok((auth, guard))
 }

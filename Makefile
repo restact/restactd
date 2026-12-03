@@ -24,7 +24,7 @@ WR_HARNESS_MANIFEST := examples/wasm-runner/harness/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host m16-foreign-actions
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -52,6 +52,10 @@ build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, wor
 build-js-runner: ## Build the trusted QuickJS runner (text/javascript tier, ADR-0024)
 	./scripts/build-js-runner.sh
 
+.PHONY: js-gap-figures
+js-gap-figures: build-js-runner ## Measure the largest fuel between two clock reads per class on the built JS runner and rewrite the table in examples/js-runner/README.md
+	RESTACT_REQUIRE_JS=1 RESTACT_JS_GAP_README=$(CURDIR)/examples/js-runner/README.md cargo test -p restactd --test js_runner_gap_figures -- --ignored
+
 .PHONY: build-py-runner
 build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025)
 	./scripts/build-py-runner.sh
@@ -66,7 +70,7 @@ test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both
 	cargo test --locked --manifest-path $(WR_MANIFEST)
 	cargo test --locked --manifest-path $(WR_MANIFEST) --no-default-features
 	cargo test --locked --manifest-path $(WR_HARNESS_MANIFEST)
-	node --test examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs examples/wasm-runner/calibration/node/envelope.test.mjs
+	node --test examples/wasm-runner/calibration/inputs.test.mjs examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs examples/wasm-runner/calibration/node/envelope.test.mjs
 
 .PHONY: clippy-wasm-runner
 clippy-wasm-runner: ## Clippy (warnings are errors) on the wasm-runner, native and wasm32-wasip2, both feature sets
@@ -165,7 +169,7 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 	node --test site/play.test.mjs
 
 .PHONY: deny
-deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
+deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner harness + the restact-sdk (advisories/licenses/bans/sources)
 	cargo deny --locked check
 	cargo deny --all-features check  # ADR-0100 D12 / C.7a pin 9: re-run with `otel` (and every other feature) on
 	cargo deny --manifest-path $(JS_MANIFEST) --config deny.toml check
@@ -173,6 +177,27 @@ deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (adv
 	cargo deny --manifest-path $(PY_MANIFEST) --target x86_64-unknown-linux-gnu --config deny.toml check
 	cargo deny --manifest-path $(SDK_MANIFEST) --config deny.toml check
 	cargo deny --manifest-path $(WR_MANIFEST) --target wasm32-wasip2 --config deny.toml check
+	cargo deny --manifest-path $(WR_HARNESS_MANIFEST) --config deny.toml check
+
+# Third-party licence notices: one generated file per shipped artifact under release/notices (scripts/release/notices.sh).
+NOTICE_TARGETS := x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
+# Only a TARGET given on the make command line counts: an exported TARGET (cross-compile setups set one) must not narrow the checks.
+# Lazy: rustc runs only when a recipe expands TARGET, never for an unrelated target.
+ifneq ($(origin TARGET),command line)
+TARGET = $(shell rustc -vV | sed -n 's/^host: //p')
+endif
+
+.PHONY: notices check-notices notices-fingerprint-check notices-graph-check notices-verify
+notices: ## Regenerate release/notices from the locked dependency graphs (needs cargo-about 0.9.3 and a registry); run it after a Cargo.lock, deny.toml or release-feature change
+	./scripts/release/notices.sh --generate
+check-notices: ## Guard (offline, no cargo): release/notices holds the expected files, matches notices.lock, and agrees with the release scripts, Cargo.lock and the toolchain pins
+	./scripts/release/notices.sh --check
+notices-fingerprint-check: ## The pull request gate: each graph's licence expressions and licence files still match release/notices/fingerprint.txt (cargo fetch + metadata, no cargo-about); TARGET=<triple> for one target
+	@set -e; for t in $(if $(filter command line,$(origin TARGET)),$(TARGET),$(NOTICE_TARGETS)); do ./scripts/release/notices.sh --fingerprint-check --target "$$t"; done
+notices-graph-check: ## Every crate the TARGET graphs build (default: this host's triple) is in the committed notices index (cargo tree only)
+	./scripts/release/notices.sh --graph-check --target $(TARGET)
+notices-verify: ## Regenerate the notices into a temp directory and byte-compare with release/notices (needs cargo-about 0.9.3)
+	./scripts/release/notices.sh --verify
 
 .PHONY: secrets-scan
 secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
@@ -250,7 +275,7 @@ check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /t
 check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
 	./scripts/ci/test-suite-run-dirs.sh
 
-run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, TERM and timeout keep it
+run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, a signal (a second one during cleanup too) and timeout keep it
 	./scripts/ci/test-run-dir.sh
 
 .PHONY: check-confinement-default check-confinement-default-selftest
@@ -264,6 +289,13 @@ check-confinement-default-selftest: ## Selftest of the confinement rule (Darwin 
 check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions (self-test first)
 	./scripts/check-release-gate-selftest.sh
 	./scripts/check-release-gate.sh
+
+.PHONY: check-calibration-inputs check-calibration-inputs-selftest
+check-calibration-inputs: ## Guard: results.json's recorded fingerprint of the wasm-runner pair's inputs matches the committed tree
+	node examples/wasm-runner/calibration/inputs.mjs --check
+
+check-calibration-inputs-selftest: ## Self-test of the pair-inputs fingerprint (scratch git repos)
+	node --test examples/wasm-runner/calibration/inputs.test.mjs
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
@@ -339,7 +371,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -348,6 +380,12 @@ check-runner-routing: ## Self-test of the runner-routing guard, then the guard: 
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
+
+STATIC_GATES += check-deny-legs check-notices
+.PHONY: check-deny-legs
+check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
+	bash scripts/ci/test-deny-legs.sh
+	python3 -I scripts/ci/check-deny-legs.py
 
 check-static-gates: ## Self-test of the drift guard, then the guard: every STATIC_GATES entry has a step in ci.yml's static job, bar the two run as raw commands
 	bash scripts/ci/test-static-gates.sh
@@ -427,12 +465,25 @@ check-pins-current-test: ## Offline self-test of scripts/ci/check-pins-current.s
 update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against a stubbed gh: a SKIPPED line or a failed producer never closes the issue
 	bash scripts/ci/test-update-pins-issue.sh
 
-.PHONY: quickjs-watch quickjs-watch-selftest
+.PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential quickjs-memlimit-asan
+quickjs-upstream-test: ## SLOW, opt-in: quickjs-ng's own tests on upstream + the patch series, under ASan/UBSan (UPDATE_TEST262=1 adds test262; ADR-0182)
+	bash scripts/quickjs-upstream-test.sh
+
+quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
+	bash scripts/quickjs-differential.sh
+
+quickjs-memlimit-asan: ## SLOW, opt-in: the memory-limit cells (a failed allocation at every point) on the vendored engine under ASan/UBSan; needs clang (CC overrides)
+	bash examples/js-runner/quickjs/tests/memlimit/run.sh
+
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network)
 	./scripts/quickjs-watch.sh
 
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
+
+check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ + crate-patches/ (self-test, then the real tree; ADR-0182)
+	bash scripts/quickjs-vendor-selftest.sh
+	bash scripts/quickjs-vendor.sh --check
 
 # A static gate added apart from the STATIC_GATES list, so this line and a pull request that
 # extends the list do not conflict.
@@ -449,7 +500,7 @@ clippy-guests: clippy-wasm-runner
 ci: test-wasm-runner
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -521,7 +572,7 @@ worker-env-test: ## The isolation worker's environment is rebuilt from an allowl
 	./scripts/worker-env-test.sh
 
 .PHONY: object-binding-test
-object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
+object-binding-test: ## Object-binding modes (implicit/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
 
 .PHONY: http-verbs-test
@@ -643,6 +694,10 @@ postgres-test: ## PostgreSQL active-active backend: two-node + isolation + propa
 bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
 
+.PHONY: bench-isolation
+bench-isolation: ## Informational isolation-startup envelope vs verb, digest and object counts, per phase (RESULTS=dir; not pass/fail)
+	./scripts/bench-isolation.sh $(or $(RESULTS),target/bench-isolation-results)
+
 .PHONY: suites
 suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
@@ -661,7 +716,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m15-bearer-per-host.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m16-foreign-actions.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 

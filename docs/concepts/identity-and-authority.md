@@ -18,7 +18,9 @@ A verb executes as the principal that called it. Its effective authority is the 
 
 A verb therefore cannot do anything the caller could not do directly, unless it is deployed to run as its owner. When verbs call verbs, each callee runs with at most the caller's authority. Cost is charged to the caller.
 
-A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, individual token claims, `actor` (`delegated` when a delegation bounds the call) and `subject-kind`. By default `subject` is a pairwise identifier (opaque, stable for one user towards one verb owner, different between owners) and `claim` returns nothing except operator-listed names; `subject-kind` says whether the host gives `pairwise` or `real` values. That lets it key data per user or record an audit line. To store the real subject (for a `prop:` matcher), a verb with `object` calls `set-subject`. It cannot change the identity itself.
+A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, individual token claims, `actor` (`delegated` when a delegation bounds the call) and `subject-kind`. By default `subject` is a pairwise identifier (opaque, stable for one user towards one verb owner, different between owners) and `claim` returns nothing except operator-listed names; `subject-kind` says whether the host gives `pairwise` or `real` values. That lets it key data per user or record an audit line. To store the real subject (for a `prop:` matcher), a verb with `object` calls `set-subject`, which on a pairwise host needs the caller's token to carry the `identity:disclose` scope: the caller agrees to it. It cannot change the identity itself.
+
+[Walkthrough: one verb, two callers](../guides/caller-walkthrough.md) shows this on a running server.
 
 ### Running as the owner
 
@@ -63,4 +65,4 @@ With no authentication configured, the deployment is open on purpose: every call
 
 ## Who may define a verb
 
-Replacing the code of an existing verb is governed by that verb's write policy. Defining a verb at a new route depends on the binding mode (see [Verbs, objects and routes](verbs-and-objects.md#binding-modes)): under the coupled modes you must own the object you deploy onto. On a host with auth configured, every verb at the service root or on a leading-wildcard route is limited to the operator named by `RESTACT_ADMIN_RESET`. The full rules are in [Configuration](../configuration.md#who-may-define-a-verb-where).
+Replacing the code of an existing verb is governed by that verb's write policy. Defining a verb at a new route depends on the binding mode (see [Verbs, objects and routes](verbs-and-objects.md#binding-modes)): under `strict` you must own the object you deploy onto. On a host with auth configured, every verb at the service root or on a leading-wildcard route is limited to an operator subject, a `sub:` entry of `RESTACT_ADMIN_RESET`. The full rules are in [Configuration](../configuration.md#who-may-define-a-verb-where).

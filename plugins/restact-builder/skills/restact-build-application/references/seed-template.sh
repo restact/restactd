@@ -103,7 +103,7 @@ deploy_wasm() {
 	case "$code" in 200 | 201) : ;; *) printf 'deploy %s failed (%s)\n' "$route" "$code" >&2; return 1 ;; esac
 }
 
-# set_props <route> <props-json> — declare a verb's data-property ACLs.
+# set_props <route> <props-json> — declare a verb's data-property ACLs (the body is {"dataProperties": [...]}).
 set_props() {
 	route="$1"; props="$2"
 	code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
@@ -143,10 +143,10 @@ printf '==> declaring property ACLs\n'
 # A property ACL only NARROWS the object's own policy (ADR-0112): a non-owner's write needs the
 # object's `write` grant AND the ACL. `views` is bumped by `app/widget:bump` (runs_as=owner above
 # would be the way to let any caller trigger it); `secret`'s admins also need the object grant.
-set_props 'app/widget:view' '[
+set_props 'app/widget:view' '{"dataProperties":[
   {"name":"views","acl":{"read":["public"],"write":["public"]}},
   {"name":"secret","acl":{"read":["role:admin"],"write":["role:admin"]}}
-]'
+]}'
 # An object $policy write REPLACES that dimension's list — keep every matcher you still want.
 # shellcheck disable=SC2016  # $policy is a literal JSON key, not a shell variable.
 put_obj "$ADMIN" app/widget/1001 '{"$policy":{"write":["owner","group:builders"]}}'

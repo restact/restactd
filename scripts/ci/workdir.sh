@@ -162,6 +162,9 @@ scrub_root() { # a target root
   done
 }
 for r in "$P/target" "$P"/examples/*/target "$P/sdk/rust/target" "$P/$WRH/target" "$P/$WRH/fixtures/probe/target" "$P/$WRH/fixtures/object-get/target"; do scrub_root "$r"; done
+# Cargo creates CARGO_TARGET_TMPDIR only when it compiles a test, so a re-run with fresh binaries
+# would find none; put back the empty directory the tests are promised.
+mkdir -p "$P/target/tmp"
 find "$P" -path "$P/.git" -prune -o -name '*.cwasm' -exec rm -rf {} +
 find "$P" -path "$P/.git" -prune -o -name test-compile-cache -exec rm -rf {} + 2>/dev/null || true
 left="$(mktemp "${TMPDIR:-/tmp}/workdir.XXXXXX")"

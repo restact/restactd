@@ -129,6 +129,7 @@ running instance first.
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`, whose database the suite empties between phases: point it only at a disposable one). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
+| `./scripts/bench-isolation.sh RESULTS_DIR` | Informational benchmark of isolated invocation against deployed verb, distinct digest and object counts, with per-phase worker timing (see [Performance](operate/performance.md)). **Not** pass/fail, never in CI. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
 The conformance suite is the executable definition of "compliant"; the others target the reference
@@ -242,11 +243,13 @@ top-level Markdown and licence files. Test hosts seed fixture pages rather than 
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list.
 
-The otel, PostgreSQL and wasm-runner jobs, and the MCP bridge and plugin end-to-end suites inside the `suites` job,
+The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites` job, and the
+QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make quickjs-memlimit-asan`)
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
-`feature = "postgres"`. A push to `main` runs every CI job.
+`feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
+`examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
 
 The otel job runs only what the feature adds, not the whole suite a second time.
 [`scripts/ci/otel-tests.sh`](../scripts/ci/otel-tests.sh) runs:
@@ -325,14 +328,15 @@ The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` 
 bump needs the tracker's `FROM` line moved to it first, then the sync).
 
 No workflow step may install packages with apt or `playwright install-deps`; the static job enforces it
-(`check-no-apt-test`). The Dockerfile builds still run `apt-get` inside `docker build`, so an image build can still
-depend on a Debian mirror.
+(`check-no-apt-test`). The one exception is the clang install of the ASan leg, which the guard allows only as one exact
+line directly under its marker comment in `ci.yml` or `nightly.yml`, until the runner image ships clang. The Dockerfile
+builds still run `apt-get` inside `docker build`, so an image build can still depend on a Debian mirror.
 
 ## Conventions & constraints
 
-- The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public
-  release, or earlier if the maintainer declares it. Until then a change needs the maintainer's
-  approval, and a breaking one lands as a single change set across every component built against
+- The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first release
+  that is not a release candidate, or earlier if a maintainer declares it. Until then a change needs a
+  maintainer's approval, and a breaking one lands as a single change set across every component built against
   the package, including `host/wit/`, the packaged copy the host compiles against; `make
   check-host-wit` fails when it differs from `wit/`. New
   capabilities arrive as new, individually gated worlds and interfaces. See

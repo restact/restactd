@@ -5,15 +5,17 @@
 //! Both directions are bounded before anything is allocated, and one deadline covers the whole exchange.
 //!
 //! Wire: `u32` big-endian length (counting the type byte and the payload), a type byte, the payload.
-//! Worker to parent carries `query` and `reply`; parent to worker carries `request` and `answer`.
+//! Worker to parent carries `query`, `commit` and `reply`; parent to worker carries `request` and `answer`.
 
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+
+use crate::sync::LockExt as _;
 
 /// A query's JSON may not exceed this, so a worker cannot make the parent parse or buffer more.
 pub(crate) const QUERY_JSON_CAP: usize = 4 * 1024;
@@ -26,12 +28,31 @@ pub(crate) const ARTIFACT_QUERY_CAP: usize = 256;
 /// A frame's payload is read in steps of this size, so the buffer tracks the bytes that arrived.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// How far a granted `commit` request moves the kill deadline past its arrival (ADR-0185): long enough for a slow disk to
+/// finish a batch, short enough that a worker which never finishes is still killed. Not configurable.
+pub(crate) const COMMIT_GRACE: Duration = Duration::from_secs(5);
+/// The kill deadline never moves past the original plus this, however many requests arrive, so a compromised
+/// worker gains at most this much wall clock.
+pub(crate) const COMMIT_GRACE_CAP: Duration = Duration::from_secs(10);
+const _: () = assert!(COMMIT_GRACE_CAP.as_secs() >= COMMIT_GRACE.as_secs());
+/// An exchange may make this many commit requests; one more is a protocol violation. A legal call tree commits a
+/// frame and its hooks one at a time, and the one deadline bounds the rest.
+pub(crate) const COMMIT_REQUEST_CAP: usize = 1024;
+/// The parent's answer to a commit request: one byte, `1` to write and `0` for too late.
+const COMMIT_GRANT: u8 = 1;
+const COMMIT_LATE: u8 = 0;
+/// How long past the grace a kill still counts as cutting a granted commit (the parent polls for the exit).
+const COMMIT_KILL_SLACK: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameType {
     Request,
     Query,
     Answer,
     Reply,
+    /// Worker to parent, empty: the worker asks leave to write its atomic write set; the parent answers with a
+    /// one-byte `answer` (ADR-0185).
+    Commit,
 }
 
 impl FrameType {
@@ -41,6 +62,7 @@ impl FrameType {
             FrameType::Query => 1,
             FrameType::Answer => 2,
             FrameType::Reply => 3,
+            FrameType::Commit => 4,
         }
     }
 
@@ -50,6 +72,7 @@ impl FrameType {
             1 => Some(FrameType::Query),
             2 => Some(FrameType::Answer),
             3 => Some(FrameType::Reply),
+            4 => Some(FrameType::Commit),
             _ => None,
         }
     }
@@ -121,6 +144,14 @@ pub(crate) fn read_frame<R: Read>(r: &mut R, cap_for: impl Fn(FrameType) -> usiz
         }
     }
     Ok(Frame { ty, payload })
+}
+
+/// A reply frame as a worker writes it, for tests that stand in for a worker.
+#[cfg(test)]
+pub(crate) fn reply_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_frame(&mut out, FrameType::Reply, payload).expect("a Vec takes any frame");
+    out
 }
 
 pub(crate) fn write_frame<W: Write>(w: &mut W, ty: FrameType, payload: &[u8]) -> Result<(), FrameError> {
@@ -373,6 +404,80 @@ impl ExchangeLimits {
     }
 }
 
+/// The one deadline that covers an exchange and the worker's kill. A granted `commit` request moves it later,
+/// within a cap fixed at construction (ADR-0185); the caller reads the final value after the exchange to time the kill.
+#[derive(Debug, Clone)]
+pub(crate) struct ExchangeDeadline {
+    state: Arc<Mutex<DeadlineState>>,
+}
+
+#[derive(Debug)]
+struct DeadlineState {
+    at: Instant,
+    /// The latest `at` a request may reach; equal to `at` when the exchange takes no request.
+    cap: Instant,
+    grace: Duration,
+    /// When the last grant was given, and whether any grant moved `at`.
+    last_grant: Option<Instant>,
+    moved: bool,
+}
+
+impl DeadlineState {
+    /// A refused worker is blocked on its answer and writes nothing, so an earlier grant no longer has a commit in flight.
+    fn refuse(&mut self) {
+        self.last_grant = None;
+        self.moved = false;
+    }
+}
+
+impl ExchangeDeadline {
+    /// A deadline a granted `commit` request moves to now plus `grace`, never past `at` plus `max_extra`.
+    pub(crate) fn with_commit_grace(at: Instant, grace: Duration, max_extra: Duration) -> Self {
+        ExchangeDeadline { state: Arc::new(Mutex::new(DeadlineState { at, cap: at + max_extra, grace, last_grant: None, moved: false })) }
+    }
+
+    pub(crate) fn at(&self) -> Instant {
+        self.state.lock_safe().at
+    }
+
+    /// Whether a kill at `now` may cut a granted commit: the last grant is within the grace of `now`, or it moved the
+    /// deadline. False when no grant was given, so a kill after plain verb work is not reported.
+    pub(crate) fn commit_in_flight(&self, now: Instant) -> bool {
+        let st = self.state.lock_safe();
+        st.last_grant.is_some_and(|g| st.moved || now.saturating_duration_since(g) <= st.grace + COMMIT_KILL_SLACK)
+    }
+
+    /// Decides a commit request at `now`: refused at or past the deadline, else the deadline moves to `now + grace`
+    /// (no later than the cap) and the request is granted only if at least the grace remains, so a granted commit is
+    /// never left a sliver. Runs on the thread that also decides the kill.
+    pub(crate) fn grant_commit(&self, now: Instant) -> bool {
+        let mut st = self.state.lock_safe();
+        if now >= st.at {
+            st.refuse();
+            return false;
+        }
+        let want = (now + st.grace).min(st.cap);
+        if want > st.at {
+            st.at = want;
+            st.moved = true;
+        }
+        if st.at.saturating_duration_since(now) < st.grace {
+            st.refuse();
+            return false;
+        }
+        st.last_grant = Some(now);
+        true
+    }
+}
+
+/// A plain deadline: `commit` requests are granted while it has not passed, and move nothing.
+#[cfg(test)]
+impl From<Instant> for ExchangeDeadline {
+    fn from(at: Instant) -> Self {
+        ExchangeDeadline::with_commit_grace(at, Duration::ZERO, Duration::ZERO)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ExchangeError {
     /// The request deadline passed before the reply, or before a query could be answered or its
@@ -456,6 +561,14 @@ impl<W: Write + Send + 'static> LazyWriter<W> {
     }
 }
 
+/// The one-byte answer to a commit request, as an `answer` frame's whole payload.
+fn commit_answer(byte: u8) -> EncodedAnswer {
+    EncodedAnswer { prefix: vec![byte], tail: Arc::from(Vec::new()) }
+}
+
+/// How long the parent waits to write a refusal before it kills the worker anyway.
+const COMMIT_REFUSAL_WRITE: Duration = Duration::from_millis(200);
+
 /// Handles one `query` payload: decode, charge, check the deadline, run `answer`, encode under the
 /// kind's cap. `answer` is never called at or after `deadline`, and an answer that finishes after it
 /// is dropped unsent.
@@ -500,7 +613,7 @@ pub(crate) fn answer_query(
 pub(crate) fn serve_exchange<R, W>(
     child_stdout: R,
     child_stdin: W,
-    deadline: Instant,
+    deadline: ExchangeDeadline,
     limits: &ExchangeLimits,
     mut answer: impl FnMut(Query) -> Answer,
 ) -> Result<Vec<u8>, ExchangeError>
@@ -509,12 +622,12 @@ where
     W: Write + Send + 'static,
 {
     let reply_cap = limits.reply_cap;
-    // Only `query` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the others
-    // from the header, and an empty one is rejected below.
+    // Only `query`, `commit` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the others
+    // from the header (a `commit` carries none), and an empty one is rejected below.
     let worker_cap = move |ty: FrameType| match ty {
         FrameType::Query => QUERY_JSON_CAP,
         FrameType::Reply => reply_cap,
-        FrameType::Request | FrameType::Answer => 0,
+        FrameType::Request | FrameType::Answer | FrameType::Commit => 0,
     };
     let (tx, rx) = sync_channel::<Result<Frame, FrameError>>(1);
     thread::Builder::new()
@@ -523,7 +636,7 @@ where
             let mut out = child_stdout;
             loop {
                 let res = read_frame(&mut out, worker_cap);
-                let more = matches!(&res, Ok(f) if f.ty == FrameType::Query);
+                let more = matches!(&res, Ok(f) if matches!(f.ty, FrameType::Query | FrameType::Commit));
                 if tx.send(res).is_err() || !more {
                     break;
                 }
@@ -532,9 +645,11 @@ where
         .map_err(|e| ExchangeError::Frame(FrameError::Io(e)))?;
 
     let mut budget = QueryBudget::new();
+    let mut commits = 0usize;
     let mut writer = LazyWriter { idle: Some(child_stdin), running: None };
     loop {
-        let frame = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let at = deadline.at();
+        let frame = match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
             Ok(Ok(f)) => f,
             Ok(Err(e)) => return Err(ExchangeError::Frame(e)),
             Err(RecvTimeoutError::Timeout) => return Err(ExchangeError::Deadline),
@@ -545,9 +660,188 @@ where
             FrameType::Request | FrameType::Answer => {
                 return Err(ExchangeError::Violation("worker sent a parent-only frame type"));
             }
+            FrameType::Commit => {
+                commits += 1;
+                if commits > COMMIT_REQUEST_CAP {
+                    return Err(ExchangeError::Violation("worker sent too many commit requests"));
+                }
+                if !deadline.grant_commit(Instant::now()) {
+                    // Too late: the worker discards its batch. The exchange ends here, since the deadline is
+                    // past or nearly so; the answer is best effort and the kill follows.
+                    let _ = writer.send(commit_answer(COMMIT_LATE), Instant::now() + COMMIT_REFUSAL_WRITE);
+                    return Err(ExchangeError::Deadline);
+                }
+                writer.send(commit_answer(COMMIT_GRANT), deadline.at())?;
+                continue;
+            }
             FrameType::Query => {}
         }
-        let encoded = answer_query(&frame.payload, &mut budget, deadline, limits, &mut answer)?;
-        writer.send(encoded, deadline)?;
+        let at = deadline.at();
+        let encoded = answer_query(&frame.payload, &mut budget, at, limits, &mut answer)?;
+        writer.send(encoded, at)?;
+    }
+}
+
+// ---- the worker's ask ----
+
+struct AskIo<R, W> {
+    reader: R,
+    writer: W,
+    next_id: u64,
+    /// A request or query went unanswered or was answered wrongly, so the pipe's position is lost: nothing more is
+    /// read from it, whatever the parent sends later (ADR-0180 D4). The reply still writes.
+    broken: bool,
+}
+
+/// The worker's end of the exchange over its stdin and stdout. One handle pair behind one mutex, so a query and
+/// its answer (and the reply, which shares the writer) never interleave with another thread's frames.
+pub(crate) struct AskChannel<R: Read, W: Write> {
+    io: Mutex<AskIo<R, W>>,
+    /// The most answer payload bytes (JSON prefix plus tail) one answer may carry.
+    answer_cap: usize,
+}
+
+impl<R: Read, W: Write> AskChannel<R, W> {
+    pub(crate) fn new(reader: R, writer: W, answer_cap: usize) -> Self {
+        AskChannel { io: Mutex::new(AskIo { reader, writer, next_id: 0, broken: false }), answer_cap }
+    }
+
+    /// Writes one query and reads frames until its answer. A wrong id, any other frame type, EOF or an answer
+    /// over the cap (refused from its header) is an error: the exchange is broken and the worker must end.
+    /// An `ok:false` answer is data for the caller.
+    pub(crate) fn ask(&self, kind: QueryKind, body: &Value) -> Result<DecodedAnswer, FrameError> {
+        let mut io = self.io.lock_safe();
+        if io.broken {
+            return Err(FrameError::Malformed("the exchange is broken"));
+        }
+        io.next_id += 1;
+        let id = io.next_id;
+        write_frame(&mut io.writer, FrameType::Query, &encode_query(id, kind, body)?)?;
+        let cap = self.answer_cap;
+        let frame = read_frame(&mut io.reader, |ty| if ty == FrameType::Answer { cap } else { 0 })?;
+        if frame.ty != FrameType::Answer {
+            return Err(FrameError::Malformed("a frame that is not an answer"));
+        }
+        let answer = decode_answer(frame.payload)?;
+        let (DecodedAnswer::Ok { id: got, .. } | DecodedAnswer::Err { id: got, .. }) = &answer;
+        if *got != id {
+            return Err(FrameError::Malformed("answer id differs from the query's"));
+        }
+        Ok(answer)
+    }
+
+    /// Asks the parent's leave to write a batch (ADR-0185) and waits for its one-byte answer. `ready(wait)` says
+    /// whether an answer arrived within `wait`, so a parent that never answers cannot hold the worker. Anything but
+    /// a grant (too late, a wrong frame, EOF, no answer in time) is an error and the caller writes nothing.
+    pub(crate) fn commit_request(&self, wait: Duration, ready: &dyn Fn(Duration) -> io::Result<bool>) -> Result<(), FrameError> {
+        let mut io = self.io.lock_safe();
+        if io.broken {
+            return Err(FrameError::Malformed("the exchange is broken"));
+        }
+        write_frame(&mut io.writer, FrameType::Commit, &[])?;
+        // From here the request is outstanding: an error that leaves its answer unread would let a later request
+        // take that answer as its own, so every error but a clean refusal breaks the exchange.
+        let answer = (|| {
+            if !ready(wait)? {
+                return Err(FrameError::Malformed("no answer to the commit request in time"));
+            }
+            let frame = read_frame(&mut io.reader, |ty| usize::from(ty == FrameType::Answer))?;
+            if frame.ty != FrameType::Answer || frame.payload.len() != 1 {
+                return Err(FrameError::Malformed("a commit answer is one byte"));
+            }
+            Ok(frame.payload[0])
+        })();
+        match answer {
+            Ok(COMMIT_GRANT) => Ok(()),
+            Ok(COMMIT_LATE) => Err(FrameError::Malformed("the parent refused the commit as past its deadline")),
+            Ok(_) => {
+                io.broken = true;
+                Err(FrameError::Malformed("unknown commit answer"))
+            }
+            Err(e) => {
+                io.broken = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes the one reply through the same handle the queries use.
+    pub(crate) fn reply(&self, payload: &[u8]) -> Result<(), FrameError> {
+        write_frame(&mut self.io.lock_safe().writer, FrameType::Reply, payload)
+    }
+}
+
+type StdioChannel = AskChannel<io::Stdin, io::Stdout>;
+
+static STDIO_CHANNEL: OnceLock<StdioChannel> = OnceLock::new();
+
+/// Opens the worker's channel over its stdin and stdout, once; called after the request frame is read. A zero cap
+/// means no answer is expected (nothing asks), but the channel still carries the worker's commit requests and its reply.
+pub(crate) fn open_stdio_channel(answer_cap: usize) -> &'static StdioChannel {
+    STDIO_CHANNEL.get_or_init(|| AskChannel::new(io::stdin(), io::stdout(), answer_cap))
+}
+
+/// [`AskChannel::ask`] over the worker's stdio channel; an error when none is open.
+pub(crate) fn ask(kind: QueryKind, body: &Value) -> Result<DecodedAnswer, FrameError> {
+    STDIO_CHANNEL.get().ok_or(FrameError::Malformed("no query channel is open"))?.ask(kind, body)
+}
+
+/// The worker's reply: through the channel when one is open, so no frame interleaves with a query.
+pub(crate) fn write_reply(payload: &[u8]) -> Result<(), FrameError> {
+    match STDIO_CHANNEL.get() {
+        Some(ch) => ch.reply(payload),
+        None => write_frame(&mut io::stdout(), FrameType::Reply, payload),
+    }
+}
+
+/// A worker's `commit` request, just before its atomic batch is written (ADR-0185): the parent moves its kill
+/// deadline and grants, or refuses as too late, so the batch is never cut half written within the cap. Only host
+/// code calls it, and only in a worker (the channel is open only there). An error means write nothing.
+pub(crate) fn request_commit() -> Result<(), FrameError> {
+    #[cfg(test)]
+    if let Some(e) = tests_refusal::take() {
+        return Err(e);
+    }
+    match STDIO_CHANNEL.get() {
+        Some(ch) => ch.commit_request(COMMIT_GRANT_WAIT, &stdin_ready),
+        None => Ok(()),
+    }
+}
+
+/// The parent answers at once, so a wait this long means it is gone or stuck.
+const COMMIT_GRANT_WAIT: Duration = COMMIT_GRACE;
+
+/// Whether the worker's stdin has data or hung up within `wait`. The channel never has bytes buffered at this
+/// point: the parent sends only in answer to what the worker wrote.
+fn stdin_ready(wait: Duration) -> io::Result<bool> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let stdin = io::stdin();
+    let limit = Timespec { tv_sec: wait.as_secs() as _, tv_nsec: wait.subsec_nanos() as _ };
+    loop {
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        match poll(&mut fds, Some(&limit)) {
+            Ok(n) => return Ok(n > 0),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Lets a test make the next `request_commit` fail, standing in for a refusal or a dead channel.
+#[cfg(test)]
+pub(crate) mod tests_refusal {
+    use super::FrameError;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static NEXT: RefCell<Option<FrameError>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn refuse_next(e: FrameError) {
+        NEXT.with(|n| *n.borrow_mut() = Some(e));
+    }
+
+    pub(super) fn take() -> Option<FrameError> {
+        NEXT.with(|n| n.borrow_mut().take())
     }
 }

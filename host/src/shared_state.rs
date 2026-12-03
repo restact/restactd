@@ -90,6 +90,11 @@ pub(crate) trait SharedState: Send + Sync {
     /// reserved it (a `Pending` marker is recorded), `Replay` if a completed result
     /// exists, `InProgress` if another request already holds it.
     fn idem_claim(&self, ck: &str) -> IdemOutcome;
+    /// How many blocking hops may call the idempotency and webhook-replay seams at once (the claim limiter's
+    /// size, ADR-0183): a store that parks its caller on a connection reports its pool size.
+    fn claim_capacity(&self) -> usize {
+        crate::claim_limiter::DEFAULT_SIZE
+    }
     /// Record the successful `result` under `ck`, replacing the `Pending` claim with
     /// a replayable `Done` entry.
     fn idem_commit(&self, ck: &str, result: Vec<u8>);

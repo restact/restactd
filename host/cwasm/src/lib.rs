@@ -229,9 +229,11 @@ pub fn seal<E: fmt::Display>(
     Ok(out)
 }
 
-/// Re-tag an entry a compile child sealed under the per-compile key `from` with the tag under `to`,
-/// in place. The tag is verified first, so only bytes that already carry a valid per-compile tag
-/// (`seal`'s output) can ever carry a `to` tag; nothing is written on a refusal.
+/// Re-tag an entry sealed under `from` with the tag under `to`, in place. Two callers use it: the server,
+/// moving a compile child's per-compile key to the cache key, and moving the cache key to a worker's
+/// per-boot key. The tag is verified first, so only bytes that already carry a valid `from` tag
+/// (`seal`'s output, or an entry the server already trusts) can ever carry a `to` tag; nothing is
+/// written on a refusal, and nothing is deserialized.
 pub fn reseal(
     from: &CacheKey,
     to: &CacheKey,
@@ -274,9 +276,10 @@ fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, E
     // format header and a versioned label under the same tag, so an entry tagged in another format
     // cannot verify as this one by a rewritten header. The only functions here that compute such a
     // tag are `seal`, which takes a `Component` and calls `Component::serialize` itself, and `reseal`, which re-tags only an entry whose tag
-    // already verified under the per-compile key `seal` used, so no caller can tag other bytes
-    // through this crate. A holder of the raw key can forge a tag by hand and is inside the trust
-    // boundary (ADR-0119 Residual risk), and so is the compile child, which holds the per-compile
-    // key and runs this binary (ADR-0164). wasmtime's own header check still runs inside `deserialize`.
+    // already verified under the key it moves from (the per-compile key `seal` used, or the cache key), so no
+    // caller can tag other bytes through this crate. A holder of the raw key can forge a tag by hand and is
+    // inside the trust boundary (ADR-0119 Residual risk), and so is the compile child, which holds the
+    // per-compile key and runs this binary (ADR-0164). A worker holds only the per-boot key the server
+    // re-tags its entries under, never the cache key, so a confined worker can forge an entry only for itself (ADR-0180). wasmtime's own header check still runs inside `deserialize`.
     unsafe { Component::deserialize(engine, artifact) }.map_err(|e| Error::Artifact(e.to_string()))
 }

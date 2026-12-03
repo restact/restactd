@@ -267,9 +267,70 @@ def check_base_url(schema: dict, validator: Draft202012Validator) -> bool:
     return ok
 
 
+def _entry(**extra: object) -> dict:
+    return {"route": "docs/{id}:render", "verb": {"name": "render", "kind": "function"}, **extra}
+
+
+# (label, discovery document, want valid). The ownership marker is an entry member beside `route` and
+# `verb`, never a member of the `verb` descriptor that meta and /openapi.json reuse.
+DISCOVERY_CASES = (
+    ("an entry carrying ownedByCaller true", {"service": {}, "verbs": [_entry(ownedByCaller=True)]}, True),
+    ("an entry carrying ownedByCaller false", {"service": {}, "verbs": [_entry(ownedByCaller=False)]}, True),
+    ("an entry without the member (a server without the token)", {"service": {}, "verbs": [_entry()]}, True),
+    ("the token in service.features", {"service": {"features": ["verb-owned-by-caller"]}, "verbs": []}, True),
+    ("ownedByCaller as a string", {"service": {}, "verbs": [_entry(ownedByCaller="true")]}, False),
+    ("ownedByCaller as null", {"service": {}, "verbs": [_entry(ownedByCaller=None)]}, False),
+    ("an unknown entry member", {"service": {}, "verbs": [_entry(owner="alice")]}, False),
+    ("an entry without a route", {"service": {}, "verbs": [{"verb": {"name": "render", "kind": "function"}}]}, False),
+    ("an entry without a verb", {"service": {}, "verbs": [{"route": "docs/{id}:render"}]}, False),
+    (
+        "ownedByCaller inside the verb descriptor",
+        {"service": {}, "verbs": [{"route": "docs/{id}:render", "verb": {"name": "render", "kind": "function", "ownedByCaller": True}}]},
+        False,
+    ),
+)
+
+
+def check_discovery_document(schema: dict) -> bool:
+    """The discovery document's shape is machine-checkable: `discoveryDocument` holds `service` and `verbs`,
+    each of which is a `discoveryVerbEntry` (ADR-0191)."""
+    defs = schema["$defs"]
+    ok = True
+    for name in ("discoveryVerbEntry", "discoveryDocument"):
+        if name not in defs:
+            fail(f"$defs.{name} is missing")
+            ok = False
+    if "verb-owned-by-caller" not in defs["featureToken"]["enum"]:
+        fail("featureToken lacks verb-owned-by-caller")
+        ok = False
+    if "discoveryVerbEntry" in defs:
+        required = set(defs["discoveryVerbEntry"].get("required", []))
+        if required != {"route", "verb"}:
+            fail(f"discoveryVerbEntry requires {sorted(required)}, want route and verb")
+            ok = False
+        if defs["discoveryVerbEntry"].get("properties", {}).get("ownedByCaller", {}).get("type") != "boolean":
+            fail("discoveryVerbEntry.ownedByCaller is not a boolean")
+            ok = False
+    if "ownedByCaller" in defs["verb"]["properties"]:
+        fail("the verb descriptor declares ownedByCaller; it belongs to the entry")
+        ok = False
+    if not ok:
+        return False
+    v = Draft202012Validator({"$ref": "#/$defs/discoveryDocument", "$defs": defs})
+    for label, doc, want in DISCOVERY_CASES:
+        got = v.is_valid(doc)
+        if got != want:
+            fail(f"discovery document, {label}: valid={got}, want {want}")
+            ok = False
+    if ok:
+        print("OK   discovery document and verb entry")
+    return ok
+
+
 def main() -> int:
     schema = json.loads(SCHEMA_PATH.read_text())
     ok = check_schema(schema)
+    ok = check_discovery_document(schema) and ok
     ok = check_async_accepted(schema) and ok
     validator = Draft202012Validator(schema)
     ok = check_base_url(schema, validator) and ok

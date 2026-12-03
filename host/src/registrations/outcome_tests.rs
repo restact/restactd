@@ -189,7 +189,7 @@ impl Fx {
         }
         let rec: RegistrationRecord = serde_json::from_value(v).expect("record from json");
         self.st.regs.store.put_registration(&rec).expect("persist");
-        self.st.regs.live.write().unwrap().insert(rec.id.clone(), rec);
+        self.st.regs.test_insert(rec);
         id
     }
     fn schedule(&mut self, target: &str) -> String {
@@ -400,7 +400,7 @@ async fn a_read_gate_refusal_leaves_the_record_and_the_file_byte_identical() {
     record_outcome(&fx.st, &touched, 500, "error", Some("trap"));
 
     let ev = crate::events::Event { seq: 1, topic: topic.into(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
-    let rec = fx.st.regs.live.read().unwrap().get(&fresh).cloned().unwrap();
+    let rec = fx.st.regs.snapshot().get(&fresh).cloned().unwrap();
     assert!(super::delivery_gate_refusal(&fx.st, &rec, &ev).is_some(), "setup: the gate must refuse this delivery");
 
     let before = (fx.get("subscription", &fresh).await, fx.get("subscription", &touched).await);
@@ -448,7 +448,7 @@ async fn create_ignores_or_refuses_the_host_written_members_and_patch_is_not_a_r
             assert_eq!(failures(&v), 0, "{kind}: the caller set the failure count: {v}");
             assert_ne!(v.get("nextFireAt"), Some(&json!(1)), "{kind}: the caller set nextFireAt: {v}");
         }
-        let rec = fx.st.regs.live.read().unwrap().get(&id).cloned().unwrap();
+        let rec = fx.st.regs.snapshot().get(&id).cloned().unwrap();
         let stored = serde_json::to_string(&rec).unwrap();
         assert!(!stored.contains("\"trap\""), "{kind}: the stored record took the caller's values: {stored}");
         assert_eq!(rec.outcome, crate::store::RegOutcome::default(), "{kind}: the stored outcome took the caller's values");
@@ -625,14 +625,14 @@ async fn a_firing_whose_registration_was_deleted_while_queued_records_nothing_an
     assert_eq!(h.await.unwrap(), 2, "setup: both schedules were claimed, one is queued behind the running one");
     let running = fx.probe.started.lock().unwrap()[0].clone();
     let queued = if running == "first" { b.clone() } else { a.clone() };
-    st.regs.live.write().unwrap().remove(&queued);
+    st.regs.test_remove(&queued);
     st.regs.store.delete_registration(&queued).unwrap();
     fx.probe.gate_open.store(true, Ordering::SeqCst);
     st.regs.firings_idle().await;
 
     assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 1, "the deleted registration's firing ran");
     assert!(st.regs.store.registrations().unwrap().iter().all(|r| r.id != queued), "an outcome write resurrected the deleted registration");
-    assert!(st.regs.live.read().unwrap().get(&queued).is_none());
+    assert!(st.regs.snapshot().get(&queued).is_none());
     record_outcome(&st, &queued, 9000, "error", Some("trap"));
     assert!(st.regs.store.registrations().unwrap().iter().all(|r| r.id != queued), "recording an outcome for a missing id inserted it");
     assert!(!std::fs::read_to_string(dir.path().join("registrations.json")).unwrap().contains(&queued));
@@ -642,7 +642,7 @@ async fn a_firing_whose_registration_was_deleted_while_queued_records_nothing_an
 
 impl Store for CountingStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
-    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
     fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
@@ -669,6 +669,10 @@ impl Store for CountingStore {
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.inner.create_registration(r, cap)
     }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {

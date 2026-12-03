@@ -54,13 +54,14 @@ B|compile-ceiling-process|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/com
 B|body-budget|./scripts/body-budget-test.sh
 B|read-limit|./scripts/read-limit-test.sh
 B|response-budget|./scripts/response-budget-test.sh
-B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook ./scripts/conformance-test.sh
+B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook,strict ./scripts/conformance-test.sh
 B|isolation|./scripts/isolation-test.sh
 B|worker-env|./scripts/worker-env-test.sh
 B|cas|./scripts/cas-test.sh
 B|quota-deploy|./scripts/quota-deploy-test.sh
 B|component-limits|./scripts/component-limits-test.sh
 B|egress|./scripts/egress-test.sh
+B|fenced-record|./scripts/fenced-record-test.sh
 B|oidc|./scripts/oidc-test.sh
 B|http-sdk|./scripts/http-sdk-test.sh
 B|http-verbs|./scripts/http-verbs-test.sh

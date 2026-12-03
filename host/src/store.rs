@@ -164,6 +164,11 @@ pub struct DeploymentRecord {
     // ordinary wasm verb (so framing/interpretation is keyed on its presence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sha256: Option<String>,
+    /// `sha256` names a component, set by the host when it writes the record (never a deploy parameter), so a
+    /// restore in an isolation worker need not read the blob to learn it. Absent means unknown (the restore
+    /// reads the blob); a rewrite carries it unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub component: bool,
     // Declared data properties on this verb's object (ADR-0020). Empty = none
     // declared → all attributes default to instance-scoped, mutable, public.
     #[serde(default)]
@@ -217,6 +222,19 @@ pub struct DeploymentRecord {
     // delegated credential ever wrote.
     #[serde(default, skip_serializing_if = "DelegationState::is_empty")]
     pub delegation: DelegationState,
+    // ADR-0191 D7: who put this verb in place, one principal per kind of write, so the discovery
+    // ownership marker can tell the owner's own work from a write-grantee's. Each is refreshed by
+    // every write of its kind, changed or not, which `deployed_by` is not. Absent means another
+    // principal's: a record from before the fields, a bootstrap install, an anonymous write.
+    /// The latest write of the verb's code (a deployment, `PUT :verb/code`, a rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_written_by: Option<String>,
+    /// The latest deployment, which sets the description and schemas with the call graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declarations_written_by: Option<String>,
+    /// The latest write of the data-property declarations (`PUT :verb/props`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub props_written_by: Option<String>,
 }
 
 /// A delegation a write was made under, as the host remembers it (ADR-0109
@@ -269,9 +287,23 @@ impl DelegationState {
     }
 }
 
+/// Which of a verb's writer records a write sets (ADR-0191 D7); the rest carry forward.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Authored {
+    /// A deployment: the code and the declarations (the creating one sets the props writer too).
+    #[default]
+    Deployment,
+    /// A replacement of the code alone: `PUT :verb/code` or a rollback.
+    Code,
+    /// A policy rewrite, which sets none.
+    Nothing,
+}
+
 /// What a stamping write is, for [`next_stamp`] (ADR-0109 D6 c).
 #[derive(Clone, Debug, Default)]
 pub struct StampCtx {
+    /// Which writer records the write sets.
+    pub authored: Authored,
     /// The delegation the write was made under; `None` for a non-delegated
     /// credential.
     pub via: Option<DelegatedWrite>,
@@ -440,6 +472,47 @@ impl DeploymentRecord {
         );
         self.history.truncate(HISTORY_LIMIT);
         self.dedupe_live_from_history();
+    }
+
+    /// Advance the ADR-0191 D7 writer records for a write by `writer` of the kind `authored`. Only a
+    /// deployment creates a definition, so a code or policy write with no prior record leaves them unset.
+    pub fn apply_writers(&mut self, prior: Option<&DeploymentRecord>, authored: Authored, writer: Option<&str>) {
+        let writer = writer.map(str::to_string);
+        let Some(prior) = prior else {
+            if authored == Authored::Deployment {
+                self.code_written_by = writer.clone();
+                self.declarations_written_by = writer.clone();
+                self.props_written_by = writer;
+            } else {
+                self.code_written_by = None;
+                self.declarations_written_by = None;
+                self.props_written_by = None;
+            }
+            return;
+        };
+        self.props_written_by = prior.props_written_by.clone();
+        match authored {
+            Authored::Deployment => {
+                self.code_written_by = writer.clone();
+                self.declarations_written_by = writer;
+            }
+            Authored::Code => {
+                self.code_written_by = writer;
+                self.declarations_written_by = prior.declarations_written_by.clone();
+            }
+            Authored::Nothing => {
+                self.code_written_by = prior.code_written_by.clone();
+                self.declarations_written_by = prior.declarations_written_by.clone();
+            }
+        }
+    }
+
+    /// Did the record's owner write its code, its declarations and its data-property declarations
+    /// (ADR-0191 D7)? A missing writer is another principal's.
+    pub fn owner_authored(&self) -> bool {
+        [&self.code_written_by, &self.declarations_written_by, &self.props_written_by]
+            .into_iter()
+            .all(|w| w.as_deref() == Some(self.owner.as_str()))
     }
 
     /// Invariant (PR #71 security review item 6): the ring never holds an
@@ -942,9 +1015,9 @@ pub(crate) fn page_from_sorted(mut rows: Vec<QueryRow>, q: &Query) -> (Vec<Query
 // Property-ordered (`order_by: Some(_)`) queries are NOT covered: Fs/Mem hold no
 // index over property values, so an ordered page genuinely requires visiting every
 // candidate in the prefix to sort them — this is the "hard case" ADR-0077 explicitly
-// declines to fix for this pin (see `Store::query`'s doc comment) and it keeps using
-// `query_full_prefix_scan` below, byte-identical to this module's pre-ADR-0077
-// behavior.
+// declines to fix for this pin (see `Store::query`'s doc comment). It uses
+// `query_full_prefix_scan` below, which reads every row of the prefix on each call but
+// keeps only the rows the page needs.
 
 /// True when `cursor` (if any) is self-consistent with `prefix` — its path falls
 /// at-or-after the prefix's own lexicographic start, so a range beginning at the
@@ -1054,11 +1127,11 @@ fn query_path_ordered_resume(
 }
 
 /// Full prefix-slice scan: every index entry within the prefix's contiguous sorted
-/// block, visited in ascending index order — byte-identical to this module's
-/// pre-ADR-0077 behavior. Used for the property-ordered (`order_by: Some`) case (the
-/// documented O(collection) divergence — see `Store::query`) and for a cursor
-/// [`cursor_in_scope`] rejects (any cursor value stays correct here; `finish_query`'s
-/// post-hoc filter is what actually enforces the cursor).
+/// block is read, in ascending index order. Used for the property-ordered
+/// (`order_by: Some`) case (the documented O(collection) read cost — see
+/// `Store::query`), a descending first page, and a cursor [`cursor_in_scope`] rejects
+/// (any cursor value stays correct here). With a `limit`, `PageSelector::offer` enforces
+/// the cursor and keeps only the page's rows; with none, `finish_query` does both.
 fn query_full_prefix_scan(
     index: &BTreeSet<String>,
     q: &Query,
@@ -1067,6 +1140,7 @@ fn query_full_prefix_scan(
     use std::ops::Bound;
     let prefix = q.prefix.as_str();
     let mut rows: Vec<QueryRow> = Vec::new();
+    let mut page = (q.limit > 0).then(|| PageSelector::new(q));
     let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
     for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
         if !path.starts_with(prefix) {
@@ -1079,9 +1153,92 @@ fn query_full_prefix_scan(
                 continue;
             }
         }
-        rows.push(QueryRow { path: path.clone(), attrs });
+        let row = QueryRow { path: path.clone(), attrs };
+        match page.as_mut() {
+            Some(sel) => sel.offer(row),
+            None => rows.push(row),
+        }
     }
-    Ok(finish_query(rows, q))
+    match page {
+        Some(sel) => Ok(page_from_sorted(sel.into_sorted(), q)),
+        None => Ok(finish_query(rows, q)),
+    }
+}
+
+/// The first `limit + 1` rows strictly after the cursor in the query's order, kept as the scan goes so a
+/// page holds O(limit) rows, not the whole prefix. It serves every limited query `query_full_prefix_scan` runs:
+/// property order, a descending first page and an out-of-scope cursor. The sort key ends in the unique
+/// path, so the selection is exactly what `finish_query` sorts, filters and truncates to.
+struct PageSelector<'a> {
+    q: &'a Query,
+    cursor_key: Option<(u8, String, String)>,
+    keep: usize,
+    heap: std::collections::BinaryHeap<SelectedRow>,
+}
+
+struct SelectedRow {
+    key: (u8, String, String),
+    descending: bool,
+    row: QueryRow,
+}
+
+impl SelectedRow {
+    /// Ascending in the query's output order, so the heap's top is the row to drop first.
+    fn output_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let o = cmp_keys(&self.key, &other.key);
+        if self.descending {
+            o.reverse()
+        } else {
+            o
+        }
+    }
+}
+
+impl PartialEq for SelectedRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.output_cmp(other).is_eq()
+    }
+}
+impl Eq for SelectedRow {}
+impl PartialOrd for SelectedRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SelectedRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.output_cmp(other)
+    }
+}
+
+impl<'a> PageSelector<'a> {
+    fn new(q: &'a Query) -> Self {
+        PageSelector {
+            q,
+            cursor_key: q.cursor.as_ref().map(|c| (c.rank, c.order_value.clone(), c.path.clone())),
+            keep: q.limit.saturating_add(1),
+            heap: std::collections::BinaryHeap::new(),
+        }
+    }
+
+    fn offer(&mut self, row: QueryRow) {
+        let key = Cursor::key_of(self.q.order_by.as_deref(), &row.path, &row.attrs);
+        if let Some(cur) = &self.cursor_key {
+            let o = cmp_keys(&key, cur);
+            let not_after_cursor = if self.q.descending { o.is_ge() } else { o.is_le() };
+            if not_after_cursor {
+                return;
+            }
+        }
+        self.heap.push(SelectedRow { key, descending: self.q.descending, row });
+        if self.heap.len() > self.keep {
+            self.heap.pop();
+        }
+    }
+
+    fn into_sorted(self) -> Vec<QueryRow> {
+        self.heap.into_sorted_vec().into_iter().map(|s| s.row).collect()
+    }
 }
 
 /// Dispatch a prefix-scoped query over a sorted path `index` to the resuming fast
@@ -1808,8 +1965,10 @@ pub trait Store: Send + Sync {
     /// filesystem store has stray blobs to find; the others free nothing here.
     /// No trait default: every store and wrapper decides.
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed>;
-    /// Fetch component bytes by content hash.
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
+    /// A stored blob read under a size bound, in one step so the bound holds for the bytes returned: an
+    /// oversize blob is `TooLarge` (with its stored length) and never held in memory. The only blob read, with no
+    /// default, so a store or wrapper cannot read a blob whole before it checks the size.
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead>;
     /// Record (or replace) a verb deployment, keyed by route.
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()>;
     /// All deployment records (to rebuild the in-memory index on startup).
@@ -1907,15 +2066,15 @@ pub trait Store: Send + Sync {
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
 
-    /// Persist a SET of object writes as ONE unit where the backend can (ADR-0050 /
-    /// review C1): the whole set commits together or not at all, and a concurrent
-    /// reader on ANOTHER node never observes a torn subset (key 1 new, key 2 old). Used
-    /// for the `atomic-invocation` commit (ADR-0046), whose caller holds all the keys'
-    /// write locks across this call. The default writes each key in turn — the
-    /// `MemStore`/`FsStore` per-key best-effort, the same crash semantics as before (no
-    /// multi-key journal); both override it only to check the owners' caps over the whole set
-    /// before any row is written. The PostgreSQL backend overrides it with a single transaction,
-    /// so on PG the multi-key commit is genuinely atomic + isolated.
+    /// Persist a SET of object writes as ONE unit (ADR-0050, ADR-0184): the set is all or nothing
+    /// on any error the call returns, and a concurrent reader on ANOTHER node never observes a torn
+    /// subset (key 1 new, key 2 old). It is atomic across a crash only where the backend says so
+    /// (PostgreSQL; `MemStore` has no crash). Used for the `atomic-invocation` commit (ADR-0046),
+    /// whose caller holds all the keys' write locks across this call. `MemStore` and `FsStore`
+    /// check the owners' caps over the whole set before any row is written; `FsStore` rolls its
+    /// rows back on a write error (ADR-0184) and PostgreSQL is one transaction. This default is the
+    /// exception: it writes each key in turn, best-effort, so a store that keeps it can leave part
+    /// of the set written when a key fails.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         let mut result = Ok(());
         for (key, attrs) in writes {
@@ -1988,22 +2147,21 @@ pub trait Store: Send + Sync {
     /// applied above, in `Executor::query_objects`). The default is a full scan via
     /// `list_objects` + `get_attrs` (used only when a backend doesn't override this);
     /// `MemStore` and `FsStore` both override it with a range scan over a sorted
-    /// path index, and PostgreSQL with an indexed SQL query. Every backend returns
+    /// path index, and PostgreSQL with a SQL query. Every backend returns
     /// identical rows/ordering (`finish_query`/`page_from_sorted` are shared); the
     /// over-fetch above is bounded by `query_objects`'s scan cap.
     ///
     /// **Cost parity is backend-dependent (ADR-0077).** PostgreSQL pushes the keyset
-    /// predicate into SQL, so every page — including a resumed one — costs O(window),
-    /// never O(collection). `MemStore` and `FsStore` match that ONLY for a
-    /// path-ordered query (`order_by: None`, the majority of traffic): ranging their
-    /// sorted path index directly from the cursor makes a resumed page O(window)
-    /// there too (`query_path_ordered_resume`). A **property-ordered** query
-    /// (`order_by: Some(_)`) on `MemStore`/`FsStore` remains **O(collection) per
-    /// page** — neither backend holds an index over property values, so producing a
-    /// correctly ordered page genuinely requires visiting (and sorting) every
-    /// candidate in the prefix (`query_full_prefix_scan`); ADR-0077 examined and
-    /// explicitly declined to build one for this pin. A consumer ordering a large
-    /// collection by a property on a non-PostgreSQL backend should expect page cost
+    /// predicate into SQL. `MemStore` and `FsStore` match that for a path-ordered
+    /// query (`order_by: None`, the majority of traffic): ranging their sorted path
+    /// index directly from the cursor makes a resumed page O(window)
+    /// (`query_path_ordered_resume`). A **property-ordered** query (`order_by:
+    /// Some(_)`) is **O(collection) per page** on every store: none holds an index
+    /// over property values. `MemStore` and `FsStore` read every candidate in the
+    /// prefix and keep only the `limit + 1` rows the page needs
+    /// (`query_full_prefix_scan`); PostgreSQL sorts the matching prefix in SQL.
+    /// ADR-0077 examined and explicitly declined to build such an index for this pin.
+    /// A consumer ordering a large collection by a property should expect page cost
     /// to scale with the collection's size, not the page's.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let mut rows: Vec<QueryRow> = Vec::new();
@@ -2022,6 +2180,14 @@ pub trait Store: Send + Sync {
             rows.push(QueryRow { path, attrs });
         }
         Ok(finish_query(rows, q))
+    }
+
+    /// True when a property-ordered `query` reads the whole prefix on every call whatever its `limit`
+    /// (`MemStore`, `FsStore`: no index over property values; ADR-0077). A caller that re-asks for more
+    /// rows after filtering then asks once for all it can use, since a smaller batch costs the same scan.
+    /// A store whose ordered query is `LIMIT`-bounded keeps the default.
+    fn ordered_query_scans_prefix(&self) -> bool {
+        false
     }
 
     /// The foreign-descendant probe: is any object strictly below `prefix` (no trailing slash) not
@@ -2069,6 +2235,13 @@ pub trait Store: Send + Sync {
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
     /// keyed by id. Backed by `registrations.json` on the durable store.
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()>;
+    /// Record a NEW registration only while its owner holds fewer than `cap` registrations of
+    /// `rec.kind`; `Ok(false)` means the cap is reached and nothing was written. A store shared by
+    /// several nodes decides the count itself in the write's transaction. A single-node store writes
+    /// unconditionally, because the caller's live-registry write lock already serializes creates
+    /// (one server per data directory). No default body: a wrapper that forgot to forward this
+    /// would silently skip the database's check.
+    fn create_registration(&self, rec: &RegistrationRecord, cap: usize) -> io::Result<bool>;
     /// Whether this store, shared by several nodes, decides each outcome itself (see
     /// [`Store::record_registration_outcome`]), because a node's copy of a record can be stale.
     fn decides_outcomes(&self) -> bool {
@@ -2852,8 +3025,12 @@ impl Store for MemStore {
         // Nothing survives a restart, and every write reclaims as it drops the last reference.
         Ok(Reclaimed::default())
     }
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.blobs.lock_safe().get(sha256).cloned())
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead> {
+        Ok(match self.blobs.lock_safe().get(sha256) {
+            None => BlobRead::Missing,
+            Some(b) if b.len() as u64 > max => BlobRead::TooLarge { len: b.len() as u64 },
+            Some(b) => BlobRead::Found(b.clone()),
+        })
     }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
         self.deployments.lock_safe().insert(rec.route.clone(), rec.clone());
@@ -2879,6 +3056,9 @@ impl Store for MemStore {
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
         self.registrations.lock_safe().insert(rec.id.clone(), rec.clone());
         Ok(())
+    }
+    fn create_registration(&self, rec: &RegistrationRecord, _cap: usize) -> io::Result<bool> {
+        self.put_registration(rec).map(|()| true)
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let mut v: Vec<RegistrationRecord> =
@@ -3091,6 +3271,9 @@ impl Store for MemStore {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        true
+    }
     fn object_children(
         &self,
         parent: &str,
@@ -3285,6 +3468,17 @@ pub struct FsStore {
     /// test can reach "counts moved, state file did not".
     #[cfg(test)]
     fail_state_write: std::sync::atomic::AtomicBool,
+    /// Test fault flag: when set, putting a row back from its shadow fails, so a test can reach "the batch
+    /// failed and its rollback did too".
+    #[cfg(test)]
+    fail_undo: std::sync::atomic::AtomicBool,
+    /// Test fault flag: when set, removing the shadow of a row the refused batch never wrote fails.
+    #[cfg(test)]
+    fail_shadow_unlink: std::sync::atomic::AtomicBool,
+    /// Test fault: the object path whose state-file write fails inside `put_attrs_batch`, after the
+    /// keys before it have landed (#1793). `RESTACT_TEST_FS_BATCH_FAIL_AT` sets it at open, in debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    batch_fail_at: Mutex<Option<String>>,
     /// The reclaim race hooks (test-only).
     #[cfg(test)]
     blob_gc_hooks: BlobGcHooks,
@@ -3396,25 +3590,162 @@ pub fn is_object_index_fault(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<ObjectIndexFault>())
 }
 
-/// A stored blob whose bytes do not hash to their content address (on-disk or in-database
-/// corruption, or tampering), carried inside an `io::Error` so a reader can tell an integrity
-/// failure (a `500`) from an I/O fault (a `503`) by type, never by message text (restact#999).
-/// Every store that re-verifies on read (`FsStore`, the PostgreSQL store) returns it; the memory
-/// store never holds mismatched bytes.
+/// A filesystem batch the store refused after writing some rows and then put every row back
+/// (ADR-0184): nothing of it is in place, so the caller knows the outcome.
 #[derive(Debug)]
-pub struct BlobIntegrityFault(String);
+pub struct BatchRolledBack(String);
 
-impl std::fmt::Display for BlobIntegrityFault {
+impl std::fmt::Display for BatchRolledBack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
+impl std::error::Error for BatchRolledBack {}
+
+/// Whether `e` is a batch the filesystem store refused and fully rolled back.
+pub fn is_batch_rolled_back(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<BatchRolledBack>())
+}
+
+/// A filesystem batch that failed and whose rollback also failed (ADR-0184): some rows may be in
+/// place, so the outcome is unknown.
+#[derive(Debug)]
+pub struct BatchTorn(String);
+
+impl std::fmt::Display for BatchTorn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BatchTorn {}
+
+/// Whether `e` is a batch the filesystem store could not roll back.
+#[cfg(test)]
+pub fn is_batch_torn(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<BatchTorn>())
+}
+
+/// A stored blob whose bytes do not hash to their content address (on-disk or in-database
+/// corruption, or tampering), carried inside an `io::Error` so a reader can tell an integrity
+/// failure (a `500`) from an I/O fault (a `503`) by type, never by message text (restact#999).
+/// Every store that re-verifies on read (`FsStore`, the PostgreSQL store) returns it; the memory
+/// store never holds mismatched bytes. A blob stored over its class ceiling (see `read_blob`) and a blob
+/// name that is a link or not a regular file are faults of the same kind.
+#[derive(Debug)]
+pub struct BlobIntegrityFault {
+    msg: String,
+    /// The stored length when the fault is a blob over its class ceiling.
+    oversize: Option<u64>,
+}
+
+impl std::fmt::Display for BlobIntegrityFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
 impl std::error::Error for BlobIntegrityFault {}
 
-/// The error `get_blob` returns for bytes that fail content-address verification.
+/// Reads `r` to its end if that is at most `max` bytes, else `None`. `len` is the size the descriptor reported;
+/// the read is capped at `max + 1` regardless, so a file that grew since is still refused.
+fn read_within(r: impl io::Read, len: u64, max: u64) -> io::Result<Option<Vec<u8>>> {
+    use io::Read as _;
+    if len > max {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    r.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    Ok((buf.len() as u64 <= max).then_some(buf))
+}
+
+/// What [`Store::get_blob_bounded`] found. `TooLarge` carries the stored length (at least `max + 1` for a file
+/// that grew mid-read); it is for the log and never for a client.
+#[derive(Debug)]
+pub enum BlobRead {
+    Found(Vec<u8>),
+    Missing,
+    TooLarge { len: u64 },
+}
+
+/// The error a blob read returns for bytes that fail content-address verification, or a stored object that is
+/// not a plain blob file.
 pub(crate) fn blob_integrity_error(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, BlobIntegrityFault(message))
+    io::Error::new(io::ErrorKind::InvalidData, BlobIntegrityFault { msg: message, oversize: None })
+}
+
+/// The largest stored blob a read of each kind may allocate: the largest write cap that can store that kind,
+/// so a read never holds more than a write could. A stored blob over it is damage, not a larger legitimate value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobClass {
+    /// A verb component or runner (the upload and compile cap).
+    Component,
+    /// A JS or Python script (the deploy cap), kept small because the source cache holds many.
+    Source,
+    /// A `$blob` object value (`RESTACT_MAX_BLOB_BYTES`).
+    Data,
+}
+
+impl BlobClass {
+    pub fn ceiling(self) -> u64 {
+        match self {
+            BlobClass::Component => crate::MAX_MODULE_BYTES as u64,
+            BlobClass::Source => crate::wasm_exec::MAX_SOURCE_BYTES as u64,
+            BlobClass::Data => max_blob_bytes() as u64,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            BlobClass::Component => "component",
+            BlobClass::Source => "source",
+            BlobClass::Data => "value",
+        }
+    }
+}
+
+/// The per-blob size ceiling for binary object values (ADR-0053): `RESTACT_MAX_BLOB_BYTES`, default 8 MiB.
+/// It bounds an upload and, equally, a read of the stored value. The bytes live in the content-addressed blob
+/// store, so it is independent of the per-object attribute cap (which only sees the tiny `$blob` reference).
+pub(crate) fn max_blob_bytes() -> usize {
+    std::env::var("RESTACT_MAX_BLOB_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8 * 1024 * 1024)
+}
+
+/// The fault for a blob stored over its class ceiling: an integrity fault (so every caller's existing damaged-blob
+/// arm answers it) marked oversize. The text names no length because it can reach a client; the log line carries it.
+pub(crate) fn blob_oversize_error(sha256: &str, class: BlobClass, len: u64) -> io::Error {
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE,
+        "warning: blob {sha256} is {len} bytes, over the {} ceiling of {}; refused unread",
+        class.name(),
+        class.ceiling()
+    );
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        BlobIntegrityFault {
+            msg: format!("blob {sha256} is over the {} size ceiling of {} bytes", class.name(), class.ceiling()),
+            oversize: Some(len),
+        },
+    )
+}
+
+/// The stored length of a blob refused as oversize, or `None` for any other error.
+pub(crate) fn blob_oversize_len(e: &io::Error) -> Option<u64> {
+    e.get_ref().and_then(|inner| inner.downcast_ref::<BlobIntegrityFault>()).and_then(|f| f.oversize)
+}
+
+/// A stored blob read under its class ceiling. `None` is absent; an oversize blob is an integrity fault
+/// ([`blob_oversize_error`]), the same answer a corrupt one gets at every call site.
+pub(crate) fn read_blob(store: &dyn Store, sha256: &str, class: BlobClass) -> io::Result<Option<Vec<u8>>> {
+    match store.get_blob_bounded(sha256, class.ceiling())? {
+        BlobRead::Found(b) => Ok(Some(b)),
+        BlobRead::Missing => Ok(None),
+        BlobRead::TooLarge { len } => Err(blob_oversize_error(sha256, class, len)),
+    }
 }
 
 /// Whether `e` is a blob integrity failure.
@@ -3546,6 +3877,7 @@ impl FsStore {
         // at the dir exactly as `FsStore::open` first found it — creating
         // those side effects before the refusal would falsify that premise. A
         // missing manifest file is unchanged by this move: still "no records".
+        let mut manifests_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_manifests"));
         let manifest: HashMap<String, DeploymentRecord> =
             read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
                 .into_iter()
@@ -3561,6 +3893,10 @@ impl FsStore {
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
+        if let Some(p) = manifests_phase.as_mut() {
+            p.note(format_args!("deployments={}", manifest.len()));
+        }
+        drop(manifests_phase);
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
         if !stamp.is_file() {
@@ -3578,8 +3914,14 @@ impl FsStore {
                     .as_bytes(),
             )?;
         }
+        let mut index_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_index"));
         let objects = match read_object_index(&objects_path) {
-            Ok(v) => v,
+            Ok(v) => {
+                if let Some(p) = index_phase.as_mut() {
+                    p.note(format_args!("objects={}", v.len()));
+                }
+                v
+            }
             Err(e) if tolerate_damaged_index => {
                 // A tracing event on stderr: a worker's stdout carries nothing but its response.
                 tracing::warn!(
@@ -3595,6 +3937,7 @@ impl FsStore {
                 ));
             }
         };
+        drop(index_phase);
         Ok(Self {
             blobs_dir,
             manifest_path,
@@ -3626,6 +3969,14 @@ impl FsStore {
             fail_index_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_undo: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_shadow_unlink: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            batch_fail_at: Mutex::new(std::env::var("RESTACT_TEST_FS_BATCH_FAIL_AT").ok().filter(|v| !v.is_empty())),
+            #[cfg(all(test, not(debug_assertions)))]
+            batch_fail_at: Mutex::new(None),
             #[cfg(test)]
             blob_gc_hooks: BlobGcHooks::default(),
             #[cfg(test)]
@@ -3659,6 +4010,34 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn set_fail_state_write(&self, on: bool) {
         self.fail_state_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the rollback of a refused `put_attrs_batch` fail (or work again): the shadow is not put back.
+    #[cfg(test)]
+    pub(crate) fn set_fail_undo(&self, on: bool) {
+        self.fail_undo.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the removal of an unwritten row's shadow fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_shadow_unlink(&self, on: bool) {
+        self.fail_shadow_unlink.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the state-file write of `object_path` fail inside `put_attrs_batch` (`None` heals it): the
+    /// keys before it have landed, the key itself does not.
+    #[cfg(test)]
+    pub(crate) fn set_fail_state_write_for(&self, object_path: Option<String>) {
+        *self.batch_fail_at.lock_safe() = object_path;
+    }
+
+    /// The state-file write of one key of `put_attrs_batch` (a seam for the batch fault).
+    fn batch_write_state(&self, object_path: &str, data: &[u8]) -> io::Result<()> {
+        #[cfg(any(test, debug_assertions))]
+        if self.batch_fail_at.lock_safe().as_deref() == Some(object_path) {
+            return Err(io::Error::other("injected batch state write failure"));
+        }
+        write_atomic(&self.state_path(object_path), data)
     }
 
     /// The reclaim race hooks (test-only).
@@ -4126,27 +4505,52 @@ impl FsStore {
     /// passes `idx`, the index it read fresh under that lock (so the file is parsed once per
     /// write). On return `idx` matches what is on disk.
     fn index_add_with(&self, object_path: &str, idx: &mut BTreeSet<String>) -> io::Result<()> {
+        self.index_add_all([object_path], idx)
+    }
+
+    /// [`Self::index_add_with`] for several paths: one write of `objects.json` however many are new, so a
+    /// batch has one index commit point. On an error the file is untouched and `idx` is as it was.
+    fn index_add_all<'a>(&self, paths: impl IntoIterator<Item = &'a str>, idx: &mut BTreeSet<String>) -> io::Result<()> {
         let mut cached = self.objects.lock_safe();
         // Decide on the fresh set, never on the per-process hint: another handle may have
-        // deleted the path since the hint was filled.
-        let hinted = cached.contains(object_path);
-        if !idx.insert(object_path.to_string()) {
+        // deleted a path since the hint was filled.
+        let mut added: Vec<&str> = Vec::new();
+        let mut stale_hint = false;
+        for p in paths {
+            if idx.insert(p.to_string()) {
+                added.push(p);
+            } else if !cached.contains(p) {
+                stale_hint = true;
+            }
+        }
+        if added.is_empty() {
             // Already indexed on disk: nothing to write or republish. Only a stale hint is mended.
-            if !hinted {
+            if stale_hint {
                 *cached = idx.clone();
             }
             return Ok(());
         }
         {
+            let undo = |idx: &mut BTreeSet<String>| {
+                for p in &added {
+                    idx.remove(*p);
+                }
+            };
             // A BTreeSet serializes in sorted order — no explicit sort needed.
-            let json = serde_json::to_vec(&*idx).map_err(io::Error::other)?;
+            let json = match serde_json::to_vec(&*idx) {
+                Ok(j) => j,
+                Err(e) => {
+                    undo(idx);
+                    return Err(io::Error::other(e));
+                }
+            };
             #[cfg(test)]
             if self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed) {
-                idx.remove(object_path);
+                undo(idx);
                 return Err(io::Error::other("injected index write failure"));
             }
             if let Err(e) = write_atomic(&self.objects_path, &json) {
-                idx.remove(object_path);
+                undo(idx);
                 return Err(e);
             }
         }
@@ -4250,6 +4654,121 @@ impl FsStore {
             return Err(io::Error::other("injected state write failure"));
         }
         write_atomic(&self.state_path(object_path), data)
+    }
+
+    /// Write the final row of each key of a batch, then run `publish` (the index write, the commit point when
+    /// a path is new); on any failure put every row back (ADR-0184). Each existing row is first hard-linked
+    /// to a shadow in `state/` (a temp-shaped name, so the boot sweep removes one a crash leaves): the write
+    /// renames a new file over the target, so the shadow keeps the old bytes, and putting it back is a rename,
+    /// which needs no free blocks. The caller holds the index lock and every key's write lock.
+    fn write_batch_rows(&self, rows: &[(&str, &Attrs)], publish: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let rolled_back = |e: io::Error| io::Error::new(e.kind(), BatchRolledBack(format!("the filesystem batch was refused and nothing of it was kept: {e}")));
+        let mut data = Vec::with_capacity(rows.len());
+        for (_, attrs) in rows {
+            data.push(serde_json::to_vec(attrs).map_err(|e| rolled_back(io::Error::other(e)))?);
+        }
+        let mut shadows: Vec<Option<PathBuf>> = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            match link_shadow(&self.state_path(key)) {
+                Ok(shadow) => shadows.push(shadow),
+                Err(e) => {
+                    for shadow in shadows.iter().flatten() {
+                        let _ = fs::remove_file(shadow);
+                    }
+                    return Err(rolled_back(e));
+                }
+            }
+        }
+        let mut written = 0;
+        let mut failure = None;
+        for ((key, _), bytes) in rows.iter().zip(&data) {
+            if let Err(e) = self.batch_write_state(key, bytes) {
+                failure = Some(e);
+                break;
+            }
+            written += 1;
+            if written == 1 {
+                test_pause("RESTACT_TEST_FS_BATCH_PAUSE_DIR");
+            }
+        }
+        if failure.is_none() {
+            failure = publish().err();
+        }
+        let Some(cause) = failure else {
+            for shadow in shadows.iter().flatten() {
+                let _ = fs::remove_file(shadow);
+            }
+            return Ok(());
+        };
+        // A key still holding its old file leaks at most its shadow; a written key that cannot be put back
+        // is torn, and the shadow that holds its old row is the only copy.
+        let mut stuck: Vec<(&str, Option<&Path>)> = Vec::new();
+        for (i, ((key, _), shadow)) in rows.iter().zip(&shadows).enumerate() {
+            let target = self.state_path(key);
+            let undone = match shadow {
+                Some(shadow) if i >= written => {
+                    if let Err(e) = self.remove_unwritten_shadow(shadow) {
+                        let name = shadow.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_STORE,
+                            "warning: a refused filesystem batch left the temp file {} in state/ ({e}); the boot sweep removes it",
+                            crate::egress::escape_field(name)
+                        );
+                    }
+                    Ok(())
+                }
+                Some(shadow) => self.restore_shadow(shadow, &target),
+                None if i >= written => Ok(()),
+                None => match fs::remove_file(&target) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                },
+            };
+            if undone.is_err() {
+                stuck.push((key, shadow.as_deref()));
+            }
+        }
+        if let Ok(d) = fs::File::open(&self.state_dir) {
+            let _ = d.sync_all();
+        }
+        if stuck.is_empty() {
+            return Err(rolled_back(cause));
+        }
+        let names: Vec<_> = stuck.iter().map(|(k, _)| crate::egress::escape_field(k).into_owned()).collect();
+        let kept: Vec<_> = stuck
+            .iter()
+            .filter_map(|(_, s)| s.and_then(|s| s.file_name()).and_then(|n| n.to_str()))
+            .map(|n| crate::egress::escape_field(n).into_owned())
+            .collect();
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_STORE,
+            "error: a refused filesystem batch could not be rolled back; these objects may hold the batch's values: {}; \
+             the old row of each is kept in state/ as: {}; recover it from there before a restart, which removes these temp files ({cause})",
+            names.join(", "),
+            kept.join(", ")
+        );
+        Err(io::Error::new(
+            cause.kind(),
+            BatchTorn(format!("the filesystem batch failed and {} object(s) could not be put back: {cause}", stuck.len())),
+        ))
+    }
+
+    /// Remove the shadow of a row the refused batch never wrote.
+    fn remove_unwritten_shadow(&self, shadow: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_shadow_unlink.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected shadow unlink failure"));
+        }
+        fs::remove_file(shadow)
+    }
+
+    /// Rename `shadow` back over `target` (the rollback of one written row).
+    fn restore_shadow(&self, shadow: &Path, target: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_undo.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected rollback failure"));
+        }
+        fs::rename(shadow, target)
     }
 
     /// The (old, new) row key of every write of a batch, applied in order (a path may repeat).
@@ -4458,26 +4977,33 @@ impl Store for FsStore {
         crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Boot, &freed);
         Ok(freed)
     }
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.blob_path(sha256)) {
-            Ok(b) => {
-                // MIN-1: re-verify the content address on read. A content-addressed
-                // blob's bytes MUST hash to its key; a mismatch means on-disk
-                // corruption or tampering — and the blob IS the untrusted-code TCB
-                // (a verb component, or the JS/Python runner) — so refuse it rather
-                // than compiling and executing corrupt bytes. (Read is off the hot
-                // path: the compiled component is cached after the first read.)
-                let actual = sha256_hex(&b);
-                if actual != sha256 {
-                    return Err(blob_integrity_error(format!(
-                        "blob {sha256} failed content-address verification (on-disk hash {actual})"
-                    )));
-                }
-                Ok(Some(b))
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opened without following a link or waiting on a special file, and sized from the open descriptor, so a
+        // file swapped after this check is the one measured; the read itself is capped too, for one that grows.
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        let file = match fs::OpenOptions::new().read(true).custom_flags(flags).open(self.blob_path(sha256)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BlobRead::Missing),
+            // Nothing in the store links a blob name, so a link here was planted.
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+                return Err(blob_integrity_error(format!("blob {sha256} is a link, not a stored file")));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+        let md = file.metadata()?;
+        if !md.is_file() {
+            return Err(blob_integrity_error(format!("blob {sha256} is not a regular file")));
         }
+        // A file that grew past its fstat size reports `max + 1`, "at least".
+        let Some(bytes) = read_within(file, md.len(), max)? else {
+            return Ok(BlobRead::TooLarge { len: md.len().max(max.saturating_add(1)) });
+        };
+        let actual = sha256_hex(&bytes);
+        if actual != sha256 {
+            return Err(blob_integrity_error(format!("blob {sha256} failed content-address verification (on-disk hash {actual})")));
+        }
+        Ok(BlobRead::Found(bytes))
     }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
         let mut map = self.manifest.lock_safe();
@@ -4538,6 +5064,9 @@ impl Store for FsStore {
         self.write_regs(&next)?;
         *map = next;
         Ok(())
+    }
+    fn create_registration(&self, rec: &RegistrationRecord, _cap: usize) -> io::Result<bool> {
+        self.put_registration(rec).map(|()| true)
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let mut v: Vec<RegistrationRecord> = self.regs.lock_safe().values().cloned().collect();
@@ -4755,42 +5284,36 @@ impl Store for FsStore {
         self.put_row(object_path, attrs, false)
     }
     /// The whole batch is checked against the cap, and every blob it gains against the stored bytes,
-    /// under the index lock, before any row is written; per-key writes then proceed best-effort, as the
-    /// trait default does. The batch's references net out across its rows.
+    /// under the index lock, before any row is written. The rows are then written with a rollback
+    /// (ADR-0184): an error leaves every row, the listing and the owner counts as they were, or returns
+    /// [`BatchTorn`] when the rollback itself failed. The batch's references net out across its rows.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         if writes.is_empty() {
             return Ok(());
         }
+        let rows = final_rows(writes);
         // A batch that moves no count, no blob and no charge, and adds no index entry, needs no index
         // lock (as `put_row`).
         {
-            let _shared = self.index_lock_shared()?;
+            let _shared = self.index_lock_shared().map_err(refused_before_write)?;
             let prelim = self.batch_moves(writes);
             if prelim.iter().all(|(o, n)| o == n) && {
                 let cached = self.objects.lock_safe();
                 writes.iter().all(|(k, _)| cached.contains(k.as_str()))
             } {
-                let mut result = Ok(());
-                for (key, attrs) in writes {
-                    let one = serde_json::to_vec(attrs)
-                        .map_err(io::Error::other)
-                        .and_then(|data| write_atomic(&self.state_path(key), &data));
-                    if let Err(e) = one {
-                        result = Err(e);
-                    }
-                }
-                return result;
+                return self.write_batch_rows(&rows, || Ok(()));
             }
         }
-        let _guard = self.index_lock()?;
+        let _guard = self.index_lock().map_err(refused_before_write)?;
         // A damaged index refuses the whole batch before any count or state file is written.
         let mut idx = read_object_index(&self.objects_path)?;
         let moves = self.batch_moves(writes);
         let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.charged(), n.charged())));
         let net = blob_deltas(moves.iter().map(|(o, n)| (o.blob.as_deref(), n.blob.as_deref())));
+        // A fault before any row is written leaves nothing in place: the batch is refused as one that was put back.
         let mut before = None;
         if !deltas.is_empty() {
-            let counts = self.counts_locked()?;
+            let counts = self.counts_locked().map_err(refused_before_write)?;
             check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.tally(o))?;
             before = Some(counts);
         }
@@ -4801,12 +5324,12 @@ impl Store for FsStore {
             first.entry(key.as_str()).or_insert(old.blob.as_deref());
             last.insert(key.as_str(), new.blob.as_deref());
         }
-        self.require_blob_bytes(last.iter().filter_map(|(k, fin)| fin.filter(|f| first[k] != Some(*f))))?;
+        self.require_blob_bytes(last.iter().filter_map(|(k, fin)| fin.filter(|f| first[k] != Some(*f)))).map_err(refused_before_write)?;
         let (rises, falls) = split_rises_falls(deltas);
         if let (Some(snapshot), false) = (before.as_ref(), rises.is_empty()) {
             let mut counts = snapshot.clone();
             apply_owner_deltas(&mut counts, &rises);
-            self.write_counts(&counts)?;
+            self.write_counts(&counts).map_err(refused_before_write)?;
         }
         let prior = match self.add_refs_locked(&net) {
             Ok(p) => p,
@@ -4814,35 +5337,47 @@ impl Store for FsStore {
                 if let (Some(b), false) = (before.as_ref(), rises.is_empty()) {
                     let _ = self.write_counts(b);
                 }
-                return Err(e);
+                return Err(refused_before_write(e));
             }
         };
-        let mut result = Ok(());
-        for (key, attrs) in writes {
-            let one = serde_json::to_vec(attrs)
-                .map_err(io::Error::other)
-                .and_then(|data| write_atomic(&self.state_path(key), &data))
-                .and_then(|_| self.index_add_with(key, &mut idx));
-            if let Err(e) = one {
-                result = Err(e); // attempt all keys (per-key best-effort), surface an error
+        // The one write of `objects.json` is the commit point when the batch creates a path.
+        let result = self.write_batch_rows(&rows, || self.index_add_all(rows.iter().map(|(k, _)| *k), &mut idx));
+        if let Err(e) = result {
+            // A batch put back whole gives back the references it raised; one in doubt leaves them high,
+            // never low, until the next rebuild.
+            if is_batch_rolled_back(&e) {
+                self.put_back_refs(prior);
             }
+            if let Some(b) = &before {
+                // A batch that put its rows back restores the counts it read; one that could not may have
+                // left any row, so the counts are rebuilt from what is there.
+                let restored = if is_batch_rolled_back(&e) { self.write_counts(b) } else { Err(io::Error::other("rows in doubt")) };
+                if restored.is_err() {
+                    if let Err(re) = self.recount_locked() {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_STORE,
+                            "warning: the owner counts could not be restored after a refused batch: {re}"
+                        );
+                    }
+                }
+            }
+            return Err(e);
         }
         drop(prior);
-        if result.is_err() {
-            // Which rows landed is not tracked: the owner counts are rebuilt from the rows, and the
-            // reference counts stay as raised (high, never low) until the next rebuild.
-            if before.is_some() {
-                let _ = self.recount_locked();
-            }
-            return result;
-        }
+        // The rows have landed: a fault past this point leaves a count too high, which the boot rebuild
+        // repairs, and answering an error would report a write that is in place.
         self.drop_refs_locked(&net);
         if let Some(mut counts) = before {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
-            self.write_counts(&counts)?;
+            if let Err(e) = self.write_counts(&counts) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: the owner counts could not be written after a committed batch: {e}"
+                );
+            }
         }
-        result
+        Ok(())
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let _guard = self.index_lock()?;
@@ -4922,6 +5457,9 @@ impl Store for FsStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        true
     }
     /// Serves the generation-stamped index, as `query` does; the helper runs on that snapshot with no
     /// lock held, and an unreadable index is an error, not an empty listing.
@@ -5606,6 +6144,47 @@ pub(crate) fn temp_file_name(stem: &str, pid: u32, seq: u64) -> String {
     format!("{stem}.{pid}.{seq}.tmp")
 }
 
+/// A hard link to `target` under a temp-shaped sibling name: the old row, kept while a batch replaces it.
+/// `None` when `target` does not exist.
+fn link_shadow(target: &Path) -> io::Result<Option<PathBuf>> {
+    let stem = target.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
+    let name = temp_file_name(stem, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let shadow = match target.parent() {
+        Some(dir) => dir.join(name),
+        None => PathBuf::from(name),
+    };
+    match fs::hard_link(target, &shadow) {
+        Ok(()) => Ok(Some(shadow)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A fault raised before a batch wrote any row. The refusals that already name their cause (an absent blob, a
+/// damaged index, a quota) keep their type; any other fault answers as a batch that was put back.
+fn refused_before_write(e: io::Error) -> io::Error {
+    if is_blob_gone_fault(&e) || is_object_index_fault(&e) || is_batch_rolled_back(&e) || object_quota_refusal(&e).is_some() {
+        return e;
+    }
+    io::Error::new(e.kind(), BatchRolledBack(format!("the filesystem batch was refused before any row was written: {e}")))
+}
+
+/// The last attributes written to each path of a batch, in the order the paths first appear.
+fn final_rows(writes: &[(String, Attrs)]) -> Vec<(&str, &Attrs)> {
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    let mut rows: Vec<(&str, &Attrs)> = Vec::with_capacity(writes.len());
+    for (key, attrs) in writes {
+        match at.get(key.as_str()) {
+            Some(i) => rows[*i].1 = attrs,
+            None => {
+                at.insert(key.as_str(), rows.len());
+                rows.push((key.as_str(), attrs));
+            }
+        }
+    }
+    rows
+}
+
 /// The target name and writer pid of a name [`temp_file_name`] produced; `None` for any other name.
 pub(crate) fn parse_temp_file_name(name: &str) -> Option<(&str, u32)> {
     let mut fields = name.strip_suffix(".tmp")?.rsplitn(3, '.');
@@ -5733,7 +6312,69 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::BlobUnbounded;
     use std::sync::Arc;
+
+    /// A reader that panics when read: a reported length over max must refuse without touching the reader.
+    struct NeverRead;
+    impl io::Read for NeverRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("an oversize blob must be refused unread");
+        }
+    }
+
+    /// A reader that yields `n` bytes however large the buffer, so a missing take() allocates without bound.
+    struct Endless(u64);
+    impl io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = (buf.len() as u64).min(self.0) as usize;
+            buf[..n].fill(1);
+            self.0 -= n as u64;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_reported_length_over_max_is_refused_without_a_read() {
+        assert!(read_within(NeverRead, 11, 10).unwrap().is_none());
+        assert!(read_within(NeverRead, u64::MAX, 10).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stale_length_cannot_make_the_read_unbounded() {
+        let got = read_within(Endless(1 << 20), 4, 10).unwrap();
+        assert!(got.is_none(), "a source that outgrew its reported length is refused at max + 1 bytes");
+        assert_eq!(read_within(Endless(10), 10, 10).unwrap().map(|b| b.len()), Some(10));
+    }
+
+    #[test]
+    fn a_bounded_read_refuses_what_grew_past_the_bound() {
+        // The reported length is stale (it says 4), but max + 1 bytes arrive: the read cap catches it.
+        let max = 16u64;
+        let grown = vec![7u8; max as usize + 1];
+        assert!(read_within(&grown[..], 4, max).unwrap().is_none(), "a file that grew after fstat is too large");
+        assert!(read_within(&grown[..max as usize], max, max).unwrap().is_some(), "exactly max is served");
+        assert!(read_within(&grown[..], max + 1, max).unwrap().is_none(), "a reported size over max is refused unread");
+    }
+
+    #[test]
+    fn fs_get_blob_bounded_refuses_oversize_links_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsStore::open(dir.path()).unwrap();
+        let bytes = vec![1u8; 100];
+        let sha = sha256_hex(&bytes);
+        fs.put_blob(&sha, &bytes).unwrap();
+        assert!(matches!(fs.get_blob_bounded(&sha, 100).unwrap(), BlobRead::Found(b) if b == bytes));
+        assert!(matches!(fs.get_blob_bounded(&sha, 99).unwrap(), BlobRead::TooLarge { len: 100 }));
+        assert!(matches!(fs.get_blob_bounded(&sha256_hex(b"none"), 100).unwrap(), BlobRead::Missing));
+        // A link under the blob name is never followed.
+        let other = sha256_hex(b"linked");
+        std::os::unix::fs::symlink(fs.blob_path(&sha), fs.blob_path(&other)).unwrap();
+        assert!(fs.get_blob_bounded(&other, 1000).is_err(), "a symlink is not a blob");
+        // Bytes that do not hash to their name are refused.
+        std::fs::write(fs.blob_path(&sha), b"tampered").unwrap();
+        assert!(fs.get_blob_bounded(&sha, 100).is_err());
+    }
 
     /// `sha256_hex` is the CONTENT ADDRESS — the durable on-disk key of every
     /// stored artifact and the `sha256` a `:verb/rollback` names. Every other
@@ -5809,12 +6450,12 @@ mod tests {
     #[test]
     fn memstore_blob_round_trip_and_write_once() {
         let s = MemStore::new();
-        assert!(s.get_blob("abc").unwrap().is_none());
+        assert!(s.blob_unbounded("abc").unwrap().is_none());
         s.put_blob("abc", b"first").unwrap();
-        assert_eq!(s.get_blob("abc").unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(s.blob_unbounded("abc").unwrap().as_deref(), Some(&b"first"[..]));
         // content-addressed: write-once, a second put under the same key is a no-op
         s.put_blob("abc", b"second").unwrap();
-        assert_eq!(s.get_blob("abc").unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(s.blob_unbounded("abc").unwrap().as_deref(), Some(&b"first"[..]));
     }
 
     #[test]
@@ -5943,6 +6584,93 @@ mod tests {
             qpaths(&mrows),
             vec!["feed/alice/2", "feed/alice/3", "feed/alice/1", "feed/bob/1"]
         );
+    }
+
+    /// Property-ordered paging across every rank (absent and strings, numbers, booleans, arrays,
+    /// objects), ties broken by path, both directions, with rows inserted between pages: a row past the
+    /// cursor appears, a row before it does not.
+    fn property_order_walk(s: &dyn Store) {
+        use serde_json::json;
+        let put = |path: &str, v: Option<serde_json::Value>| {
+            let mut a = BTreeMap::new();
+            if let Some(v) = v {
+                a.insert("k".to_string(), v);
+            }
+            s.put_attrs(path, &a).unwrap();
+        };
+        let seed = [
+            ("m/a1", None),
+            ("m/a2", None),
+            ("m/s1", Some(json!("b"))),
+            ("m/s2", Some(json!("b"))),
+            ("m/s3", Some(json!("a"))),
+            ("m/n1", Some(json!(2))),
+            ("m/n2", Some(json!(10))),
+            ("m/n3", Some(json!(10))),
+            ("m/b1", Some(json!(true))),
+            ("m/b2", Some(json!(false))),
+            ("m/arr1", Some(json!([3]))),
+            ("m/arr2", Some(json!([1]))),
+            ("m/o1", Some(json!({}))),
+        ];
+        for (p, v) in seed {
+            put(p, v);
+        }
+        let page = |descending: bool, cursor: Option<Cursor>| {
+            let q = Query {
+                prefix: "m/".to_string(),
+                order_by: Some("k".to_string()),
+                descending,
+                limit: 4,
+                cursor,
+                ..Default::default()
+            };
+            let (rows, next) = s.query(&q).unwrap();
+            (qpaths(&rows), next)
+        };
+
+        let (p1, c) = page(false, None);
+        assert_eq!(p1, vec!["m/a1", "m/a2", "m/s3", "m/s1"]);
+        put("m/s15", Some(json!("b")));
+        put("m/a0", None);
+        let mut rest = Vec::new();
+        let mut cur = c;
+        while cur.is_some() {
+            let (p, n) = page(false, cur);
+            rest.extend(p);
+            cur = n;
+        }
+        assert_eq!(
+            rest,
+            vec!["m/s15", "m/s2", "m/n1", "m/n2", "m/n3", "m/b2", "m/b1", "m/arr1", "m/arr2", "m/o1"]
+        );
+
+        let (d1, c) = page(true, None);
+        assert_eq!(d1, vec!["m/o1", "m/arr2", "m/arr1", "m/b1"]);
+        put("m/b3", Some(json!(true)));
+        put("m/n25", Some(json!(10)));
+        let mut rest = Vec::new();
+        let mut cur = c;
+        while cur.is_some() {
+            let (p, n) = page(true, cur);
+            rest.extend(p);
+            cur = n;
+        }
+        assert_eq!(
+            rest,
+            vec!["m/b2", "m/n3", "m/n25", "m/n2", "m/n1", "m/s2", "m/s15", "m/s1", "m/s3", "m/a2", "m/a1", "m/a0"]
+        );
+    }
+
+    #[test]
+    fn memstore_property_ordered_paging_across_ranks_ties_and_inserts() {
+        property_order_walk(&MemStore::new());
+    }
+
+    #[test]
+    fn fsstore_property_ordered_paging_across_ranks_ties_and_inserts() {
+        let dir = tempfile::tempdir().unwrap();
+        property_order_walk(&FsStore::open(dir.path()).unwrap());
     }
 
     // ---- ADR-0077: the path-ordered resuming range cursor (cost tests) --------
@@ -6484,8 +7212,22 @@ mod tests {
         assert!(serde_json::from_value::<DeploymentRecord>(j).unwrap().paused);
     }
 
+    /// Only a deployment creates a definition: a code or policy write with no prior record names no writer.
+    #[test]
+    fn apply_writers_without_a_prior_record_sets_them_only_for_a_deployment() {
+        for (authored, want) in [(Authored::Deployment, Some("alice")), (Authored::Code, None), (Authored::Nothing, None)] {
+            let mut r = rec("w:act", "h");
+            r.apply_writers(None, authored, Some("alice"));
+            let want = want.map(str::to_string);
+            assert_eq!((&r.code_written_by, &r.declarations_written_by, &r.props_written_by), (&want, &want, &want), "{authored:?}");
+        }
+    }
+
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
         DeploymentRecord {
+            code_written_by: None,
+            declarations_written_by: None,
+            props_written_by: None,
             route: route.to_string(),
             kind: "action".to_string(),
             sha256: sha.to_string(),
@@ -6512,6 +7254,7 @@ mod tests {
             input_schema: None,
             output_schema: None,
             source_sha256: None,
+            component: false,
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
@@ -6529,14 +7272,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = FsStore::open(dir.path()).unwrap();
         assert_eq!(s.label(), "filesystem (durable)");
-        assert!(s.get_blob("nope").unwrap().is_none());
+        assert!(s.blob_unbounded("nope").unwrap().is_none());
         // Use the REAL content address (MIN-1 verifies it on read).
         let first = sha256_hex(b"first");
         s.put_blob(&first, b"first").unwrap();
-        assert_eq!(s.get_blob(&first).unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(s.blob_unbounded(&first).unwrap().as_deref(), Some(&b"first"[..]));
         // content-addressed: a second put under the same key is a no-op.
         s.put_blob(&first, b"second").unwrap();
-        assert_eq!(s.get_blob(&first).unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(s.blob_unbounded(&first).unwrap().as_deref(), Some(&b"first"[..]));
         // The blob lives at blobs/<sha>.wasm.
         assert!(dir.path().join(format!("blobs/{first}.wasm")).exists());
     }
@@ -6551,7 +7294,7 @@ mod tests {
         s.put_blob(&key, b"good").unwrap();
         // Corrupt the stored bytes in place.
         fs::write(dir.path().join(format!("blobs/{key}.wasm")), b"tampered").unwrap();
-        let err = s.get_blob(&key).unwrap_err();
+        let err = s.blob_unbounded(&key).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(is_blob_integrity_fault(&err), "a hash mismatch is an integrity fault (500), not a store error (503)");
     }
@@ -7538,7 +8281,7 @@ mod tests {
 
         store.wipe_all().unwrap();
 
-        assert_eq!(store.get_blob(&sha256_hex(bytes)).unwrap(), None, "blobs wiped");
+        assert_eq!(store.blob_unbounded(&sha256_hex(bytes)).unwrap(), None, "blobs wiped");
         assert!(store.deployments().unwrap().is_empty(), "deployments wiped");
         assert!(store.get_attrs("things/1").unwrap().is_empty(), "object state wiped");
         assert!(store.list_objects().unwrap().is_empty(), "object index wiped");

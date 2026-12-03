@@ -22,6 +22,7 @@
 //! Run with `cargo test -p restactd blob_write` (needs `scripts/build-examples.sh` for obj-probe).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::tests::BlobUnbounded;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -157,7 +158,7 @@ impl Store for CountingStore {
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
         let hook = {
             let mut g = self.on_get_blob.lock().unwrap();
             if g.as_ref().is_some_and(|(s, _)| s == a) { g.take() } else { None }
@@ -166,9 +167,9 @@ impl Store for CountingStore {
             f();
         }
         if self.hidden.lock().unwrap().contains(a) {
-            return Ok(None);
+            return Ok(crate::store::BlobRead::Missing);
         }
-        self.inner.get_blob(a)
+        self.inner.get_blob_bounded(a, max)
     }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
@@ -204,8 +205,10 @@ impl Store for CountingStore {
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<crate::store::Probe> {
         self.inner.probe_foreign_descendant(prefix, owner, bound)
     }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
@@ -397,7 +400,7 @@ impl Fx {
         self.st.store.get_attrs(path).unwrap_or_default()
     }
     fn blob_present(&self, sha: &str) -> bool {
-        self.st.store.get_blob(sha).expect("get_blob").is_some()
+        self.st.store.blob_unbounded(sha).expect("get_blob").is_some()
     }
     fn blob_ref(&self, path: &str) -> Option<(String, String, Value)> {
         let a = self.attrs(path);

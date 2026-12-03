@@ -538,6 +538,47 @@ disc_block() { # disc_block <label> [VAR=val ...]
   SANON="$(curl -gs "$B/.well-known/restact" | jq -S -c '.service')"; SA="$(curl -gs "${AH[@]}" "$B/.well-known/restact" | jq -S -c '.service')"; SB="$(curl -gs "${BH[@]}" "$B/.well-known/restact" | jq -S -c '.service')"
   if [ -n "$SANON" ] && [ "$SANON" != null ] && [ "$SANON" = "$SA" ] && [ "$SA" = "$SB" ]; then ok "[$lbl] the service object is identical for anonymous, alice and bob"; else bad "[$lbl] the service object differs between callers"; fi
 
+  say "[$lbl] The discovery ownership marker (verb-owned-by-caller)"
+  code "[$lbl] deploy own/{id}:render (alice, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=own/{id}:render&kind=action&exec=public&$WALL"
+  code "[$lbl] bob creates own/b1"                            201 "${BH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/own/b1"
+  code "[$lbl] deploy own/b1:render (bob's shadow, execute public)" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=own/b1:render&kind=action&exec=public&$WALL"
+  local who
+  for who in alice bob anonymous; do
+    local WH=(); case "$who" in alice) WH=("${AH[@]}");; bob) WH=("${BH[@]}");; esac
+    if [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '.service.features | index("verb-owned-by-caller") != null')" = true ]; then ok "[$lbl] $who: the token is advertised"; else bad "[$lbl] $who: verb-owned-by-caller not advertised"; fi
+    if [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '[.verbs[] | select(.ownedByCaller | type != "boolean")] | length')" = 0 ] \
+       && [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '.verbs | length > 0')" = true ]; then ok "[$lbl] $who: every entry carries a boolean ownedByCaller"; else bad "[$lbl] $who: an entry lacks a boolean ownedByCaller"; fi
+  done
+  owned_of() { local r="$1"; shift; curl -gs "$@" "$B/.well-known/restact" | jq -r --arg r "$r" '[.verbs[] | select(.route == $r)] | if length == 1 then (.[0].ownedByCaller | tostring) else "entries:\(length)" end'; }
+  owned_is() { local d="$1" want="$2" r="$3" got; shift 3; got="$(owned_of "$r" "$@")"; if [ "$got" = "$want" ]; then ok "$d"; else bad "$d: ownedByCaller for $r is '$got', wanted $want"; fi; }
+  owned_is "[$lbl] alice owns her template"                 true  'own/{id}:render' "${AH[@]}"
+  owned_is "[$lbl] alice does not own bob's shadow"         false 'own/b1:render'   "${AH[@]}"
+  owned_is "[$lbl] bob does not own alice's template"       false 'own/{id}:render' "${BH[@]}"
+  owned_is "[$lbl] bob owns his shadow"                     true  'own/b1:render'   "${BH[@]}"
+  owned_is "[$lbl] anonymous owns neither (template)"       false 'own/{id}:render'
+  owned_is "[$lbl] anonymous owns neither (shadow)"         false 'own/b1:render'
+  owned_is "[$lbl] bob: alice's public verb dpub:op is not his"   false dpub:op "${BH[@]}"
+  owned_is "[$lbl] dave (execute only) does not own dexec:op"      false dexec:op "${DH[@]}"
+  owned_is "[$lbl] erin (read only) does not own dread:op"         false dread:op "${EH[@]}"
+  owned_is "[$lbl] forwarded alice owns dpriv:op"           true  dpriv:op -H "X-Forwarded-User: alice"
+  owned_is "[$lbl] forwarded bob lists dpub:op as not his"  false dpub:op -H "X-Forwarded-User: bob"
+  # The marker is the entry's: meta and openapi never carry it.
+  case "$(curl -gs "${AH[@]}" "$B/v1/dpub:op/meta")" in *ownedByCaller*) bad "[$lbl] :verb/meta carries ownedByCaller";; *) ok "[$lbl] :verb/meta does not carry ownedByCaller";; esac
+  case "$(curl -gs "${AH[@]}" "$B/openapi.json")" in *ownedByCaller*) bad "[$lbl] /openapi.json carries ownedByCaller";; *) ok "[$lbl] /openapi.json does not carry ownedByCaller";; esac
+  # A delegated or forged marker cannot be injected through a request: the member is server-computed.
+  owned_is "[$lbl] a request header cannot set the marker" false dpub:op -H "X-Owned-By-Caller: true" "${BH[@]}"
+
+  # The marker needs the owner's own code in place: a write grantee's replacement turns it false, and only
+  # the owner's own deployment turns it back (implicit binding lets the grantee act on this unbound route).
+  code "[$lbl] deploy ownw:op (alice)"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ownw:op&exec=public&$WALL"
+  code "[$lbl] alice opens write to sub:bob"            204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/ownw:op/policy"
+  owned_is "[$lbl] alice owns ownw:op before bob writes" true ownw:op "${AH[@]}"
+  code "[$lbl] bob PUT code on ownw:op (write grantee)" 204 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/ownw:op/code"
+  owned_is "[$lbl] alice reads false after bob replaced the code" false ownw:op "${AH[@]}"
+  owned_is "[$lbl] bob does not own it either"            false ownw:op "${BH[@]}"
+  code "[$lbl] alice redeploys ownw:op"                 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ownw:op&$WALL"
+  owned_is "[$lbl] alice reads true after her own redeploy" true ownw:op "${AH[@]}"
+
   say "[$lbl] A credential that fails is refused, never read as anonymous (check 1)"
   code "[$lbl] discovery, bad signature -> 401"  401 "${BADH[@]}" "$B/.well-known/restact"
   code "[$lbl] discovery, expired token -> 401"  401 "${EXH[@]}"  "$B/.well-known/restact"
@@ -627,6 +668,7 @@ code "open: deploy dpub:op (execute public)" 201 -X POST --data-binary @"$DEMO" 
 code "open: deploy dpriv:op (born private)"  201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpriv:op&$WALL"
 disc_lists "open: anonymous sees the public verb"  dpub:op
 disc_lists "open: anonymous sees the born-private verb it owns" dpriv:op
+if [ "$(curl -gs "$B/.well-known/restact" | jq -r '[.verbs[] | .ownedByCaller] | (length > 0) and all(. == false)')" = true ]; then ok "open: the anonymous principal reads ownedByCaller false even on the verbs it deployed"; else bad "open: ownedByCaller is not false on every entry for the anonymous principal"; fi
 oapi_lists "open: openapi lists the born-private verb" dpriv:op
 stop_host; disc_data_rm
 

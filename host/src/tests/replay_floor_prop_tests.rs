@@ -544,6 +544,7 @@ async fn the_parent_replaces_pending_with_a_real_mark_after_the_run() {
         let bus = inner.event_bus();
         let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host.clone());
         let fx = Fx::over(store.clone(), Arc::new(pe), bus, false);
         crate::bootstrap::bootstrap_js_runner(&fx.st, &runner);

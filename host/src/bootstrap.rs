@@ -11,7 +11,7 @@ use crate::auth::Principal;
 use crate::install_layout::{self, Pin, RunnerChoice, Tier};
 use crate::policy::Policy;
 use crate::store;
-use crate::wasm_exec::{DeployOptions, Limits, VerbKind};
+use crate::wasm_exec::{CompileLimit, DeployOptions, Limits, VerbKind};
 use crate::AppState;
 
 /// Source-language media types for the interpreted scripting tiers (ADR-0010).
@@ -174,6 +174,8 @@ impl BootVerb {
             input_schema,
             output_schema,
             source_sha256,
+            // Derived by the host at the write, like `imports`.
+            component: _,
             data_properties,
             runs_as_owner,
             invoker_grant,
@@ -183,6 +185,9 @@ impl BootVerb {
             code_deployed_at_unix: _,
             history: _,
             delegation,
+            code_written_by,
+            declarations_written_by,
+            props_written_by,
         } = rec;
         let o = self.options();
         let source = self.media != MEDIA_WASM;
@@ -213,6 +218,7 @@ impl BootVerb {
             && *invoker_grant == o.invoker_grant
             && *paused == o.paused
             && *deployed_by == o.deployed_by
+            && [code_written_by, declarations_written_by, props_written_by].into_iter().all(|w| *w == o.deployed_by)
             && data_properties.is_empty()
             && delegation.is_empty()
     }
@@ -501,14 +507,31 @@ pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice
             true
         }
         Err(e) => {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: could not register {kind} runtime from {path}: {e}"
-            );
             // Pinned or named explicitly and not registered from the file: the tier is withdrawn,
             // so a runner reloaded from the store does not stand in for it.
             if pin.is_set() || explicit {
                 state.exec.withdraw_script_runtime(media);
+            }
+            // A default boot with no pin leaves a stored runner serving, so the line says what is true.
+            let tier_state = if state.exec.script_languages().iter().any(|l| l == media) {
+                format!("the stored {tier_name} runner stays in use")
+            } else {
+                format!("{tier_name} tier off")
+            };
+            match (e.limit, &e.error) {
+                // The operator can lift either limit, so the line names the limit and the variable that sets it.
+                (Some(CompileLimit::Cpu { seconds }), _) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: the {kind} runner at {path} hit the compile CPU limit of {seconds} s (RESTACT_COMPILE_CPU_SECONDS); {tier_state}, raise the limit and restart to register it"
+                ),
+                (Some(CompileLimit::WallClock { seconds }), _) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: the {kind} runner at {path} was stopped at the compile wall-clock limit of {seconds} s, which RESTACT_COMPILE_CPU_SECONDS sets; {tier_state}, raise the variable and restart to register it"
+                ),
+                (None, e) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: could not register {kind} runtime from {path}: {e}"
+                ),
             }
             off(format!("could not register {path}"))
         }
@@ -852,6 +875,22 @@ mod tests {
         r.created_at_unix = 7;
         r.first_deployed_at_unix = Some(7);
         assert!(v.matches_record("h", &r), "times are not compared");
+    }
+
+    /// A boot install records no writer, so a record that names one was written by a principal's request.
+    #[test]
+    fn matches_record_refuses_a_record_a_principal_wrote() {
+        let paths = BootPaths::from_env();
+        let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();
+        let rec = stored_like(&v, "h");
+        assert_eq!(rec.deployed_by, None, "control: a boot install has no deployer");
+        assert!(v.matches_record("h", &rec), "control: the unmodified install matches");
+        for field in ["code_written_by", "declarations_written_by", "props_written_by"] {
+            let mut j = serde_json::to_value(&rec).unwrap();
+            j[field] = serde_json::json!("alice");
+            let r: store::DeploymentRecord = serde_json::from_value(j).unwrap();
+            assert!(!v.matches_record("h", &r), "{field} set to a principal: the install is redeployed, which clears it");
+        }
     }
 
     /// A script verb's stored `llm` may be narrower than the declared grant (the connector

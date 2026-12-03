@@ -257,6 +257,8 @@ The options, all optional:
 | `limit` | Page size. The host clamps it to its per-call maximum. |
 | `cursor` | The `cursor` of the previous page. |
 
+Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).
+
 A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`) when you order by them; stored numbers order after strings, then booleans, arrays and objects. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
 
 ### Update safely under contention
@@ -269,7 +271,7 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ### Record the caller
 
-`setSubject(name)` (Python `set_subject`, Rust `object::set_subject`) stores the caller's **real** subject as the text value of `name` on the bound object, and `setSubjectAt(path, name)` does the same on another object. Each is a `set` of that value, so the same authorization, `final`, quota, hook, event and atomic-invocation rules apply, and the call returns nothing. Use it to fill a property that a `prop:<name>` matcher then names, which is how a verb grants its real caller access when `caller.subject()` is pairwise. In a `runs_as=owner` or hook frame the value is the owner's or registrant's subject, and an anonymous caller is refused ("the anonymous caller has no subject to write"). Reading the property back with `get` yields the real subject, so a verb granted `object` can learn it that way. Feature `object-set-subject`.
+`setSubject(name)` (Python `set_subject`, Rust `object::set_subject`) stores the caller's **real** subject as the text value of `name` on the bound object, and `setSubjectAt(path, name)` does the same on another object. Each is a `set` of that value, but on a host that gives verbs pairwise subjects it is refused with `forbidden` unless the caller's credential carries the `identity:disclose` scope (a delegated credential never counts; see [Authentication](authentication.md#what-a-verb-sees-of-the-caller)). Past that check the same authorization, `final`, quota, hook, event and atomic-invocation rules apply, and the call returns nothing. Use it to fill a property that a `prop:<name>` matcher then names, which is how a verb grants its real caller access when `caller.subject()` is pairwise. Where the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a schedule or subscription on its registrant's own verb, an owner calling their own verb, or the owner's own verbs composed below those), the value is that owner's own subject and no scope is needed, delegated or not, and an anonymous caller is refused ("the anonymous caller has no subject to write"). Reading the property back with `get` yields the real subject, so a verb granted `object` can learn it that way. Feature `object-set-subject`.
 
 ## Make an invocation atomic
 

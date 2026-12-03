@@ -17,7 +17,7 @@
 //! - `WasmtimeExecutor::new_with_compile_cache(store, Option<CompileCacheConfig>)`
 //!   (`#[cfg(test)]`, like `new`; `new` and `with_backends` use ONE shared test cache under the checkout's
 //!   `target/test-compile-cache`, so process-isolation tests do not cold-compile in every
-//!   worker; the cache tests here build their own roots) and `WasmtimeExecutor::compile_cache_stats() -> CompileCacheStats`
+//!   test; the cache tests here build their own roots) and `WasmtimeExecutor::compile_cache_stats() -> CompileCacheStats`
 //!   (this executor's own counters).
 //! - `WasmtimeExecutor::compile(bytes)` (existing, the deploy-time compile) and the lazy
 //!   compile in `pre_for_sha` both go through `ExecCtx::load_component` (D1).
@@ -27,6 +27,7 @@
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::tests::BlobUnbounded;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -1198,7 +1199,6 @@ fn a_group_or_other_writable_v1_or_fingerprint_dir_is_not_written_into() {
 
 #[test]
 fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() {
-    use crate::store::Store as _;
     // Needs a component that fits the plugin world (so the pre-instantiation is cached): the
     // real JS runner, as process_exec's tests do; skipped when it is not built.
     let Ok(wasm) = std::fs::read(
@@ -1223,12 +1223,12 @@ fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() 
     exec.reset().expect("reset");
     // The reset guarantee: the wipe drops the registration and the blob (a fresh boot's state)...
     assert!(exec.script_languages().is_empty(), "reset clears the runner registration");
-    assert!(store.get_blob(&sha).unwrap().is_none(), "reset wipes the stored runner blob");
+    assert!(store.blob_unbounded(&sha).unwrap().is_none(), "reset wipes the stored runner blob");
     let again = exec.register_script_runtime("text/javascript", &wasm).expect("register after reset");
     assert_eq!(again, sha, "same runner hash");
     // ...and the warm re-registration restores exactly what a fresh boot registers.
     assert_eq!(exec.script_languages(), ["text/javascript"]);
-    assert_eq!(store.get_blob(&sha).unwrap().as_deref(), Some(&wasm[..]), "blob re-stored");
+    assert_eq!(store.blob_unbounded(&sha).unwrap().as_deref(), Some(&wasm[..]), "blob re-stored");
     let after = stats(&exec);
     assert_eq!(
         (after.hits, after.misses, after.rejected),
@@ -1252,9 +1252,8 @@ fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() 
 
 // ==========================================================================================
 // ADR-0172: the runtime bound on the disk cache. Every cell here goes through `CompileCache`
-// and `load_component` directly, on a cache built per role: `Server` is the config as resolved,
-// `Worker` one built through `from_parent` (a worker's cache is the same bound under the
-// parent's cap). Caps are multiples of a measured entry, never constants.
+// and `load_component` directly, on a cache built for the config as resolved: only the server holds
+// a cache (ADR-0180). Caps are multiples of a measured entry, never constants.
 // ==========================================================================================
 
 mod bound {
@@ -1280,14 +1279,6 @@ mod bound {
         n.div_ceil(PAGE) * PAGE
     }
 
-    #[derive(Clone, Copy, Debug)]
-    pub(super) enum Role {
-        Server,
-        Worker,
-    }
-
-    pub(super) const ROLES: [Role; 2] = [Role::Server, Role::Worker];
-
     pub(super) fn engine() -> wasmtime::Engine {
         let data = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(data.path()).unwrap());
@@ -1305,19 +1296,8 @@ mod bound {
         .expect("a fresh private root enables the disk cache")
     }
 
-    pub(super) fn cache_for(role: Role, cfg: &CompileCacheConfig, engine: &wasmtime::Engine) -> CompileCache {
-        let cfg = match role {
-            Role::Server => cfg.clone(),
-            Role::Worker => {
-                let (root, key) = cfg.for_worker();
-                CompileCacheConfig::from_parent(&root, &key).expect("the parent's root and key").with_max_bytes(cfg.max_bytes())
-            }
-        };
-        CompileCache::for_engine(cfg, engine)
-    }
-
     pub(super) fn server(cfg: &CompileCacheConfig, engine: &wasmtime::Engine) -> CompileCache {
-        cache_for(Role::Server, cfg, engine)
+        CompileCache::for_engine(cfg.clone(), engine)
     }
 
     /// The component `i`'s bytes: a fixed-width name, so every entry measures alike.
@@ -1491,28 +1471,26 @@ mod bound {
     fn a_flood_of_distinct_components_stays_under_the_cap() {
         let engine = engine();
         let e = measured(&engine);
-        for role in ROLES {
-            let tmp = tempfile::tempdir().unwrap();
-            let cap = 6 * e;
-            let cache = cache_for(role, &cfg_cap(tmp.path(), cap), &engine);
-            let dir = fpd(&cache);
-            let mut passes_seen = 0;
-            for i in 0..40 {
-                let w = comp(i);
-                load(&cache, &engine, &w);
-                let sum = dir_sum(&dir);
-                assert!(sum <= cap, "{role:?}: after compile {i} the directory holds {sum} bytes over the {cap}-byte cap");
-                assert!(present(&dir, &w), "{role:?}: the newest entry survives its own pass (compile {i})");
-                let p = cache.stats().passes;
-                if p > passes_seen {
-                    assert!(sum <= cap / 4 * 3 + e, "{role:?}: a pass leaves the sum at the low-water mark: {sum}");
-                    assert!(sum + e > cap / 4 * 3, "{role:?}: a pass deletes no more than it needs: {sum}");
-                }
-                passes_seen = p;
+        let tmp = tempfile::tempdir().unwrap();
+        let cap = 6 * e;
+        let cache = server(&cfg_cap(tmp.path(), cap), &engine);
+        let dir = fpd(&cache);
+        let mut passes_seen = 0;
+        for i in 0..40 {
+            let w = comp(i);
+            load(&cache, &engine, &w);
+            let sum = dir_sum(&dir);
+            assert!(sum <= cap, "after compile {i} the directory holds {sum} bytes over the {cap}-byte cap");
+            assert!(present(&dir, &w), "the newest entry survives its own pass (compile {i})");
+            let p = cache.stats().passes;
+            if p > passes_seen {
+                assert!(sum <= cap / 4 * 3 + e, "a pass leaves the sum at the low-water mark: {sum}");
+                assert!(sum + e > cap / 4 * 3, "a pass deletes no more than it needs: {sum}");
             }
-            assert!(passes_seen >= 1, "{role:?}: forty entries over a six-entry cap ran a pass");
-            assert!(cache.stats().evicted >= 1, "{role:?}: and evicted entries");
+            passes_seen = p;
         }
+        assert!(passes_seen >= 1, "forty entries over a six-entry cap ran a pass");
+        assert!(cache.stats().evicted >= 1, "and evicted entries");
     }
 
     #[test]
@@ -1750,20 +1728,18 @@ mod bound {
     #[test]
     fn the_total_counts_each_entry_rounded_up_to_4_kib() {
         let engine = engine();
-        for role in ROLES {
-            let tmp = tempfile::tempdir().unwrap();
-            let cache = cache_for(role, &cfg_cap(tmp.path(), ROOMY), &engine);
-            let dir = fpd(&cache);
-            load(&cache, &engine, &comp(0));
-            let len = std::fs::metadata(path_of(&dir, &comp(0))).unwrap().len();
-            assert_ne!(len % PAGE, 0, "{role:?}: the fixture's sealed length is not a whole page, so rounding is visible");
-            assert_eq!(stored_total(&dir), Some(len.div_ceil(PAGE) * PAGE), "{role:?}: one entry counts its length rounded up");
-            for i in 1..4 {
-                load(&cache, &engine, &comp(i));
-            }
-            let expect: u64 = cwasm_files(&dir).iter().map(|p| std::fs::metadata(p).unwrap().len().div_ceil(PAGE) * PAGE).sum();
-            assert_eq!(stored_total(&dir), Some(expect), "{role:?}: four entries count each one rounded");
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = server(&cfg_cap(tmp.path(), ROOMY), &engine);
+        let dir = fpd(&cache);
+        load(&cache, &engine, &comp(0));
+        let len = std::fs::metadata(path_of(&dir, &comp(0))).unwrap().len();
+        assert_ne!(len % PAGE, 0, "the fixture's sealed length is not a whole page, so rounding is visible");
+        assert_eq!(stored_total(&dir), Some(len.div_ceil(PAGE) * PAGE), "one entry counts its length rounded up");
+        for i in 1..4 {
+            load(&cache, &engine, &comp(i));
         }
+        let expect: u64 = cwasm_files(&dir).iter().map(|p| std::fs::metadata(p).unwrap().len().div_ceil(PAGE) * PAGE).sum();
+        assert_eq!(stored_total(&dir), Some(expect), "four entries count each one rounded");
     }
 
     // ----------------------------------------------------------------------- the lifecycle of one write
@@ -1772,48 +1748,44 @@ mod bound {
     fn a_write_that_cannot_fit_still_serves_its_call() {
         let engine = engine();
         let e = measured(&engine);
-        for role in ROLES {
-            let tmp = tempfile::tempdir().unwrap();
-            let cache = cache_for(role, &cfg_cap(tmp.path(), e / 2), &engine);
-            let dir = fpd(&cache);
-            load(&cache, &engine, &comp(0));
-            load(&cache, &engine, &comp(0));
-            let s = cache.stats();
-            assert_eq!((s.hits, s.misses), (0, 2), "{role:?}: nothing was cached, so both calls compiled");
-            assert!(cwasm_files(&dir).is_empty(), "{role:?}: an entry larger than the cap is not written: {:?}", listing(&dir));
-            assert_eq!(s.evicted, 0, "{role:?}: and nothing was evicted to make room it could not make");
-        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = server(&cfg_cap(tmp.path(), e / 2), &engine);
+        let dir = fpd(&cache);
+        load(&cache, &engine, &comp(0));
+        load(&cache, &engine, &comp(0));
+        let s = cache.stats();
+        assert_eq!((s.hits, s.misses), (0, 2), "nothing was cached, so both calls compiled");
+        assert!(cwasm_files(&dir).is_empty(), "an entry larger than the cap is not written: {:?}", listing(&dir));
+        assert_eq!(s.evicted, 0, "and nothing was evicted to make room it could not make");
     }
 
     #[test]
     fn a_busy_lock_skips_the_write_without_failing_the_call() {
         let engine = engine();
-        for role in ROLES {
-            let tmp = tempfile::tempdir().unwrap();
-            // A default cap: no pass is needed, so the only wait is the lock's.
-            let cache = cache_for(role, &cfg_cap(tmp.path(), 2 << 30), &engine);
-            let budget = Duration::from_millis(100);
-            cache.bound_seams().set_budget(budget);
-            load(&cache, &engine, &comp(0));
-            let dir = fpd(&cache);
-            let bound = dir.join("bound");
-            if !bound.exists() {
-                // The cache did not create it; the test makes it so the lock exists to be held.
-                std::fs::write(&bound, b"").unwrap();
-                std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(0o600)).unwrap();
-            }
-            let held = hold_flock(&bound);
-            let started = std::time::Instant::now();
-            load(&cache, &engine, &comp(1));
-            let took = started.elapsed();
-            assert!(!present(&dir, &comp(1)), "{role:?}: a write that cannot take the lock writes nothing");
-            assert!(took >= budget - Duration::from_millis(20), "{role:?}: it waited out its budget, polling: {took:?}");
-            assert!(took < Duration::from_secs(3), "{role:?}: and then gave up within budget plus the compile: {took:?}");
-            assert!(skipped_n(&cache, "busy") >= 1, "{role:?}: the skip is counted as busy: {:?}", cache.skipped_by_reason());
-            drop(held);
-            load(&cache, &engine, &comp(2));
-            assert!(present(&dir, &comp(2)), "{role:?}: once the lock is free the next compile writes");
+        let tmp = tempfile::tempdir().unwrap();
+        // A default cap: no pass is needed, so the only wait is the lock's.
+        let cache = server(&cfg_cap(tmp.path(), 2 << 30), &engine);
+        let budget = Duration::from_millis(100);
+        cache.bound_seams().set_budget(budget);
+        load(&cache, &engine, &comp(0));
+        let dir = fpd(&cache);
+        let bound = dir.join("bound");
+        if !bound.exists() {
+            // The cache did not create it; the test makes it so the lock exists to be held.
+            std::fs::write(&bound, b"").unwrap();
+            std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+        let held = hold_flock(&bound);
+        let started = std::time::Instant::now();
+        load(&cache, &engine, &comp(1));
+        let took = started.elapsed();
+        assert!(!present(&dir, &comp(1)), "a write that cannot take the lock writes nothing");
+        assert!(took >= budget - Duration::from_millis(20), "it waited out its budget, polling: {took:?}");
+        assert!(took < Duration::from_secs(3), "and then gave up within budget plus the compile: {took:?}");
+        assert!(skipped_n(&cache, "busy") >= 1, "the skip is counted as busy: {:?}", cache.skipped_by_reason());
+        drop(held);
+        load(&cache, &engine, &comp(2));
+        assert!(present(&dir, &comp(2)), "once the lock is free the next compile writes");
     }
 
     #[test]
@@ -2372,82 +2344,70 @@ mod bound {
         assert_eq!(std::fs::read(&precious).unwrap(), b"precious", "the link's target is untouched");
     }
 
-    // ------------------------------------------------ the per-entry floor and a worker pass's budget
+    // ------------------------------------------------ the per-entry floor and a pass's budget
 
     /// `m`, the per-entry floor for `cap`: a block-rounded sixteen-thousandth of it.
     fn floor_of(cap: u64) -> u64 {
         round_up(cap.div_ceil(16_384))
     }
 
-    fn now_ms() -> u64 {
-        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
-    }
-
-    /// `bytes` sealed for `cache`, as a compile with no cache seals it.
-    fn seal_for(cfg: &CompileCacheConfig, cache: &CompileCache, engine: &wasmtime::Engine, bytes: &[u8]) -> Vec<u8> {
-        let component = Component::from_binary(engine, bytes).unwrap();
-        restact_cwasm::seal(cfg.key(), cache.fingerprint(), &sha_raw(bytes), &component, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap()
-    }
-
     #[test]
     fn small_entries_count_at_the_floor() {
         let engine = engine();
         let e = measured(&engine);
-        for role in ROLES {
-            // (a) three loads count at m each, not at their rounded size.
-            let cap = 1u64 << 30;
-            let m = floor_of(cap);
-            assert!(m > e, "{role:?}: the floor is above one measured entry ({m} vs {e}), so it is visible");
-            let tmp = tempfile::tempdir().unwrap();
-            let cfg = cfg_cap(tmp.path(), cap);
-            let cache = cache_for(role, &cfg, &engine);
-            let dir = fpd(&cache);
-            for i in 0..3 {
-                load(&cache, &engine, &comp(i));
-            }
-            assert_eq!(entries_sum(&dir), 3 * e, "{role:?}: the files' rounded sum is 3e");
-            assert_eq!(stored_total(&dir), Some(3 * m), "{role:?}: (a) the total counts each at the floor");
-
-            // (b) a writer parked between the reserve and the bulk write carries the floor in its name.
-            let parked = Arc::new(cache_for(role, &cfg, &engine));
-            let gate = StageGate::new();
-            gate.hold();
-            parked.bound_seams().set_pause(gate.clone());
-            let slow = {
-                let (p, engine) = (parked.clone(), engine.clone());
-                std::thread::spawn(move || load(&p, &engine, &comp(3)))
-            };
-            wait_entered(&gate, 1, true);
-            let names = inflight_files(&dir);
-            let reserved = inflight_reserved(&dir);
-            let total = stored_total(&dir);
-            gate.release();
-            slow.join().unwrap();
-            assert_eq!(names.len(), 1, "{role:?}: one writer is in flight: {names:?}");
-            assert!(names[0].ends_with(&format!(".{m}.tmp")), "{role:?}: (b) the in-flight name carries the floor: {names:?}");
-            assert_eq!(reserved, m, "{role:?}: (b)");
-            assert_eq!(total, Some(4 * m), "{role:?}: (b) the total counts the reservation at the floor");
-            assert_eq!(stored_total(&dir), Some(4 * m), "{role:?}: and settles at four entries");
-
-            // (c) a rejected entry's rewrite replaces S = m with L = m.
-            let path = path_of(&dir, &comp(0));
-            let mut bad = std::fs::read(&path).unwrap();
-            let mid = bad.len() / 2;
-            bad[mid] ^= 1;
-            std::fs::write(&path, &bad).unwrap();
-            let again = cache_for(role, &cfg, &engine);
-            load(&again, &engine, &comp(0));
-            assert_eq!(again.stats().rejected, 1, "{role:?}: the planted entry was rejected and rewritten");
-            assert_eq!(stored_total(&dir), Some(4 * m), "{role:?}: (c) the rewrite left the total where it was");
-
-            // (d) at 64 MiB the floor is one block, so the same entries count at their rounded size.
-            let tmp = tempfile::tempdir().unwrap();
-            let small = cache_for(role, &cfg_cap(tmp.path(), ROOMY), &engine);
-            for i in 0..3 {
-                load(&small, &engine, &comp(i));
-            }
-            assert_eq!(stored_total(&fpd(&small)), Some(3 * e), "{role:?}: (d) at the floor of one block they count 3e");
+        // (a) three loads count at m each, not at their rounded size.
+        let cap = 1u64 << 30;
+        let m = floor_of(cap);
+        assert!(m > e, "the floor is above one measured entry ({m} vs {e}), so it is visible");
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), cap);
+        let cache = server(&cfg, &engine);
+        let dir = fpd(&cache);
+        for i in 0..3 {
+            load(&cache, &engine, &comp(i));
         }
+        assert_eq!(entries_sum(&dir), 3 * e, "the files' rounded sum is 3e");
+        assert_eq!(stored_total(&dir), Some(3 * m), "(a) the total counts each at the floor");
+
+        // (b) a writer parked between the reserve and the bulk write carries the floor in its name.
+        let parked = Arc::new(server(&cfg, &engine));
+        let gate = StageGate::new();
+        gate.hold();
+        parked.bound_seams().set_pause(gate.clone());
+        let slow = {
+            let (p, engine) = (parked.clone(), engine.clone());
+            std::thread::spawn(move || load(&p, &engine, &comp(3)))
+        };
+        wait_entered(&gate, 1, true);
+        let names = inflight_files(&dir);
+        let reserved = inflight_reserved(&dir);
+        let total = stored_total(&dir);
+        gate.release();
+        slow.join().unwrap();
+        assert_eq!(names.len(), 1, "one writer is in flight: {names:?}");
+        assert!(names[0].ends_with(&format!(".{m}.tmp")), "(b) the in-flight name carries the floor: {names:?}");
+        assert_eq!(reserved, m, "(b)");
+        assert_eq!(total, Some(4 * m), "(b) the total counts the reservation at the floor");
+        assert_eq!(stored_total(&dir), Some(4 * m), "and settles at four entries");
+
+        // (c) a rejected entry's rewrite replaces S = m with L = m.
+        let path = path_of(&dir, &comp(0));
+        let mut bad = std::fs::read(&path).unwrap();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        let again = server(&cfg, &engine);
+        load(&again, &engine, &comp(0));
+        assert_eq!(again.stats().rejected, 1, "the planted entry was rejected and rewritten");
+        assert_eq!(stored_total(&dir), Some(4 * m), "(c) the rewrite left the total where it was");
+
+        // (d) at 64 MiB the floor is one block, so the same entries count at their rounded size.
+        let tmp = tempfile::tempdir().unwrap();
+        let small = server(&cfg_cap(tmp.path(), ROOMY), &engine);
+        for i in 0..3 {
+            load(&small, &engine, &comp(i));
+        }
+        assert_eq!(stored_total(&fpd(&small)), Some(3 * e), "(d) at the floor of one block they count 3e");
     }
 
     #[test]
@@ -2474,122 +2434,6 @@ mod bound {
             assert_eq!(cwasm_files(&dir).len(), 12_288, "cap {cap}: 12,288 entries remain");
             assert_eq!(stored_total(&dir), Some(12_288 * m), "cap {cap}: the total is entries times m");
         }
-    }
-
-    /// A worker cache at 1 GiB with `n` sparse 1 MiB entries (counted total exactly C), oldest by index.
-    struct Budgeted {
-        _tmp: tempfile::TempDir,
-        cache: CompileCache,
-        dir: PathBuf,
-        bytes: Vec<u8>,
-        sealed: Vec<u8>,
-    }
-
-    fn budgeted(engine: &wasmtime::Engine, entries: u64) -> Budgeted {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 1 << 30);
-        let cache = cache_for(Role::Worker, &cfg, engine);
-        let dir = make_fp_dir(&cache);
-        let base = SystemTime::now() - Duration::from_secs(100_000);
-        for i in 0..entries {
-            let f = std::fs::File::create(dir.join(format!("{:064x}.cwasm", i + 1))).unwrap();
-            f.set_len(1 << 20).unwrap();
-            f.set_modified(base + Duration::from_secs(i)).unwrap();
-        }
-        let bytes = comp(7);
-        let sealed = seal_for(&cfg, &cache, engine, &bytes);
-        Budgeted { _tmp: tmp, cache, dir, bytes, sealed }
-    }
-
-    impl Budgeted {
-        fn store(&self) -> Duration {
-            let started = std::time::Instant::now();
-            self.cache.store(
-                &path_of(&self.dir, &self.bytes),
-                &sha_hex(&self.bytes),
-                &self.sealed,
-                &crate::compile_cache::StoreCtx::call(crate::compile_cache::Seen::Miss),
-            );
-            started.elapsed()
-        }
-    }
-
-    #[test]
-    fn a_pass_in_a_worker_stops_at_its_budget() {
-        use crate::compile_cache::SlowStep;
-        let engine = engine();
-        let c = 1u64 << 30;
-        let mib = 1u64 << 20;
-        let skipped = |b: &Budgeted| skipped_n(&b.cache, "no time for a pass");
-
-        // (a) a deadline 1.6 s away and 10 ms unlinks: the pass stops, evicting a prefix.
-        let b = budgeted(&engine, 1024);
-        write_bound(&b.dir, c);
-        b.cache.bound_seams().slow_step(SlowStep::Unlink, Duration::from_millis(10));
-        let deadline = now_ms() + 1600;
-        b.cache.set_deadline(deadline);
-        b.store();
-        assert!(now_ms() < deadline, "(a) the store returned before the deadline");
-        let evicted = b.cache.stats().evicted;
-        assert!((1..257).contains(&evicted), "(a) the pass stopped part way: {evicted} evicted");
-        assert_eq!(stored_total(&b.dir), Some(cwasm_files(&b.dir).len() as u64 * mib), "(a) the total is the entries left");
-        assert!(!present(&b.dir, &b.bytes), "(a) the new entry was not written");
-        assert_eq!(skipped(&b), 1, "(a) the skip is counted: {:?}", b.cache.skipped_by_reason());
-
-        // (b) 1 ms stats: the scan stops at the budget and leaves `bound` alone. The stored total is a
-        // stale over-count, so a scan that ran on would rewrite it to the scanned total.
-        let b = budgeted(&engine, 1024);
-        write_bound(&b.dir, c + 4096);
-        let before = std::fs::read(b.dir.join("bound")).unwrap();
-        b.cache.bound_seams().slow_step(SlowStep::Stat, Duration::from_millis(1));
-        let deadline = now_ms() + 1600;
-        b.cache.set_deadline(deadline);
-        b.store();
-        assert!(now_ms() < deadline, "(b) the store returned before the deadline");
-        assert_eq!(b.cache.stats().evicted, 0, "(b) a scan that stops evicts nothing");
-        assert_eq!(std::fs::read(b.dir.join("bound")).unwrap(), before, "(b) and writes nothing to bound");
-        assert!(!present(&b.dir, &b.bytes), "(b) the new entry was not written");
-        assert_eq!(skipped(&b), 1, "(b) the skip is counted: {:?}", b.cache.skipped_by_reason());
-
-        // (c) a deadline 10 s away does not lengthen the pass: the budget is 0.5 s.
-        let b = budgeted(&engine, 1024);
-        write_bound(&b.dir, c);
-        b.cache.bound_seams().slow_step(SlowStep::Unlink, Duration::from_millis(10));
-        b.cache.set_deadline(now_ms() + 10_000);
-        let took = b.store();
-        assert!(took < Duration::from_secs(2), "(c) the pass stopped at its budget, not its deadline: {took:?}");
-        let evicted = b.cache.stats().evicted;
-        assert!((1..=60).contains(&evicted), "(c) a stopped pass evicted a prefix that fits the budget: {evicted}");
-        assert_eq!(stored_total(&b.dir), Some(cwasm_files(&b.dir).len() as u64 * mib), "(c) the total is the entries left");
-        assert!(!present(&b.dir, &b.bytes), "(c) the new entry was not written");
-        assert_eq!(skipped(&b), 1, "(c) the skip is counted: {:?}", b.cache.skipped_by_reason());
-    }
-
-    #[test]
-    fn a_worker_scan_stops_in_its_probes() {
-        use crate::compile_cache::SlowStep;
-        let engine = engine();
-        let b = budgeted(&engine, 0);
-        let bound = b.dir.join("bound");
-        std::fs::write(&bound, [b'X'; 16]).unwrap();
-        std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let inflight = b.dir.join("inflight");
-        if !inflight.exists() {
-            std::fs::DirBuilder::new().mode(0o700).create(&inflight).unwrap();
-        }
-        for i in 0..1024u64 {
-            std::fs::write(inflight.join(format!("{i:064x}.4096.tmp")), b"").unwrap();
-        }
-        let before = std::fs::read(&bound).unwrap();
-        b.cache.bound_seams().slow_step(SlowStep::Probe, Duration::from_millis(1));
-        b.cache.set_deadline(now_ms() + 10_000);
-        let took = b.store();
-        assert!(took < Duration::from_secs(2), "the scan stopped at its budget: {took:?}");
-        assert_eq!(std::fs::read(&bound).unwrap(), before, "a stopped scan writes nothing to bound");
-        let left = inflight_files(&b.dir).len();
-        assert!(left >= 504, "at most 501 probes fit in 0.5 s at 1 ms each: {left} of 1024 files remain");
-        assert!(!present(&b.dir, &b.bytes), "the new entry was not written");
-        assert_eq!(skipped_n(&b.cache, "no time for a pass"), 1, "the skip is counted: {:?}", b.cache.skipped_by_reason());
     }
 
     #[test]
@@ -2668,13 +2512,12 @@ mod bound {
 // ==========================================================================================
 // Cells that name API ADR-0172 adds to `CompileCache`, in one place. The names, as these cells use them:
 //
-//   `CompileCache::set_deadline(&self, unix_ms: u64)`  (D2: a worker's `deadline_unix_ms`)
 //   `CompileCache::pin(&self, hex: &str)`              (D5)
 //   `CompileCache::store(&self, path: &Path, hex: &str, sealed: &[u8], ctx: &StoreCtx)`,
 //       reachable from `crate::tests` (D9)
 //   `StoreCtx::call(seen: Seen)` and `StoreCtx::deploy(seen: Seen)`,  `Seen::{Miss, Rejected}` (D9)
 //
-// All three are exported from `crate::compile_cache`.
+// All of these are exported from `crate::compile_cache`.
 // ==========================================================================================
 
 mod needs_new_api {
@@ -2683,28 +2526,6 @@ mod needs_new_api {
     use std::sync::Arc;
 
     use crate::compile_cache::{Seen, StageGate, StoreCtx};
-
-    fn unix_ms() -> u64 {
-        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
-    }
-
-    #[test]
-    fn a_write_that_needs_a_pass_with_under_a_second_left_is_skipped() {
-        let engine = engine();
-        let e = measured(&engine);
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = server(&cfg_cap(tmp.path(), 3 * e), &engine);
-        let dir = fpd(&cache);
-        for i in 0..3 {
-            load(&cache, &engine, &comp(i));
-        }
-        cache.set_deadline(unix_ms() + 500);
-        load(&cache, &engine, &comp(3));
-        assert!(!present(&dir, &comp(3)), "with the cap full and under a second left, the write is skipped");
-        assert_eq!(cache.stats().passes, 0, "and no pass was started");
-        assert_eq!(cwasm_files(&dir).len(), 3, "nothing was evicted");
-        assert_eq!(skipped_n(&cache, "no time for a pass"), 1, "the reason is counted: {:?}", cache.skipped_by_reason());
-    }
 
     #[test]
     fn a_load_after_a_miss_whose_entry_appeared_is_not_rewritten_but_a_rejected_one_is() {
@@ -2780,7 +2601,7 @@ mod needs_new_api {
 
 // ==========================================================================================
 // ADR-0172 wiring: the bound reaches the callers that load components (the executor's lazy
-// load, runner registration, record indexing) and the worker's wire. Cells here run on names
+// load, runner registration, record indexing). Cells here run on names
 // that exist; `needs_wiring` below holds the ones that need an API the wiring adds.
 // ==========================================================================================
 
@@ -2912,39 +2733,30 @@ mod wiring {
         let engine = engine();
         let (r1, r2) = (runner(910), runner(911));
         let e = unit(&engine, &r1);
-        for role in ROLES {
-            let tmp = tempfile::tempdir().unwrap();
-            let big = cfg_cap(tmp.path(), 1 << 30);
-            let data = tempfile::tempdir().unwrap();
-            {
-                // The earlier boot: runner R1 registered, a script verb deployed on it.
-                let first = executor(data.path(), &big);
-                first.register_script_runtime("text/javascript", &r1).expect("R1 registers");
-                let mut o = opts();
-                o.source_media_type = "text/javascript".to_string();
-                first.deploy_source("cc:script", b"function invoke(i){ return i; }", o).expect("a script verb on R1");
-            }
-            // The restart: another runner build is registered, and the record still names R1.
-            let cap_cfg = cfg_cap(tmp.path(), 10 * e);
-            let cfg = match role {
-                Role::Server => cap_cfg,
-                Role::Worker => {
-                    let (root, key) = cap_cfg.for_worker();
-                    CompileCacheConfig::from_parent(&root, &key).expect("root and key").with_max_bytes(10 * e)
-                }
-            };
-            let exec = executor(data.path(), &cfg);
-            exec.register_script_runtime("text/javascript", &r2).expect("R2 registers");
-            let dir = fp_dir(cfg.root());
-            let entry = path_of(&dir, &r1);
-            assert!(entry.is_file(), "{role:?}: R1's entry is on disk from the earlier boot");
-            let planted = crowd(&dir, e, &entry);
-
-            flood(&exec, 1);
-            assert!(stats(&exec).evicted > 0, "{role:?}: the flood ran a pass: {:?}", stats(&exec));
-            assert!(present(&dir, &r1), "{role:?}: R1 is named by a stored record, so its entry survives");
-            assert!(!planted[0].exists(), "{role:?}: an unpinned entry went instead");
+        let tmp = tempfile::tempdir().unwrap();
+        let big = cfg_cap(tmp.path(), 1 << 30);
+        let data = tempfile::tempdir().unwrap();
+        {
+            // The earlier boot: runner R1 registered, a script verb deployed on it.
+            let first = executor(data.path(), &big);
+            first.register_script_runtime("text/javascript", &r1).expect("R1 registers");
+            let mut o = opts();
+            o.source_media_type = "text/javascript".to_string();
+            first.deploy_source("cc:script", b"function invoke(i){ return i; }", o).expect("a script verb on R1");
         }
+        // The restart: another runner build is registered, and the record still names R1.
+        let cfg = cfg_cap(tmp.path(), 10 * e);
+        let exec = executor(data.path(), &cfg);
+        exec.register_script_runtime("text/javascript", &r2).expect("R2 registers");
+        let dir = fp_dir(cfg.root());
+        let entry = path_of(&dir, &r1);
+        assert!(entry.is_file(), "R1's entry is on disk from the earlier boot");
+        let planted = crowd(&dir, e, &entry);
+
+        flood(&exec, 1);
+        assert!(stats(&exec).evicted > 0, "the flood ran a pass: {:?}", stats(&exec));
+        assert!(present(&dir, &r1), "R1 is named by a stored record, so its entry survives");
+        assert!(!planted[0].exists(), "an unpinned entry went instead");
     }
 
     // ------------------------------------------------------------- the lazy load's waits
@@ -3027,32 +2839,6 @@ mod wiring {
     }
 
     #[test]
-    fn a_worker_cache_gives_up_at_its_deadline() {
-        let engine = engine();
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = cache_for(Role::Worker, &cfg_cap(tmp.path(), 1 << 30), &engine);
-        load(&cache, &engine, &comp(0));
-        let dir = fpd(&cache);
-        let lock = hold_flock(&dir.join("bound"));
-        // The compile is part of the call; time it apart so only the lock wait is judged.
-        let t = std::time::Instant::now();
-        wasmtime::component::Component::from_binary(&engine, &comp(1)).unwrap();
-        let compile = t.elapsed();
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
-        cache.set_deadline(now + 60);
-        let t = std::time::Instant::now();
-        load(&cache, &engine, &comp(1));
-        let took = t.elapsed();
-        drop(lock);
-        assert!(
-            took < compile + Duration::from_millis(180),
-            "the write stopped waiting at the deadline, not the 250 ms budget: {took:?} for a {compile:?} compile"
-        );
-        assert!(!present(&dir, &comp(1)), "nothing was written");
-        assert!(skipped_n(&cache, "busy") >= 1, "{:?}", cache.skipped_by_reason());
-    }
-
-    #[test]
     fn a_deploy_waits_up_to_its_own_two_second_budget() {
         let world = cold_world(1 << 30);
         let dir = world.dir.clone();
@@ -3093,16 +2879,10 @@ mod wiring {
 
 // ==========================================================================================
 // Cells that need names the wiring adds (ADR-0172 D9):
-//   * `CompileCacheConfig::from_parent_with(root, key_b64, max_bytes: Option<u64>, pins: &[String],
-//     read_only: bool) -> Option<Self>`: the worker's side of the wire (a worker takes the parent's
-//     cap, its whole pin set and its read-only flag);
 //   * `WasmtimeExecutor::hold_compile_cache(&self) -> Option<_>` and
 //     `WasmtimeExecutor::boot_compile_cache_pass(&self, Option<_>)`: the server's hold and the boot
 //     pass that consumes it (replacing `sweep_compile_cache`);
-//   * `WasmtimeExecutor::compile_cache_handle(&self) -> Option<Arc<CompileCache>>` (test seam);
-//   * `WasmtimeExecutor::compile_cache_bound_for_worker(&self) -> Option<(u64, Vec<String>, bool)>`:
-//     the cap, the pinned shas and the read-only flag the parent puts on a worker's request.
-// The module does not compile until they exist.
+//   * `WasmtimeExecutor::compile_cache_handle(&self) -> Option<Arc<CompileCache>>` (test seam).
 // ==========================================================================================
 
 mod needs_wiring {
@@ -3111,13 +2891,6 @@ mod needs_wiring {
     use super::*;
 
     use crate::compile_cache::{CompileCache, FailPoint};
-
-    /// A worker's cache as the wire builds it from what the parent hands over.
-    fn worker_of(cfg: &CompileCacheConfig, engine: &wasmtime::Engine, wire: (u64, Vec<String>, bool)) -> CompileCache {
-        let (root, key) = cfg.for_worker();
-        let wcfg = CompileCacheConfig::from_parent_with(&root, &key, Some(wire.0), &wire.1, wire.2).expect("the parent's root and key");
-        CompileCache::for_engine(wcfg, engine)
-    }
 
     // ------------------------------------------------------------------------------ runners over the cap
 
@@ -3160,12 +2933,10 @@ mod needs_wiring {
             assert!(!present(&dir, &verb(1)), "nothing was written");
             assert!(entry.is_file() && stats(&exec).evicted == 0, "and nothing was deleted: {:?}", stats(&exec));
 
-            // The runner's entry is gone: a worker built from the parent's wire rewrites it over the cap.
+            // The runner's entry is gone: the server rewrites it over the cap.
             std::fs::remove_file(&entry).unwrap();
-            let wire = exec.compile_cache_bound_for_worker().expect("a cache");
-            assert_eq!(wire.1, vec![sha_hex(&r1)], "the parent hands over its pinned runner");
-            let worker = worker_of(&cfg, &engine, wire);
-            crate::compile_cache::load_component(Some(&worker), &engine, &r1).expect("a bound never fails the call");
+            let cache = exec.compile_cache_handle().expect("a cache");
+            crate::compile_cache::load_component(Some(&cache), &engine, &r1).expect("a bound never fails the call");
             assert!(entry.is_file(), "a runner's entry is rewritten when it is missing, whatever the cap");
         }
 
@@ -3204,40 +2975,6 @@ mod needs_wiring {
             assert!(present(&dir, &r1), "a runner is written under a zero cap");
             assert!(!present(&dir, &verb(1)), "and nothing else is");
         }
-    }
-
-    // ------------------------------------------------------------------------------ a worker uses its parent's cap and pins
-
-    #[test]
-    fn a_worker_cache_uses_its_parents_cap_and_pins() {
-        let engine = engine();
-        let runner = verb(950);
-        let e = unit(&engine, &runner);
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 8 * e);
-        let data = tempfile::tempdir().unwrap();
-        let parent = executor(data.path(), &cfg);
-        parent.register_script_runtime("text/javascript", &runner).expect("registers");
-        let wire = parent.compile_cache_bound_for_worker().expect("a cache");
-        assert_eq!(wire, (8 * e, vec![sha_hex(&runner)], false), "the parent hands over its cap, its pins and a writable cache");
-
-        let dir = fp_dir(cfg.root());
-        let entry = path_of(&dir, &runner);
-        crowd(&dir, e, &entry);
-        let worker = worker_of(&cfg, &engine, wire);
-        for i in 1..=3 {
-            load(&worker, &engine, &comp(i));
-        }
-        assert!(worker.stats().evicted > 0, "the worker's pass ran at the parent's cap: {:?}", worker.stats());
-        assert!(dir_sum(&dir) <= 8 * e, "the sum stopped at the parent's cap, not at 2 GiB: {}", dir_sum(&dir));
-        assert!(present(&dir, &runner), "the entry the parent pinned is kept by the worker's pass");
-
-        // Without a cap on the wire the default is the 2 GiB one; a malformed pin names nothing.
-        let (root, key) = cfg.for_worker();
-        let bare = CompileCacheConfig::from_parent_with(&root, &key, None, &["not-a-sha".into(), "../../etc/passwd".into(), sha_hex(&runner)], false)
-            .expect("the root and key");
-        assert_eq!(bare.max_bytes(), 1 << 31, "an absent cap is the default");
-        assert_eq!(CompileCache::for_engine(bare, &engine).pins(), vec![sha_hex(&runner)], "a malformed pin is ignored");
     }
 
     // ------------------------------------------------------------------------------ the hold and the boot pass
@@ -3326,48 +3063,33 @@ mod needs_wiring {
         exec.compile(&old).expect("Ok");
         assert_eq!(stats(&exec).hits, before.hits + 1, "existing entries still load");
         assert_eq!(mtime(&path_of(&dir, &old)), old_time, "without a refresh");
-        let wire = exec.compile_cache_bound_for_worker().expect("a cache");
-        assert!(wire.2, "a worker is told the cache is read-only");
         exec.boot_compile_cache_pass(hold);
 
-        // A worker built read-only over a directory past its cap writes, refreshes and deletes nothing.
+        // A read-only cache over a directory past its cap writes, refreshes and deletes nothing.
         let planted: Vec<PathBuf> = (1..=4u8).map(|n| plant(&dir, n, e, 100 * u64::from(n))).collect();
-        let worker = worker_of(&cfg, &engine, (2 * e, wire.1, true));
-        crate::compile_cache::load_component(Some(&worker), &engine, &verb(942)).expect("a bound never fails the call");
-        crate::compile_cache::load_component(Some(&worker), &engine, &old).expect("a bound never fails the call");
+        let small = CompileCache::for_engine(cfg_cap(tmp.path(), 2 * e), &engine);
+        small.set_read_only();
+        crate::compile_cache::load_component(Some(&small), &engine, &verb(942)).expect("a bound never fails the call");
+        crate::compile_cache::load_component(Some(&small), &engine, &old).expect("a bound never fails the call");
         assert!(!present(&dir, &verb(942)), "nothing is written");
         assert_eq!(mtime(&path_of(&dir, &old)), old_time, "nothing is refreshed");
         assert!(planted.iter().all(|p| p.exists()) && present(&dir, &old), "nothing is deleted");
     }
 
-    // ------------------------------------------------------------------------------ skip logs in workers and after the boot warning
+    // ------------------------------------------------------------------------------ skip logs after the boot warning
 
     #[test]
-    fn bound_skips_log_at_debug_in_workers_and_after_the_boot_warning() {
+    fn bound_skips_warn_once_then_log_at_debug_after_the_boot_warning() {
         let engine = engine();
         let e = unit(&engine, &comp(0));
 
-        // A worker's skipped write: debug only, so a request per process does not warn per request.
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), e / 2);
-        let worker = worker_of(&cfg, &engine, (e / 2, Vec::new(), false));
-        let (_, layer) = capturing(|| load(&worker, &engine, &comp(0)));
-        let loud: Vec<String> = ["WARN", "INFO"].iter().flat_map(|l| messages(&layer, l)).filter(|m| m.contains("compile cache")).collect();
-        assert!(loud.is_empty(), "a worker's skipped write is not a warning or an info line: {loud:?}");
-        assert!(
-            messages(&layer, "DEBUG").iter().any(|m| m.contains("larger than the cap")),
-            "it is a debug line: {:?}",
-            layer.events().into_iter().map(|ev| ev.fields.get("message").cloned().unwrap_or_default()).collect::<Vec<_>>()
-        );
-        assert!(!present(&fpd(&worker), &comp(0)), "nothing was written");
-
-        // The server warns about the same skip, so the cell would notice a worker that stopped being quiet.
+        // The first skip warns.
         let tmp = tempfile::tempdir().unwrap();
         let server_cache = server(&cfg_cap(tmp.path(), e / 2), &engine);
         let (_, layer) = capturing(|| load(&server_cache, &engine, &comp(0)));
-        assert!(messages(&layer, "WARN").iter().any(|m| m.contains("larger than the cap")), "the server's first skip warns");
+        assert!(messages(&layer, "WARN").iter().any(|m| m.contains("larger than the cap")), "the first skip warns");
 
-        // The server, once the boot pass has warned that the runners exceed the cap.
+        // Once the boot pass has warned that the runners exceed the cap.
         let tmp = tempfile::tempdir().unwrap();
         let cache = server(&cfg_cap(tmp.path(), e), &engine);
         cache.pin(&sha_hex(&comp(0)));

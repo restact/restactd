@@ -35,16 +35,12 @@ pub enum Action {
 /// - `Implicit` (default): verbs and object data are independent planes — deploy
 ///   neither requires nor creates the object (today's behavior, the FaaS-style
 ///   model the protocol has always allowed).
-/// - `AutoCreate`: the object is the primary entity that owns its verbs; deploying
-///   a verb on a not-yet-existing object *materializes* an empty, caller-owned
-///   object record.
-/// - `Strict`: same coupling, but deploying a verb on a missing object is *refused*.
-///
-/// In both coupled modes deleting the object cascades to the verbs bound to it.
+/// - `Strict`: the object is the primary entity that owns its verbs; deploying a
+///   verb on a missing object is *refused*, and deleting the object cascades to the
+///   verbs bound to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectBinding {
     Implicit,
-    AutoCreate,
     Strict,
 }
 
@@ -55,7 +51,6 @@ impl ObjectBinding {
     #[cfg(test)]
     pub fn from_env_str(s: Option<&str>) -> Self {
         match s.map(str::trim) {
-            Some("auto-create") => ObjectBinding::AutoCreate,
             Some("strict") => ObjectBinding::Strict,
             _ => ObjectBinding::Implicit,
         }
@@ -64,14 +59,13 @@ impl ObjectBinding {
     pub fn as_str(self) -> &'static str {
         match self {
             ObjectBinding::Implicit => "implicit",
-            ObjectBinding::AutoCreate => "auto-create",
             ObjectBinding::Strict => "strict",
         }
     }
-    /// Coupled modes treat the object as the entity that owns its verbs: the
+    /// The coupled mode treats the object as the entity that owns its verbs: the
     /// deploy-time gate applies and object DELETE cascades to bound verbs.
     pub fn is_coupled(self) -> bool {
-        matches!(self, ObjectBinding::AutoCreate | ObjectBinding::Strict)
+        matches!(self, ObjectBinding::Strict)
     }
 }
 
@@ -103,9 +97,9 @@ pub fn auth_configured(jwt_secret: bool, oidc: bool, trusted_header: bool) -> bo
 /// Resolve `RESTACT_OBJECT_BINDING` (read once at boot, server process only) against
 /// whether authentication is configured (restact#282):
 /// unset/empty -> `strict` when authenticated, else `implicit`; an explicit
-/// `implicit` is honored (the caller warns when authenticated); `auto-create` and
-/// `strict` as given; an unrecognized value -> `strict` when authenticated (a typo is
-/// not an explicit choice), else `implicit`.
+/// `implicit` is honored (the caller warns when authenticated); `strict` as given
+/// ([`removed_binding_value`] refuses the removed `auto-create` first); an unrecognized value
+/// -> `strict` when authenticated (a typo is not an explicit choice), else `implicit`.
 pub fn resolve_object_binding(
     raw: Option<&str>,
     auth_configured: bool,
@@ -114,12 +108,22 @@ pub fn resolve_object_binding(
         None if auth_configured => (ObjectBinding::Strict, BindingReason::UnsetAuthenticated),
         None => (ObjectBinding::Implicit, BindingReason::UnsetAnonymous),
         Some("implicit") => (ObjectBinding::Implicit, BindingReason::Explicit),
-        Some("auto-create") => (ObjectBinding::AutoCreate, BindingReason::Explicit),
         Some("strict") => (ObjectBinding::Strict, BindingReason::Explicit),
         Some(_) if auth_configured => {
             (ObjectBinding::Strict, BindingReason::UnrecognizedAuthenticated)
         }
         Some(_) => (ObjectBinding::Implicit, BindingReason::UnrecognizedAnonymous),
+    }
+}
+
+/// The refusal for `RESTACT_OBJECT_BINDING=auto-create`, a removed mode: mapping it to a fallback
+/// would silently uncouple a host whose operator asked for coupling (ADR-0189).
+pub fn removed_binding_value(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some("auto-create") => Some(
+            "RESTACT_OBJECT_BINDING=auto-create was removed; use strict (create the object, then deploy) or implicit",
+        ),
+        _ => None,
     }
 }
 
@@ -447,17 +451,23 @@ pub fn render_subjects(subs: &[Subject]) -> Vec<String> {
 
 /// Parse a `RESTACT_ADMIN_*` env value into admin-endpoint matchers (ADR-0047/
 /// ADR-0048). Admin endpoints have NO resource context, so `owner`/`prop:` are
-/// meaningless there; fail-closed: any empty, unknown, or unsupported token
+/// meaningless there; fail-closed: any empty, unknown, or unsupported token (an empty
+/// `sub:` id included, as in `parse_reown_matchers`)
 /// disables the feature entirely (`None`, with a `tracing::warn!` event on
 /// stderr, conditional on `RESTACT_LOG`) — an admin
 /// gate is never half-configured.
 pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
     let raw = std::env::var(env_key).ok().filter(|s| !s.is_empty())?;
+    parse_admin_value(env_key, &raw)
+}
+
+/// [`parse_admin_matchers`] over an already-read value; `env_key` only names it in the warning.
+pub(crate) fn parse_admin_value(env_key: &str, raw: &str) -> Option<Vec<Subject>> {
     let tokens: Vec<String> =
         raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let subs = parse_subjects(&tokens);
     let unsupported =
-        subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)));
+        subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)) || matches!(s, Subject::Sub(id) if id.is_empty()));
     if subs.is_empty() || unsupported {
         // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
         // layout constraint) — the runtime bytes are unchanged, since a
@@ -465,7 +475,7 @@ pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
         // time as the equivalent single-line literal.
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF"
+            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/an empty sub: id/unknown); the feature stays OFF"
         );
         None
     } else {
@@ -1105,9 +1115,10 @@ mod tests {
 
     #[test]
     fn object_binding_parse_defaults_to_implicit_and_round_trips() {
-        // The three recognized tokens.
+        // The two recognized tokens.
         assert_eq!(ObjectBinding::from_env_str(Some("implicit")), ObjectBinding::Implicit);
-        assert_eq!(ObjectBinding::from_env_str(Some("auto-create")), ObjectBinding::AutoCreate);
+        // `auto-create` is not a mode: it parses as any other unrecognized value.
+        assert_eq!(ObjectBinding::from_env_str(Some("auto-create")), ObjectBinding::Implicit);
         assert_eq!(ObjectBinding::from_env_str(Some("strict")), ObjectBinding::Strict);
         // Surrounding whitespace is tolerated.
         assert_eq!(ObjectBinding::from_env_str(Some("  strict ")), ObjectBinding::Strict);
@@ -1117,12 +1128,11 @@ mod tests {
         assert_eq!(ObjectBinding::from_env_str(Some("Strict")), ObjectBinding::Implicit);
         assert_eq!(ObjectBinding::from_env_str(Some("garbage")), ObjectBinding::Implicit);
         // Token round-trips for the discovery advert.
-        for m in [ObjectBinding::Implicit, ObjectBinding::AutoCreate, ObjectBinding::Strict] {
+        for m in [ObjectBinding::Implicit, ObjectBinding::Strict] {
             assert_eq!(ObjectBinding::from_env_str(Some(m.as_str())), m);
         }
-        // Only the two coupled modes gate deploy / cascade DELETE.
+        // Only `strict` gates deploy / cascade DELETE.
         assert!(!ObjectBinding::Implicit.is_coupled());
-        assert!(ObjectBinding::AutoCreate.is_coupled());
         assert!(ObjectBinding::Strict.is_coupled());
     }
 
@@ -1203,6 +1213,16 @@ mod tests {
         std::env::remove_var(VAR);
     }
 
+    /// An empty `sub:` id names nobody, so the admin list refuses it as `RESTACT_ADMIN_REOWN`
+    /// does; a named subject and `sub:anonymous` (which is excluded later, at root scope) parse.
+    #[test]
+    fn an_empty_sub_id_in_an_admin_list_keeps_the_feature_off() {
+        assert!(parse_admin_value("X", "sub:").is_none());
+        assert!(parse_admin_value("X", "sub:ops,sub:").is_none());
+        assert!(parse_admin_value("X", "sub:ops").is_some());
+        assert!(parse_admin_value("X", "role:admin,sub:ops").is_some());
+    }
+
     #[test]
     fn auth_predicate_is_any_of_the_three_inputs() {
         assert!(!auth_configured(false, false, false));
@@ -1223,8 +1243,6 @@ mod tests {
         assert_eq!(r(Some(""), true), (Strict, UnsetAuthenticated));
         assert_eq!(r(Some("implicit"), false), (Implicit, Explicit));
         assert_eq!(r(Some(" implicit "), true), (Implicit, Explicit));
-        assert_eq!(r(Some("auto-create"), true), (AutoCreate, Explicit));
-        assert_eq!(r(Some("auto-create"), false), (AutoCreate, Explicit));
         assert_eq!(r(Some("strict"), false), (Strict, Explicit));
         assert_eq!(r(Some("strict"), true), (Strict, Explicit));
         assert_eq!(r(Some("Implicit"), false), (Implicit, UnrecognizedAnonymous));

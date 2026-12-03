@@ -470,11 +470,13 @@ cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
     let hook = format!(
         "function invoke(i){{ var v; try {{ v = String(request.header('x-a')); }} catch (e) {{ v = 'ERR'; }} obj.setAt('{log}', 'seen', v); return 'ok'; }}"
     );
-    let hq = format!("verb={root}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&http=true{q}&wall_ms=30000");
+    // A hook fired by a write inside a verb runs within what is left of that root verb's wall, so the root gets the long limit too.
+    let wq = format!("{q}&wall_ms=30000");
+    let hq = format!("verb={root}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&http=true{wq}");
     let r = send(&st, "POST", &format!("/v1/modules?{hq}"), &tok, "text/javascript", hook.into_bytes(), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the hook: {}", r.text);
     let src = format!("function handle(i){{ obj.setAt('{root}/w1', 'k', 'v'); return {{body: 'self=' + request.header('x-a')}}; }}");
-    let route = http_action(&st, &tok, q, &src).await;
+    let route = http_action(&st, &tok, &wq, &src).await;
     let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
     assert!(o.text.contains("self=alpha"), "[{be}] control: the verb itself reads the value: {}", o.text);
@@ -554,3 +556,29 @@ async fn a_caught_callee_trap_keeps_the_callers_writes() {
         }
     }
 }
+
+// ---- a stack overflow a builtin swallows still ends the call and runs no guest code ---------------------
+
+// The Promise constructor swallows the overflow; the script then writes through a call. The call ends 507
+// `memory-limit` and the write never happened, read back from the store.
+cell!(a_swallowed_stack_overflow_runs_no_write, |st, tok, be| {
+    let root = uniq("so").replace('-', "");
+    let src = format!(
+        "function invoke(i){{ function r(){{ new Promise(r); }} r(); obj.setAt('{root}/fin', 'fin', '1'); return 'resumed'; }}"
+    );
+    let route = deploy(&st, &tok, "action", "&object=allow&exec=public&wall_ms=30000", &src, "so").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::INSUFFICIENT_STORAGE, "[{be}] {}", o.text);
+    assert!(o.text.contains("memory-limit"), "[{be}] {}", o.text);
+    let l = send(&st, "GET", &format!("/v1/{root}/fin"), &tok, "application/json", Vec::new(), &[]).await;
+    assert_eq!(l.status, StatusCode::NOT_FOUND, "[{be}] the write after the swallowed overflow never happened: {}", l.text);
+});
+
+// A source nested deeper than the parser can follow is refused at deploy as `422` `invalid-source`.
+cell!(a_source_nested_deeper_than_the_parser_can_follow_is_422_invalid_source, |st, tok, be| {
+    let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
+    let route = format!("{}:run", uniq("deep").replace('-', ""));
+    let r = send(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript"), &tok, "text/javascript", src.into_bytes(), &[]).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", r.text);
+    assert!(r.text.contains("invalid-source"), "[{be}] {}", r.text);
+});

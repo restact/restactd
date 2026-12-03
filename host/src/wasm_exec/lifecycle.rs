@@ -17,13 +17,16 @@ use super::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTI
 
 /// Who is building the executor. Only the `Server` process, once at boot before it serves,
 /// checks the stored deployment key layout and refuses to boot on a non-canonical row; a
-/// `Worker` (process-isolation re-exec, `build_worker_executor`) reads the store the
-/// server already checked. Passed explicitly, never read from the environment, so the two
-/// paths cannot diverge by a global.
+/// `Worker` (the tests', `audit`'s and the LLM path's executor) and an `IsolationWorker` (the
+/// process-isolation re-exec, `worker.rs`) read the store the server already checked. Passed
+/// explicitly, never read from the environment, so the two paths cannot diverge by a global.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreRole {
     Server,
     Worker,
+    /// The process-isolation re-exec's role (`worker.rs` alone): its restore reads no code, and the call
+    /// checks the code it runs (restactd#1816).
+    IsolationWorker,
 }
 
 /// The unit tests' shared ADR-0119 disk cache, resolved once per test process under the checkout's
@@ -181,6 +184,7 @@ impl WasmtimeExecutor {
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
+        let engine_init = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("engine_init"));
         let mut config = engine_config();
         // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
         // never configured, so no per-user wasmtime configuration file can feed this engine
@@ -249,6 +253,7 @@ impl WasmtimeExecutor {
         // reused for every per-component InstancePre.
         let linker = Arc::new(build_linker(&engine)?);
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
+        drop(engine_init);
         let ctx = ExecCtx {
             engine,
             wasi_limits,
@@ -259,8 +264,9 @@ impl WasmtimeExecutor {
             compile_negative: Arc::new(Mutex::new(crate::compile_cache::sched::NegativeCache::new())),
             census: Default::default(),
             lazy_negative: Arc::new(Mutex::new(crate::compile_cache::sched::LazyNegativeCache::new())),
-            lazy_markers: None,
             lazy_flights: Arc::new(crate::compile_cache::lazy::Flights::default()),
+            artifact: None,
+            artifact_only: false,
             compile_parallel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             seams: Arc::new(crate::compile_cache::TestSeams::default()),
@@ -285,6 +291,7 @@ impl WasmtimeExecutor {
             script_runners: Arc::new(Mutex::new(HashMap::new())),
             withdrawn_runtimes: Arc::new(Mutex::new(HashSet::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
+            code_checks: (role == StoreRole::IsolationWorker).then(|| Arc::new(Mutex::new(BlobMemo::new()))),
             quotas,
             // ADR-0100 D6: `RESTACT_GUEST_LOG_CEILING_PER_SEC` /
             // `_RATE_PER_SEC` / `_BURST` / `_MAX_BYTES`, read fresh per
@@ -366,9 +373,32 @@ impl WasmtimeExecutor {
             // `serve()`'s boot interlock has produced it.
             egress: None,
         };
-        let exec = Self { ctx, store };
+        let exec = Self { ctx, store, restore_fault: std::sync::atomic::AtomicBool::new(false) };
+        let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("registry_restore"));
         exec.load_from_store(role)?;
+        drop(restore);
+        BLOB_READ.emit_worker("registry_blob_read");
         Ok(exec)
+    }
+
+    /// Writes the worker's invoke-time code-check reads as one phase line (#1816: an isolation worker reads a
+    /// record's code when it runs, not at restore).
+    pub(crate) fn emit_code_check_reads() {
+        BLOB_READ.emit_worker("code_check_read");
+    }
+
+    /// The refusal every request gets while the registry may not describe the store: a worker whose restore could
+    /// not list the deployments (the client's retry starts a fresh worker), or a node whose failed reset could not
+    /// list what was left (its next reconcile lifts it).
+    pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
+        self.restore_fault
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| code_fault_error(CodeFault::ReadError))
+    }
+
+    /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
+    pub(crate) fn refuse_unknown_registry(&self) -> std::result::Result<(), InvokeError> {
+        self.restore_refusal().map_or(Ok(()), Err)
     }
 
     /// The two resolved values a worker cannot derive: the connector prefix the creating-write rule checks
@@ -389,21 +419,36 @@ impl WasmtimeExecutor {
     /// through [`index_one`](Self::index_one) (blob → index → source-runtime register), the
     /// same per-record path the cross-node reload uses (review M-B).
     fn load_from_store(&self, role: StoreRole) -> Result<()> {
+        let mut list = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("registry_list"));
         let recs = match self.store.deployments() {
             Ok(r) => r,
+            // An empty registry would apply no declaration, so no role serves from it (ADR-0016). A server
+            // refuses to boot; a worker must still reply, so it records the fault and refuses each request.
+            Err(e) if role == StoreRole::Server => {
+                anyhow::bail!("refusing to boot: could not read the deployments from the store: {e}")
+            }
             Err(e) => {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: could not read deployments from store: {e}"
                 );
+                self.restore_fault.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Ok(());
             }
         };
+        if let Some(l) = list.as_mut() {
+            l.note(format_args!("records={}", recs.len()));
+        }
+        drop(list);
         if role == StoreRole::Server {
             Self::check_route_layout(&recs)?;
         }
         let mut blobs = BlobMemo::new();
-        let loaded = recs.iter().filter(|rec| self.index_one(rec, &mut blobs)).count();
+        let loaded = recs.iter().filter(|rec| self.index_one(rec, &mut blobs, true)).count();
+        // What the restore did read is not read again by the first call that runs it.
+        if let Some(checks) = &self.ctx.code_checks {
+            checks.lock_safe().0.extend(blobs.0);
+        }
         if loaded > 0 {
             // A `tracing` event on stderr (conditional on `RESTACT_LOG`), never
             // stdout: a `--worker` process writes only its response to stdout.
@@ -413,6 +458,28 @@ impl WasmtimeExecutor {
             );
         }
         Ok(())
+    }
+
+    /// Rebuild the registry from whatever a failed wipe left in the store, fencing records whose code is gone. When
+    /// the list cannot be read either, nothing is known about what the store holds, so the node refuses requests
+    /// ([`restore_refusal`](Self::restore_refusal)) until a reconcile reads it. The caller holds the reconcile guard and
+    /// passes its floor, so a deploy that lands during the read is not overwritten by an older record.
+    pub(crate) fn reindex_after_failed_wipe(&self, floor: u64) {
+        match self.store.deployments() {
+            Ok(recs) => {
+                let mut blobs = BlobMemo::new();
+                for rec in &recs {
+                    self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs, true));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "warning: could not read deployments after a failed store wipe: {e}"
+                );
+                self.restore_fault.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 
     /// The server's boot check on the stored key layout: every deployment row must already
@@ -505,7 +572,11 @@ impl WasmtimeExecutor {
         match self.store.deployment(&crate::registry::canonical_route(route))? {
             Some(rec) => {
                 let mut blobs = BlobMemo::new();
-                if !self.index_one(&rec, &mut blobs) {
+                // A fenced entry for this very record already carries its owner, policy and declarations, so a
+                // management write decides against it: the owner's redeploy or delete heals it, anyone else is
+                // refused (ADR-0016). Any other unloadable record fails the write closed.
+                let (object_path, verb) = split_route(&rec.route);
+                if !self.index_one(&rec, &mut blobs, false) && !self.ctx.registry.is_fenced_at(object_path, verb, &rec.sha256) {
                     return Err(Self::unloadable(&rec, &blobs));
                 }
             }
@@ -575,7 +646,7 @@ impl WasmtimeExecutor {
     /// that fails to index is [`UnloadableRecord`], permanent until an operator repairs it.
     fn unloadable(rec: &DeploymentRecord, blobs: &BlobMemo) -> std::io::Error {
         match blobs.0.get(&rec.sha256) {
-            Some(Err(e)) => std::io::Error::other(format!("blob read failed: {e}")),
+            Some(Err(e)) if !e.permanent => std::io::Error::other(format!("blob read failed: {}", e.text)),
             _ => std::io::Error::other(UnloadableRecord("the stored deployment could not be loaded on this node".to_string())),
         }
     }
@@ -583,7 +654,7 @@ impl WasmtimeExecutor {
     /// Test seam: index `rec` the way a reconcile that took `floor` would (a stale snapshot).
     #[cfg(test)]
     pub(crate) fn reconcile_insert_at_floor(&self, rec: &DeploymentRecord, floor: u64) -> bool {
-        self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut BlobMemo::new()))
+        self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut BlobMemo::new(), false))
     }
 
     /// Read, index and verify ONE route under an already-held reconcile guard and its `floor`.
@@ -594,7 +665,7 @@ impl WasmtimeExecutor {
         match rec {
             Some(rec) => {
                 let mut blobs = BlobMemo::new();
-                let indexed = self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut blobs));
+                let indexed = self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut blobs, false));
                 // A present record this node could not turn into a registry entry (blob read
                 // error, blob absent, unloadable or retired component) must not read as "no such
                 // route" or keep a stale entry: the caller would create-over it or let another
@@ -667,8 +738,10 @@ impl WasmtimeExecutor {
         }
         let mut blobs = BlobMemo::new();
         for rec in &recs {
-            self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs));
+            self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs, true));
         }
+        // Every stored record is indexed again, so this also answers a refusal raised by an unreadable list.
+        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Record, for a component verb, a stored import naming an interface the host no longer
@@ -686,8 +759,10 @@ impl WasmtimeExecutor {
     /// (for a source-language verb) ensure its interpreter runtime is registered. The
     /// per-record core shared by startup ([`load_from_store`](Self::load_from_store)) AND
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
-    /// verb was indexed (for the startup count).
-    fn index_one(&self, rec: &DeploymentRecord, blobs: &mut BlobMemo) -> bool {
+    /// verb was indexed (for the startup count). With `fence`, a record whose code cannot be read is kept as a
+    /// fenced entry ([`fence`](Self::fence)); the single-route refreshes pass `false` and report the error
+    /// instead, leaving the route for the next reconcile.
+    fn index_one(&self, rec: &DeploymentRecord, blobs: &mut BlobMemo, fence: bool) -> bool {
         // A script verb runs on its record's runner, so that runner's entry is pinned even when the
         // runner is withdrawn or another build is registered now (ADR-0172 D5).
         if rec.source_sha256.is_some() {
@@ -711,7 +786,10 @@ impl WasmtimeExecutor {
             );
         }
         let same_code = self.ctx.registry.uploaded_sha(object_path, verb).as_deref() == Some(rec.sha256.as_str());
-        let indexed = if same_code {
+        // An isolation worker whose record states the kind indexes it unread; the call that runs the code
+        // reads it (restactd#1816). A record without the kind is read as on every other node.
+        let kind_known = self.ctx.code_checks.is_some() && (rec.component || rec.source_sha256.is_some());
+        let indexed = if same_code || kind_known {
             let ok = self.index_record_checked(rec, true).is_ok();
             if ok {
                 self.note_if_unlinkable(rec);
@@ -742,6 +820,9 @@ impl WasmtimeExecutor {
                             "warning: blob {} missing for '{}'", rec.sha256, route_esc
                         );
                     }
+                    if fence {
+                        self.fence(rec, CodeFault::Missing);
+                    }
                     false
                 }
                 Err(e) => {
@@ -750,6 +831,9 @@ impl WasmtimeExecutor {
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
                             "warning: blob read failed for '{}': {e}", route_esc
                         );
+                    }
+                    if fence {
+                        self.fence(rec, e.code_fault());
                     }
                     false
                 }
@@ -775,6 +859,15 @@ impl WasmtimeExecutor {
                 });
         }
         indexed
+    }
+
+    /// A record whose code cannot be read keeps its place in the registry, so its property declarations,
+    /// policy, rank and paused flag still apply and it still shadows what it shadowed; invoking it answers
+    /// 503 (ADR-0016). It replaces any held entry, so the record's current declarations apply and superseded
+    /// code stops running; an entry already running this record's code never reaches here (`index_one` skips the
+    /// blob read for it).
+    fn fence(&self, rec: &DeploymentRecord, fault: CodeFault) {
+        self.insert_record(rec, Some(fault));
     }
 
     /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). Imports come from
@@ -804,6 +897,12 @@ impl WasmtimeExecutor {
                 "uses the retired core-module execution path; re-deploy as wasm or text/javascript".into(),
             ));
         }
+        self.insert_record(rec, None);
+        Ok(())
+    }
+
+    /// Insert `rec` as a registry entry: runnable, or fenced when `code_fault` is set.
+    fn insert_record(&self, rec: &DeploymentRecord, code_fault: Option<CodeFault>) {
         // The persisted manifest is authoritative: an empty list means the verb imports
         // nothing, so indexing never compiles.
         let imports = rec.imports.clone();
@@ -874,11 +973,12 @@ impl WasmtimeExecutor {
                 invoker_grant: rec.invoker_grant,
                 elevated: rec.delegation.stamp.clone(),
                 paused: rec.paused,
+                owner_authored: rec.owner_authored(),
+                code_fault,
                 native: None,
             },
         );
         self.ctx.drop_unreferenced(gone);
-        Ok(())
     }
 
     /// Compile component bytes without the charge ceiling, for tests and probes that measure what the ceiling
@@ -924,27 +1024,9 @@ impl WasmtimeExecutor {
         self.ctx.compile_parallel.clone()
     }
 
-    /// The cache root and key to hand a process-isolation worker over its stdin (ADR-0119 D3).
-    pub(crate) fn compile_cache_for_worker(&self) -> Option<(String, zeroize::Zeroizing<String>)> {
-        self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
-    }
-
     /// The compile-cache root, when the disk cache is on.
     pub(crate) fn compile_cache_root(&self) -> Option<std::path::PathBuf> {
         self.ctx.compile_cache.as_ref().map(|c| c.config().root().to_path_buf())
-    }
-
-    /// What a worker enforces with the parent: the cap, the pinned runners and whether the parent's
-    /// lock probe failed (ADR-0172 D5).
-    pub(crate) fn compile_cache_bound_for_worker(&self) -> Option<(u64, Vec<String>, bool)> {
-        self.ctx.compile_cache.as_ref().map(|c| (c.config().max_bytes(), c.pins(), c.read_only()))
-    }
-
-    /// A worker's wire deadline, so its bound waits stop before the parent's kill (ADR-0172 D2).
-    pub(crate) fn set_compile_cache_deadline(&self, unix_ms: u64) {
-        if let Some(c) = &self.ctx.compile_cache {
-            c.set_deadline(unix_ms);
-        }
     }
 
     /// Turn eviction off and probe the bound lock, until the boot pass (ADR-0172 D5). The server takes
@@ -981,6 +1063,19 @@ impl WasmtimeExecutor {
         &self,
         bytes: &[u8],
     ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
+        self.compile_runner_code(bytes).map_err(|e| e.error)
+    }
+
+    /// [`compile_code`](Self::compile_code) for a trusted runner: the failure also carries the compile limit that
+    /// ended the compile, so the boot line can name it.
+    pub(crate) fn compile_runner_code(
+        &self,
+        bytes: &[u8],
+    ) -> std::result::Result<(Component, Vec<String>, u64), RunnerRegisterError> {
+        // A worker, with or without its artifact channel, never compiles (ADR-0180 D5).
+        if self.ctx.artifact.is_some() || self.ctx.artifact_only {
+            return Err(DeployError::Internal("a worker does not compile".into()).into());
+        }
         let (component, census) = match &self.ctx.compile_mode {
             crate::compile_child::CompileMode::InProcess => {
                 // Compile memory grows with function count, so refuse before compiling (ADR-0082).
@@ -1001,7 +1096,8 @@ impl WasmtimeExecutor {
                 crate::compile_cache::load_component_under(&self.ctx.census, &mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
                     .map_err(|f| {
                         crate::compile_cache::log_charge_refusal("deploy", self.ctx.census.ceiling, || crate::store::sha256_hex(bytes), &f);
-                        deploy_error_of(f)
+                        let limit = f.limit;
+                        RunnerRegisterError { limit, error: deploy_error_of(f) }
                     })?
             }
         };
@@ -1059,12 +1155,41 @@ pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
 /// once per load (startup, `reload_all`, a single-route reload) and its component verdict
 /// computed once, so every route sharing a blob gets the same result and a load's cost
 /// follows the number of distinct blobs rather than the number of verbs. Only the verdict
-/// is kept, not the bytes. It lives for one load only, so a replaced blob is never served
-/// stale.
-struct BlobMemo(std::collections::HashMap<String, BlobRead>);
+/// is kept, not the bytes. A load's memo lives for that load only, so a replaced blob is never served
+/// stale. An isolation worker also keeps one for its life (`ExecCtx::code_checks`); that is safe because
+/// a worker serves a single request.
+pub(super) struct BlobMemo(std::collections::HashMap<String, BlobVerdict>);
 
-/// A blob read's outcome: whether it is a component, absent, or the read error text.
-type BlobRead = std::result::Result<Option<bool>, String>;
+/// The worker's component-blob reads, reported as two phase lines: those while it restores the registry, then those
+/// its invoke-time code checks make.
+static BLOB_READ: crate::phase_timing::Accum = crate::phase_timing::Accum::new();
+
+/// A blob read's outcome: whether it is a component, absent, or why the read failed.
+pub(super) type BlobVerdict = std::result::Result<Option<bool>, BlobFault>;
+
+/// A failed blob read. A permanent one (bytes that fail verification, or sit over the size ceiling) is repeated by
+/// every retry, so it is answered like an absent blob rather than as a transient fault.
+#[derive(Clone)]
+pub(super) struct BlobFault {
+    text: String,
+    permanent: bool,
+}
+
+impl std::fmt::Display for BlobFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl BlobFault {
+    pub(super) fn code_fault(&self) -> CodeFault {
+        if self.permanent {
+            CodeFault::Missing
+        } else {
+            CodeFault::ReadError
+        }
+    }
+}
 
 impl BlobMemo {
     fn new() -> Self {
@@ -1072,17 +1197,36 @@ impl BlobMemo {
     }
 
     /// Whether the blob is a component; `Ok(None)` when absent.
-    fn get(&mut self, store: &dyn crate::store::Store, sha: &str) -> BlobRead {
-        if let Some(hit) = self.0.get(sha) {
-            return hit.clone();
+    pub(super) fn get(&mut self, store: &dyn crate::store::Store, sha: &str) -> BlobVerdict {
+        if let Some(hit) = self.cached(sha) {
+            return hit;
         }
-        let fresh = match store.get_blob(sha) {
+        let fresh = Self::read(store, sha);
+        self.remember(sha, fresh.clone());
+        fresh
+    }
+
+    /// The verdict already held for `sha`, if any.
+    pub(super) fn cached(&self, sha: &str) -> Option<BlobVerdict> {
+        self.0.get(sha).cloned()
+    }
+
+    /// One read of `sha` from `store`, kept apart from the memo so a caller can read without holding its lock.
+    /// Timed for the worker's phase lines: a restore read counts toward `registry_blob_read`, an invoke-time code
+    /// check toward `code_check_read`.
+    pub(super) fn read(store: &dyn crate::store::Store, sha: &str) -> BlobVerdict {
+        let started = crate::phase_timing::stamp();
+        let read = crate::store::read_blob(store, sha, crate::store::BlobClass::Component);
+        BLOB_READ.add(started, read.as_ref().ok().and_then(|b| b.as_ref()).map_or(0, |b| b.len() as u64));
+        match read {
             Ok(Some(b)) => Ok(Some(looks_like_component(&b))),
             Ok(None) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        };
-        self.0.insert(sha.to_string(), fresh.clone());
-        fresh
+            Err(e) => Err(BlobFault { permanent: crate::store::is_blob_integrity_fault(&e), text: e.to_string() }),
+        }
+    }
+
+    pub(super) fn remember(&mut self, sha: &str, verdict: BlobVerdict) {
+        self.0.insert(sha.to_string(), verdict);
     }
 }
 

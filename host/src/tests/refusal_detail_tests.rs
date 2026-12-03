@@ -235,7 +235,7 @@ async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
     }
     if c.name == "property-acl" {
         // One declaration per object: every verb on it resolves the same property.
-        let r = w.req("PUT", &format!("/v1/{bound}:js/props"), Some(&fx.at), Some(json!([{"name": "locked", "acl": {"read": ["public"], "write": ["owner"]}}]))).await;
+        let r = w.req("PUT", &format!("/v1/{bound}:js/props"), Some(&fx.at), Some(json!({"dataProperties": [{"name": "locked", "acl": {"read": ["public"], "write": ["owner"]}}]}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "declare props: {}", r.text);
     }
     fx

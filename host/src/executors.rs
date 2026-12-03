@@ -33,7 +33,7 @@ impl ReownVerbOutcome {
     }
 }
 
-use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, VerbKind};
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind};
 
 /// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
 pub const DAMAGED_VALUE: &str = "the stored value is damaged";
@@ -163,39 +163,10 @@ pub(crate) trait Executor: Send + Sync {
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
 
-    /// Create bare object `object_path` for `principal` while the CALLER holds that
-    /// object's write lock (so [`Self::object_put`], which takes it, cannot be used).
-    /// Same write gates as `object_put`; no lifecycle hook fires. Returns whether the
-    /// object was newly created.
-    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError>;
-
-    /// [`Self::object_create_held`] for a request whose operator-exemption status the edge
-    /// decided (the ancestor-creation guard). The default ignores the origin, so an
-    /// implementation that does not forward it is never more permissive.
-    fn object_create_held_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_create_held(object_path, principal)
-    }
-
-    /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
-    /// the object's lock is released.
-    fn object_fire_created(&self, object_path: &str, principal: &Principal);
-    /// Record the creation's bus event inside the caller's critical section (ADR-0156).
-    fn object_publish_created(&self, object_path: &str, principal: &Principal);
-
-    /// Remove an object [`Self::object_create_held`] just created, because the work it
-    /// was created for failed. The caller still holds the object's lock.
-    fn object_discard_created(&self, object_path: &str);
-
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8])
-        -> Result<String, DeployError>;
+        -> Result<String, RunnerRegisterError>;
 
     /// Withdraw a source media type's interpreter tier from new deploys and discovery
     /// (a runner pin the file did not match). Verbs already deployed keep their runner.
@@ -227,6 +198,13 @@ pub(crate) trait Executor: Send + Sync {
         input: Vec<u8>,
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError>;
+
+    /// The refusal every request gets while this executor cannot say what the store holds, so it serves nothing
+    /// (ADR-0016): an isolation worker whose restore could not list the deployments, or a node whose failed reset
+    /// could not list what the wipe left.
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        None
+    }
 
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
@@ -542,6 +520,16 @@ pub(crate) trait Executor: Send + Sync {
     /// from its own read (`Err`, `Unavailable`) instead of answering `false`. For a caller that
     /// must tell "cannot read" from "could not check" (the deploy gate, restact#1082).
     fn object_directly_readable_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError>;
+
+    /// Could `principal` write the existing object `object_path` as the data plane would (its
+    /// effective `$policy.write`, never a path-confined credential)? `Err` is a store fault or a
+    /// governance walk that failed closed, never a denial. A pure stored-state check, answered
+    /// in-process by `ProcessExecutor`. The coupled-binding deploy gate asks it of an object's owner.
+    fn object_write_allowed_checked(
         &self,
         object_path: &str,
         principal: &Principal,

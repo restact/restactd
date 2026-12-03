@@ -294,6 +294,8 @@ pub struct Catalog {
     /// Every listed verb's discovery entry, `(host, route text)`: what a call needs to decide
     /// whose error an answer is and what its redirect means.
     verbs: Vec<(usize, String, restact::discovery::VerbDescriptor)>,
+    /// Whose each listed route is, for the foreign-action gate (ADR-0190).
+    pub foreign: crate::mcp::foreign::ForeignIndex,
 }
 
 impl Catalog {
@@ -331,6 +333,42 @@ impl Catalog {
     /// route" from "entries that disagree on kind" (restact#630).
     pub fn resolve_route_kind(&self, host: usize, route: &str) -> restact::route::RouteKind {
         restact::route::resolve_route_kind(self.by_name.values(), host, route)
+    }
+
+    /// Layer one of the foreign-action gate: under `refuse`, or `read-only` on a host without
+    /// `invocation-write-scope`, a foreign stateful action leaves the list; under `read-only` on
+    /// a host with it the description opens with a bridge note. `by_name` is untouched so a
+    /// stale client's call reaches the call-time check. `bearer_on(host)` is whether a call to
+    /// that host carries a bearer; an anonymous caller borrows no authority and sees no change.
+    pub fn apply_foreign_listing(
+        &mut self,
+        mode: crate::mcp::foreign::ForeignActions,
+        bearer_on: impl Fn(usize) -> bool,
+    ) {
+        use crate::mcp::foreign::{ForeignActions, Verdict, LISTING_NOTE};
+        if mode == ForeignActions::Allow {
+            return;
+        }
+        let mut hide: Vec<String> = Vec::new();
+        let mut mark: Vec<String> = Vec::new();
+        for (name, entry) in &self.by_name {
+            if entry.kind != VerbKind::Action || !bearer_on(entry.host) {
+                continue;
+            }
+            if !matches!(self.foreign.verdict(entry.host, &entry.route, None), Verdict::Foreign { .. }) {
+                continue;
+            }
+            if mode == ForeignActions::ReadOnly && self.foreign.has_scope(entry.host) {
+                mark.push(name.clone());
+            } else {
+                hide.push(name.clone());
+            }
+        }
+        self.tools.retain(|t| !hide.iter().any(|n| t.name == n.as_str()));
+        for tool in self.tools.iter_mut().filter(|t| mark.iter().any(|n| t.name == n.as_str())) {
+            let rest = tool.description.as_deref().unwrap_or("");
+            tool.description = Some(format!("{LISTING_NOTE}\n\n{rest}").into());
+        }
     }
 }
 
@@ -733,7 +771,8 @@ pub fn build_catalog_with_gates(
         &host_names,
     ));
 
-    Catalog { tools, by_name, verbs }
+    let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
+    Catalog { tools, by_name, verbs, foreign }
 }
 
 /// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
@@ -766,8 +805,12 @@ pub fn check_list_options(
 
 /// The tool error for a request option the host does not advertise the feature for.
 pub(crate) fn option_refusal(message: &str) -> CallToolResult {
+    option_refusal_titled("feature not advertised", message)
+}
+
+pub(crate) fn option_refusal_titled(title: &str, message: &str) -> CallToolResult {
     let mut result = CallToolResult::structured_error(json!({
-        "title": "feature not advertised",
+        "title": title,
         "detail": message,
     }));
     result.content = vec![ContentBlock::text(message.to_string())];
@@ -5266,8 +5309,8 @@ mod tests {
         }
     }
 
-    /// The host's props body is an ARRAY of declarations (`parse_props_body`); a schema
-    /// that says `object` makes the tool unusable.
+    /// The tool's `dataProperties` argument is the ARRAY of declarations (the bridge wraps it into
+    /// the host's `{"dataProperties": [...]}` body); a schema that says `object` makes the tool unusable.
     #[test]
     fn set_verb_props_schema_declares_an_array() {
         let (keys, required, props) = schema_of("set_verb_props");

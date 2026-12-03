@@ -239,6 +239,10 @@ grant alone, before policy or existence is consulted, so it is no existence orac
 sees the same error a policy denial gives it, with no new WIT error case. The code lets an agent tell "the
 grant forbids this; ask the user" from "the user may not do this".
 
+*Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D3): at the `/mcp` facet a tool call names no method, so the refusal of an action
+under a read-only grant is decided once the route resolves, and still before policy. A route that resolves to no
+verb answers `404` first, as it does for every facet caller.*
+
 **A guest-returned `delegation-bound` is honoured only on host-recorded propagation.** The host honours a
 reserved code a guest returns on the premise that the guest faithfully propagates a sub-invocation's host
 failure. For this code the premise is checkable: a verb could throw the code itself and a client keying on it
@@ -376,10 +380,12 @@ agent harness's to keep.
 **Refused surfaces in v1** (the bounds cannot be shown to hold there):
 - **SSE subscriptions**: a stream outlives revocation and its read gate runs once at subscribe.
 - **The remote MCP facet** ([ADR-0093](0093-remote-mcp-facet.md)): refused for sub-tokens already; the
-  restact-mcp bridge over HTTP is the alternative.
+  restact-mcp bridge over HTTP is the alternative. *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)): this entry applies only where
+  `mcp-delegated-tokens` is not advertised. Where it is, the facet admits a delegated token and every tool has the
+  outcome of the equivalent HTTP request made with it.*
 - **Embedder custom routes**: the host cannot know what they touch.
 - **Every administrative route** (`/admin/reset`, `/admin/checkpoint`, `/admin/reown`): host administration is
-  not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject matches `RESTACT_ADMIN_RESET`, at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
+  not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject is a root-scope operator (a `sub:` entry of `RESTACT_ADMIN_RESET`; amended 2026-11-24, restact#197, [ADR-0031](0031-object-policy-inheritance-accessors.md)), at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
 
 **Native verbs are not refused.** They are embedder code invoked through the ordinary verb path, so the edge's
 read-only rule refuses their actions. They gain `actor()` like any verb (D11). Under delegation
@@ -801,7 +807,7 @@ enforcement site is attacked by mutation (a check that is deleted must fail a ca
 - Grants created by anyone other than their subject, such as an administrator.
 - Actor-side listing or relinquishing of grants (see D7's constraint on relinquishing).
 - Narrowing per exchange.
-- A grant-bound SSE stream, and delegated use of the MCP facet or embedder routes.
+- A grant-bound SSE stream, and delegated use of embedder routes. (Delegated use of the MCP facet is decided by [ADR-0188](0188-mcp-facet-admits-delegated-tokens.md).)
 - Per-subject operator revocation, and a grant epoch across a restore.
 - A host refusal of direct delegated writes to chosen objects (no standard marker exists).
 - Recording verb `policy` and property writes in history (`boundVia` and telemetry carry them).

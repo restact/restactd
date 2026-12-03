@@ -60,7 +60,7 @@ const regions = {
     const l = [
       `- Peaks agree to the 64 KiB page across runs${f.peak_disagreements_between_runs ? `, bar ${f.peak_disagreements_between_runs} Node point${f.peak_disagreements_between_runs > 1 ? 's' : ''} (\`agreement\`)` : ''}.`,
       `- On workerd the peak equals the native figure at ${R.workerd.validate_vs_native_pages.equal} of ${R.workerd.validate_vs_native_pages.compared - R.workerd.validate_vs_native_pages.unmatched} points both ran (\`workerd.validate_vs_native_pages\`).`,
-      `- On Node it runs from ${mibN(-f.node_vs_native_peak_mib.lowest.mib)} lower (${f.node_vs_native_peak_mib.lowest.name}) to ${mibN(f.node_vs_native_peak_mib.highest.mib)} higher (${f.node_vs_native_peak_mib.highest.name}: ${mibN(f.node_vs_native_peak_mib.highest.node_mib)} against ${mibN(f.node_vs_native_peak_mib.highest.native_mib)}) than native; the cause is not established.`,
+      `- On Node it runs from ${f.node_vs_native_peak_mib.lowest.mib < 0 ? `${mibN(-f.node_vs_native_peak_mib.lowest.mib)} lower (${f.node_vs_native_peak_mib.lowest.name})` : 'level with native'} to ${mibN(f.node_vs_native_peak_mib.highest.mib)} higher (${f.node_vs_native_peak_mib.highest.name}: ${mibN(f.node_vs_native_peak_mib.highest.node_mib)} against ${mibN(f.node_vs_native_peak_mib.highest.native_mib)}) than native; the cause is not established.`,
     ];
     for (const x of u) l.push(`- Unresolved after the third run: \`${x.point}\`, \`${x.path}\` (${ms(x.run1)}, ${ms(x.run2)}, ${ms(x.run3)}).`);
     return l.join('\n');
@@ -126,6 +126,24 @@ const regions = {
       ['Linear-memory peak', mibN(n.peak_mib), mibN(nd.linear_mib), mibN(wd.linear_mib)],
       ['Time', val(d.native), val(d.node), val(d.workerd)],
       ['Completes, echoes 12 MiB', n.ok ? 'yes' : 'no', nd.ok ? 'yes' : 'no', wd.ok ? 'yes' : 'no']]);
+  },
+  bulk() {
+    const b = R.bulk_ops ?? {};
+    const label = { fill_512mib: 'memory.fill, 512 MiB', copy_512mib: 'memory.copy, 512 MiB less 64 KiB, overlapping', grow_to_512mib: 'memory.grow, 1 page to 512 MiB in one operation', instantiate_512mib: 'instantiating a 512 MiB memory' };
+    return table(['Operation', 'Native', 'Node', 'workerd'], ['l', 'r', 'r', 'r'], Object.entries(label).map(([item, l]) => [l, ...['native', 'node', 'workerd'].map((leg) => val(b[leg]?.[item]?.ms))]));
+  },
+  bulkfuel() {
+    const b = R.bulk_ops ?? {};
+    const label = { fill_512mib: 'memory.fill', copy_512mib: 'memory.copy', grow_to_512mib: 'memory.grow', instantiate_512mib: 'instantiation' };
+    // The legs that read fuel must agree: the same pair charges the same.
+    const charged = Object.entries(label).map(([item, l]) => {
+      const seen = [...new Set(['native', 'node'].map((leg) => b[leg]?.[item]?.fuel_charged).filter((f) => f != null))];
+      if (seen.length > 1) throw new Error(`bulk_ops ${item}: native and Node charged different fuel (${seen.join(', ')})`);
+      return [l, seen[0]];
+    }).filter(([, f]) => f != null);
+    if (!charged.length) return '';
+    const base = charged.find(([l]) => l === 'instantiation')?.[1];
+    return `Fuel charged to each whole frame, after it ran (\`bulk_ops.<leg>.<item>.fuel_charged\`, the same on native and Node; workerd reports none): ${charged.filter(([l]) => l !== 'instantiation').map(([l, f]) => `${l} ${n0(f)}`).join(', ')}.${base != null ? ` Every frame includes the fixture's own ${n0(base)} fuel, which the instantiation frame shows alone: instantiating a memory is charged nothing.` : ''}`;
   },
   budget() {
     const rows = R.budget_pairs.validate_accepted_points.map((b) => {

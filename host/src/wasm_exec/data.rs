@@ -206,6 +206,15 @@ impl WasmtimeExecutor {
         self.ctx.object_directly_readable_checked(path, principal)
     }
 
+    /// See [`ExecCtx::object_write_allowed_checked`].
+    pub(crate) fn object_write_allowed_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.ctx.object_write_allowed_checked(path, principal)
+    }
+
     /// The `readers:<path>` resolver entry (ADR-0108 D7); see `ExecCtx::readers_can_read`.
     pub fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
         self.ctx.readers_can_read(path, principal)
@@ -277,63 +286,6 @@ impl WasmtimeExecutor {
         // both callers with one site instead of two.
         self.ctx
             .write_object_props_as(object_path, principal, incoming, &removals, false, pre.map(WritePrecondition::Http), origin, 0)
-    }
-
-    /// Create bare object `object_path` for `principal` while the CALLER holds the
-    /// object's write lock (the lock is not reentrant, so [`Self::object_put`] cannot
-    /// be used there). The same write core as `object_put`, with the gates, ownership
-    /// and provenance it applies; no lifecycle hook fires. Returns whether the object
-    /// was newly created. The caller fires [`Self::object_fire_created`] after it
-    /// releases the lock, and may undo a creation with [`Self::object_discard_created`].
-    pub fn object_create_held(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.object_create_held_origin(object_path, principal, CreateOrigin::REQUEST)
-    }
-
-    /// [`Self::object_create_held`] with the request's operator-exemption status.
-    pub fn object_create_held_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        origin: CreateOrigin,
-    ) -> std::result::Result<bool, InvokeError> {
-        refuse_over_cap(object_path)?;
-        if !is_addressable_object_path(object_path) {
-            return Err(InvokeError::Forbidden(
-                "object path is empty or uses the reserved '@' namespace".into(),
-            ));
-        }
-        let actor = crate::delegation::request_actor();
-        self.ctx
-            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0, false)
-            .map(|(created, _)| created)
-    }
-
-    /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
-    /// once the object's lock is released.
-    pub fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        fire_write_hook(&self.ctx, object_path, true, principal);
-    }
-
-    /// The bus event of a creation made by [`Self::object_create_held`], recorded by the caller inside its
-    /// critical section once the work the object was created for committed (ADR-0156): a failed deploy
-    /// discards the object without an `onDelete`, so a publish at creation would leave a phantom `onCreate`.
-    pub fn object_publish_created(&self, object_path: &str, principal: &Principal) {
-        publish_write_event(&self.ctx, object_path, true, principal.subject.as_deref());
-    }
-
-    /// Remove an object that [`Self::object_create_held`] just created, when the work
-    /// it was created for failed. The caller still holds the object's lock.
-    pub fn object_discard_created(&self, object_path: &str) {
-        if let Err(e) = self.ctx.store.delete_attrs(object_path) {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "could not remove the object created for a failed deploy: {e}"
-            );
-        }
     }
 
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
@@ -603,8 +555,7 @@ impl WasmtimeExecutor {
     /// object, under a coupled object-binding mode, takes the same object lock
     /// (`management.rs`, before its verb key), so a deploy and this delete serialize: the
     /// definition is either listed here, or the deploy sees the object gone and is
-    /// refused (strict) or creates the object afresh in the same critical section
-    /// (auto-create). Under `implicit` binding a deploy takes no object lock, since it
+    /// refused (strict). Under `implicit` binding a deploy takes no object lock, since it
     /// needs no object.
     pub fn object_delete(
         &self,
@@ -1436,6 +1387,10 @@ impl ExecCtx {
         };
         let want = if limit == 0 { usize::MAX } else { limit + 1 };
         let batch = if limit == 0 { 0 } else { want.saturating_mul(2).max(64) };
+        // A store whose ordered scan reads the whole prefix per call spends the same reads on any batch, so
+        // one call asks for every row the scan cap can still use (+1 to see the cap row) instead of
+        // repeating that scan per ACL batch (ADR-0077).
+        let one_ordered_batch = limit > 0 && order_by.is_some() && self.store.ordered_query_scans_prefix();
         let mut out: Vec<crate::store::QueryObject> = Vec::new();
         let mut cur = cursor;
         let mut scanned = 0usize;
@@ -1452,7 +1407,7 @@ impl ExecCtx {
                 order_by: order_by.map(str::to_string),
                 descending,
                 predicate: None, // applied below on READABLE attrs (ACL-safe)
-                limit: batch,
+                limit: if one_ordered_batch { max_scan.saturating_sub(scanned).saturating_add(1) } else { batch },
                 cursor: cur.clone(),
                 deadline,
             };
@@ -1497,8 +1452,13 @@ impl ExecCtx {
             if rows.is_empty() {
                 break 'fetch;
             }
-            for row in &rows {
+            for (row_index, row) in rows.iter().enumerate() {
                 wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                // The ancestor memo ends where the batched path's batches end, so the read cap stops a page at
+                // the same row on every backend.
+                if one_ordered_batch && row_index > 0 && row_index % batch == 0 {
+                    ancestor_memo_clear();
+                }
                 // restact#458: every row the store hands back spends the scan cap and
                 // advances the resume point, addressable or not (a prefix scan over
                 // host-reserved rows must not walk them for free).
@@ -1941,19 +1901,18 @@ impl ExecCtx {
         // value-less `PUT {}` included, which would otherwise leave an
         // `$owner`-only slot inheriting the workspace grant (editors could
         // read its metadata and substitute its value). A creating write
-        // carrying its OWN `$policy` stands. Stamped here, UNDER the lock and
-        // BEFORE the gates below, so creation-admission (self-anchoring) and
-        // the manage-tightening gate see exactly what the mediated
-        // value-bearing create (`secret_mount_put`) presents.
+        // carrying its OWN `$policy` stands only when owner-only (refused below). Stamped
+        // here, UNDER the lock and BEFORE the gates below, so creation-admission
+        // (self-anchoring) and the manage-tightening gate see exactly what the
+        // mediated value-bearing create (`secret_mount_put`) presents.
         let mut incoming = incoming.clone();
         let mut removals = removals.clone();
         // "Creation" here is `$owner` absent — the SAME test as
         // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
         // (`was_created`, kept for the lifecycle hook): an ownerless object
         // holding other attributes would otherwise be claimed unstamped.
-        let birth_stamped = !fresh.contains_key("$owner")
-            && !incoming.contains_key("$policy")
-            && self.is_secret_mount_path(object_path);
+        let mount_birth = !fresh.contains_key("$owner") && self.is_secret_mount_path(object_path);
+        let birth_stamped = mount_birth && !incoming.contains_key("$policy");
         if birth_stamped {
             incoming.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
         }
@@ -2063,6 +2022,13 @@ impl ExecCtx {
                 code: e.code.to_string(),
                 detail: e.detail,
             });
+        }
+        // ADR-0087 R1 (2026-11-29 amendment): a reference is born owner-only. `mount_birth` was read
+        // under this lock; `free_path_answer` gives a non-reader the same answer.
+        if mount_birth {
+            if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                return Err(InvokeError::BadRequest(detail));
+            }
         }
         // ADR-0127 D4: removing `$policy` leaves the object without a policy of its own, which
         // some paths never allow. Decided after the authority decision, on the path.
@@ -2305,7 +2271,7 @@ impl ExecCtx {
                 detail: "content type is not a single media type".into(),
             });
         }
-        let cap = max_blob_bytes();
+        let cap = crate::store::max_blob_bytes();
         if len > cap {
             return Err(InvokeError::TooLarge(format!("blob is {len} bytes; limit is {cap}")));
         }
@@ -2682,17 +2648,24 @@ impl ExecCtx {
                 return Err(BlobReadError::OverCap);
             }
         }
-        let bytes = match self.store.get_blob(sha) {
-            Ok(Some(b)) => b,
-            Ok(None) => return Ok(BlobStep::Missing(sha.to_string())),
+        // The store bounds the read by the caller's cap and by the class ceiling, whichever is lower. A stored
+        // blob over the ceiling is damage (the caller's cap does not apply); one between the cap and the ceiling
+        // is the caller's own over-cap refusal.
+        let ceiling = crate::store::BlobClass::Data.ceiling();
+        let max = (cap as u64).min(ceiling);
+        let bytes = match self.store.get_blob_bounded(sha, max) {
+            Ok(crate::store::BlobRead::Found(b)) => b,
+            Ok(crate::store::BlobRead::Missing) => return Ok(BlobStep::Missing(sha.to_string())),
+            Ok(crate::store::BlobRead::TooLarge { len }) if len <= ceiling => return Err(BlobReadError::OverCap),
+            Ok(crate::store::BlobRead::TooLarge { len }) => {
+                let e = crate::store::blob_oversize_error(sha, crate::store::BlobClass::Data, len);
+                return Err(BlobReadError::Fault(blob_integrity_fault(path, sha, Some(&e))));
+            }
             Err(e) if crate::store::is_blob_integrity_fault(&e) => {
                 return Err(BlobReadError::Fault(blob_integrity_fault(path, sha, Some(&e))))
             }
             Err(e) => return Err(BlobReadError::Fault(store_fault(path, "read", &e))),
         };
-        if bytes.len() > cap {
-            return Err(BlobReadError::OverCap);
-        }
         Ok(BlobStep::Done(Some((ct, bytes))))
     }
 
@@ -2789,7 +2762,7 @@ impl ExecCtx {
                 .str_of("$blob-type")
                 .map(String::from)
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            return match self.store.get_blob(sha) {
+            return match crate::store::read_blob(&*self.store, sha, crate::store::BlobClass::Data) {
                 Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes, etag },
                 // A miss with changed attributes is an overwrite and a reclaim that ran after the
                 // attribute read: start over on the fresh ones, so the bytes, type and ETag agree
@@ -3978,7 +3951,7 @@ impl ExecCtx {
             Ok(Some(mark)) => crate::replay_floor::stamp(fresh, &mark),
             Ok(None) => {}
             Err(e) => {
-                emit_fault_record((format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)), e));
+                emit_fault_record(format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)));
                 return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
             }
         }
@@ -4044,10 +4017,7 @@ impl ExecCtx {
     /// errs: a `503`-class store fault with fixed text (no path or record content),
     /// plus one content-free `warn` carrying the escaped path.
     fn anchor_walk_refusal(&self, object_path: &str, e: &AnchorWalkError) -> InvokeError {
-        emit_fault_record((
-            format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
-            e.to_string(),
-        ));
+        emit_fault_record(format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)));
         InvokeError::Unavailable("the governing policy could not be resolved".to_string())
     }
 
@@ -4096,10 +4066,7 @@ impl ExecCtx {
             Err(e) => {
                 // A malformed ancestor record denies and a store fault errs; neither ever
                 // resolves to the public default (restact#205).
-                emit_fault_record((
-                    format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
-                    e.to_string(),
-                ));
+                emit_fault_record(format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)));
                 match e {
                     AnchorWalkError::Store(_) => Err(e),
                     AnchorWalkError::Malformed(_) => Ok(EffectivePolicy::unresolvable(own_attrs)),
@@ -4251,6 +4218,33 @@ impl ExecCtx {
         Ok(allowed)
     }
 
+    /// May `principal` write the existing object at `path` as a data-plane write would: the
+    /// effective `$policy.write` (own, inherited or default) on an owned object, and never a
+    /// path-confined credential, which is read-only. `Ok(false)` for an absent object (nothing to
+    /// write to; creation has its own gate). `Err` is a store fault or a governance walk that
+    /// failed closed (`Unavailable`), never a denial. The deploy gate asks this of an owner.
+    pub(crate) fn object_write_allowed_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !is_addressable_object_path(path) {
+            return Ok(false);
+        }
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        if attrs.is_empty() {
+            return Ok(false);
+        }
+        if principal.sub_scope.is_some() {
+            return Ok(false);
+        }
+        let eff = self
+            .effective_object_policy_checked(path, &attrs)
+            .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
+        eff.require_resolved()?;
+        Ok(data_member_object_grant(&attrs, Some(&eff), principal, &mut None))
+    }
+
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
     /// the object at `path` right now? Store reads are fresh per call, shared
     /// only within one listing batch, shape chunk or read, and every
@@ -4388,21 +4382,28 @@ impl ExecCtx {
             if let Some(check) = pre {
                 check(&empty)?;
             }
-            match crate::egress::connector_birth_refusal(
+            if let Some(e) = crate::egress::connector_birth_refusal(
                 self.egress_connector_prefix.as_deref(),
                 object_path,
                 true,
                 incoming.str_of("$policy"),
             ) {
-                Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
-                // The creation rules end with the owner's count: at the cap, this write would be
-                // refused at an empty path, so a hidden object answers the same.
-                None => self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
-                    // A binary write at a hidden object is charged to the caller, as at an empty path.
-                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
-                    None => Ok(()),
-                }),
+                return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
             }
+            // A broader birth policy at the mount is refused at an empty path, so a hidden object
+            // answers the same; otherwise the answer would tell a non-reader which names exist.
+            if self.is_secret_mount_path(object_path) {
+                if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                    return Err(InvokeError::BadRequest(detail));
+                }
+            }
+            // The creation rules end with the owner's count: at the cap, this write would be
+            // refused at an empty path, so a hidden object answers the same.
+            self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
+                // A binary write at a hidden object is charged to the caller, as at an empty path.
+                Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
+                None => Ok(()),
+            })
         })();
         match decided {
             Ok(()) => InvokeError::NotFound,
@@ -4801,91 +4802,21 @@ fn ancestor_memo_misses() -> usize {
     ANCESTOR_MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.misses))
 }
 
-/// One captured `store_fault`: the fully rendered (escaped) stderr record, the bare io cause, and
-/// the log target it rides.
-type FaultRecord = (String, String, &'static str);
-
-thread_local! {
-    /// `Some` while a caller runs under [`capture_store_fault`]: every fault seen, in order.
-    static STORE_FAULT_CAPTURE: std::cell::RefCell<Option<Vec<FaultRecord>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Log a rendered record, or hand it to the enclosing capture when one is active.
-fn emit_fault_record(rec: (String, String)) {
-    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, rec);
+/// Log a rendered fault record on the guest-path target.
+fn emit_fault_record(line: String) {
+    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, line);
 }
 
 /// [`emit_fault_record`] on an explicit target. A record that can carry a caller- or guest-chosen
 /// path stays on `TARGET_GUEST_WASM` (never exported); only a key built from the deployed def path
 /// may ride `TARGET_WASM`.
-fn emit_fault_record_on(target: &'static str, rec: (String, String)) {
-    let rec = (rec.0, rec.1, target);
-    let rec = STORE_FAULT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
-        Some(v) => {
-            v.push(rec);
-            None
-        }
-        None => Some(rec),
-    });
-    if let Some((line, _, target)) = rec {
-        // `tracing` wants a literal target, so route the two known ones.
-        if target == crate::telemetry::facade::TARGET_WASM {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{line}");
-        } else {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{line}");
-        }
+fn emit_fault_record_on(target: &'static str, line: String) {
+    // `tracing` wants a literal target, so route the two known ones.
+    if target == crate::telemetry::facade::TARGET_WASM {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{line}");
+    } else {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{line}");
     }
-}
-
-/// What a captured closure's value says about failure (`Err` = the caller will log one record).
-pub(crate) trait FaultOutcome {
-    fn failed(&self) -> bool;
-}
-impl<T, E> FaultOutcome for Result<T, E> {
-    fn failed(&self) -> bool {
-        self.is_err()
-    }
-}
-// Only the panic unit test captures a closure that returns nothing.
-#[cfg(test)]
-impl FaultOutcome for () {
-    fn failed(&self) -> bool {
-        false
-    }
-}
-
-/// Restores the previous capture state on every exit (a panic included, cf. `HookDepthGuard`)
-/// and re-emits whatever the capture still holds, so no fault is ever silenced.
-struct CaptureGuard {
-    prev: Option<Vec<FaultRecord>>,
-    taken: Vec<FaultRecord>,
-    done: bool,
-}
-impl Drop for CaptureGuard {
-    fn drop(&mut self) {
-        let mine = STORE_FAULT_CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), self.prev.take()));
-        let leftover = if self.done { std::mem::take(&mut self.taken) } else { mine.unwrap_or_default() };
-        for (line, cause, target) in leftover {
-            emit_fault_record_on(target, (line, cause));
-        }
-    }
-}
-
-/// Run `f` (synchronous, same thread) with [`store_fault`]'s stderr lines held back. If `f`
-/// FAILED (`Err`), the caller will log one record for it: the last fault is that failure's own
-/// cause and is returned for the caller to fold in, and every earlier fault is still logged.
-/// If `f` succeeded (or panicked), every fault is logged as `store_fault` would have, so a
-/// fault the caller does not own (a lifecycle hook's) is never swallowed (restact#205).
-pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T, Option<String>) {
-    let prev = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().replace(Vec::new()));
-    let mut guard = CaptureGuard { prev, taken: Vec::new(), done: false };
-    let out = f();
-    let mut mine = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
-    let cause = if out.failed() { mine.pop().map(|(_, cause, _)| cause) } else { None };
-    guard.taken = mine;
-    guard.done = true;
-    drop(guard);
-    (out, cause)
 }
 
 /// restact#205: an object-store I/O failure on a path the caller or guest may have chosen. The client gets a
@@ -4906,10 +4837,7 @@ fn store_fault_on(target: &'static str, path: &str, op: &str, e: &std::io::Error
     if let Some(r) = crate::store::object_quota_refusal(e) {
         return InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r));
     }
-    emit_fault_record_on(
-        target,
-        (format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)), e.to_string()),
-    );
+    emit_fault_record_on(target, format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)));
     store_fault_answer(op, e)
 }
 
@@ -4955,13 +4883,10 @@ pub(crate) fn blob_integrity_fault(path: &str, sha: &str, cause: Option<&std::io
         Some(e) => e.to_string(),
         None => "the store holds no such blob".to_string(),
     };
-    emit_fault_record((
-        format!(
-            "binary object '{}' references blob {} that cannot be served: {why}",
-            crate::egress::escape_field(path),
-            crate::egress::escape_field(sha)
-        ),
-        why,
+    emit_fault_record(format!(
+        "binary object '{}' references blob {} that cannot be served: {why}",
+        crate::egress::escape_field(path),
+        crate::egress::escape_field(sha)
     ));
     InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string())
 }
@@ -5211,18 +5136,6 @@ pub(crate) fn insert_blob_ref(attrs: &mut crate::store::Attrs, sha: &str, ct: &s
     attrs.insert("$blob-size".to_string(), serde_json::Value::from(len.to_string()));
 }
 
-/// The per-blob size ceiling for binary object values (ADR-0053),
-/// `RESTACT_MAX_BLOB_BYTES` (default 8 MiB). Bounds a single media upload; the bytes
-/// live in the content-addressed blob store, so this is independent of the per-object
-/// attribute-map cap (which only sees the tiny `$blob` reference).
-fn max_blob_bytes() -> usize {
-    std::env::var("RESTACT_MAX_BLOB_BYTES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(8 * 1024 * 1024)
-}
-
 /// The object-size caps (keys and bytes) over the attribute map about to be stored: the
 /// candidate post-merge map, shared by `write_object_props` and the atomic-invocation
 /// buffered/commit paths.
@@ -5313,6 +5226,7 @@ mod hook_gate_carried_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::BlobUnbounded;
     use crate::page_token::{QueryIdentity, TokenPlane};
     use crate::policy::{PropAcl, Subject};
     use crate::store::MemStore;
@@ -5348,6 +5262,7 @@ mod tests {
 
     fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
         DeployedVerb {
+            owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,
@@ -5371,6 +5286,7 @@ mod tests {
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         }
     }
@@ -6360,7 +6276,7 @@ mod tests {
         rec.history[0].sha256 = bogus_runner_sha.clone();
         store.put_deployment(&rec).expect("persist the corrupted entry");
         assert!(
-            store.get_blob(&bogus_runner_sha).unwrap().is_none(),
+            store.blob_unbounded(&bogus_runner_sha).unwrap().is_none(),
             "the bogus sha256 truly names no blob"
         );
 
@@ -6991,6 +6907,232 @@ mod tests {
             "page 2 (resumed) read attrs {page2_reads} times — expected O(window) \
              (~1 batch, <= 80), not O(collection) (500 rows); the ACL loop is re-scanning"
         );
+    }
+
+    // ---- property-ordered pages over a broad prefix with sparse readable rows ----
+
+    const SPARSE_ROWS: usize = 2_000;
+    /// The ACL loop's per-call store batch for the limits these tests use: `max(2*(limit+1), 64)`.
+    const SPARSE_BATCH: usize = 64;
+
+    /// `SPARSE_ROWS` rows under `sp/` ordered by the undeclared public property `k` (distinct values, not
+    /// in path order). Every 100th row is `hit`. With `acl_sparse` only the hit rows are readable to bob
+    /// (the rest carry an owner-only `$policy`); otherwise every row is readable and the sparseness comes
+    /// from a predicate. Returns the hit rows' paths in ascending `k` order.
+    fn seed_sparse(exec: &WasmtimeExecutor, acl_sparse: bool) -> Vec<String> {
+        let open = policy_json(false, &["public"], &["owner"], &["owner"]);
+        let closed = policy_json(false, &["owner"], &["owner"], &["owner"]);
+        let mut hits: Vec<(String, String)> = Vec::new();
+        for i in 0..SPARSE_ROWS {
+            let k = format!("{:04}", (i * 7) % SPARSE_ROWS);
+            let path = format!("sp/{i:04}");
+            let hit = i % 100 == 0;
+            let policy = if acl_sparse && !hit { &closed } else { &open };
+            seed(
+                exec,
+                &path,
+                "alice",
+                &[("k", &k), ("slot", if hit { "hit" } else { "miss" }), ("$policy", policy)],
+            );
+            if hit {
+                hits.push((k, path));
+            }
+        }
+        hits.sort();
+        hits.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Walk every page of one ordered query, asserting each page's counted store reads stay within one pass
+    /// over the prefix plus two ACL batches. The ACL loop re-asks the store per batch, so a store that
+    /// re-scans and re-sorts the whole prefix on every batch spends many passes on one short page.
+    fn walk_sparse_pages(
+        label: &str,
+        exec: &WasmtimeExecutor,
+        reads: &dyn Fn() -> usize,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        expect: &[String],
+    ) {
+        let who = bob();
+        let bound = SPARSE_ROWS + 2 * SPARSE_BATCH;
+        let mut seen: Vec<String> = Vec::new();
+        let mut token: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let before = reads();
+            let (page, next) = exec
+                .ctx
+                .query_objects_capped(
+                    TokenPlane::Listing,
+                    "sp/",
+                    Some("k"),
+                    descending,
+                    predicate,
+                    limit,
+                    token.as_deref(),
+                    &who,
+                    10_000,
+                )
+                .expect("page");
+            let spent = reads() - before;
+            assert!(
+                spent <= bound,
+                "{label}: page {pages} (desc={descending}, limit={limit}) cost {spent} store reads; the bound is \
+                 one pass over the {SPARSE_ROWS}-row prefix plus two {SPARSE_BATCH}-row batches ({bound})"
+            );
+            seen.extend(page.iter().map(|o| o.path.clone()));
+            pages += 1;
+            assert!(pages <= 50, "{label}: pagination does not terminate");
+            match next {
+                Some(t) => {
+                    assert_eq!(page.len(), limit, "{label}: a token comes with a full page when no scan cap is in play");
+                    assert!(seen.len() < expect.len(), "{label}: a token was issued with no readable row left");
+                    token = Some(t);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen, expect, "{label}: the pages concatenate to the full ordered readable result");
+    }
+
+    type SparseCase = (&'static str, Arc<dyn VerbStore>, Box<dyn Fn() -> usize>);
+
+    fn sparse_workload(acl_sparse: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mem = Arc::new(MemStore::new());
+        let fs = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+        let cases: Vec<SparseCase> = vec![
+            ("mem", mem.clone(), Box::new({
+                let m = mem.clone();
+                move || m.read_calls()
+            })),
+            ("fs", fs.clone(), Box::new({
+                let f = fs.clone();
+                move || f.read_calls()
+            })),
+        ];
+        for (name, store, reads) in cases {
+            let exec = exec_on(store);
+            let asc = seed_sparse(&exec, acl_sparse);
+            let desc: Vec<String> = asc.iter().rev().cloned().collect();
+            let pred = if acl_sparse { None } else { Some(("slot", "hit")) };
+            let label = format!("{name} acl_sparse={acl_sparse}");
+            for limit in [10, 3] {
+                walk_sparse_pages(&label, &exec, &*reads, false, pred, limit, &asc);
+                walk_sparse_pages(&label, &exec, &*reads, true, pred, limit, &desc);
+            }
+        }
+    }
+
+    /// A page over rows the caller mostly cannot read costs one prefix pass, not one per ACL batch.
+    #[test]
+    fn property_ordered_page_with_sparse_readable_rows_costs_one_prefix_pass() {
+        sparse_workload(true);
+    }
+
+    /// With the scan cap at 150, every page of a `k`-ordered query ends at the 150th examined row: its
+    /// readable rows are the hits whose `k` falls in that window, and a token follows while rows remain.
+    #[test]
+    fn property_ordered_scan_cap_pages_end_at_the_last_examined_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores: Vec<(&str, Arc<dyn VerbStore>)> = vec![
+            ("mem", Arc::new(MemStore::new())),
+            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
+        ];
+        const CAP: usize = 150;
+        for (name, store) in stores {
+            let exec = exec_on(store);
+            seed_sparse(&exec, true);
+            // k = (i*7)%2000 permutes 0..2000, so a row's rank in k order is its k.
+            let hits: Vec<(usize, String)> =
+                (0..SPARSE_ROWS).step_by(100).map(|i| ((i * 7) % SPARSE_ROWS, format!("sp/{i:04}"))).collect();
+            for descending in [false, true] {
+                let mut token: Option<String> = None;
+                let mut pages = 0usize;
+                loop {
+                    let (page, next) = exec
+                        .ctx
+                        .query_objects_capped(
+                            TokenPlane::Listing, "sp/", Some("k"), descending, None, 10, token.as_deref(), &bob(), CAP,
+                        )
+                        .expect("page");
+                    let (lo, hi) = if descending {
+                        (SPARSE_ROWS.saturating_sub(CAP * (pages + 1)), SPARSE_ROWS - CAP * pages)
+                    } else {
+                        (CAP * pages, (CAP * (pages + 1)).min(SPARSE_ROWS))
+                    };
+                    let mut want: Vec<&(usize, String)> = hits.iter().filter(|(k, _)| *k >= lo && *k < hi).collect();
+                    want.sort();
+                    if descending {
+                        want.reverse();
+                    }
+                    let want: Vec<String> = want.into_iter().map(|(_, p)| p.clone()).collect();
+                    let got: Vec<String> = page.iter().map(|o| o.path.clone()).collect();
+                    assert_eq!(got, want, "{name} desc={descending} page {pages} covers k in [{lo},{hi})");
+                    let rows_remain = if descending { lo > 0 } else { hi < SPARSE_ROWS };
+                    assert_eq!(
+                        next.is_some(),
+                        rows_remain,
+                        "{name} desc={descending} page {pages}: a token while rows remain past the cap"
+                    );
+                    pages += 1;
+                    match next {
+                        Some(t) => token = Some(t),
+                        None => break,
+                    }
+                }
+                assert_eq!(pages, SPARSE_ROWS.div_ceil(CAP), "{name} desc={descending}: one page per {CAP} examined rows");
+            }
+        }
+    }
+
+    /// Rows under one owner-only anchor, read by a caller who may not read them, with an ancestor-read cap
+    /// of 3: the 64-row ACL loop re-reads the two ancestors in its second batch and ends the page at the cap
+    /// with a token. A property-ordered page, which asks the store once, ends at the same row.
+    #[test]
+    fn property_ordered_ancestor_read_cap_ends_the_page_where_path_order_does() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores: Vec<(&str, Arc<dyn VerbStore>)> = vec![
+            ("mem", Arc::new(MemStore::new())),
+            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
+        ];
+        for (name, store) in stores {
+            let exec = exec_on(store);
+            seed(&exec, "t", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+            for i in 0..100 {
+                let k = format!("{:03}", (i * 37) % 100);
+                seed(&exec, &format!("t/s/r{i:03}"), "alice", &[("k", &k)]);
+            }
+            for order in [None, Some("k")] {
+                // 100 rows: a page ends at the 65th (the second batch's first row spends the 3rd read), the
+                // next holds the last 35 and has no token. A memo cleared at any other interval changes the count.
+                let mut token: Option<String> = None;
+                let mut pages = 0usize;
+                loop {
+                    let (page, next) = exec
+                        .ctx
+                        .query_objects_until(
+                            TokenPlane::Query, "t/s/", order, false, None, 10, token.as_deref(), &bob(), 10_000, 3, None,
+                        )
+                        .expect("page");
+                    assert!(page.is_empty(), "{name} order={order:?}: the anchor denies bob");
+                    pages += 1;
+                    assert!(pages <= 10, "{name} order={order:?}: pagination does not terminate");
+                    match next {
+                        Some(t) => token = Some(t),
+                        None => break,
+                    }
+                }
+                assert_eq!(pages, 2, "{name} order={order:?}: the ancestor-read cap ends one page, the rest fits the next");
+            }
+        }
+    }
+
+    /// The same bound when a predicate, not the ACL, makes the page sparse.
+    #[test]
+    fn property_ordered_page_with_a_selective_predicate_costs_one_prefix_pass() {
+        sparse_workload(false);
     }
 
     // ---- request-scoped ancestor reads: one raw read per ancestor per listing ----
@@ -10134,20 +10276,19 @@ mod tests {
         let store: Arc<dyn VerbStore> =
             Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        // A verb bound exactly to "thing" (coupled/auto-create shape), owned by
+        // A verb bound exactly to "thing" (coupled shape), owned by
         // the same principal that will own and delete the object.
         exec.deploy("thing:poke", &r2i1_tiny_component(), r2i1_opts())
             .expect("deploy the bound verb");
-        // Auto-create's own object materialization step, done directly here (this
-        // level bypasses the HTTP object-binding gate, same as
-        // `manage::remove_tests`): a first PUT by thing_owner auto-assigns
+        // The object is created directly here (this level bypasses the HTTP
+        // object-binding gate, same as `manage::remove_tests`): a first PUT by thing_owner auto-assigns
         // `$owner` to her (no `$owner` supplied — an explicit one on a CREATE
         // is refused, because ownership is fixed, ADR-0111), so the
         // delete-gate and the cascade's write-authority check both admit her.
         let mut attrs = BTreeMap::new();
         attrs.insert("body".to_string(), serde_json::Value::from("hi".to_string()));
         exec.object_put("thing", &thing_owner(), attrs, None)
-            .expect("materialize the auto-created object");
+            .expect("create the object");
         assert!(
             exec.resolve_kind("thing:poke").is_some(),
             "sanity: the bound verb is served pre-refusal"
@@ -11159,7 +11300,7 @@ mod tests {
         }
     }
 
-    // ---- restact#205: `capture_store_fault` hands over ONLY the failure the caller logs ----
+    // ---- restact#205: store-fault records ----
 
     /// Run `f` under a subscriber that writes every event's formatted message to a buffer
     /// (the llm.rs `with_default` pattern) and return that text.
@@ -11281,118 +11422,15 @@ mod tests {
         }
     }
 
-    /// A def-key record held by `capture_store_fault` keeps `restact.wasm` when re-emitted.
-    #[test]
-    fn captured_def_key_fault_keeps_its_target_on_re_emit() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        let layer = crate::telemetry::test_capture::CaptureLayer::new();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
-            let (_out, cause): (Result<(), ()>, _) = capture_store_fault(|| {
-                let _ = super::store_fault_def_key("@shared/d/{id}", "read", &io_err("boom"));
-                Ok(())
-            });
-            assert!(cause.is_none(), "an Ok result owns no cause");
-        });
-        let ev = layer.events();
-        assert_eq!(ev.len(), 1, "{ev:?}");
-        assert_eq!(ev[0].target, crate::telemetry::facade::TARGET_WASM);
-    }
-
-    fn io_err(msg: &str) -> std::io::Error {
-        std::io::Error::other(msg.to_string())
-    }
-
-    fn records_for(text: &str, path: &str) -> usize {
-        text.lines()
-            .filter(|l| l.contains(&format!("object store write failed for '{path}'")))
-            .count()
-    }
-
-    /// Finding 1: a fault inside a capture whose closure still returns Ok (e.g. a lifecycle
-    /// hook's `setAt` under the auto-create `put`) is nobody's to absorb: it must still log.
-    #[test]
-    fn capture_store_fault_ok_result_still_logs_the_fault_once() {
-        let text = logged(|| {
-            let (out, _cause) = capture_store_fault(|| {
-                let _ = store_fault("hook/faulted", "write", &io_err("disk gone"));
-                Ok::<(), ()>(())
-            });
-            assert!(out.is_ok());
-        });
-        assert_eq!(records_for(&text, "hook/faulted"), 1, "log was:\n{text}");
-        assert!(text.contains("disk gone"), "the io cause must be in the record:\n{text}");
-    }
-
-    /// Finding 1: the stash keeps only the first cause, so a second fault used to vanish.
-    #[test]
-    fn capture_store_fault_ok_result_logs_every_fault_not_just_the_first() {
-        let text = logged(|| {
-            let (_out, _cause) = capture_store_fault(|| {
-                let _ = store_fault("hook/one", "write", &io_err("first cause"));
-                let _ = store_fault("hook/two", "write", &io_err("second cause"));
-                Ok::<(), ()>(())
-            });
-        });
-        assert_eq!(records_for(&text, "hook/one"), 1, "log was:\n{text}");
-        assert_eq!(records_for(&text, "hook/two"), 1, "log was:\n{text}");
-    }
-
-    /// The property commit e55667b established, kept: a FAILED capture (the closure returns Err)
-    /// logs nothing here and returns its fault's cause for the caller's one record.
-    #[test]
-    fn capture_store_fault_err_result_is_absorbed_into_the_returned_cause() {
-        let text = logged(|| {
-            let (out, cause) = capture_store_fault(|| {
-                let _ = store_fault("auto/failed", "write", &io_err("no space"));
-                Err::<(), ()>(())
-            });
-            assert!(out.is_err());
-            assert!(cause.as_deref().is_some_and(|c| c.contains("no space")), "cause: {cause:?}");
-        });
-        assert_eq!(records_for(&text, "auto/failed"), 0, "log was:\n{text}");
-    }
-
-    /// Finding 2: a panicking closure must not leave the capture installed on a reused
-    /// blocking-pool thread (cf. HookDepthGuard, with_request_actor).
-    #[test]
-    fn capture_store_fault_is_cleared_when_the_closure_panics() {
-        let text = logged(|| {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                capture_store_fault(|| -> () { panic!("native hook boom") })
-            }));
-            assert!(r.is_err());
-            let _ = store_fault("after/panic", "write", &io_err("later fault"));
-        });
-        assert_eq!(records_for(&text, "after/panic"), 1, "log was:\n{text}");
-    }
-
-    /// restact#395: a fault recorded INSIDE the capture before the closure panics is still
-    /// logged (once) when the guard drops, not only cleared. The test above pins the clearing.
-    #[test]
-    fn capture_store_fault_logs_a_fault_recorded_before_the_closure_panics() {
-        let text = logged(|| {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                capture_store_fault(|| -> () {
-                    let _ = store_fault("before/panic", "write", &io_err("fault before the boom"));
-                    panic!("native hook boom")
-                })
-            }));
-            assert!(r.is_err());
-        });
-        assert_eq!(records_for(&text, "before/panic"), 1, "log was:\n{text}");
-        assert!(text.contains("fault before the boom"), "the io cause must be in the record:\n{text}");
-    }
-
     fn anchor_walk_records(text: &str, path: &str) -> usize {
         text.lines()
             .filter(|l| l.contains(&format!("policy anchor walk failed closed for '{path}'")))
             .count()
     }
 
-    /// restact#395: a gate that refuses on an unreadable ancestor, outside any capture, writes
-    /// ONE record carrying the object path.
+    /// restact#395: a gate that refuses on an unreadable ancestor writes ONE record carrying the object path.
     #[test]
-    fn anchor_walk_refusal_outside_a_capture_logs_its_path_record_once() {
+    fn anchor_walk_refusal_logs_its_path_record_once() {
         let (exec, fs) = exec_inherit_faulty();
         fs.fail_get_attrs("ws");
         let text = logged(|| {
@@ -11401,31 +11439,6 @@ mod tests {
         });
         assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
         assert_eq!(anchor_walk_records(&text, "ws/new1"), 1, "log was:\n{text}");
-    }
-
-    /// restact#395: a FAILED auto-create (the deploy path wraps `object_put` in
-    /// `capture_store_fault` and writes its own one record carrying the path) must not also
-    /// leave the anchor-walk record behind: the cause rides the caller's record instead. RED
-    /// today: `anchor_walk_refusal` logs straight through `tracing::warn!`, so the capture
-    /// neither absorbs it nor hands back a cause, and the path is logged twice.
-    #[test]
-    fn a_failed_auto_create_over_an_unreadable_ancestor_leaves_one_path_record() {
-        let (exec, fs) = exec_inherit_faulty();
-        fs.fail_get_attrs("ws");
-        let text = logged(|| {
-            let (put, cause) = capture_store_fault(|| exec.object_put("ws/new1", &alice(), BTreeMap::new(), None));
-            assert!(put.is_err(), "the create under an unreadable anchor must be refused, got {put:?}");
-            assert!(
-                cause.is_some(),
-                "the anchor-walk fault must come back as the cause for the caller's one record"
-            );
-        });
-        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
-        assert_eq!(
-            anchor_walk_records(&text, "ws/new1"),
-            0,
-            "the capture must absorb the anchor-walk record (the caller logs the one record); log was:\n{text}"
-        );
     }
 
     // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 amendment, inherited

@@ -37,6 +37,8 @@ fn builder() -> HostBuilder {
     who.invoker_grant = true;
     let mut set = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
     set.granted_data = true;
+    let mut set_at = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
+    set_at.granted_data = true;
     HostBuilder::new()
         .compile_child_exe(env!("CARGO_BIN_EXE_restactd"))
         .register_native_verb(
@@ -60,6 +62,14 @@ fn builder() -> HostBuilder {
                 Ok(b"ok".to_vec())
             }),
         )
+        .register_native_verb(
+            "natsetat:name",
+            set_at,
+            Arc::new(|ctx: &mut NativeCtx| {
+                ctx.set_subject_at("natset/atx", "owner_ref")?;
+                Ok(b"ok".to_vec())
+            }),
+        )
 }
 
 /// The child half: not a test unless `REAL_ACCESSORS_CHILD=1`.
@@ -80,9 +90,18 @@ fn mint(sub: &str) -> String {
 }
 
 fn mint_with(sub: &str, dept: &str) -> String {
+    mint_claims(sub, dept, "")
+}
+
+/// A token carrying the consent scope (ADR-0181: only the caller's own credential may name them).
+fn mint_consenting(sub: &str) -> String {
+    mint_claims(sub, "eng", "identity:disclose")
+}
+
+fn mint_claims(sub: &str, dept: &str, scope: &str) -> String {
     let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
     let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
-    let p = b64(format!(r#"{{"sub":"{sub}","dept":"{dept}","exp":{exp}}}"#).as_bytes());
+    let p = b64(format!(r#"{{"sub":"{sub}","dept":"{dept}","scope":"{scope}","exp":{exp}}}"#).as_bytes());
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", b64(&mac.finalize().into_bytes()))
@@ -207,7 +226,7 @@ fn set_subject_names_the_caller_for_a_prop_matcher() {
     let (mut child, _out, _err, port, threads) = spawn_child();
     let u = std::process::id();
     let (alice, bob, carol) = (format!("alice{u}"), format!("bob{u}"), format!("carol{u}"));
-    let (at, bt, ct) = (mint(&alice), mint(&bob), mint(&carol));
+    let (at, bt, ct) = (mint(&alice), mint_consenting(&bob), mint(&carol));
     let obj = "/v1/natset/x";
     let (s, b) = call(port, "PUT", obj, Some(&at), r#"{"seed":"1","$policy":{"read":["owner","prop:owner_ref"],"write":["public"],"delete":["owner"]}}"#);
     assert!(s == 200 || s == 201 || s == 204, "create: {s} {b}");
@@ -220,6 +239,36 @@ fn set_subject_names_the_caller_for_a_prop_matcher() {
     // Anonymous has no subject to name: refused as `set` of that value would be (ADR-0173 D7).
     let (s, b) = call(port, "POST", "/v1/natset/x:name", None, "{}");
     assert_eq!(s, 403, "anonymous set_subject is forbidden: {b}");
+    assert!(b.contains("no subject to write"), "anonymous is refused for having no subject, not for consent: {b}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    for t in threads {
+        let _ = t.join();
+    }
+}
+
+#[test]
+fn set_subject_without_the_consent_scope_is_refused_and_stores_nothing() {
+    if std::env::var(CHILD).as_deref() == Ok("1") {
+        return;
+    }
+    let (mut child, _out, _err, port, threads) = spawn_child();
+    let u = std::process::id();
+    let (alice, carol) = (format!("alice{u}"), format!("carol{u}"));
+    let (at, ct) = (mint(&alice), mint(&carol));
+    let policy = r#"{"seed":"1","$policy":{"read":["owner","prop:owner_ref"],"write":["public"],"delete":["owner"]}}"#;
+    for (path, verb) in [("/v1/natset/c", "/v1/natset/c:name"), ("/v1/natset/atx", "/v1/natsetat:name")] {
+        let (s, b) = call(port, "PUT", path, Some(&at), policy);
+        assert!(s == 200 || s == 201 || s == 204, "create {path}: {s} {b}");
+        let (s, b) = call(port, "POST", verb, Some(&ct), "{}");
+        assert_eq!(s, 403, "{verb} without identity:disclose must be refused: {b}");
+        assert!(b.contains("identity:disclose"), "the refusal names the consent scope: {b}");
+        assert_ne!(call(port, "GET", path, Some(&ct), "").0, 200, "nothing stored: carol is still not admitted on {path}");
+        let (s, b) = call(port, "GET", path, Some(&at), "");
+        assert_eq!(s, 200, "owner reads {path}: {b}");
+        assert!(!b.contains("owner_ref"), "no owner_ref was written on {path}: {b}");
+    }
 
     let _ = child.kill();
     let _ = child.wait();

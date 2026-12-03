@@ -866,20 +866,33 @@ fn guard_on_by_inheritance_under_implicit_binding_counts_claims_but_not_orphans(
 }
 
 #[test]
-fn guard_on_by_a_coupled_binding_mode_prints_no_note() {
+fn guard_on_by_strict_binding_prints_no_note() {
     require_js!();
     let d = private_tempdir::private_tempdir();
     seed_claim_and_orphan(d.path());
-    for mode in ["strict", "auto-create"] {
-        let o = audit_with(d.path(), &guard_on(&[("RESTACT_OBJECT_BINDING", mode)]));
-        assert_eq!(o.code, 3, "[{mode}] {}", o.dump());
-        assert_eq!(
-            o.last(),
-            "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 1 orphan definitions)",
-            "[{mode}] {}",
-            o.dump()
-        );
-        assert_eq!(audit_lines(&o).len(), 3, "[{mode}] claim, orphan, done; no note: {:?}", audit_lines(&o));
+    let o = audit_with(d.path(), &guard_on(&[("RESTACT_OBJECT_BINDING", "strict")]));
+    assert_eq!(o.code, 3, "{}", o.dump());
+    assert_eq!(
+        o.last(),
+        "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 1 orphan definitions)",
+        "{}",
+        o.dump()
+    );
+    assert_eq!(audit_lines(&o).len(), 3, "claim, orphan, done; no note: {:?}", audit_lines(&o));
+}
+
+/// The audit reads the variables as the server does, so it refuses the removed `auto-create` mode
+/// the way the server's boot does, with or without authentication, and audits nothing.
+#[test]
+fn the_removed_auto_create_binding_is_refused_as_the_server_refuses_it() {
+    let d = private_tempdir::private_tempdir();
+    seed_claim_after(d.path(), INPROC, false);
+    for env in [vec![("RESTACT_OBJECT_BINDING", "auto-create".to_string())], guard_on(&[("RESTACT_OBJECT_BINDING", "auto-create")])] {
+        let o = audit_with(d.path(), &env);
+        assert_eq!(o.code, 2, "{}", o.dump());
+        assert!(o.stderr.contains("would refuse this environment"), "{}", o.dump());
+        assert!(o.stderr.contains("RESTACT_OBJECT_BINDING=auto-create was removed"), "{}", o.dump());
+        assert!(!o.stdout.contains("ancestry-audit:"), "nothing is audited: {}", o.dump());
     }
 }
 
@@ -1192,9 +1205,9 @@ fn an_unreadable_docs_dir_is_the_fail_safe_case() {
 #[test]
 fn a_stop_does_not_wait_for_the_boot_precedence_count() {
     require_js!();
-    // 12000 same-length patterns of one verb name in one bucket, half of them crossing the other half:
-    // the count takes many seconds in a debug build.
-    let n = 6000;
+    // 6000 same-length patterns of one verb name in one bucket, half of them crossing the other half:
+    // the count takes a few seconds in a debug build, and the restore before it stays well inside `boot`'s limit.
+    let n = 3000;
     let routes: Vec<String> = (0..n).flat_map(|i| [format!("r/a{i}/{{id}}:v"), format!("r/{{id}}/b{i}:v")]).collect();
     let d = private_tempdir::private_tempdir();
     store_with_one_js_verb(d.path());

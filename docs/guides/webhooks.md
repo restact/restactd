@@ -257,6 +257,8 @@ The host does not answer a sender's endpoint handshake, because that would turn 
 | The key, the binding or the owner's read could not be confirmed | `503` `unavailable` with `Retry-After: 1`, the same for every cause |
 | The owner's webhook account is over its limit for the window, or has too many deliveries running at once on this node | `429` `quota`, naming the owner's webhook account |
 | The replay guard is full | `503` `unavailable`, the detail naming the variable |
+| This node is starting too many deliveries at once (its claim capacity is full for a second) | `503` `unavailable` with `Retry-After: 1`, the detail naming the claim capacity; resend, nothing was claimed. The replay guard's `503` has no `Retry-After` and names a variable |
+| The owner's webhook account has too many deliveries starting on this node at once | `429` `quota` with `Retry-After: 1`; resend, nothing was claimed |
 
 The reasons behind a `403` are `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp` and "does not match". They describe only the request. A failure on your side is always the same `503`, so an anonymous sender learns nothing about whether the secret exists, who may read it or how long it is.
 

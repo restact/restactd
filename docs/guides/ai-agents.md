@@ -69,6 +69,8 @@ The `subject` is the pairwise identifier a verb reads by default (opaque; the re
 
 For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
 
+Give an agent a delegated token, not the user's own. An agent holding the user's own bearer has the user's whole authority. A delegated token acts as the user within a grant the user made and can revoke ([Add authentication](authentication.md#revoking-access)), and the facet admits one while delegation is on (discovery lists `mcp-delegated-tokens`). Each tool then has the outcome of the equivalent HTTP request made with that token. Under a read-only grant `invoke_verb` runs functions but refuses an action with a tool error whose problem is `403` `delegation-bound`; once the user deletes the grant, the next call is a tool error `unauthorized`. `list_verbs` still lists the actions the grant refuses, and a read-only grant limits changes only, so the agent can read whatever the user can, including text other principals wrote. A path-scoped sub-token is refused at `/mcp`.
+
 ## 2. Use the restact mcp bridge
 
 `restact mcp` is a subcommand of the `restact` client that translates between MCP and a restactd server. It works against any REST:ACT server, because it builds its tools from the discovery document. It gives the agent more than the built-in endpoint:
@@ -84,18 +86,14 @@ For a client that supports remote MCP servers over HTTP, point it at `http://loc
 
 The bridge sends `tools/list_changed` after each deploy, so a verb the agent just wrote appears in its tool list. This is the forge loop: the agent finds that no tool answers a question, writes a small function verb, deploys it and calls it once instead of making many calls and carrying the intermediate results.
 
-Build it from source. It is part of the `restact` binary in the same Cargo workspace:
-
-```sh
-cargo build -p restact              # produces target/debug/restact
-```
+It is part of the `restact` client, which each release ships as an archive ([Install](../start/install.md#unpack-and-run)); [Walkthrough: an agent calls a verb on an object](agent-walkthrough.md) uses it end to end. To build it from a checkout instead, run `cargo build -p restact`, which produces `target/debug/restact`.
 
 By default it serves MCP over standard input and output and talks to `http://127.0.0.1:8080`. Configure it with environment variables:
 
 ```sh
 RESTACT_MCP_HOST_URL=http://127.0.0.1:8080 \
 RESTACT_MCP_BEARER="$TOKEN" \
-./target/debug/restact mcp
+restact mcp
 ```
 
 To register it with Claude Code, add it to a project `.mcp.json`:
@@ -126,6 +124,7 @@ The common settings:
 | `RESTACT_MCP_ALLOW_DEPLOY` | Set a false value (`0`, `false`, `off` or `no`) to hide the deploy, rollback and delete tools and give the agent a read and invoke bridge only. |
 | `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object` and to refuse `get_blob` with `overwrite: true`. |
 | `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. A true value (`1`, `true`, `on` or `yes`) adds tools to set verb policy and to create schedules and subscriptions. |
+| `RESTACT_MCP_FOREIGN_ACTIONS` | `refuse`, `read-only` (default) or `allow`. A stateful action that is not provably the caller's own, such as another principal's, runs with no write access under `read-only`, is refused under `refuse`, and runs as the caller under `allow`. A host that does not mark the caller's own verbs makes every stateful action foreign. |
 | `RESTACT_MCP_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
 | `RESTACT_MCP_ALLOW_SHARED_LISTENER` | Needed to listen with `RESTACT_MCP_BEARER` (or another fallback token) or `RESTACT_MCP_FILE_ROOT` set. Takes `1`/`true`/`on`/`yes`. |
 

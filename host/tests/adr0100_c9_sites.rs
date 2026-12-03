@@ -362,7 +362,7 @@ fn c9_pin7_lifecycle_counts_each_op_under_the_route_pattern() {
         &format!("{base}/props"),
         who,
         Some("application/json"),
-        r#"[{"name":"count","scope":"shared"}]"#,
+        r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#,
     );
     assert!((200..300).contains(&props), "PUT :props: {props}");
     let (hs, hist) = call_body(&host, "GET", &format!("{base}/history"), who);

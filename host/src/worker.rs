@@ -19,7 +19,20 @@ use crate::*;
 /// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
 /// which is why that predicate also keys on `RESTACT_WORKER`.
 fn build_worker_executor(
-    compile_cache: Option<compile_cache::CompileCacheConfig>,
+    hook_allowance: Option<Vec<quota::HookAllowance>>,
+    object_cap: Option<u64>,
+    storage_cap: Option<u64>,
+    wasi_limits: wasi_limits::WasiLimits,
+    identity: crate::identity::IdentityConfig,
+    loaded_bound: u64,
+) -> anyhow::Result<WasmtimeExecutor> {
+    let mut exec = open_worker_executor(hook_allowance, object_cap, storage_cap, wasi_limits, identity, loaded_bound)?;
+    // A worker holds no cache key and compiles nothing; without a channel its loads answer `internal` (ADR-0180 D5).
+    exec.require_artifact_channel();
+    Ok(exec)
+}
+
+fn open_worker_executor(
     hook_allowance: Option<Vec<quota::HookAllowance>>,
     object_cap: Option<u64>,
     storage_cap: Option<u64>,
@@ -28,6 +41,7 @@ fn build_worker_executor(
     loaded_bound: u64,
 ) -> anyhow::Result<WasmtimeExecutor> {
     tracing::debug!(target: crate::telemetry::facade::TARGET_BOOT, "loaded components: up to {loaded_bound} bytes per process");
+    let store_open = phase_timing::worker("store_open");
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
         .ok()
@@ -37,7 +51,8 @@ fn build_worker_executor(
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, identity, wasi_limits, loaded_bound);
+        drop(store_open);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::IsolationWorker, None, key, identity, wasi_limits, loaded_bound);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -51,49 +66,30 @@ fn build_worker_executor(
     )?;
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, identity, wasi_limits, loaded_bound)
-}
-
-/// The monotonic instant of a unix-epoch millisecond time; a past one is now.
-fn instant_of_unix_ms(ms: u64) -> std::time::Instant {
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    std::time::Instant::now() + std::time::Duration::from_millis(ms.saturating_sub(now_ms))
-}
-
-/// The compile child's domain follows the worker's own decision (ADR-0177): a confined worker's child must confine
-/// too, and a worker the parent told to skip spawns a child that skips. `Undecided` never reaches here (the worker
-/// refused it); were it to, the child confines rather than run open.
-pub(crate) fn worker_child_domain(c: &crate::confine::WireConfinement) -> compile_child::ChildDomain {
-    use crate::confine::WireConfinement;
-    match c {
-        WireConfinement::Apply(_) => compile_child::ChildDomain::Required,
-        WireConfinement::Skip => compile_child::ChildDomain::Off,
-        WireConfinement::Undecided => compile_child::ChildDomain::Required,
-    }
-}
-
-/// ADR-0164 D4, D5: a cache miss compiles in the memory-capped child, under the limits and pool the parent
-/// handed over and never the worker's own environment, inside the parent instance's slot files, spawning the
-/// binary the parent resolved. A hand-over the worker cannot install is refused: compiling in this process
-/// would skip the memory cap.
-fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile, domain: compile_child::ChildDomain) -> Result<(), String> {
-    let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else {
-        return Err("compile hand-over names no valid instance".into());
-    };
-    let cfg = compile_child::ChildConfig::new(c.exe.clone()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap).domain(domain);
-    exec.set_compile_mode(compile_child::CompileMode::Child(cfg));
-    let files = compile_cache::slots::SlotFiles::new(root.join("slots").join(id), c.slots);
-    exec.set_compile_scheduler(compile_cache::sched::Scheduler::with_slot_files(c.slots, c.cpu_seconds, files));
-    exec.set_lazy_markers(compile_cache::markers::Markers::open(root.join("refused").join(id)));
-    Ok(())
+    drop(store_open);
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::IsolationWorker, None, key, identity, wasi_limits, loaded_bound)
 }
 
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
 /// reply can tell the parent (ADR-0161 D21).
-pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
+pub(crate) fn run_with_request_marks<R>(f: impl FnOnce() -> R) -> (R, RequestMarks) {
     let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
     let r = request::with_request(ctx.clone(), f);
-    (r, ctx.unknown_outcome())
+    (r, RequestMarks { unknown_outcome: ctx.unknown_outcome(), store_fault: ctx.store_fault() })
+}
+
+/// [`run_with_request_marks`] reduced to the unknown-outcome flag, for the tests that pin only it.
+#[cfg(test)]
+pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let (r, marks) = run_with_request_marks(f);
+    (r, marks.unknown_outcome)
+}
+
+/// What the host recorded on the request while the worker ran it.
+pub(crate) struct RequestMarks {
+    pub unknown_outcome: bool,
+    /// The root route whose stored code the fence check refused, with the fault.
+    pub store_fault: Option<(String, crate::registry::CodeFault)>,
 }
 
 /// The debug-only seam that makes a worker describe itself on stderr right after it applied (or skipped) its
@@ -200,13 +196,13 @@ fn print_test_probe() {
     }
 }
 
-/// Worker process (ADR-0019): read one request from stdin, run it in this
-/// process against the shared durable store, write the response to stdout
-/// (stdout carries ONLY the response — all diagnostics go to stderr). `builder`
+/// Worker process (ADR-0019): read one request frame from stdin, run it in this
+/// process against the shared durable store, write the response as one reply frame
+/// to stdout (stdout carries ONLY frames, and the one reply — all diagnostics go to stderr). `builder`
 /// carries the embedder's native verbs so they resolve here as in the parent.
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
-    use std::io::{Read, Write};
-
+    let mut total = phase_timing::worker("total");
+    let read_request = phase_timing::worker("read_request");
     // The OOM killer takes a worker first, as it does the compile child. Written before the process turns
     // non-dumpable, since a non-dumpable process cannot write its own `oom_score_adj` (ADR-0177 D7, ADR-0178).
     #[cfg(target_os = "linux")]
@@ -244,11 +240,25 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         anyhow::Error::from(crate::BootError::refused(m))
     })?;
 
-    // The request carries the compile-cache key, so the raw stdin bytes are wiped on drop too.
-    let mut buf = zeroize::Zeroizing::new(Vec::new());
-    std::io::stdin().read_to_end(&mut buf)?;
+    // Exactly one `request` frame, and nothing else: stdin stays open for the parent's answers, so the worker
+    // cannot read to EOF. The cap is the parent's own constant; an oversize header exits before any allocation.
+    // The request carries the artifact and identity keys. Only the final payload buffer is wiped on drop: the frame
+    // reader's growth copies and stdin's buffer are not.
+    let frame = frames::read_frame(&mut std::io::stdin().lock(), |ty| match ty {
+        frames::FrameType::Request => process_exec::WORKER_REQUEST_CAP,
+        _ => 0,
+    })
+    .map_err(|e| anyhow::anyhow!("read worker request: {e}"))?;
+    if frame.ty != frames::FrameType::Request {
+        anyhow::bail!("read worker request: the first frame is not a request");
+    }
+    let buf = zeroize::Zeroizing::new(frame.payload);
     let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
-    confine_worker(&req)?;
+    drop(read_request);
+    {
+        let _confine = phase_timing::worker("confine");
+        confine_worker(&req)?;
+    }
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
     // wasmtime-wasi's sync shims `block_on` internally (e.g. a guest panic writing to
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
@@ -260,17 +270,6 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
         // local id when it was absent or malformed (pin 9b).
         let _worker_root = telemetry::enter_worker_root();
-        // ADR-0119 D3: root and key come from the parent's request, never from the environment.
-        let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
-            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent_with(
-                root,
-                key.as_str(),
-                req.compile_cache_max_bytes,
-                &req.compile_cache_pins,
-                req.compile_cache_read_only,
-            ),
-            _ => None,
-        };
         if let Some(ms) = req.deadline_unix_ms {
             wasm_exec::set_worker_deadline(ms);
         }
@@ -292,19 +291,44 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             disclose_real: req.identity_disclose_real,
             claims: req.identity_claims.clone(),
         };
-        let cache_root = compile_cache.as_ref().map(|c| c.root().to_path_buf());
-        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, identity, req.loaded_components_max_bytes)?;
-        if let Some(c) = &req.compile {
-            let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
-            install_worker_compile(&mut exec, root, c, worker_child_domain(&req.confinement)).map_err(|m| anyhow::anyhow!(m))?;
+        let executor_build = phase_timing::worker("executor_build");
+        let mut exec = build_worker_executor(req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, identity, req.loaded_components_max_bytes)?;
+        drop(executor_build);
+        // ADR-0180 D2, D5: components come from the parent, opened under the per-boot key. The channel opens here,
+        // after the request is read and the confinement applied. A key without a cap, or a cap without a key, is a
+        // broken request: refusing it here ends the worker without a reply, where skipping it would run the verb
+        // with no way to load anything.
+        match (&req.artifact_key_b64, req.artifact_answer_cap) {
+            (None, 0) => {
+                // Nothing to ask, but the commit request (ADR-0185) and the reply still go through the channel.
+                frames::open_stdio_channel(0);
+            }
+            (Some(k), cap) if cap > 0 => {
+                let raw = zeroize::Zeroizing::new(process_exec::unb64(k.as_str()));
+                if raw.len() != 32 {
+                    anyhow::bail!("the request's artifact key is not 32 bytes of base64");
+                }
+                let boot_key = restact_cwasm::CacheKey::from_bytes(&raw).map_err(|e| anyhow::anyhow!("the request's artifact key: {e}"))?;
+                frames::open_stdio_channel(cap);
+                exec.set_artifact_channel(
+                    boot_key,
+                    Arc::new(move |sha: &str, fp: &restact_cwasm::Fingerprint| {
+                        let hex: String = fp.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                        frames::ask(frames::QueryKind::Artifact, &serde_json::json!({"sha": sha, "fp": hex})).inspect_err(|_| {
+                            // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
+                            // error and write; the parent sees the frame error and answers `internal`.
+                            eprintln!("restactd worker: the artifact channel failed; exiting");
+                            std::process::exit(1);
+                        })
+                    }),
+                );
+            }
+            _ => anyhow::bail!("the request's artifact channel is half open: it needs both a key and an answer cap"),
         }
         exec.set_ancestry_guard(ancestry_guard);
         // The worker holds neither the egress nor the secrets settings; the parent's resolved values are
         // the only source, so a verb's writes meet the same born-governed and mount rules as in process.
         exec.adopt_worker_hand_over(req.egress_connector_prefix.clone(), req.secrets_mount_pattern.clone());
-        if let Some(ms) = req.deadline_unix_ms {
-            exec.set_compile_cache_deadline(ms);
-        }
         if let Some(f) = &req.advertised_features {
             exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
         }
@@ -338,20 +362,23 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let request_deadline = req.compile.as_ref().and_then(|c| c.request_deadline_unix_ms).map(instant_of_unix_ms);
-        let ((result, consumed_fuel, ran_produces, http, superseded), unknown_outcome) = run_in_request_context(|| delegation::with_invoke_actor(req.actor, || wasm_exec::with_request_deadline(request_deadline, || match &req.http_entry {
-            None => {
+        let invoke_phase = phase_timing::worker("invoke");
+        let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) = run_with_request_marks(|| delegation::with_invoke_actor(req.actor, || match (exec.restore_refusal(), &req.http_entry) {
+            // A restore that could not list the deployments holds an empty registry, so every request is refused
+            // before the pin or any resolution (ADR-0016).
+            (Some(e), _) => (Err(e), 0, None, None, false, true),
+            (None, None) => {
                 let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
-                (r, f, p, None, false)
+                (r, f, p, None, false, false)
             }
-            Some(h) => {
+            (None, Some(h)) => {
                 // The pin is checked before any guest code: a record that changed since the parent resolved
                 // it runs nothing and commits nothing (ADR-0161 D13).
                 match process_exec::deployment_pin(&exec, &req.root) {
-                    Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (Err(InvokeError::Superseded(String::new())), 0, None, None, true),
-                    Err(e) => (Err(e), 0, None, None, false),
+                    Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (Err(InvokeError::Superseded(String::new())), 0, None, None, true, false),
+                    Err(e) => (Err(e), 0, None, None, false, false),
                     Ok(_) => match http_verb::frame::HttpEntry::from_wire(&h.method, &h.kind, &h.fields) {
-                        Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false),
+                        Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false, false),
                         Ok(mut entry) => {
                             if let Some(a) = &h.cost_account {
                                 entry = entry.with_account(a.clone());
@@ -360,12 +387,21 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                                 entry = entry.with_verified();
                             }
                             let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
-                            (r, f, p, http, false)
+                            (r, f, p, http, false, false)
                         }
                     },
                 }
             }
-        })));
+        }));
+        drop(invoke_phase);
+        WasmtimeExecutor::emit_code_check_reads();
+        let unknown_outcome = marks.unknown_outcome;
+        // Typed, host-set only: the restore check above, or the fence check refusing the root frame's own route.
+        let store_fault = if restore_fault {
+            Some(process_exec::StoreFaultKind::ReadError)
+        } else {
+            marks.store_fault.filter(|(route, _)| *route == req.root && result.is_err()).map(|(_, f)| f.into())
+        };
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
@@ -397,6 +433,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 http,
                 superseded: false,
                 unknown_outcome,
+                store_fault: None,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -420,20 +457,25 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     http: None,
                     superseded,
                     unknown_outcome,
+                    store_fault,
                 }
             }
         };
         // The response goes out before the executor and the telemetry guard are dropped, which
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
+        let _reply = phase_timing::worker("reply");
         let json = serde_json::to_vec(&resp)?;
-        let mut out = std::io::stdout();
-        out.write_all(&json)?;
-        out.flush()?;
+        frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
         Ok(())
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
+    if total.is_on() {
+        if let Some(kb) = phase_timing::peak_rss_kb() {
+            total.note(format_args!("peak_rss_kb={kb}"));
+        }
+    }
     Ok(())
 }
 

@@ -33,6 +33,10 @@ macro_rules! log_head_sql {
 
 #[cfg(test)]
 mod blob_gc_tests;
+#[cfg(test)]
+mod rt_claim_tests;
+#[cfg(test)]
+mod blob_bounded_tests;
 mod coordinator;
 mod events;
 mod shared;
@@ -883,7 +887,7 @@ fn plaintext_optout() -> io::Result<bool> {
 ///
 /// Every connection runs `READ COMMITTED`, whatever the database or role defaults to: a
 /// transaction that waited on an advisory lock must see the rows committed while it waited
-/// (the per-owner operation cap, the grants paths), and a snapshot taken at the first
+/// (the per-owner operation cap, the registration caps, the grants paths), and a snapshot taken at the first
 /// statement would hide them. The pin is a startup parameter, so it holds for every pool
 /// and for the isolation worker, and `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` drops only the timeout.
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
@@ -925,6 +929,9 @@ mod webhook_replay_tests;
 
 #[cfg(test)]
 mod webhook_account_tests;
+
+#[cfg(test)]
+mod fenced_record_tests;
 
 #[cfg(test)]
 pub(crate) mod identity_key_tests;

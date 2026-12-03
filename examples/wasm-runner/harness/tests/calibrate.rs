@@ -1,6 +1,7 @@
 //! Calibration of the wasm-runner pair (ADR-0162 D13): compile time and peak memory against size,
 //! the per-function and adversarial shapes, the runner's peak for the 32 MiB case, the in-runner hash
-//! cost and inner fuel per second. These are measurements, not checks, so every test is `#[ignore]`:
+//! cost and inner fuel per second. These are measurements, not checks, so every measurement is `#[ignore]`d
+//! (the two guards at the end, which check the drivers still link the pair, are not):
 //!
 //! ```sh
 //! CALIBRATION_RUN=run1 cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml \
@@ -14,12 +15,13 @@
 //! are wall clock around instantiate and call on an outer engine with fuel and epochs off.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use wasm_runner_harness::bindings::{rest_act::plugin, PluginObjectComposeEventLlmHttpHandlerPre};
-use wasm_runner_harness::calibration_shapes::{self as shapes, Burn, Pair as Adapt};
+use wasm_runner_harness::bindings::{rest_act::plugin, runner, PluginObjectComposeEventLlmHttpHandlerPre};
+use wasm_runner_harness::calibration_shapes::{self as shapes, Bulk, Burn, Pair as Adapt};
 use wasm_runner_harness::engine::{self, Env};
 use wasm_runner_harness::frame::{self, Envelope, RunHeader};
 use wasm_runner_harness::{artifact, fixtures, pool_shapes, validate_trap, Doubles};
@@ -84,6 +86,11 @@ fn linker(engine: &Engine) -> Linker<St> {
     plugin::event::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("event");
     plugin::identity::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("identity");
     plugin::llm::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("llm");
+    // The runtime build imports `fuel` where a verb imports `compose`, and the outer world is the HTTP
+    // handler world, so the linker offers fuel, request and response too (as engine::linker does).
+    runner::restactd::wasm_runner::fuel::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("fuel");
+    plugin::request::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("request");
+    plugin::response::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("response");
     l
 }
 
@@ -128,6 +135,8 @@ struct Meas {
     denied: bool,
     wall: Duration,
     stderr: Vec<u8>,
+    /// The fuel the frame handed back to the host (`fuel.settle`), when it settled.
+    left: Option<u64>,
 }
 
 /// One frame into a fresh instance of `component`.
@@ -138,9 +147,11 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
         .spawn(move || {
             let l = linker(&engine);
             let capture = engine::Capture::new(validate_trap::CAPTURE_BYTES);
+            let settled = Arc::new(AtomicU64::new(u64::MAX));
+            let settle_into = settled.clone();
             let mut store = Store::new(
                 &engine,
-                St { wasi: engine::wasi_ctx_capturing(&Env::default(), Some(&capture)), table: ResourceTable::new(), doubles: Doubles::default(), peaks: Peaks { total: 0, peak: 0, denied: false, before: (0, 0) } },
+                St { wasi: engine::wasi_ctx_capturing(&Env::default(), Some(&capture)), table: ResourceTable::new(), doubles: Doubles::default().with_settle(move |n| settle_into.store(n, Ordering::Relaxed)), peaks: Peaks { total: 0, peak: 0, denied: false, before: (0, 0) } },
             );
             store.limiter(|s| &mut s.peaks);
             let pre = l.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmHttpHandlerPre::new).expect("link");
@@ -152,7 +163,8 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
                 Ok(Err(e)) => Err((e.code, e.message)),
                 Err(e) => Err(("trap".to_string(), format!("{e:#}").chars().take(200).collect())),
             };
-            Meas { result, peak: store.data().peaks.peak, denied: store.data().peaks.denied, wall, stderr: capture.contents() }
+            let left = Some(settled.load(Ordering::Relaxed)).filter(|n| *n != u64::MAX);
+            Meas { result, peak: store.data().peaks.peak, denied: store.data().peaks.denied, wall, stderr: capture.contents(), left }
         })
         .expect("spawn")
         .join()
@@ -690,6 +702,46 @@ fn calibrate_inner_fuel_per_second() {
     emit("inner_fuel_per_second", l0, json!(points));
 }
 
+/// `limits.max_inner_memory` of wasm-runner.json: the cap the bulk fixtures are sized to.
+fn inner_memory_cap() -> u64 {
+    let path = fixtures::repo_root().join("examples/wasm-runner/wasm-runner.json");
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).expect("wasm-runner.json");
+    json["limits"]["max_inner_memory"].as_u64().expect("limits.max_inner_memory")
+}
+
+/// Wasmtime checks no fuel while one bulk operation runs, so each of these is one stretch of work the host cannot
+/// stop: a 512 MiB fill, copy and grow, and the instantiation of a 512 MiB memory. `CALIBRATION_POINTS=fill_512mib|...`
+/// picks some. The time is the whole frame (an instantiation of the 512 MiB memory is in every one but the grow's);
+/// the fuel is what the frame settled, so what the operation was charged afterwards.
+#[test]
+#[ignore = "measurement"]
+fn calibrate_bulk() {
+    let r = rig();
+    let cap = inner_memory_cap();
+    assert_eq!(cap, 512 * MIB as u64, "the bulk items are named for a 512 MiB inner cap");
+    let l0 = load1();
+    let mut points = Vec::new();
+    for (name, op) in [("fill_512mib", Bulk::Fill), ("copy_512mib", Bulk::Copy), ("grow_to_512mib", Bulk::Grow), ("instantiate_512mib", Bulk::Instantiate)].into_iter().filter(|c| wanted(c.0)) {
+        let env = r.compiler_validate(&shapes::bulk(op)).unwrap_or_else(|| panic!("{name}: VALIDATE refused the fixture"));
+        let header = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, fixtures::FUEL, cap) };
+        let frame = frame::run_frame(&header, &env.artifact, b"");
+        let mut times = Vec::new();
+        let mut charged = None;
+        for _ in 0..repeat().unwrap_or(5) {
+            let m = call(&r.engine, &r.runner, &frame);
+            if let Err((code, message)) = &m.result {
+                panic!("{name}: the fixture did not return: {code}: {message}");
+            }
+            let used = fixtures::FUEL - m.left.unwrap_or_else(|| panic!("{name}: the frame never settled"));
+            assert_eq!(*charged.get_or_insert(used), used, "{name}: the fuel charged differs between identical calls");
+            times.push(ms(m.wall));
+        }
+        points.push(json!({ "name": name, "time_ms": min(&times), "times_ms": times, "fuel_charged": charged }));
+        eprintln!("  {}", points.last().expect("point"));
+    }
+    emit("bulk_ops", l0, json!(points));
+}
+
 #[test]
 #[ignore = "measurement"]
 fn calibrate_baselines() {
@@ -787,6 +839,21 @@ fn calibrate_anchors() {
     }
 }
 
+/// The bulk fixtures, which are not VALIDATE points, so they stay out of the manifest the Node and workerd drivers walk.
+fn write_bulk_inputs(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).expect("inputs dir");
+    for (file, op) in [("bulk-fill.wasm", Bulk::Fill), ("bulk-copy.wasm", Bulk::Copy), ("bulk-grow.wasm", Bulk::Grow), ("bulk-instantiate.wasm", Bulk::Instantiate)] {
+        std::fs::write(dir.join(file), shapes::bulk(op)).expect("write bulk input");
+    }
+}
+
+/// Writes only the bulk fixtures into `calibration/node/inputs/`, for a bulk-only run that needs neither the runners' builds nor the rest.
+#[test]
+#[ignore = "measurement input"]
+fn calibrate_export_bulk_inputs() {
+    write_bulk_inputs(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../calibration/node/inputs"));
+}
+
 /// Writes the components the Node driver compiles and runs into `calibration/node/inputs/`, so both
 /// engines see byte-identical inputs.
 #[test]
@@ -816,6 +883,7 @@ fn calibrate_export_inputs() {
     put("echo-1MiB.wasm", "echo verb, 1 MiB", &echo);
     put("burn-spin.wasm", "burner, spin", &shapes::burner(Burn::Spin));
     put("burn-mixed.wasm", "burner, mixed", &shapes::burner(Burn::Mixed));
+    write_bulk_inputs(&dir);
     // The shapes VALIDATE accepts that the workerd driver also runs, flagged so the Node driver skips them.
     const ACCEPTED: [(&str, &[&str]); 10] = [
         ("live_values", &["4 KiB", "8 KiB", "16 KiB", "32 KiB", "64 KiB", "256 KiB", "512 KiB", "1 MiB", "2 MiB"]),
@@ -850,4 +918,104 @@ fn calibrate_export_inputs() {
         m["adversarial"] = json!(true);
     }
     std::fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).expect("json")).expect("manifest");
+}
+
+// The guards below run on every `cargo test` (they are not `#[ignore]`d), so a change to the pair's
+// imports that the calibration drivers do not follow fails CI, not the next calibration window.
+
+/// The native calibration's linker links both builds of the pair, as their outer host must.
+#[test]
+fn calibration_linker_links_both_builds() {
+    let r = rig();
+    let l = linker(&r.engine);
+    for (name, c) in [("compiler", &r.compiler), ("runner", &r.runner)] {
+        if let Err(e) = l.instantiate_pre(c) {
+            panic!("calibrate.rs's linker() cannot link the {name} build; add what it imports: {e:#}");
+        }
+    }
+}
+
+/// `subject-kind` → `subjectKind`, the name jco gives a WIT function.
+fn camel(kebab: &str) -> String {
+    let mut out = String::new();
+    let mut up = false;
+    for ch in kebab.chars() {
+        if ch == '-' {
+            up = true;
+        } else if up {
+            out.extend(ch.to_uppercase());
+            up = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Whether `text` binds `name` as a quoted stub name (`'name'`) or a key or export (`name:`, `name =`).
+fn binds(text: &str, name: &str) -> bool {
+    if text.contains(&format!("'{name}'")) {
+        return true;
+    }
+    text.match_indices(name).any(|(i, _)| {
+        let before = text[..i].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        let rest = text[i + name.len()..].trim_start();
+        before && (rest.starts_with(':') || (rest.starts_with('=') && !rest.starts_with("==")))
+    })
+}
+
+/// The rest-act and restactd interfaces the runtime build imports, unversioned, each with its functions.
+fn runner_host_imports() -> Vec<(String, Vec<String>)> {
+    use wasmtime::component::types::ComponentItem;
+    let r = rig();
+    let mut out = Vec::new();
+    for (name, item) in r.runner.component_type().imports(&r.engine) {
+        if name.starts_with("wasi:") {
+            continue;
+        }
+        let ComponentItem::ComponentInstance(inst) = item.ty else { panic!("{name} is not an instance import") };
+        let fns = inst.exports(&r.engine).filter(|(_, i)| matches!(i.ty, ComponentItem::ComponentFunc(_))).map(|(f, _)| camel(f)).collect::<Vec<_>>();
+        // An interface of types alone (`types`) has nothing for a driver to bind.
+        if !fns.is_empty() {
+            out.push((name.split('@').next().unwrap_or(name).to_string(), fns));
+        }
+    }
+    assert!(!out.is_empty(), "the runtime build imports no rest-act or restactd interface");
+    out
+}
+
+/// The Node and workerd drivers give the runtime build every rest-act and restactd function it imports;
+/// jco refuses to instantiate a component with an import left undefined.
+#[test]
+fn calibration_js_drivers_bind_every_runner_import() {
+    let dir = fixtures::repo_root().join("examples/wasm-runner/calibration");
+    let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let lib = read("node/lib.mjs");
+    let worker = read("workerd/worker.mjs");
+    let mut missing = Vec::new();
+    for (iface, fns) in runner_host_imports() {
+        let key = format!("'{iface}':");
+        // Node: lib.mjs maps the interface to a module (`fuel`, `host`) or to a stub family (`stubs.<x>`).
+        let node = lib.split_once(&key).map(|(_, rest)| rest.split(',').next().unwrap_or("").trim().to_string());
+        let node_text = match node.as_deref() {
+            None => None,
+            Some(m) => match m.strip_prefix("stubs.") {
+                Some(fam) => read("node/imports/unstubbed.js").lines().find(|l| l.starts_with(&format!("export const {fam} ="))).map(str::to_string),
+                None => Some(read(&format!("node/imports/{m}.js"))),
+            },
+        };
+        // workerd: the entry runs from its key to the next line that opens another interface key.
+        let worker_text = worker.split_once(&key).map(|(_, rest)| {
+            let mut lines = rest.lines();
+            let first = lines.next().unwrap_or("").to_string();
+            lines.take_while(|l| !(l.trim_start().starts_with('\'') && l.contains("':"))).fold(first, |acc, l| acc + "\n" + l)
+        });
+        for (driver, text) in [("node", node_text), ("workerd", worker_text)] {
+            match text {
+                None => missing.push(format!("{driver}: no entry for {iface}")),
+                Some(t) => missing.extend(fns.iter().filter(|f| !binds(&t, f)).map(|f| format!("{driver}: {iface}.{f}"))),
+            }
+        }
+    }
+    assert!(missing.is_empty(), "the calibration drivers do not bind these runner imports: {missing:?}");
 }

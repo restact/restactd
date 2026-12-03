@@ -12,6 +12,10 @@ cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
 . ./lib.sh
 
+# These cells test HTTP-verb result shapes; the reference host sends no ownership marker, so the
+# bridge's default would hide and refuse the actions before the host sees them.
+export RESTACT_MCP_FOREIGN_ACTIONS=allow
+
 require_jq
 require_host_bin
 require_js_runner

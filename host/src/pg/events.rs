@@ -2282,7 +2282,7 @@ mod tests {
         let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
         let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
         let regs = Arc::new(crate::registrations::RegState::new(store, true, 1, 1000, 1000, 0));
-        regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
+        regs.test_insert(rec.clone());
         crate::tests::http_tests::with_regs(st, regs)
     }
 
@@ -2312,7 +2312,7 @@ mod tests {
             let row = outcome_row(&mut c, "s1002c").await;
             assert_eq!((row.0.as_deref(), row.2), (Some("ok"), 0), "the ok after the peer's error was lost: {row:?}");
             assert_eq!(row.1.as_deref(), Some("trap"), "an ok keeps the last error");
-            let live = sb.regs.live.read().unwrap().get("s1002c").cloned().expect("live");
+            let live = sb.regs.snapshot().get("s1002c").cloned().expect("live");
             assert_eq!(live.outcome.last.as_deref(), Some("ok"), "the node's copy caught up with the row");
             // Write on change still holds across nodes: an ok over a stored ok is not written.
             let before: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'").fetch_one(&mut c).await.expect("at");
@@ -3013,7 +3013,7 @@ mod tests {
             let rec = sub_rec(id, topic);
             pg.store.put_registration(&rec).expect("put");
             let regs = Arc::new(crate::registrations::RegState::new(pg.store.clone(), true, 1, 1000, 1000, 0));
-            regs.live.write().unwrap().insert(rec.id.clone(), rec);
+            regs.test_insert(rec);
             st = crate::tests::http_tests::with_regs(st, regs);
         }
         assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
@@ -3209,7 +3209,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reply = dir.path().join("reply.json");
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", reply.display())).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
         let bus = inner.event_bus();
@@ -3229,7 +3229,7 @@ mod tests {
         let mut events = vec![serde_json::json!([topic, "note", format!(r#"{{"m":"{marker}"}}"#), true])];
         events.extend(extra.as_array().cloned().unwrap_or_default());
         let body = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events, "pending_marks": pending });
-        std::fs::write(&n.reply, body.to_string()).unwrap();
+        std::fs::write(&n.reply, crate::frames::reply_frame(body.to_string().as_bytes())).unwrap();
         let pe = n.pe.clone();
         tokio::task::spawn_blocking(move || {
             let _ = pe.invoke("any:thing", Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());

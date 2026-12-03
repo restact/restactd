@@ -69,26 +69,11 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::commit_deploy(self, route, bytes, prepared, opts)
     }
-    fn object_create_held(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_create_held(self, object_path, principal)
-    }
-    fn object_create_held_origin(&self, object_path: &str, principal: &Principal, origin: crate::ancestry_guard::CreateOrigin) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_create_held_origin(self, object_path, principal, origin)
-    }
-    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        WasmtimeExecutor::object_fire_created(self, object_path, principal)
-    }
-    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
-        WasmtimeExecutor::object_publish_created(self, object_path, principal)
-    }
-    fn object_discard_created(&self, object_path: &str) {
-        WasmtimeExecutor::object_discard_created(self, object_path)
-    }
     fn register_script_runtime(
         &self,
         media_type: &str,
         wasm: &[u8],
-    ) -> std::result::Result<String, DeployError> {
+    ) -> std::result::Result<String, RunnerRegisterError> {
         WasmtimeExecutor::register_script_runtime(self, media_type, wasm)
     }
     fn invoke(
@@ -109,6 +94,9 @@ impl Executor for WasmtimeExecutor {
         entry: crate::http_verb::frame::HttpEntry,
     ) -> std::result::Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
         WasmtimeExecutor::invoke_http(self, route, required, principal, input, entry)
+    }
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        WasmtimeExecutor::restore_refusal(self)
     }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
@@ -293,6 +281,9 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
     ) -> crate::executors::ObjectRepr {
+        if self.restore_refusal().is_some() {
+            return crate::executors::ObjectRepr::Fault;
+        }
         WasmtimeExecutor::object_get_repr(self, object_path, principal)
     }
     fn object_put(
@@ -302,6 +293,7 @@ impl Executor for WasmtimeExecutor {
         incoming: crate::store::Attrs,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
+        self.refuse_unknown_registry()?;
         WasmtimeExecutor::object_put(self, object_path, principal, incoming, pre)
     }
     fn object_put_origin(
@@ -313,6 +305,7 @@ impl Executor for WasmtimeExecutor {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
+        self.refuse_unknown_registry()?;
         WasmtimeExecutor::object_put_origin(self, object_path, principal, incoming, removals, pre, origin)
     }
     #[allow(clippy::too_many_arguments)]
@@ -339,6 +332,7 @@ impl Executor for WasmtimeExecutor {
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
+        self.refuse_unknown_registry()?;
         WasmtimeExecutor::object_put_blob_origin(self, object_path, principal, content_type, bytes, pre, origin)
     }
     fn object_get_blob_checked(
@@ -346,6 +340,7 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
+        self.refuse_unknown_registry()?;
         WasmtimeExecutor::object_get_blob_checked(self, object_path, principal)
     }
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
@@ -353,6 +348,9 @@ impl Executor for WasmtimeExecutor {
     }
     fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
+    }
+    fn object_write_allowed_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_write_allowed_checked(self, object_path, principal)
     }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
@@ -405,6 +403,7 @@ impl Executor for WasmtimeExecutor {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
+        self.refuse_unknown_registry()?;
         WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
     }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {

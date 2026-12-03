@@ -116,7 +116,7 @@ caller::scopes()       -> Vec<String>
 caller::groups()       -> Vec<String>
 caller::claim("dept")  -> Option<String>   // None unless the operator lists the name
 caller::subject_kind() -> caller::SubjectForm  // Real | Pairwise (subject() is pairwise by default, ADR-0173)
-object::set_subject(name) / set_subject_at(path, name)  // store the REAL subject (feature object-set-subject)
+object::set_subject(name) / set_subject_at(path, name)  // store the REAL subject (feature object-set-subject); needs scope identity:disclose on the caller's token
 ```
 
 `caller::invoker()` / `caller::actor()` are not wrapped; call them raw as

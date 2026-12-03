@@ -12,6 +12,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::tests::BlobUnbounded;
 use std::path::PathBuf;
 use crate::store::AttrsExt;
 use std::sync::atomic::AtomicU64;
@@ -100,7 +101,7 @@ pub(crate) fn mk_state(
 }
 
 /// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
-/// tests can exercise the coupled (`auto-create`/`strict`) deploy gate + DELETE
+/// tests can exercise the coupled (`strict`) deploy gate + DELETE
 /// cascade.
 pub(crate) fn mk_state_bound(
     exec: Arc<dyn crate::executors::Executor>,
@@ -178,6 +179,7 @@ pub(crate) fn mk_state_bound(
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
@@ -553,7 +555,7 @@ async fn put_source_code_as(
 
 /// A fresh ephemeral state with an explicit object-binding mode (ADR-0030).
 /// `pub(crate)` (ADR-0100 D4) so `spans_tests.rs`'s own router-level tests can
-/// drive the strict/auto-create deploy gate and DELETE cascade under the
+/// drive the strict deploy gate and DELETE cascade under the
 /// capture layer — the same visibility rationale as `mk_state`'s own comment
 /// above, extended to this sibling builder.
 pub(crate) fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
@@ -628,6 +630,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
@@ -675,6 +678,7 @@ async fn discovery_advertises_features_and_default_caps() {
         "composition",
         "code-management",
         "object-data-access",
+        "object-data-read",
         "object-listing",
         "object-listing-prefix",
         "caller-identity",
@@ -852,7 +856,7 @@ async fn schemas_lifecycle_post_code_rollback_and_policy() {
     );
     assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "policy rewrite");
     assert_eq!(
-        put_json_as(&st, "/v1/vs:lc/props", &alice, br#"[{"name":"ok"}]"#).await,
+        put_json_as(&st, "/v1/vs:lc/props", &alice, br#"{"dataProperties":[{"name":"ok"}]}"#).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "props rewrite");
@@ -2121,8 +2125,8 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     let st = fresh_state();
     deploy_demo(&st, "verb=propz:dollar&kind=function", &demo).await;
     for body in [
-        &br#"[{"name":"$owner"}]"#[..],
-        &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+        &br#"{"dataProperties":[{"name":"$owner"}]}"#[..],
+        &br#"{"dataProperties":[{"name":"ok"},{"name":"$policy","final":true}]}"#[..],
         &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
     ] {
         let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", body)).await;
@@ -2130,7 +2134,7 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     }
     let (_, b) = get(&st, "/v1/propz:dollar/props").await;
     assert!(!b.contains("$owner") && !b.contains("$policy") && !b.contains("\"ok\""), "{b}");
-    let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", br#"[{"name":"ok"}]"#)).await;
+    let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", br#"{"dataProperties":[{"name":"ok"}]}"#)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
@@ -2144,7 +2148,7 @@ async fn management_props_bounds_name_type_and_count() {
     let uri = "/v1/propz:bound/props";
     let put = |body: String| {
         let st = st.clone();
-        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+        async move { let body = format!(r#"{{"dataProperties":{body}}}"#); let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
     };
     let a = |n: usize| "a".repeat(n);
 
@@ -2200,7 +2204,7 @@ async fn management_props_bounds_scope_acl_and_default() {
     let uri = "/v1/propz:bound2/props";
     let put = |body: String| {
         let st = st.clone();
-        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+        async move { let body = format!(r#"{{"dataProperties":{body}}}"#); let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
     };
     // Assert a refusal naming `needle` that leaves the stored declarations equal to `stored`.
     async fn refused(st: &Arc<AppState>, uri: &str, stored: &str, r: (StatusCode, String), needle: &str) {
@@ -2262,7 +2266,7 @@ async fn management_props_refuses_unknown_members() {
         async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
     };
     // Every known member together, then a GET -> PUT round trip of the exact served body.
-    let all = r#"[{"name":"k","scope":"shared","final":true,"type":"string","default":"d","inherit":false,"acl":{"read":["public"],"write":["owner"]}},{"name":"i","inherit":true}]"#;
+    let all = r#"{"dataProperties":[{"name":"k","scope":"shared","final":true,"type":"string","default":"d","inherit":false,"acl":{"read":["public"],"write":["owner"]}},{"name":"i","inherit":true}]}"#;
     let (s, b) = put(all).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
     let (_, stored) = get(&st, uri).await;
@@ -2271,13 +2275,13 @@ async fn management_props_refuses_unknown_members() {
     let (_, stored) = get(&st, uri).await;
 
     let cases: [(&str, &str); 7] = [
-        (r#"[{"name":"x","scop":"shared"}]"#, "unknown member 'scop'"),
-        (r#"[{"name":"x","Final":true}]"#, "unknown member 'Final'"),
-        (r#"[{"name":"x","acl":{"manage":["owner"]}}]"#, "unknown acl member 'manage'"),
-        (r#"[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]"#, "unknown acl member 'Write'"),
+        (r#"{"dataProperties":[{"name":"x","scop":"shared"}]}"#, "unknown member 'scop'"),
+        (r#"{"dataProperties":[{"name":"x","Final":true}]}"#, "unknown member 'Final'"),
+        (r#"{"dataProperties":[{"name":"x","acl":{"manage":["owner"]}}]}"#, "unknown acl member 'manage'"),
+        (r#"{"dataProperties":[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]}"#, "unknown acl member 'Write'"),
         (r#"{"dataProperties":[{"name":"x"}],"extra":1}"#, "unknown member 'extra'"),
-        (r#"[{"name":"x","bad\u0001":1}]"#, "unknown member 'bad\\\\u{1}'"),
-        (r#"[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]"#, "unknown acl member 'delete'"),
+        (r#"{"dataProperties":[{"name":"x","bad\u0001":1}]}"#, "unknown member 'bad\\\\u{1}'"),
+        (r#"{"dataProperties":[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]}"#, "unknown acl member 'delete'"),
     ];
     for (body, needle) in cases {
         let (s, b) = put(body).await;
@@ -2288,9 +2292,65 @@ async fn management_props_refuses_unknown_members() {
         assert_eq!(stored, after, "a refused PUT must leave the prior declarations");
     }
     // Non-object declaration / acl stay 400.
-    for body in [r#"["x"]"#, r#"[{"name":"x","acl":["public"]}]"#] {
+    for body in [r#"{"dataProperties":["x"]}"#, r#"{"dataProperties":[{"name":"x","acl":["public"]}]}"#] {
         assert_eq!(put(body).await.0, StatusCode::BAD_REQUEST, "{body}");
     }
+}
+
+/// The `props` wire shape: GET serves `{"dataProperties":[...]}`, PUT accepts only that object (a
+/// bare array, a missing or non-array `dataProperties` and any other member are `400 invalid-input`
+/// that change nothing), and a PUT replaces every declaration.
+#[tokio::test]
+async fn management_props_wire_shape_is_the_dataproperties_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:shape&kind=function", &demo).await;
+    let uri = "/v1/propz:shape/props";
+    let put = |body: &str| {
+        let st = st.clone();
+        let body = body.to_string();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    let names = |b: &str| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(b).expect("json");
+        assert_eq!(v.as_object().map(|o| o.len()), Some(1), "only dataProperties: {b}");
+        v["dataProperties"].as_array().expect("array").iter().map(|d| d["name"].as_str().unwrap_or("").to_string()).collect()
+    };
+    let (s, b) = get(&st, uri).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(names(&b).is_empty(), "{b}");
+
+    let (s, b) = put(r#"{"dataProperties":[{"name":"a"},{"name":"b","scope":"shared"}]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (_, stored) = get(&st, uri).await;
+    assert_eq!(names(&stored), ["a", "b"]);
+    // The served body is a valid PUT body.
+    assert_eq!(put(&stored).await.0, StatusCode::NO_CONTENT);
+
+    for body in [
+        r#"[{"name":"z"}]"#,
+        r#"[]"#,
+        r#"{}"#,
+        r#"{"dataProperties":[{"name":"z"}],"extra":1}"#,
+        r#"{"properties":[{"name":"z"}]}"#,
+        r#"{"dataProperties":{"name":"z"}}"#,
+        r#"{"dataProperties":null}"#,
+        r#"{"dataProperties":[{"name":"z","extra":1}]}"#,
+        r#"{"dataProperties":[{"name":"z","acl":{"extra":[]}}]}"#,
+    ] {
+        let (s, b) = put(body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {b}");
+        assert!(b.contains("invalid-input"), "{body}: {b}");
+        let (_, after) = get(&st, uri).await;
+        assert_eq!(stored, after, "{body}: a refused PUT changes nothing");
+    }
+
+    // A PUT replaces every declaration, including with none.
+    let (s, _) = put(r#"{"dataProperties":[{"name":"c"}]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(names(&get(&st, uri).await.1), ["c"]);
+    assert_eq!(put(r#"{"dataProperties":[]}"#).await.0, StatusCode::NO_CONTENT);
+    assert!(names(&get(&st, uri).await.1).is_empty());
 }
 
 /// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
@@ -2300,7 +2360,7 @@ async fn management_props_refuses_a_default_nested_past_the_bound() {
     let st = fresh_state();
     deploy_demo(&st, "verb=propz:deep&kind=function", &demo).await;
     let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
-    let body = |n: usize| format!(r#"[{{"name":"d","default":{}}}]"#, nest(n));
+    let body = |n: usize| format!(r#"{{"dataProperties":[{{"name":"d","default":{}}}]}}"#, nest(n));
     let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(65).as_bytes())).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (_, b) = get(&st, "/v1/propz:deep/props").await;
@@ -2343,7 +2403,7 @@ async fn management_props_get_put_and_errors() {
             .method("PUT")
             .uri("/v1/propz:op/props")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(&br#"[{"name":"count","scope":"shared"}]"#[..]))
+            .body(Body::from(&br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#[..]))
             .unwrap(),
     )
     .await;
@@ -3410,10 +3470,11 @@ async fn rollback_object_binding_ownership_exempt_for_write_grantee() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, "/v1/obr", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=obr:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     assert_eq!(put_code_as(&st, "/v1/obr:v/code", &alice, &wc).await, StatusCode::NO_CONTENT);
     // Open the verb's OWN write policy to the world — bob's rollback is
@@ -3519,8 +3580,8 @@ async fn object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback(
 /// Chris-ruled 2026-08-12): under `RESTACT_OBJECT_BINDING=strict`, a
 /// non-owner caller holding an ORDINARY registration `write` grant on the
 /// verb (not the object, and not a public grant) may roll it back — the
-/// exemption holds under `strict`, not just `auto-create` (the previous test
-/// above uses `auto-create`; this is the mode the live finding was against).
+/// exemption holds for an ordinary write grantee under `strict` (the previous test
+/// above covers the same rule with the verb's own policy opened to the world).
 /// The exemption is narrow: the SAME caller, on the SAME verb, is still
 /// refused a REAL code replacement (`PUT :verb/code`) — proving the
 /// exemption does not leak from rollback to deployment.
@@ -3619,7 +3680,7 @@ async fn rollback_target_naming_a_purged_blob_is_409_not_500() {
     let purged_sha = "e".repeat(64);
     rec.history[0].sha256 = purged_sha.clone();
     store.put_deployment(&rec).unwrap();
-    assert!(store.get_blob(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
+    assert!(store.blob_unbounded(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
 
     let (s, b) = rollback_as(&st, "/v1/rb:purged/rollback", &alice, &purged_sha, None, None).await;
     assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 503 unavailable: {b}");
@@ -4439,41 +4500,6 @@ async fn strict_binding_root_owner_defines_behavior_for_foreign_entities() {
     );
 }
 
-/// `auto-create` covers the same fresh-key attack for an EXISTING object, and
-/// differs only where the object is absent: it mints it caller-owned instead of
-/// refusing. So it is the weaker of the two coupled modes for this threat — a
-/// squatter reaches any path that is not yet an object — and `strict` is the one
-/// to recommend when the application creates its own object graph.
-#[tokio::test]
-async fn auto_create_binding_gates_a_fresh_key_on_an_existing_foreign_object() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = auth_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    assert_eq!(
-        put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await,
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        upload_as(&st, "verb=ws/alicews:evil&kind=action", &bob, &demo)
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    // The absent-object half: bob mints (and owns) the object he deploys on.
-    assert_eq!(
-        upload_as(&st, "verb=ws/notyet:squat&kind=action", &bob, &demo)
-            .await
-            .0,
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        get_as(&st, "/v1/ws/notyet", &bob).await.0,
-        StatusCode::OK,
-        "auto-create minted the object it deployed on"
-    );
-}
-
 /// Compatibility: on an ANONYMOUS-OPEN host the coupled gate is transparent for
 /// ownership (every caller is `anonymous`, so every object matches), leaving only
 /// strict's existence requirement — the pre-existing ADR-0030 behavior. Nothing
@@ -4501,7 +4527,7 @@ async fn discovery_redacts_property_defaults_and_acls() {
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=conf:probe&kind=action", &obj).await;
-    let props = br#"[{"name":"apikey","default":"SECRET-XYZ","acl":{"read":["sub:alice"],"write":["owner"]}}]"#;
+    let props = br#"{"dataProperties":[{"name":"apikey","default":"SECRET-XYZ","acl":{"read":["sub:alice"],"write":["owner"]}}]}"#;
     assert_eq!(
         send(&st, put_json("/v1/conf:probe/props", props)).await.0,
         StatusCode::NO_CONTENT
@@ -5698,7 +5724,7 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
         &st,
         "/v1/vault/{id}:probe/props",
         &alice,
-        br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#,
+        br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#,
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -5765,7 +5791,7 @@ async fn prop_matcher_per_instance_acl() {
         &st,
         "/v1/mail/{id}:probe/props",
         &alice,
-        br#"[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for","owner"],"write":["public"]}}]"#,
+        br#"{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for","owner"],"write":["public"]}}]}"#,
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -9009,7 +9035,7 @@ async fn object_property_acl_and_final() {
         &st,
         put_json(
             "/v1/acl/{id}:probe/props",
-            br#"[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}},{"name":"once","final":true}]"#,
+            br#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}},{"name":"once","final":true}]}"#,
         ),
     )
     .await;
@@ -9037,10 +9063,10 @@ async fn property_conflict_across_verbs_is_409() {
     let st = fresh_state();
     deploy_demo(&st, "verb=cfl:a&kind=action", &obj).await;
     deploy_demo(&st, "verb=cfl:b&kind=action", &obj).await;
-    let (s, _, _) = send(&st, put_json("/v1/cfl:a/props", br#"[{"name":"tag"}]"#)).await;
+    let (s, _, _) = send(&st, put_json("/v1/cfl:a/props", br#"{"dataProperties":[{"name":"tag"}]}"#)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     // A different verb on the same object cannot re-declare the same property.
-    let (s, _, _) = send(&st, put_json("/v1/cfl:b/props", br#"[{"name":"tag"}]"#)).await;
+    let (s, _, _) = send(&st, put_json("/v1/cfl:b/props", br#"{"dataProperties":[{"name":"tag"}]}"#)).await;
     assert_eq!(s, StatusCode::CONFLICT);
 }
 
@@ -9160,7 +9186,7 @@ async fn object_capability_shape_read_filters_properties_and_children() {
     // public so bob can still invoke, and the property ACLs use explicit matchers.
     deploy_demo_as(&st, "verb=vault:probe&kind=action&exec=public", &alice, &obj).await;
     deploy_demo_as(&st, "verb=vault/{id}:probe&kind=action&exec=public", &alice, &obj).await;
-    let acl = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#;
+    let acl = br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#;
     assert_eq!(
         put_json_as(&st, "/v1/vault:probe/props", &alice, acl).await,
         StatusCode::NO_CONTENT
@@ -9952,7 +9978,7 @@ async fn verb_descriptor_renders_world_produces_and_props() {
         &st,
         put_json(
             "/v1/desc/{id}:probe/props",
-            br#"[{"name":"tag","scope":"shared"}]"#,
+            br#"{"dataProperties":[{"name":"tag","scope":"shared"}]}"#,
         ),
     )
     .await;
@@ -11005,7 +11031,7 @@ async fn js_data_properties_shared_instance_final() {
         &st,
         put_json(
             "/v1/dp/{id}:bump/props",
-            br#"[{"name":"count","scope":"shared"}]"#,
+            br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#,
         ),
     )
     .await;
@@ -11042,7 +11068,7 @@ async fn js_data_properties_shared_instance_final() {
         &st,
         put_json(
             "/v1/dpf/{id}:bump/props",
-            br#"[{"name":"count","final":true}]"#,
+            br#"{"dataProperties":[{"name":"count","final":true}]}"#,
         ),
     )
     .await;
@@ -12973,6 +12999,7 @@ fn oidc_state() -> Arc<AppState> {
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        claim_limiter: Arc::new(crate::claim_limiter::ClaimLimiter::new(crate::claim_limiter::DEFAULT_SIZE)),
         read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
@@ -13468,6 +13495,9 @@ async fn options_on_verbs_and_unknown() {
 
 const ID_CLAIMS: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write","groups":["builders","mods"],"dept":"eng"}"#;
 
+// The same caller, who also consents to a verb storing their subject (ADR-0181).
+const ID_CLAIMS_CONSENT: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write identity:disclose","groups":["builders","mods"],"dept":"eng"}"#;
+
 #[tokio::test]
 async fn js_caller_identity() {
     // A JS verb reads its caller via the ambient `caller.*` globals (ADR-0027):
@@ -13541,7 +13571,7 @@ async fn subject_functions_link_wasm_tier() {
     let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
     let st = auth_state();
-    let alice = mint(ID_CLAIMS);
+    let alice = mint(ID_CLAIMS_CONSENT);
     deploy_demo_as(&st, "verb=sk:who&kind=action&exec=public", &alice, &ident).await;
     deploy_demo_as(&st, "verb=sk:obj&kind=action&exec=public", &alice, &obj).await;
 
@@ -13568,7 +13598,7 @@ async fn subject_functions_link_wasm_tier() {
 #[tokio::test]
 async fn subject_functions_link_js_tier() {
     let Some(st) = js_auth_state() else { return };
-    let alice = mint(ID_CLAIMS);
+    let alice = mint(ID_CLAIMS_CONSENT);
     let src = "function invoke(i){\
         if(i=='kind') return caller.subjectKind();\
         try { if(i=='set') obj.setSubject('who'); else obj.setSubjectAt('other/1','who'); return 'ok'; }\
@@ -13590,7 +13620,7 @@ async fn subject_functions_link_js_tier() {
 #[tokio::test]
 async fn subject_functions_link_python_tier() {
     let Some(st) = py_auth_state() else { return };
-    let alice = mint(ID_CLAIMS);
+    let alice = mint(ID_CLAIMS_CONSENT);
     let src = "def invoke(i):\n    if i == 'kind':\n        return caller.subject_kind()\n    try:\n        if i == 'set':\n            obj.set_subject('who')\n        else:\n            obj.set_subject_at('other/1', 'who')\n        return 'ok'\n    except Exception as e:\n        return 'ERR:' + str(e)\n";
     let (s, b) = upload_src_as(&st, "verb=skpy:v&kind=action&lang=text/x-python&exec=public", &alice, "text/x-python", src).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -13637,7 +13667,7 @@ async fn wildcard_compose_and_runs_as_owner() {
         &st,
         "/v1/box:accept/props",
         &alice,
-        br#"[{"name":"lastAccepted","acl":{"read":["public"],"write":["owner"]}}]"#,
+        br#"{"dataProperties":[{"name":"lastAccepted","acl":{"read":["public"],"write":["owner"]}}]}"#,
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -14659,10 +14689,7 @@ async fn object_binding_advertised_in_discovery() {
     );
 
     // A coupled server advertises its mode and the token.
-    for (mode, name) in [
-        (crate::policy::ObjectBinding::Strict, "strict"),
-        (crate::policy::ObjectBinding::AutoCreate, "auto-create"),
-    ] {
+    for (mode, name) in [(crate::policy::ObjectBinding::Strict, "strict")] {
         let st = fresh_state_bound(mode);
         let (_, body) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -14736,55 +14763,12 @@ async fn object_binding_strict_allows_after_object_created() {
 }
 
 #[tokio::test]
-async fn object_binding_autocreate_materializes_object() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    // Absent before deploy.
-    assert_eq!(get(&st, "/v1/aaa").await.0, StatusCode::NOT_FOUND);
-    deploy_demo(&st, "verb=aaa:do&kind=action", &demo).await;
-    // GET now returns 200 {} (auto-created, empty, caller-owned).
-    let (s, body) = get(&st, "/v1/aaa").await;
-    assert_eq!(
-        s,
-        StatusCode::OK,
-        "auto-created object should be GETable: {body}"
-    );
-    assert_eq!(body.trim(), "{}");
-    // …and is listed in the object collection (anonymous-owned, anonymous caller).
-    let (s, body) = get(&st, "/v1").await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(
-        body.contains("\"aaa\""),
-        "auto-created object should be listed: {body}"
-    );
-}
-
-/// N4 (ADR-0109 D12): the reserved delegation namespace (`tokens/grants…`,
-/// `tokens/exchange…`) is never materialized as an object by a verb deploy under
-/// `auto-create`, exactly as the data plane refuses to write it. The verb itself
-/// still deploys (201), and a sibling path (`tokens/grantsx`) still auto-creates.
-#[tokio::test]
-async fn n4_autocreate_never_materializes_reserved_delegation_objects() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    deploy_demo(&st, "verb=tokens/grants:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/grants/a:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/exchange:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/exchange/x:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/grantsx:do&kind=action", &demo).await;
-    for p in ["tokens/grants", "tokens/grants/a", "tokens/exchange", "tokens/exchange/x", "tokens/gr%61nts"] {
-        let (s, body) = get(&st, &format!("/v1/{p}")).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{p} must not have been auto-created: {body}");
-    }
-    assert_eq!(get(&st, "/v1/tokens/grantsx").await.0, StatusCode::OK, "a sibling path still auto-creates");
-}
-
-#[tokio::test]
 async fn object_binding_coupled_delete_cascades_to_verbs() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    assert_eq!(send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
     deploy_demo(&st, "verb=obj:act&kind=action", &demo).await;
-    // The object exists (auto-created) and the verb's code is readable.
+    // The object exists and the verb's code is readable.
     assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::OK);
     assert_eq!(get(&st, "/v1/obj:act/code").await.0, StatusCode::OK);
     // DELETE the object → 204, cascading to the bound verb (coupled mode).
@@ -14812,7 +14796,7 @@ async fn object_binding_implicit_delete_keeps_verbs() {
     assert_eq!(
         get(&st, "/v1/obj").await.0,
         StatusCode::NOT_FOUND,
-        "no auto-create in implicit"
+        "implicit does not create the object a verb is deployed on"
     );
     assert_eq!(
         send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0,
@@ -14841,12 +14825,13 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let st = with_reset_policy(st, &["sub:ops"]);
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys a verb → auto-creates object `proj`, owned by Alice.
+    // Alice creates object `proj` (hers), then deploys a verb on it.
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     let (s, b) = upload_as(&st, "verb=proj:a&kind=action", &alice, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     // Bob may NOT add a verb to Alice's object → 403 (no cross-owner verb table).
@@ -15063,11 +15048,12 @@ async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys a verb → auto-creates object `proj` (owned by Alice).
+    // Alice creates object `proj` (hers), then deploys a verb on it.
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(
         upload_as(&st, "verb=proj:v&kind=action", &alice, &demo)
             .await
@@ -15121,11 +15107,12 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys (auto-creates object `ob`) and opens the verb to world-write.
+    // Alice creates object `ob`, deploys on it and opens the verb to world-write.
+    assert_eq!(put_json_as(&st, "/v1/ob", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(
         upload_as(&st, "verb=ob:v&kind=action", &alice, &demo)
             .await
@@ -15145,7 +15132,7 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
     let mutating: &[(&str, &str, &[u8], &str)] = &[
         ("PUT", "code", b"\0asm\x01\0\0\0", "application/wasm"),
         ("PUT", "policy", br#"{"read":"public"}"#, "application/json"),
-        ("PUT", "props", b"[]", "application/json"),
+        ("PUT", "props", br#"{"dataProperties":[]}"#, "application/json"),
         ("DELETE", "code", b"", "application/json"),
     ];
     for (method, prop, body, ct) in mutating {
@@ -15165,30 +15152,6 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
     }
     // A READ is governed by the verb's read policy (public), NOT object ownership.
     assert_eq!(get_as(&st, "/v1/ob:v/meta", &bob).await.0, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn object_binding_autocreate_rejected_upload_leaves_no_object() {
-    // SEC-3: auto-create happens only AFTER a successful deploy, so a rejected
-    // (invalid) upload does not mint a permanent squatted object.
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    let (s, _) = upload(
-        &st,
-        "verb=ghost:do&kind=action",
-        Some("application/wasm"),
-        b"not a component",
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        get(&st, "/v1/ghost").await.0,
-        StatusCode::NOT_FOUND,
-        "rejected upload must not mint an object"
-    );
-    assert!(
-        !get(&st, "/v1").await.1.contains("ghost"),
-        "ghost object must not be listed"
-    );
 }
 
 // ---- operator clean-reset (POST /admin/reset, ADR-0047) -------------------
@@ -15289,7 +15252,6 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
     // production process-isolation split could): the reset must clear the
     // registrations through RegState's own handle, not assume the executor's
     // wipe covered them.
-    use crate::sync::RwLockExt;
     let st = with_reset_policy(fresh_state(), &["public"]);
     let rec = crate::store::RegistrationRecord {
         id: "sch-1".into(),
@@ -15305,10 +15267,10 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
         outcome: Default::default(),
     };
     st.regs.store.put_registration(&rec).unwrap();
-    st.regs.live.write_safe().insert(rec.id.clone(), rec);
+    st.regs.test_insert(rec);
     let (s, _) = post(&st, "/admin/reset", b"").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(st.regs.live.read_safe().is_empty(), "live registry cleared");
+    assert!(st.regs.snapshot().is_empty(), "live registry cleared");
     assert!(
         st.regs.store.registrations().unwrap().is_empty(),
         "registration records deleted"
@@ -15967,7 +15929,6 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
     // #980 (registrations): rows owned by "anonymous" (written before auth was
     // enabled) are not listable or readable by an anonymous caller on an auth host;
     // DELETE is the M3 401. A no-auth host keeps serving them.
-    use crate::sync::RwLockExt;
     fn seed(st: &Arc<AppState>, id: &str, kind: &str) {
         let rec = crate::store::RegistrationRecord {
             id: id.into(),
@@ -15983,7 +15944,7 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
             outcome: Default::default(),
         };
         st.regs.store.put_registration(&rec).unwrap();
-        st.regs.live.write_safe().insert(rec.id.clone(), rec);
+        st.regs.test_insert(rec);
     }
     let st = auth_state();
     seed(&st, "sch-anon", "schedule");
@@ -16004,7 +15965,7 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
         let (s, body) = op_request(&st, "DELETE", &format!("/v1/{noun}/{id}"), None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{noun} DELETE: {body}");
     }
-    assert!(st.regs.live.read_safe().contains_key("sch-anon"), "the refused DELETE removed nothing");
+    assert!(st.regs.snapshot().contains_key("sch-anon"), "the refused DELETE removed nothing");
 
     // Control: an open host still serves them.
     let open = fresh_state();
@@ -16694,34 +16655,237 @@ async fn secret_slot_one_shot_value_put_stays_owner_only() {
     assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
 }
 
-/// A creating write carrying its OWN `$policy` keeps it: the explicit policy
-/// stands, the host does not overwrite it with the birth policy. (Today's
-/// behaviour; the fix must preserve it.)
+/// A creating write carrying its OWN owner-only `$policy` stands: the host stores it, and the
+/// reference stays unreadable to an editor the anchor would otherwise admit.
 #[tokio::test]
-async fn secret_slot_creating_write_with_explicit_policy_keeps_it() {
+async fn secret_slot_creating_write_with_explicit_owner_only_policy_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let explicit = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let explicit = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::CREATED);
-    let (s, b) = get_as(&st, &uri, &bob).await;
-    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
-    assert_eq!(
-        put_json_as(&st, &uri, &bob, br#"{"value":"sk_x"}"#).await,
-        StatusCode::FORBIDDEN,
-        "the explicit policy withholds write from bob"
-    );
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
 }
 
-/// An explicit `$policy` alongside other members in a creating value-less PUT
-/// also stands (the exception is "carries its own `$policy`", not "`$policy` only").
+/// An owner-only `$policy` alongside other members in a creating value-less PUT also stands.
 #[tokio::test]
-async fn secret_slot_creating_write_with_explicit_policy_and_other_members_keeps_it() {
+async fn secret_slot_creating_write_with_explicit_owner_only_policy_and_other_members_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let body = br#"{"notes":"shared","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let body = br#"{"notes":"shared","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
-    let (s, b) = get_as(&st, &uri, &bob).await;
-    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
+    let (s, b) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("shared"), "{b}");
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+// ---- A creating write at the mount may not carry a policy broader than owner-only ----
+//
+// "Owner-only" is judged by what the policy would grant: each of `read`, `write` and `delete` admits
+// only the `owner` matcher. An omitted or empty `write` or `delete` list takes the owner-only default, so
+// it is not broader; an omitted or empty `read` list takes the public default, so it is. Any other
+// matcher (`public`, `sub:x`, `role:x`, `*`) is broader.
+
+/// Policies a creating write at the mount must be refused for.
+const BROADER_BIRTH_POLICIES: &[(&str, &str)] = &[
+    ("public read", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
+    ("star read", r#"{"read":["*"],"write":["owner"],"delete":["owner"]}"#),
+    ("subject read", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#),
+    ("role read", r#"{"read":["owner","role:ops"],"write":["owner"],"delete":["owner"]}"#),
+    ("subject write", r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#),
+    ("subject delete", r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#),
+    ("subject read only", r#"{"read":["sub:bob"]}"#),
+    ("owner by subject name", r#"{"read":["sub:alice"],"write":["owner"],"delete":["owner"]}"#),
+    ("omitted read", r#"{"write":["owner"],"delete":["owner"]}"#),
+    ("empty read", r#"{"read":[],"write":["owner"],"delete":["owner"]}"#),
+];
+
+/// The refusal is the data plane's 400 `invalid-input`, and nothing is stored: neither the owner
+/// nor the would-be reader finds the reference, and the backend never heard of it.
+async fn assert_birth_refused(
+    st: &Arc<AppState>,
+    backend: &TestSecretsBackend,
+    alice: &str,
+    bob: &str,
+    uri: &str,
+    body: &str,
+    what: &str,
+) {
+    let (s, text) = put_json_body(st, uri, alice, body.as_bytes()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {text}");
+    assert!(text.contains("invalid-input"), "{what}: {text}");
+    assert_eq!(get_as(st, uri, alice).await.0, StatusCode::NOT_FOUND, "{what}: the owner finds a reference");
+    assert_eq!(get_as(st, uri, bob).await.0, StatusCode::NOT_FOUND, "{what}: the grantee finds a reference");
+    assert!(backend.versions.lock().unwrap().is_empty(), "{what}: the backend was written");
+}
+
+/// Without `value`: the creating write's own broader `$policy` is refused, under an anchor with
+/// inheritance on.
+#[tokio::test]
+async fn secret_slot_valueless_create_with_broader_policy_is_refused() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
+        let with_other = format!(r#"{{"notes":"n","$policy":{policy}}}"#);
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &with_other, &format!("{label} + other member")).await;
+    }
+}
+
+/// The same refusal on a host with no anchor and no inheritance.
+#[tokio::test]
+async fn secret_slot_valueless_create_with_broader_policy_is_refused_without_inheritance() {
+    let (st, backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
+    }
+}
+
+/// With `value`: refused before the value reaches the backend (the `$`-member refusal, kept).
+#[tokio::test]
+async fn secret_slot_value_create_with_broader_policy_is_refused() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"value":"{SENTINEL}","$policy":{policy}}}"#);
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &body, label).await;
+    }
+}
+
+/// `inherit: true` widens no access to the reference itself, so an owner-only policy carrying it stands.
+#[tokio::test]
+async fn secret_slot_create_with_an_owner_only_inherit_marked_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A caller who may not read a stored reference gets the answer an empty path gives, so a broader
+/// birth policy is `400` at Alice's existing reference and at an absent one alike, and an owner-only
+/// one stays `404` at the existing reference: the answer does not tell which names exist.
+#[tokio::test]
+async fn secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_refusal() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    let absent = format!("/v1/{MOUNT_PATH}-absent");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"$policy":{policy}}}"#);
+        let (s_stored, text_stored) = put_json_body(&st, &uri, &bob, body.as_bytes()).await;
+        let (s_absent, text_absent) = put_json_body(&st, &absent, &bob, body.as_bytes()).await;
+        assert_eq!(s_stored, StatusCode::BAD_REQUEST, "{label}, stored: {text_stored}");
+        assert_eq!(s_absent, StatusCode::BAD_REQUEST, "{label}, absent: {text_absent}");
+        assert!(text_stored.contains("invalid-input"), "{label}: {text_stored}");
+        assert!(text_absent.contains("invalid-input"), "{label}: {text_absent}");
+    }
+    let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_body(&st, &uri, &bob, owner_only).await.0, StatusCode::NOT_FOUND, "an owner-only write at a stored reference");
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice's reference is untouched");
+}
+
+/// An omitted `write` or `delete` list takes the owner-only default, so a partial owner-only policy is not broader and stands.
+#[tokio::test]
+async fn secret_slot_create_with_a_partial_owner_only_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"$policy":{"read":["owner"]}}"#).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A creating write with no policy is still born owner-only (the stamp), and the owner may widen
+/// it afterwards through the ordinary `$policy` write.
+#[tokio::test]
+async fn secret_slot_born_owner_only_then_widened_by_the_owner_after_birth() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+    for (label, policy) in BROADER_BIRTH_POLICIES.iter().take(1) {
+        let grant = format!(r#"{{"$policy":{policy}}}"#);
+        assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT, "{label}");
+    }
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the widened policy took effect");
+}
+
+/// The rule is the mount's: the same broader policy on a creating write elsewhere is ordinary.
+#[tokio::test]
+async fn a_broader_policy_on_a_creating_write_outside_the_mount_is_unaffected() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let body = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/pages/p1", &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, "/v1/ws/w1/pages/p1", &bob).await.0, StatusCode::OK);
+}
+
+/// PATCH is accessor-only and no method dispatches an accessor on a mount path, so it cannot
+/// create a reference with a policy of its own.
+#[tokio::test]
+async fn secret_slot_patch_cannot_create_a_reference_with_a_broader_policy() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "PATCH created a mount object");
+    assert_ne!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the grantee reads what PATCH created");
+}
+
+/// A verb names no `$` member on a mount path, in either consistency mode, so a verb cannot give a
+/// reference it creates a policy of its own: the write is refused and nothing is created.
+#[tokio::test]
+async fn secret_slot_verb_tier_cannot_create_a_reference_with_a_policy() {
+    for atomic in [false, true] {
+        let store = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("exec");
+        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+        exec.set_atomic_invocation(atomic);
+        exec.set_secrets_backend(TestSecretsBackend::new());
+        let plant: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            ctx.set_at(MOUNT_PATH, "$policy", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#)?;
+            Ok(b"ok".to_vec())
+        });
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        );
+        spec.granted_data = true;
+        exec.register_native_verb("ws/{ws}/pages/{id}:plantpolicy", spec, plant);
+        let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+        let r = st.exec.invoke("ws/w1/pages/p1:plantpolicy", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+        assert!(r.is_err(), "atomic={atomic}: a verb set a `$policy` on a mount path: {r:?}");
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+    }
+}
+
+/// A deployed Wasm verb's `set-at` of `$policy` on a mount path is refused and creates nothing.
+#[tokio::test]
+async fn secret_slot_wasm_verb_set_at_policy_on_the_mount_is_refused() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=tool:probe&kind=action", &alice, &obj).await;
+    let cmd = format!(r#"setat {MOUNT_PATH} $policy {{"read":["public"],"write":["owner"],"delete":["owner"]}}"#);
+    let (_, b) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
+    assert!(b.contains("forbidden") || b.contains("reserved"), "{b}");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
 }
 
 // ---- Fix round 1: the reviewer's probes, kept as pins (F1/F2, M6/M8) ----
@@ -18918,7 +19082,7 @@ async fn policy_and_props_validators_follow_their_own_facet() {
     assert_eq!(c0, facet_etag(&st, "vc:facet", "code", &alice).await, "policy edit leaves code tag");
 
     // PUT props: likewise.
-    let (s, h, b) = vreq(&st, "PUT", "/v1/vc:facet/props", &alice, &[], br#"[{"name":"count","scope":"shared"}]"#).await;
+    let (s, h, b) = vreq(&st, "PUT", "/v1/vc:facet/props", &alice, &[], br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
     let r1 = etag_of(&h);
     assert_ne!(r1, r0, "a props change changes the props tag");
@@ -18946,9 +19110,9 @@ async fn if_match_on_policy_and_props_puts() {
         ("policy", &br#"{"execute":"public"}"#[..], &br#"{"execute":"owner"}"#[..], &br#"{"execute":"public"}"#[..]),
         (
             "props",
-            &br#"[{"name":"a","scope":"shared"}]"#[..],
-            &br#"[{"name":"b","scope":"shared"}]"#[..],
-            &br#"[{"name":"c","scope":"shared"}]"#[..],
+            &br#"{"dataProperties":[{"name":"a","scope":"shared"}]}"#[..],
+            &br#"{"dataProperties":[{"name":"b","scope":"shared"}]}"#[..],
+            &br#"{"dataProperties":[{"name":"c","scope":"shared"}]}"#[..],
         ),
     ] {
         let uri = format!("/v1/vc:im/{facet}");
@@ -19093,7 +19257,7 @@ async fn unauthorized_caller_with_stale_tag_gets_403_not_412() {
     let stale = [("if-match", "\"deadbeef\"")];
     for (m, uri, body) in [
         ("PUT", "/v1/vc:authz/policy", &br#"{"execute":"public"}"#[..]),
-        ("PUT", "/v1/vc:authz/props", &br#"[]"#[..]),
+        ("PUT", "/v1/vc:authz/props", &br#"{"dataProperties":[]}"#[..]),
         ("DELETE", "/v1/vc:authz/code", &b""[..]),
         ("POST", "/v1/vc:authz/rollback", &br#"{"sha256":"00"}"#[..]),
     ] {
@@ -19306,7 +19470,7 @@ async fn undecodable_precondition_headers_are_400_and_change_nothing() {
     let bad: &[u8] = b"\"\xff\"";
     for (m, uri, ctype, body) in [
         ("PUT", "/v1/vc:obs/policy", "application/json", &br#"{"execute":"public"}"#[..]),
-        ("PUT", "/v1/vc:obs/props", "application/json", &br#"[]"#[..]),
+        ("PUT", "/v1/vc:obs/props", "application/json", &br#"{"dataProperties":[]}"#[..]),
         ("DELETE", "/v1/vc:obs/code", "application/json", &b""[..]),
         ("POST", "/v1/vc:obs/rollback", "application/json", &br#"{"sha256":"00"}"#[..]),
         ("PUT", "/v1/vc:obs/code", "application/wasm", &comp[..]),
@@ -19349,7 +19513,7 @@ async fn undecodable_precondition_from_non_owner_is_403_not_400() {
     let bad: &[u8] = b"\"\xff\"";
     for (m, uri, ctype, body) in [
         ("PUT", "/v1/vc:obs403/policy", "application/json", &br#"{"execute":"public"}"#[..]),
-        ("PUT", "/v1/vc:obs403/props", "application/json", &br#"[]"#[..]),
+        ("PUT", "/v1/vc:obs403/props", "application/json", &br#"{"dataProperties":[]}"#[..]),
         ("DELETE", "/v1/vc:obs403/code", "application/json", &b""[..]),
         ("POST", "/v1/vc:obs403/rollback", "application/json", &br#"{"sha256":"00"}"#[..]),
         ("PUT", "/v1/vc:obs403/code", "application/wasm", &comp[..]),
@@ -19369,7 +19533,7 @@ async fn policy_and_props_put_204_have_no_content_type() {
     let st = auth_state();
     let (alice, _) = alice_bob();
     deploy_demo_as(&st, "verb=vc:ct", &alice, &comp).await;
-    for (facet, body) in [("policy", &br#"{"execute":"public"}"#[..]), ("props", &br#"[]"#[..])] {
+    for (facet, body) in [("policy", &br#"{"execute":"public"}"#[..]), ("props", &br#"{"dataProperties":[]}"#[..])] {
         let (s, h, b) = vreq(&st, "PUT", &format!("/v1/vc:ct/{facet}"), &alice, &[], body).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         assert!(h.get(header::ETAG).is_some(), "{facet}: ETag");
@@ -19587,7 +19751,7 @@ fn rg_dated(st: &Arc<AppState>, topic: &str, n: u64) -> u64 {
 }
 
 fn rg_live_len(st: &Arc<AppState>) -> usize {
-    st.regs.live.read().unwrap().len()
+    st.regs.snapshot().len()
 }
 
 fn rg_problem(body: &str) -> serde_json::Value {
@@ -19617,7 +19781,7 @@ fn rg_insert_pre_gate(
         grant: None,
         outcome: Default::default(),
     };
-    st.regs.live.write().unwrap().insert(id.into(), rec);
+    st.regs.test_insert(rec);
 }
 
 const RG_OWNER_ONLY: &str = r#"{"read":["owner"]}"#;
@@ -19848,7 +20012,7 @@ async fn pre_gate_subscription_on_unreadable_topic_is_skipped_not_deleted() {
     st.regs.firings_idle().await;
     assert_eq!(n, 0, "the read gate skips the delivery");
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
-    assert!(st.regs.live.read().unwrap().contains_key("sub-pre-1"), "skipped, not deleted");
+    assert!(st.regs.snapshot().contains_key("sub-pre-1"), "skipped, not deleted");
     let (s, after) = get_as(&st, "/v1/subscriptions/sub-pre-1", &bob).await;
     assert_eq!(s, StatusCode::OK, "{after}");
     assert_eq!(keys(&after), keys_before, "a skip leaves no registrant-visible field");
@@ -20495,19 +20659,49 @@ async fn readers_matcher_refused_in_object_policy() {
     assert_eq!(s, StatusCode::NOT_FOUND, "a refused write creates no object");
 }
 
+/// A caller who may not write the verb gets the authorization refusal for a malformed `props` body,
+/// the one a well-formed body gets: the body shape is never inspected (or revealed) before the gate.
+#[tokio::test]
+async fn props_authorization_refusal_precedes_the_body_shape() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    deploy_demo_as(&st, "verb=pa:gate&kind=function", &alice, &demo).await;
+    let ok = br#"{"dataProperties":[{"name":"keep"}]}"#;
+    assert_eq!(put_json_as(&st, "/v1/pa:gate/props", &alice, ok).await, StatusCode::NO_CONTENT);
+    let (_, before) = get_as(&st, "/v1/pa:gate/props", &alice).await;
+    let well_formed = put_json_as(&st, "/v1/pa:gate/props", &bob, ok).await;
+    assert_eq!(well_formed, StatusCode::FORBIDDEN, "control: a well-formed body from a non-writer");
+    for body in [&br#"[{"name":"x"}]"#[..], b"[]", b"{}", br#"{"dataProperties":{}}"#, b"not json"] {
+        let s = put_json_as(&st, "/v1/pa:gate/props", &bob, body).await;
+        assert_eq!(s, well_formed, "a non-writer's malformed body {:?} gets the authorization refusal", String::from_utf8_lossy(body));
+    }
+    let (_, after) = get_as(&st, "/v1/pa:gate/props", &alice).await;
+    assert_eq!(before, after, "nothing changed");
+}
+
 /// D7 — refused in a per-property ACL (400), for every ACL action; the
 /// declaration stores nothing.
 #[tokio::test]
 async fn readers_matcher_refused_in_property_acl() {
     let (st, alice, _) = readers_fixture("rd:acl").await;
     // Control: the same declaration with a supported matcher is accepted.
-    let ok = br#"[{"name":"body","acl":{"read":["owner"],"write":["owner"]}}]"#;
+    let ok = br#"{"dataProperties":[{"name":"body","acl":{"read":["owner"],"write":["owner"]}}]}"#;
     assert_eq!(put_json_as(&st, "/v1/rd:acl/props", &alice, ok).await, StatusCode::NO_CONTENT);
     let (_, before) = get_as(&st, "/v1/rd:acl/props", &alice).await;
     for action in ["read", "write"] {
-        let body = format!(r#"[{{"name":"body","acl":{{"{action}":["owner","readers:ws/a"]}}}}]"#);
-        let s = put_json_as(&st, "/v1/rd:acl/props", &alice, body.as_bytes()).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "readers: in a property ACL `{action}` must be 400");
+        let body = format!(r#"{{"dataProperties":[{{"name":"body","acl":{{"{action}":["owner","readers:ws/a"]}}}}]}}"#);
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/rd:acl/props")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.into_bytes()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        let b = String::from_utf8_lossy(&b).into_owned();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "readers: in a property ACL `{action}` must be 400: {b}");
+        assert!(b.contains("readers:"), "the refusal must name readers:, not the body shape: {b}");
     }
     let (_, after) = get_as(&st, "/v1/rd:acl/props", &alice).await;
     assert_eq!(after, before, "refused declarations change nothing");
@@ -20522,7 +20716,7 @@ async fn readers_matcher_refused_in_property_acl() {
 // Sites covered (the verified inventory is pinned by
 // `tests/adr0108_d7_readers_sites.rs`):
 //   direct invoke + compose hop .. wasm_exec.rs  (`invoke_core` execute gate)
-//   registration create .......... registrations.rs (`validate_target`)
+//   registration create .......... registrations.rs (`execute_refusal`)
 //   registration firing .......... wasm_exec.rs execute gate, registrant authority
 //   management read .............. management.rs `deny(.., Action::Read, ..)`
 //   verb replace (write) ......... management.rs POST /v1/modules replacement gate
@@ -21011,12 +21205,13 @@ async fn readers_in_write_policy_do_not_gate_the_object_delete_cascade() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
     // The gate object is bob's and private to him.
     rd_put_object(&st, "rdx/gate", &bob, &["owner"]).await;
-    // Alice's verb on alice's auto-created object `rdx`; its write list is ONLY readers:.
+    assert_eq!(put_json_as(&st, "/v1/rdx", &alice, br#"{}"#).await, StatusCode::CREATED);
+    // Alice's verb on alice's object `rdx`; its write list is ONLY readers:.
     rd_deploy_with_policy(
         &st,
         &demo,
@@ -22008,7 +22203,7 @@ async fn non_canonical_object_path_on_property_routes_is_refused_400() {
                     let calls: [(&str, &str, &str, &str); 5] = [
                         ("PUT", "code", "text/javascript", r#"function invoke(i){ return "REPLACED"; }"#),
                         ("PUT", "policy", "application/json", r#"{"write":["public"],"execute":["public"]}"#),
-                        ("PUT", "props", "application/json", r#"[{"name":"p","default":"x"}]"#),
+                        ("PUT", "props", "application/json", r#"{"dataProperties":[{"name":"p","default":"x"}]}"#),
                         ("DELETE", "code", "text/plain", ""),
                         ("POST", "rollback", "application/json", r#"{"sha256":"00"}"#),
                     ];
@@ -22261,7 +22456,7 @@ async fn anonymous_open_host_root_verb_delete_is_unchanged_pin() {
 
 // ---- (c) N1: PUT :verb/props at root scope ---------------------------------
 
-const N1_WIDEN_PROPS: &str = r#"[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]"#;
+const N1_WIDEN_PROPS: &str = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]}"#;
 
 /// The operator lets `carol` write the verb, so a later refusal is the root-scope rule
 /// and not the verb's own owner-only write policy.
@@ -22376,13 +22571,13 @@ async fn operator_still_declares_at_root_and_non_root_declarations_are_unchanged
             let ctx = format!("{backend:?}/{bname}");
             let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
             assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
-            let (ps, pb) = n1_put_props(&st, &ops, ":rootprops", r#"[{"name":"note","default":"x"}]"#).await;
+            let (ps, pb) = n1_put_props(&st, &ops, ":rootprops", r#"{"dataProperties":[{"name":"note","default":"x"}]}"#).await;
             assert!(ps.is_success(), "{ctx}: operator PUT :rootprops/props at root: {ps} {pb}");
 
             assert_eq!(put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await, StatusCode::CREATED, "{ctx}");
             let (ds, db) = c1_deploy(&st, &carol, "carolobj:thing", "function", r#"function invoke(i){ return "x"; }"#).await;
             assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
-            let (ps, pb) = n1_put_props(&st, &carol, "carolobj:thing", r#"[{"name":"note","default":"x"}]"#).await;
+            let (ps, pb) = n1_put_props(&st, &carol, "carolobj:thing", r#"{"dataProperties":[{"name":"note","default":"x"}]}"#).await;
             assert!(ps.is_success(), "{ctx}: non-root declaration by the object's owner: {ps} {pb}");
         }
     }
@@ -22628,7 +22823,7 @@ fn r279_routes(store: &Arc<dyn crate::store::Store>) -> Vec<String> {
 }
 
 const R279_ACL: &[u8] =
-    br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]"#;
+    br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]}"#;
 
 /// RV3-B. A deployer who keeps using ITS `{x}` spelling across restarts keeps
 /// props, the declared property ACL, and the newest code.
@@ -23030,7 +23225,7 @@ async fn hb_cnar_fixture(st: &Arc<AppState>, obj: &[u8]) -> (String, String, Str
             st,
             "/v1/cnar/{id}:probe/props",
             &carol,
-            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]"#
+            br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]}"#
         )
         .await,
         StatusCode::NO_CONTENT
@@ -23136,7 +23331,7 @@ async fn narrow_http_operator_root_declaration_cannot_widen() {
             &st,
             "/v1/{id}:probe/props",
             &ops,
-            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#
+            br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]}"#
         )
         .await,
         StatusCode::NO_CONTENT,
@@ -23249,7 +23444,7 @@ async fn hb_query_fixture(writer: &str) -> Option<Arc<AppState>> {
             &st,
             "/v1/ordq/{id}:decl/props",
             &alice,
-            br#"[{"name":"secret","acl":{"read":["sub:alice"],"write":["public"]}}]"#
+            br#"{"dataProperties":[{"name":"secret","acl":{"read":["sub:alice"],"write":["public"]}}]}"#
         )
         .await,
         StatusCode::NO_CONTENT
@@ -23577,7 +23772,7 @@ async fn s450_shared_cap(atomic: bool, keys: usize, bytes: usize, cmd: &str, key
     hb_seed_capped(&store, 4, 1024);
     s450_seed_shared(&store, keys, bytes);
     deploy_demo_as(&st, "verb=capobj:probe&kind=action&exec=public", &alice, &obj).await;
-    let declared = br#"[{"name":"newkey","scope":"shared"},{"name":"k0001","scope":"shared"},{"name":"k","scope":"shared"}]"#;
+    let declared = br#"{"dataProperties":[{"name":"newkey","scope":"shared"},{"name":"k0001","scope":"shared"},{"name":"k","scope":"shared"}]}"#;
     assert_eq!(put_json_as(&st, "/v1/capobj:probe/props", &alice, declared).await, StatusCode::NO_CONTENT);
     let (s, b) = post_as(&st, "/v1/capobj:probe", &alice, cmd.as_bytes()).await;
     use crate::store::Store as _;
@@ -23712,7 +23907,7 @@ async fn hb_c1_two_sets(atomic: bool) {
         &alice,
         "pnew/{id}:two",
         r#"function invoke(i){ obj.set("a","1"); obj.set("b","2"); obj.set("a","3"); return obj.get("a")+","+obj.get("b"); }"#,
-        r#"[{"name":"a"},{"name":"b"}]"#,
+        r#"{"dataProperties":[{"name":"a"},{"name":"b"}]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/pnew/1:two", &alice, b"").await;
@@ -23742,7 +23937,7 @@ async fn hb_c1_readback(atomic: bool) {
         &alice,
         "prb/{id}:rw",
         r#"function invoke(i){ obj.set("c","secret"); return "got=" + obj.get("c"); }"#,
-        r#"[{"name":"c","acl":{"read":["owner"],"write":["owner"]}}]"#,
+        r#"{"dataProperties":[{"name":"c","acl":{"read":["owner"],"write":["owner"]}}]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/prb/1:rw", &alice, b"").await;
@@ -23770,7 +23965,7 @@ async fn hb_c1_inherit_default(atomic: bool) {
         &alice,
         "pinh/{id}:one",
         r#"function invoke(i){ obj.set("a","1"); return obj.get("a")+","+obj.get("c"); }"#,
-        r#"[{"name":"a"},{"name":"c","inherit":true,"default":"d"}]"#,
+        r#"{"dataProperties":[{"name":"a"},{"name":"c","inherit":true,"default":"d"}]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/pinh/1:one", &alice, b"").await;
@@ -23799,7 +23994,7 @@ async fn c1_foreign_set_at_two_declared_members_atomic_invocation() {
         &alice,
         "pfor/{id}:decl",
         r#"function invoke(i){ return "decl"; }"#,
-        r#"[{"name":"a"},{"name":"b"}]"#,
+        r#"{"dataProperties":[{"name":"a"},{"name":"b"}]}"#,
     )
     .await;
     let (s, b) = upload_src_as(
@@ -24449,7 +24644,7 @@ async fn birth_327(atomic: bool, foreign: bool) {
         r#"function invoke(i){ obj.set("k","v"); return "ok"; }"#
     };
     let route = if foreign { "bdrv:go".to_string() } else { "ws/{w}/connectors/{id}:go".to_string() };
-    hb_c1_deploy(&st, &alice, &route, src, r#"[{"name":"k"}]"#).await;
+    hb_c1_deploy(&st, &alice, &route, src, r#"{"dataProperties":[{"name":"k"}]}"#).await;
     let uri = if foreign { "/v1/bdrv:go" } else { "/v1/ws/1/connectors/c1:go" };
     let (s, b) = post_as(&st, uri, &alice, b"").await;
     assert!(!s.is_success(), "atomic={atomic} foreign={foreign}: the birth must be refused at the call, got {s} {b}");
@@ -24689,7 +24884,7 @@ fn native_publish_of_a_malformed_name_leaves_nothing_on_the_bus() {
 // never at the inheriting child. RED tests say so in their doc comment.
 // ======================================================================
 
-const HB407_PROPS: &str = r#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+const HB407_PROPS: &str = r#"{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
 const HB407_NOOP: &str = r#"function invoke(i){ return "decl"; }"#;
 
 /// Alice owns holder `ih` (`sec` owner-only, `pub` public) and the probe `ih/{id}:rd`.
@@ -24763,7 +24958,7 @@ async fn hb_407_foreign_get_at_new_child(atomic: bool) {
         &alice,
         "ihx:go",
         r#"function invoke(i){ obj.setAt("ih/9","x","1"); return String(obj.getAt("ih/9","sec")); }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/ihx:go", &bob, b"ih/9").await;
@@ -24795,7 +24990,7 @@ async fn s407_js_set_at_if_is_no_oracle() {
         &bob,
         "ih/8:guess",
         r#"function invoke(i){ try { obj.setAtIf("ih/8","sec","v","S3CRET"); return "matched"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/ih/8:guess", &bob, b"").await;
@@ -24807,7 +25002,7 @@ async fn s407_js_set_at_if_is_no_oracle() {
         &bob,
         "ih/8:absent",
         r#"function invoke(i){ try { obj.setAtIf("ih/8","sec","v",undefined); return "matched"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/ih/8:absent", &bob, b"").await;
@@ -24822,7 +25017,7 @@ async fn hb_407_m1a(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
     let alice = tok("alice");
     let blob = r#"{"name":"blob","inherit":true,"acl":{"read":["public"],"write":["owner"]}}"#;
-    hb_c1_deploy(&st, &alice, "big:decl", HB407_NOOP, &format!("[{blob}]")).await;
+    hb_c1_deploy(&st, &alice, "big:decl", HB407_NOOP, &format!(r#"{{"dataProperties":[{blob}]}}"#)).await;
     let body = format!(r#"{{"blob":"{}"}}"#, "z".repeat(700_000));
     assert_eq!(put_json_as(&st, "/v1/big", &alice, body.as_bytes()).await, StatusCode::CREATED);
     hb_c1_deploy(
@@ -24830,7 +25025,7 @@ async fn hb_407_m1a(atomic: bool) {
         &alice,
         "big/{id}:fill",
         r#"function invoke(i){ obj.set("mine","y".repeat(400000)); return "ok"; }"#,
-        &format!(r#"[{blob},{{"name":"mine"}}]"#),
+        &format!(r#"{{"dataProperties":[{blob},{{"name":"mine"}}]}}"#),
     )
     .await;
     let (s, b) = post_as(&st, "/v1/big/1:fill", &alice, b"").await;
@@ -24858,7 +25053,7 @@ async fn hb_407_m1b(atomic: bool) {
         &alice,
         "cap/{id}:fill",
         r#"function invoke(i){ var n=0; try { for(;n<1024;n++){ obj.set("k"+n,"v"); } } catch(e){ return "failed at "+n; } return "all"; }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/cap/1:fill", &alice, b"").await;
@@ -24893,7 +25088,7 @@ async fn hb_407_m1b_foreign(atomic: bool) {
         &alice,
         "fcap/{id}:fill",
         r#"function invoke(i){ var n=0; try { for(;n<1024;n++){ obj.setAt("fcapt/1","k"+n,"v"); } } catch(e){ return "failed at "+n; } return "all"; }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/fcap/1:fill", &alice, b"").await;
@@ -24925,7 +25120,7 @@ async fn hb_407_m3b(atomic: bool) {
         &carol,
         "f1b/{id}:rd",
         r#"function invoke(i){ return String(obj.get("pub")); }"#,
-        r#"[{"name":"pub","acl":{"read":["owner"],"write":["public"]}}]"#,
+        r#"{"dataProperties":[{"name":"pub","acl":{"read":["owner"],"write":["public"]}}]}"#,
     )
     .await;
     assert_eq!(put_json_as(&st, "/v1/f1b/1", &alice, br#"{"pub":"hidden"}"#).await, StatusCode::CREATED);
@@ -24958,7 +25153,7 @@ async fn c1_atomic_foreign_get_at_reads_back_a_pending_create() {
         &alice,
         "pg/{id}:decl",
         HB407_NOOP,
-        r#"[{"name":"s","acl":{"read":["owner"],"write":["owner"]}}]"#,
+        r#"{"dataProperties":[{"name":"s","acl":{"read":["owner"],"write":["owner"]}}]}"#,
     )
     .await;
     hb_c1_deploy(
@@ -24966,7 +25161,7 @@ async fn c1_atomic_foreign_get_at_reads_back_a_pending_create() {
         &alice,
         "pgo:go",
         r#"function invoke(i){ obj.setAt("pg/1","s","mine"); return String(obj.getAt("pg/1","s")); }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/pgo:go", &bob, b"").await;
@@ -24986,7 +25181,7 @@ async fn hb_407_prop_oracle_run(atomic: bool, blocked: &str) -> (String, String)
         &alice,
         "po:decl",
         HB407_NOOP,
-        r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"blocked","acl":{"read":["owner"],"write":["owner"]}}]"#,
+        r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"blocked","acl":{"read":["owner"],"write":["owner"]}}]}"#,
     )
     .await;
     let body = format!(r#"{{"pub":"OPEN","blocked":"{blocked}"}}"#);
@@ -25000,7 +25195,7 @@ async fn hb_407_prop_oracle_run(atomic: bool, blocked: &str) -> (String, String)
         &bob,
         "po/c:steal",
         r#"function invoke(i){ return String(obj.get("pub")); }"#,
-        r#"[{"name":"pub","inherit":true,"acl":{"read":["prop:blocked"],"write":["owner"]}}]"#,
+        r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["prop:blocked"],"write":["owner"]}}]}"#,
     )
     .await;
     let (s, data) = get_as(&st, "/v1/po/c", &bob).await;
@@ -25046,7 +25241,7 @@ async fn hb_m295_m3c_js_set_at_if_does_not_widen() {
         &alice,
         "nw/{id}:cas",
         r#"function invoke(i){ try { obj.setAtIf("nw/1","pub","x",obj.getAt("nw/1","pub")); return "wrote"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
-        r#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#,
+        r#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]}"#,
     )
     .await;
     assert_eq!(put_json_as(&st, "/v1/nw/1", &alice, br#"{"pub":"orig"}"#).await, StatusCode::CREATED);
@@ -25081,7 +25276,7 @@ async fn n2_get_headers_as(st: &Arc<AppState>, uri: &str, token: &str) -> (Statu
 /// `editor` is publicly writable; `doc` is writable only by the subject its `editor`
 /// member names, as stored before the write. `dd/1` is open for write at the object
 /// level and `editor` is alice's, so bob may set `editor` but not `doc`.
-const N2_448_PROPS: &str = r#"[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]"#;
+const N2_448_PROPS: &str = r#"{"dataProperties":[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]}"#;
 
 async fn n2_448_setup(st: &Arc<AppState>, alice: &str, obj: &str) {
     // Two PUTs: `doc` is gated by the STORED `editor`, so it cannot ride the creating write.
@@ -25151,7 +25346,7 @@ async fn n2_448_bound(atomic: bool) {
              try { obj.set("doc","x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); }
              return out.join(",");
            }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     n2_448_setup(&st, &alice, "dd/4").await;
@@ -25167,7 +25362,7 @@ async fn n2_448_bound(atomic: bool) {
         &alice,
         "dd/{id}:solo",
         r#"function invoke(i){ try { obj.set("doc","by-alice"); return "doc:ok"; } catch(e){ return "doc:refused"; } }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     assert_eq!(
@@ -25211,7 +25406,7 @@ async fn n2_448_atomic_foreign_set_at_call_time_prop_check_ignores_the_invocatio
              try { obj.setAt("dd/5","doc","x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); }
              return out.join(",");
            }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/ddx:go", &bob, b"").await;
@@ -25250,7 +25445,7 @@ async fn n2_418(atomic: bool) {
         &alice,
         "ws/{w}/connectors/{id}:go",
         r#"function invoke(i){ try { obj.set("k","v"); return "ok"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
-        r#"[{"name":"k","acl":{"read":["public"],"write":["public"]}}]"#,
+        r#"{"dataProperties":[{"name":"k","acl":{"read":["public"],"write":["public"]}}]}"#,
     )
     .await;
     // The rule: a birth is an ABSENT object. The data plane admits this write ...
@@ -25290,7 +25485,7 @@ async fn n2_418_existing_ownerless_object_is_not_a_connector_birth_atomic() {
 
 // ---- #451: a bound get inherits a member only ANOTHER verb declares ----------
 
-const N2_451_PROPS: &str = r#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+const N2_451_PROPS: &str = r#"{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
 
 async fn n2_451(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
@@ -25307,7 +25502,7 @@ async fn n2_451(atomic: bool) {
         &alice,
         "ih/{id}:rd",
         r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
-        r#"[{"name":"unrelated"}]"#,
+        r#"{"dataProperties":[{"name":"unrelated"}]}"#,
     )
     .await;
     // An existing child with data of its own.
@@ -25348,7 +25543,7 @@ async fn n2_451_bound_get_inherits_a_member_only_another_verb_declares_atomic() 
 async fn n2_449(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
     let alice = tok("alice");
-    let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+    let props = r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
     hb_c1_deploy(&st, &alice, "rs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
     // `rs` holds FAR; the nearer `rs/m` holds NEAR; `rs/m/c` stores no `pub`.
     assert_eq!(put_json_as(&st, "/v1/rs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::CREATED);
@@ -25401,7 +25596,7 @@ async fn n2_449_read_set_records_the_holder_of_an_inherited_value_atomic() {
 
 // ---- `final` stays write-once within one invocation --------------------------
 
-const N2_FINAL_PROPS: &str = r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+const N2_FINAL_PROPS: &str = r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#;
 
 async fn n2_final(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
@@ -25419,7 +25614,7 @@ async fn n2_final(atomic: bool) {
              try { obj.set("once","b"); out.push("2:ok"); } catch(e){ out.push("2:"+e.message); }
              return out.join("|");
            }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/fz/1:twice", &alice, b"").await;
@@ -25437,7 +25632,7 @@ async fn n2_final(atomic: bool) {
              try { obj.setAt("fz/9","once","b"); out.push("2:ok"); } catch(e){ out.push("2:"+e.message); }
              return out.join("|");
            }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/fzx:go", &alice, b"").await;
@@ -25462,7 +25657,7 @@ async fn n2_final_member_is_write_once_within_an_invocation_atomic() {
 async fn n2_449_surfaces(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
     let alice = tok("alice");
-    let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+    let props = r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
     hb_c1_deploy(&st, &alice, "qs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
     // `qs` holds FAR; the nearer `qs/m` holds NEAR; `qs/m/c` stores no `pub`.
     assert_eq!(put_json_as(&st, "/v1/qs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::CREATED);
@@ -25485,7 +25680,7 @@ async fn n2_449_surfaces(atomic: bool) {
         .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         assert_eq!(
-            put_json_as(&st, &format!("/v1/vw{name}/1:view/props"), &alice, b"[]").await,
+            put_json_as(&st, &format!("/v1/vw{name}/1:view/props"), &alice, br#"{"dataProperties":[]}"#).await,
             StatusCode::NO_CONTENT
         );
         let (s, h, b) = n2_get_headers_as(&st, &format!("/v1/vw{name}/1:view"), &alice).await;
@@ -26726,9 +26921,10 @@ async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/r3proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=r3proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     // The verb on alice's object is bob's, so alice may delete the object, not the verb.
     let mut rec = store.deployment("r3proj:v").unwrap().expect("record exists");
@@ -26862,9 +27058,10 @@ async fn coupled_cascade_refusal_to_a_non_reader_is_not_found() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/r3np", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=r3np:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     let mut rec = store.deployment("r3np:v").unwrap().expect("record exists");
     rec.owner = "bob".to_string();
@@ -27503,7 +27700,7 @@ async fn r3_secret_mount_put_stateless_refusals_are_403_for_existing_and_absent(
             "/v1/ws/{ws}/secrets/{name}:m/props",
             Some(&alice),
             "application/json",
-            br#"[{"name":"tagx","scope":"shared"}]"#,
+            br#"{"dataProperties":[{"name":"tagx","scope":"shared"}]}"#,
             &[],
         ),
     )
@@ -27614,30 +27811,8 @@ async fn r3_strict_deploy_onto_a_hidden_object_equals_the_absent_object_answer()
     }
 }
 
-/// Under `auto-create`, the same deploy is `not-found`: it neither registers a verb nor touches the object.
-#[tokio::test]
-async fn r3_auto_create_deploy_onto_a_hidden_object_is_not_found_and_changes_nothing() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    for b in crate::tests::grants_tests::backends() {
-        let n = b.name;
-        let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::AutoCreate, &demo).await;
-        let (hidden, nope) = (fx.p("priv"), fx.p("nope"));
-        let before = fx.snapshot(&hidden).await;
-        let (s, b2) = upload_as(&fx.st, &format!("verb={nope}:x&kind=action"), &fx.bob, &demo).await;
-        assert_eq!(s, StatusCode::CREATED, "[{n}] vacuity: an absent object is auto-created: {b2}");
-        let h = r3_upload_answer(&fx.st, &format!("{hidden}:x"), &hidden, &fx.bob, &demo).await;
-        assert_eq!(h.status, StatusCode::NOT_FOUND, "[{n}] {}", h.body);
-        assert!(h.body.contains("not-found"), "[{n}] {}", h.body);
-        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}:x/code"), &fx.alice).await.0, StatusCode::NOT_FOUND, "[{n}] no verb registered");
-        assert!(!get(&fx.st, "/.well-known/restact").await.1.contains(&format!("{hidden}:x")), "[{n}] not in discovery");
-        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] the object is untouched");
-        let reader = r3_upload_answer(&fx.st, &format!("{}:x", fx.p("pub")), &fx.p("pub"), &fx.bob, &demo).await;
-        assert_eq!(reader.status, StatusCode::FORBIDDEN, "[{n}] a reader keeps the honest 403: {}", reader.body);
-    }
-}
-
 /// A verb-property write by a non-owner who cannot read the object is answered as for an absent
-/// object, in both coupled modes; a reader keeps the 403.
+/// object; a reader keeps the 403.
 async fn r3_property_plane(binding: crate::policy::ObjectBinding) {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     for b in crate::tests::grants_tests::backends() {
@@ -27675,11 +27850,6 @@ async fn r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_obje
     r3_property_plane(crate::policy::ObjectBinding::Strict).await;
 }
 
-#[tokio::test]
-async fn r3_auto_create_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer() {
-    r3_property_plane(crate::policy::ObjectBinding::AutoCreate).await;
-}
-
 /// `implicit` is ungated: a deploy onto someone else's hidden object is accepted. In the coupled
 /// modes an owner whose own `$policy.read` excludes them still deploys (authorized requests proceed
 /// whatever the caller may read).
@@ -27692,10 +27862,10 @@ async fn r3_implicit_stays_ungated_and_an_owner_who_cannot_read_still_deploys() 
         let (s, body) = upload_as(&fx.st, &format!("verb={}:x&kind=action", fx.p("priv")), &fx.bob, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] implicit: {body}");
     }
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+    {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
-            let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, binding).unwrap();
+            let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, crate::policy::ObjectBinding::Strict).unwrap();
             let fx = r3_fx(st);
             let own = fx.p("own");
             fx.must_put(&fx.alice, &own, r#"{"k":"v","$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#).await;
@@ -27779,7 +27949,7 @@ async fn prop_write(fx: &AnchorFx, w: PropWrite) -> StatusCode {
         }
         PropWrite::Code => put_code_as(&fx.st, &format!("{base}/code"), &fx.alice, &fx.demo).await,
         PropWrite::Props => {
-            put_json_as(&fx.st, &format!("{base}/props"), &fx.alice, br#"[{"name":"ok"}]"#).await
+            put_json_as(&fx.st, &format!("{base}/props"), &fx.alice, br#"{"dataProperties":[{"name":"ok"}]}"#).await
         }
         PropWrite::Rollback => {
             rollback_as(&fx.st, &format!("{base}/rollback"), &fx.alice, &fx.demo_sha, None, None).await.0
@@ -27862,16 +28032,12 @@ macro_rules! overlap_tests {
     ($($name:ident, $pname:ident: $w:expr),* $(,)?) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
-            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-                overlap_case(binding, false, $w).await;
-            }
+            overlap_case(crate::policy::ObjectBinding::Strict, false, $w).await;
         }
         /// The same rule for a pattern definition anchored at the object (`o1/{id}:w`).
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $pname() {
-            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-                overlap_case(binding, true, $w).await;
-            }
+            overlap_case(crate::policy::ObjectBinding::Strict, true, $w).await;
         }
     )*};
 }
@@ -27890,26 +28056,24 @@ overlap_tests! {
 /// The other order: the write completes first, then the DELETE removes what it wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coupled_delete_removes_a_definition_whose_write_completed_first() {
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        for w in ALL_PROP_WRITES {
-            let Some(fx) = anchor_fx(binding, false).await else { return };
-            let ctx = format!("{binding:?} write={w:?}");
-            assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
-            assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
-            assert_no_definition(&fx, &ctx).await;
-        }
+    let binding = crate::policy::ObjectBinding::Strict;
+    for w in ALL_PROP_WRITES {
+        let Some(fx) = anchor_fx(binding, false).await else { return };
+        let ctx = format!("write={w:?}");
+        assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
+        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+        assert_no_definition(&fx, &ctx).await;
     }
 }
 
 /// A pattern definition anchored at the object goes with it, as an exact one does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coupled_delete_removes_a_pattern_definition_anchored_at_the_object() {
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        let Some(fx) = anchor_fx(binding, true).await else { return };
-        let ctx = format!("{binding:?} pattern");
-        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
-        assert_no_definition(&fx, &ctx).await;
-    }
+    let binding = crate::policy::ObjectBinding::Strict;
+    let Some(fx) = anchor_fx(binding, true).await else { return };
+    let ctx = "pattern";
+    assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+    assert_no_definition(&fx, ctx).await;
 }
 
 // =========================================================================
@@ -28120,22 +28284,21 @@ async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not
     assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
 }
 
-/// In the coupled binding modes, deleting a secrets-mount object removes every verb definition
+/// Under `strict` binding, deleting a secrets-mount object removes every verb definition
 /// anchored at it, as the ordinary data-plane DELETE does.
 #[tokio::test]
-async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_in_coupled_modes() {
+async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_under_strict() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
-        let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
-        assert_eq!(s, StatusCode::CREATED, "{binding:?}: deploy a verb anchored at the slot: {b}");
-        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "{binding:?}: the definition exists");
-        assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "{binding:?}: DELETE the slot");
-        let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{binding:?}: the definition must not outlive the slot: {b}");
-        let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "{binding:?}: discovery still lists the definition");
-    }
+    let binding = crate::policy::ObjectBinding::Strict;
+    let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
+    let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy a verb anchored at the slot: {b}");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "the definition exists");
+    assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "DELETE the slot");
+    let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the definition must not outlive the slot: {b}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "discovery still lists the definition");
 }
 
 /// A coordinator whose locks cannot be taken, with an internal-looking error text.
@@ -29873,7 +30036,7 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
             &st,
             "/v1/ws/{ws}/secrets/{name}/{c}:rd/props",
             &alice,
-            br#"[{"name":"value","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#
+            br#"{"dataProperties":[{"name":"value","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#
         )
         .await,
         StatusCode::NO_CONTENT
@@ -30381,7 +30544,7 @@ async fn issue_816_typed_default_is_admitted() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (s, b) = put_json_body(&st, "/v1/pt816/{id}:one/props", &alice, br#"[{"name":"c","inherit":true,"default":0}]"#).await;
+    let (s, b) = put_json_body(&st, "/v1/pt816/{id}:one/props", &alice, br#"{"dataProperties":[{"name":"c","inherit":true,"default":0}]}"#).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "a non-string default is admitted: {b}");
     let (s, b) = post_as(&st, "/v1/pt816/1:one", &alice, b"").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -31098,65 +31261,6 @@ mod issue_999_native_blob_read {
         fs.hide_blob(&sha);
         assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
     }
-}
-
-// ---- restact#1020: a deploy's auto-create event is recorded in the critical section ----
-
-/// An `auto-create` host (executor and state share one coordinator, as the running host wires them) whose
-/// bus records into a [`crate::tests::test_support::OrderProbe`]; `armed` starts the racing delete of `ws/notyet`.
-fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::tests::fault_store_tests::FaultStore>, Arc<crate::tests::test_support::OrderProbe>) {
-    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
-    let store: Arc<dyn crate::store::Store> = fs.clone();
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
-    let exec = Arc::new(
-        WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
-            .expect("exec"),
-    );
-    let probe = Arc::new(crate::tests::test_support::OrderProbe {
-        armed: std::sync::atomic::AtomicBool::new(armed),
-        delete: Default::default(),
-        order: Default::default(),
-        deleter: Default::default(),
-    });
-    let e = exec.clone();
-    let del: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let _ = e.object_delete("ws/notyet", &crate::auth::Principal::anonymous(), false, None);
-    });
-    assert!(probe.delete.set(del).is_ok());
-    exec.event_bus().set_transport(probe.clone());
-    let st = mk_state_bound(exec, None, Default::default(), crate::policy::ObjectBinding::AutoCreate);
-    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-    st.coordinator = coord;
-    (Arc::new(st), fs, probe)
-}
-
-#[tokio::test]
-async fn issue_1020_deploy_auto_create_event_precedes_a_racing_delete() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let (st, _fs, probe) = deploy_order_fx(true);
-    deploy_demo(&st, "verb=ws/notyet:squat&kind=action", &demo).await;
-    let h = probe.deleter.lock().unwrap().take().expect("the intercept fired: the auto-create published an event");
-    h.join().expect("the racing delete thread");
-    assert_eq!(
-        *probe.order.lock().unwrap(),
-        ["onCreate", "onDelete"],
-        "the auto-create's onCreate must be on the bus before a racing delete's boundary"
-    );
-}
-
-#[tokio::test]
-async fn issue_1020_failed_deploy_publishes_no_oncreate_for_the_object_it_removes() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let (st, fs, probe) = deploy_order_fx(false);
-    fs.fail_put_deployment();
-    let (s, body) = upload(&st, "verb=ws/notyet:squat&kind=action&wall_ms=30000", Some("application/wasm"), &demo).await;
-    assert!(!s.is_success(), "the injected put_deployment fault must fail the deploy: {s} {body}");
-    assert_eq!(get(&st, "/v1/ws/notyet").await.0, StatusCode::NOT_FOUND, "the failed deploy removed the object it auto-created");
-    assert!(
-        !probe.order.lock().unwrap().iter().any(|n| n == "onCreate"),
-        "a discarded auto-create must leave no onCreate on the bus: {:?}",
-        probe.order.lock().unwrap()
-    );
 }
 
 // =========================================================================
@@ -31989,7 +32093,7 @@ mod live_floor_tests {
         let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
         assert_eq!(delete_as(st, "/v1/alice/shared", alice).await, StatusCode::NO_CONTENT);
         rg_put(st, "alice/shared", alice, "2", Some(RG_OWNER_BOB)).await;
-        assert!(st.regs.live.read().unwrap().contains_key(&id), "setup: the subscription outlives the object's deletion");
+        assert!(st.regs.snapshot().contains_key(&id), "setup: the subscription outlives the object's deletion");
         let floor = st.event_bus.deletion_floor("alice/shared");
         assert!(floor > 1, "setup: the delete recorded a boundary (floor {floor})");
         (id, floor)

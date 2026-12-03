@@ -153,7 +153,7 @@ The `obj` object has these methods:
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. |
-| `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller). Returns nothing. Feature `object-set-subject`. |
+| `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host). Returns nothing. Feature `object-set-subject`. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix. See [Store and query object data](object-data.md). |
@@ -169,7 +169,7 @@ function invoke(input) {
 
 ## Read the caller
 
-`caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under. By default `caller.subject()` is an opaque pairwise identifier (stable per user per verb owner), `caller.claim()` returns `undefined` except for operator-listed names, and `caller.subjectKind()` tells you which form you have (`"pairwise"` or `"real"`). To record the real subject, call `obj.setSubject(name)`. An older runner lacks `subjectKind`, `setSubject` and `setSubjectAt`; rebuild it with `scripts/build-js-runner.sh`.
+`caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under. By default `caller.subject()` is an opaque pairwise identifier (stable per user per verb owner), `caller.claim()` returns `undefined` except for operator-listed names, and `caller.subjectKind()` tells you which form you have (`"pairwise"` or `"real"`). To record the real subject, call `obj.setSubject(name)`; the caller's token needs the `identity:disclose` scope. An older runner lacks `subjectKind`, `setSubject` and `setSubjectAt`; rebuild it with `scripts/build-js-runner.sh`.
 
 ```js
 function invoke(input) {
@@ -280,6 +280,7 @@ Every invocation runs under per-request limits, which discovery reports under `d
 
 - A script that runs out of compute is stopped with `429` and `restact_code: cpu-budget`. A tight `while (true) {}` hits this in a fraction of a second.
 - A script that allocates past the heap cap fails with `507` and `restact_code: memory-limit`, whether or not the heap was lowered for the call. A script that catches the failure and returns normally still succeeds. Raising `mem_mb` does not raise the 24 MiB heap.
+- A script that recurses past the runner's 192 KiB stack also ends with `507` and `restact_code: memory-limit`, with the detail `script stack limit exceeded`. That is about 680 plain frames, about 600 through a getter and about 200 through `Array.prototype.map`. The overflow cannot be caught: no `catch` or `finally` runs, and a builtin that would swallow an error, such as a `Promise` executor, does not let the call return, so the call still ends with `memory-limit`. A script's own `throw new RangeError(...)` with the same message is an ordinary error. The depth a script can count on went down: plain recursion used to reach about 1,200 frames before the host's own stack trapped, and now stops at about 680; through `[1].map` it went from about 340 to about 200. A verb that recursed 1,000 deep before now ends with `memory-limit`; make it iterate or shallower. A source nested deeply enough to overflow the parser is refused at deploy with `422` (`restact_code: invalid-source`); the detail depends on whether the engine's check or the host's stack stopped the parse. Very deep nesting inside a native parser, such as `JSON.parse` of thousands of levels, can exhaust the host's stack first; the answer is still `507` `memory-limit`.
 - Wall-clock overruns are `504`; memory overruns at the sandbox level are `507`.
 
 Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)). The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.

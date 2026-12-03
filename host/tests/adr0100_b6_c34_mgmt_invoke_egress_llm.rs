@@ -4,7 +4,7 @@
 //! "Per-cluster pins"/"Conversion rules" and
 //! the brief's
 //! orchestrator rulings. Written BEFORE the implementer converts any of
-//! these seven sites — every RED below is "the behavior doesn't exist yet",
+//! these six sites — every RED below is "the behavior doesn't exist yet",
 //! never an incidental fixture bug (see the per-test doc comments for what
 //! makes each one fail today).
 //!
@@ -12,7 +12,6 @@
 //!
 //! | Site | Level | Target | Why |
 //! |---|---|---|---|
-//! | `management.rs:663` "auto-create object '{obj}' failed: {e}" | WARN | `restact.mgmt` | The deploy itself already succeeded (`Ok(info)` regardless) — only the best-effort auto-create side effect failed. `{obj}` is `registry::concrete_ancestor(route)` of the DEPLOYER's own `POST /v1/modules` route (`management.rs:240`,`:279`) — a caller-chosen concrete object path, not guest-authored code output (no guest code runs on this path, rule 8 holds — traced through `write_object_props_pre`), but exactly the kind of concrete decoded path D4's never-list excludes for ATTRIBUTES once this line is exportable in stage C, so `{obj}` must never become a structured field, only ride inside the message text as it does today (m-3, review B6-c34.md). `{e}` is `exec.object_put`'s own store-layer error, host text. Same "already-succeeded, only durability/side-effect degraded" shape as cluster 1's `events.rs:388`, which the brief pins WARN despite also containing "failed". |
 //! | `invoke.rs:590` "{} capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)" | WARN | `restact.invoke` | A fail-safe: the header is omitted, the client's non-targeted fallback still applies (own doc comment) — degraded, not a failure of the request. Args are a fixed facade constant + a count, never guest/caller text. |
 //! | `invoke.rs:629` "{} no_common_ancestor paths={} (header omitted)" | WARN | `restact.invoke` | Same fail-safe/degraded shape and target as `:590` (both are `read_set_headers`'s own omitted-header branches); args are the same constant + a count. |
 //! | `egress.rs:1196` `eprintln!("{msg}")`, the `EgressBoot::Fatal` arm | ERROR | `restact.egress` | Causes `std::process::exit(1)` — the boot operation did not happen at all, the textbook "operation did not happen because something broke" (rule 2). `msg` is built entirely from `RESTACT_EGRESS_*` env values the OPERATOR configured at boot — host/operator text, never guest or caller. |
@@ -23,18 +22,13 @@
 //! ## Drive-ability (brief: "Where a line cannot be driven without
 //! contortion, say so and pin its format string/shape structurally instead")
 //!
-//! Two of the seven sites are driven end-to-end against the REAL binary
+//! Two of the six sites are driven end-to-end against the REAL binary
 //! (byte-identical / JSON / filter, below) — `egress.rs:1196`/`:1201`, both
 //! pure boot-time env-var decisions with NO fault injection needed (unlike
-//! every other site here). The other five are pinned STRUCTURALLY (message
-//! text for the three non-audit sites, level+target via `SITE_TABLE`/
-//! `AUDIT_SITE_TABLE` for all seven) because driving them independently needs
+//! every other site here). The other four are pinned STRUCTURALLY (message
+//! text for the two non-audit sites, level+target via `SITE_TABLE`/
+//! `AUDIT_SITE_TABLE` for all six) because driving them independently needs
 //! contortion this task's scope does not include:
-//! - `management.rs:663`: forcing `exec.object_put` to fail WITHOUT also
-//!   failing the PRECEDING `exec.deploy(..)` call (which writes to the same
-//!   store) needs a fault-injection point this store's public surface
-//!   doesn't expose (unlike cluster 1's `events.rs:388`, whose write is the
-//!   ONLY write on that request path, so a blanket chmod isolates it).
 //! - `invoke.rs:590`: needs 4096+ (`MAX_TRACKED_READS`, hardcoded, no env
 //!   override) distinct tracked reads inside ONE invocation.
 //! - `invoke.rs:629`/egress-audit/llm-audit: reachable only through
@@ -554,7 +548,7 @@ fn b6c34_restact_log_error_does_not_hide_the_error_level_egress_fatal_line() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // Pin 4 — structural: zero `eprintln!` left in these four files' PRODUCTION
-// code (the seven sites the brief names). RED today (every site is still
+// code (the six sites the brief names). RED today (every site is still
 // `eprintln!`); green once every site converts.
 // ═════════════════════════════════════════════════════════════════════════
 
@@ -608,7 +602,7 @@ fn b6c34_zero_eprintln_remains_in_mgmt_invoke_egress_llm_production_code() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// The three non-audit sites NOT independently process-driven above (see the
+// The non-audit sites NOT independently process-driven above (see the
 // module doc comment's drive-ability section for why) — pinned
 // structurally: their message text must stay verbatim wherever the
 // implementer's `tracing` call ends up (conversion rule 1).
@@ -616,21 +610,6 @@ fn b6c34_zero_eprintln_remains_in_mgmt_invoke_egress_llm_production_code() {
 
 #[test]
 fn b6c34_not_independently_driven_sites_keep_their_message_text() {
-    let mgmt = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/management.rs"),
-    )
-    .expect("read management.rs");
-    // Review B6-c34.md B-1(b): the WHOLE literal, not a fragment shorter than
-    // it — a fragment missing the `warning: `/leading `{} ` opening would
-    // still `.contains()` after G3/G4's mutations moved exactly that part.
-    assert!(
-        mgmt.contains("warning: auto-create object '{obj}' failed: {e}"),
-        "management.rs:663's message text must survive the conversion verbatim (forcing \
-         `object_put` to fail without also failing the preceding `deploy()` call on the same \
-         store needs a fault-injection point this store's public surface doesn't expose; not \
-         independently process-driven by this file)"
-    );
-
     let invoke =
         std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/invoke.rs"))
             .expect("read invoke.rs");
@@ -658,18 +637,6 @@ fn b6c34_not_independently_driven_sites_keep_their_message_text() {
 // ═════════════════════════════════════════════════════════════════════════
 
 const SITE_TABLE: &[site_pin::SitePin] = &[
-    site_pin::SitePin {
-        file: "src/management.rs",
-        // Review B6-c34.md B-1(b): the WHOLE message literal, including the
-        // `warning: ` opening — a fragment shorter than the literal (e.g.
-        // dropping that opening) would still locate this call and pass every
-        // other column, so `"warning: …"` -> `"notice: …"` (G3) would go
-        // undetected.
-        fragment: "warning: auto-create object '{obj}' failed: {e}{principal_field}",
-        level: "warn",
-        target: "TARGET_MGMT",
-        args: "",
-    },
     site_pin::SitePin {
         file: "src/invoke.rs",
         // Review B6-c34.md B-1(b): the WHOLE message literal, including the
@@ -709,8 +676,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c34_every_non_audit_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        5,
-        "the brief names 5 non-audit sites for clusters 3-4"
+        4,
+        "the brief names 4 non-audit sites for clusters 3-4"
     );
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(

@@ -51,6 +51,7 @@ impl Host {
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
         pe.set_confinement(None);
         crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+        pe.with_test_compile_child();
         pe.set_exe(exe(dir.path()));
         pe.set_worker_timeout_ms(kill_ms);
         Host { st: state(Arc::new(pe), store), dir: dir.path().to_path_buf(), _dir: dir }
@@ -145,8 +146,13 @@ async fn a_worker_lost_with_no_reply_leaves_the_key_accepted_and_a_resend_never_
 async fn a_worker_that_commits_and_returns_no_reply_leaves_the_key_accepted_and_a_resend_never_reruns() {
     let (Some(wasm), real) = (guest(OPS), real_worker()) else { return };
     // The real worker runs and commits; its reply is discarded, so the parent never sees one.
-    let body = format!("echo x >> '{{count}}'\nexec '{}' \"$@\" > /dev/null", real.display());
-    let h = Host::isolated(3_000, |d| script(d, "commit-then-lost.sh", &body));
+    // The proxy still answers the worker's component queries; only the final reply never reaches the parent.
+    // An upper bound only: the worker exits by itself once its reply is dropped, so the deadline never needs to fire.
+    let h = Host::isolated(10_000, |d| {
+        let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(d, &real);
+        std::fs::write(out.join("mode"), "dropreply").unwrap();
+        script(d, "commit-then-lost.sh", &format!("echo x >> '{{count}}'\nexec '{}' \"$@\"", proxy.display()))
+    });
     deploy(&h.st, "cw/{id}:probe", 30_000, &wasm).await;
 
     let (first, body) = call(&h.st, "POST", "/v1/cw/1:probe", Some("k-commit"), "set greeting hello").await;
@@ -186,4 +192,23 @@ async fn a_wall_limit_stop_releases_the_key_on_both_backends() {
             "[{name}] an error the worker reported releases the key, so the retry runs: {body}"
         );
     }
+}
+
+/// A worker that finds the verb's code gone reports the typed store fault, the parent answers `503`, and the
+/// key is released: with the code back, the same key runs (a leaked claim would answer 409).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_finds_the_code_gone_releases_the_key() {
+    let Some(wasm) = guest(CLOCK) else { return };
+    let h = Host::isolated(30_000, |_| real_worker());
+    deploy(&h.st, "gone/{id}:run", 30_000, &wasm).await;
+    let blob = crate::store::fs_store_root(&h.dir).join("blobs").join(format!("{}.wasm", crate::store::sha256_hex(&wasm)));
+    assert!(blob.is_file(), "control: the blob is where the test removes it");
+    std::fs::remove_file(&blob).unwrap();
+
+    let (first, body) = call(&h.st, "POST", "/v1/gone/1:run", Some("k-gone"), "sleep:10").await;
+    assert_eq!(first, StatusCode::SERVICE_UNAVAILABLE, "the worker's check at invoke answers 503: {body}");
+
+    std::fs::write(&blob, &wasm).unwrap();
+    let (again, body) = call(&h.st, "POST", "/v1/gone/1:run", Some("k-gone"), "sleep:10").await;
+    assert_eq!((again, body.as_str()), (StatusCode::OK, "slept:10"), "the refusal released the key, so the retry runs: {body}");
 }

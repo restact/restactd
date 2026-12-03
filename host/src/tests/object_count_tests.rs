@@ -8,8 +8,7 @@
 //!   naming objects and no `Retry-After`, and stores nothing; an update, and a creation after a
 //!   delete, are not refused;
 //! - the row's `$owner` is charged: the caller, the delegated subject, the verb's owner under
-//!   `runs_as=owner`, the registrant for a lifecycle hook, the deployer for an auto-created
-//!   object, and one shared `anonymous` count;
+//!   `runs_as=owner`, the registrant for a lifecycle hook, and one shared `anonymous` count;
 //! - a guest sees the refusal at the call with code `quota`; an atomic invocation discards its
 //!   whole write set; a creation that lands between the call-time check and the commit is
 //!   refused at the commit and nothing of the invocation persists;
@@ -128,7 +127,6 @@ struct Cfg {
 
 impl Cfg {
     const PLAIN: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true };
-    const AUTO: Cfg = Cfg { binding: ObjectBinding::AutoCreate, inheritance: false, atomic: false, auth: true };
     const GUARDED: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: true };
     const OPEN: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: false };
     fn atomic(self, on: bool) -> Cfg {
@@ -395,47 +393,6 @@ async fn h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret()
     }
 }
 
-// ---- H3: deploy with auto-create ------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread")]
-async fn h3_a_deploy_that_auto_creates_past_the_cap_is_429_and_leaves_nothing() {
-    let Some(runner) = have_runner() else { return };
-    for b in backends(Some(1)) {
-        let n = b.name;
-        let fs = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
-        let st = plain(fs.clone(), Cfg::AUTO, Some(&runner));
-        let t = tag();
-        let (alice, carol) = (who(&t, "alice"), who(&t, "carol"));
-        let src = r#"function invoke(i){ return "ok"; }"#;
-        let a = format!("{t}/a");
-        let r = deploy_js(&st, &alice, &format!("verb={a}:act&kind=action&exec=public"), src).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: the first deploy auto-creates its object: {}", r.text);
-        assert_eq!(owner_of(&st, &a).as_deref(), Some(alice.as_str()), "[{n}] the deployer owns the auto-created object");
-        assert_eq!(count(&st, &alice), 1, "[{n}] control: the cap is reached");
-
-        let b2 = format!("{t}/b");
-        let route = format!("{b2}:act");
-        let r = deploy_js(&st, &alice, &format!("verb={route}&kind=action&exec=public"), src).await;
-        assert_quota(&r, &format!("[{n}] a deploy whose object would be the second"));
-        assert!(st.store.deployment(&route).expect("deployment").is_none(), "[{n}] no verb stored");
-        assert!(!exists(&st, &b2), "[{n}] no object stored");
-        assert_eq!(count(&st, &alice), 1, "[{n}] the count did not move");
-
-        // A deploy that fails AFTER its object was auto-created takes the object, and its count, back.
-        let c = format!("{t}/c");
-        fs.fail_put_deployment();
-        let r = deploy_js(&st, &carol, &format!("verb={c}:act&kind=action&exec=public"), src).await;
-        assert!(!r.status.is_success(), "[{n}] the injected deploy failure surfaces: {} {}", r.status, r.text);
-        assert!(fs.injected() >= 1 || !exists(&st, &c) , "[{n}] the fault fired or nothing was created");
-        assert!(!exists(&st, &c), "[{n}] the failed deploy left no object");
-        assert_eq!(count(&st, &carol), 0, "[{n}] and no count");
-        fs.heal();
-        let r = deploy_js(&st, &carol, &format!("verb={c}:act&kind=action&exec=public"), src).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] the room is whole again after the failed deploy: {}", r.text);
-        assert_eq!(count(&st, &carol), 1, "[{n}]");
-    }
-}
-
 // ---- H4, H5, H6: the verb tier --------------------------------------------------------------
 
 fn set_at_caught(target: &str) -> String {
@@ -582,7 +539,7 @@ impl Store for Spy {
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> { self.inner.deployment(route) }
@@ -612,8 +569,10 @@ impl Store for Spy {
         self.inner.probe_foreign_descendant(prefix, owner, bound)
     }
     fn note_foreign_write(&self) { self.inner.note_foreign_write() }
+    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }

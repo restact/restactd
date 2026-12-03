@@ -48,7 +48,8 @@ pub(super) fn have_runner() -> Option<String> {
 }
 
 /// Holds registration writes while armed. The first `skip` writes pass, the next `blocks` wait for
-/// `release` (or `HOLD`); later writes pass.
+/// `release` (or `HOLD`); later writes pass. It also counts every write, in lock order, and records
+/// where each `put_registration` fell, for the cells that count writes ahead of a caller.
 pub(super) struct Gate {
     delay_ms: AtomicUsize,
     armed: AtomicBool,
@@ -58,6 +59,11 @@ pub(super) struct Gate {
     timed_out: AtomicBool,
     released: Mutex<bool>,
     cv: Condvar,
+    /// Registration writes that have reached the store, in the order they held the registry lock.
+    writes: AtomicUsize,
+    /// Each `put_registration`'s owner (creates, claims and firing outcomes) and how many writes reached
+    /// the store before it.
+    puts: Mutex<Vec<(String, usize)>>,
 }
 
 impl Gate {
@@ -71,6 +77,8 @@ impl Gate {
             timed_out: AtomicBool::new(false),
             released: Mutex::new(false),
             cv: Condvar::new(),
+            writes: AtomicUsize::new(0),
+            puts: Mutex::new(Vec::new()),
         })
     }
 
@@ -115,6 +123,24 @@ impl Gate {
     pub(super) fn entered(&self) -> usize {
         self.entered.load(Ordering::SeqCst)
     }
+
+    /// Counts a write that reached the store; a `put_registration` (owner set) also records its place.
+    fn note(&self, owner: Option<&str>) {
+        let n = self.writes.fetch_add(1, Ordering::SeqCst);
+        if let Some(o) = owner {
+            self.puts.lock().unwrap().push((o.to_string(), n));
+        }
+    }
+
+    /// Registration writes that have reached the store so far.
+    pub(super) fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// How many writes reached the store before `owner`'s first record write at or after write `since`.
+    pub(super) fn first_put_since(&self, owner: &str, since: usize) -> Option<usize> {
+        self.puts.lock().unwrap().iter().find(|(o, n)| o == owner && *n >= since).map(|(_, n)| *n)
+    }
 }
 
 /// Releases a held write on drop, so a failing cell never leaves a thread waiting out `HOLD`.
@@ -134,11 +160,18 @@ struct BlockStore {
 impl Store for BlockStore {
     fn put_registration(&self, r: &RegistrationRecord) -> std::io::Result<()> {
         self.gate.hit();
+        self.gate.note(Some(&r.owner));
         self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.gate.hit();
+        self.gate.note(Some(&r.owner));
+        self.inner.create_registration(r, cap)
     }
     fn registrations(&self) -> std::io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> {
         self.gate.hit();
+        self.gate.note(None);
         self.inner.delete_registration(id)
     }
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
@@ -147,7 +180,7 @@ impl Store for BlockStore {
     fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
     fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
     fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
@@ -319,7 +352,7 @@ async fn held<T: Send + 'static>(gate: &Arc<Gate>, what: &str, op: impl Future<O
 
 pub(super) const LEGS: [&str; 2] = ["mem", "fs"];
 
-/// The schedule claim in `fire_due_schedules`: the coordinator's write, under the live lock.
+/// The schedule claim in `fire_due_schedules`: the coordinator's write, under the writer mutex.
 #[tokio::test]
 async fn a_schedule_claim_does_not_park_the_runtime() {
     let Some(runner) = have_runner() else { return };
@@ -337,7 +370,7 @@ async fn a_schedule_claim_does_not_park_the_runtime() {
         .await;
         assert_eq!(fired, 1, "[{leg}] the due schedule was claimed and fired");
         assert_eq!(f.stored(&id).expect("the schedule is stored").last_fired_unix, t0 + 10, "[{leg}] the claim persisted");
-        assert_eq!(f.st.regs.live.read().unwrap()[&id].last_fired_unix, t0 + 10, "[{leg}] the claim reached the live table");
+        assert_eq!(f.st.regs.snapshot()[&id].last_fired_unix, t0 + 10, "[{leg}] the claim reached the live table");
     }
 }
 
@@ -357,7 +390,7 @@ async fn a_schedule_outcome_write_does_not_park_the_runtime() {
         })
         .await;
         assert!(f.stored(&id).expect("stored").outcome.last.is_some(), "[{leg}] the outcome was persisted");
-        assert!(f.st.regs.live.read().unwrap()[&id].outcome.last.is_some(), "[{leg}] the outcome reached the live table");
+        assert!(f.st.regs.snapshot()[&id].outcome.last.is_some(), "[{leg}] the outcome reached the live table");
     }
 }
 
@@ -408,11 +441,11 @@ async fn a_registration_create_does_not_park_the_runtime() {
         assert_eq!(s, StatusCode::CREATED, "[{leg}] {b}");
         let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
         assert!(f.stored(&id).is_some(), "[{leg}] the created schedule is stored");
-        assert!(f.st.regs.live.read().unwrap().contains_key(&id), "[{leg}] the created schedule is live");
+        assert!(f.st.regs.snapshot().contains_key(&id), "[{leg}] the created schedule is live");
     }
 }
 
-/// Registration DELETE over HTTP: the store delete runs under the live write lock.
+/// Registration DELETE over HTTP: the store delete runs under the writer mutex.
 #[tokio::test]
 async fn a_registration_delete_does_not_park_the_runtime() {
     let Some(runner) = have_runner() else { return };
@@ -424,7 +457,7 @@ async fn a_registration_delete_does_not_park_the_runtime() {
         let (s, b) = held(&f.gate, &format!("[{leg}] delete"), async move { raw(&st, "DELETE", &uri, &tok, None, "").await }).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{leg}] {b}");
         assert!(f.stored(&id).is_none(), "[{leg}] the deleted schedule left the store");
-        assert!(!f.st.regs.live.read().unwrap().contains_key(&id), "[{leg}] the deleted schedule left the live table");
+        assert!(!f.st.regs.snapshot().contains_key(&id), "[{leg}] the deleted schedule left the live table");
     }
 }
 
@@ -465,21 +498,20 @@ async fn concurrent_creates_at_the_cap_cannot_exceed_it() {
             None => tokio::time::timeout(bound, b).await.unwrap_or_else(|_| panic!("[{leg}] the second create never finished")).unwrap(),
         };
         let created = [sa, sb].iter().filter(|s| **s == StatusCode::CREATED).count();
-        let live = f.st.regs.live.read().unwrap().values().filter(|r| r.kind == "schedule").count();
+        let live = f.st.regs.snapshot().values().filter(|r| r.kind == "schedule").count();
         let stored = f.inner.registrations().unwrap().len();
         assert!(created <= 1, "[{leg}] both concurrent creates succeeded at cap minus one: {sa} and {sb}");
         assert!(live <= CAP && stored <= CAP, "[{leg}] the cap of {CAP} was exceeded: live {live}, stored {stored}");
     }
 }
 
-/// A create at its owner's cap is refused under the shared lock: with a reader holding `live`, a flood
-/// of refused creates must still be answered, and another tenant's read must still get through. A
-/// refusal that took the write lock would queue behind the held reader, and block every later reader
-/// behind itself, so it would never answer.
-// The held read guard is the cell: it stands for another tenant's reader on the same thread.
+/// A create at its owner's cap is refused from the snapshot, before the writer mutex: with a writer parked
+/// holding it, a flood of refused creates must still be answered, and another tenant's read must still get
+/// through. A refusal that took the writer mutex would queue behind the parked writer, so it would never answer.
+// The held writer mutex is the cell: it stands for a writer parked in its store call on the same thread.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
-async fn creates_over_the_cap_never_take_the_live_write_lock() {
+async fn creates_over_the_cap_never_wait_on_the_registry_writer() {
     let Some(runner) = have_runner() else { return };
     for leg in LEGS {
         // The write cap is off so the refusal tested is the per-owner count cap's.
@@ -489,7 +521,7 @@ async fn creates_over_the_cap_never_take_the_live_write_lock() {
         let (s, b) = f.post_schedule(&root).await;
         assert_eq!(s, StatusCode::CREATED, "[{leg}] the create that fills the cap: {b}");
         let bound = Duration::from_secs(5);
-        let reader = f.st.regs.live.read().unwrap();
+        let writer = f.st.regs.test_hold_writer();
         let flood: Vec<_> = (0..4)
             .map(|_| {
                 let (st, tok, root) = (f.st.clone(), f.tok.clone(), root.clone());
@@ -501,7 +533,7 @@ async fn creates_over_the_cap_never_take_the_live_write_lock() {
         for c in flood {
             let s = tokio::time::timeout(bound, c)
                 .await
-                .unwrap_or_else(|_| panic!("[{leg}] a create over the cap waited for the live lock (it took the write lock)"))
+                .unwrap_or_else(|_| panic!("[{leg}] a create over the cap waited for the writer mutex"))
                 .unwrap();
             assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "[{leg}] a create over the cap is refused");
         }
@@ -509,7 +541,7 @@ async fn creates_over_the_cap_never_take_the_live_write_lock() {
             .await
             .unwrap_or_else(|_| panic!("[{leg}] another tenant's read did not answer"));
         assert_eq!(s, StatusCode::OK, "[{leg}] {b}");
-        drop(reader);
+        drop(writer);
         assert_eq!(f.inner.registrations().unwrap().len(), 1, "[{leg}] the refusals stored nothing");
     }
 }

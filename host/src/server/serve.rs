@@ -322,6 +322,10 @@ pub(crate) async fn serve(
         }
     };
     let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    if let Some(msg) = policy::removed_binding_value(raw_binding.as_deref()) {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+        return Err(BootError::refused(msg));
+    }
     // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the
     // reown parse) decides the posture default; the resolver returns the mode AND
     // why, so the boot lines below key on the reason, never on the raw string.
@@ -493,22 +497,16 @@ pub(crate) async fn serve(
         );
         telemetry::facade::set_isolation_posture("process");
         // Boot decides here; each worker applies the plan to itself before it runs anything (`worker.rs`).
-        let Some((.., compile_child_exe)) = wexec.compile_handoff() else {
-            let text = "worker confinement: the compile child is not installed, so there is no binary to grant";
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {text}");
-            return Err(BootError::refused(text));
-        };
         let plan = boot::plan_worker_confinement(
             confinement_mode,
             data_dir.as_deref(),
             if pg_active { pg_url.as_deref() } else { None },
             wexec.compile_cache_root(),
-            compile_child_exe,
         )?;
         let worker_confinement = boot::confirm_worker_confinement(confinement_mode, plan)?;
         // `None` is how the parent says "I run the PostgreSQL backend" (restact#255): the
         // worker then inherits `RESTACT_DATABASE_URL`; with a directory it is stripped.
-        let mut pe = process_exec::ProcessExecutor::new(wexec, if pg_active { None } else { data_dir.clone() })?;
+        let mut pe = process_exec::ProcessExecutor::for_boot(wexec, if pg_active { None } else { data_dir.clone() })?;
         pe.set_confinement(worker_confinement);
         Arc::new(pe)
     } else {
@@ -604,9 +602,8 @@ pub(crate) async fn serve(
         if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" }
     );
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
-    // existing object is a no-op (`implicit`, the backward-compatible default),
-    // creates an empty caller-owned object (`auto-create`), or is refused
-    // (`strict`). Advertised in discovery; drives the deploy gate + DELETE cascade.
+    // existing object is a no-op (`implicit`) or is refused (`strict`).
+    // Advertised in discovery; drives the deploy gate + DELETE cascade.
     match binding_reason {
         policy::BindingReason::Explicit if object_binding == ObjectBinding::Implicit && auth_configured => {
             // Stderr via tracing (worker stdout is sacred; this block is server-only).
@@ -620,12 +617,12 @@ pub(crate) async fn serve(
             if binding_reason == policy::BindingReason::UnrecognizedAuthenticated {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using strict (the default for an authenticated host)"
+                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|strict); using strict (the default for an authenticated host)"
                 );
             } else {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using implicit"
+                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|strict); using implicit"
                 );
             }
         }
@@ -672,11 +669,18 @@ pub(crate) async fn serve(
     // fail-closed, never half-configured.
     let reset_policy = policy::parse_admin_matchers("RESTACT_ADMIN_RESET");
     match &reset_policy {
-        Some(subs) => println!(
-            "admin reset: on for [{}] (POST /admin/reset)",
-            policy::render_subjects(subs).join(", ")
-        ),
-        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset)"),
+        Some(subs) => {
+            println!(
+                "admin reset: on for [{}] (POST /admin/reset)",
+                policy::render_subjects(subs).join(", ")
+            );
+            // Only `sub:` entries hold host-wide (root-scope) authority; any other matcher
+            // admits /admin/reset alone.
+            if let Some(line) = crate::management::root_scope_operator_line(subs, auth_configured) {
+                tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
+            }
+        }
+        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset or refused)"),
     }
     // Operator reown (ADR-0111 D3): OFF unless RESTACT_ADMIN_REOWN names `sub:` matchers only
     // (no `public`/`role:`/..., no `sub:anonymous`) AND authentication is configured. A
@@ -822,6 +826,7 @@ pub(crate) async fn serve(
     let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
     let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
     let probe_send_buffer = conn_limits.send_buffer;
+    let claim_capacity = shared.claim_capacity();
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -897,6 +902,7 @@ pub(crate) async fn serve(
         secrets_backend: secrets_backend.clone(),
         webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
+        claim_limiter: Arc::new(claim_limiter::ClaimLimiter::new(claim_capacity)),
         read_limiter: Arc::new(read_limiter::ReadLimiter::new(read_limit, read_share, read_limiter::READ_WAIT)),
         body_budget,
         response_budget,

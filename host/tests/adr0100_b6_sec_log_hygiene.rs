@@ -63,7 +63,6 @@
 //! | `wasm_exec.rs:440` hook max depth | `object_path` | caller (the written object) | `PUT /v1/things/x%0Afatal%20c7sforged` |
 //! | `wasm_exec.rs:452` hook over quota | `object_path`, `owner` | caller; `owner` = the registrant's principal label (a trusted-identity-header value, spaces included) | same, owner `owner c7s` |
 //! | `wasm_exec.rs:489` hook not fired | `route` (= `object_path:hook`) | caller | same |
-//! | `management.rs:663` auto-create failed | `obj` | deployer (the route's object path) | `POST /v1/modules?verb=ac/x%0Afatal%20c7sforged:go` |
 //! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /v1/modules?verb=c7s%0Afatal%20c7sforged:go` answers 201) | restart over a faulted record |
 //!
 //! NEEDS FIX, not driven (source-scan pin
@@ -791,62 +790,13 @@ fn sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_
 
 // ═════════════════════════════════════════════════════════════════════════
 // Review -- B-2 (ADR-0100 D10):
-// the P-1 fix at these two sites (`management.rs:668`, `wasm_exec.rs:807-
-// 808`/`:1048-1049`) scrubs only a NAMED value via a targeted
-// `.replace(known_value, esc)` -- but `{e}`'s own `Display` can carry a
-// DIFFERENT raw value the targeted replace never named: `management.rs`'s
-// site never escapes ANY part of `check_creation_gate`'s own message text
-// (only the OUTER `'{obj}'` quoting), and `wasm_exec.rs`'s targeted replace
-// only matches the CALLER's own (longer) path, never the ANCESTOR anchor
-// path `check_creation_gate`'s anchor branch prints. Both must instead escape
-// the WHOLE rendered `{e}` once.
+// the P-1 fix at `wasm_exec.rs:807-808`/`:1048-1049` scrubs only a NAMED value
+// via a targeted `.replace(known_value, esc)` -- but `{e}`'s own `Display` can
+// carry a DIFFERENT raw value the targeted replace never named: the targeted
+// replace only matches the CALLER's own (longer) path, never the ANCESTOR
+// anchor path `check_creation_gate`'s anchor branch prints. The whole rendered
+// `{e}` must be escaped once.
 // ═════════════════════════════════════════════════════════════════════════
-
-/// `management.rs:668`, B-2(a): the NO-ANCHOR branch of
-/// `check_creation_gate` (governed-creation on, no marked anchor) is
-/// reached via the DEPLOYER's own auto-create path (`RESTACT_OBJECT_
-/// BINDING=auto-create`) rather than a bound `object.set` -- today only the
-/// outer `'{obj}'` is escaped; `{e}`'s own `forbidden: creating '...'
-/// requires a governing anchor...` text still carries the raw path a
-/// second time, unescaped.
-fn auto_create_governed_creation_denied(route: &str, stem: &str) -> String {
-    let Some(runner) = js_runner() else {
-        return String::new();
-    };
-    let host = HostProc::start(&[
-        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
-        ("RESTACT_OBJECT_BINDING", "auto-create"),
-        ("RESTACT_GOVERNED_CREATION", "1"),
-        ("RESTACT_POLICY_INHERITANCE", "1"),
-    ]);
-    assert_eq!(
-        host.deploy_js(route, r#"function invoke(i){ return "ok"; }"#),
-        403,
-        "a refused auto-create materialization rolls the deploy back and returns its error"
-    );
-    host.stderr_when(record_seen(stem))
-}
-
-#[test]
-fn sec_b2_auto_create_governed_creation_denial_scrubs_the_whole_error_line() {
-    if js_runner().is_none() {
-        return;
-    }
-    let stderr = auto_create_governed_creation_denied(
-        "ac/x\nfatal c7sforged:go",
-        "warning: auto-create object 'ac/x",
-    );
-    assert!(
-        !stderr.lines().any(|l| l.starts_with(FORGED_PREFIX)),
-        "B-2: no stderr line may start with the forged prefix {FORGED_PREFIX:?} (the SECOND, \
-         unescaped occurrence inside `{{e}}`'s own text); full stderr:\n{stderr}"
-    );
-    // Presence control, same payload: the mechanism actually fired.
-    assert!(
-        stderr.contains("warning: auto-create object") && stderr.contains("requires a governing anchor"),
-        "presence control missing; full stderr:\n{stderr}"
-    );
-}
 
 /// B-2(b): the ANCHOR branch of `check_creation_gate` -- a real marked
 /// anchor exists (alice's own `$policy`), and a DIFFERENT principal (bob) is
@@ -1301,60 +1251,6 @@ fn sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record() {
 // (the `hookboom` precedent above), so no LIVE drive through this harness can
 // produce a stack-free guest error text to assert byte-identity against --
 // only a direct call on the function reached by both fixes above can.
-
-/// `management.rs:663` -- the DEPLOYER's route names an absent object
-/// (`RESTACT_OBJECT_BINDING=auto-create`) and minting it fails.
-fn auto_create_failure(route: &str, stem: &str) -> (String, String) {
-    let Some(runner) = js_runner() else {
-        return (String::new(), String::new());
-    };
-    let host = HostProc::start(&[
-        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
-        ("RESTACT_OBJECT_BINDING", "auto-create"),
-    ]);
-    block_the_object_index(&host.data_dir);
-    assert_eq!(
-        host.deploy_js(route, r#"function invoke(i){ return "ok"; }"#),
-        503,
-        "a failed auto-create materialization rolls the deploy back and returns its error"
-    );
-    let fault = blocked_index_fault(&host.data_dir);
-    let stderr = host.stderr_when(|s| s.lines().any(|l| l.starts_with(stem)) && s.contains("os error"));
-    (stderr, fault)
-}
-
-#[test]
-fn sec_p1_auto_create_failed_is_one_escaped_record() {
-    if js_runner().is_none() {
-        return;
-    }
-    let (stderr, fault) = auto_create_failure(
-        "ac/x\nfatal c7sforged:go",
-        "warning: auto-create object 'ac/x",
-    );
-    assert_one_escaped_record(
-        &stderr,
-        &format!(
-            "warning: auto-create object 'ac/x\\x0afatal\\x20c7sforged' failed: unavailable: the object store could not be written: its index (objects.json) is damaged or unreadable: {fault}"
-        ),
-        true,
-    );
-}
-
-#[test]
-fn sec_p1_auto_create_failed_ordinary_path_byte_identical() {
-    if js_runner().is_none() {
-        return;
-    }
-    let (stderr, fault) = auto_create_failure("ac/plain:go", "warning: auto-create object 'ac/plain'");
-    let expected = format!(
-        "warning: auto-create object 'ac/plain' failed: unavailable: the object store could not be written: its index (objects.json) is damaged or unreadable: {fault}"
-    );
-    assert!(
-        has_masked_line(&stderr, &expected),
-        "expected {expected:?} (os-error masked); full stderr:\n{stderr}"
-    );
-}
 
 // ── F-1: lifecycle.rs's rehydration lines, a DEPLOYER-chosen route ────────
 // Presence controls for ordinary routes (byte-identical today) are
@@ -2876,44 +2772,40 @@ fn sec_f2_http_object_read_never_echoes_a_stored_value() {
     }
 }
 
-/// restact#205: a deploy whose auto-create SUCCEEDS but whose `onCreate` hook hits a store
-/// fault on a foreign object must still log that fault, once. `vault/1`'s state file is a
-/// directory, so the hook's `setAt` fails in the store, not in the guest.
+/// restact#205: a data-plane create whose `onCreate` hook hits a store fault on a foreign object
+/// must still log that fault, once. `vault/1`'s state file is a directory, so the hook's
+/// `setAt` fails in the store, not in the guest.
 #[test]
-fn auto_create_ok_but_hook_store_fault_is_still_logged_once() {
+fn oncreate_hook_store_fault_on_a_data_plane_create_is_logged_once() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
-        ("RESTACT_OBJECT_BINDING", "auto-create"),
+        ("RESTACT_OBJECT_BINDING", "implicit"),
     ]);
     let state = host.data_dir.join("store").join("state");
     std::fs::create_dir_all(state.join(format!("{}.json", sha256_hex(b"vault/1")))).expect("blocker dir");
     assert_eq!(
         host.deploy_js(
-            "things/a:onCreate",
+            "things/{id}:onCreate",
             r#"function invoke(i){ try { obj.setAt("vault/1","k","v"); } catch(e) {} return "ok"; }"#
         ),
         201
     );
-    // Presence control: the auto-create itself succeeded, so no auto-create warning is expected,
-    // and the hook's own store fault names its path.
+    assert_eq!(host.put_json("things/a", r#"{"k":"v"}"#, None), 201, "the create that fires the hook");
+    // The hook's own store fault names its path.
     let stderr = host.stderr_when(|s| s.contains("object store") && s.contains("'vault/1'"));
     let n = stderr
         .lines()
         .filter(|l| l.contains("object store ") && l.contains(" failed for 'vault/1'"))
         .count();
     assert_eq!(n, 1, "exactly one store-fault record for the hook's write; full stderr:\n{stderr}");
-    assert!(
-        !stderr.contains("warning: auto-create object"),
-        "the auto-create itself succeeded; full stderr:\n{stderr}"
-    );
 }
 
 /// Control for the test above: the same blocked `vault/1` and the same hook body, invoked
-/// OUTSIDE any auto-create capture (a direct POST), logs the store fault. This proves the
-/// fixture really faults, so the red above is the swallowed record and not a dead fixture.
+/// by a direct POST, logs the store fault. This proves the fixture really faults, so a red above
+/// is a swallowed record and not a dead fixture.
 #[test]
-fn hook_body_store_fault_fixture_logs_outside_the_auto_create_capture() {
+fn hook_body_store_fault_fixture_logs_for_a_direct_post() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),

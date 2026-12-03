@@ -34,7 +34,7 @@ use crate::coordinator::Coordinator;
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::quota::Quotas;
-use crate::registry::{DeployedVerb, Registry, VerbInfo};
+use crate::registry::{CodeFault, DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -91,7 +91,6 @@ pub use types::*;
 pub(crate) use data::WritePrecondition;
 pub(crate) use data::BlobReadError;
 pub(crate) use data::MALFORMED_PRECONDITION;
-pub(crate) use data::capture_store_fault;
 use data::store_fault;
 pub(crate) use data::store_fault_def_key;
 
@@ -104,9 +103,8 @@ pub type NativeHandler = std::sync::Arc<
     dyn Fn(&mut NativeCtx) -> std::result::Result<Vec<u8>, InvocationError> + Send + Sync,
 >;
 
-use frame::{
-    frame, looks_like_component, run_mode, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
-};
+use frame::{frame, looks_like_component, run_mode, FRAME_VALIDATE, VALIDATE_LIMITS};
+pub(crate) use frame::MAX_SOURCE_BYTES;
 pub(crate) use frame::resolve_source_validate_wall_ms;
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
@@ -223,6 +221,11 @@ pub(crate) fn load_key_of(p: &Principal) -> pre_cache::Key {
     }
 }
 
+/// The compile scheduler's FIFO a reload by `p` queues in (ADR-0168 D6).
+pub(crate) fn ring_key_of(p: &Principal) -> String {
+    pre_cache::ring_key(&load_key_of(p))
+}
+
 thread_local! {
     /// Whose account a load on this thread is charged to; none outside a request, a hook or a firing.
     static LOAD_KEY: std::cell::RefCell<Option<pre_cache::Key>> = const { std::cell::RefCell::new(None) };
@@ -296,6 +299,16 @@ struct ScriptRuntime {
     imports: Vec<String>,
 }
 
+/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180).
+pub(crate) type ArtifactAsk = dyn Fn(&str, &restact_cwasm::Fingerprint) -> Result<crate::frames::DecodedAnswer, crate::frames::FrameError> + Send + Sync;
+
+/// The parent's artifact channel, the key its entries are opened under and this engine's print.
+struct ArtifactChannel {
+    boot_key: restact_cwasm::CacheKey,
+    fp: restact_cwasm::Fingerprint,
+    ask: Arc<ArtifactAsk>,
+}
+
 /// Shared execution context: the engine, the linker (built once), the cache of
 /// per-component `InstancePre`s (keyed by content hash), and the registry. Cheap
 /// to clone (all fields are `Arc`/`Copy`); threaded into every `HostState` so
@@ -319,10 +332,14 @@ pub(crate) struct ExecCtx {
     census: component_charge::CensusPolicy,
     /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
     lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
-    /// An isolation worker remembers refusals as files its siblings share (ADR-0164 D4).
-    lazy_markers: Option<crate::compile_cache::markers::Markers>,
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
+    /// An isolation worker's way to get a component: ask the parent and open the answer under the per-boot key
+    /// (ADR-0180). It holds no cache key, reads no blob and compiles nothing.
+    artifact: Option<Arc<ArtifactChannel>>,
+    /// An isolation worker: every component load goes through `artifact`, and without one it answers `internal`
+    /// rather than compile in this process (ADR-0180 D5).
+    artifact_only: bool,
     /// Boot's compiles may use the child's compile threads; a request's never do.
     compile_parallel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -375,6 +392,9 @@ pub(crate) struct ExecCtx {
     /// source-language verb doesn't re-read the store every invoke (perf-F1).
     /// Bounded; keyed by `source_sha256`.
     source_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
+    /// An isolation worker's per-invocation verdicts on the code it runs (restactd#1816): its restore skips the
+    /// code reads, so each distinct blob is read once here, on first use. `None` in every other role.
+    code_checks: Option<Arc<Mutex<lifecycle::BlobMemo>>>,
     /// Per-tenant quota ledger. Shared here (not just on `WasmtimeExecutor`) so
     /// server-initiated invocations (lifecycle hooks, ADR-0039) can charge their
     /// registrant's tenant from the engine, where only `&ExecCtx` is in hand.
@@ -591,15 +611,43 @@ impl ExecCtx {
         self.egress.as_ref()
     }
 
-    /// Fetch a verb's wasm bytes from the content-addressed store by hash.
-    fn load_blob(&self, sha256: &str) -> std::result::Result<Vec<u8>, InvokeError> {
-        match self.store.get_blob(sha256) {
+    /// Fetch a verb's stored bytes from the content-addressed store by hash, under the ceiling of their kind.
+    fn load_blob(&self, sha256: &str, class: crate::store::BlobClass) -> std::result::Result<Vec<u8>, InvokeError> {
+        match crate::store::read_blob(&*self.store, sha256, class) {
             Ok(Some(b)) => Ok(b),
             Ok(None) => Err(InvokeError::Trap(format!(
                 "blob {sha256} missing from store"
             ))),
             Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
         }
+    }
+
+    /// The fault of the code `dv` runs, read on its first use in an isolation worker, whose restore skips the
+    /// read (ADR-0016 amendment). `None` in any other role, for a native entry and for healthy code.
+    fn unchecked_code_fault(&self, route: &str, dv: &DeployedVerb) -> Option<CodeFault> {
+        let memo = self.code_checks.as_ref()?;
+        if dv.native.is_some() {
+            return None;
+        }
+        let held = memo.lock_safe().cached(&dv.sha256);
+        let verdict = held.unwrap_or_else(|| {
+            let read = lifecycle::BlobMemo::read(&*self.store, &dv.sha256);
+            memo.lock_safe().remember(&dv.sha256, read.clone());
+            read
+        });
+        if matches!(verdict, Ok(Some(true))) || (matches!(verdict, Ok(Some(false))) && dv.source_sha256.is_some()) {
+            return None;
+        }
+        let route_esc = crate::egress::escape_field(route);
+        let (fault, warning) = match verdict {
+            Ok(Some(_)) => (CodeFault::Missing, format!("blob {} is not a component for '{route_esc}'", dv.sha256)),
+            Ok(None) => (CodeFault::Missing, format!("blob {} missing for '{route_esc}'", dv.sha256)),
+            Err(e) => (e.code_fault(), format!("blob read failed for '{route_esc}': {e}")),
+        };
+        if self.registry.warn_first(format!("{route}|{}", dv.sha256)) {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "warning: {warning}");
+        }
+        Some(fault)
     }
 
     /// Fetch a source blob by hash through a bounded in-memory cache (perf-F1).
@@ -610,7 +658,7 @@ impl ExecCtx {
         if let Some(b) = self.source_cache.lock_safe().get(sha256) {
             return Ok(b.clone());
         }
-        let bytes = Arc::new(self.load_blob(sha256)?);
+        let bytes = Arc::new(self.load_blob(sha256, crate::store::BlobClass::Source)?);
         let mut cache = self.source_cache.lock_safe();
         if cache.len() < 256 {
             cache.insert(sha256.to_string(), bytes.clone());
@@ -690,14 +738,134 @@ impl ExecCtx {
 
     /// [`pre_for_sha`](Self::pre_for_sha) that tells a link failure apart from a load failure.
     fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        if let Some(ch) = &self.artifact {
+            return self.pre_for_sha_artifact(ch, sha);
+        }
+        if self.artifact_only {
+            return Err(InvokeError::Internal("this worker has no way to load a component".to_string()).into());
+        }
         match self.lazy_compiler() {
             Some(lazy) => self.pre_for_sha_lazy(&lazy, sha),
             None => self.pre_for_sha_in_process(sha),
         }
     }
 
+    /// A first use in a worker that holds no cache key: the parent supplies the entry (ADR-0180 D2). One flight per
+    /// sha, as a compile child's first use has.
+    fn pre_for_sha_artifact(&self, ch: &ArtifactChannel, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{Role, Shared};
+        let deadline = lazy_deadline();
+        let key = current_load_key();
+        loop {
+            if let Ok(p) = self.cached_as(sha, &key) {
+                self.note_cache_use(sha);
+                return Ok(p);
+            }
+            match self.lazy_flights.join(sha, deadline) {
+                Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
+                Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
+                Role::Follower(_) => continue,
+                Role::Leader(lead) => return self.lead_artifact(ch, lead, sha, &key),
+            }
+        }
+    }
+
+    /// The leader's turn in [`Self::pre_for_sha_artifact`]: everything `lead_lazy` does before the blob read,
+    /// then the ask, then the open and the cache insert it shares with every other load.
+    fn lead_artifact(
+        &self,
+        ch: &ArtifactChannel,
+        lead: crate::compile_cache::lazy::Lead,
+        sha: &str,
+        key: &pre_cache::Key,
+    ) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{class_of, LazyFailure, Shared};
+        use crate::frames::DecodedAnswer;
+        let miss = match self.cached_as(sha, key) {
+            Ok(p) => {
+                lead.finish(Some(Shared::Built));
+                return Ok(p);
+            }
+            Err(m) => m,
+        };
+        let digest = digest_of_hex(sha);
+        let charged = digest.map(|d| self.census_tuple(&d));
+        if let Some(detail) = charged.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
+            let f = LazyFailure::charged(detail);
+            lead.finish(Shared::of_failure(&f));
+            return Err(lazy_invoke_error(&f).into());
+        }
+        let fail = |lead: crate::compile_cache::lazy::Lead, detail: &str| {
+            lead.finish(None);
+            Err(PreError::Other(InvokeError::Internal(detail.to_string())))
+        };
+        let Some(digest) = digest else { return fail(lead, "the stored component's hash is not a digest") };
+        let mut ask_phase = crate::phase_timing::worker("artifact_ask");
+        let asked = (ch.ask)(sha, &ch.fp);
+        if let Ok(crate::frames::DecodedAnswer::Ok { tail, .. }) = &asked {
+            ask_phase.note(format_args!("bytes={}", tail.len()));
+        }
+        drop(ask_phase);
+        let answer = match asked {
+            Ok(a) => a,
+            // The production closure exits the worker on a broken exchange, so only a stand-in ask reaches this arm.
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "worker: the artifact channel failed: {e}");
+                return fail(lead, "the component could not be fetched");
+            }
+        };
+        let (fields, tail) = match answer {
+            DecodedAnswer::Ok { fields, tail, .. } => (fields, tail),
+            DecodedAnswer::Err { .. } => return fail(lead, "the component could not be fetched"),
+        };
+        match fields.get("outcome").and_then(|o| o.as_str()) {
+            Some("entry") => {
+                let admit = |c: &[u8], n: usize| self.census.admit(c, n).map(|_| ());
+                let open_phase = crate::phase_timing::worker("artifact_open");
+                let opened = restact_cwasm::open(&self.engine, &ch.boot_key, &ch.fp, &digest, &tail, admit)
+                    .map_err(|e| e.to_string())
+                    .and_then(|(c, sealed)| component_charge::Census::decode(&sealed).map(|census| (c, census)));
+                drop(open_phase);
+                let (component, census) = match opened {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "worker: the parent's component was refused ({e})");
+                        return fail(lead, "the component could not be opened");
+                    }
+                };
+                let (built, shared) = self.cache_built(sha, miss, key, &component, &census, true);
+                lead.finish(shared);
+                built
+            }
+            Some("failed") => {
+                let text = |name: &str| fields.get(name).and_then(|v| v.as_str()).map(str::to_string);
+                let charge = fields.get("charge").and_then(|v| v.as_bool()).unwrap_or(false);
+                let Some(class) = text("class").as_deref().and_then(class_of) else { return fail(lead, "the component could not be fetched") };
+                let f = LazyFailure {
+                    class,
+                    detail: text("detail").unwrap_or_default(),
+                    retry_after: fields.get("retry_after").and_then(|v| v.as_u64()).unwrap_or(0),
+                    charge,
+                };
+                if f.charge {
+                    if let Some(t) = charged {
+                        self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+                    }
+                }
+                lead.finish(Shared::of_failure(&f));
+                Err(lazy_invoke_error(&f).into())
+            }
+            Some("missing") => {
+                lead.finish(None);
+                Err(InvokeError::Trap(format!("blob {sha} missing from store")).into())
+            }
+            _ => fail(lead, "the component could not be fetched"),
+        }
+    }
+
     /// The first-use compile in this process, under the cache lock. Only executors built without a compile
-    /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
+    /// child take it; a worker never reaches it, it gets components from its parent (ADR-0180 D5).
     fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let key = current_load_key();
         let mut cache = self.pre_cache.lock_safe();
@@ -720,7 +888,7 @@ impl ExecCtx {
         if let Some(detail) = refused.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
             return Err(InvokeError::Trap(detail).into());
         }
-        let bytes = self.load_blob(sha)?;
+        let bytes = self.load_blob(sha, crate::store::BlobClass::Component)?;
         let (component, census, pending, opened) =
             match crate::compile_cache::load_component_deferred_under(&self.census, self.compile_cache.as_deref(), &self.engine, &bytes) {
                 Ok(loaded) => loaded,
@@ -829,10 +997,7 @@ impl ExecCtx {
             engine: self.engine.clone(),
             cache: self.compile_cache.clone(),
             sched: self.compile_sched.clone()?,
-            negative: match &self.lazy_markers {
-                Some(m) => crate::compile_cache::lazy::Negative::Files(m.clone()),
-                None => crate::compile_cache::lazy::Negative::Memory(self.lazy_negative.clone()),
-            },
+            negative: crate::compile_cache::lazy::Negative(self.lazy_negative.clone()),
             #[cfg(test)]
             seams: Some(self.seams.clone()),
         })
@@ -888,7 +1053,7 @@ impl ExecCtx {
             lead.finish(Shared::of_failure(&f));
             return Err(lazy_invoke_error(&f).into());
         }
-        let bytes = match self.load_blob(sha) {
+        let bytes = match self.load_blob(sha, crate::store::BlobClass::Component) {
             Ok(b) => b,
             Err(e) => {
                 lead.finish(None);
@@ -930,10 +1095,9 @@ impl ExecCtx {
         // Written after the cache lock is free (ADR-0172 D9) and before the followers are told, so one whose
         // lookup misses (the entry evicted meanwhile) reopens it instead of compiling again.
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
-            crate::compile_cache::store_delay_pause();
             pending.store(disk);
         }
-        // Freed only now: the next worker to take the slot must find the entry on disk.
+        // Freed only now: the next caller to take the slot must find the entry on disk.
         drop(lease);
         lead.finish(shared);
         built
@@ -1012,7 +1176,7 @@ impl ExecCtx {
                 if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
                     pending.store(disk);
                 }
-                // Freed only now: the next worker to take the slot must find the entry on disk.
+                // Freed only now: the next caller to take the slot must find the entry on disk.
                 drop(lease);
                 end(shared);
                 Some(built)
@@ -1074,7 +1238,7 @@ pub(crate) fn request_deadline() -> Option<std::time::Instant> {
 fn lazy_deadline() -> Option<std::time::Instant> {
     let request = REQUEST_DEADLINE.with(std::cell::Cell::get);
     let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
-    // A worker's own deadline ends the compile too, so it is cut as a deadline and not killed with the worker.
+    // The process's own deadline also bounds the work, so it is cut as a deadline and not killed with the process; in a worker it bounds the artifact ask.
     let tree = match (tree, WORKER_DEADLINE.get().copied()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -1387,6 +1551,9 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
     }
 }
 
+/// The scope a caller's credential carries to let a verb store their subject (ADR-0181).
+const SUBJECT_CONSENT_SCOPE: &str = "identity:disclose";
+
 /// The payload a write's lifecycle event and hook share (ADR-0035/0039); `created` selects `onCreate` vs `onChange`.
 fn write_event_payload(object_path: &str, created: bool, subject: Option<&str>) -> (&'static str, serde_json::Value) {
     let kind = if created { "onCreate" } else { "onChange" };
@@ -1588,6 +1755,10 @@ struct HostState {
     /// The owner of the verb that runs in this frame: the other half of what a verb's pairwise
     /// identity is computed over (ADR-0173 D4).
     owner: String,
+    /// Whether this frame sits on an owner-rooted chain: its verb's owner started the work, or a
+    /// `runs_as=owner` verb switched to them, with every frame since owned by the same principal.
+    /// Computed by the host per frame from its parent's bit (ADR-0181), never from anything a verb controls.
+    owner_chain: bool,
     /// The delegation record on this frame (ADR-0109 D6 a): the actor whose grant
     /// bounds the work, or `None`. Beside `invoker`; see `invoke_core`.
     actor: Option<String>,
@@ -1759,7 +1930,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // write-back erase every other key on the object (review M-int1). Bail instead.
     // A reload, `put_attrs` or lock failure is logged (stderr; worker-stdout is sacred;
     // conditional on `RESTACT_LOG`, which can silence the `TARGET_WASM` line) and returned
-    // as `Unavailable`, so the call never reports success for a write that did not happen.
+    // as `Unavailable`, so the call never reports success for a write that is not known to be in place.
     let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
         let mut failure: Option<InvokeError> = None;
         let locked = commit_locked(ctx, &[key], &mut || {
@@ -2169,8 +2340,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     claim.map_or(Ok(()), Err)
 }
 
-/// The failure a store fault at commit answers (restact#947): the write did not happen, so the
-/// call must not report success. The one place the status is chosen (`unavailable`, 503).
+/// The failure a store fault at commit answers (restact#947): the call must not report success, whether
+/// the write did not happen or its outcome is unknown. The one place the status is chosen (`unavailable`, 503).
 fn commit_store_failure() -> InvokeError {
     InvokeError::Unavailable("the object store failed while committing the invocation's writes".into())
 }
@@ -2237,9 +2408,9 @@ fn log_ancestry_discard(path: &str) {
 /// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
 /// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
 /// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
-/// transaction, but on FsStore a batch that fails part-way can leave earlier keys written
-/// (no journal; recorded in ADR-0046). Lifecycle reactions fire per changed OBJECT after all
-/// locks are released.
+/// transaction, and FsStore puts the rows back when a write fails (ADR-0184); a crash mid-batch
+/// can still leave part of the set on FsStore (no journal; recorded in ADR-0046). Lifecycle
+/// reactions fire per changed OBJECT after all locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
 fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
@@ -2480,11 +2651,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             }
             staged.push((merged, created, true));
         }
-        // Phase B — commit the WHOLE write set as one unit (ADR-0050 / review C1): on
-        // PostgreSQL this is a single transaction, so the multi-key commit is atomic
-        // (all-or-nothing on a crash) and isolated (a cross-node reader never sees a
-        // torn subset); on FsStore/MemStore it is the prior per-key best-effort. The
-        // keys' write locks are held for the whole body, so no other writer interleaves.
+        // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
+        // puts every row back on any error the call returns, and a cross-node reader never
+        // sees a torn subset. Only PostgreSQL (one transaction) is also atomic across a crash.
+        // The keys' write locks are held for the whole body, so no other writer interleaves.
         let batch: Vec<(String, crate::store::Attrs)> = pending
             .iter()
             .zip(&staged)
@@ -2496,6 +2666,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
         // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
         // nothing was staged (`batch` empty): no span for a commit with no writes.
+        // An isolation worker asks its parent first, so the kill deadline cannot land inside the write within the
+        // cap (ADR-0185); a refusal or a dead channel discards the set, nothing written. A no-op elsewhere.
+        if !batch.is_empty() {
+            if let Err(e) = crate::frames::request_commit() {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: atomic-invocation commit DISCARDED (the parent gave no leave to write: {e})");
+                return Err(commit_fault("write", &std::io::Error::other(e.to_string())));
+            }
+        }
         let batch_start = std::time::Instant::now();
         let _op_span_entered = if !batch.is_empty() {
             let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
@@ -2526,9 +2704,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            // The host can't tell what a faulted batch committed, so the outcome is unknown and an edge keeps its
-            // claim (ADR-0161 D21); only a fault raised before any write is a known failure.
-            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) {
+            // A fault raised before any write, or a batch the store put back whole (ADR-0184), is a known
+            // failure. Any other fault (a rollback that failed, a PostgreSQL commit whose answer was lost)
+            // leaves the outcome unknown, so an edge keeps its claim (ADR-0161 D21).
+            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) && !crate::store::is_batch_rolled_back(&e) {
                 crate::request::mark_unknown_outcome();
             }
             return Err(commit_fault("write", &e));
@@ -2728,6 +2907,37 @@ impl HostState {
             Some(s) => (serde_json::Value::String(s.clone()), false),
             None => (serde_json::Value::String(String::new()), true),
         }
+    }
+
+    /// The grant and purity refusals every object write makes first, so `set`, `set-at` and the consent check
+    /// answer alike.
+    fn write_refusal(&self) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
+        }
+        // Function purity (C2): a `function` may not mutate, so a `GET` tree stays safe and cacheable.
+        if self.kind == VerbKind::Function {
+            return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
+        }
+        Ok(())
+    }
+
+    /// ADR-0181: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
+    /// owner started the work, directly or through `runs_as=owner`); decided from per-frame state only, never from
+    /// anything a verb controls. Runs after the refusals above and before any store access.
+    fn subject_consent(&self) -> std::result::Result<(), InvocationError> {
+        self.write_refusal()?;
+        if self.ctx.identity.disclose_real || self.principal.subject.is_none() || self.owner_chain {
+            return Ok(());
+        }
+        // A delegation on the frame is never consent: a delegated snapshot's scopes cannot grant it.
+        if self.actor.is_none() && self.principal.scopes.iter().any(|s| s == SUBJECT_CONSENT_SCOPE) {
+            return Ok(());
+        }
+        Err(ie(
+            "forbidden",
+            "set-subject needs the caller's consent to store their identity: the caller's credential must carry the identity:disclose scope (a delegated credential cannot give it); a verb deployed with runs_as=owner stores its owner's subject instead".into(),
+        ))
     }
 
     /// What a verb in this frame sees for `real` (ADR-0173 D1, D4). A host that neither holds a key nor
@@ -2995,6 +3205,7 @@ impl HostState {
                 kind: Some(self.kind),
                 edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
+                owner_chain: self.owner_chain,
             },
         );
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
@@ -3053,23 +3264,8 @@ impl HostState {
     }
 
     fn set_value(&mut self, name: String, value: serde_json::Value, check_only: bool) -> std::result::Result<(), InvocationError> {
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` verb may not mutate observable state,
-        // so a `GET` invocation stays safe/cacheable. Refused before any buffering.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
+        // Refused before any buffering.
+        self.write_refusal()?;
         refuse_nul(None, &name, &[&value])?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
@@ -3170,25 +3366,9 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
-        // Attenuation + deny-by-default, same as get/set/get-at.
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` may not write any object's data. (The
-        // bound branch below also routes through `set`, which refuses; checked here
-        // too so the FOREIGN write path is covered.)
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
+        // Attenuation, deny-by-default and purity, as for get/set/get-at; the bound branch below routes through
+        // `set`, which repeats them, so this call is what covers the foreign write path.
+        self.write_refusal()?;
         refuse_nul(Some(&path), &name, &[&value])?;
         // A `set-at` targeting the verb's OWN bound object routes to the buffered
         // `set` (uniform read-your-writes via `get` + success-gated merge), so the
@@ -3991,12 +4171,20 @@ impl rest_act::plugin::object::Host for HostState {
     // ADR-0173 D7: the real runs-as subject through the same write paths as `set`/`set-at`; the
     // anonymous principal has none, so it runs the checks of a write of "" and then refuses.
     fn set_subject(&mut self, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        // Consent is decided before the probe scope opens, so a refused call walks no ancestors.
+        if let Err(e) = self.subject_consent() {
+            return Ok(Err(e));
+        }
         let _probe = write_probe_scope(self.wall.deadline);
         let (v, check_only) = self.subject_write();
         trap_on_probe_timeout(self.set_value(name, v, check_only))
     }
 
     fn set_subject_at(&mut self, path: String, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        // Consent is decided before the probe scope opens, so a refused call walks no ancestors.
+        if let Err(e) = self.subject_consent() {
+            return Ok(Err(e));
+        }
         let _probe = write_probe_scope(self.wall.deadline);
         let (v, check_only) = self.subject_write();
         trap_on_probe_timeout(self.set_at_value(path, name, v, check_only))
@@ -5230,6 +5418,8 @@ struct CallerCtx {
     edge: Option<CallEdge>,
     /// The calling frame is an HTTP verb, which composes functions only (ADR-0161 D7).
     under_http: bool,
+    /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0181).
+    owner_chain: bool,
 }
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
@@ -5425,6 +5615,23 @@ fn invoke_core_resolved(
         });
     }
 
+    // A fenced record (ADR-0016): its code could not be read at restore, so nothing runs. After the
+    // execute check, so a caller who may not run the verb learns nothing of the store, and on the one path
+    // every invocation takes: a root, a composed call, a lifecycle hook and a schedule or subscription firing.
+    if let Some(fault) = dv.code_fault {
+        if is_root {
+            crate::request::mark_store_fault(route, fault);
+        }
+        return Err(code_fault_error(fault));
+    }
+    // An isolation worker's restore did not read the code, so this is where a missing or damaged blob fences.
+    if let Some(fault) = ctx.unchecked_code_fault(route, &dv) {
+        if is_root {
+            crate::request::mark_store_fault(route, fault);
+        }
+        return Err(code_fault_error(fault));
+    }
+
     // Required features (draft, Deployment profile): after the execute check, so a caller who may
     // not run the verb learns nothing of it, and on this one path every invocation takes: a root,
     // a composed call, a lifecycle hook and a schedule or subscription firing. The host attests the
@@ -5493,6 +5700,10 @@ fn invoke_core_resolved(
     } else {
         principal
     };
+    // ADR-0181: a root frame is on the chain when its principal owns the verb, a `runs_as=owner` frame
+    // always, and a child only while its parent was and its principal still owns the verb.
+    let owns = principal.subject.as_deref() == Some(dv.policy.owner.as_str());
+    let owner_chain = dv.runs_as_owner || (owns && (is_root || caller.owner_chain));
 
     // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
     // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
@@ -5515,6 +5726,7 @@ fn invoke_core_resolved(
             principal,
             invoker,
             &frame_actor,
+            owner_chain,
             effective,
             native_fn,
             request,
@@ -5635,6 +5847,7 @@ fn invoke_core_resolved(
                 principal: principal.clone(),
                 invoker: invoker.clone(),
                 owner: dv.policy.owner.clone(),
+                owner_chain,
                 actor: frame_actor.clone(),
                 invoker_granted: dv.invoker_grant,
                 effective,
@@ -5983,6 +6196,7 @@ fn invoke_native(
     principal: &Principal,
     invoker: &Principal,
     actor: &Option<String>,
+    owner_chain: bool,
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
@@ -6047,6 +6261,7 @@ fn invoke_native(
         principal: principal.clone(),
         invoker: invoker.clone(),
         owner: dv.policy.owner.clone(),
+        owner_chain,
         actor: actor.clone(),
         invoker_granted: dv.invoker_grant,
         effective,
@@ -6113,6 +6328,9 @@ fn invoke_native(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
+    /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
+    /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
+    restore_fault: std::sync::atomic::AtomicBool,
 }
 
 impl ExecCtx {
@@ -6323,9 +6541,16 @@ impl WasmtimeExecutor {
         self.ctx.compile_mode = mode;
     }
 
-    /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).
-    pub(crate) fn set_lazy_markers(&mut self, markers: crate::compile_cache::markers::Markers) {
-        self.ctx.lazy_markers = Some(markers);
+    /// This worker gets components from its parent over `ask` and opens them under `boot_key` (ADR-0180 D2); from
+    /// here it neither reads a blob for a load nor compiles (D5: a compiling path answers `internal`).
+    pub(crate) fn set_artifact_channel(&mut self, boot_key: restact_cwasm::CacheKey, ask: Arc<ArtifactAsk>) {
+        let fp = restact_cwasm::Fingerprint::of(&self.ctx.engine);
+        self.ctx.artifact = Some(Arc::new(ArtifactChannel { boot_key, fp, ask }));
+    }
+
+    /// This is an isolation worker: its loads use the artifact channel or fail `internal`, never a compile here (ADR-0180 D5).
+    pub(crate) fn require_artifact_channel(&mut self) {
+        self.ctx.artifact_only = true;
     }
 
     /// An isolation parent stops warming its loaded-component cache with deploys.
@@ -6338,17 +6563,52 @@ impl WasmtimeExecutor {
         self.ctx.pre_cache.lock_safe().bound()
     }
 
+    /// Pin `sha` in the compile cache the way a registered script runner is.
+    #[cfg(test)]
+    pub(crate) fn pin_runner(&self, sha: &str) {
+        self.ctx.pin_runner(sha);
+    }
+
+    /// The scheduler this executor's compiles queue in.
+    #[cfg(test)]
+    pub(crate) fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
+        self.ctx.compile_sched.clone()
+    }
+
+    /// How the parent compiles a stored component for a worker's `artifact` query (ADR-0180): `None` unless
+    /// there is both a compile child and a disk cache, since the accessor re-tags cache entries.
+    pub(crate) fn artifact_compiler(&self) -> Option<crate::compile_cache::lazy::LazyCompiler> {
+        self.ctx.compile_cache.as_ref()?;
+        self.ctx.lazy_compiler()
+    }
+
+    /// A refusal for a component's compiled charge that this executor already holds, so an ask for it spawns
+    /// no compile child (ADR-0168).
+    pub(crate) fn remembered_charge(&self, sha: &str) -> Option<crate::compile_cache::lazy::LazyFailure> {
+        let t = self.ctx.census_tuple(&digest_of_hex(sha)?);
+        let detail = self.ctx.compile_negative.lock_safe().get(t, std::time::Instant::now())?;
+        Some(crate::compile_cache::lazy::LazyFailure::charged(detail))
+    }
+
+    /// Remember a charge refusal for `sha`, as an in-process load of it would.
+    pub(crate) fn remember_charge(&self, sha: &str, f: &crate::compile_cache::lazy::LazyFailure) {
+        if let Some(d) = digest_of_hex(sha) {
+            let t = self.ctx.census_tuple(&d);
+            self.ctx.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+        }
+    }
+
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);
     }
-    /// The limits, pool and compile-child binary an isolation parent hands its workers: memory MiB, CPU seconds,
-    /// artifact cap, slots and executable.
-    pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize, std::path::PathBuf)> {
+    /// The CPU seconds and pool slots of this host's compile child. An isolating parent has one, and compiles
+    /// with it for the workers it serves (ADR-0180).
+    pub(crate) fn compile_limits(&self) -> Option<(u32, usize)> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
         let slots = self.ctx.compile_sched.as_ref()?.slots();
-        let (mem, cpu, cap) = cfg.limits();
-        Some((mem, cpu, cap, slots, cfg.exe().to_path_buf()))
+        let (_, cpu, _) = cfg.limits();
+        Some((cpu, slots))
     }
 
     /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.
@@ -6524,16 +6784,21 @@ impl WasmtimeExecutor {
         // No reconcile may read the store between the registry clear and the wipe: it would
         // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
         // and can, on PostgreSQL only; the next resync heals it.)
-        let (_reconcile, _) = self.ctx.registry.begin_reconcile();
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
         let released = self.ctx.pre_cache.lock_safe().reset();
         drop(released);
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
         self.ctx.source_cache.lock_safe().clear();
-        self.store
-            .wipe_all()
-            .map_err(|e| InvokeError::Trap(format!("store wipe failed: {e}")))?;
+        if let Err(e) = self.store.wipe_all() {
+            // The store may still hold records, and an empty registry applies none of their declarations
+            // (ADR-0016): rebuild what is left while the reconcile guard is held.
+            self.reindex_after_failed_wipe(floor);
+            return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
+        }
+        // The store and the registry are both empty now, so they agree again.
+        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctx.event_bus.reset();
         Ok(())
     }
@@ -6591,6 +6856,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
+        if let Some(e) = self.restore_refusal() {
+            return Err(e);
+        }
         let tenant = entry.map_or_else(|| CostAccount::principal(principal.label()), |e| e.cost_account(principal.label()));
         let (object_path, verb) = split_route(route);
         // `resolve_def_route` (not `resolve`): the DEFINITION path is what the
@@ -6754,8 +7022,13 @@ impl WasmtimeExecutor {
             crate::request::with_request(ctx.clone(), || self.invoke_metered_entered(route, required, principal, input, Some(entry)));
         // with_request clears rather than restores, so the mark the commit set here is carried to the context
         // the worker reports from (ADR-0161 D21).
-        if let (Some(o), true) = (outer, ctx.unknown_outcome()) {
-            o.mark_unknown_outcome();
+        if let Some(o) = outer {
+            if ctx.unknown_outcome() {
+                o.mark_unknown_outcome();
+            }
+            if let Some((route, fault)) = ctx.store_fault() {
+                o.mark_store_fault(&route, fault);
+            }
         }
         let http = ctx.http_response().map(|(status, headers)| crate::process_exec::WireHttp {
             status,
@@ -6773,6 +7046,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
+        if let Some(e) = self.restore_refusal() {
+            return (Err(e), 0, None);
+        }
         let (object_path, verb) = split_route(route);
         let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
             Ok(r) => r,
@@ -6853,6 +7129,7 @@ fn run_tree(
         kind: None,
         edge: None,
         under_http: false,
+        owner_chain: false,
     };
     let result = invoke_core_resolved(
         ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
@@ -7378,6 +7655,7 @@ mod llm_call_site_tests {
             principal: alice(),
             invoker: alice(),
             owner: "alice".to_string(),
+            owner_chain: true,
             actor: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
@@ -7589,6 +7867,7 @@ mod script_blob_read_tests {
             principal: principal(who),
             invoker: principal(who),
             owner: who.to_string(),
+            owner_chain: true,
             actor: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
@@ -8002,6 +8281,9 @@ mod js_tick_env_tests;
 
 #[cfg(test)]
 mod js_heap_cap_tests;
+
+#[cfg(test)]
+mod js_stack_overflow_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;

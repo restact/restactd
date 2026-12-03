@@ -124,6 +124,7 @@ updates:
       - "/examples/demo"
       - "/examples/http-sdk"
       - "/examples/http-probe"
+      - "/examples/http-probe-gated"
       - "/examples/netizen"
       - "/examples/obj-probe-sdk"
       - "/examples/summarize"

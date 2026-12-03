@@ -39,11 +39,12 @@
 #               with the stored-component detail and a second use spawns nothing; a cached verb answers while another
 #               sha's first use is parked in its hand-off
 #   isolation compile  (process backend only; a PostgreSQL leg too) a worker's first use of a stored component whose cache
-#               entry is gone compiles in a compile child that is the worker's child, not the host's, while a slot file under
-#               the cache root's slots/<instance>/ is locked, and the entry comes back; a boot removes a dead host's slot and
-#               marker directories and leaves a live or a fresh one's
+#               entry is gone is compiled by the PARENT, in a compile child that is the parent's child (no worker has a
+#               child), while a slot file under the cache root's slots/<instance>/ is locked by the parent, and the entry
+#               comes back; four workers asking for the same cold component cause one compile; a boot removes a dead
+#               host's slot directories and leaves a live or a fresh one's
 #   isolation 500  a stored component that breaches a lowered ceiling answers 500 with the stored-component detail under
-#               isolation and a second use spawns no child
+#               isolation, the parent remembers the refusal, and a second use spawns no compile child
 #   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc/<pid>/environ is root's)
 # The probe rows use RESTACT_TEST_COMPILE_PROBE_FAIL, the hit row RESTACT_TEST_COMPILE_HIT_PAUSE_DIR and the refused-reset
 # row RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR, which only a debug binary has. Fixture shapes and the figures they come from: the header of the generator.
@@ -544,7 +545,7 @@ property_nocache_rows() {
   sleep 2
   # A waiting write holds neither the verb key nor the object lock, so a write that takes the key answers while they
   # still wait behind xavier's slot; one that waited for their key could only answer after the slot's child is gone.
-  printf '%s' '[]' >"$RUN_DIR/props.json"
+  printf '%s' '{"dataProperties":[]}' >"$RUN_DIR/props.json"
   r=$(req PUT /v1/pc:run/props alice application/json "$RUN_DIR/props.json" 40)
   if ! is2xx "${r%% *}"; then bad "PUT :verb/props beside the waiting writes: $r $(cat "$RUN_DIR/r.body")"
   elif xchild_alive; then ok "PUT :verb/props answers while 6 policy writes and a rollback wait behind the slot (${r#* }s)"
@@ -724,8 +725,8 @@ probe_rows() {
 
 # --------------------------------------------------------------------------------------- lazy compile
 # A stored component's first use compiles in the child like a deploy does (ADR-0164). Under isolation the first use is
-# the worker's own compile, which is a separate task, and isolation refuses a cache that is off, so these rows run in
-# process only.
+# the parent's compile for a worker's ask, which the isolation rows below cover, and isolation refuses a cache that is
+# off, so these rows run in process only.
 lazy_500_row() {
   local r
   r=$(curl -gs -o "$RUN_DIR/lz.body" -D "$RUN_DIR/lz.hdr" -w '%{http_code}' --max-time 60 -X POST --data-binary 'echo hi' "$B/v1/lz:run")
@@ -742,7 +743,7 @@ lazy_500_row() {
 }
 
 lazy_rows() {
-  [ -z "${ISO:-}" ] || { echo "  note: lazy rows run in-process only (an isolation worker compiles in its own process)"; return; }
+  [ -z "${ISO:-}" ] || { echo "  note: lazy rows run in-process only (the isolation rows below cover a worker's ask)"; return; }
   say "lazy: a stored component over the ceiling answers 500 and is remembered"
   AUTH=0
   # The design's fixture is the demo at a 128 MiB ceiling. A deploy at that ceiling shows whether the demo breaches it.
@@ -787,29 +788,36 @@ lazy_rows() {
 }
 
 
-# ----------------------------------------------------------------- isolation workers compile in the child
-# Under isolation a worker compiles a stored component's cache miss itself. It must do that in the memory-capped child,
-# inside the one slot pool the parent and its workers share through lock files under the cache root (ADR-0164 D4).
-# RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR parks the compile child's hand-off in whichever process holds the slot, so the
-# row can look at the process tree and the lock while it is held; if it never fires, the compile is not in a child.
+# ----------------------------------------------------------- isolation: the parent compiles for its workers
+# Under isolation a worker holds no cache root and compiles nothing: it asks the parent for each component over the
+# artifact channel, and the parent compiles a miss in the memory-capped child inside its own slot pool, whose lock files
+# sit under the cache root (ADR-0164 D4, ADR-0180). RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR parks the compile child's
+# hand-off in the parent, so a row can look at the process tree and the lock while it is held; if it never fires, the
+# parent did not compile.
 slot_locked() { # slot_locked: some slots/<instance>/compile-*.lock under $CACHE is held by another descriptor
   local f
   for f in "$CACHE"/slots/*/compile-*.lock; do [ -e "$f" ] && ! flock -n "$f" true 2>/dev/null && return 0; done
   return 1
 }
-worker_grandchild() { # a compile child that is a child of one of the host's workers
-  local w
-  for w in $(pgrep -P "$HOST" 2>/dev/null); do [ -n "$(pgrep -P "$w" 2>/dev/null)" ] && return 0; done
-  return 1
+slot_holder_pids() { # the pids /proc/locks names as holding a slot file under $CACHE
+  local f ino
+  for f in "$CACHE"/slots/*/compile-*.lock; do
+    [ -e "$f" ] || continue
+    ino=$(stat -c %i "$f"); awk -v i=":$ino " 'index($0, i) { print $5 }' /proc/locks
+  done
+}
+grandchildren() { # the children of the host's children: always none, since the parent compiles
+  local w n=0
+  for w in $(pgrep -P "$HOST" 2>/dev/null); do n=$((n + $(pgrep -P "$w" 2>/dev/null | wc -l))); done
+  echo "$n"
 }
 iso_compile_rows() {
   [ -n "${ISO:-}" ] || return 0
-  say "isolation: a worker's compile of a stored component runs in a compile child under the shared slot files${PGLEG:+ (PostgreSQL)}"
+  say "isolation: the parent alone compiles a worker's cold component, in its own compile child under its own slot files${PGLEG:+ (PostgreSQL)}"
   AUTH=0
   local pause pid t=0 tag="ic${PGLEG:+pg}"
   start_host "$tag" || { bad "isolation compile host did not boot: $(tail -3 "$LOG")"; return; }
-  # Under the cache root, which a confined worker may read: the hook looks for <dir>/arm from inside the worker.
-  pause="$CACHE/ispause${PGLEG:+pg}"; mkdir -p "$pause"; rm -f "$pause"/*
+  pause="$CACHE/ispause${PGLEG:+pg}"; mkdir -p "$pause"; rm -f "${pause:?}"/*
   [ "$(st "$(dep "$DEMO" "$tag:run")")" = 201 ] || { bad "setup deploy of the demo: $(body "$tag:run")"; return; }
   [ -n "$(entry_of "$DEMO")" ] || { bad "the deploy left no cache entry, so the row proves nothing"; return; }
   stop_host
@@ -821,9 +829,12 @@ iso_compile_rows() {
   ( curl -gs -o "$RUN_DIR/ic.body" -w '%{http_code}' --max-time 90 -X POST --data-binary 'echo hi' "$B/v1/$tag:run" >"$RUN_DIR/ic.code" ) & pid=$!
   while [ ! -e "$pause/reached" ] && [ $t -lt 100 ]; do sleep 0.1; t=$((t+1)); done
   if [ -e "$pause/reached" ]; then
-    ok "the hook fired: the worker's first use compiles in a compile child, parked in its hand-off"
-    worker_grandchild && ok "the compile child is a child of a worker, not of the host" || bad "no compile child under any worker while the hook held the hand-off"
-    [ "$(children)" -ge 1 ] && ok "the host's own children are its workers (no compile child beside them)" || bad "no worker process while the invocation waits"
+    ok "the hook fired: the parent's compile child is parked in its hand-off"
+    # The worker waits on the parent's reply, so the host has two children (the worker and its compile child) and the
+    # worker has none: had the worker compiled, the host would have one child and the worker one.
+    local n; for n in $(seq 1 50); do [ "$(children)" -ge 2 ] && break; sleep 0.1; done
+    [ "$(grandchildren)" -eq 0 ] && ok "no worker has a child" || bad "a worker has a child: it compiled in its own process"
+    [ "$(children)" -ge 2 ] && ok "the host has a worker and, beside it, the compile child" || bad "the host has $(children) children while the hand-off is parked (want a worker and a compile child)"
     # The restart reuses the cache root, so the first boot's instance is still there: exited, but under the
     # sweep's 60 s age, so kept. Pick the instance whose alive lock the live host holds.
     local inst="" d
@@ -831,32 +842,75 @@ iso_compile_rows() {
       d=${d%/}; [ -f "$d/alive" ] && ! flock -n "$d/alive" true 2>/dev/null && { inst=${d##*/}; break; }
     done
     [ -n "$inst" ] && ok "the host made its instance directory under the cache root's slots/ and holds its alive lock" || bad "no $CACHE/slots/<instance>/alive is locked by the live host"
-    [ -n "$inst" ] && [ -d "$CACHE/refused/$inst" ] && ok "and its marker directory under refused/" || bad "no $CACHE/refused/<instance> for the live host"
-    slot_locked && ok "a compile slot file is locked while the child compiles" || bad "no slot file under $CACHE/slots is locked while a worker's compile child runs"
+    slot_locked && ok "a compile slot file is locked while the child compiles" || bad "no slot file under $CACHE/slots is locked while the parent's compile child runs"
+    # A flock's pid in /proc/locks names the process that took the lock, so this proves the parent took the slot and no worker did.
+    [ "$(slot_holder_pids | sort -u)" = "$HOST" ] && ok "the slot is held by the parent itself" || bad "the slot is held by '$(slot_holder_pids | sort -u | tr '\n' ' ')', not the parent ($HOST)"
   else
-    bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired under isolation: the worker compiled the stored component in its own process"
+    bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired under isolation: the parent did not compile the stored component in its compile child"
   fi
   touch "$pause/release"; wait "$pid"
   [ "$(cat "$RUN_DIR/ic.code" 2>/dev/null)" = 200 ] && ok "the invocation answers 200 once the compile ends" || bad "the invocation answered $(cat "$RUN_DIR/ic.code" 2>/dev/null): $(cat "$RUN_DIR/ic.body" 2>/dev/null)"
-  [ -n "$(entry_of "$DEMO")" ] && ok "the cache entry came back" || bad "the worker's compile left no cache entry"
+  [ -n "$(entry_of "$DEMO")" ] && ok "the cache entry came back" || bad "the parent's compile left no cache entry"
   slot_locked && bad "a slot file is still locked after the compile" || ok "the slot is free again"
   no_core "isolation compile"
   stop_host
 }
 
-# A boot sweeps the slot and marker directories of a host that has exited, and only those: a live host's alive lock is
+# Four workers ask for one cold component at once: the parent compiles it once and answers the rest from the entry it
+# stored. The hook stays armed and released, and writes `reached` at every hand-off, so a second compile would bring
+# the file back after it is removed.
+iso_once_row() {
+  [ -n "${ISO:-}" ] || return 0
+  say "isolation: four workers asking for one cold component cause one compile${PGLEG:+ (PostgreSQL)}"
+  AUTH=0
+  local pause pid t=0 tag="io${PGLEG:+pg}" pids=() i
+  start_host "$tag" || { bad "one-compile host did not boot: $(tail -3 "$LOG")"; return; }
+  pause="$CACHE/oncepause${PGLEG:+pg}"; mkdir -p "$pause"; rm -f "${pause:?}"/*
+  [ "$(st "$(dep "$DEMO" "$tag:run")")" = 201 ] || { bad "setup deploy of the demo: $(body "$tag:run")"; return; }
+  stop_host
+  find "$CACHE" -name "$(sha256sum "$DEMO" | cut -d' ' -f1).cwasm" -delete
+  [ -z "$(entry_of "$DEMO")" ] || { bad "could not delete the demo's cache entry"; return; }
+  REUSE=1 start_host "$tag" RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR="$pause" || { REUSE=; bad "one-compile host did not restart"; return; }
+  REUSE=
+  touch "$pause/arm"
+  for i in 1 2 3 4; do
+    ( curl -gs -o /dev/null -w '%{http_code}' --max-time 90 -X POST --data-binary 'echo hi' "$B/v1/$tag:run" >"$RUN_DIR/io.code.$i" ) & pids+=($!)
+  done
+  while [ ! -e "$pause/reached" ] && [ $t -lt 100 ]; do sleep 0.1; t=$((t+1)); done
+  if [ -e "$pause/reached" ]; then
+    ok "the hook fired: the parent's one compile is parked"
+    sleep 1
+    [ "$(grandchildren)" -eq 0 ] && ok "no worker has a compile child while four ask" || bad "a compile child sits under a worker"
+    local n; for n in $(seq 1 100); do [ "$(children)" -ge 5 ] && break; sleep 0.1; done
+    sleep 0.5
+    [ "$(children)" -eq 5 ] && ok "four workers and exactly one compile child" || bad "$(children) children of the host (want four workers and one compile child)"
+    rm -f "$pause/reached"
+  else
+    bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired: the row proves nothing"
+  fi
+  touch "$pause/release"
+  for pid in "${pids[@]}"; do wait "$pid"; done
+  local good=0; for i in 1 2 3 4; do [ "$(cat "$RUN_DIR/io.code.$i" 2>/dev/null)" = 200 ] && good=$((good+1)); done
+  [ "$good" -eq 4 ] && ok "all four invocations answer 200" || bad "only $good of four invocations answered 200"
+  [ ! -e "$pause/reached" ] && ok "no second compile reached the hand-off after the first" || bad "a second compile ran for a component the first had stored"
+  [ -n "$(entry_of "$DEMO")" ] && ok "the entry is stored" || bad "the compile left no cache entry"
+  no_core "isolation one compile"
+  stop_host
+}
+
+# A boot sweeps the slot directories of a host that has exited, and only those: a live host's alive lock is
 # held, a freshly opened alive file is under 60 s old.
 iso_sweep_row() {
   [ -n "${ISO:-}" ] || return 0
   [ -z "${PGLEG:-}" ] || return 0
-  say "isolation: a boot sweeps a dead host's directories and spares a live or a fresh one's"
+  say "isolation: a boot sweeps a dead host's slot directory and spares a live or a fresh one's"
   AUTH=0
   start_host sw || { bad "sweep host did not boot"; return; }
   stop_host
   local d id holder=
   for id in dead live fresh; do
     d=$(printf '%s' "$id" | sha256sum | cut -c1-32)
-    mkdir -p "$CACHE/slots/$d" "$CACHE/refused/$d"; : >"$CACHE/slots/$d/compile-0.lock"; : >"$CACHE/slots/$d/alive"; echo x >"$CACHE/refused/$d/m"
+    mkdir -p "$CACHE/slots/$d"; : >"$CACHE/slots/$d/compile-0.lock"; : >"$CACHE/slots/$d/alive"
     eval "D_$id=$d"
     [ "$id" = fresh ] || touch -d '3 minutes ago' "$CACHE/slots/$d/alive"
   done
@@ -866,9 +920,9 @@ iso_sweep_row() {
   sleep 0.5
   REUSE=1 start_host sw || { REUSE=; kill "$holder" 2>/dev/null; bad "sweep host did not restart"; return; }
   REUSE=
-  [ ! -e "$CACHE/slots/$D_dead" ] && [ ! -e "$CACHE/refused/$D_dead" ] && ok "a dead host's slots and refused directories are gone" || bad "the dead host's directories survived the boot"
-  [ -f "$CACHE/slots/$D_live/compile-0.lock" ] && [ -f "$CACHE/refused/$D_live/m" ] && ok "a live host's directories are untouched" || bad "a live host's directories were removed"
-  [ -f "$CACHE/slots/$D_fresh/compile-0.lock" ] && [ -f "$CACHE/refused/$D_fresh/m" ] && ok "a fresh alive file's directories are untouched" || bad "a fresh host's directories were removed"
+  [ ! -e "$CACHE/slots/$D_dead" ] && ok "a dead host's slot directory is gone" || bad "the dead host's directories survived the boot"
+  [ -f "$CACHE/slots/$D_live/compile-0.lock" ] && ok "a live host's slot directory is untouched" || bad "a live host's directories were removed"
+  [ -f "$CACHE/slots/$D_fresh/compile-0.lock" ] && ok "a fresh alive file's slot directory is untouched" || bad "a fresh host's directories were removed"
   [ "$(ls "$CACHE/slots" | wc -l)" -ge 4 ] && ok "the booting host made its own instance beside them" || bad "no instance directory for the booting host"
   kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
   stop_host
@@ -879,11 +933,6 @@ iso_sweep_row() {
 # and the demo compiles inside the 128 MiB floor. verb_live_4k is a real verb that carries one function costly to compile:
 # it deploys at the default ceiling and breaches 128 MiB. Staged under isolation: deploy at the defaults, restart at 128 MiB
 # with the cache entry gone (isolation needs the cache on, so the entry is deleted, not the cache turned off), invoke.
-grandchildren() { # compile children: the children of the host's workers
-  local w n=0
-  for w in $(pgrep -P "$HOST" 2>/dev/null); do n=$((n + $(pgrep -P "$w" 2>/dev/null | wc -l))); done
-  echo "$n"
-}
 iso_500_row() {
   [ -n "${ISO:-}" ] || return 0
   [ -z "${PGLEG:-}" ] || return 0
@@ -901,13 +950,14 @@ iso_500_row() {
   [ "$r" = 500 ] && ok "first use answers 500 at a 128 MiB ceiling" || bad "wanted 500, got $r: $(cat "$RUN_DIR/i5.body")"
   grep -q "the stored component could not be compiled within this host's compile limits" "$RUN_DIR/i5.body" && grep -q 'internal' "$RUN_DIR/i5.body" && ok "the body is internal with the stored-component detail" || bad "body lacks the stored-component detail: $(cat "$RUN_DIR/i5.body")"
   [ -z "$(entry_of "$f")" ] && ok "a refused compile left no cache entry" || bad "a cache entry exists for the refused component"
-  ls "$CACHE"/refused/*/ 2>/dev/null | grep -qE '^[0-9a-f]{64}$' && ok "the worker left a marker file named by hex under refused/<instance>/" || bad "no marker file under $CACHE/refused/<instance>/"
   local peak=0 n pid
-  ( for _ in $(seq 1 100); do n=$(grandchildren); [ "$n" -gt "$peak" ] && peak=$n; echo "$peak" >"$RUN_DIR/i5.peak"; sleep 0.05; done ) & pid=$!
+  # The compile child is the parent's: beside the one worker a second child is a compile, and a worker's child never exists.
+  ( for _ in $(seq 1 100); do n=$(children); [ "$(grandchildren)" -gt 0 ] && n=99; [ "$n" -gt "$peak" ] && peak=$n; echo "$peak" >"$RUN_DIR/i5.peak"; sleep 0.05; done ) & pid=$!
   r=$(curl -gs -o /dev/null -w '%{http_code}' --max-time 60 -X POST --data-binary 'echo hi' "$B/v1/i5:run")
   wait "$pid"
   [ "$r" = 500 ] && ok "the second use answers 500" || bad "second use answered $r"
-  [ "$(cat "$RUN_DIR/i5.peak" 2>/dev/null || echo 99)" -eq 0 ] && ok "the second use spawned no compile child (the marker held)" || bad "the second use spawned a compile child"
+  [ "$(cat "$RUN_DIR/i5.peak" 2>/dev/null || echo 99)" -le 1 ] && ok "the second use spawned no compile child (the parent remembered the refusal)" || bad "the second use spawned a compile child"
+  [ "$(grep -c 'compile refused: class=memory origin=lazy' "$LOG")" = 1 ] && ok "the parent compiled and refused once: one refusal line after two uses" || bad "want one 'compile refused: class=memory origin=lazy' line, found $(grep -c 'compile refused: class=memory origin=lazy' "$LOG")"
   no_core "isolation 500"
   stop_host
 }
@@ -938,7 +988,7 @@ if [ -z "$PG_ONLY" ]; then
     want charge && charge_rows
     want core && core_rows
     want lazy && lazy_rows
-    want isocompile && { iso_compile_rows; iso_sweep_row; iso_500_row; }
+    want isocompile && { iso_compile_rows; iso_once_row; iso_sweep_row; iso_500_row; }
   done
   ISO=
   [ -z "$ROWS" ] && backend process && { probe_rows; isolation_row; }
@@ -947,7 +997,7 @@ if [ -n "$PG_URL" ] && ! backend inproc; then
   : # the inproc entry runs the PostgreSQL leg
 elif [ -n "$PG_URL" ]; then
   PGLEG=1; PSUF="pg$$"; ISO=; charge_rows
-  ISO=process; want isocompile && iso_compile_rows; ISO=
+  ISO=process; want isocompile && { iso_compile_rows; iso_once_row; }; ISO=
   PGLEG=; PSUF=
 else
   [ -n "$PG_ONLY" ] && { echo "RESTACT_COMPILE_CEILING_PG_ONLY needs RESTACT_DATABASE_URL"; exit 2; }

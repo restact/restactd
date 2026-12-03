@@ -69,9 +69,10 @@ clamp?"). The owner is in `…/policy`, not `…/meta`.
 
 ## `…/props` — declared data properties
 
-`GET …/props` reads the verb's data-property profile; `PUT …/props` declares
-properties (name, `scope: instance|shared`, `final`, per-property read/write
-`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`; an unknown member is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; wrapper: `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
+`GET …/props` reads the verb's data-property profile, a JSON object whose only member is
+`dataProperties`, the array of declarations; `PUT …/props` takes that same object (a bare array is `400`) and replaces
+every declaration (name, `scope: instance|shared`, `final`, per-property read/write
+`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`; an unknown member, or a missing `dataProperties`, is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; body: only `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
 
 ## Idempotent redeploys
@@ -79,7 +80,7 @@ plane and in-verb `obj.get`/`obj.set`.
 `POST /v1/modules` on a route you own **replaces** the verb — safe to re-run in
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
-`verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. In coupled object-binding modes,
+`verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. Under `strict` object binding,
 deleting the *object* (`DELETE /v1/<obj>`) cascades to every verb anchored at it.
 
 **Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /v1/modules` redeploy on a
