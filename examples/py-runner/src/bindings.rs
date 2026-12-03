@@ -636,9 +636,9 @@ pub mod rest_act {
             /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
             /// past it. The Connectors draft's §Model Completion includes these bounds:
             /// at most 64 messages and 64 KiB per request, and at most 4 calls per
-            /// invocation tree. `temperature` goes to the provider as given and is never
-            /// dropped silently; a provider that refuses it fails the call like any other
-            /// provider refusal.
+            /// invocation tree. A finite `temperature` goes to the provider as
+            /// given and is never dropped silently; the reference host refuses a non-finite
+            /// one with `invalid-input`.
             #[derive(Clone)]
             pub struct CompletionRequest {
                 pub connector: _rt::String,
@@ -1234,14 +1234,15 @@ pub mod rest_act {
             /// A keyset continuation cursor for `query`. OPAQUE to the guest: the server
             /// chooses what both members hold, and a verb threads the `cursor` it received
             /// back into the next `query` unchanged and never constructs or interprets one.
-            /// A server may refuse a cursor it did not issue with `invalid-input`. The first
-            /// page is `none`.
+            /// A server may refuse, with `invalid-input`, a cursor it did not issue for the
+            /// same query and caller. The first page is `none`.
             ///
             /// The reference host seals the scan position with authenticated encryption,
             /// puts the token in `order-value` and leaves `path` empty. That encoding is its
             /// own choice, not the contract: the token is bound to the query (`prefix`,
-            /// ordering, `descending`, `predicate`) and to the subject the query runs as, and
-            /// any other cursor fails the invocation with `invalid-input`.
+            /// ordering, `descending`, `predicate`) and to the subject the query runs as, so
+            /// it also refuses its own cursor presented for another query or caller, with
+            /// `invalid-input`.
             #[derive(Clone)]
             pub struct QueryCursor {
                 pub order_value: _rt::String,
@@ -3411,8 +3412,8 @@ pub mod rest_act {
             /// The form of every subject this interface returns on this host: `real`
             /// (the authenticated identifier) or `pairwise` (an opaque identifier per
             /// verb owner and caller). `real` is the subject that policy matchers compare,
-            /// whatever shape it has; a later distinction between kinds of real subject
-            /// arrives as a new function, never a new case. Anonymous callers have no
+            /// whatever its form, a global identifier included; a verb that needs to tell
+            /// forms apart gets a new function, never a new case. Anonymous callers have no
             /// subject and the form does not change. Added additively after `actor`; advertised as the
             /// `identity-subject-kind` feature.
             #[repr(u8)]

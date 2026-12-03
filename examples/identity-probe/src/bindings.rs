@@ -129,8 +129,8 @@ pub mod rest_act {
             /// The form of every subject this interface returns on this host: `real`
             /// (the authenticated identifier) or `pairwise` (an opaque identifier per
             /// verb owner and caller). `real` is the subject that policy matchers compare,
-            /// whatever shape it has; a later distinction between kinds of real subject
-            /// arrives as a new function, never a new case. Anonymous callers have no
+            /// whatever its form, a global identifier included; a verb that needs to tell
+            /// forms apart gets a new function, never a new case. Anonymous callers have no
             /// subject and the form does not change. Added additively after `actor`; advertised as the
             /// `identity-subject-kind` feature.
             #[repr(u8)]
