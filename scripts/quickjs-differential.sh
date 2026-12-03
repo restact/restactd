@@ -10,8 +10,9 @@
 # The cost corpus (host/tests/js_runner_cost.rs) measures the fuel of each patched builtin on ordinary inputs, pristine
 # against patched (ADR-0182, design section 4). QuickJS hashes heap addresses, so one layout moves a row's fuel and its
 # overhead by about 1 to 1.5 points with no code change. Both runners are therefore built at each offset, the same pad
-# appended to the same quickjs.c in both, and scripts/quickjs-differential-gate.sh gates each row on the median
-# overhead over the offsets, with the budgets, the named exceptions and the exact controls it describes. The cost is
+# appended to the same quickjs.c in both, and scripts/quickjs-differential-gate.sh gates each row on the overhead of the
+# per-side median fuel over the offsets, with the budgets, the named exceptions and the exact controls it describes.
+# Keep the offsets contiguous at a stride of 16, which the median needs. The cost is
 # marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels. The correctness corpus runs once
 # per runner, on the first offset: it checks output, not cost.
 set -euo pipefail

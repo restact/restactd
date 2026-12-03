@@ -469,7 +469,7 @@ update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against 
 quickjs-upstream-test: ## SLOW, opt-in: quickjs-ng's own tests on upstream + the patch series, under ASan/UBSan (UPDATE_TEST262=1 adds test262; ADR-0182)
 	bash scripts/quickjs-upstream-test.sh
 
-quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree, and the cost corpus's median overhead over eight heap offsets within budget (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
+quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree, and the cost corpus's overhead of the per-side median fuel over eight heap offsets within budget (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
 	bash scripts/quickjs-differential.sh
 
 quickjs-differential-selftest: ## Self-test of the cost gate of scripts/quickjs-differential.sh (median over heap offsets, budgets, named limits, exact controls) against fixture tables; builds no runner

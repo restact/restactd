@@ -246,14 +246,8 @@ Approved by Christopher Byrd, 2026-12-03: `ab_transfer/2047` and `/2049` at 2.1%
 with the limits held in `scripts/quickjs-differential-gate.sh`. Patch 0092's parser fix moves the row by +970 fuel and 0090's by
 -839: a data-layout step, not work on the call.
 
-Approved by Christopher Byrd, 2026-12-03: the cost differential judges each row on the median overhead over eight heap
-offsets, not on one layout (Consequences). Reason: QuickJS hashes heap addresses, so one layout is noisy by about 1 to
-1.5 points, and a build-tool bump that moved the heap start by 32 bytes (cc 1.12) pushed four rows over budget with no change to
-the runner's code. No budget and no limit goes up. Under the median, `map_has_string/16`, `string_trim_both_run/16`,
-`ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, and `ab_transfer/2047` and `/2049` are within the default
-budget and lose their named limits; `map_has_short_keys/2047` and `/2049` fall from 4.1% to 2.4% (median +2.33%); the other
-named rows keep their limits (`proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6, `map_has_rope/16` 3.8,
-`json_parse/2047` and `/2049` 2.4, `json_parse/100000` 2.7).
+Approved by Christopher Byrd, 2026-12-03: the cost differential gates each row on the median over heap offsets, because
+heap-address hashing makes one layout noisy by about 1 to 1.5 points (Consequences). No budget and no limit goes up.
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
@@ -307,13 +301,16 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
   where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except the named rows in
-  `scripts/quickjs-differential-gate.sh`, up to 3.8% (Approval). Each row is judged on the median of its overhead over
-  eight heap offsets, not on one layout: QuickJS hashes heap addresses (the shape hash mixes in the prototype pointer, a
-  Map or Set key hashes its object pointer), so one layout moves a row's fuel, and the overhead, by 1 to 1.5 points with no
-  change to the code. The script builds both runners at each offset (0 to 112 bytes in steps of 16, a zero-initialised
-  array appended to the same `quickjs.c` in both, so only the heap start moves), pairs the two at one offset, and takes
-  the median of the eight overheads; `QUICKJS_DIFF_OFFSETS` sets the list. A control must match at every offset. The
-  T5a correctness corpus runs once per runner.
+  `scripts/quickjs-differential-gate.sh`, up to 3.8%: `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6,
+  `map_has_rope/16` 3.8, `json_parse/2047` and `/2049` 2.4, `json_parse/100000` 2.7 (Approval). A row is gated on the
+  overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses (the shape
+  hash mixes in the prototype pointer, a Map or Set key hashes its object pointer), so one layout moves a row's fuel, and
+  the overhead, by 1 to 1.5 points with no change to the code. The script builds both runners at each offset (0 to 112
+  bytes in steps of 16, a zero-initialised array appended to the same `quickjs.c` in both, so the pad moves the `.bss`
+  after it and the heap start), takes each side's median fuel over the offsets, and gates (patched minus pristine) over
+  pristine. The two sides at one offset are uncorrelated, so they are not paired; the offsets stay contiguous because
+  pristine costs more at odd multiples of 16 than at even ones. `QUICKJS_DIFF_OFFSETS` sets the list. A control must match
+  at every offset. The T5a correctness corpus runs once per runner.
 - A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves, rounded timestamps,
   consecutive IPv4 addresses and two small integers packed into one number spread over the buckets (0022, 0026); hash
   values change, results do not, and the seed stays out of the mix so fuel is the same on every run. Keys crafted

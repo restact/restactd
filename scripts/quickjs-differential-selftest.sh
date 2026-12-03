@@ -31,15 +31,32 @@ check() {
 }
 none=QUICKJS_DIFF_EXCEPTION_LIMITS=
 
+# fxv DIR ROW PRISTINE-FUEL,... PATCHED-FUEL,...: a row with explicit fuel at each offset
+fxv() {
+  local d="$1" row="$2" off=0 i; local -a p q
+  IFS=, read -ra p <<<"$3"; IFS=, read -ra q <<<"$4"
+  mkdir -p "$d"
+  for i in "${!p[@]}"; do
+    printf '%s\t%s\n' "$row" "${p[$i]}" >>"$d/cost-pristine-$off.tsv"; printf '%s\t%s\n' "$row" "${q[$i]}" >>"$d/cost-patched-$off.tsv"
+    off=$((off + 16))
+  done
+}
+
 # the median decides: one bad offset of eight passes, a bad median fails although the minimum is fine
 d="$tmp/a"; fx "$d" string_repeat/2047 1.0 1.2 1.4 1.5 1.6 1.8 2.9 3.5
-check "one offset over budget, median within it: pass, and the table shows median, min and max" 0 'string_repeat/2047 +median +\+1\.55% +min +\+1\.00% +max +\+3\.50% +budget 2%' "$d" $none
+check "one offset over budget, median within it: pass, and the table shows the median and the min and max of each side" 0 'string_repeat/2047 +median +\+1\.55% +pristine 1000000\.\.1000000 +patched 1010000\.\.1035000 +budget 2%' "$d" $none
 d="$tmp/b"; fx "$d" string_repeat/2047 1.0 2.1 2.2 2.3 2.4 2.5 2.6 2.7
 check "median over budget with a low minimum: fail, naming the row" 1 'FAIL: over the cost budget' "$d" $none
 d="$tmp/b1"; fx "$d" string_repeat/2047 2.2
 check "a single offset is the old single measurement: 2.2% fails the 2% budget" 1 'FAIL: over the cost budget' "$d" $none
 d="$tmp/b2"; fx "$d" string_repeat/2047 1.9
 check "a single offset within budget passes" 0 '' "$d" $none
+
+# the sides are judged on their own medians, not on pair by pair ratios: here the pairs' median overhead is 0%
+d="$tmp/j1"; fxv "$d" row_a/2047 1000,1000,1000,1100,1100 1030,1030,1000,1090,1090
+check "per-side medians 1000 and 1030 (+3%) fail although the paired median is 0%" 1 'row_a/2047 +median +\+3\.00% +pristine 1000\.\.1100 +patched 1000\.\.1090' "$d" $none
+d="$tmp/j2"; fxv "$d" row_a/2047 1000,1100,1100,1000,900 1000,1000,1000,1000,1000
+check "per-side medians 1000 and 1000 pass although the pairs differ by up to 11%" 0 'median +\+0\.00%' "$d" $none
 
 # an even count takes the mean of the two middle values
 d="$tmp/c1"; fx "$d" row_a/2047 1.5 1.8 2.1 5.0
