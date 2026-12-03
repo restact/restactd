@@ -242,6 +242,9 @@ from 2.2% to 2.4%, and `ta_copywithin/2047` and `/2049`, new, at 2.3%.
 Approved by Christopher Byrd, 2026-11-24: the crate-level series (Amendment, 2026-11-24), as scoped there: a second
 series that may touch the vendored crate's `build.rs` and nothing else, with its own check; the C series' allowlist
 stays as strict as it is; no change to what is compiled or how.
+Approved by Christopher Byrd, 2026-12-03: `ab_transfer/2047` and `/2049` at 2.1% (measured +2.01%, 131 fuel on 129,702),
+with the limits held in `scripts/quickjs-differential.sh`. Patch 0092's parser fix moves the row by +970 fuel and 0090's by
+-839: a data-layout step, not work on the call.
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained

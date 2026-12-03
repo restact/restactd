@@ -12,7 +12,7 @@
 # Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
 # the cases; it defaults to none) and for a global regexp replace with an empty replacement (below).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
-# Fourteen rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
+# Sixteen rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
 # Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels;
 # the baseline below holds the layout equal.
 set -euo pipefail
@@ -87,7 +87,10 @@ CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020
 # - json_parse/2047 and /2049 (+2.40%) and /100000 (+2.69%): the number lexer keeps the mantissa end and tests for a token
 #   over 16 characters or with an exponent, about 9 fuel on every plain number; such a token is charged for its conversion
 #   out of line (json_number_finish), so a document of many costly numbers cannot run one stretch past the tick bound.
-EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=3.0 proxy_own_keys/16=2.6 map_has_short_keys/2047=4.1 map_has_short_keys/2049=4.1 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.4 ab_resize/2049=2.4 ta_copywithin/2047=2.3 ta_copywithin/2049=2.3 json_parse/2047=2.4 json_parse/2049=2.4 json_parse/100000=2.7"
+# - ab_transfer/2047 and /2049 (+2.01%): data layout. Patch 0092 moves the row by +970 fuel and 0090 by -839, and both
+#   change only the parser, which the marginal cost cancels; each adds or removes an engine string literal, which moves
+#   the heap addresses QuickJS's shape hash depends on.
+EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=3.0 proxy_own_keys/16=2.6 map_has_short_keys/2047=4.1 map_has_short_keys/2049=4.1 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.4 ab_resize/2049=2.4 ta_copywithin/2047=2.3 ta_copywithin/2049=2.3 json_parse/2047=2.4 json_parse/2049=2.4 json_parse/100000=2.7 ab_transfer/2047=2.1 ab_transfer/2049=2.1"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   NR == FNR { base[$1] = $2; next }
