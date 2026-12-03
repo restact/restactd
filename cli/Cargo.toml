@@ -121,8 +121,7 @@ serde-saphyr = { version = "~2.1", default-features = false, features = ["deseri
 futures-util = { version = "0.3", optional = true }
 # `libc::O_NOFOLLOW` for the blob file opens (blobs.rs): the per-target constant, no `unsafe`.
 libc = { version = "0.2", optional = true }
-# SHA-256 for tool-name suffixes (tools.rs) and the grant PKCE challenge.
-# Random bytes for the grant PKCE verifier. Already in the tree through rustls.
+# SHA-256 and random bytes: tool-name suffixes (tools.rs) and the grant PKCE pair.
 ring = { version = "0.17", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]

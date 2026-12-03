@@ -145,7 +145,8 @@ pays one extra round trip and rotates the secret each run, which the host's fail
 - **The lock** is `grants/AGENT.lock`, taken with the standard library's `File::lock` (`flock` on Linux and
   macOS, so the kernel drops it when a process dies and a crash never wedges the grant). The client waits up to
   10 seconds, then exits 2 naming the lock file. It re-reads the secret inside the lock and never keeps it in
-  memory across a release.
+  memory across a release. Removing a grant takes the same lock, and the lock file is never unlinked, so a
+  refresh in flight cannot recreate a removed record.
 - **Save before use.** The file store writes a temporary file, syncs it, renames it over the old one and syncs
   the directory; the Keychain store updates the item. If saving fails, the token is dropped and the command
   fails. The grant is then stranded and the next exchange revokes it, the trade D8 accepts.

@@ -518,10 +518,13 @@ fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Optio
         Ok(())
     })();
     if let Err(e) = written {
-        let _ = match &old {
+        let restored = match &old {
             Some(o) => cx.store.save(name, o),
             None => cx.store.delete_held(name, &lock),
         };
+        if let Err(r) = restored {
+            eprintln!("restact: could not restore the previous grant record for context {name}: {r}");
+        }
         return Err(e);
     }
     Ok(old)
