@@ -14,7 +14,7 @@ use restact::config::{
     ConfigFile, ContextEntry, Credentials, FileMeta, Target,
 };
 use restact::grant::{
-    create_and_redeem, remove, revoke, CreateOpts, FileStore, GrantRecord, Revoked, SecretStore,
+    check_platform, create_and_redeem, remove, revoke, revoke_reporting, CreateOpts, FileStore, GrantRecord, Revoked, SecretStore,
     LOCK_WAIT_SECS,
 };
 use restact::output::{json_text, sanitize_line};
@@ -433,6 +433,7 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     let cx = UserCtx::resolve(env)?;
     // An invalid name is refused before anything is read or sent.
     let path = cx.store.path(name)?;
+    check_platform()?;
     let label = a.label.clone().unwrap_or_else(|| name.to_string());
     if label.chars().count() > LABEL_MAX_CHARS {
         return Err(CliError::usage(format!("--label is at most {LABEL_MAX_CHARS} characters")));
@@ -451,7 +452,6 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
         )));
     }
     let bearer = cx.bearer(env, a.token_stdin)?;
-    let old = cx.store.load(name).ok().flatten();
     let own_tokens = !a.token_stdin
         && load_credentials(&credentials_path(&cx.cfg_path)).is_ok_and(|c| c.has_tokens());
 
@@ -460,19 +460,13 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     let rec = rt.block_on(create_and_redeem(cx.url(), &bearer, &opts, cx.target.allow_plaintext))?;
 
     // A failure from here on must not leave a grant nobody holds, or a half-written context.
-    let saved = save_new_context(&cx, name, &rec);
-    if let Err(e) = saved {
-        match &old {
-            Some(o) => {
-                let _ = cx.store.save(name, o);
-            }
-            None => {
-                let _ = cx.store.delete(name);
-            }
+    let old = match save_new_context(&cx, name, &rec) {
+        Ok(old) => old,
+        Err(e) => {
+            rt.block_on(revoke_reporting(cx.url(), &bearer, &rec.grant_id, cx.target.allow_plaintext));
+            return Err(e);
         }
-        let _ = rt.block_on(revoke(cx.url(), &bearer, &rec.grant_id, cx.target.allow_plaintext));
-        return Err(e);
-    }
+    };
     if exists {
         drop_stored_token(&cx.cfg_path, name);
     }
@@ -507,17 +501,30 @@ fn create(cli: &Cli, env: &Env, a: &CreateArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The grant file, then the context entry, under the grant's lock.
-fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<(), CliError> {
-    let _lock = cx.store.lock(name, Duration::from_secs(LOCK_WAIT_SECS))?;
-    cx.store.save(name, rec)?;
-    let mut cfg = restact::config::load_config(&cx.cfg_path)?;
-    cfg.contexts.insert(
-        name.to_string(),
-        ContextEntry { url: cx.stored_url.clone(), allow_plaintext: cx.target.allow_plaintext },
-    );
-    save_config(&cx.cfg_path, &cfg)?;
-    Ok(())
+/// The grant file, then the context entry, under the grant's lock. The grant it replaces is read
+/// under the same lock, so a failure puts back what is there now, not a copy from before the
+/// network calls, and that grant is returned.
+fn save_new_context(cx: &UserCtx, name: &str, rec: &GrantRecord) -> Result<Option<GrantRecord>, CliError> {
+    let lock = cx.store.lock(name, Duration::from_secs(LOCK_WAIT_SECS))?;
+    let old = cx.store.load(name).ok().flatten();
+    let written = (|| -> Result<(), CliError> {
+        cx.store.save(name, rec)?;
+        let mut cfg = restact::config::load_config(&cx.cfg_path)?;
+        cfg.contexts.insert(
+            name.to_string(),
+            ContextEntry { url: cx.stored_url.clone(), allow_plaintext: cx.target.allow_plaintext },
+        );
+        save_config(&cx.cfg_path, &cfg)?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = match &old {
+            Some(o) => cx.store.save(name, o),
+            None => cx.store.delete_held(name, &lock),
+        };
+        return Err(e);
+    }
+    Ok(old)
 }
 
 /// A context that is made over holds no token of the old one: a grant context with a stored token is refused at use.

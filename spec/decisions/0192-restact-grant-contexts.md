@@ -296,6 +296,10 @@ Four PRs, each opened with test-engineer's failing tests, then the implementer, 
 3. **macOS Keychain store**, checked by hand on a Mac.
 4. **Docs and plugins** (docs-keeper): D11's list. The `restact-pins.env` bump follows the next release.
 
+Interim behaviour until PRs 2 and 3 land: `restact mcp` refuses a grant context (exit 2) in `cli/src/mcp/target.rs`, so no
+bridge bearer reaches the grant's URL; and on macOS `grant create` refuses (exit 3, before any request) and a grant file
+found there is not used, since the file store is not allowed where a Keychain is bound (D8).
+
 ## Channel reach (consumer ADR-0052)
 
 - **HTTP API:** none. The host is unchanged. The client uses only the draft's wire (grants, redeem, exchange), so

@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0128 — The restact client (restact#486)
 
-Amended by [ADR-0192](0192-restact-grant-contexts.md): D3 gains a third credential source, a grant context whose token the server mints at the exchange. On such a context `RESTACT_TOKEN` is refused, and the grant secret is never printed and goes only to its own origin.
+Amended by [ADR-0192](0192-restact-grant-contexts.md): D3 gains a third credential source, a grant context whose token the server mints at the exchange. On such a context `RESTACT_TOKEN` is refused, a token stored beside a grant file is refused, and the grant secret is never printed and goes only to its own origin.
 
 Proposed 2026-10-27; accepted 2026-10-27. From the client design of 2026-10-20 and the bridge-plaintext ruling of
 2026-10-27 (restact#640). Driven by restact#486, restact#376 and restact#589. Amends

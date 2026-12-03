@@ -27,6 +27,7 @@ pub const LOCK_WAIT_SECS: u64 = 10;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_ACTORS_FEATURE: &str = "delegated-client-actors";
+const DELEGATED_TOKENS_FEATURE: &str = "delegated-tokens";
 const MAX_NAME_LEN: usize = 64;
 
 /// A value that must never be printed: the grant secret, an access token, the PKCE verifier.
@@ -139,7 +140,9 @@ pub enum GrantError {
     Transport(String),
     Plaintext(String),
     Store(String),
-    LockTimeout { context: String },
+    LockTimeout { context: String, path: String },
+    /// This build cannot keep the grant secret on this platform.
+    Unavailable(String),
     Usage(String),
 }
 
@@ -151,7 +154,7 @@ impl GrantError {
             | GrantError::Server { .. }
             | GrantError::SubjectMismatch => exit::FAILED,
             GrantError::Refused { status, .. } => exit::for_http_status(*status),
-            GrantError::Unsupported { .. } => exit::UNSUPPORTED,
+            GrantError::Unsupported { .. } | GrantError::Unavailable(_) => exit::UNSUPPORTED,
             GrantError::Transport(_) => exit::TRANSPORT,
             GrantError::Plaintext(_)
             | GrantError::Store(_)
@@ -187,11 +190,12 @@ impl fmt::Display for GrantError {
             GrantError::SubjectMismatch => f.write_str(
                 "the exchange reply names a different subject than the grant; it was refused",
             ),
-            GrantError::LockTimeout { context } => write!(
+            GrantError::LockTimeout { context, path } => write!(
                 f,
-                "timed out waiting for the lock on the grant for context {context}; another restact process is refreshing it"
+                "timed out waiting for the lock on the grant for context {context} ({path}); another restact process is refreshing it"
             ),
             GrantError::Transport(m)
+            | GrantError::Unavailable(m)
             | GrantError::Plaintext(m)
             | GrantError::Store(m)
             | GrantError::Usage(m) => f.write_str(m),
@@ -200,6 +204,22 @@ impl fmt::Display for GrantError {
 }
 
 impl std::error::Error for GrantError {}
+
+/// macOS keeps grant secrets in the Keychain, which this build does not have yet: the file store is
+/// refused there, so a synced dotfile never becomes a secret store.
+pub fn refuse_without_keychain(macos: bool) -> Result<(), GrantError> {
+    if macos {
+        return Err(GrantError::Unavailable(
+            "the Keychain store for grant secrets is not available in this build, and grants are not kept in a file on macOS".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`refuse_without_keychain`] for the platform this binary runs on.
+pub fn check_platform() -> Result<(), GrantError> {
+    refuse_without_keychain(cfg!(target_os = "macos"))
+}
 
 /// An exclusive lock on `grants/AGENT.lock`, released on drop.
 pub struct Lock(std::fs::File);
@@ -215,6 +235,7 @@ pub trait SecretStore: Send + Sync {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError>;
     /// Durable: temp file, fsync, rename, fsync the directory.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError>;
+    /// Takes the context's lock, so it waits for a refresh in flight; the lock file stays.
     fn delete(&self, context: &str) -> Result<(), GrantError>;
     /// Wait up to `wait` (zero tries once) for the context's exclusive lock.
     fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError>;
@@ -265,6 +286,19 @@ impl FileStore {
     }
 }
 
+impl FileStore {
+    /// Remove the record while the caller holds the context's lock. The lock file stays: unlinking
+    /// it would let a later process lock a new inode while a refresh still holds the old one.
+    pub fn delete_held(&self, context: &str, _held: &Lock) -> Result<(), GrantError> {
+        let path = self.path(context)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(store_err(&path, e)),
+        }
+    }
+}
+
 impl SecretStore for FileStore {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
         let path = self.path(context)?;
@@ -292,14 +326,8 @@ impl SecretStore for FileStore {
     }
 
     fn delete(&self, context: &str) -> Result<(), GrantError> {
-        for path in [self.path(context)?, self.lock_path(context)?] {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(store_err(&path, e)),
-            }
-        }
-        Ok(())
+        let lock = self.lock(context, Duration::from_secs(LOCK_WAIT_SECS))?;
+        self.delete_held(context, &lock)
     }
 
     fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError> {
@@ -321,7 +349,10 @@ impl SecretStore for FileStore {
                 Err(std::fs::TryLockError::WouldBlock) => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Err(GrantError::LockTimeout { context: context.to_string() });
+                        return Err(GrantError::LockTimeout {
+                            context: context.to_string(),
+                            path: path.display().to_string(),
+                        });
                     }
                     std::thread::sleep(left.min(Duration::from_millis(20)));
                 }
@@ -423,6 +454,7 @@ impl<S: SecretStore> GrantSession<S> {
     /// A new token whatever is cached: the answer to a 401 on an ordinary call.
     pub async fn refresh(&self) -> Result<Token, GrantError> {
         check_url(&self.url, self.allow_plaintext)?;
+        check_platform()?;
         let _lock = self.acquire().await?;
         // The secret is read inside the lock: another process may have rotated it since.
         let mut rec = self.store.load(&self.context)?.ok_or_else(|| {
@@ -488,20 +520,40 @@ impl<S: SecretStore> GrantSession<S> {
         }
         let unreadable = || GrantError::Transport("the exchange reply was not understood".into());
         let v: Value = serde_json::from_slice(&answer.body).map_err(|_| unreadable())?;
+        let rotated = v.get("grant_secret").and_then(Value::as_str);
         if v.get("subject").and_then(Value::as_str) != Some(rec.subject.as_str()) {
+            // The host retired the secret that was presented, so the grant is over either way.
+            rec.ended = true;
+            rec.secret = None;
+            self.set_cache(None);
+            // Best effort: the error below is what the caller needs either way.
+            let _ = self.store.save(&self.context, &rec);
             return Err(GrantError::SubjectMismatch);
         }
-        let access = v.get("access_token").and_then(Value::as_str).ok_or_else(unreadable)?;
-        let rotated = v.get("grant_secret").and_then(Value::as_str).ok_or_else(unreadable)?;
+        // The old secret is retired, so a rotated one is durable before anything else is checked.
+        if let Some(r) = rotated {
+            rec.secret = Some(Secret::new(r));
+            self.save_rotated(&rec)?;
+        }
+        let (Some(access), Some(_)) = (v.get("access_token").and_then(Value::as_str), rotated) else {
+            self.set_cache(None);
+            return Err(unreadable());
+        };
         let expires_in = v
             .get("expires_in")
             .and_then(Value::as_u64)
             .unwrap_or(TOKEN_CAP_SECS)
             .min(TOKEN_CAP_SECS);
+        let value = Secret::new(access);
+        self.set_cache(Some(Cached {
+            value: value.clone(),
+            until: Instant::now() + Duration::from_secs(expires_in),
+        }));
+        Ok(Token { value, expires_in })
+    }
 
-        // The old secret is retired, so the new one is durable before the token is used.
-        rec.secret = Some(Secret::new(rotated));
-        if let Err(e) = self.store.save(&self.context, &rec) {
+    fn save_rotated(&self, rec: &GrantRecord) -> Result<(), GrantError> {
+        if let Err(e) = self.store.save(&self.context, rec) {
             self.set_cache(None);
             return Err(match e {
                 GrantError::Store(m) => GrantError::Store(format!(
@@ -511,12 +563,7 @@ impl<S: SecretStore> GrantSession<S> {
                 other => other,
             });
         }
-        let value = Secret::new(access);
-        self.set_cache(Some(Cached {
-            value: value.clone(),
-            until: Instant::now() + Duration::from_secs(expires_in),
-        }));
-        Ok(Token { value, expires_in })
+        Ok(())
     }
 }
 
@@ -546,6 +593,7 @@ pub async fn create_and_redeem(
     allow_plaintext: bool,
 ) -> Result<GrantRecord, GrantError> {
     check_url(url, allow_plaintext)?;
+    check_platform()?;
     let base = trim_url(url);
     let client = http_client(base)?;
 
@@ -557,8 +605,10 @@ pub async fn create_and_redeem(
     }
     let doc: DiscoveryDoc = serde_json::from_slice(&a.body)
         .map_err(|_| GrantError::Transport("the discovery document was not understood".into()))?;
-    if !doc.service.has_feature(CLIENT_ACTORS_FEATURE) {
-        return Err(GrantError::Unsupported { feature: CLIENT_ACTORS_FEATURE.into() });
+    for feature in [CLIENT_ACTORS_FEATURE, DELEGATED_TOKENS_FEATURE] {
+        if !doc.service.has_feature(feature) {
+            return Err(GrantError::Unsupported { feature: feature.into() });
+        }
     }
 
     let pkce = Pkce::generate().map_err(|e| GrantError::Store(e.to_string()))?;
@@ -588,12 +638,17 @@ pub async fn create_and_redeem(
     let unreadable = || GrantError::Transport("the grant reply was not understood".into());
     let g: Value = serde_json::from_slice(&a.body).map_err(|_| unreadable())?;
     let text = |k: &str| g.get(k).and_then(Value::as_str).map(str::to_string);
-    let (Some(id), Some(subject), Some(code), Some(expires_at)) = (
-        text("id"),
+    let id = text("id");
+    let (Some(subject), Some(code), Some(expires_at), Some(id)) = (
         text("subject"),
         text("code"),
         g.get("expires_at").and_then(Value::as_u64),
+        id.clone(),
     ) else {
+        // The host made a grant nobody can redeem, so it is revoked when its id is known.
+        if let Some(id) = id {
+            revoke_reporting(base, bearer, &id, allow_plaintext).await;
+        }
         return Err(unreadable());
     };
 
@@ -613,9 +668,20 @@ pub async fn create_and_redeem(
         }),
         Err(e) => {
             // The grant would otherwise live on with nobody holding its secret.
-            let _ = revoke(base, bearer, &id, allow_plaintext).await;
+            revoke_reporting(base, bearer, &id, allow_plaintext).await;
             Err(e)
         }
+    }
+}
+
+/// Revoke a grant that no context holds. A revoke that fails is never dropped: the grant is live, so
+/// the id and the command that ends it go to stderr.
+pub async fn revoke_reporting(url: &str, bearer: &str, grant_id: &str, allow_plaintext: bool) {
+    if let Err(e) = revoke(url, bearer, grant_id, allow_plaintext).await {
+        let id = crate::output::sanitize_line(grant_id);
+        eprintln!(
+            "restact: grant {id} could not be revoked ({e}) and stays live until it ends; revoke it with `restact grant rm {id}`"
+        );
     }
 }
 
