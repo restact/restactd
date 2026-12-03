@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M17 - `restact mcp` on a grant context (restactd#1845). The bridge gets its bearer from the grant
+# M17 - `restact mcp` on a grant context. The bridge gets its bearer from the grant
 # session: it exchanges for its own 15-minute token on demand, saves each rotated secret before
 # using the token, and keeps working while a parallel `restact` command rotates the same secret.
 # Against a real HS256 host with delegation on: grant create, then the bridge on that context lists
@@ -7,7 +7,7 @@
 # CLI exchange rotates the secret while the bridge runs; after grant rm the next tool call says
 # the grant is gone and names the command to run again.
 #
-# Ports: RESTACT_TEST_PORT (the host). Run it a second time with RESTACT_ISOLATION=process.
+# Ports: RESTACT_TEST_PORT (the host).
 set -u
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -52,16 +52,14 @@ deploy_pub() { # <route> <kind> <source>
 say "M17 - restact mcp on a grant context"
 start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
 rc=$(deploy_pub ctx:whoami function 'function invoke() { return { subject: caller.isAnonymous() ? "anonymous" : caller.subject() }; }')
-[ "$rc" = 201 ] && ok "seed ctx:whoami (201)" || bad "seed ctx:whoami ($rc)"
+if [ "$rc" = 201 ]; then ok "seed ctx:whoami (201)"; else bad "seed ctx:whoami ($rc)"; fi
 rc=$(deploy_pub ctx:poke action 'function invoke() { return "done"; }')
-[ "$rc" = 201 ] && ok "seed ctx:poke (201)" || bad "seed ctx:poke ($rc)"
+if [ "$rc" = 201 ]; then ok "seed ctx:poke (201)"; else bad "seed ctx:poke ($rc)"; fi
 
-STDIN_DATA="$ALICE"$'\n' cli context add alice --url "$BASE" --token-stdin --use
-[ $? -eq 0 ] && ok "context alice added" || bad "context add alice: $(cat "$WORK/cli.err")"
+if STDIN_DATA="$ALICE"$'\n' cli context add alice --url "$BASE" --token-stdin --use; then ok "context alice added"; else bad "context add alice: $(cat "$WORK/cli.err")"; fi
 chmod 600 "$CFG" "$CFGDIR"/credentials.toml 2>/dev/null
 STDIN_DATA=""
-cli grant create agent
-[ $? -eq 0 ] && ok "grant create agent" || bad "grant create agent: $(cat "$WORK/cli.err")"
+if cli grant create agent; then ok "grant create agent"; else bad "grant create agent: $(cat "$WORK/cli.err")"; fi
 chmod 600 "$CFG" 2>/dev/null
 
 # -- 1. the bridge lists verbs and runs a function as the grantor ------------------------------------
@@ -74,7 +72,7 @@ if printf '%s' "$BODY" | jq -e '[.result.tools[].name] | any(test("whoami"))' >/
   ok "tools/list shows the whoami verb"
 else bad "tools/list: $(printf '%s' "$BODY" | head -c 300)"; fi
 got=$(whoami_subject)
-[ "$got" = alice ] && ok "a function runs for the grantor (ctx:whoami answers alice)" || bad "ctx:whoami answered '$got'"
+if [ "$got" = alice ]; then ok "a function runs for the grantor (ctx:whoami answers alice)"; else bad "ctx:whoami answered '$got'"; fi
 
 # -- 2. an action under the read-only grant is delegation-bound ---------------------------------------
 call invoke_verb '{"route":"ctx:poke"}'
@@ -83,27 +81,26 @@ if refused_call && call_msg | grep -q "a delegation refused this call"; then
 else bad "action under a read-only grant: $BODY"; fi
 
 # -- 3. a parallel CLI exchange rotates the secret while the bridge runs -----------------------------------
-cli --context agent get ctx:whoami
-[ $? -eq 0 ] && ok "a parallel restact --context agent get rotates the secret" || bad "parallel get: $(cat "$WORK/cli.err")"
+if cli --context agent get ctx:whoami; then ok "a parallel restact --context agent get rotates the secret"; else bad "parallel get: $(cat "$WORK/cli.err")"; fi
 got=$(whoami_subject)
-[ "$got" = alice ] && ok "the running bridge keeps working" || bad "after the rotation ctx:whoami answered '$got'"
+if [ "$got" = alice ]; then ok "the running bridge keeps working"; else bad "after the rotation ctx:whoami answered '$got'"; fi
 # A new bridge starts from the rotated secret on disk.
 mcp_stop
+# shellcheck disable=SC2034  # read by lib.sh
 MCP_ARGS=(--context agent)
 mcp_start "${CLEAN[@]}" "${BASE_ENV[@]}"
 got=$(whoami_subject)
-[ "$got" = alice ] && ok "a new bridge uses the secret the CLI left" || bad "new bridge: ctx:whoami answered '$got'"
+if [ "$got" = alice ]; then ok "a new bridge uses the secret the CLI left"; else bad "new bridge: ctx:whoami answered '$got'"; fi
 if grep -q "grant-secret\|access-token" "$MCP_STDERR_LOG" 2>/dev/null; then bad "the bridge's stderr names a secret"; else ok "the bridge's stderr names no secret"; fi
 
 # -- 4. after grant rm the next call says the grant is gone ---------------------------------------------------
-cli --context alice grant rm agent --yes
-[ $? -eq 0 ] && ok "grant rm agent" || bad "grant rm: $(cat "$WORK/cli.err")"
+if cli --context alice grant rm agent --yes; then ok "grant rm agent"; else bad "grant rm: $(cat "$WORK/cli.err")"; fi
 call invoke_verb '{"route":"ctx:whoami"}'
 if refused_call && call_msg | grep -q "restact grant create agent"; then
-  ok "after grant rm the next tool call is an error naming `restact grant create agent`"
+  ok "after grant rm the next tool call is an error naming restact grant create agent"
 else bad "call after grant rm: $BODY"; fi
 mcp_req ping '{}'
-[ -z "$MCP_ERR" ] && ok "the bridge is still up" || bad "the bridge went away: $MCP_ERR"
+if [ -z "$MCP_ERR" ]; then ok "the bridge is still up"; else bad "the bridge went away: $MCP_ERR"; fi
 mcp_stop
 stop_host
 

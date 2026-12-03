@@ -54,7 +54,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         _ => None,
     };
     if let Some(c) = &grant_context {
-        if std::env::var("RESTACT_MCP_BEARER").is_ok_and(|v| !v.is_empty()) {
+        if env.mcp_bearer.as_deref().is_some_and(|v| !v.is_empty()) {
             return Err(CliError::usage(format!(
                 "RESTACT_MCP_BEARER is set, but context {} is a grant context and must act with its grant only; unset RESTACT_MCP_BEARER",
                 sanitize(c)
@@ -93,7 +93,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         }));
     }
     // RESTACT_MCP_BEARER wins over every token the CLI would pick, so those are not read then.
-    let mcp_bearer = std::env::var("RESTACT_MCP_BEARER").ok();
+    let mcp_bearer = env.mcp_bearer.clone();
     let mut bearer = mcp_bearer.clone();
     let mut source = None;
     // Nothing named a server: the built-in default gets no environment token (restact::config).

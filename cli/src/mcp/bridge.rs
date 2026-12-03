@@ -169,6 +169,9 @@ pub struct BridgeServer {
     foreign_actions: crate::mcp::foreign::ForeignActions,
     // Where each request's bearer comes from; `Static` outside a grant context.
     bearer_source: crate::mcp::bearer::BearerSource,
+    // On a grant context the bearer-free shared OpenAPI resolve (probe and lazy retry) never runs:
+    // nothing leaves that bridge without the grant's token. The per-caller fetch still does.
+    skip_shared_openapi: bool,
 }
 
 impl BridgeServer {
@@ -204,11 +207,13 @@ impl BridgeServer {
             max_source_bytes: crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             foreign_actions,
             bearer_source: crate::mcp::bearer::BearerSource::Static,
+            skip_shared_openapi: false,
         }
     }
 
     /// Take every request's bearer from `source` (a grant context on stdio).
     pub fn with_bearer_source(mut self, source: crate::mcp::bearer::BearerSource) -> BridgeServer {
+        self.skip_shared_openapi = matches!(source, crate::mcp::bearer::BearerSource::Grant(_));
         self.bearer_source = source;
         self
     }
@@ -624,7 +629,7 @@ impl BridgeServer {
         let lazy_openapi = docs_needed == CatalogDocs::ListAll;
 
         for (idx, discovery_doc) in &fetched {
-            if !lazy_openapi || self.openapi_env_configured[*idx] {
+            if !lazy_openapi || self.openapi_env_configured[*idx] || self.skip_shared_openapi {
                 continue;
             }
             let already_resolved = self.docs.read().await[*idx].is_some();
@@ -1821,12 +1826,14 @@ impl ServerHandler for BridgeServer {
             Ok(bearer) => bearer,
             Err(e) => return grant_error(e),
         };
-        let first = self.dispatch_tool(params.clone(), &context, bearer.as_deref()).await;
-        if !is_unauthorized(&first) {
+        // Only a grant context can renew its token, so only it keeps the arguments for a retry.
+        let retry = self.bearer_source.renews().then(|| params.clone());
+        let first = self.dispatch_tool(params, &context, bearer.as_deref()).await;
+        let (Some(params), Some(failed), true) = (retry, bearer.as_deref(), is_unauthorized(&first)) else {
             return first;
-        }
+        };
         // The host refused the grant's token: one more exchange and one retry, then the refusal stands.
-        match self.bearer_source.after_401().await {
+        match self.bearer_source.after_401(failed).await {
             Ok(Some(fresh)) => self.dispatch_tool(params, &context, Some(&fresh)).await,
             Ok(None) => first,
             Err(e) => grant_error(e),

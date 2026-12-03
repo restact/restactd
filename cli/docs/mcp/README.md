@@ -339,7 +339,7 @@ cargo clippy -p restact --all-targets -- -D warnings
 make mcp-black-box                                     # end-to-end suites, from the repo root
 ```
 
-The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m16-foreign-actions.sh`) start a real
+The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m17-delegated.sh`) start a real
 restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 

@@ -133,7 +133,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
 ./scripts/seed-docs.sh          # over REST: PUT the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data + deploy docs:renderHTML
-make mcp-black-box              # the `restact mcp` bridge's nineteen milestone black-box suites (cli/scripts/mcp/m0..m16); needs the JS runner
+make mcp-black-box              # the `restact mcp` bridge's twenty milestone black-box suites (cli/scripts/mcp/m0..m17); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both

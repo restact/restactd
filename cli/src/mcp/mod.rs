@@ -151,7 +151,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
     let mut docs = Vec::with_capacity(config.hosts.len());
     for (host_config, client) in config.hosts.iter().zip(hosts.iter()) {
         // The shared document is fetched without a bearer, and nothing may leave a grant context
-        // without its own: the caller's own copy (`openapi::fetch_for_caller`) still enriches schemas.
+        // without its own; the per-caller fetch with the grant's token still enriches schemas.
         if grant.is_some() && host_config.openapi.is_none() {
             docs.push(None);
             continue;
@@ -172,7 +172,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
     let openapi_env_configured: Vec<bool> = config
         .hosts
         .iter()
-        .map(|host_config| host_config.openapi.is_some() || grant.is_some())
+        .map(|host_config| host_config.openapi.is_some())
         .collect();
 
     // stderr only — on stdio, stdout is the MCP JSON-RPC wire and must never carry

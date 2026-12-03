@@ -458,7 +458,17 @@ impl<S: SecretStore> GrantSession<S> {
         }
     }
 
-    /// A new token whatever is cached: the answer to a 401 on an ordinary call.
+    /// The answer to a 401 on a call that carried `failed`: the cached token when another call has
+    /// already replaced it, else a new exchange. N concurrent 401s on one token make one exchange.
+    pub async fn refresh_after(&self, failed: &str) -> Result<Token, GrantError> {
+        let _gate = self.gate.lock().await;
+        match self.cached() {
+            Some(t) if t.value.expose() != failed => Ok(t),
+            _ => self.refresh().await,
+        }
+    }
+
+    /// A new token whatever is cached.
     pub async fn refresh(&self) -> Result<Token, GrantError> {
         check_url(&self.url, self.allow_plaintext)?;
         check_platform()?;

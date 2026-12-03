@@ -53,11 +53,19 @@ impl BearerSource {
         }
     }
 
-    /// After a 401 on an ordinary call: a new exchange, once. `None` when there is nothing to renew.
-    pub async fn after_401(&self) -> Result<Option<String>, restact::grant::GrantError> {
+    /// Whether a 401 can be answered with a new token (so the caller keeps its arguments for a retry).
+    pub fn renews(&self) -> bool {
+        matches!(self, Self::Grant(_))
+    }
+
+    /// After a 401 on a call that carried `failed`: a token from one exchange shared by every call
+    /// that failed on it. `None` when there is nothing to renew.
+    pub async fn after_401(&self, failed: &str) -> Result<Option<String>, restact::grant::GrantError> {
         match self {
             Self::Static => Ok(None),
-            Self::Grant(session) => Ok(Some(session.refresh().await?.value.expose().to_string())),
+            Self::Grant(session) => {
+                Ok(Some(session.refresh_after(failed).await?.value.expose().to_string()))
+            }
         }
     }
 }
