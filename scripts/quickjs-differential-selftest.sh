@@ -48,7 +48,7 @@ check "one offset over budget, median within it: pass, and the table shows the m
 d="$tmp/b"; fx "$d" string_repeat/2047 1.0 2.1 2.2 2.3 2.4 2.5 2.6 2.7
 check "median over budget with a low minimum: fail, naming the row" 1 'FAIL: over the cost budget' "$d" $none
 d="$tmp/b1"; fx "$d" string_repeat/2047 2.2
-check "a single offset is the old single measurement: 2.2% fails the 2% budget" 1 'FAIL: over the cost budget' "$d" $none
+check "a single offset is one layout: 2.2% fails the 2% budget" 1 'FAIL: over the cost budget' "$d" $none
 d="$tmp/b2"; fx "$d" string_repeat/2047 1.9
 check "a single offset within budget passes" 0 '' "$d" $none
 
@@ -103,11 +103,16 @@ check "a control named in the limits list stays exact" 1 'FAIL: an interpreter-o
 d="$tmp/h4"; fx "$d" control_loop/2047 0.5 0.5 0.5
 check "the environment cannot loosen the control tolerance" 1 'FAIL: an interpreter-only control changed' "$d" $none CONTROL_TOLERANCE_PCT=5
 
-# a shipped limit
-d="$tmp/i1"; fx "$d" map_has_rope/16 3.7 3.7 3.7
-check "map_has_rope/16 at 3.7% passes its shipped limit" 0 'budget 3.8%' "$d"
-d="$tmp/i2"; fx "$d" map_has_rope/16 3.9 3.9 3.9
-check "map_has_rope/16 at 3.9% fails its shipped limit" 1 'FAIL: over the cost budget' "$d"
+# the shipped limits: each passes just under its limit and fails just over it
+n=0
+for row in proxy_own_keys_non_extensible/16=3.0:2.9:3.1 proxy_own_keys/16=2.6:2.5:2.7 map_has_rope/16=3.8:3.7:3.9 \
+           json_parse/2047=2.4:2.3:2.5 json_parse/2049=2.4:2.3:2.5 json_parse/100000=2.7:2.6:2.8; do
+  name="${row%%=*}"; IFS=: read -r lim under over <<<"${row#*=}"
+  n=$((n + 1)); d="$tmp/s${n}u"; fx "$d" "$name" "$under" "$under" "$under"
+  check "$name at $under% passes its shipped limit $lim" 0 "budget $(awk -v l="$lim" 'BEGIN { printf "%.3g", l }')%" "$d"
+  d="$tmp/s${n}o"; fx "$d" "$name" "$over" "$over" "$over"
+  check "$name at $over% fails its shipped limit $lim" 1 'FAIL: over the cost budget' "$d"
+done
 
 # controls match at every offset, so the median does not excuse one
 d="$tmp/f1"; fx "$d" control_loop/2047 0 0 0 0

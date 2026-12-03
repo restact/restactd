@@ -1,41 +1,20 @@
 #!/usr/bin/env bash
-# The cost gate of scripts/quickjs-differential.sh (ADR-0182): judges the fuel tables of the cost corpus
-# (host/tests/js_runner_cost.rs, name<TAB>fuel) of the pristine and the patched runner.
+# The cost gate of scripts/quickjs-differential.sh (ADR-0182, Consequences): judges the fuel tables of the cost corpus
+# (name<TAB>fuel) of the pristine and the patched runner.
 #
 #   quickjs-differential-gate.sh DIR
 #
-# DIR holds cost-pristine-<offset>.tsv and cost-patched-<offset>.tsv, one pair per heap offset: the two runners built
-# with the same zero-initialised pad (<offset> bytes) appended to quickjs.c, so the code is identical and the pad moves
-# the .bss after it and the heap start. QuickJS hashes heap addresses (the shape hash mixes in the prototype pointer, a Map or Set
-# key hashes its object pointer), so one layout moves a row's fuel by up to about 1.5% either way, and the overhead
-# by as much, with no code change. A row is judged on the overhead of the per-side MEDIANS: each side's median fuel
-# over the offsets, then (patched minus pristine) over pristine. The two sides at one offset are uncorrelated (each
-# has its own heap base), so pairing them adds nothing. The table shows each side's min and max. The offsets are
-# contiguous at a stride of 16: pristine costs more at odd multiples of 16 than at even ones, so a wider stride biases the median.
-#
-# Budget of a row: 2%; 2.5% for a /16 row (on a tiny input the fixed per-call work outweighs the work the checks
-# bound); 3% for a row COST_EXCEPTIONS (a regexp over row names, default none) matches and for
-# regexp_replace_delete (each match is a poll unpatched QuickJS never made, about 16 fuel of 1,000 a match, and a
-# coarser charge breaks the 10M ceiling of control_regexp_backtracking); the named limit of EXCEPTION_LIMITS for a
-# named row. An interpreter-only control (control_*) must cost the same fuel at EVERY offset (pair by pair) within CONTROL_TOLERANCE_PCT.
-# A row with no figure on either side, at any offset, fails. QUICKJS_DIFF_EXCEPTION_LIMITS replaces the list (the self-test).
+# DIR holds cost-pristine-<offset>.tsv and cost-patched-<offset>.tsv, one pair per heap offset. A row is gated on the
+# overhead of the per-side median fuel over the offsets, against its budget (2%, 2.5% for /16, 3% for COST_EXCEPTIONS rows
+# and regexp_replace_delete, or its limit in EXCEPTION_LIMITS); a control must match at every offset, pair by pair, within
+# CONTROL_TOLERANCE_PCT; a row on one side only fails. QUICKJS_DIFF_EXCEPTION_LIMITS replaces the list (the self-test).
 set -euo pipefail
 dir="${1:?usage: quickjs-differential-gate.sh DIR}"
 # Fuel counts wasm instructions, so a control's figure is exact, but the allocator patch 0020 moves the arena rebuilds its
 # setup pays (63 fuel of 108M); a poll in a control would be far above it. Fixed, so no environment can loosen it.
 CONTROL_TOLERANCE_PCT=0.001
 
-# Named exceptions, each its larger median (this tree and the one with cc 1.12) rounded up to 0.1; the cause of each row:
-# - proxy_own_keys_non_extensible/16 (+2.96%): the ownKeys checks charge each key, and each key's atom pays the hash check;
-#   0035 adds a flag test and an item-weight choice to every call, and the returned list's charge and chunked release,
-#   which a list of 16 names does not amortise. No sort runs: the keys are not integers.
-# - proxy_own_keys/16 (+2.55%): 0038's out-of-memory check on each key's atom allocation, 50 fuel a key, which a 16-key
-#   list cannot spread; the /2047 row stays within budget.
-# - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
-# - json_parse/2047 and /2049 (+2.39%, +2.40%) and /100000 (+2.69%): the number lexer keeps the mantissa end and tests for
-#   a token over 16 characters or with an exponent, about 9 fuel on every plain number; such a token is charged for its
-#   conversion out of line (json_number_finish), so a document of many costly numbers cannot run one stretch past the
-#   tick bound.
+# The named rows, their medians and their causes are in ADR-0182 (Consequences and Approval).
 EXCEPTION_LIMITS="${QUICKJS_DIFF_EXCEPTION_LIMITS-proxy_own_keys_non_extensible/16=3.0 proxy_own_keys/16=2.6 map_has_rope/16=3.8 json_parse/2047=2.4 json_parse/2049=2.4 json_parse/100000=2.7}"
 
 shopt -s nullglob

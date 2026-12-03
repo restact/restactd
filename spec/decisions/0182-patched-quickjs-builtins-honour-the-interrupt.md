@@ -215,7 +215,7 @@ Approved 2026-11-14 by Nathan Byrd, before task B:
 
 Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element input; 2026-11-16, a 3% budget for
 `regexp_replace_delete` alone. Approved by Chris Byrd, 2026-11-18: five cost rows over their limit as named exceptions,
-each at its measured figure (`scripts/quickjs-differential-gate.sh` holds the limits): `bigint_parse_hex/16` +2.67% and
+each at its measured figure: `bigint_parse_hex/16` +2.67% and
 `proxy_own_keys_non_extensible/16` +2.63% (fixed per-call charges a 16-element input cannot spread),
 `map_has_short_keys/16` and `/100000` +2.66% (the length check every hashed key pays), and `map_has_rope/16` +5.35%
 (a rope key is charged leaf by leaf).
@@ -223,7 +223,7 @@ Against the baseline built the way the runner is (the vendored layout with an em
 the fuel), `bigint_parse_hex/16` needs no exception, and after the cheaper key check `map_has_short_keys/16` and
 `/100000` are within budget; `proxy_own_keys_non_extensible/16` (+2.63%) and `map_has_rope/16` (now +3.74%) stay
 exceptions under this approval. Approved by Chris Byrd, 2026-11-21: six further rows over budget, each at its measured
-figure, with the list and limits held in `scripts/quickjs-differential-gate.sh`: `map_has_short_keys/2047` and `/2049`
+figure: `map_has_short_keys/2047` and `/2049`
 +3.32% and `map_has_string/16` +2.89% (0024's check, 3 fuel a call, and a step that arrives with 0018 and that its code
 does not explain, a data-layout step), `string_trim_both_run/16` +3.05% (0018's per-character count in the trim
 scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 14 fuel on each resize call).
@@ -242,8 +242,8 @@ from 2.2% to 2.4%, and `ta_copywithin/2047` and `/2049`, new, at 2.3%.
 Approved by Christopher Byrd, 2026-11-24: the crate-level series (Amendment, 2026-11-24), as scoped there: a second
 series that may touch the vendored crate's `build.rs` and nothing else, with its own check; the C series' allowlist
 stays as strict as it is; no change to what is compiled or how.
-Approved by Christopher Byrd, 2026-12-03: `ab_transfer/2047` and `/2049` at 2.1% (measured +2.01%, 131 fuel on 129,702),
-with the limits held in `scripts/quickjs-differential-gate.sh`. Patch 0092's parser fix moves the row by +970 fuel and 0090's by
+Approved by Christopher Byrd, 2026-12-03: `ab_transfer/2047` and `/2049` at 2.1% (measured +2.01%, 131 fuel on 129,702).
+Patch 0092's parser fix moves the row by +970 fuel and 0090's by
 -839: a data-layout step, not work on the call.
 
 Approved by Christopher Byrd, 2026-12-03: the cost differential gates each row on the median over heap offsets, because
@@ -310,7 +310,10 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   after it and the heap start), takes each side's median fuel over the offsets, and gates (patched minus pristine) over
   pristine. The two sides at one offset are uncorrelated, so they are not paired; the offsets stay contiguous because
   pristine costs more at odd multiples of 16 than at even ones. `QUICKJS_DIFF_OFFSETS` sets the list. A control must match
-  at every offset. The T5a correctness corpus runs once per runner.
+  at every offset. The T5a correctness corpus runs once per runner. The rows the Approval section names but the list does
+  not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
+  `ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, `ab_transfer/2047` and `/2049`) sit within the default
+  budget.
 - A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves, rounded timestamps,
   consecutive IPv4 addresses and two small integers packed into one number spread over the buckets (0022, 0026); hash
   values change, results do not, and the seed stays out of the mix so fuel is the same on every run. Keys crafted

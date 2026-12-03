@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Opt-in (not in make ci): the T5a corpus (host/tests/data/quickjs-differential) must give the same output on the
-# pristine runner (the crate pinned in SOURCE, no patches) and the patched one (ADR-0182), and the cost corpus must stay
+# pristine runner (the crate pinned in SOURCE, no C patches) and the patched one (ADR-0182), and the cost corpus must stay
 # within budget. Two cold QuickJS builds, then an incremental rebuild of each per heap offset.
 #
 #   scripts/quickjs-differential.sh            check both runners against the goldens, so against each other
@@ -36,7 +36,7 @@ mkdir -p "$W/wasm" "$W/cost"
 # the vendored crate path), run from the same relative directories, in scratch trees whose paths have the same length
 # ($W/p and $W/q). Fuel on a layout-sensitive row moves by over 1% with the length of a build path that reaches the
 # data segment, so a baseline built any other way would depend on where it is built. The pristine tree vendors the crate
-# as published, less the excluded files, with the series emptied; the patched one is the vendored tree as it stands.
+# as published, less the excluded files, with no C patches; the patched one is the vendored tree as it stands.
 layout() { # $1 = tree: everything but the vendored crate
   mkdir -p "$1/scripts" "$1/examples/js-runner/quickjs/patches"
   cp -R wit "$1/wit"
@@ -46,14 +46,14 @@ layout() { # $1 = tree: everything but the vendored crate
 }
 QC=examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.c
 P="$W/p"; Q="$W/q"
-echo "== pristine tree (the vendored layout with an empty series)"
+echo "== pristine tree (the vendored layout with no C patches)"
 layout "$P"
 { cat examples/js-runner/quickjs/SOURCE; echo ALLOW_EMPTY_SERIES=1; } >"$P/examples/js-runner/quickjs/SOURCE"
 # The crate-level series carries the build.rs change that makes cargo rescan the crate when quickjs.c changes; without it
 # the padded source is never rebuilt after the first offset.
 cp -R examples/js-runner/quickjs/crate-patches "$P/examples/js-runner/quickjs/"
 # The vendor script joins a patch path onto the working directory, so the tree is given relative to it.
-QUICKJS_VENDOR_DIR="$(realpath --relative-to="$ROOT" "$P/examples/js-runner/quickjs")" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
+QUICKJS_VENDOR_DIR="$(python3 -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$P/examples/js-runner/quickjs" "$ROOT")" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
   >"$W/pristine-vendor.log" 2>&1 || { tail -n 30 "$W/pristine-vendor.log" >&2; echo "quickjs-differential: the pristine crate could not be vendored" >&2; exit 1; }
 # The runner reads the overflow flag patch 0033 adds; the unpatched engine never overflows (no stack limit on wasm32),
 # so a stub that says so lets the same runner source link against it.
