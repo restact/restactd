@@ -4,6 +4,7 @@
 mod grant_support;
 
 use grant_support::*;
+use restact::grant::GrantRecord;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
@@ -50,6 +51,22 @@ fn user_setup(d: &Dir, url: &str, with_token: bool) {
         let p = d.0.join("credentials.toml");
         std::fs::write(&p, format!("[contexts.main]\ntoken = \"{USER_TOKEN}\"\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Makes a directory read-only until dropped, so a failing test still leaves a removable tree.
+struct ReadOnly(std::path::PathBuf);
+
+impl ReadOnly {
+    fn new(p: &std::path::Path) -> ReadOnly {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o500)).unwrap();
+        ReadOnly(p.to_path_buf())
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
     }
 }
 
@@ -200,7 +217,7 @@ async fn create_on_a_host_without_delegated_tokens_is_exit_3_before_any_grant_re
 async fn a_create_reply_missing_a_field_revokes_the_grant_and_leaves_no_local_state() {
     for field in ["code", "subject", "expires_at"] {
         let h = grant_host_unique(900).await;
-    let id = h.id();
+        let id = h.id();
         h.with(|s| s.create_omit = Some(field.to_string()));
         let d = Dir::new("omit");
         user_setup(&d, &h.url(), true);
@@ -235,7 +252,7 @@ async fn a_revoke_that_fails_after_a_failed_create_names_the_grant_and_the_comma
 async fn a_failed_save_revokes_the_grant_and_a_failed_revoke_is_reported() {
     for delete_status in [204u16, 500] {
         let h = grant_host_unique(900).await;
-    let id = h.id();
+        let id = h.id();
         h.with(|s| s.delete_status = delete_status);
         let d = Dir::new("savefail");
         user_setup(&d, &h.url(), true);
@@ -252,8 +269,8 @@ async fn a_failed_save_revokes_the_grant_and_a_failed_revoke_is_reported() {
     }
 }
 
-// Asserts the file store's record: on macOS a restore moves the secret into the Keychain, which
-// grant_keychain.rs covers through the in-memory vault.
+// Asserts the file store's record. On macOS the restore writes the secret to the Keychain; nothing
+// automated drives save_new_context there (grant_keychain.rs covers the store, not this command path).
 #[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_force_restores_the_record_as_it_is_then_not_as_it_was_read_first() {
@@ -275,6 +292,38 @@ async fn a_failed_force_restores_the_record_as_it_is_then_not_as_it_was_read_fir
     assert_ne!(o.code, 0, "{}", o.all());
     let after = std::fs::read_to_string(d.grant_file("agent")).unwrap();
     assert!(after.contains("secret-rotated-by-another-process"), "the newer secret was overwritten: {after}");
+}
+
+// A failed config write after the record was saved revokes the new grant and puts the old record back.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_config_write_on_force_revokes_the_new_grant_and_restores_the_old_record() {
+    let h = grant_host_unique(900).await;
+    let id = h.id();
+    let d = Dir::new("cfgfail");
+    both(&d, &h);
+    h.with(|s| s.secret = "secret-of-the-new-grant".into());
+    let (before_rec, before_cfg) = (
+        GrantRecord::parse(&std::fs::read_to_string(d.grant_file("agent")).unwrap()).unwrap(),
+        std::fs::read_to_string(d.config()).unwrap(),
+    );
+    // The grants directory stays writable, so the record saves; config.toml's directory does not.
+    let dir = d.0.clone();
+    h.with(|s| {
+        s.redeem_hook = Some(Box::new(move || {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }))
+    });
+    let guard = ReadOnly(d.0.clone());
+    let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent", "--force"]);
+    drop(guard);
+    assert_eq!(o.code, 2, "{}", o.all());
+    assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "the new grant is revoked");
+    let after = std::fs::read_to_string(d.grant_file("agent")).unwrap();
+    assert!(!after.contains("secret-of-the-new-grant"), "the new secret was kept: {after}");
+    assert_eq!(GrantRecord::parse(&after).unwrap(), before_rec);
+    assert_eq!(std::fs::read_to_string(d.config()).unwrap(), before_cfg);
+    assert!(!o.all().contains("secret-of-the-new-grant"), "{}", o.all());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -506,6 +555,54 @@ async fn context_rm_is_local_forgets_the_secret_and_says_the_grant_stays_live() 
     assert!(h.requests().is_empty(), "context rm makes no network call");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn context_rm_changes_nothing_when_the_grant_record_cannot_be_removed() {
+    let h = grant_host_unique(900).await;
+    let d = Dir::new("ctxrmro");
+    both(&d, &h);
+    let files = [d.config(), d.0.join("credentials.toml"), d.grant_file("agent")];
+    let before: Vec<String> = files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
+    let guard = ReadOnly::new(&d.grants());
+    let o = restact(&d, &[], None, &["context", "rm", "agent"]);
+    drop(guard);
+    assert_eq!(o.code, 2, "{}", o.all());
+    let after: Vec<String> = files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
+    assert_eq!(before, after, "the record goes first, so a failure leaves config and credentials as they were");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_rm_with_an_unreadable_credentials_file_changes_nothing() {
+    let h = grant_host_unique(900).await;
+    let d = Dir::new("ctxrmcred");
+    both(&d, &h);
+    let creds = d.0.join("credentials.toml");
+    std::fs::write(&creds, "this is [not toml").unwrap();
+    std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (cfg, rec) = (
+        std::fs::read_to_string(d.config()).unwrap(),
+        std::fs::read_to_string(d.grant_file("agent")).unwrap(),
+    );
+    let o = restact(&d, &[], None, &["context", "rm", "agent"]);
+    assert_ne!(o.code, 0, "{}", o.all());
+    assert_eq!(std::fs::read_to_string(d.config()).unwrap(), cfg);
+    assert_eq!(std::fs::read_to_string(d.grant_file("agent")).unwrap(), rec, "the record stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_rm_says_the_grant_stays_live_even_when_a_later_write_fails() {
+    let h = grant_host_unique(900).await;
+    let id = h.id();
+    let d = Dir::new("ctxrmlate");
+    both(&d, &h);
+    // The record's directory is writable, config.toml's and credentials.toml's is not.
+    let guard = ReadOnly::new(&d.0);
+    let o = restact(&d, &[], None, &["context", "rm", "agent"]);
+    drop(guard);
+    assert_ne!(o.code, 0, "{}", o.all());
+    assert!(!d.grant_file("agent").exists(), "the record was deleted before the failure");
+    assert!(o.err.contains("stays live") && o.err.contains(&format!("restact grant rm {id}")), "{}", o.err);
+}
+
 // ---- grant rm, set, ls -----------------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -599,4 +696,39 @@ async fn grant_ls_lists_grants_and_the_local_context_holding_each() {
         assert!(o.out.contains(want), "lacks {want}: {}", o.out);
     }
     assert_eq!(h.to("GET", "/v1/tokens/grants")[0].header("authorization"), Some(format!("Bearer {USER_TOKEN}").as_str()));
+}
+
+// ---- a record whose grant id a route cannot carry -------------------------------------------------------------
+
+#[test]
+fn a_record_with_a_grant_id_a_route_cannot_carry_does_not_parse_and_never_shows_the_id() {
+    for bad in ["g;touch-pwned", "g/../x", "g x", "g?a=b", ""] {
+        let text = record_toml_for("http://127.0.0.1:1", SECRET0, bad);
+        let e = GrantRecord::parse(&text).unwrap_err().to_string();
+        assert!(e.contains("grant id"), "{bad:?}: {e}");
+        for leak in [bad, SECRET0] {
+            assert!(leak.is_empty() || !e.contains(leak), "{bad:?}: the message shows {leak}: {e}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_record_is_exit_2_for_the_commands_that_read_it_and_its_id_is_never_printed() {
+    let h = grant_host_unique(900).await;
+    let d = Dir::new("badid");
+    user_setup(&d, &h.url(), true);
+    let mut cfg = std::fs::read_to_string(d.config()).unwrap();
+    cfg.push_str(&format!("\n[contexts.agent]\nurl = \"{}\"\n", h.url()));
+    std::fs::write(d.config(), cfg).unwrap();
+    write_grant_file(&d, "agent", &record_toml_for(&h.url(), SECRET0, "g;touch-pwned"));
+    for args in [
+        vec!["context", "show", "agent"],
+        vec!["--context", "main", "grant", "rm", "agent", "--yes"],
+        vec!["--context", "agent", "get", "x"],
+    ] {
+        let o = restact(&d, &[], None, &args);
+        assert_eq!(o.code, 2, "{args:?}: {}", o.all());
+        assert!(!o.all().contains("touch-pwned"), "{args:?}: {}", o.all());
+    }
+    assert_eq!(grants_requests(&h), 0, "nothing is sent for a damaged record");
 }

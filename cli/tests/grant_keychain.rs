@@ -8,7 +8,7 @@ mod grant_support;
 use grant_support::*;
 use restact::grant::{
     keychain_error, remove, secret_location_warning, FileStore, GrantRecord,
-    GrantSession, KeychainStore, MemoryVault, Secret, SecretStore, StoreKind,
+    GrantSession, GrantStore, KeychainStore, MemoryVault, Secret, SecretStore, StoreKind,
 };
 use restact::testing::bounded;
 use std::time::Duration;
@@ -108,6 +108,45 @@ fn the_lock_is_still_the_per_context_file_lock() {
     let e = s.lock(CTX, Duration::from_millis(100)).err().expect("second lock waits then fails");
     assert_eq!(e.exit_code(), 2);
     assert!(d.grants().join("agent.lock").exists());
+}
+
+// ---- whether a save reached the vault -------------------------------------------------------------------
+
+#[test]
+fn a_save_that_fails_in_the_vault_is_not_reported_as_having_reached_it() {
+    let d = Dir::new("kc-reach-fail");
+    let v = MemoryVault::new();
+    v.fail_set(true);
+    let mut reached = false;
+    let e = store(&d, &v)
+        .save_noting(CTX, &rec("http://127.0.0.1:1", Some(SECRET0)), &mut reached)
+        .unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(!reached, "no item was written, so none needs removing");
+}
+
+#[test]
+fn a_save_that_fails_after_the_vault_write_is_reported_as_having_reached_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new("kc-reach-ok");
+    let v = MemoryVault::new();
+    std::fs::create_dir(d.grants()).unwrap();
+    std::fs::set_permissions(d.grants(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut reached = false;
+    let r = store(&d, &v).save_noting(CTX, &rec("http://127.0.0.1:1", Some(SECRET0)), &mut reached);
+    std::fs::set_permissions(d.grants(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(r.is_err());
+    assert!(reached, "the item exists and the caller must remove it");
+    assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0));
+}
+
+#[test]
+fn a_save_that_succeeds_is_reported_as_having_reached_the_vault() {
+    let d = Dir::new("kc-reach-done");
+    let v = MemoryVault::new();
+    let mut reached = false;
+    store(&d, &v).save_noting(CTX, &rec("http://127.0.0.1:1", Some(SECRET0)), &mut reached).unwrap();
+    assert!(reached);
 }
 
 // ---- rotation --------------------------------------------------------------------------------------------
@@ -276,13 +315,27 @@ async fn a_failed_item_delete_after_the_revoke_says_the_grant_is_revoked_and_nam
 // ---- the OS error text -----------------------------------------------------------------------------
 
 #[test]
-fn a_locked_keychain_is_exit_2_with_the_unlock_command() {
-    for code in [-25308, -25293] {
+fn a_locked_or_unavailable_keychain_is_exit_2_with_the_unlock_command() {
+    // errSecInteractionNotAllowed, errSecInteractionRequired, errSecNoDefaultKeychain, errSecNotAvailable.
+    for code in [-25308, -25315, -25307, -25291] {
         let e = keychain_error(code, "User interaction is not allowed.");
         let t = e.to_string();
-        assert_eq!(e.exit_code(), 2, "{t}");
-        assert!(t.contains("locked or unavailable") && t.contains("security unlock-keychain"), "{t}");
-        assert!(t.contains("User interaction is not allowed."), "{t}");
+        assert_eq!(e.exit_code(), 2, "{code}: {t}");
+        assert!(t.contains("locked or unavailable") && t.contains("security unlock-keychain"), "{code}: {t}");
+        assert!(t.contains("User interaction is not allowed."), "{code}: {t}");
+    }
+}
+
+#[test]
+fn a_denied_or_cancelled_keychain_prompt_is_a_refused_access_not_a_locked_keychain() {
+    // errSecUserCanceled, errSecAuthFailed.
+    for code in [-128, -25293] {
+        let e = keychain_error(code, "The user name or passphrase you entered is not correct.");
+        let t = e.to_string();
+        assert_eq!(e.exit_code(), 2, "{code}: {t}");
+        assert!(t.contains("refused access") && t.contains("denied or cancelled"), "{code}: {t}");
+        assert!(!t.contains("locked") && !t.contains("unlock-keychain"), "{code}: {t}");
+        assert!(t.contains("The user name or passphrase you entered is not correct."), "{code}: {t}");
     }
 }
 
