@@ -165,6 +165,8 @@ pub struct BridgeServer {
     listeners: std::sync::Arc<Listeners>,
     // `RESTACT_MCP_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
     max_source_bytes: usize,
+    // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190): every constructor names it, so no path runs ungated by omission.
+    foreign_actions: crate::mcp::foreign::ForeignActions,
 }
 
 impl BridgeServer {
@@ -178,6 +180,7 @@ impl BridgeServer {
         page_size: Option<u32>,
         docs: Vec<Option<LoadedDoc>>,
         openapi_env_configured: Vec<bool>,
+        foreign_actions: crate::mcp::foreign::ForeignActions,
     ) -> BridgeServer {
         let hosts_len = hosts.len();
         BridgeServer {
@@ -197,6 +200,7 @@ impl BridgeServer {
             max_blob_bytes: crate::mcp::blobs::DEFAULT_MAX_BLOB_BYTES,
             listeners: std::sync::Arc::default(),
             max_source_bytes: crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
+            foreign_actions,
         }
     }
 
@@ -582,7 +586,33 @@ impl BridgeServer {
                 schemas: mine.as_ref().or_else(|| docs[*idx].as_ref().map(|d| &d.schemas)),
             })
             .collect();
-        tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates())
+        let mut catalog = tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates());
+        catalog.apply_foreign_listing(self.foreign_actions, |idx| {
+            self.hosts.get(idx).is_some_and(|h| h.with_bearer(bearer).bearer().is_some())
+        });
+        catalog
+    }
+
+    /// The foreign-action decision for an action `route` on host `idx`, from the discovery this
+    /// call fetched (ADR-0190).
+    fn foreign_decision(
+        &self,
+        catalog: &Catalog,
+        idx: usize,
+        route: &str,
+        kind: VerbKind,
+        bearer: Option<&str>,
+    ) -> crate::mcp::foreign::Decision {
+        let has_bearer = self.hosts.get(idx).is_some_and(|h| h.with_bearer(bearer).bearer().is_some());
+        crate::mcp::foreign::decide(
+            self.foreign_actions,
+            &catalog.foreign,
+            idx,
+            self.host_names.get(idx).map_or("", String::as_str),
+            route,
+            kind,
+            has_bearer,
+        )
     }
 
     /// The host a dynamic tool name belongs to: the one whose `<name>--` prefix it carries, or
@@ -1071,11 +1101,56 @@ impl BridgeServer {
             tools::get_object_impl(&call.with_max_body(self.max_blob_bytes), args).await
         } else if name == tools::PUT_OBJECT_TOOL_NAME {
             let args = tools::parse_put_object_args(arguments)?;
+            let call = match self.scope_object_write(call, host_idx, &args.path, "update", bearer).await? {
+                Ok(call) => call,
+                Err(refused) => return Ok(refused),
+            };
             tools::put_object_impl(&call, args).await
         } else {
             let args = tools::parse_object_path_args(arguments, name)?;
+            let call = match self.scope_object_write(call, host_idx, &args.path, "delete", bearer).await? {
+                Ok(call) => call,
+                Err(refused) => return Ok(refused),
+            };
             tools::delete_object_impl(&call, args).await
         }
+    }
+
+    /// A `put_object`/`delete_object` can dispatch an `:update`/`:delete` accessor that runs as the
+    /// caller (ADR-0031, ADR-0037): scope the write to its own path, or refuse it, unless the
+    /// listing shows the accessor is the caller's (ADR-0190 D1). The discovery read is made only
+    /// when the gate is on and the call has a bearer.
+    async fn scope_object_write<'a>(
+        &self,
+        call: restact::host::HostCall<'a>,
+        host_idx: usize,
+        path: &str,
+        accessor: &str,
+        bearer: Option<&str>,
+    ) -> Result<Result<restact::host::HostCall<'a>, CallToolResult>, McpError> {
+        use crate::mcp::foreign::{Decision, ForeignActions};
+        if self.foreign_actions == ForeignActions::Allow || call.bearer().is_none() {
+            return Ok(Ok(call));
+        }
+        let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(Err(result)),
+        };
+        Ok(
+            match crate::mcp::foreign::decide_object_write(
+                self.foreign_actions,
+                &catalog.foreign,
+                host_idx,
+                self.host_names.get(host_idx).map_or("", String::as_str),
+                path,
+                accessor,
+                true,
+            ) {
+                Decision::Run => Ok(call),
+                Decision::Scoped(scope) => Ok(call.with_write_scope(scope)),
+                Decision::Refuse(why) => Err(crate::mcp::foreign::refusal(why)),
+            },
+        )
     }
 
     /// Dispatch for the M9 tools in `admin_tools` (D22), called by `call_tool` before the
@@ -1114,6 +1189,26 @@ impl BridgeServer {
         }
         if name == admin_tools::PUT_BLOB || name == admin_tools::GET_BLOB {
             return crate::mcp::blobs::call(self, name, arguments, host, bearer).await;
+        }
+        if matches!(name, admin_tools::CREATE_SCHEDULE | admin_tools::CREATE_SUBSCRIPTION)
+            && self.foreign_actions != crate::mcp::foreign::ForeignActions::Allow
+            && host.with_bearer(bearer).bearer().is_some()
+        {
+            if let Some(target) = arguments.as_ref().and_then(|a| a.get("target")).and_then(serde_json::Value::as_str) {
+                let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
+                    Ok(catalog) => catalog,
+                    Err(result) => return Ok(result),
+                };
+                if let Some(why) = crate::mcp::foreign::registration_refusal(
+                    self.foreign_actions,
+                    &catalog.foreign,
+                    host_idx,
+                    target,
+                    true,
+                ) {
+                    return Ok(crate::mcp::foreign::refusal(why));
+                }
+            }
         }
         if matches!(
             name,
@@ -1250,19 +1345,25 @@ impl BridgeServer {
             VerbKind::Action => Self::request_options(raw_arguments.as_ref())?,
             VerbKind::Function => RequestOptions::default(),
         };
-        match host
-            .with_bearer(bearer)
-            .with_options(options)
-            .with_max_body(self.max_blob_bytes)
-            .invoke(&args.route, kind, input.as_ref())
-            .await
-        {
+        let mut call = host.with_bearer(bearer).with_options(options).with_max_body(self.max_blob_bytes);
+        let mut scoped = false;
+        match self.foreign_decision(&catalog, host_idx, &args.route, kind, bearer) {
+            crate::mcp::foreign::Decision::Run => {}
+            crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
+            crate::mcp::foreign::Decision::Scoped(scope) => {
+                call = call.with_write_scope(scope);
+                scoped = true;
+            }
+        }
+        match call.invoke(&args.route, kind, input.as_ref()).await {
             // Identical success/problem shaping to a discovered verb's own tool
             // (`call_tool`'s dynamic path) — same `body_result`, same
             // problem-to-tool-error mapping — so an agent switching between the two
             // surfaces sees the same result shapes, except that a tool with a declared
             // object outputSchema also turns a non-object body into a tool error.
-            Ok(invocation) => Ok(match http {
+            Ok(invocation) => {
+                let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
+                let mut result = match http {
                 Some(verb) => tools::http_verb_result(verb, &args.route, host.base_url(), invocation),
                 None => match invocation {
                     Invocation::Ok { bytes, content_type, .. } => {
@@ -1272,7 +1373,12 @@ impl BridgeServer {
                     Invocation::Problem(problem) => tools::redirect_success(&problem, host.base_url())
                         .unwrap_or_else(|| problem.into_tool_error()),
                 },
-            }),
+                };
+                if let Some(note) = note {
+                    crate::mcp::foreign::append_note(&mut result, note);
+                }
+                Ok(result)
+            }
             Err(err) => tools::inline_failure(err, false),
         }
     }
@@ -1342,7 +1448,7 @@ impl BridgeServer {
         };
 
         let http = catalog.http_verb(entry.host, &entry.route);
-        self.call_dynamic_verb_with(&entry, http, arguments, bearer)
+        self.call_dynamic_verb_with(&entry, http, arguments, bearer, &catalog)
             .await
             .map_err(|err| (err, false))
     }
@@ -1355,7 +1461,7 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
-        self.call_dynamic_verb_with(entry, None, arguments, bearer).await
+        self.call_dynamic_verb_with(entry, None, arguments, bearer, &Catalog::default()).await
     }
 
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
@@ -1381,6 +1487,7 @@ impl BridgeServer {
         http: Option<&restact::discovery::VerbDescriptor>,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
+        catalog: &Catalog,
     ) -> Result<CallToolResult, McpError> {
         let host = self.hosts.get(entry.host).ok_or_else(|| {
             McpError::internal_error(
@@ -1418,16 +1525,23 @@ impl BridgeServer {
         } else {
             arguments.map(serde_json::Value::Object)
         };
-        match host
-            .with_bearer(bearer)
-            .with_max_body(self.max_blob_bytes)
-            .invoke(&route, entry.kind, input.as_ref())
-            .await
-        {
+        let mut call = host.with_bearer(bearer).with_max_body(self.max_blob_bytes);
+        let mut scoped = false;
+        match self.foreign_decision(catalog, entry.host, &route, entry.kind, bearer) {
+            crate::mcp::foreign::Decision::Run => {}
+            crate::mcp::foreign::Decision::Refuse(why) => return Ok(crate::mcp::foreign::refusal(why)),
+            crate::mcp::foreign::Decision::Scoped(scope) => {
+                call = call.with_write_scope(scope);
+                scoped = true;
+            }
+        }
+        match call.invoke(&route, entry.kind, input.as_ref()).await {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
             // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
-            Ok(invocation) => Ok(match (http, invocation) {
+            Ok(invocation) => {
+                let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
+                let mut result = match (http, invocation) {
                 (Some(verb), invocation) => tools::http_verb_result(verb, &route, host.base_url(), invocation),
                 (None, Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
                     tools::object_output_result(&bytes, content_type.as_deref(), &entry.route)
@@ -1440,7 +1554,12 @@ impl BridgeServer {
                 // caller should see, not a protocol error (see `ServerHandler::call_tool`).
                 (None, Invocation::Problem(problem)) => tools::redirect_success(&problem, host.base_url())
                     .unwrap_or_else(|| problem.into_tool_error()),
-            }),
+                };
+                if let Some(note) = note {
+                    crate::mcp::foreign::append_note(&mut result, note);
+                }
+                Ok(result)
+            }
             Err(err) => tools::inline_failure(err, false),
         }
     }
@@ -1803,6 +1922,7 @@ mod tests {
             page_size,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -1820,6 +1940,7 @@ mod tests {
             None,
             vec![None, None],
             vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -1846,6 +1967,7 @@ mod tests {
             None,
             vec![Some(doc)],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -1866,6 +1988,7 @@ mod tests {
             None,
             docs,
             vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -3703,6 +3826,7 @@ mod tests {
             None,
             vec![None],
             vec![false],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -4993,6 +5117,7 @@ mod m9_verb_admin_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(verb_admin, false, false)
     }
@@ -7024,6 +7149,7 @@ mod m9_blob_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_file_root(root.to_path_buf())
     }
@@ -7374,6 +7500,7 @@ mod m9_blob_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_file_root(root.to_path_buf())
     }
@@ -7770,6 +7897,7 @@ mod m9_registration_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(false, allow_registrations, false)
     }
@@ -8404,6 +8532,7 @@ mod verb_conditional_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(true, false, false)
     }
@@ -8799,6 +8928,7 @@ mod m10_provenance_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(true, false, false)
     }
@@ -9141,6 +9271,7 @@ mod discovery_http_failure_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_opt_in(true, false, false)
     }
@@ -9380,6 +9511,7 @@ mod success_body_cap_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
         .with_max_blob_bytes(CAP)
     }
@@ -9558,6 +9690,7 @@ mod http_verb_result_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -9869,7 +10002,7 @@ mod webhook_verb_tests {
 
     fn server(url: &str) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
-        BridgeServer::new(vec![host], vec!["default".to_string()], false, true, true, None, vec![None], vec![true])
+        BridgeServer::new(vec![host], vec!["default".to_string()], false, true, true, None, vec![None], vec![true], crate::mcp::foreign::ForeignActions::Allow)
     }
 
     fn hook_descriptor() -> Value {
@@ -9976,6 +10109,7 @@ mod tool_name_pin_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         );
 
         // What the agent was told while only the victim's route existed.
@@ -10010,6 +10144,7 @@ mod tool_name_pin_tests {
             None,
             vec![None],
             vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
         )
     }
 
@@ -10082,5 +10217,804 @@ mod tool_name_pin_tests {
         }
         let junk = bounded(srv.call_discovered_verb_flagged("no_such_tool_anywhere", None, None)).await;
         assert!(matches!(junk, Err((_, false))));
+    }
+}
+
+#[cfg(test)]
+mod foreign_action_tests {
+    use super::*;
+    use crate::mcp::foreign::{
+        is_inert, ForeignActions, OWNED_FEATURE, OWNED_MEMBER, WRITE_SCOPE_FEATURE, WRITE_SCOPE_HEADER,
+    };
+    use restact::testing::{bounded, json_reply, mock_router, CapturedRequest, MockHost};
+    use serde_json::{json, Value};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const HOST: &str = "rest-act:plugin/host@0.1.0";
+    const IDENTITY: &str = "rest-act:plugin/identity@0.1.0";
+    const REQUEST: &str = "rest-act:plugin/request@0.1.0";
+    const RESPONSE: &str = "rest-act:plugin/response@0.1.0";
+    const OBJECT: &str = "rest-act:plugin/object@0.1.0";
+    const WITH_SCOPE: &[&str] = &["data-plane", WRITE_SCOPE_FEATURE, OWNED_FEATURE, "schedules", "verb-subscriptions"];
+    const NO_SCOPE: &[&str] = &["data-plane", OWNED_FEATURE, "schedules", "verb-subscriptions"];
+
+    /// A listed verb: `interfaces` None leaves `capabilities` out, `owned` None leaves the marker out.
+    fn entry(route: &str, kind: &str, interfaces: Option<&[&str]>, owned: Option<bool>) -> Value {
+        let name = route.rsplit(':').next().unwrap_or(route);
+        let mut verb = json!({"name": name, "kind": kind});
+        if let Some(i) = interfaces {
+            verb["capabilities"] = json!({"interfaces": i});
+        }
+        let mut e = json!({"route": route, "verb": verb});
+        if let Some(o) = owned {
+            e[OWNED_MEMBER] = json!(o);
+        }
+        e
+    }
+
+    /// A host that lists `verbs(authorization)`, answers every other request 200, and echoes the
+    /// scope header as the draft asks when `echo` is set. An OPTIONS probe says "action".
+    async fn host_with(
+        features: &'static [&'static str],
+        echo: bool,
+        verbs: impl Fn(Option<&str>) -> Vec<Value> + Send + 'static,
+    ) -> MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                let auth = req.header("authorization").map(str::to_owned);
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": verbs(auth.as_deref())}),
+                );
+            }
+            if req.method == "OPTIONS" {
+                return (204, "allow: POST, OPTIONS\r\n".to_string(), Vec::new());
+            }
+            let mut headers = "content-type: application/json\r\n".to_string();
+            if let (true, Some(scope)) = (echo, req.header(WRITE_SCOPE_HEADER)) {
+                headers.push_str(&format!("{WRITE_SCOPE_HEADER}: {scope}\r\n"));
+            }
+            (200, headers, br#"{"ok":true}"#.to_vec())
+        })
+        .await
+    }
+
+    async fn host_of(features: &'static [&'static str], verbs: Vec<Value>) -> MockHost {
+        host_with(features, true, move |_| verbs.clone()).await
+    }
+
+    fn server(host: &MockHost, mode: ForeignActions, client_bearer: Option<&str>) -> BridgeServer {
+        let client = HostClient::new(&host.url, client_bearer.map(str::to_owned)).unwrap();
+        BridgeServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            mode,
+        )
+        .with_opt_in(false, true, false)
+    }
+
+    fn obj(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    async fn call_route(
+        srv: &BridgeServer,
+        route: &str,
+        args: Value,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_discovered_verb_impl(&tools::tool_name_for_route(route), obj(args), bearer)).await
+    }
+
+    async fn invoke(srv: &BridgeServer, route: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_invoke_verb_impl(obj(json!({"route": route})), bearer)).await
+    }
+
+    fn refused(r: &Result<CallToolResult, McpError>) -> bool {
+        match r {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    /// Every text the call produced, error or result, as one string.
+    fn said(r: &Result<CallToolResult, McpError>) -> String {
+        match r {
+            Err(e) => e.message.to_string(),
+            Ok(r) => r
+                .content
+                .iter()
+                .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+
+    /// Requests that are neither discovery nor the unauthenticated route probe: what the call
+    /// actually did to the host.
+    fn acted(host: &MockHost) -> Vec<CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| !(r.method == "GET" && r.path.split('?').next() == Some(DISCOVERY)) && r.method != "OPTIONS")
+            .collect()
+    }
+
+    fn scope_sent(host: &MockHost) -> Vec<Option<String>> {
+        acted(host).iter().map(|r| r.header(WRITE_SCOPE_HEADER).map(str::to_owned)).collect()
+    }
+
+    fn none_scope() -> Vec<Option<String>> {
+        vec![Some("none".to_string())]
+    }
+
+    fn unscoped() -> Vec<Option<String>> {
+        vec![None]
+    }
+
+    const STATEFUL: &[&str] = &[OBJECT];
+
+    // ---- the classifier ----
+
+    #[test]
+    fn a_verb_is_inert_only_when_every_interface_is_a_known_stateless_one() {
+        let verb = |i: Option<Value>| match i {
+            Some(i) => json!({"name": "v", "kind": "action", "capabilities": {"interfaces": i}}),
+            None => json!({"name": "v", "kind": "action"}),
+        };
+        let table: Vec<(Option<Value>, bool, &str)> = vec![
+            (Some(json!([])), true, "no interfaces"),
+            (Some(json!([HOST, IDENTITY, REQUEST, RESPONSE])), true, "the four inert interfaces"),
+            (Some(json!(["rest-act:plugin/host@9.9.9"])), true, "the version is stripped"),
+            (Some(json!(["rest-act:plugin/host"])), true, "no version at all"),
+            (Some(json!([HOST, OBJECT])), false, "object"),
+            (Some(json!(["rest-act:plugin/event@0.1.0"])), false, "event"),
+            (Some(json!(["rest-act:plugin/compose@0.1.0"])), false, "compose, even with function edges only"),
+            (Some(json!(["rest-act:plugin/llm@0.1.0"])), false, "llm"),
+            (Some(json!(["rest-act:plugin/webhook@0.1.0"])), false, "an interface the bridge does not know"),
+            (Some(json!(["other:pkg/host@0.1.0"])), false, "another package's host is not ours"),
+            (Some(json!(["rest-act:plugin/hostile@0.1.0"])), false, "a name that only starts with an inert one"),
+            (Some(json!([42])), false, "a non-string entry"),
+            (None, false, "no capabilities at all"),
+        ];
+        for (interfaces, want, why) in table {
+            assert_eq!(is_inert(&verb(interfaces)), want, "{why}");
+        }
+    }
+
+    // ---- ownership: the marker, per route ----
+
+    #[tokio::test]
+    async fn read_only_sends_scope_none_with_a_foreign_stateful_action() {
+        for owned in [Some(false), None] {
+            let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), owned)]).await;
+            let srv = server(&host, ForeignActions::ReadOnly, None);
+            let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+            assert!(!refused(&r), "{owned:?}: {}", said(&r));
+            assert_eq!(scope_sent(&host), none_scope(), "marker {owned:?}: the header is exactly none");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_callers_own_action_runs_unscoped() {
+        let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(!refused(&r), "{}", said(&r));
+        assert_eq!(scope_sent(&host), unscoped());
+    }
+
+    #[tokio::test]
+    async fn the_marker_is_read_with_the_calls_own_bearer() {
+        let host = host_with(WITH_SCOPE, true, |auth| {
+            let mine = auth == Some("Bearer alice");
+            vec![entry("demo:go", "action", Some(STATEFUL), Some(mine))]
+        })
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        call_route(&srv, "demo:go", json!({}), Some("alice")).await.unwrap();
+        call_route(&srv, "demo:go", json!({}), Some("bob")).await.unwrap();
+        assert_eq!(scope_sent(&host), vec![None, Some("none".to_string())], "alice owns it, bob does not");
+    }
+
+    #[tokio::test]
+    async fn the_exact_entry_decides_over_a_template_that_also_matches() {
+        let both = |exact_owned: bool| {
+            vec![
+                entry("docs/{id}:render", "action", Some(STATEFUL), Some(!exact_owned)),
+                entry("docs/a1:render", "action", Some(STATEFUL), Some(exact_owned)),
+            ]
+        };
+        // The caller's own template is shadowed by a foreign exact entry: docs/a1 is foreign, docs/b1 is not.
+        let host = host_of(WITH_SCOPE, both(false)).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        call_route(&srv, "docs/{id}:render", json!({"__path": "docs/a1"}), Some("bob")).await.unwrap();
+        call_route(&srv, "docs/{id}:render", json!({"__path": "docs/b1"}), Some("bob")).await.unwrap();
+        assert_eq!(scope_sent(&host), vec![Some("none".to_string()), None], "the shadowed path is scoped, the other is not");
+        // And the other way round: the caller's exact entry over a foreign template.
+        let host = host_of(WITH_SCOPE, both(true)).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        call_route(&srv, "docs/{id}:render", json!({"__path": "docs/a1"}), Some("bob")).await.unwrap();
+        call_route(&srv, "docs/{id}:render", json!({"__path": "docs/b1"}), Some("bob")).await.unwrap();
+        assert_eq!(scope_sent(&host), vec![None, Some("none".to_string())], "the marker of the matched entry decides, not the template's");
+    }
+
+    #[tokio::test]
+    async fn a_route_in_no_listing_entry_is_foreign() {
+        let host = host_of(WITH_SCOPE, vec![entry("other:thing", "action", Some(STATEFUL), Some(true))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = invoke(&srv, "demo:inherited", Some("bob")).await;
+        assert!(!refused(&r), "{}", said(&r));
+        assert!(
+            host.requests().iter().any(|q| q.method == "OPTIONS"),
+            "the probe path was taken, so this case is not vacuous"
+        );
+        assert_eq!(scope_sent(&host), none_scope());
+    }
+
+    #[tokio::test]
+    async fn a_kind_conflict_sends_nothing() {
+        let host = host_of(
+            WITH_SCOPE,
+            vec![
+                entry("docs/{id}:go", "action", Some(STATEFUL), Some(true)),
+                entry("docs/{x}:go", "function", Some(STATEFUL), Some(true)),
+            ],
+        )
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = invoke(&srv, "docs/a1:go", Some("bob")).await;
+        assert!(refused(&r), "{}", said(&r));
+        assert!(acted(&host).is_empty(), "a conflicting listing runs nothing: {:?}", acted(&host));
+    }
+
+    // ---- what is never gated ----
+
+    #[tokio::test]
+    async fn functions_and_inert_actions_are_never_gated_in_any_mode() {
+        let verbs = vec![
+            entry("demo:fn", "function", Some(STATEFUL), Some(false)),
+            entry("demo:inert", "action", Some(&[HOST, IDENTITY, REQUEST, RESPONSE]), Some(false)),
+        ];
+        for mode in [ForeignActions::Refuse, ForeignActions::ReadOnly, ForeignActions::Allow] {
+            for features in [WITH_SCOPE, NO_SCOPE] {
+                for route in ["demo:fn", "demo:inert"] {
+                    let host = host_of(features, verbs.clone()).await;
+                    let srv = server(&host, mode, None);
+                    let r = call_route(&srv, route, json!({}), Some("bob")).await;
+                    assert!(!refused(&r), "{mode:?} {route}: {}", said(&r));
+                    assert_eq!(scope_sent(&host), unscoped(), "{mode:?} {route}: no header, a scope does nothing for these");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_non_inert_shape_is_gated() {
+        let shapes: Vec<(&str, Option<&[&str]>)> = vec![
+            ("object", Some(&[OBJECT])),
+            ("event", Some(&["rest-act:plugin/event@0.1.0"])),
+            ("compose", Some(&["rest-act:plugin/compose@0.1.0"])),
+            ("llm", Some(&["rest-act:plugin/llm@0.1.0"])),
+            ("unknown", Some(&["rest-act:plugin/webhook@0.1.0"])),
+            ("inert plus object", Some(&[HOST, OBJECT])),
+            ("no capabilities", None),
+        ];
+        for (why, interfaces) in shapes {
+            let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", interfaces, Some(false))]).await;
+            let srv = server(&host, ForeignActions::ReadOnly, None);
+            call_route(&srv, "demo:go", json!({}), Some("bob")).await.unwrap();
+            assert_eq!(scope_sent(&host), none_scope(), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_with_no_bearer_is_never_gated_in_any_mode() {
+        for mode in [ForeignActions::Refuse, ForeignActions::ReadOnly, ForeignActions::Allow] {
+            let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
+            let srv = server(&host, mode, None);
+            let r = call_route(&srv, "demo:go", json!({}), None).await;
+            assert!(!refused(&r), "{mode:?}: {}", said(&r));
+            assert_eq!(scope_sent(&host), unscoped(), "{mode:?}: an anonymous call borrows no authority");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_environment_bearer_counts_as_a_bearer() {
+        let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, Some("env-token"));
+        call_route(&srv, "demo:go", json!({}), None).await.unwrap();
+        assert_eq!(scope_sent(&host), none_scope());
+    }
+
+    // ---- the three modes at call time ----
+
+    #[tokio::test]
+    async fn refuse_sends_nothing_and_names_the_variable() {
+        let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
+        let srv = server(&host, ForeignActions::Refuse, None);
+        let by_name = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(refused(&by_name), "{}", said(&by_name));
+        assert!(said(&by_name).contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{}", said(&by_name));
+        let by_route = invoke(&srv, "demo:go", Some("bob")).await;
+        assert!(refused(&by_route), "{}", said(&by_route));
+        assert!(said(&by_route).contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{}", said(&by_route));
+        assert!(
+            host.requests().iter().any(|q| q.path.split('?').next() == Some(DISCOVERY)),
+            "the gate decided from a discovery read, so the refusal is not a missing route"
+        );
+        assert!(acted(&host).is_empty(), "nothing reached the host: {:?}", acted(&host));
+    }
+
+    #[tokio::test]
+    async fn refuse_still_runs_the_callers_own_action() {
+        let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
+        let srv = server(&host, ForeignActions::Refuse, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(!refused(&r), "{}", said(&r));
+        assert_eq!(scope_sent(&host), unscoped());
+    }
+
+    #[tokio::test]
+    async fn allow_runs_a_foreign_action_unscoped_on_either_host() {
+        for features in [WITH_SCOPE, NO_SCOPE] {
+            let host = host_of(features, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
+            let srv = server(&host, ForeignActions::Allow, None);
+            let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+            assert!(!refused(&r), "{}", said(&r));
+            assert_eq!(scope_sent(&host), unscoped());
+            assert!(!said(&r).to_lowercase().contains("write-scope"), "allow adds no scope warning: {}", said(&r));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_refuses_on_a_host_without_the_scope_feature_and_sends_nothing() {
+        let host = host_of(NO_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(refused(&r), "{}", said(&r));
+        let text = said(&r);
+        assert!(text.contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{text}");
+        assert!(text.contains(WRITE_SCOPE_FEATURE), "the refusal says what the host lacks: {text}");
+        assert!(acted(&host).is_empty(), "{:?}", acted(&host));
+    }
+
+    #[tokio::test]
+    async fn the_header_is_never_sent_to_a_host_that_does_not_advertise_the_feature() {
+        // An own action on such a host is unscoped, and so is everything under allow.
+        let host = host_of(NO_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        call_route(&srv, "demo:go", json!({}), Some("bob")).await.unwrap();
+        assert_eq!(scope_sent(&host), unscoped());
+    }
+
+    // ---- the echo ----
+
+    #[tokio::test]
+    async fn a_scoped_call_whose_answer_lacks_the_echo_carries_a_warning() {
+        let verbs = vec![entry("demo:go", "action", Some(STATEFUL), Some(false))];
+        let silent = host_with(WITH_SCOPE, false, move |_| verbs.clone()).await;
+        let srv = server(&silent, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(!refused(&r), "the call itself still succeeds: {}", said(&r));
+        assert_eq!(scope_sent(&silent), none_scope());
+        let text = said(&r).to_lowercase();
+        assert!(text.contains("restact-write-scope") && text.contains("not confirm"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_scoped_call_whose_answer_echoes_none_has_no_warning() {
+        let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert_eq!(scope_sent(&host), none_scope(), "the call was scoped, so the echo check ran");
+        assert!(!said(&r).to_lowercase().contains("write-scope"), "{}", said(&r));
+    }
+
+    // ---- layer one: tools/list ----
+
+    async fn listed(srv: &BridgeServer, bearer: &str) -> Vec<rmcp::model::Tool> {
+        bounded(srv.refresh_catalog(Some(bearer))).await.unwrap().tools
+    }
+
+    fn find<'a>(tools: &'a [rmcp::model::Tool], route: &str) -> Option<&'a rmcp::model::Tool> {
+        let name = tools::tool_name_for_route(route);
+        tools.iter().find(|t| t.name == name)
+    }
+
+    fn description(tool: &rmcp::model::Tool) -> String {
+        tool.description.as_deref().unwrap_or("").to_string()
+    }
+
+    fn mixed() -> Vec<Value> {
+        vec![
+            entry("demo:foreign", "action", Some(STATEFUL), Some(false)),
+            entry("demo:own", "action", Some(STATEFUL), Some(true)),
+            entry("demo:inert", "action", Some(&[HOST]), Some(false)),
+            entry("demo:fn", "function", Some(STATEFUL), Some(false)),
+        ]
+    }
+
+    #[tokio::test]
+    async fn refuse_hides_only_the_foreign_stateful_action_from_the_list() {
+        let host = host_of(WITH_SCOPE, mixed()).await;
+        let tools = listed(&server(&host, ForeignActions::Refuse, None), "bob").await;
+        assert!(find(&tools, "demo:foreign").is_none(), "hidden");
+        for kept in ["demo:own", "demo:inert", "demo:fn"] {
+            assert!(find(&tools, kept).is_some(), "{kept} stays listed");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_lists_the_foreign_action_with_a_bridge_line_and_leaves_the_rest_alone() {
+        let host = host_of(WITH_SCOPE, mixed()).await;
+        let tools = listed(&server(&host, ForeignActions::ReadOnly, None), "bob").await;
+        let note = description(find(&tools, "demo:foreign").expect("listed under read-only"));
+        let lead = note.to_lowercase();
+        assert!(
+            lead.contains("another principal") && lead.contains("no write access"),
+            "the description tells the agent whose it is and what it may do: {note}"
+        );
+        let allow = host_of(WITH_SCOPE, mixed()).await;
+        let plain = listed(&server(&allow, ForeignActions::Allow, None), "bob").await;
+        let plain_note = description(find(&plain, "demo:foreign").unwrap());
+        assert!(!plain_note.to_lowercase().contains("another principal"), "allow adds no note: {plain_note}");
+        for same in ["demo:own", "demo:inert", "demo:fn"] {
+            assert_eq!(
+                description(find(&tools, same).unwrap()),
+                description(find(&plain, same).unwrap()),
+                "{same} is described as under allow"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_hides_the_foreign_action_on_a_host_without_the_scope_feature() {
+        let host = host_of(NO_SCOPE, mixed()).await;
+        let tools = listed(&server(&host, ForeignActions::ReadOnly, None), "bob").await;
+        assert!(find(&tools, "demo:foreign").is_none());
+        assert!(find(&tools, "demo:own").is_some());
+    }
+
+    #[tokio::test]
+    async fn allow_lists_everything_as_before() {
+        let host = host_of(NO_SCOPE, mixed()).await;
+        let tools = listed(&server(&host, ForeignActions::Allow, None), "bob").await;
+        for r in ["demo:foreign", "demo:own", "demo:inert", "demo:fn"] {
+            assert!(find(&tools, r).is_some(), "{r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_with_no_bearer_hides_and_marks_nothing() {
+        let host = host_of(WITH_SCOPE, mixed()).await;
+        let srv = server(&host, ForeignActions::Refuse, None);
+        let tools = bounded(srv.refresh_catalog(None)).await.unwrap().tools;
+        assert!(find(&tools, "demo:foreign").is_some(), "an anonymous caller borrows no authority");
+    }
+
+    // ---- a stale list at call time ----
+
+    #[tokio::test]
+    async fn a_tool_listed_as_inert_and_since_made_stateful_is_scoped_at_call_time() {
+        let stateful = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stateful.clone();
+        let host = host_with(WITH_SCOPE, true, move |_| {
+            let interfaces: &[&str] = if flag.load(std::sync::atomic::Ordering::SeqCst) { STATEFUL } else { &[HOST] };
+            vec![entry("demo:go", "action", Some(interfaces), Some(false))]
+        })
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let before = listed(&srv, "bob").await;
+        assert!(find(&before, "demo:go").is_some());
+        stateful.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The client still holds the old list and calls the old name.
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(!refused(&r), "{}", said(&r));
+        assert_eq!(scope_sent(&host), none_scope(), "decided from the discovery this call fetched");
+    }
+
+    // ---- more than one host ----
+
+    #[tokio::test]
+    async fn the_scope_follows_each_hosts_own_feature() {
+        let verbs = vec![entry("demo:go", "action", Some(STATEFUL), Some(false))];
+        let with = host_of(WITH_SCOPE, verbs.clone()).await;
+        let without = host_of(NO_SCOPE, verbs).await;
+        let srv = BridgeServer::new(
+            vec![
+                HostClient::new(&with.url, None).unwrap(),
+                HostClient::new(&without.url, None).unwrap(),
+            ],
+            vec!["a".to_string(), "b".to_string()],
+            true,
+            true,
+            true,
+            None,
+            vec![None, None],
+            vec![true, true],
+            ForeignActions::ReadOnly,
+        );
+        let on_a = bounded(srv.call_invoke_verb_impl(obj(json!({"host": "a", "route": "demo:go"})), Some("bob"))).await;
+        assert!(!refused(&on_a), "{}", said(&on_a));
+        let on_b = bounded(srv.call_invoke_verb_impl(obj(json!({"host": "b", "route": "demo:go"})), Some("bob"))).await;
+        assert!(refused(&on_b), "{}", said(&on_b));
+        assert_eq!(scope_sent(&with), none_scope(), "host a took the scoped call");
+        assert!(acted(&without).is_empty(), "host b, which lacks the token, was sent nothing: {:?}", acted(&without));
+    }
+
+    // ---- the data tools: accessor dispatch ----
+
+    async fn put(srv: &BridgeServer, path: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_builtin_data_tool_impl("put_object", obj(json!({"path": path, "value": {"a": 1}})), bearer)).await
+    }
+
+    async fn delete(srv: &BridgeServer, path: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_builtin_data_tool_impl("delete_object", obj(json!({"path": path})), bearer)).await
+    }
+
+    #[tokio::test]
+    async fn put_and_delete_object_are_scoped_to_their_own_target_path_on_a_host_with_the_token() {
+        let host = host_of(WITH_SCOPE, vec![]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let p = put(&srv, "docs/a1", Some("bob")).await;
+        assert!(!refused(&p), "{}", said(&p));
+        let d = delete(&srv, "docs/a1", Some("bob")).await;
+        assert!(!refused(&d), "{}", said(&d));
+        assert_eq!(
+            scope_sent(&host),
+            vec![Some("\"docs/a1\"".to_string()), Some("\"docs/a1\"".to_string())],
+            "a Structured Fields String of the target path, so a foreign accessor writes only there and under it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accessor_the_caller_owns_still_gets_the_scope_on_a_host_with_the_token() {
+        let host = host_of(
+            WITH_SCOPE,
+            vec![
+                entry("docs/{id}:update", "action", Some(STATEFUL), Some(true)),
+                entry("docs/{id}:delete", "action", Some(STATEFUL), Some(true)),
+            ],
+        )
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        put(&srv, "docs/a1", Some("bob")).await.unwrap();
+        delete(&srv, "docs/a1", Some("bob")).await.unwrap();
+        let own = Some("\"docs/a1\"".to_string());
+        assert_eq!(scope_sent(&host), vec![own.clone(), own], "a data request names no verb, so the listing never lifts the scope");
+    }
+
+    #[tokio::test]
+    async fn allow_and_no_bearer_leave_object_writes_unscoped() {
+        let host = host_of(WITH_SCOPE, vec![]).await;
+        put(&server(&host, ForeignActions::Allow, None), "docs/a1", Some("bob")).await.unwrap();
+        put(&server(&host, ForeignActions::ReadOnly, None), "docs/a1", None).await.unwrap();
+        assert_eq!(scope_sent(&host), vec![None, None]);
+    }
+
+    #[tokio::test]
+    async fn without_the_token_a_listed_foreign_accessor_refuses_the_write_and_an_unlisted_one_does_not() {
+        let host = host_of(
+            NO_SCOPE,
+            vec![
+                entry("docs/{id}:update", "action", Some(STATEFUL), Some(false)),
+                entry("docs/{id}:delete", "action", Some(STATEFUL), Some(false)),
+            ],
+        )
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let p = put(&srv, "docs/a1", Some("bob")).await;
+        let d = delete(&srv, "docs/a1", Some("bob")).await;
+        assert!(refused(&p) && refused(&d), "{} | {}", said(&p), said(&d));
+        assert!(said(&p).contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{}", said(&p));
+        assert!(acted(&host).is_empty(), "{:?}", acted(&host));
+        // Nothing listed: the write goes through, unscoped. Refusing every write would end the data tools.
+        let plain = host_of(NO_SCOPE, vec![]).await;
+        let srv = server(&plain, ForeignActions::ReadOnly, None);
+        let r = put(&srv, "docs/a1", Some("bob")).await;
+        assert!(!refused(&r), "{}", said(&r));
+        assert_eq!(scope_sent(&plain), unscoped());
+    }
+
+    // ---- registrations ----
+
+    async fn create_schedule(srv: &BridgeServer, target: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_admin_tool_impl(
+            "create_schedule",
+            obj(json!({"target": target, "intervalSeconds": 60})),
+            bearer,
+        ))
+        .await
+    }
+
+    async fn create_subscription(srv: &BridgeServer, target: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_admin_tool_impl(
+            "create_subscription",
+            obj(json!({"target": target, "topic": "rooms/lobby"})),
+            bearer,
+        ))
+        .await
+    }
+
+    fn registrations(host: &MockHost) -> Vec<CapturedRequest> {
+        acted(host).into_iter().filter(|r| r.method == "POST").collect()
+    }
+
+    #[tokio::test]
+    async fn a_foreign_stateful_target_is_refused_at_registration_under_refuse_and_read_only() {
+        for mode in [ForeignActions::Refuse, ForeignActions::ReadOnly] {
+            let host = host_of(WITH_SCOPE, mixed()).await;
+            let srv = server(&host, mode, None);
+            let s = create_schedule(&srv, "demo:foreign", Some("bob")).await;
+            let u = create_subscription(&srv, "demo:foreign", Some("bob")).await;
+            assert!(refused(&s) && refused(&u), "{mode:?}: {} | {}", said(&s), said(&u));
+            assert!(said(&s).contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{}", said(&s));
+            assert!(
+                host.requests().iter().any(|q| q.path.split('?').next() == Some(DISCOVERY)),
+                "decided from a discovery read"
+            );
+            assert!(registrations(&host).is_empty(), "{mode:?}: nothing was registered");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_own_inert_or_allowed_target_still_registers() {
+        for (mode, target) in [
+            (ForeignActions::Refuse, "demo:own"),
+            (ForeignActions::ReadOnly, "demo:own"),
+            (ForeignActions::ReadOnly, "demo:inert"),
+            (ForeignActions::Allow, "demo:foreign"),
+        ] {
+            let host = host_of(WITH_SCOPE, mixed()).await;
+            let srv = server(&host, mode, None);
+            let r = create_schedule(&srv, target, Some("bob")).await;
+            assert!(!refused(&r), "{mode:?} {target}: {}", said(&r));
+            assert_eq!(registrations(&host).len(), 1, "{mode:?} {target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_with_no_bearer_is_never_gated() {
+        let host = host_of(WITH_SCOPE, mixed()).await;
+        let srv = server(&host, ForeignActions::Refuse, None);
+        let r = create_schedule(&srv, "demo:foreign", None).await;
+        assert!(!refused(&r), "{}", said(&r));
+    }
+
+    // ---- non-canonical routes ----
+
+    #[tokio::test]
+    async fn a_templated_route_with_an_empty_path_segment_is_never_the_callers_own() {
+        // invoke_verb canonicalises its route first, so only a templated tool's __path reaches the
+        // empty-segment check in listed_verdict.
+        let host = host_of(WITH_SCOPE, vec![entry("notes/{id}:go", "action", Some(STATEFUL), Some(true))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let _ = call_route(&srv, "notes/{id}:go", json!({"__path": "notes/"}), Some("bob")).await;
+        assert!(
+            scope_sent(&host).iter().all(|s| s.as_deref() == Some("none")),
+            "an empty segment is never the caller's own: {:?}",
+            scope_sent(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn refuse_still_refuses_a_listed_foreign_accessor_on_a_host_with_the_token() {
+        let host = host_of(WITH_SCOPE, vec![entry("docs/{id}:update", "action", Some(STATEFUL), Some(false))]).await;
+        let srv = server(&host, ForeignActions::Refuse, None);
+        let r = put(&srv, "docs/a1", Some("bob")).await;
+        assert!(refused(&r), "{}", said(&r));
+        assert!(acted(&host).is_empty(), "nothing was sent: {:?}", acted(&host));
+    }
+
+    // invoke_verb canonicalises a route before the check, so this case reaches the host's own
+    // rules; the templated-tool test above is the one that exercises the empty-segment check.
+    #[tokio::test]
+    async fn a_route_with_an_empty_segment_never_runs_as_the_callers_own() {
+        let host = host_of(
+            WITH_SCOPE,
+            vec![
+                entry("notes/{id}:go", "action", Some(STATEFUL), Some(true)),
+                entry("docs/{x}/{y}:go", "action", Some(STATEFUL), Some(true)),
+            ],
+        )
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        for route in ["notes/:go", "/notes:go", "docs//a1:go", "/:go"] {
+            let r = invoke(&srv, route, Some("bob")).await;
+            if !refused(&r) {
+                assert_eq!(scope_sent(&host).last(), Some(&Some("none".to_string())), "{route}: sent unscoped: {} {:?}", said(&r), host.requests());
+            }
+        }
+        assert!(
+            scope_sent(&host).iter().all(|s| s.as_deref() == Some("none")),
+            "an empty segment is never the caller's own: {:?}",
+            scope_sent(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn put_object_with_an_empty_segment_is_scoped_and_a_schedule_target_with_one_is_refused() {
+        let host = host_of(
+            WITH_SCOPE,
+            vec![
+                entry("docs/{x}/{y}:update", "action", Some(STATEFUL), Some(true)),
+                entry("notes/{id}:go", "action", Some(STATEFUL), Some(true)),
+            ],
+        )
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let _ = put(&srv, "docs//a1", Some("bob")).await;
+        assert!(scope_sent(&host).iter().all(Option::is_some), "{:?}", scope_sent(&host));
+        let s = create_schedule(&srv, "notes/:go", Some("bob")).await;
+        assert!(refused(&s), "{}", said(&s));
+        assert!(registrations(&host).is_empty());
+    }
+
+    // ---- the marker without its token, runs_as=owner ----
+
+    #[tokio::test]
+    async fn a_marker_on_a_host_that_does_not_advertise_the_token_is_foreign() {
+        const SCOPE_ONLY: &[&str] = &["data-plane", WRITE_SCOPE_FEATURE];
+        let host = host_of(SCOPE_ONLY, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(!refused(&r), "{}", said(&r));
+        assert_eq!(scope_sent(&host), none_scope(), "an unadvertised marker is absent");
+    }
+
+    #[tokio::test]
+    async fn a_foreign_runs_as_owner_action_is_refused_under_read_only_and_nothing_is_sent() {
+        let mut e = entry("demo:go", "action", Some(STATEFUL), Some(false));
+        e["verb"]["runsAs"] = json!("owner");
+        let host = host_of(WITH_SCOPE, vec![e]).await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(refused(&r), "{}", said(&r));
+        assert!(said(&r).contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{}", said(&r));
+        assert!(acted(&host).is_empty(), "{:?}", acted(&host));
+    }
+
+    // ---- the answer notes ----
+
+    #[tokio::test]
+    async fn invoke_verb_appends_the_missing_echo_warning_too() {
+        let verbs = vec![entry("demo:go", "action", Some(STATEFUL), Some(false))];
+        let silent = host_with(WITH_SCOPE, false, move |_| verbs.clone()).await;
+        let srv = server(&silent, ForeignActions::ReadOnly, None);
+        let r = invoke(&srv, "demo:go", Some("bob")).await;
+        assert_eq!(scope_sent(&silent), none_scope());
+        assert!(said(&r).to_lowercase().contains("not confirm"), "{}", said(&r));
+    }
+
+    #[tokio::test]
+    async fn a_403_under_the_scope_carries_the_note() {
+        let host = mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": WITH_SCOPE}, "verbs": [entry("demo:go", "action", Some(STATEFUL), Some(false))]}),
+                );
+            }
+            (
+                403,
+                "content-type: application/problem+json\r\n".to_string(),
+                br#"{"type":"about:blank","title":"Forbidden","status":403}"#.to_vec(),
+            )
+        })
+        .await;
+        let srv = server(&host, ForeignActions::ReadOnly, None);
+        let r = call_route(&srv, "demo:go", json!({}), Some("bob")).await;
+        assert!(said(&r).contains("ran with Restact-Write-Scope: none"), "{}", said(&r));
     }
 }
