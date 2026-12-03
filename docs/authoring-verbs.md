@@ -18,6 +18,10 @@ This page is the reference for all three. For a task-shaped walkthrough, start w
   it can reach. Everything else is denied.
 - A verb runs with the caller's authority, intersected with what it declared and what the
   target's policy allows. It can never do something the caller could not.
+- A verb that runs past its wall-clock limit ends with `504` `timeout`. A host call the verb starts after the limit
+  takes no effect: a write to another object, a `publish`, an `llm.complete` and a `compose` are refused, and a
+  `set` or `remove` on the bound object is dropped with the timeout. A refused call ends the verb, so it cannot be
+  caught and answered.
 
 See [The model in one page](concepts/overview.md) for the full model.
 
@@ -200,8 +204,6 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them. To see every child, page with `obj.query`.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
-  A write, `publish`, `compose` or `llm.complete` the verb starts after the limit is refused with `timeout` and takes no effect;
-  the request ends `504`.
 - `query` reads a page of objects under a path prefix. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the

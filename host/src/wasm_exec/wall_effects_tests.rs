@@ -2,10 +2,10 @@
 //! only run while guest code does, so a verb can reach a host call after the wall and before the
 //! guest's next epoch check; the call must refuse then, before it touches the store or the event bus.
 //! A call already running at the wall may still finish. The frames here are built directly with a
-//! deadline in the past, so the cells need no timing; `wall_effects_wat_tests` drives the real
-//! sequence (a wait cut to the wall, then the call) through a compiled verb.
+//! deadline in the past, so the cells need no timing; `tests::tree_deadline_tests` drives the real
+//! sequence (a run past the wall, then the call) through a compiled verb on both executors.
 //!
-//! Every cell opens with a control: the same call with the wall still ahead lands, so a refusal
+//! Every cell opens with a control: the same call with the wall still ahead is not refused, so a refusal
 //! below is the wall's and a later change to the fixture breaks the cell loudly instead of passing
 //! vacuously. The refusal is asserted as "not a success" because it may surface as a typed error
 //! or as a trap.
@@ -133,12 +133,12 @@ fn remove_at_after_the_wall_removes_nothing() {
         seed(&exec, "ws/target", &[("a", "1"), ("b", "2")]);
         let mut st = bound_frame(&exec);
         ahead_wall(&mut st);
-        st.remove_at("ws/target".into(), "a".into()).expect("the control removal with the wall ahead");
+        st.remove_at("ws/target".into(), "a".into()).expect("no trap").expect("the control removal with the wall ahead");
         assert!(member(&store, "ws/target", "a").is_none(), "remove-at ({backend}): the control did not remove, so the cell proves nothing");
 
         past_wall(&mut st);
         let r = st.remove_at("ws/target".into(), "b".into());
-        assert!(r.is_err(), "remove-at ({backend}): a removal started after the wall succeeded");
+        assert!(refused(r), "remove-at ({backend}): a removal started after the wall succeeded");
         assert!(member(&store, "ws/target", "b").is_some(), "remove-at ({backend}): a removal started after the wall took effect");
     }
 }
@@ -172,13 +172,13 @@ fn publish_after_the_wall_emits_no_event() {
     st.effective.event = true;
 
     ahead_wall(&mut st);
-    st.publish("ws/topic".into(), "ctl".into(), String::new()).expect("the control publish with the wall ahead");
+    st.publish("ws/topic".into(), "ctl".into(), String::new()).expect("no trap").expect("the control publish with the wall ahead");
     let ev = tap.try_recv().expect("the control publish reached the bus, so the cell proves something");
     assert_eq!(ev.name, "ctl");
 
     past_wall(&mut st);
     let r = st.publish("ws/topic".into(), "late".into(), String::new());
-    assert!(r.is_err(), "a publish started after the wall succeeded");
+    assert!(refused(r), "a publish started after the wall succeeded");
     assert!(tap.try_recv().is_err(), "a publish started after the wall reached the bus");
 }
 
@@ -188,6 +188,11 @@ fn compose_after_the_wall_starts_no_child() {
     let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
     let mut st = bound_frame(&exec);
     st.effective.compose = true;
+    // Control: with the wall ahead the call gets past the wall check (it is refused as undeclared instead).
+    ahead_wall(&mut st);
+    let e = st.compose_invoke_inner("ws/other:run".into(), Vec::new()).expect_err("an undeclared edge is refused");
+    assert_ne!(e.code, "timeout", "the control was refused by the wall");
+    assert!(!st.wall.refused());
     past_wall(&mut st);
     let e = st.compose_invoke_inner("ws/other:run".into(), Vec::new()).expect_err("a compose started after the wall succeeded");
     assert_eq!(e.code, "timeout");
@@ -199,9 +204,30 @@ fn compose_after_the_wall_starts_no_child() {
 fn bound_set_bytes_after_the_wall_stores_no_blob() {
     let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
     let mut st = bound_frame(&exec);
-    past_wall(&mut st);
+    ahead_wall(&mut st);
+    let r = st.set_bytes("application/octet-stream".into(), b"control".to_vec());
+    assert!(!refused(r), "the control set-bytes with the wall ahead was refused");
     assert!(!st.wall.refused());
+    past_wall(&mut st);
     let r = st.set_bytes("application/octet-stream".into(), b"payload".to_vec());
     assert!(refused(r), "a bound set-bytes started after the wall succeeded");
     assert!(st.wall.refused(), "the refusal must be remembered so a caught error still ends the frame as a timeout");
+}
+
+/// The return check: a frame refused a call for starting past its wall ends a timeout even when the guest
+/// caught the refusal and returned its own error, but only then, and only once the wall has passed.
+#[test]
+fn a_guest_error_after_a_refusal_past_the_wall_is_a_timeout() {
+    let guest = || Err(InvokeError::Guest { code: "mine".into(), message: "caught".into() });
+    let mut wall = WallGuard { deadline: Instant::now().checked_sub(Duration::from_secs(1)), ..Default::default() };
+
+    assert!(matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Guest { .. })), "a guest error with no refusal keeps its code");
+    wall.refused.store(true, std::sync::atomic::Ordering::Release);
+    assert!(matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Timeout)), "a guest error after a refusal is a timeout");
+    assert!(matches!(settle_at_wall(Err(InvokeError::OutOfFuel), &wall), Err(InvokeError::OutOfFuel)), "a limit keeps its own code");
+    assert!(matches!(settle_at_wall(Ok(Vec::new()), &wall), Err(InvokeError::Timeout)), "a success past the wall is a timeout");
+
+    wall.deadline = Some(Instant::now() + Duration::from_secs(60));
+    assert!(matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Guest { .. })), "inside the wall an error keeps its code");
+    assert!(settle_at_wall(Ok(Vec::new()), &wall).is_ok(), "inside the wall a success stays one");
 }

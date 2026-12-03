@@ -170,8 +170,10 @@ async fn cpu_limit_cell(backend: Backend, tier: Tier) {
     assert_tier_off_wording(&format!("{backend:?} {tier:?}"), line);
     assert!(line.contains("RESTACT_COMPILE_CPU_SECONDS"), "{backend:?} {tier:?}: the line names the variable: {line}");
     assert!(line.contains(" 1 s"), "{backend:?} {tier:?}: the line carries the limit's value: {line}");
-    // Each limit has its own wording: the CPU line never claims the wall-clock stop.
-    assert!(!line.to_lowercase().contains("wall"), "{backend:?} {tier:?}: the CPU limit is not described as the wall stop: {line}");
+    // Each limit has its own wording: the CPU line never claims the wall-clock stop. The runner's path is
+    // not wording, and a checkout's directory name can hold the word.
+    let wording = line.split_whitespace().filter(|w| !w.ends_with(".wasm")).collect::<Vec<_>>().join(" ");
+    assert!(!wording.to_lowercase().contains("wall"), "{backend:?} {tier:?}: the CPU limit is not described as the wall stop: {line}");
     assert_eq!(lines.iter().filter(|l| l.contains("RESTACT_COMPILE_CPU_SECONDS")).count(), 1, "{backend:?} {tier:?}: one line, not several: {lines:?}");
 }
 

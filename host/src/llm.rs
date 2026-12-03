@@ -225,8 +225,9 @@ pub(crate) fn complete(
 }
 
 /// [`complete`] with the tree's cost account, which pays the call's egress tallies; the budget
-/// reservation stays with the billed principal. `time_left` is the calling frame's wall-clock time
-/// left, which cuts the provider timeout so a call running at the wall ends within about a tick.
+/// reservation stays with the billed principal. `deadline` is the calling frame's wall-clock deadline;
+/// the provider timeout is cut to what is left of it when the request goes out, so a call running at the
+/// wall ends within about a tick.
 pub(crate) fn complete_for(
     ctx: &ExecCtx,
     principal: &Principal,
@@ -234,7 +235,7 @@ pub(crate) fn complete_for(
     account: &CostAccount,
     verb: &str,
     req: CompletionRequest,
-    time_left: Option<Duration>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<CompletionResponse, LlmError> {
     let cfg = match ctx.egress_config() {
         Some(cfg) => cfg.clone(),
@@ -249,7 +250,7 @@ pub(crate) fn complete_for(
     };
     let requested_model = req.model.clone();
     let mut out = DispatchOut::default();
-    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, time_left, &mut out);
+    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, deadline, &mut out);
     let DispatchOut { plane, provider, reserved } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
@@ -467,7 +468,7 @@ fn dispatch(
     account: &CostAccount,
     verb: &str,
     req: &CompletionRequest,
-    time_left: Option<Duration>,
+    deadline: Option<std::time::Instant>,
     out: &mut DispatchOut,
 ) -> Result<MediatedResponse, LlmError> {
     // D2.1 (ADR-0094, reused): a credentialed call on behalf of nobody is
@@ -559,7 +560,7 @@ fn dispatch(
             ),
         ));
     }
-    let prepared = Prepared {
+    let mut prepared = Prepared {
         connector: req.connector.clone(),
         destination: parsed.destination.clone(),
         // The module doc's seam note: host ceilings only, no per-connector
@@ -567,9 +568,7 @@ fn dispatch(
         limits: egress::EffectiveLimits {
             max_request_bytes: cfg.ceilings.max_request_bytes,
             max_response_bytes: cfg.ceilings.max_response_bytes,
-            timeout_ms: time_left.map_or(cfg.ceilings.max_wall_ms, |t| {
-                cfg.ceilings.max_wall_ms.min(u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1))
-            }),
+            timeout_ms: cfg.ceilings.max_wall_ms,
         },
         secret_refs: vec![parsed.secret_ref.clone()],
         // D2: a typed connector carries NO `splice` at all — the credential
@@ -774,6 +773,13 @@ fn dispatch(
             estimate_usd_micros,
             pricing: parsed.pricing.clone(),
         });
+        // Cut to the frame's time left as late as this layer can: the connector, budget and secret steps
+        // are behind us. `send` resolves the destination before ureq's clock starts, so a slow lookup is
+        // not covered.
+        if let Some(deadline) = deadline {
+            let left = u64::try_from(deadline.saturating_duration_since(std::time::Instant::now()).as_millis()).unwrap_or(u64::MAX);
+            prepared.limits.timeout_ms = prepared.limits.timeout_ms.min(left.max(1));
+        }
         egress::send(cfg, &prepared, &spliced)
     })();
     // D7.1's backstop, applied to EVERY plane the caller can see — mirrors
