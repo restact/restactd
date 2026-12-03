@@ -776,3 +776,112 @@ async fn a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing(
         assert_eq!(st.store.deployments().expect("deployments").len(), before, "[{}] deployed nothing", be.name);
     }
 }
+
+// ---- E. a scheme-qualified route or path is outside the grammar wherever it appears ------------------------
+
+const SCHEME_FORMS: [&str; 3] = ["https://x/y", "HTTPS://x/y", "hTtP://x/y"];
+
+/// A composition target that begins with a scheme runs nothing, with the verb name it is declared by
+/// (a `*:go` pattern) or without one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheme_qualified_compose_target_is_refused_and_runs_nothing() {
+    let Some(js) = runner() else { return };
+    for be in backends() {
+        let st = open(be.store.clone(), Some(&js));
+        let tok = token("alice");
+        let ns = ns();
+        let t = format!("{ns}t:go");
+        let r = deploy_js(&st, &tok, &t, "function", "", T_FN).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup T: {}", be.name, r.text);
+        let a = format!("{ns}a:run");
+        let r = deploy_js(&st, &tok, &a, "action", "*:go", &caller_src(&t)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup A: {}", be.name, r.text);
+        let r = send(&st, "POST", &format!("/v1/{a}"), &tok, "application/json", b"{}".to_vec()).await;
+        assert!(r.status.is_success() && r.text.contains("t-fn-ran"), "[{}] control: the pattern admits a real target: {} {}", be.name, r.status, r.text);
+        for form in SCHEME_FORMS {
+            for target in [format!("{form}:go"), form.to_string()] {
+                let b = format!("{ns}b:run");
+                let r = deploy_js(&st, &tok, &b, "action", "*:go", &caller_src(&target)).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{}] setup B: {}", be.name, r.text);
+                let r = send(&st, "POST", &format!("/v1/{b}"), &tok, "application/json", b"{}".to_vec()).await;
+                assert!(!r.status.is_success(), "[{}] compose({target}) was admitted: {} {}", be.name, r.status, r.text);
+                assert!(!r.text.contains("t-fn-ran"), "[{}] compose({target}) ran a verb: {}", be.name, r.text);
+            }
+        }
+    }
+}
+
+/// `get-at`, `set-at`, `shape-at` and `query` treat a path that begins with a scheme exactly as they
+/// treat `a//b`, the other path outside the grammar: a read finds nothing, a write is refused, a query
+/// prefix reads no row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
+    let Some(js) = runner() else { return };
+    let src = format!(
+        r#"function invoke(i){{
+            var out = {{}};
+            var forms = {};
+            forms.forEach(function(p){{
+                var t = function(f){{ try {{ return JSON.stringify(f()) || "none"; }} catch(e) {{ return "refused"; }} }};
+                out[p] = [t(function(){{ return obj.getAt(p, "k"); }}), t(function(){{ return obj.setAt(p, "k", "v"); }}), t(function(){{ return obj.shapeAt(p); }})];
+                var page = obj.query({{prefix: p + "/"}});
+                out[p + "/"] = [page.objects.length, page.cursor === null];
+            }});
+            return JSON.stringify(out);
+        }}"#,
+        serde_json::to_string(&[SCHEME_FORMS.as_slice(), &["a//b"]].concat()).expect("forms")
+    );
+    for be in backends() {
+        let st = open(be.store.clone(), Some(&js));
+        let tok = token("alice");
+        let probe = format!("{}p:probe", ns());
+        let r = deploy_js(&st, &tok, &probe, "action", "", &src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+        let r = send(&st, "POST", &format!("/v1/{probe}"), &tok, "application/json", b"{}".to_vec()).await;
+        assert!(r.status.is_success(), "[{}] {} {}", be.name, r.status, r.text);
+        let got: Value = serde_json::from_str(r.json.as_str().unwrap_or(&r.text)).unwrap_or_else(|_| panic!("[{}] probe answer: {}", be.name, r.text));
+        assert_eq!(got["a//b"][1], "refused", "[{}] control: a write outside the grammar is refused: {got}", be.name);
+        for form in SCHEME_FORMS {
+            assert_eq!(got[form], got["a//b"], "[{}] {form} differs from the out-of-grammar control: {got}", be.name);
+            assert_eq!(got[format!("{form}/")], json!([0, true]), "[{}] query prefix {form}/: {got}", be.name);
+        }
+    }
+}
+
+/// A `readers:` matcher whose path begins with a scheme is not a path: the policy write is 400.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheme_qualified_readers_matcher_is_400_invalid_input() {
+    for form in SCHEME_FORMS {
+        assert!(crate::policy::Subject::try_parse_verb(&format!("readers:{form}")).is_none(), "{form} parsed as a readers path");
+    }
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let route = format!("{}r:run", ns());
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=action")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+        for form in SCHEME_FORMS {
+            let body = json!({"execute": [format!("readers:{form}")]}).to_string().into_bytes();
+            let r = send(&st, "PUT", &format!("/v1/{route}/policy"), &tok, "application/json", body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] readers:{form}: {}", be.name, r.text);
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{}] readers:{form}: {}", be.name, r.text);
+        }
+    }
+}
+
+/// The `verb=` route of a deploy is judged as the other route sites are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        for form in SCHEME_FORMS {
+            for route in [format!("{form}:go"), form.to_string()] {
+                let before = st.store.deployments().expect("deployments").len();
+                let r = deploy(&st, &tok, &format!("verb={route}&kind=action")).await;
+                assert!(r.status.is_client_error(), "[{}] verb={route} answered {}: {}", be.name, r.status, r.text);
+                assert_eq!(st.store.deployments().expect("deployments").len(), before, "[{}] verb={route} deployed something", be.name);
+            }
+        }
+    }
+}
