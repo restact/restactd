@@ -73,18 +73,11 @@ Every release names what it implements, in a `## Compatibility baseline` section
 - The WIT package is the `package` line of `wit/world.wit`.
 - The WIT digest is the SHA-256 of this listing: one line `<sha256 of the file>  <file name>` for each `wit/*.wit` file, sorted by file name in the C locale, exactly as `sha256sum` prints it. It covers the files byte for byte, comments included, so two releases with the same digest ship the same package. Compute it by hand with `(cd wit && export LC_ALL=C && sha256sum *.wit) | sha256sum`.
 - The conformance version is the workspace version, the same as the tag. The runner is the `restact-conformance-vX.Y.Z-<target>.tar.gz` archive in the release, and its fixtures travel with it under `share/restact-conformance/fixtures/`. What the suite covers, and what it does not, is on the [Conformance suite](../reference/conformance.md#what-the-suite-covers) page.
-- The status line is `- WIT status: frozen.` for a final tag, and `- WIT status: not frozen; it may still change before the final release.` for a prerelease tag, until the freeze steps below change it.
+- The status line is `- WIT status: frozen.` for every tag, a release candidate included, because the package froze at the 0.1.0 tag (below).
 
-## Release candidates and the freeze
+## The WIT freeze
 
-A public release candidate does not freeze the WIT package. The package `rest-act:plugin@0.1.0` freezes at the first tag that has no `-rc` suffix, or earlier if a maintainer declares it. Until then a change to anything under `wit/` still needs a maintainer's approval, and a candidate's release notes say the package may still change. A verb compiled against a candidate has no promise of linking on the final release unless the two notes carry the same WIT digest.
-
-At that first final tag, and not at a candidate, do the freeze steps. The same steps run when a maintainer declares an earlier freeze.
-
-1. Fill in the adoption date and add the byte gate on `world.wit` and its `sdk/rust/wit/` copy, as the freeze list in the Consequences of the WIT freeze decision (`spec/decisions/0116-wit-freeze-scope.md`) describes.
-2. Switch the docs to the post-adoption wording.
-3. Change the prerelease `WIT_STATUS` in `scripts/release/notes.sh` to `frozen.`, and update its test in `scripts/release/notes-test.sh` in the same change. After the freeze, a later release candidate such as `v0.1.1-rc.1` would otherwise say the package is not frozen.
-4. Record the WIT digest from the freezing tag's notes next to the adoption date. For an earlier declared freeze, record the digest the recipe above gives at the declared commit.
+The package `rest-act:plugin@0.1.0` froze at the 0.1.0 tag, the first tag with no `-rc` suffix (ADR-0116, `spec/decisions/0116-wit-freeze-scope.md`, which records the adoption date and, on the line under it, the WIT digest from that tag's notes). `make check-wit-contract` fails on any byte change to the three `world.wit` copies, and every release's notes say the package is frozen. A new capability is an addition in the same package, behind its own feature token, with a maintainer's approval; a breaking change needs a new package version.
 
 ## Local dry runs
 
@@ -146,7 +139,7 @@ node examples/wasm-runner/calibration/assemble.mjs --fold-anchors examples/wasm-
 
 The fold refuses a release pair whose sha256s differ from `pair_sha256`, and a result with a peak or time that disagrees with the full run's needs the full re-run. A full re-run produces the raw runs in `examples/wasm-runner/calibration/runs/`, which git ignores; `assemble.mjs` regenerates `results.json` from them, and only from them. Take the sha256s from the release build (`make release-runners`, `dist/runners/wasm-runner/SHA256SUMS`): a local `make build-wasm-runner` embeds the checkout path, so its bytes differ. A Wasmtime bump from Dependabot never passes on its own: it may arrive split, and it never edits `examples/wasm-runner/wasm-runner.json`. Consolidate it by hand: the Wasmtime pins (`wasmtime`, plus `wasmtime-environ` and `wasmtime-wasi` where a manifest has them) in `host/Cargo.toml`, `examples/wasm-runner/Cargo.toml` and `examples/wasm-runner/harness/Cargo.toml`, the three `Cargo.lock` files and `wasm-runner.json`, which `scripts/release/wasm-runner-test.sh` checks agree. Our own `wasmparser` pins in the same three manifests move with wasmtime's copy, to the version the new Wasmtime uses, and are not bumped on their own.
 
-Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version. A candidate does not freeze the WIT package; see [Release candidates and the freeze](#release-candidates-and-the-freeze).
+Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version. Its notes carry the same WIT status and digest as a final tag; see [The WIT freeze](#the-wit-freeze).
 
 ## If `Cargo.lock` moved too far
 

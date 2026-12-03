@@ -55,7 +55,7 @@ Later additive growth: `set-at`/`shape`/`shape-at` ([ADR-0033](0033-object-capab
 
 ### Sub-decisions
 
-1. **Packaging: same package, and `0.1.0` is frozen** ([ADR-0116](0116-wit-freeze-scope.md) scopes the freeze: it starts at outside adoption; before then each change needs the maintainer's approval, and after it the package only grows and `world.wit` is not edited). `world.wit` (`rest-act:plugin@0.1.0`) is
+1. **Packaging: same package, and `0.1.0` is frozen** ([ADR-0116](0116-wit-freeze-scope.md) scopes the freeze: it starts at outside adoption; before then each change needs a maintainer's approval, and after it the package only grows and `world.wit` is not edited). `world.wit` (`rest-act:plugin@0.1.0`) is
    unchanged; `object` and the new worlds live in `wit/object.wit` **within the same package**. A
    sibling package (`rest-act:object@0.1.0`) validated under `wasm-tools`, but `cargo-component` 0.21
    would not resolve the local cross-package dependency for target-world merging. Bumping `plugin` to
@@ -151,7 +151,7 @@ object were absent, at HTTP and inside verbs. The wording: a non-reader gets wha
 object at that same path would get. The standard text is the draft's §Representations subsection
 "Refusing a caller who may not read" (`{#non-reader}`) in
 [stackumi/restact-specs#23](https://github.com/stackumi/restact-specs/pull/23), a standard change
-that merges only with the maintainer's approval. It amends this ADR's write-ACL denial answer
+that merges only with a maintainer's approval. It amends this ADR's write-ACL denial answer
 (`forbidden`, Decision above), the data-plane `DELETE` answer that rests on it, and the
 ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under a coupled binding mode.
 

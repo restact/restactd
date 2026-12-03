@@ -223,16 +223,15 @@ features and runs against any compliant server.
 
 ## Conventions & constraints
 
-- **WIT package (ADR-0116).** `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first
-  public release, or earlier if a maintainer declares it). Until then a change to anything under `wit/`,
-  comments included, is discouraged and needs a maintainer's approval; stop and escalate. A breaking change
-  (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
-  SDK and its vendored copy, `host/wit` (the packaged copy, kept identical to `wit/` by
+- **WIT package (ADR-0116).** `rest-act:plugin@0.1.0` is frozen. `wit/world.wit` is not edited, comments
+  and whitespace included (`make check-wit-contract` compares the bytes of the three `world.wit` copies,
+  in `wit/`, `host/wit/` and `sdk/rust/wit/`, against a lock; no other file is locked). An addition stays in
+  0.1.0 as a new function on an interface outside `world.wit`, a new interface, or a new file, behind its own
+  discovery feature token (e.g. `wit/object.wit`, ADR-0023), and lands as one change set across the
+  host bindings, SDK and its vendored copy, `host/wit` (the packaged copy, kept identical to `wit/` by
   `make check-host-wit`), both runners, the examples, conformance, docs and cheat-sheets, plus a
-  stackumi/restact PR; main never holds a half-migrated state. Additions stay additive (a new function,
-  interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
-  breaking change needs a new package version and `wit/world.wit` is not edited at all. The host
-  binds the superset world.
+  stackumi/restact PR for the registry rows; main never holds a half-migrated state. A breaking change needs a new package version, and a change to `wit/` of any kind
+  needs a maintainer's approval; stop and escalate. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
 - **Decisions** live in `spec/decisions/` (frontmatter + a generated index in its README, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you

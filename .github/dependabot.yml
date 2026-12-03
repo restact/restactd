@@ -74,7 +74,7 @@ updates:
   # `wit-bindgen`/`wit-bindgen-rt` are frozen at 0.44 (the WIT ABI + the
   # `pub_export_macro` fix, ADR-0036), and a bump is a conscious TCB change. Ignore
   # minor and major updates for those crates and the interpreters here (security updates still
-  # flow); patch bumps get normal, cooled-down PRs the maintainer reviews.
+  # flow); patch bumps get normal, cooled-down PRs a maintainer reviews.
   - package-ecosystem: "cargo"
     directories:
       - "/examples/js-runner"
