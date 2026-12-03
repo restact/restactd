@@ -7,8 +7,9 @@ summary: >-
 ---
 # ADR-0187 — A caller-set write scope for one invocation (feature `invocation-write-scope`)
 
-**Status.** Accepted 2026-11-29 by Nathan Byrd (maintainer), who also chose R1 to R6; see "Rulings". Not
-implemented: the draft text, registry row and code follow · **Feature token:**
+**Status.** Accepted 2026-11-29 by Nathan Byrd (maintainer), who also chose R1 to R6; see "Rulings". Amended
+2026-11-29 to match the normative text (stackumi/restact#227): D1, D2, D4a, D9 and R1. Implemented
+in restactd#1847 (see "Decided in the implementation"); the registry row flip is pending · **Feature token:**
 `invocation-write-scope` (new) · **Relates to:** ADR-0008, ADR-0033, ADR-0044, ADR-0084, ADR-0092, ADR-0109,
 ADR-0118, restactd#312, restactd#390. No `wit/` change.
 
@@ -55,14 +56,20 @@ fresh principal, so the delegation record rides on the frame instead.
 ## Decisions
 
 - **D1. The field.** A request may carry the header `Restact-Write-Scope`: a list of object paths, each a prefix
-  matched by segment boundary as ADR-0092 D4 matches (`ws/1` admits `ws/1` and `ws/1/a`, not `ws/10`). A
-  present header with no member admits no write. A value that does not parse, names a path that is not
-  client-addressable, or holds more members than a host bound is refused `400` `invalid-input` before anything
-  runs: a scope is never partly applied. The wire syntax is a Structured Fields list of strings (R1).
+  matched by segment boundary as ADR-0092 D4 matches (`ws/1` admits `ws/1` and `ws/1/a`, not `ws/10`). The
+  wire syntax is a Structured Fields List (RFC 9651) of one to 16 Strings with no parameters (R1). The single
+  Token `none`, with no parameters, admits no write: RFC 9651 sends an empty List by omitting the field, so an
+  empty list could not be told from no scope. The limit of 16 is fixed by the protocol, not chosen by a host,
+  and discovery carries no member for it. A value that does not parse, an empty value, a member that is not a
+  client-addressable path, or more than 16 members is refused `400` `invalid-input` before anything runs: a
+  scope is never partly applied.
 - **D2. Where it is read.** On every request that can run a verb with the caller's authority: a verb invocation,
-  a data-plane request (it may dispatch an accessor verb, and its own write is bounded the same way), and a
-  `tools/call` at `/mcp`. On any other route the header is refused `400` rather than ignored, so a client never
-  believes a request was scoped when the route has no rule for it.
+  and a request on an object's data (it may dispatch an accessor verb, and its own write is bounded the same
+  way). On any other route, a verb-property route included, the header is refused `400` rather than ignored, so a
+  client never believes a request was scoped when the route has no rule for it. An advertised extension may name
+  further requests of its own that read the field, and the rule then applies to them unchanged. The MCP facet
+  does so for a `tools/call` of `invoke_verb` (R6), and refuses the field on a call of any other tool with a tool
+  error carrying a `400` `invalid-input` problem.
 - **D3. What it bounds.** Every write made with the scoping caller's authority, whichever frame makes it:
   `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `set-bytes`, `set-bytes-at`, `set-subject` and
   `set-subject-at`; the creation of an object; a `set` of a `shared`-scoped property, whose target is the
@@ -74,9 +81,9 @@ fresh principal, so the delegation record rides on the frame instead.
   caller's own elevated verb with a path of its choosing and write outside the scope, the escape ADR-0092 D4
   names. A frame that runs with a different owner's authority is not the caller's write and is not bound by this
   rule. A scoped tree may not enter such a frame at all: the switch is refused (R2).
-- **D4a. Connectors.** In a scoped tree a typed connector call (`llm.complete`) is refused `forbidden` unless the
-  connector's stored `$owner` is the scoping caller (R4). The check reads only the connector record the call
-  already reads.
+- **D4a. Connectors.** In a scoped tree a typed connector call (`llm.complete`, and a `webhook` call) is refused
+  `forbidden` unless the connector's stored `$owner` is the scoping caller (R4), before anything is sent. The
+  check reads only the connector record the call already reads.
 - **D5. Deny-only.** The scope turns an allow into a deny and never the reverse. Every existing check still runs.
   Under a delegated token the scope and the grant's bounds both apply.
 - **D6. Where it is decided.** At the step that depends on nothing stored, beside the reserved-path refusal in
@@ -89,9 +96,12 @@ fresh principal, so the delegation record rides on the frame instead.
   operation keeps the scope it started with.
 - **D8. The refusal.** The guest sees `forbidden`, with one fixed message that names no stored value. No new WIT
   error case. The edge answers `forbidden`, with no distinct `restact_code` (R3).
-- **D9. The server says it applied the scope.** A response to a scoped request carries `Restact-Write-Scope`
-  with the scope as applied. A server without the token ignores the request header, so a client MUST gate on
-  `invocation-write-scope` in discovery and SHOULD treat a response without the header as unscoped.
+- **D9. The server says it applied the scope.** Every response to a scoped request other than the `400` of D1
+  and D2 carries `Restact-Write-Scope` with the scope as applied, and no other response carries it. A server
+  without the token ignores the request header, so a client MUST gate on `invocation-write-scope` in discovery
+  and SHOULD treat a response without the header as unscoped. A response that carries the field and may be
+  stored by a cache lists `Restact-Write-Scope` in `Vary`. A result replayed for an `Idempotency-Key` carries
+  the scope the original request ran under.
 - **D10. Functions.** A function cannot write. The header is accepted and echoed and changes nothing.
 - **D11. Hooks.** A lifecycle hook fired by a write inside the scope runs under its registrant's authority, not the
   caller's, and is not bound. This is stated, not solved (Residual risk).
@@ -103,7 +113,8 @@ fresh principal, so the delegation record rides on the frame instead.
 
 - **R1. Syntax.** A Structured Fields list of strings (RFC 9651) is the candidate. The alternative is a
   comma-separated list of percent-encoded paths, as a URL carries them. Also the bound on members (candidate: 16).
-  **Chosen 2026-11-29 (Nathan Byrd):** the Structured Fields list, at most 16 members.
+  **Chosen 2026-11-29 (Nathan Byrd):** the Structured Fields list, at most 16 members. The normative text
+  (stackumi/restact#227) adds the token `none` for "no writes" and makes 16 a fixed limit (D1).
 - **R2. Frames under another owner's authority.** A scoped tree that enters a `runs_as=owner` verb owned by
   someone other than the caller hands that owner's code the caller's input, and that code writes wherever its
   owner may. That is how readable data would leave: the caller's reads are unscoped (D12). Two options.
@@ -130,6 +141,40 @@ fresh principal, so the delegation record rides on the frame instead.
 - **R6. The MCP facet.** The facet's tool schemas are fixed, so the scope cannot be a tool argument. A header on
   the `POST` to `/mcp` is set by the harness, not by the model, which is the property wanted. The MCP draft
   needs one sentence saying the facet honours it. **Chosen 2026-11-29 (Nathan Byrd):** the facet honours the header.
+
+## Decided in the implementation
+
+Recorded 2026-11-30 from restactd#1847. Each item settles a point D1 to D12 and R1 to R6 left open or read two ways.
+
+- **No off switch.** There is no `RESTACT_WRITE_SCOPE` variable: the token is advertised whenever the host runs, so a
+  client that sees it can rely on it.
+- **R2 applies to functions.** The core text says a function writes nothing, so the field changes nothing for one, and
+  also that a scoped tree must not enter a frame that runs with another principal's authority. The second wins: a scoped
+  call of another owner's `runs_as=owner` function is `403 forbidden`. Relaxing it later is additive.
+- **`/mcp` messages.** The literal reading holds: any message other than a `tools/call` that carries the field (an
+  `initialize`, a notification, a list, a ping, a batch, a `GET` or `DELETE`) is HTTP `400 invalid-input`, and so is a
+  `tools/call` with no `id`. A `tools/call` of an unknown tool, or of any tool but `invoke_verb`, is a `400` tool error.
+- **Members.** A member is percent-decoded once and must then be concrete: no `:`, `*`, `{` or `}`, and no empty,
+  `.`, `..` or `@` segment. The parser is hand-written for the one SF subset the field uses (no new dependency).
+- **The request's own data-plane write** (`PUT`, `PATCH`, `DELETE`) is refused from the path alone, after
+  authentication and before accessor dispatch, so an accessor verb never runs for it.
+- **"Applied" begins at dispatch.** A response echoes the scope once the route that reads the field has started, so a
+  `504` built after dispatch echoes it; a `408`, or any refusal before dispatch (the Host guard, a malformed field,
+  the in-flight cap), carries no echo because nothing was applied.
+- **Order of refusals.** `set-bytes` and `set-bytes-at` answer `403` before `413` or `415`; `event.publish` checks the
+  scope before it validates the topic.
+- **Anonymous root.** A scoped anonymous request is bound: the frames under it, which have no subject, are bounded like
+  any other. It admits no owner for the `runs_as` switch or a connector call, since an anonymous caller owns nothing.
+- **Idempotency records.** A scoped result is stored in a wrapper (`ENVELOPE_SCOPED = 4`) that names its scope; a
+  replay answers with the original's scope, or none, whatever the replaying request sent. An older record reads as
+  unscoped. A node of an older version in a mixed PostgreSQL cluster does not know the wrapper and answers `500` to a
+  replay of a scoped record: safe, nothing re-runs.
+- **Worker wire.** The worker re-parses the scope's canonical text. Text it cannot parse is an `internal` `500` and the
+  verb never runs.
+- **Connectors.** Under `RESTACT_ISOLATION=process` `llm` is refused for every caller (ADR-0095 D7), and that refusal
+  comes before the scope gate, so the "owner may call" half is testable in process only. The webhook connector does not
+  exist in the host yet; a future one must call the same owner gate as `llm`. The per-tree `llm_calls` counter counts a
+  scope-refused attempt, since it caps attempts.
 
 ## Alternatives considered
 
@@ -159,7 +204,7 @@ fresh principal, so the delegation record rides on the frame instead.
 - HTTP: a request header, a response header, a new `403` cause and a new `400` cause.
 - `/mcp`: the same header (R6).
 - `restact` and the `restact mcp` bridge: an option to set it; the bridge's default is a separate decision.
-- Discovery: the token, and the member bound of R1 in `serviceConfig`.
+- Discovery: the token only. The member limit is fixed (D1), so `serviceConfig` has no member for it.
 
 ## Residual risk
 
