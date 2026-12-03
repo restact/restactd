@@ -5177,12 +5177,19 @@ fn compose_invoke_trampoline(
     } else {
         caller.data_mut().compose_invoke_inner(verb, input)
     };
-    // This frame's own refusal for starting past its wall ends the frame as a trap; a child's `timeout`
-    // is an ordinary value the guest sees, and the frame's own flag tells the two apart.
-    if caller.data().wall.refused() && matches!(&out, Err(e) if e.code == "timeout") {
+    trap_on_own_wall_refusal(&caller.data().wall, out).map(|o| (o,))
+}
+
+/// This frame's own refusal for starting past its wall ends the frame as a trap; a child's `timeout` is an
+/// ordinary value the guest sees, and the frame's own flag tells the two apart.
+fn trap_on_own_wall_refusal(
+    wall: &WallGuard,
+    out: std::result::Result<Vec<u8>, InvocationError>,
+) -> wasmtime::Result<std::result::Result<Vec<u8>, InvocationError>> {
+    if wall.refused() && matches!(&out, Err(e) if e.code == "timeout") {
         return Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Timeout)));
     }
-    Ok((out,))
+    Ok(out)
 }
 
 /// The verdict on a frame's result once its wall is known. Host calls can carry a frame past its wall
@@ -5258,7 +5265,8 @@ struct WallGuard {
     deadline: Option<std::time::Instant>,
     slack: std::time::Duration,
     /// Set when a host call was refused for starting past the deadline, so the frame ends as a timeout
-    /// even if the guest caught the refusal and returned its own error.
+    /// even if the guest caught the refusal and returned its own error. The compose trampoline reads it
+    /// to tell this frame's own refusal, which traps, from a child's `timeout`, which is a value.
     refused: std::sync::atomic::AtomicBool,
 }
 

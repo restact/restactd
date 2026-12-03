@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::*;
 use crate::store::{FsStore, MemStore, Store};
 use rest_act::plugin::event::Host as _;
+use rest_act::plugin::llm::Host as _;
 use rest_act::plugin::object::{Host as _, PropertyValue};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,11 @@ fn refused(r: wasmtime::Result<std::result::Result<(), InvocationError>>) -> boo
     !matches!(r, Ok(Ok(())))
 }
 
+/// True when the import trapped the guest with the wall's timeout, which a guest cannot catch.
+fn trapped<T>(r: &wasmtime::Result<std::result::Result<T, InvocationError>>) -> bool {
+    matches!(r, Err(e) if e.downcast_ref::<StoreFaultTrap>().is_some_and(|t| matches!(t.0, InvokeError::Timeout)))
+}
+
 fn refused_ref(r: &wasmtime::Result<std::result::Result<(), InvocationError>>) -> bool {
     !matches!(r, Ok(Ok(())))
 }
@@ -101,6 +107,7 @@ fn cell(
 
         past_wall(&mut st);
         let r = call(&mut st, "late");
+        assert!(trapped(&r), "{what} ({backend}): the refusal must be a trap, got {r:?}");
         assert!(refused(r), "{what} ({backend}): a call started after the wall succeeded");
         assert!(!landed(&store, "late"), "{what} ({backend}): a call started after the wall took effect");
     }
@@ -138,6 +145,7 @@ fn remove_at_after_the_wall_removes_nothing() {
 
         past_wall(&mut st);
         let r = st.remove_at("ws/target".into(), "b".into());
+        assert!(trapped(&r), "remove-at ({backend}): the refusal must be a trap, got {r:?}");
         assert!(refused(r), "remove-at ({backend}): a removal started after the wall succeeded");
         assert!(member(&store, "ws/target", "b").is_some(), "remove-at ({backend}): a removal started after the wall took effect");
     }
@@ -178,6 +186,7 @@ fn publish_after_the_wall_emits_no_event() {
 
     past_wall(&mut st);
     let r = st.publish("ws/topic".into(), "late".into(), String::new());
+    assert!(trapped(&r), "the refusal must be a trap, got {r:?}");
     assert!(refused(r), "a publish started after the wall succeeded");
     assert!(tap.try_recv().is_err(), "a publish started after the wall reached the bus");
 }
@@ -196,6 +205,48 @@ fn compose_after_the_wall_starts_no_child() {
     past_wall(&mut st);
     let e = st.compose_invoke_inner("ws/other:run".into(), Vec::new()).expect_err("a compose started after the wall succeeded");
     assert_eq!(e.code, "timeout");
+    // The trampoline turns this frame's own refusal into a trap.
+    let out = trap_on_own_wall_refusal(&st.wall, Err(e));
+    assert!(trapped(&out), "the compose refusal must be a trap, got {out:?}");
+}
+
+/// A child's own `timeout` reaches the parent as a value it can catch: only this frame's refusal traps.
+#[test]
+fn a_childs_own_timeout_stays_a_value_to_its_parent() {
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let mut st = bound_frame(&exec);
+    ahead_wall(&mut st);
+    let child_timeout = Err(ie("timeout", "sub-verb wall-clock deadline exceeded".into()));
+    let out = trap_on_own_wall_refusal(&st.wall, child_timeout);
+    assert!(matches!(&out, Ok(Err(e)) if e.code == "timeout"), "a child's timeout must stay a value, got {out:?}");
+    // The same value after this frame was itself refused is the refusal, and traps.
+    st.wall.refused.store(true, std::sync::atomic::Ordering::Release);
+    let out = trap_on_own_wall_refusal(&st.wall, Err(ie("timeout", "x".into())));
+    assert!(trapped(&out), "got {out:?}");
+}
+
+/// A model call started after the wall traps the guest and never reaches the provider layer.
+#[test]
+fn llm_complete_after_the_wall_traps() {
+    let req = || rest_act::plugin::llm::CompletionRequest {
+        connector: "conn".to_string(),
+        system: None,
+        messages: vec![rest_act::plugin::llm::Message { role: "user".to_string(), content: "hi".to_string() }],
+        model: None,
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let mut st = bound_frame(&exec);
+    st.effective.llm = true;
+    // Control: with the wall ahead the call is not refused for the wall (this host has no egress configured).
+    ahead_wall(&mut st);
+    let r = st.complete(req());
+    assert!(matches!(&r, Ok(Err(e)) if e.code != "timeout"), "the control call was refused by the wall: {r:?}");
+    assert!(!st.wall.refused());
+    past_wall(&mut st);
+    let r = st.complete(req());
+    assert!(trapped(&r), "the refusal must be a trap, got {r:?}");
 }
 
 /// The bound object's bytes are written through to the blob store at the call, so a bound `set-bytes`
@@ -210,6 +261,7 @@ fn bound_set_bytes_after_the_wall_stores_no_blob() {
     assert!(!st.wall.refused());
     past_wall(&mut st);
     let r = st.set_bytes("application/octet-stream".into(), b"payload".to_vec());
+    assert!(trapped(&r), "the refusal must be a trap, got {r:?}");
     assert!(refused(r), "a bound set-bytes started after the wall succeeded");
     assert!(st.wall.refused(), "the refusal must be remembered so a caught error still ends the frame as a timeout");
 }
