@@ -3054,6 +3054,78 @@ assert v["redirects"] == "same-origin", v'; then ok "[$L] discovery reports the 
   err_has "[$L] ...listing the declared name" x-event-type
 }
 
+# ---- 4d. grant contexts against restactd, both backends -----------------------------------------------
+# A grant context is a read-only (or --write) delegation held by a client actor: `grant create` makes and
+# redeems the grant with the user's own token, and every later command exchanges the stored secret for a
+# short-lived token under a file lock.
+sec_of() { sed -n 's/^secret = "\(.*\)"/\1/p' "$CFGDIR/grants/$1.toml" 2>/dev/null; }
+gid_of() { sed -n 's/^grant_id = "\(.*\)"/\1/p' "$CFGDIR/grants/$1.toml" 2>/dev/null; }
+grant_real() {
+  local L="$1" tok base="http://127.0.0.1:$P" sec gid i rc pids=() n bad_runs=0 prov
+  tok="$(mint alice)"
+  say "[$L] grant contexts: create, a read-only grant refuses a write, --write, parallel runs, rm"
+  start_host "${@:2}" || return
+  printf '{"n":1}' > "$T7/gdata.json"
+  cli --context real put gdemo "$T7/gdata.json"
+  rc_is "[$L] grant: the user writes the object" 0
+  cli --context real grant create agent --label cli-test
+  rc_is "[$L] grant create (read-only by default)" 0
+  err_has "[$L] grant create: the storage warning is on stderr" "may be able to read"
+  sec="$(sec_of agent)"; gid="$(gid_of agent)"
+  [ -n "$sec" ] && [ -n "$gid" ] && ok "[$L] the secret and grant id are in grants/agent.toml" || bad "[$L] grants/agent.toml lacks the secret or the grant id"
+  case "$ALL" in *"$sec"*) bad "[$L] grant create printed the secret" ;; *) ok "[$L] grant create prints no secret" ;; esac
+  mode_is "[$L] the grant file" "$CFGDIR/grants/agent.toml" 600
+  mode_is "[$L] the grants directory" "$CFGDIR/grants" 700
+  file_hasnt "[$L] config.toml holds no secret" "$CFG" "$sec"
+  file_has "[$L] config.toml has the ordinary context" "$CFG" "[contexts.agent]"
+
+  cli --context agent get gdemo
+  rc_is "[$L] a read under the grant works" 0
+  cli --context agent put gdemo "$T7/gdata.json"
+  rc_is "[$L] a write under a read-only grant is refused" 4
+  [ "$(sec_of agent)" != "$sec" ] && ok "[$L] the secret rotated on use" || bad "[$L] the secret did not rotate"
+  cli --context agent context show agent
+  case "$OUT" in *"$gid"*) ok "[$L] context show names the grant" ;; *) bad "[$L] context show lacks the grant id: $OUT" ;; esac
+  case "$ALL" in *"$(sec_of agent)"*) bad "[$L] context show printed the secret" ;; *) ok "[$L] context show prints no secret" ;; esac
+
+  cli --context real grant create agentw --write
+  rc_is "[$L] grant create --write" 0
+  cli --context agentw put gdemo "$T7/gdata.json"
+  rc_is "[$L] a write under a --write grant works" 0
+  prov="$(curl_auth "$tok" "$base/v1/gdemo?meta=provenance")"
+  case "$prov" in *client:*) ok "[$L] provenance shows the client actor" ;; *) bad "[$L] provenance lacks client: $prov" ;; esac
+
+  for i in $(seq 1 20); do
+    env -i PATH="$PATH" HOME="$HOMED" RESTACT_CONFIG="$CFG" "$CLI" --context agent get gdemo >/dev/null 2>"$TMP/par.$i" &
+    pids+=($!)
+  done
+  for i in "${!pids[@]}"; do wait "${pids[$i]}" || { bad_runs=$((bad_runs+1)); head -c 200 "$TMP/par.$((i+1))" >&2; }; done
+  eq "[$L] 20 parallel runs on one grant context all succeed" 0 "$bad_runs"
+  cli --context agent get gdemo
+  rc_is "[$L] the grant is still live after the parallel runs" 0
+  cli --context real grant ls
+  out_has "[$L] grant ls lists the grant" "$gid"
+
+  sec="$(sec_of agent)"
+  cli --context real grant rm agent --yes
+  rc_is "[$L] grant rm" 0
+  [ ! -e "$CFGDIR/grants/agent.toml" ] && ok "[$L] grant rm drops the local secret" || bad "[$L] grants/agent.toml survived grant rm"
+  cli --context agent get gdemo
+  rc_is "[$L] after grant rm the next call fails locally" 2
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/v1/tokens/exchange" \
+    --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" --data-urlencode "subject_token=$gid" \
+    --data-urlencode "subject_token_type=urn:restact:params:oauth:token-type:grant" --data-urlencode "actor_token=$sec" \
+    --data-urlencode "actor_token_type=urn:restact:params:oauth:token-type:grant-secret")"
+  eq "[$L] the host revoked the grant (the old secret no longer exchanges)" 401 "$code"
+
+  say "[$L] grant create on a host with delegation off is exit 3"
+  start_host RESTACT_DELEGATION=off "${@:2}" || return
+  cli --context real grant create agentoff
+  rc_is "[$L] grant create with delegation off" 3
+  [ ! -e "$CFGDIR/grants/agentoff.toml" ] && ok "[$L] nothing was stored" || bad "[$L] a grant file exists for the refused create"
+}
+
 host_section() { # host_section LABEL [extra env...]
   local label="$1"; shift
   say "restactd [$label]: HS256 auth on, strict binding"
@@ -3098,6 +3170,7 @@ assert json.loads(sys.stdin.read()) == json.loads(os.environ["DOC"])'; then ok "
   t7_real "$label"
   t8_real "$label" "$@"
   t27_real "$label" "$@"
+  grant_real "$label" "$@"
 }
 
 host_section in-process
