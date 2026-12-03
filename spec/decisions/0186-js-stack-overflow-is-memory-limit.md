@@ -97,7 +97,8 @@ resuming the script.
   exceptions with the measured figures, the precedent of `ab_resize`. For the unpatched engine the script appends a
   stub for `JS_HasStackOverflowed` that returns false. Christopher Byrd approved three limit changes on 2026-11-24, recorded in ADR-0182's Approval section:
   `map_has_short_keys/2047` and `/2049` from 3.4 to 4.1, `ab_resize/2047` and `/2049` from 2.2 to 2.4, and
-  `ta_copywithin/2047` and `/2049`, new at 2.3.
+  `ta_copywithin/2047` and `/2049`, new at 2.3. The differential has since judged each row on the median over eight heap offsets
+  (ADR-0182): `ab_resize` and `ta_copywithin` are within the default budget under it and carry no limit, and `map_has_short_keys` has 2.4.
 
 ## Alternatives considered
 
