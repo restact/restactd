@@ -65,6 +65,10 @@ neither document answers.
 > `cargo install --locked --git https://github.com/stackumi/restactd restact`.
 > The plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
 
+> For an agent, prefer a grant context over a stored full token: `restact grant create AGENT`
+> (read-only unless `--write`), then `--context AGENT` (see `restact-auth-tokens`).
+> The `restact grant` commands need a `restact` release that includes them; the release pinned in `mcp/restact-pins.env` does not yet.
+
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
 > then target it with `--context NAME`, not `--url` or `RESTACT_URL`.

@@ -84,7 +84,7 @@ To run the bridge as that agent, start it on the same context:
 restact --context agent mcp
 ```
 
-The grant is read-only unless you pass `--write`. `restact` exchanges the grant for a short-lived token on its own, so you never copy a token by hand. The bridge exchanges for its own token and refreshes it. After the grant ends, each tool call is an error that names `restact grant create agent`. End a grant with `restact grant rm agent`. A grant narrows the agent only if the agent cannot read your own token, so keep `~/.config/restact` out of reach of its shell. See [Grants](../cli.md#grants) and [Tokens](../cli.md#tokens).
+The grant is read-only unless you pass `--write`. `restact` exchanges the grant for a short-lived token on its own, so you never copy a token by hand. The bridge exchanges for its own token and refreshes it. After the grant ends, each tool call is an error that names `restact grant create agent`. End a grant with `restact grant rm agent`. A grant narrows the agent only if the agent cannot read your own token, so keep `~/.config/restact` out of reach of its shell ([how](#keep-your-own-token-away-from-the-agent)). See [Grants](../cli.md#grants) and [Tokens](../cli.md#tokens).
 
 ## 2. Use the restact mcp bridge
 
@@ -173,6 +173,26 @@ For Codex CLI and Cursor, which both read `.agents/skills/`, copy the skills fro
 `--check` reports which installed skills are out of date, and `--uninstall` removes them.
 
 On Claude Code, `restact-client` starts the bridge through a script that locates a `restact` binary, so it picks up the same `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_BEARER` variables from the environment Claude Code is launched in. To run it as a grant, launch Claude Code with `RESTACT_CONTEXT` set to the grant context and leave `RESTACT_MCP_BEARER` unset. The first start can take several minutes if the bridge has to be built from source. If the connection times out, raise `MCP_TIMEOUT` and reconnect. The binary is cached for later sessions.
+
+## Keep your own token away from the agent
+
+A grant narrows an agent only if the agent cannot use your own credential instead. Your context tokens are in `~/.config/restact/credentials.toml`, which the agent's shell reads as you. On Linux the grant secret is a file in the same directory; on macOS it is in the login Keychain, but `credentials.toml` is still there. To keep the grant read-only, deny the agent's shell read access to `~/.config/restact` while the MCP bridge, which holds the grant, can still read it. Piping your token in with `--token-stdin` from a password manager, instead of storing it, removes the file's contents too.
+
+This works only where the harness runs the shell tool in a sandbox and starts MCP servers as ordinary processes. With the shell confined, the agent's own `restact --context agent` commands cannot read the grant either, so it works through the bridge's tools. Settings below are from each vendor's documentation at the time of writing; check them against your version, and test by running `cat ~/.config/restact/credentials.toml` from the agent's shell, which should fail.
+
+| Harness | Deny the shell read access | MCP servers |
+|---|---|---|
+| Claude Code | Turn the sandbox on and list the directory in `sandbox.filesystem.denyRead`: `{"sandbox": {"enabled": true, "filesystem": {"denyRead": ["~/.config/restact"]}}}`. `sandbox.credentials.files` with `"mode": "deny"` applies the same restriction. The entry covers Bash only; add a `Read` deny rule in the permission settings for the file tools. | Local MCP servers run outside the sandbox, with your full access, so the bridge can read the grant. |
+| Codex | Define a permission profile that denies the path and select it with `default_permissions`: `[permissions.restact-locked]` with `extends = ":workspace"`, and `"~/.config/restact" = "deny"` under `[permissions.restact-locked.filesystem]`. A deny applies to sandboxed commands. | The documentation says MCP servers use their own process or transport, controlled by `mcp_servers`, and does not say they run inside the sandbox. Check that the bridge can still read the grant. |
+| Cursor | The documentation lists no setting that denies one directory. The sandbox's `readBoundary` set to `"workspace"` limits what sandboxed commands read, and it does not say whether that covers this directory. `.cursorignore` blocks agent access to files, but the documentation does not say it applies to terminal commands. | The documentation does not say where MCP servers start. It lists a per-server "No sandbox" mode for local command servers, which suggests they are sandboxed by default, so the bridge may be unable to read the grant. Test both. |
+
+Where a harness gives no way to deny one directory, or confines the MCP server along with the shell, run the agent as a separate operating-system user or in a container with its own home directory, and create the grant there.
+
+Sources:
+
+- Claude Code: [Sandboxing](https://code.claude.com/docs/en/sandboxing) and [Settings](https://code.claude.com/docs/en/settings).
+- Codex: [Permissions](https://learn.chatgpt.com/docs/permissions) and [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
+- Cursor: [Sandbox](https://docs.grok.com/build/agents-window/reference/sandbox), [MCP](https://docs.grok.com/build/agents-window/mcp) and [Security](https://docs.grok.com/build/agents-window/agent/security), where cursor.com/docs redirects.
 
 ## Models in verbs
 

@@ -45,12 +45,16 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
   `PUT`/`PATCH`/`DELETE`) is `401` for anonymous callers.
 - Pass tokens as `Authorization: Bearer <jwt>`. The `restact` CLI reads the token from
   the `RESTACT_TOKEN` env var (never from an argument).
-- To give an agent less authority than the user, run `restact grant create AGENT` (read-only unless
-  `--write`) and run the agent's `restact` commands with `--context AGENT`. `restact` exchanges the
+- The recommended setup for an agent is a grant, which gives it less authority than the user. Run
+  `restact grant create AGENT` (read-only unless `--write`) and run the agent's `restact` commands with `--context AGENT`. `restact` exchanges the
   grant for a 15-minute token itself. `RESTACT_TOKEN` set on a grant context is refused. `restact --context AGENT mcp`
   (or the bundled bridge with `RESTACT_CONTEXT=AGENT`) exchanges for itself, and refuses
   `RESTACT_MCP_BEARER` too. The grant
-  narrows the agent only if its shell cannot read the user's own token (`~/.config/restact`).
+  narrows the agent only if its shell cannot read the user's own token (`~/.config/restact`); the
+  harness settings that block that read are in
+  [Keep your own token away from the agent](https://github.com/stackumi/restactd/blob/main/docs/guides/ai-agents.md#keep-your-own-token-away-from-the-agent).
+
+> The `restact grant` commands need a `restact` release that includes them; the release pinned in `mcp/restact-pins.env` does not yet.
 
 ## Minting an HS256 token (dev / self-hosted servers)
 

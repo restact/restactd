@@ -69,7 +69,8 @@ and `exec`s it as `restact mcp`. No env is baked into
 from whatever environment Claude Code launches the server in. With those unset
 the bridge uses the selected `restact` context and its stored token, and with
 no context either, `http://127.0.0.1:8080` with no stored token (see the
-list in [`restact-client/README.md`](restact-client/README.md)).
+list in [`restact-client/README.md`](restact-client/README.md)). To run the bridge on a grant context,
+set `RESTACT_CONTEXT=AGENT` in that environment; `.mcp.json` stays context-free.
 
 The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-bootstrap.sh`:
 
