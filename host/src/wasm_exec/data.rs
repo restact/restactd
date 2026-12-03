@@ -1340,6 +1340,11 @@ impl ExecCtx {
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        // A verb's query prefix follows the listing grammar; any other prefix is an empty page, before the
+        // token is opened or any store read (the listing handler has already refused it with a 400).
+        if plane == TokenPlane::Query && crate::object_list::prefix_refusal(prefix).is_some() {
+            return Ok((Vec::new(), None));
+        }
         // One memo for the whole scan: rows under a shared prefix share an ancestor read while it is still
         // fresh for the record they judge (see `AncestorMemo`).
         let _memo = AncestorMemoScope::open();

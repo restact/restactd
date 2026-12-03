@@ -1308,12 +1308,13 @@ async fn vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set
             let n = format!("{} atomic={atomic}", b.name);
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let o = fx.p("q-obj");
+            let dir = fx.p("");
             fx.seed(&o, json!({"a":"1","b":"2"})).await;
-            let out = fx.run("bob", "run", &o, &format!("query {o}\nset c 3\nrm a\nquery {o}"));
+            let out = fx.run("bob", "run", &o, &format!("query {dir}\nset c 3\nrm a\nquery {dir}"));
             assert_eq!(out[0], format!("{o}=a,b"), "[{n}] control: the row before the writes: {out:?}");
             assert_eq!(out[3], format!("{o}=a,b"), "[{n}] a buffered set and a buffered removal are both invisible to query: {out:?}");
             assert_eq!(fx.members(&o).await, json!({"b":"2","c":"3"}), "[{n}] and both commit with the invocation");
-            let out = fx.run("bob", "run", &o, &format!("query {o}"));
+            let out = fx.run("bob", "run", &o, &format!("query {dir}"));
             assert_eq!(out[0], format!("{o}=b,c"), "[{n}] a later invocation's query sees the committed state: {out:?}");
         }
     }
@@ -1391,20 +1392,20 @@ async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_o
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, None).await;
-        let (o, probe) = (fx.p("last"), fx.p("zprobe"));
+        let (o, probe, dir) = (fx.p("last"), fx.p("zprobe"), fx.p(""));
         fx.seed(&o, json!({"only":"1"})).await;
         fx.seed(&probe, json!({"p":"1"})).await;
         let row = format!("{o}=only");
-        let listed = fx.run("bob", "run", &probe, &format!("query {o}"));
+        let listed = fx.run("bob", "run", &probe, &format!("query {dir}"));
         assert!(listed[0].contains(&row), "[{n}] control: bob lists it while it has a member: {listed:?}");
         assert_eq!(fx.run("bob", "run", &o, "rm only"), ["ok"], "[{n}]");
         let g = fx.get(Some(&fx.alice), &o).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] the object still exists: {}", g.body);
         assert_eq!(fx.stored(&o).expect("stored")["$owner"], "alice", "[{n}] with its owner");
         assert_eq!(fx.prov(&o).await["updated"]["subject"], "bob", "[{n}] and its provenance");
-        let as_bob = fx.run("bob", "run", &probe, &format!("query {o}"));
-        assert!(as_bob.iter().all(|l| l.is_empty()), "[{n}] with no readable member, another caller does not list it: {as_bob:?}");
-        let as_alice = fx.run("alice", "run", &probe, &format!("query {o}"));
+        let as_bob = fx.run("bob", "run", &probe, &format!("query {dir}"));
+        assert!(!as_bob.iter().any(|l| l.contains(&o)), "[{n}] with no readable member, another caller does not list it: {as_bob:?}");
+        let as_alice = fx.run("alice", "run", &probe, &format!("query {dir}"));
         assert!(as_alice[0].starts_with(&format!("{o}=")), "[{n}] its owner still does: {as_alice:?}");
         fx.must_put(&fx.alice, &o, r#"{"only":"2"}"#).await;
         assert_eq!(fx.members(&o).await["only"], "2", "[{n}] and it can be set again");

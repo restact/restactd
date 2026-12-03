@@ -184,7 +184,10 @@ fn query_prefix_grammar_native_entry_returns_an_empty_page_and_reads_nothing() {
         for (what, prefix) in outside(&root) {
             assert_eq!(run(&prefix), "OK::false", "[{}] native {what}: an empty page, no cursor", b.name);
             assert_eq!(fault.query_calls(), q1, "[{}] native {what}: a store query ran", b.name);
-            assert_eq!(fault.get_attrs_log().len(), g1, "[{}] native {what}: a record was read", b.name);
+            // The invocation itself reads its bound object; any other record read is the query's.
+            let bound = format!("{root}/a");
+            let extra: Vec<String> = fault.get_attrs_log().into_iter().skip(g1).filter(|p| *p != bound).collect();
+            assert!(extra.is_empty(), "[{}] native {what}: records were read: {extra:?}", b.name);
         }
         // The empty prefix still lists.
         assert!(run("").starts_with("OK:") && run("").contains(&format!("{root}/a")), "[{}] the empty prefix keeps working", b.name);
