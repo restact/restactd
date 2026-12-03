@@ -3106,6 +3106,8 @@ impl HostState {
                 format!("verb '{}' is not granted the compose capability", self.verb),
             ));
         }
+        // The tree's deadline gates a child's start; this frame's own wall can pass first.
+        self.refuse_past_wall()?;
         let verb = crate::registry::join_verb_alias(&verb).into_owned();
         // Declared call graph (deny-by-default): an exact route, or a declared
         // `*:<verbName>` pattern admitting any object path (ADR-0043).
@@ -3359,6 +3361,24 @@ impl HostState {
         self.ctx.object_get_at_checked(&path, &name, &self.principal)
     }
 
+    /// A host call that starts after the frame's wall takes no effect: it is refused before it touches the
+    /// store, the event bus or a provider. A call already running at the wall may finish. Fuel and epoch
+    /// interruption only run while guest code does, so this is what closes the gap between the wall and the
+    /// guest's next epoch check.
+    fn refuse_past_wall(&self) -> std::result::Result<(), InvocationError> {
+        if !self.wall.expired() {
+            return Ok(());
+        }
+        self.wall.refused.store(true, Ordering::Release);
+        Err(ie("timeout", "the verb's wall-clock limit passed before this call started".into()))
+    }
+
+    /// [`Self::refuse_past_wall`] for the write imports whose wrapper turns a probe timeout into a trap, so
+    /// the guest cannot catch the refusal and go on.
+    fn refuse_write_past_wall(&self) -> std::result::Result<(), InvocationError> {
+        self.refuse_past_wall().inspect_err(|_| note_probe_timeout())
+    }
+
     fn set_at_value(
         &mut self,
         path: String,
@@ -3370,6 +3390,7 @@ impl HostState {
         // `set`, which repeats them, so this call is what covers the foreign write path.
         self.write_refusal()?;
         refuse_nul(Some(&path), &name, &[&value])?;
+        self.refuse_write_past_wall()?;
         // A `set-at` targeting the verb's OWN bound object routes to the buffered
         // `set` (uniform read-your-writes via `get` + success-gated merge), so the
         // same key never has divergent in-invocation views; only writes to a
@@ -3431,6 +3452,7 @@ impl HostState {
         if let Some(e) = &expected {
             refuse_nul(None, "", &[e])?;
         }
+        self.refuse_write_past_wall()?;
         // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
         // invocation executes at the `atomic-invocation` level — no compare, no
         // write. A CAS against committed state cannot join a buffered frame:
@@ -3504,6 +3526,8 @@ impl HostState {
             return Err(ie("forbidden", "object-data state unavailable".into()));
         }
         refuse_nul(path.as_deref(), "", &[])?;
+        // The bytes are written through to the blob store at the call, bound object or not.
+        self.refuse_write_past_wall()?;
         // A `set-bytes-at` of the verb's OWN bound object is `set-bytes`.
         let bound_path = self.data.as_ref().map(|d| d.object_path.clone());
         let bound = match (&path, &bound_path) {
@@ -4207,6 +4231,7 @@ impl rest_act::plugin::object::Host for HostState {
             ));
         }
         refuse_nul(Some(&path), &name, &[])?;
+        self.refuse_past_wall()?;
         // A `remove-at` of the verb's own bound object is `remove`.
         let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
         if is_bound {
@@ -4435,6 +4460,7 @@ impl rest_act::plugin::event::Host for HostState {
                 "this event name is reserved for the server".to_string(),
             ));
         }
+        self.refuse_past_wall()?;
         let publisher = crate::events::verb_publisher(&self.route_pattern);
         // The payload plus the stamp it will carry is already a floor on the stored size, so an
         // oversized payload is refused before it is parsed or copied.
@@ -4732,6 +4758,9 @@ impl HostState {
         if let Some(e) = llm_refusal(in_worker, self.effective.llm, self.kind, &self.verb) {
             return Err(e);
         }
+        // A call started after the wall never reaches the provider or the ledger, and does not count
+        // against the tree's call cap.
+        self.refuse_past_wall()?;
         // D3: the per-invocation-tree call cap. `llm_calls` is shared down the
         // WHOLE composition tree exactly like the fuel `pool` (cloned at every
         // `HostState` construction site — see `invoke_core`/
@@ -4764,6 +4793,7 @@ impl HostState {
             &self.call_stack.billing(&self.invoker),
             &self.verb,
             converted,
+            self.wall.remaining(),
         ) {
             Ok(resp) => Ok(rest_act::plugin::llm::Completion {
                 text: resp.text,
@@ -5179,7 +5209,9 @@ fn instantiate_and_call(
     })();
     // Host calls can carry a frame past its wall without reaching a guest epoch check, so a success
     // returned past this frame's armed deadline is a timeout; an error keeps its own code.
-    let r = if r.is_ok() && store.data().wall.expired() { Err(InvokeError::Timeout) } else { r };
+    // A guest that caught a past-the-wall refusal and returned its own error is a timeout too.
+    let wall = &store.data().wall;
+    let r = if wall.expired() && (r.is_ok() || (wall.refused() && matches!(r, Err(InvokeError::Guest { .. })))) { Err(InvokeError::Timeout) } else { r };
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
@@ -5202,6 +5234,9 @@ fn instantiate_and_call(
 struct WallGuard {
     deadline: Option<std::time::Instant>,
     slack: std::time::Duration,
+    /// Set when a host call was refused for starting past the deadline, so the frame ends as a timeout
+    /// even if the guest caught the refusal and returned its own error.
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl WallGuard {
@@ -5221,6 +5256,15 @@ impl WallGuard {
 
     fn expired(&self) -> bool {
         self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    }
+
+    /// Time left before the deadline (zero once past); `None` when the frame has no deadline.
+    fn remaining(&self) -> Option<std::time::Duration> {
+        self.deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    fn refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
     }
 }
 
@@ -7776,6 +7820,30 @@ mod llm_call_site_tests {
         assert_eq!(listener.connections(), 0, "a call started after the wall reached the provider");
         let (egress_calls, _, _) = exec.ctx().quotas().egress_usage("alice");
         assert_eq!(egress_calls, 0, "a call started after the wall debited the egress ledger");
+    }
+
+    /// A provider that never answers is cut to the frame's time left, not the egress ceiling, so the call
+    /// ends within about a tick of the wall.
+    #[test]
+    fn a_provider_that_hangs_is_cut_to_the_frames_time_left() {
+        let server = crate::tests::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+            let Some(mut sock) = incoming.next() else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        });
+        let exec = executor_with(server.addr.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.wall.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        state.complete_inner(false, one_message_req()).expect_err("a hung provider must not complete");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the call outlived the frame's time left by {:?}",
+            started.elapsed()
+        );
     }
 
     /// A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label

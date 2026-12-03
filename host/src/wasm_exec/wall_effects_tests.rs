@@ -181,3 +181,27 @@ fn publish_after_the_wall_emits_no_event() {
     assert!(r.is_err(), "a publish started after the wall succeeded");
     assert!(tap.try_recv().is_err(), "a publish started after the wall reached the bus");
 }
+
+/// A frame's own wall can pass while the tree's has not, so a compose starts no child then either.
+#[test]
+fn compose_after_the_wall_starts_no_child() {
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let mut st = bound_frame(&exec);
+    st.effective.compose = true;
+    past_wall(&mut st);
+    let e = st.compose_invoke_inner("ws/other:run".into(), Vec::new()).expect_err("a compose started after the wall succeeded");
+    assert_eq!(e.code, "timeout");
+}
+
+/// The bound object's bytes are written through to the blob store at the call, so a bound `set-bytes`
+/// is refused after the wall too, and the refusal is remembered so the frame ends as a timeout.
+#[test]
+fn bound_set_bytes_after_the_wall_stores_no_blob() {
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let mut st = bound_frame(&exec);
+    past_wall(&mut st);
+    assert!(!st.wall.refused());
+    let r = st.set_bytes("application/octet-stream".into(), b"payload".to_vec());
+    assert!(refused(r), "a bound set-bytes started after the wall succeeded");
+    assert!(st.wall.refused(), "the refusal must be remembered so a caught error still ends the frame as a timeout");
+}

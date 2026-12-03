@@ -221,11 +221,12 @@ pub(crate) fn complete(
     verb: &str,
     req: CompletionRequest,
 ) -> Result<CompletionResponse, LlmError> {
-    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req)
+    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req, None)
 }
 
 /// [`complete`] with the tree's cost account, which pays the call's egress tallies; the budget
-/// reservation stays with the billed principal.
+/// reservation stays with the billed principal. `time_left` is the calling frame's wall-clock time
+/// left, which cuts the provider timeout so a call running at the wall ends within about a tick.
 pub(crate) fn complete_for(
     ctx: &ExecCtx,
     principal: &Principal,
@@ -233,6 +234,7 @@ pub(crate) fn complete_for(
     account: &CostAccount,
     verb: &str,
     req: CompletionRequest,
+    time_left: Option<Duration>,
 ) -> Result<CompletionResponse, LlmError> {
     let cfg = match ctx.egress_config() {
         Some(cfg) => cfg.clone(),
@@ -247,7 +249,7 @@ pub(crate) fn complete_for(
     };
     let requested_model = req.model.clone();
     let mut out = DispatchOut::default();
-    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, &mut out);
+    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, time_left, &mut out);
     let DispatchOut { plane, provider, reserved } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
@@ -465,6 +467,7 @@ fn dispatch(
     account: &CostAccount,
     verb: &str,
     req: &CompletionRequest,
+    time_left: Option<Duration>,
     out: &mut DispatchOut,
 ) -> Result<MediatedResponse, LlmError> {
     // D2.1 (ADR-0094, reused): a credentialed call on behalf of nobody is
@@ -564,7 +567,9 @@ fn dispatch(
         limits: egress::EffectiveLimits {
             max_request_bytes: cfg.ceilings.max_request_bytes,
             max_response_bytes: cfg.ceilings.max_response_bytes,
-            timeout_ms: cfg.ceilings.max_wall_ms,
+            timeout_ms: time_left.map_or(cfg.ceilings.max_wall_ms, |t| {
+                cfg.ceilings.max_wall_ms.min(u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1))
+            }),
         },
         secret_refs: vec![parsed.secret_ref.clone()],
         // D2: a typed connector carries NO `splice` at all — the credential
@@ -3792,7 +3797,7 @@ mod tests {
         );
         let cfg = exec.ctx().egress_config().expect("egress configured").clone();
         let mut out = DispatchOut::default();
-        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), &mut out)
+        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), None, &mut out)
             .expect_err("the secret reference is never seeded, so D4's read gate refuses");
         // n-8: assert the error CODE, not merely that
         // dispatch failed — the same strengthening `i5_…` already applies,

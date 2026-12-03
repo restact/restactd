@@ -200,6 +200,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them. To see every child, page with `obj.query`.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
+  A write, `publish`, `compose` or `llm.complete` the verb starts after the limit is refused with `timeout` and takes no effect;
+  the request ends `504`.
 - `query` reads a page of objects under a path prefix. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
