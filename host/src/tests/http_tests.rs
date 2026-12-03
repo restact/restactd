@@ -23503,7 +23503,7 @@ async fn query_order_by_owner_does_not_leak_owner() {
 /// in `orderValue`. bob cannot read `secret` (declared `read:[sub:alice]`); raw order
 /// would be 2 (aaa), 1 (bbb), 3 (ccc) with the values exposed. Expected: no value in
 /// the body and the rows in path order (all absent -> tied), each reporting the
-/// order-value text(""). RED today. The control
+/// order-value text(""). The control
 /// asserts alice, who CAN read it, still gets the real ordering.
 #[tokio::test]
 async fn query_order_by_read_hidden_member_orders_as_absent() {

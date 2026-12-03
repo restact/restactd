@@ -560,6 +560,13 @@ impl PropAcl {
             other => other.matches_ctx(principal, "", None),
         })
     }
+    /// Whether the read ACL refuses `principal` on every object the property could sit on: no
+    /// matcher needs the row (`owner`, `prop:`, `readers:`) and none admits the caller. The
+    /// complement of both [`Self::statically_admits_read`] and a row-dependent answer.
+    pub fn statically_denies_read(&self, principal: &Principal) -> bool {
+        !self.read.iter().any(|s| matches!(s, Subject::Owner | Subject::Prop(_) | Subject::Readers(_)))
+            && !self.statically_admits_read(principal)
+    }
     /// Default: world-readable, owner-writable (mirrors the MOO verb default).
     pub fn default_acl() -> Self {
         Self { read: vec![Subject::Public], write: vec![Subject::Owner] }
@@ -622,6 +629,12 @@ impl PropertyDef {
     /// statically admits the caller. A column that fails this orders as absent.
     pub fn statically_admits_member_read(&self, principal: &Principal) -> bool {
         self.in_instance_representation() && self.acl.statically_admits_read(principal)
+    }
+    /// Whether no row could show this member to `principal`: `shared` scope, or a read ACL that
+    /// refuses the caller without consulting the row. Narrower than failing
+    /// [`Self::statically_admits_member_read`], which also holds for a row-dependent ACL.
+    pub fn statically_denies_member_read(&self, principal: &Principal) -> bool {
+        !self.in_instance_representation() || self.acl.statically_denies_read(principal)
     }
 }
 
@@ -859,6 +872,14 @@ mod tests {
         assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
         assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
         assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&anon()));
+        // A refusal that never needs the row; a row-dependent ACL is neither admitted nor denied here.
+        assert!(def(PropScope::Instance, Subject::Sub("alice".into())).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Instance, Subject::Never).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Shared, Subject::Public).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Shared, Subject::Owner).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Owner).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Prop("p".into())).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Public).statically_denies_member_read(&bob));
     }
 
     #[test]

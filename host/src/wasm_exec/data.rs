@@ -1359,19 +1359,23 @@ impl ExecCtx {
         // read ACL that STATICALLY admits this caller (`shared` state is never part of an
         // instance representation; a hidden, or row-dependent `owner`/`prop:` ACL needs the
         // row). Absent means the scan falls back to path order, and `orderValue` is the path, never the value.
+        // Where no declaration lets this caller read the column, `orderValue` is `text("")` on the rows
+        // the filter hid it from; every other row keeps the path.
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
+        // One registry read feeds both decisions, so a redeploy cannot split them.
+        let decls = order_by.map(|col| self.registry.declarations_named(col)).unwrap_or_default();
         // ADR-0087 D4: while a mount is configured, `value` never orders a page (a slot's
         // pre-mount value would rank its row).
-        let order_by = order_by.filter(|col| {
-            !(*col == "value" && self.secrets_mount_pattern.is_some())
-                && self
-                    .registry
-                    .declarations_named(col)
-                    .iter()
-                    .all(|d| d.statically_admits_member_read(principal))
+        let mount_value = order_by == Some("value") && self.secrets_mount_pattern.is_some();
+        // A row is judged by the declaration that covers its own path, so a denying declaration elsewhere
+        // hides nothing from an uncovered row: `text("")` is reported per row, where the filter hid the column.
+        let hidden_col = order_by.filter(|_| {
+            !mount_value && !decls.is_empty() && decls.iter().all(|d| d.statically_denies_member_read(principal))
         });
+        let order_by =
+            order_by.filter(|_| !mount_value && decls.iter().all(|d| d.statically_admits_member_read(principal)));
         // ADR-0071 A3/A5: the token is bound to the EFFECTIVE ordering and this caller. A token
         // not issued for exactly this query is refused before any store read.
         let identity = QueryIdentity {
@@ -1517,6 +1521,8 @@ impl ExecCtx {
                 if order_by.is_some_and(|col| row.attrs.contains_key(col) && !readable.contains_key(col)) {
                     return Err(PageTokenError::StoreUnavailable);
                 }
+                // Under path order the cursor carries no order value, so the reported one is free to be absent.
+                let order_value = if hidden_col.is_some_and(|col| !readable.contains_key(col)) { String::new() } else { order_value };
                 out.push(crate::store::QueryObject {
                     path: row.path.clone(),
                     readable,
@@ -8210,6 +8216,44 @@ mod tests {
                             want.iter().map(|p| (p.to_string(), String::new())).collect();
                         assert_eq!(walked, expect_walk, "{what}: the walk matches the page");
                     }
+                }
+            }
+        }
+    }
+
+    /// A denying declaration of the column on a path the rows do not sit under hides nothing from them:
+    /// the rows are readable, so none reports text(""); the page stays in path order and reports each path.
+    #[test]
+    fn a_denying_declaration_elsewhere_leaves_uncovered_readable_rows_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores: Vec<(&str, Arc<dyn VerbStore>)> = vec![
+            ("mem", Arc::new(MemStore::new())),
+            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
+        ];
+        for (backend, store) in stores {
+            let exec = order_rows_on(store);
+            exec.ctx.registry.insert(
+                "secretz",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Sub("alice".into()), Subject::Owner)),
+            );
+            let bob = bob();
+            for plane_is_query in [false, true] {
+                for descending in [false, true] {
+                    let what = format!("{backend} query={plane_is_query} desc={descending}");
+                    let (rows, _) = if plane_is_query {
+                        exec.ctx.verb_query("ord/", Some("m"), descending, None, 10, None, &bob, None)
+                    } else {
+                        exec.query_objects("ord/", Some("m"), descending, None, 10, None, &bob)
+                    }
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    let want: Vec<&str> =
+                        if descending { vec!["ord/3", "ord/2", "ord/1"] } else { vec!["ord/1", "ord/2", "ord/3"] };
+                    let got: Vec<(&str, &str)> =
+                        rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
+                    let expect: Vec<(&str, &str)> = want.iter().map(|p| (*p, *p)).collect();
+                    assert_eq!(got, expect, "{what}: readable rows keep the path order-value");
+                    assert!(rows.iter().all(|r| r.readable.contains_key("m")), "{what}: precondition, m is readable here");
                 }
             }
         }
