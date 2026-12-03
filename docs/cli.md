@@ -70,7 +70,7 @@ restact grant rm agent --yes
 
 - `--write` makes the grant allow changes; without it the grant is read-only. `--ttl` is a number of seconds or a number with `s`, `m`, `h` or `d`; the server clamps it to its own maximum.
 - `create` refuses an existing context name unless you pass `--force`, and refuses a name outside 1 to 64 of `A-Za-z0-9._-` (exit 2). It prints the grant id, the actor and, for a read-only grant, `read-only`. With `--json` it prints no secret.
-- `rm` revokes the grant on the server, then deletes the local secret and context. If the revoke fails it exits with the code that failure maps to (1 for a refusal or a server error, 4 for authentication, 5 for transport) and keeps the local state. Off a terminal it needs `--yes`.
+- `rm` revokes the grant on the server, then deletes the local secret and context. If the revoke fails it exits with the code that failure maps to (1 for a refusal or a server error, 3 for a `501`, 4 for authentication, 5 for transport, 2 for a local lock or file failure) and keeps the local state. Off a terminal it needs `--yes`.
 - `set` accepts a grant id as well as a context name. It also renews the grant's roles and scopes to yours as they are now.
 - `create` needs a host that advertises both `delegated-tokens` and `delegated-client-actors` (exit 3 otherwise). If anything fails after the host made the grant, `create` revokes it, and if that revoke fails too it prints the grant id and `restact grant rm ID` on stderr.
 - Every `grant` command uses your own credential, so on a grant context it exits 2 before sending anything.
@@ -208,7 +208,7 @@ restactd token mint --sub alice --ttl 1h | restact context add local --url http:
 | 0 | Success. |
 | 1 | The server refused or failed the request (4xx or 5xx not listed below), or a 3xx was not followed. A verb that answers with an error also exits 1. |
 | 2 | Usage or local configuration error: a bad flag, a bad config file, an unsafe credentials or grant file, a refused plaintext token, a missing `--yes`, a `grant` command, `RESTACT_TOKEN` on a grant context (`RESTACT_MCP_BEARER` too, for `restact mcp`), a stored token beside a grant file. |
-| 3 | The server does not support what you asked: a required feature is not advertised, a `501`, or a `404`/`405` where absence is not proof (deploy, verb properties), or a source language the server does not accept. |
+| 3 | The server does not support what you asked: a required feature is not advertised, a `501`, or a `404`/`405` where absence is not proof (deploy, verb properties), or a source language the server does not accept, or `grant create` on macOS, where the grant store is not available. |
 | 4 | Authentication or authorization: `401` or `403`, or a grant context whose grant has ended. |
 | 5 | Transport: connect, TLS, timeout, a response over `--max-bytes`, or an unreadable response. A request body over `--max-bytes` (`put`, `deploy --lib`, stdin) is a usage error, exit 2. |
 | 130 | Interrupted. |

@@ -205,7 +205,7 @@ impl fmt::Display for GrantError {
 
 impl std::error::Error for GrantError {}
 
-/// macOS keeps grant secrets in the Keychain, which this build does not have yet: the file store is
+/// macOS keeps grant secrets in the Keychain, which this build has no store for: the file store is
 /// refused there, so a synced dotfile never becomes a secret store.
 pub fn refuse_without_keychain(macos: bool) -> Result<(), GrantError> {
     if macos {
