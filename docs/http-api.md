@@ -776,8 +776,7 @@ deployed there". See [Composition](authoring-verbs.md#distinguishing-host-errors
 
 A caller can bound what one request writes with the request field `Restact-Write-Scope`. It only ever turns an allow
 into a deny: a write the caller could not make anyway stays refused, and it is checked together with any bound a delegated
-token carries. The design is in ADR-0187; discovery advertises the
-feature token `invocation-write-scope`.
+token carries. Discovery advertises the feature token `invocation-write-scope`.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Restact-Write-Scope: "ws/1", "ws/2/notes"' \
