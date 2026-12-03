@@ -3221,14 +3221,16 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // to JS. Gated on the finer `text/x-python` signal so they skip on a host with
     // only the JS runtime registered (where `source-languages` is still advertised).
     if has_py {
-        r.run("OPT/PY-COMPOSE-DENY", Optional("source-languages"), |c| {
-            let src = b"def invoke(i): return compose(\"noexist:verb\", i)";
-            let h = [("content-type", "text/x-python")];
-            let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
-            status(&dep, 201)?;
-            let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
-            status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
-        });
+        if gate(r, "OPT/PY-COMPOSE-DENY", "composition") {
+            r.run("OPT/PY-COMPOSE-DENY", Optional("source-languages"), |c| {
+                let src = b"def invoke(i): return compose(\"noexist:verb\", i)";
+                let h = [("content-type", "text/x-python")];
+                let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
+                status(&dep, 201)?;
+                let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
+                status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
+            });
+        }
         if gate(r, "OPT/PY-OBJECT-DENY", "object-data-access") {
             r.run("OPT/PY-OBJECT-DENY", Optional("source-languages"), |c| {
                 let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
