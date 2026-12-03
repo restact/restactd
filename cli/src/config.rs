@@ -146,10 +146,10 @@ pub fn owner_is_trusted(file_uid: u32, effective_uid: u32) -> bool {
 }
 
 /// A file opened and read once, with the permission bits of the handle it was read from.
-struct Opened {
-    text: String,
-    mode: u32,
-    owner_is_self: bool,
+pub(crate) struct Opened {
+    pub(crate) text: String,
+    pub(crate) mode: u32,
+    pub(crate) owner_is_self: bool,
 }
 
 /// What `config.toml`'s handle showed, for [`check_config_file`].
@@ -163,7 +163,7 @@ pub struct FileMeta {
 /// capped at 1 MiB. `Ok(None)` means the file does not exist. With `strict`, the last component
 /// may not be a symlink and the file must belong to the current user; without it the symlink is
 /// followed and the owner is only reported. The caller checks the mode.
-fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Option<Opened>> {
+pub(crate) fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Option<Opened>> {
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -308,7 +308,7 @@ pub fn load_credentials(path: &Path) -> Result<Credentials> {
 }
 
 /// Create `dir` (and parents) with mode 0700 when missing.
-fn ensure_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_dir(dir: &Path) -> Result<()> {
     if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
     }
@@ -325,7 +325,7 @@ fn ensure_dir(dir: &Path) -> Result<()> {
 
 /// Write `bytes` to `path` through a temp file in the same directory, so a reader never sees a
 /// half-written file and the final mode is set before any content lands.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_dir(dir)?;
@@ -345,7 +345,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        // The rename is durable only once the directory entry is.
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);

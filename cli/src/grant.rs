@@ -1,14 +1,18 @@
 //! Grant contexts: a delegated grant held by a client actor, exchanged for short-lived tokens.
 //!
-//! Interface stub. Every function is `todo!()` until the implementation lands; the contract is
-//! in the tests (`cli/tests/grant_*.rs`).
+//! A grant context keeps one rotating secret on disk. Every exchange retires the secret it
+//! presents, so the exchange runs under a per-context file lock, re-reads the secret inside it
+//! and saves the new one before the token is used (ADR-0192, ADR-0109 D8).
 
-#![allow(unused_variables, clippy::todo, clippy::missing_const_for_fn)]
-
+use crate::config;
+use crate::discovery::DiscoveryDoc;
+use crate::exit;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// `format` value written to a grant file.
 pub const GRANT_FORMAT: u32 = 1;
@@ -19,8 +23,14 @@ pub const REFRESH_MARGIN_SECS: u64 = 60;
 /// How long a refresh waits for the grant's lock.
 pub const LOCK_WAIT_SECS: u64 = 10;
 
+/// The most of a reply body that is read.
+const MAX_REPLY_BYTES: usize = 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_ACTORS_FEATURE: &str = "delegated-client-actors";
+const MAX_NAME_LEN: usize = 64;
+
 /// A value that must never be printed: the grant secret, an access token, the PKCE verifier.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
 
@@ -33,6 +43,20 @@ impl Secret {
     }
 }
 
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// URL-safe base64 without padding (RFC 4648 section 5).
+fn b64url(data: &[u8]) -> String {
+    crate::cmdargs::base64_encode(data)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
 /// A PKCE (RFC 7636) pair: a 43-character verifier and its S256 challenge.
 #[derive(Clone, Debug)]
 pub struct Pkce {
@@ -42,16 +66,22 @@ pub struct Pkce {
 
 impl Pkce {
     pub fn generate() -> anyhow::Result<Pkce> {
-        todo!()
+        let mut raw = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw)
+            .map_err(|_| anyhow::anyhow!("the system random source failed"))?;
+        Ok(Pkce::from_verifier(&b64url(&raw)))
     }
     pub fn from_verifier(verifier: &str) -> Pkce {
-        todo!()
+        Pkce {
+            verifier: Secret::new(verifier),
+            challenge: s256_challenge(verifier),
+        }
     }
 }
 
 /// `BASE64URL(SHA256(verifier))`, no padding.
 pub fn s256_challenge(verifier: &str) -> String {
-    todo!()
+    b64url(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,10 +113,17 @@ pub struct GrantRecord {
 
 impl GrantRecord {
     pub fn to_toml(&self) -> String {
-        todo!()
+        // Plain scalars and strings: serialization cannot fail.
+        toml::to_string(self).unwrap_or_default()
     }
     pub fn parse(text: &str) -> anyhow::Result<GrantRecord> {
-        todo!()
+        // Only the parser's message: its Display quotes the offending source line, which may be the secret.
+        let r: GrantRecord = toml::from_str(text)
+            .map_err(|e| anyhow::anyhow!("invalid grant record: {}", e.message()))?;
+        if r.format != GRANT_FORMAT {
+            anyhow::bail!("unsupported grant record format {}", r.format);
+        }
+        Ok(r)
     }
 }
 
@@ -95,25 +132,70 @@ pub enum GrantError {
     Ended { context: String },
     RateLimited { retry_after_secs: Option<u64> },
     Server { status: u16 },
+    /// The host's own error code, when it sent a short one; never its free text, which could echo a secret.
     Refused { status: u16, detail: String },
     Unsupported { feature: String },
     SubjectMismatch,
     Transport(String),
     Plaintext(String),
     Store(String),
-    LockTimeout,
+    LockTimeout { context: String },
     Usage(String),
 }
 
 impl GrantError {
     pub fn exit_code(&self) -> u8 {
-        todo!()
+        match self {
+            GrantError::Ended { .. } => exit::AUTH,
+            GrantError::RateLimited { .. }
+            | GrantError::Server { .. }
+            | GrantError::SubjectMismatch => exit::FAILED,
+            GrantError::Refused { status, .. } => exit::for_http_status(*status),
+            GrantError::Unsupported { .. } => exit::UNSUPPORTED,
+            GrantError::Transport(_) => exit::TRANSPORT,
+            GrantError::Plaintext(_)
+            | GrantError::Store(_)
+            | GrantError::LockTimeout { .. }
+            | GrantError::Usage(_) => exit::USAGE,
+        }
     }
 }
 
 impl fmt::Display for GrantError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        match self {
+            GrantError::Ended { context } => write!(
+                f,
+                "the grant for context {context} has ended; run `restact grant create {context}` again"
+            ),
+            GrantError::RateLimited { retry_after_secs: Some(s) } => {
+                write!(f, "the host is rate-limiting grant requests (HTTP 429); retry in {s} s")
+            }
+            GrantError::RateLimited { retry_after_secs: None } => {
+                write!(f, "the host is rate-limiting grant requests (HTTP 429)")
+            }
+            GrantError::Server { status } => write!(f, "the host failed the request (HTTP {status})"),
+            GrantError::Refused { status, detail } if detail.is_empty() => {
+                write!(f, "the host refused the request (HTTP {status})")
+            }
+            GrantError::Refused { status, detail } => {
+                write!(f, "the host refused the request (HTTP {status}): {detail}")
+            }
+            GrantError::Unsupported { feature } => {
+                write!(f, "the host does not advertise `{feature}`, so it cannot issue a grant to restact")
+            }
+            GrantError::SubjectMismatch => f.write_str(
+                "the exchange reply names a different subject than the grant; it was refused",
+            ),
+            GrantError::LockTimeout { context } => write!(
+                f,
+                "timed out waiting for the lock on the grant for context {context}; another restact process is refreshing it"
+            ),
+            GrantError::Transport(m)
+            | GrantError::Plaintext(m)
+            | GrantError::Store(m)
+            | GrantError::Usage(m) => f.write_str(m),
+        }
     }
 }
 
@@ -122,12 +204,19 @@ impl std::error::Error for GrantError {}
 /// An exclusive lock on `grants/AGENT.lock`, released on drop.
 pub struct Lock(std::fs::File);
 
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Where a context's grant record lives.
 pub trait SecretStore: Send + Sync {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError>;
     /// Durable: temp file, fsync, rename, fsync the directory.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError>;
     fn delete(&self, context: &str) -> Result<(), GrantError>;
+    /// Wait up to `wait` (zero tries once) for the context's exclusive lock.
     fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError>;
 }
 
@@ -137,35 +226,108 @@ pub struct FileStore {
     dir: PathBuf,
 }
 
+fn valid_name(name: &str) -> bool {
+    (1..=MAX_NAME_LEN).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn store_err(path: &Path, e: impl fmt::Display) -> GrantError {
+    GrantError::Store(format!("{}: {e}", path.display()))
+}
+
 impl FileStore {
     /// `config` is the path of `config.toml`; the store sits beside it.
     pub fn new(config: &Path) -> FileStore {
-        todo!()
+        FileStore {
+            dir: config.parent().unwrap_or_else(|| Path::new("")).join("grants"),
+        }
     }
     pub fn dir(&self) -> &Path {
-        todo!()
+        &self.dir
     }
     /// `<dir>/<context>.toml`; an invalid context name is `GrantError::Usage`.
     pub fn path(&self, context: &str) -> Result<PathBuf, GrantError> {
-        todo!()
+        self.named(context, "toml")
     }
     pub fn lock_path(&self, context: &str) -> Result<PathBuf, GrantError> {
-        todo!()
+        self.named(context, "lock")
+    }
+    fn named(&self, context: &str, ext: &str) -> Result<PathBuf, GrantError> {
+        if !valid_name(context) {
+            return Err(GrantError::Usage(format!(
+                "invalid context name for a grant: use 1 to {MAX_NAME_LEN} of letters, digits, `.`, `_` and `-`"
+            )));
+        }
+        // A name of only dots stays a plain file name: the extension is always appended.
+        Ok(self.dir.join(format!("{context}.{ext}")))
     }
 }
 
 impl SecretStore for FileStore {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
-        todo!()
+        let path = self.path(context)?;
+        let Some(o) = config::open_checked(&path, "grant file", true)
+            .map_err(|e| GrantError::Store(format!("{e:#}")))?
+        else {
+            return Ok(None);
+        };
+        if o.mode & 0o077 != 0 {
+            return Err(store_err(
+                &path,
+                format!(
+                    "the grant file has mode {:o}, which lets other users read the grant secret; fix it with `chmod 600` on that file",
+                    o.mode & 0o777
+                ),
+            ));
+        }
+        GrantRecord::parse(&o.text).map(Some).map_err(|e| store_err(&path, e))
     }
+
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
-        todo!()
+        let path = self.path(context)?;
+        config::write_atomic(&path, record.to_toml().as_bytes())
+            .map_err(|e| GrantError::Store(format!("{e:#}")))
     }
+
     fn delete(&self, context: &str) -> Result<(), GrantError> {
-        todo!()
+        for path in [self.path(context)?, self.lock_path(context)?] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(store_err(&path, e)),
+            }
+        }
+        Ok(())
     }
+
     fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError> {
-        todo!()
+        let path = self.lock_path(context)?;
+        config::ensure_dir(&self.dir).map_err(|e| GrantError::Store(format!("{e:#}")))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        let file = opts.open(&path).map_err(|e| store_err(&path, e))?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Lock(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(GrantError::LockTimeout { context: context.to_string() });
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(20)));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(store_err(&path, e)),
+            }
+        }
     }
 }
 
@@ -177,18 +339,38 @@ pub struct Token {
     pub expires_in: u64,
 }
 
+struct Cached {
+    value: Secret,
+    until: Instant,
+}
+
 /// The exchange for one context: holds the token in memory and refreshes it under the lock.
 pub struct GrantSession<S: SecretStore> {
     store: S,
     context: String,
     url: String,
     allow_plaintext: bool,
+    cache: Mutex<Option<Cached>>,
 }
 
 impl<S: SecretStore> fmt::Debug for GrantSession<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        f.debug_struct("GrantSession")
+            .field("context", &self.context)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
     }
+}
+
+fn trim_url(u: &str) -> &str {
+    u.trim_end_matches('/')
+}
+
+/// Parse the URL and refuse a plain-http non-loopback origin unless allowed, before anything is sent.
+fn check_url(url: &str, allow_plaintext: bool) -> Result<(), GrantError> {
+    config::parse_server_url(url).map_err(|e| GrantError::Usage(format!("{e:#}")))?;
+    config::check_plaintext(url, true, allow_plaintext, true)
+        .map_err(|e| GrantError::Plaintext(format!("{e:#}")))
 }
 
 impl<S: SecretStore> GrantSession<S> {
@@ -198,21 +380,154 @@ impl<S: SecretStore> GrantSession<S> {
             context: context.to_string(),
             url: url.to_string(),
             allow_plaintext,
+            cache: Mutex::new(None),
         }
     }
+
+    fn cached(&self) -> Option<Token> {
+        let guard = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let c = guard.as_ref()?;
+        let left = c.until.saturating_duration_since(Instant::now()).as_secs();
+        (left >= REFRESH_MARGIN_SECS).then(|| Token { value: c.value.clone(), expires_in: left })
+    }
+
+    fn set_cache(&self, c: Option<Cached>) {
+        *self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = c;
+    }
+
+    fn ended(&self) -> GrantError {
+        GrantError::Ended { context: self.context.clone() }
+    }
+
     /// The cached token, or a new one when none is held or under [`REFRESH_MARGIN_SECS`] remain.
     pub async fn token(&self) -> Result<Token, GrantError> {
-        todo!()
+        match self.cached() {
+            Some(t) => Ok(t),
+            None => self.refresh().await,
+        }
     }
+
+    /// The lock, polled without blocking the executor.
+    async fn acquire(&self) -> Result<Lock, GrantError> {
+        let deadline = Instant::now() + Duration::from_secs(LOCK_WAIT_SECS);
+        loop {
+            match self.store.lock(&self.context, Duration::ZERO) {
+                Err(GrantError::LockTimeout { .. }) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
     /// A new token whatever is cached: the answer to a 401 on an ordinary call.
     pub async fn refresh(&self) -> Result<Token, GrantError> {
-        todo!()
+        check_url(&self.url, self.allow_plaintext)?;
+        let _lock = self.acquire().await?;
+        // The secret is read inside the lock: another process may have rotated it since.
+        let mut rec = self.store.load(&self.context)?.ok_or_else(|| {
+            GrantError::Store(format!(
+                "no grant is stored for context {c}; run `restact grant create {c}`",
+                c = self.context
+            ))
+        })?;
+        if rec.ended {
+            self.set_cache(None);
+            return Err(self.ended());
+        }
+        // The secret goes only to the grant's own URL, and the token only to the context's.
+        if trim_url(&rec.url) != trim_url(&self.url) {
+            return Err(GrantError::Store(format!(
+                "the URL of context {c} differs from the one its grant was made for; run `restact grant create {c}` again",
+                c = self.context
+            )));
+        }
+        let secret = rec.secret.clone().ok_or_else(|| {
+            GrantError::Store(format!("the grant file for context {} holds no secret", self.context))
+        })?;
+
+        let client = http_client(&rec.url)?;
+        let url = format!("{}/v1/tokens/exchange", trim_url(&rec.url));
+        let body = form_body(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+            ("subject_token", &rec.grant_id),
+            ("subject_token_type", "urn:restact:params:oauth:token-type:grant"),
+            ("actor_token", secret.expose()),
+            ("actor_token_type", "urn:restact:params:oauth:token-type:grant-secret"),
+        ]);
+        // A lost reply is retried once with the same secret: if the first request never arrived the
+        // retry works, and if it did the host revokes the grant, which is then reported as ended.
+        let mut attempt = 0;
+        let answer = loop {
+            attempt += 1;
+            let sent = send(
+                &client,
+                reqwest::Method::POST,
+                &url,
+                None,
+                Some(("application/x-www-form-urlencoded", body.clone().into_bytes())),
+            )
+            .await;
+            match sent {
+                Ok(a) => break a,
+                Err(Fail::Lost(_)) if attempt < 2 => {}
+                Err(f) => return Err(f.into_error(&rec.url)),
+            }
+        };
+
+        if answer.status == 401 && error_code(&answer.body).as_deref() == Some("invalid_grant") {
+            rec.ended = true;
+            rec.secret = None;
+            self.set_cache(None);
+            // Best effort: the error below is what the caller needs either way.
+            let _ = self.store.save(&self.context, &rec);
+            return Err(self.ended());
+        }
+        if !(200..300).contains(&answer.status) {
+            return Err(answer_error(&answer));
+        }
+        let unreadable = || GrantError::Transport("the exchange reply was not understood".into());
+        let v: Value = serde_json::from_slice(&answer.body).map_err(|_| unreadable())?;
+        if v.get("subject").and_then(Value::as_str) != Some(rec.subject.as_str()) {
+            return Err(GrantError::SubjectMismatch);
+        }
+        let access = v.get("access_token").and_then(Value::as_str).ok_or_else(unreadable)?;
+        let rotated = v.get("grant_secret").and_then(Value::as_str).ok_or_else(unreadable)?;
+        let expires_in = v
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(TOKEN_CAP_SECS)
+            .min(TOKEN_CAP_SECS);
+
+        // The old secret is retired, so the new one is durable before the token is used.
+        rec.secret = Some(Secret::new(rotated));
+        if let Err(e) = self.store.save(&self.context, &rec) {
+            self.set_cache(None);
+            return Err(match e {
+                GrantError::Store(m) => GrantError::Store(format!(
+                    "{m}; the host rotated the grant secret and it was not saved, so the grant is probably lost: run `restact grant create {}` again",
+                    self.context
+                )),
+                other => other,
+            });
+        }
+        let value = Secret::new(access);
+        self.set_cache(Some(Cached {
+            value: value.clone(),
+            until: Instant::now() + Duration::from_secs(expires_in),
+        }));
+        Ok(Token { value, expires_in })
     }
 }
 
 /// `RESTACT_TOKEN` on a grant context is refused: it would replace the grant with full authority.
 pub fn refuse_env_token(context: &str, env_token: Option<&str>) -> Result<(), GrantError> {
-    todo!()
+    if env_token.is_some_and(|t| !t.is_empty()) {
+        return Err(GrantError::Usage(format!(
+            "RESTACT_TOKEN is set, but context {context} is a grant context and must act with its grant only; unset RESTACT_TOKEN"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -230,7 +545,110 @@ pub async fn create_and_redeem(
     opts: &CreateOpts,
     allow_plaintext: bool,
 ) -> Result<GrantRecord, GrantError> {
-    todo!()
+    check_url(url, allow_plaintext)?;
+    let base = trim_url(url);
+    let client = http_client(base)?;
+
+    let a = send(&client, reqwest::Method::GET, &format!("{base}/.well-known/restact"), None, None)
+        .await
+        .map_err(|f| f.into_error(base))?;
+    if !(200..300).contains(&a.status) {
+        return Err(answer_error(&a));
+    }
+    let doc: DiscoveryDoc = serde_json::from_slice(&a.body)
+        .map_err(|_| GrantError::Transport("the discovery document was not understood".into()))?;
+    if !doc.service.has_feature(CLIENT_ACTORS_FEATURE) {
+        return Err(GrantError::Unsupported { feature: CLIENT_ACTORS_FEATURE.into() });
+    }
+
+    let pkce = Pkce::generate().map_err(|e| GrantError::Store(e.to_string()))?;
+    let mut create = json!({
+        "client": {
+            "label": opts.label,
+            "code_challenge": pkce.challenge,
+            "code_challenge_method": "S256",
+        },
+        "read_only": !opts.write,
+    });
+    if let Some(ttl) = opts.ttl_secs {
+        create["ttl_seconds"] = json!(ttl);
+    }
+    let a = send(
+        &client,
+        reqwest::Method::POST,
+        &format!("{base}/v1/tokens/grants"),
+        Some(bearer),
+        Some(("application/json", create.to_string().into_bytes())),
+    )
+    .await
+    .map_err(|f| f.into_error(base))?;
+    if !(200..300).contains(&a.status) {
+        return Err(answer_error(&a));
+    }
+    let unreadable = || GrantError::Transport("the grant reply was not understood".into());
+    let g: Value = serde_json::from_slice(&a.body).map_err(|_| unreadable())?;
+    let text = |k: &str| g.get(k).and_then(Value::as_str).map(str::to_string);
+    let (Some(id), Some(subject), Some(code), Some(expires_at)) = (
+        text("id"),
+        text("subject"),
+        text("code"),
+        g.get("expires_at").and_then(Value::as_u64),
+    ) else {
+        return Err(unreadable());
+    };
+
+    match redeem(&client, base, &code, &pkce).await {
+        Ok((grant_id, actor, secret)) => Ok(GrantRecord {
+            format: GRANT_FORMAT,
+            url: base.to_string(),
+            grant_id,
+            actor,
+            subject,
+            read_only: g.get("read_only").and_then(Value::as_bool).unwrap_or(!opts.write),
+            expires_at,
+            label: Some(opts.label.clone()),
+            store: StoreKind::File,
+            ended: false,
+            secret: Some(secret),
+        }),
+        Err(e) => {
+            // The grant would otherwise live on with nobody holding its secret.
+            let _ = revoke(base, bearer, &id, allow_plaintext).await;
+            Err(e)
+        }
+    }
+}
+
+async fn redeem(
+    client: &reqwest::Client,
+    base: &str,
+    code: &str,
+    pkce: &Pkce,
+) -> Result<(String, String, Secret), GrantError> {
+    let body = json!({ "code": code, "code_verifier": pkce.verifier.expose() });
+    let a = send(
+        client,
+        reqwest::Method::POST,
+        &format!("{base}/v1/tokens/grants/redeem"),
+        None,
+        Some(("application/json", body.to_string().into_bytes())),
+    )
+    .await
+    .map_err(|f| f.into_error(base))?;
+    if !(200..300).contains(&a.status) {
+        return Err(answer_error(&a));
+    }
+    let v: Value = serde_json::from_slice(&a.body)
+        .map_err(|_| GrantError::Transport("the redeem reply was not understood".into()))?;
+    let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    match (
+        field(&v, "grant_id"),
+        v.get("actor").and_then(|a| field(a, "id")),
+        field(&v, "grant_secret"),
+    ) {
+        (Some(id), Some(actor), Some(secret)) => Ok((id, actor, Secret::new(secret))),
+        _ => Err(GrantError::Transport("the redeem reply was not understood".into())),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +664,29 @@ pub async fn revoke(
     grant_id: &str,
     allow_plaintext: bool,
 ) -> Result<Revoked, GrantError> {
-    todo!()
+    check_url(url, allow_plaintext)?;
+    if grant_id.is_empty()
+        || !grant_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
+    {
+        return Err(GrantError::Usage("the grant id has characters a route cannot carry".into()));
+    }
+    let base = trim_url(url);
+    let a = send(
+        &http_client(base)?,
+        reqwest::Method::DELETE,
+        &format!("{base}/v1/tokens/grants/{grant_id}"),
+        Some(bearer),
+        None,
+    )
+    .await
+    .map_err(|f| f.into_error(base))?;
+    match a.status {
+        404 => Ok(Revoked::AlreadyGone),
+        200..=299 => Ok(Revoked::Deleted),
+        _ => Err(answer_error(&a)),
+    }
 }
 
 /// Revoke the grant a context holds, then drop its local state; on any other outcome the local
@@ -257,5 +697,136 @@ pub async fn remove(
     bearer: &str,
     allow_plaintext: bool,
 ) -> Result<Revoked, GrantError> {
-    todo!()
+    let rec = store.load(context)?.ok_or_else(|| {
+        GrantError::Usage(format!("no grant is stored for context {context}"))
+    })?;
+    let r = revoke(&rec.url, bearer, &rec.grant_id, allow_plaintext).await?;
+    store.delete(context)?;
+    Ok(r)
+}
+
+// ---- HTTP -----------------------------------------------------------------------------------
+
+struct Answer {
+    status: u16,
+    retry_after: Option<u64>,
+    body: Vec<u8>,
+}
+
+enum Fail {
+    /// The request or its reply was lost on the wire.
+    Lost(String),
+    Other(GrantError),
+}
+
+impl Fail {
+    fn into_error(self, origin: &str) -> GrantError {
+        match self {
+            Fail::Lost(kind) => {
+                let host = reqwest::Url::parse(origin)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_default();
+                GrantError::Transport(format!("cannot reach the host at {host}: {kind}"))
+            }
+            Fail::Other(e) => e,
+        }
+    }
+}
+
+fn lost(e: &reqwest::Error) -> Fail {
+    Fail::Lost(
+        if e.is_timeout() {
+            "the request timed out"
+        } else if e.is_connect() {
+            "the connection failed"
+        } else {
+            "the request failed"
+        }
+        .to_string(),
+    )
+}
+
+/// A client that follows no redirect, so a bearer or a secret never reaches a second origin.
+fn http_client(base: &str) -> Result<reqwest::Client, GrantError> {
+    crate::host::http_client_no_redirect(Some(base), REQUEST_TIMEOUT)
+        .map_err(|e| GrantError::Usage(e.to_string()))
+}
+
+async fn send(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    bearer: Option<&str>,
+    body: Option<(&'static str, Vec<u8>)>,
+) -> Result<Answer, Fail> {
+    let mut req = client.request(method, url).header("accept", "application/json");
+    if let Some(b) = bearer {
+        req = req.bearer_auth(b);
+    }
+    if let Some((ct, bytes)) = body {
+        req = req.header("content-type", ct).body(bytes);
+    }
+    let mut resp = req.send().await.map_err(|e| lost(&e))?;
+    let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok());
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| lost(&e))? {
+        if body.len() + chunk.len() > MAX_REPLY_BYTES {
+            return Err(Fail::Other(GrantError::Transport(
+                "the host's answer is larger than 1 MiB".into(),
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Answer { status, retry_after, body })
+}
+
+/// An application/x-www-form-urlencoded body.
+fn form_body(pairs: &[(&str, &str)]) -> String {
+    use std::fmt::Write as _;
+    let enc = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(char::from(b));
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        out
+    };
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// The host's short error code (`error` or `restact_code`), when it looks like one.
+fn error_code(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    ["error", "restact_code"]
+        .iter()
+        .filter_map(|k| v.get(k).and_then(Value::as_str))
+        .find(|c| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        })
+        .map(str::to_string)
+}
+
+/// The error for a non-2xx answer. Only the host's code is repeated, never its free text.
+fn answer_error(a: &Answer) -> GrantError {
+    match a.status {
+        429 => GrantError::RateLimited { retry_after_secs: a.retry_after },
+        501 => GrantError::Refused { status: 501, detail: String::new() },
+        500..=599 => GrantError::Server { status: a.status },
+        s => GrantError::Refused { status: s, detail: error_code(&a.body).unwrap_or_default() },
+    }
 }

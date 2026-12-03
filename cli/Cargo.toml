@@ -55,7 +55,7 @@ required-features = ["mcp"]
 [features]
 default = ["cli", "mcp"]
 # The command line: argument parsing, the config and credentials files, the binary itself.
-cli = ["dep:clap", "dep:toml", "dep:rustix", "dep:tokio", "tokio/macros", "tokio/signal"]
+cli = ["dep:clap", "dep:toml", "dep:rustix", "dep:ring", "dep:tokio", "tokio/macros", "tokio/signal"]
 # `restact mcp`: the MCP bridge (cli/src/mcp/). Its async stack (rmcp, axum, the multi-thread
 # tokio runtime) is built only with this feature, and the runtime starts only inside the
 # subcommand. Without it, `restact mcp` exits 2 naming the feature.
@@ -121,7 +121,7 @@ serde-saphyr = { version = "~2.1", default-features = false, features = ["deseri
 futures-util = { version = "0.3", optional = true }
 # `libc::O_NOFOLLOW` for the blob file opens (blobs.rs): the per-target constant, no `unsafe`.
 libc = { version = "0.2", optional = true }
-# SHA-256 for tool-name suffixes (tools.rs); already in the tree through rustls, adds no crate.
+# SHA-256 for tool-name suffixes (tools.rs) and the grant PKCE pair, and random bytes for the verifier; already in the tree through rustls, adds no crate.
 ring = { version = "0.17", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
