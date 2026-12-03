@@ -33,6 +33,10 @@ name = "mcp_debug_log_leak"
 required-features = ["mcp"]
 
 [[test]]
+name = "mcp_grant"
+required-features = ["mcp"]
+
+[[test]]
 name = "mcp_list_cache_fields"
 required-features = ["mcp"]
 
