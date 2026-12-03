@@ -1,0 +1,183 @@
+//! A host call a verb starts after its wall has passed takes no effect. Fuel and epoch interruption
+//! only run while guest code does, so a verb can reach a host call after the wall and before the
+//! guest's next epoch check; the call must refuse then, before it touches the store or the event bus.
+//! A call already running at the wall may still finish. The frames here are built directly with a
+//! deadline in the past, so the cells need no timing; `wall_effects_wat_tests` drives the real
+//! sequence (a wait cut to the wall, then the call) through a compiled verb.
+//!
+//! Every cell opens with a control: the same call with the wall still ahead lands, so a refusal
+//! below is the wall's and a later change to the fixture breaks the cell loudly instead of passing
+//! vacuously. The refusal is asserted as "not a success" because it may surface as a typed error
+//! or as a trap.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::store_read_fault_tests::{frame, principal};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use super::*;
+use crate::store::{FsStore, MemStore, Store};
+use rest_act::plugin::event::Host as _;
+use rest_act::plugin::object::{Host as _, PropertyValue};
+use std::time::{Duration, Instant};
+
+fn text(s: &str) -> PropertyValue {
+    PropertyValue::Text(s.to_string())
+}
+
+fn stores() -> Vec<(&'static str, Arc<dyn Store>, Option<tempfile::TempDir>)> {
+    let dir = tempfile::tempdir().unwrap();
+    let fs: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+    vec![("mem", Arc::new(MemStore::new()), None), ("fs", fs, Some(dir))]
+}
+
+fn seed(exec: &WasmtimeExecutor, path: &str, pairs: &[(&str, &str)]) {
+    let attrs = pairs.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(v.to_string()))).collect();
+    exec.object_put(path, &principal("alice"), attrs, None).unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
+}
+
+/// A frame bound to `ws/self`, so the binary writes (which need a bound snapshot) run; every call
+/// here targets another object, the foreign-write path.
+fn bound_frame(exec: &Arc<WasmtimeExecutor>) -> HostState {
+    let mut st = frame(exec, "alice");
+    st.data = Some(ObjData {
+        object_path: "ws/self".to_string(),
+        def_path: "ws/self".to_string(),
+        instance_attrs: BTreeMap::new(),
+        shared_attrs: BTreeMap::new(),
+        wrote_instance: HashSet::new(),
+        wrote_shared: HashSet::new(),
+        blob_holds: HashMap::new(),
+        foreign: BTreeMap::new(),
+        pending_create: false,
+        ancestry_checked: None,
+        inherited: BTreeMap::new(),
+        stored_instance: BTreeMap::new(),
+        inherit_checked: HashSet::new(),
+    });
+    st
+}
+
+fn member(store: &Arc<dyn Store>, path: &str, key: &str) -> Option<serde_json::Value> {
+    store.get_attrs(path).unwrap().get(key).cloned()
+}
+
+/// A frame whose wall ended a second ago.
+fn past_wall(st: &mut HostState) {
+    st.wall.deadline = Instant::now().checked_sub(Duration::from_secs(1));
+    assert!(st.wall.expired(), "the fixture's wall must have passed");
+}
+
+fn ahead_wall(st: &mut HostState) {
+    st.wall.deadline = Some(Instant::now() + Duration::from_secs(60));
+    assert!(!st.wall.expired());
+}
+
+/// True when the import ended without succeeding: an error value or a trap.
+fn refused(r: wasmtime::Result<std::result::Result<(), InvocationError>>) -> bool {
+    !matches!(r, Ok(Ok(())))
+}
+
+fn refused_ref(r: &wasmtime::Result<std::result::Result<(), InvocationError>>) -> bool {
+    !matches!(r, Ok(Ok(())))
+}
+
+/// Run `call` once with the wall ahead (it must land: `landed` sees it) and once with the wall past
+/// (it must be refused and leave nothing).
+fn cell(
+    what: &str,
+    seed_paths: &[(&str, &[(&str, &str)])],
+    call: impl Fn(&mut HostState, &str) -> wasmtime::Result<std::result::Result<(), InvocationError>>,
+    landed: impl Fn(&Arc<dyn Store>, &str) -> bool,
+) {
+    for (backend, store, _keep) in stores() {
+        let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
+        for (p, pairs) in seed_paths {
+            seed(&exec, p, pairs);
+        }
+        let mut st = bound_frame(&exec);
+        ahead_wall(&mut st);
+        let r = call(&mut st, "ctl");
+        assert!(!refused_ref(&r), "{what} ({backend}): the control call with the wall ahead was refused: {r:?}");
+        assert!(landed(&store, "ctl"), "{what} ({backend}): the control call did not land, so the cell proves nothing");
+
+        past_wall(&mut st);
+        let r = call(&mut st, "late");
+        assert!(refused(r), "{what} ({backend}): a call started after the wall succeeded");
+        assert!(!landed(&store, "late"), "{what} ({backend}): a call started after the wall took effect");
+    }
+}
+
+#[test]
+fn set_at_after_the_wall_writes_nothing() {
+    cell(
+        "set-at",
+        &[("ws/target", &[("k", "old")])],
+        |st, key| st.set_at("ws/target".into(), key.into(), text("new")),
+        |store, key| member(store, "ws/target", key).is_some(),
+    );
+}
+
+#[test]
+fn set_at_if_after_the_wall_writes_nothing() {
+    cell(
+        "set-at-if",
+        &[("ws/target", &[("k", "old")])],
+        |st, key| st.set_at_if("ws/target".into(), key.into(), text("new"), None),
+        |store, key| member(store, "ws/target", key).is_some(),
+    );
+}
+
+#[test]
+fn remove_at_after_the_wall_removes_nothing() {
+    for (backend, store, _keep) in stores() {
+        let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
+        seed(&exec, "ws/target", &[("a", "1"), ("b", "2")]);
+        let mut st = bound_frame(&exec);
+        ahead_wall(&mut st);
+        st.remove_at("ws/target".into(), "a".into()).expect("the control removal with the wall ahead");
+        assert!(member(&store, "ws/target", "a").is_none(), "remove-at ({backend}): the control did not remove, so the cell proves nothing");
+
+        past_wall(&mut st);
+        let r = st.remove_at("ws/target".into(), "b".into());
+        assert!(r.is_err(), "remove-at ({backend}): a removal started after the wall succeeded");
+        assert!(member(&store, "ws/target", "b").is_some(), "remove-at ({backend}): a removal started after the wall took effect");
+    }
+}
+
+#[test]
+fn set_bytes_at_after_the_wall_stores_nothing() {
+    cell(
+        "set-bytes-at",
+        &[],
+        |st, key| st.set_bytes_at(format!("ws/blob-{key}"), "application/octet-stream".into(), b"payload".to_vec()),
+        |store, key| !store.get_attrs(&format!("ws/blob-{key}")).unwrap().is_empty(),
+    );
+}
+
+#[test]
+fn set_subject_at_after_the_wall_writes_nothing() {
+    cell(
+        "set-subject-at",
+        &[("ws/target", &[("k", "old")])],
+        |st, key| st.set_subject_at("ws/target".into(), key.into()),
+        |store, key| member(store, "ws/target", key).is_some(),
+    );
+}
+
+/// The publish gets no event on the bus after the wall; the control proves the tap sees one before it.
+#[test]
+fn publish_after_the_wall_emits_no_event() {
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let mut tap = exec.ctx().event_bus.tap_subscribe();
+    let mut st = bound_frame(&exec);
+    st.effective.event = true;
+
+    ahead_wall(&mut st);
+    st.publish("ws/topic".into(), "ctl".into(), String::new()).expect("the control publish with the wall ahead");
+    let ev = tap.try_recv().expect("the control publish reached the bus, so the cell proves something");
+    assert_eq!(ev.name, "ctl");
+
+    past_wall(&mut st);
+    let r = st.publish("ws/topic".into(), "late".into(), String::new());
+    assert!(r.is_err(), "a publish started after the wall succeeded");
+    assert!(tap.try_recv().is_err(), "a publish started after the wall reached the bus");
+}

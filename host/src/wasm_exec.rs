@@ -7760,6 +7760,24 @@ mod llm_call_site_tests {
         assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
     }
 
+    /// A call started after the frame's wall is refused before it reaches the provider or the ledger;
+    /// the control above (`an_admitted_frame_reaches_the_stub_and_advances_the_counter`) shows the
+    /// same frame with the wall ahead connects.
+    #[test]
+    fn a_call_started_after_the_wall_never_reaches_the_provider() {
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.wall.deadline = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+        assert!(state.wall.expired(), "the fixture's wall must have passed");
+        state
+            .complete_inner(false, one_message_req())
+            .expect_err("a call started after the wall must be refused");
+        assert_eq!(listener.connections(), 0, "a call started after the wall reached the provider");
+        let (egress_calls, _, _) = exec.ctx().quotas().egress_usage("alice");
+        assert_eq!(egress_calls, 0, "a call started after the wall debited the egress ledger");
+    }
+
     /// A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label
     /// (a delivery's invoker is `anonymous` or the verifying principal).
     #[test]
@@ -8231,6 +8249,9 @@ pub(crate) mod store_read_fault_tests;
 
 #[cfg(test)]
 mod set_at_if_non_reader_tests;
+
+#[cfg(test)]
+mod wall_effects_tests;
 
 #[cfg(test)]
 mod component_charge_tests;
