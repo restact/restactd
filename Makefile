@@ -834,11 +834,11 @@ help: ## Show this help
 # comment in this block sits on its own line.
 
 # Pinned by digest, the same image stackumi's docs gate uses.
-STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b9e1e774cd6d75a84ce45d74ae70eb783876182fe7db31a2
 # The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
 # version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
-PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
 # Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
 # Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
 # which differs from the Node 24 mise pins; a Playwright bump can change it.
