@@ -194,6 +194,28 @@ matrix() {
         q:walk '{"prefix":"t/rows/","orderBy":"ord","predicate":{"key":"slot","value":"A"},"limit":1}'
 
   sealed_cursor_leg "$p"
+  prefix_grammar_leg "$p"
+}
+
+# The verb tier's prefix is empty or ends in '/', as the listing prefix; any other prefix is a page
+# with no rows and no cursor, not an error and not a raw string-prefix scan.
+prefix_grammar_leg() {
+  local p="$1" pre limit
+  say "[$p] verb query prefix grammar: empty or ending in '/', else an empty page"
+  # Controls: the same verb with grammatical prefixes still returns rows, so the empty pages below
+  # are the grammar's and not a broken route or an unseeded store.
+  qbody "[$p] prefix grammar control: t/rows/ lists rows"   '"path":"t/rows/0000"' q:one '{"prefix":"t/rows/","limit":50}'
+  qbody "[$p] prefix grammar control: the empty prefix lists rows" '"path":"other/1"' q:one '{"prefix":"","limit":1000}'
+  qbody "[$p] prefix grammar control: a one-row page has a cursor" '"cursor":{' q:one '{"prefix":"t/rows/","limit":1}'
+  for pre in 't/rows' 't/rows/0001' 't' 't/ro' '/t/rows/' 't//rows/' 't/./' 't/../' 't/@x/'; do
+    for limit in 1 50; do
+      qbody "[$p] prefix '$pre' (limit $limit): no rows"   '"objects":[]'  q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
+      qbody "[$p] prefix '$pre' (limit $limit): no cursor" '"cursor":null' q:one "{\"prefix\":\"$pre\",\"limit\":$limit}"
+    done
+  done
+  # A caller-chosen order and predicate do not rescue an ungrammatical prefix.
+  qbody "[$p] prefix 't/rows' with order and predicate: no rows" '"objects":[]' \
+        q:one '{"prefix":"t/rows","orderBy":"ord","predicate":{"key":"slot","value":"A"},"limit":50}'
 }
 
 # restact#291: the cursor is sealed, bound and refused when not issued.

@@ -1918,6 +1918,52 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    // The verb tier's `query` prefix is empty or ends in '/', as the object-listing prefix; any other
+    // prefix returns a `query-page` with no rows and no cursor (Objects, Object Data Access). The
+    // control proves the probe verb reaches the query, so the empty pages are the prefix rule's.
+    if r.features.contains("source-languages") {
+        r.run("OPT/OBJQUERY-PREFIX-01", Optional("verb-object-query"), |c| {
+            let hj = [("content-type", "application/json")];
+            for p in ["confqpfx/a/1", "confqpfx/a/2", "confqpfx/ab/1", "confqpfxz/1"] {
+                stored(&c.send("PUT", &format!("/v1/{p}"), &hj, Some(br#"{"k":"v"}"#))?)?;
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confqpfxtool:q&kind=function&exec=public&lang=text/javascript&wall_ms=30000",
+                    &[("content-type", "text/javascript")],
+                    Some(br#"function invoke(i){ return JSON.stringify(obj.query(JSON.parse(i))); }"#),
+                )?,
+                201,
+            )?;
+            let page = |c: &Client, prefix: &str, limit: u32| -> Result<serde_json::Value, String> {
+                let input = serde_json::json!({"prefix": prefix, "limit": limit}).to_string();
+                let got = c.send("GET", &qin("/v1/confqpfxtool:q", &input), &[], None)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            let ctrl = page(c, "confqpfx/a/", 50)?;
+            let rows = ctrl["objects"].as_array().ok_or("`objects` must be an array")?;
+            if rows.len() != 2 {
+                return Err(format!("control: confqpfx/a/ must list its two objects: {ctrl}"));
+            }
+            let first = page(c, "confqpfx/a/", 1)?;
+            if first["cursor"].is_null() {
+                return Err(format!("control: a one-row page of two must carry a cursor: {first}"));
+            }
+            for bad in ["confqpfx", "confqpfx/a", "confqpfx/a/1", "/confqpfx/", "confqpfx//a/", "confqpfx/@x/"] {
+                for limit in [1, 50] {
+                    let got = page(c, bad, limit)?;
+                    if got["objects"].as_array().is_none_or(|a| !a.is_empty()) || !got["cursor"].is_null() {
+                        return Err(format!("prefix '{bad}' (limit {limit}) must give a page with no rows and no cursor: {got}"));
+                    }
+                }
+            }
+            Ok(())
+        });
+    } else {
+        r.skip("OPT/OBJQUERY-PREFIX-01", "needs a JS source tier to author the probe verb");
+    }
     // Property removal on the data plane (ADR-0127 D2, restact#197): a JSON `null` member in a
     // PUT body removes that property. Gated on the put-null-removes feature.
     r.run("OPT/PUTNULL-01", Optional("put-null-removes"), |c| {
