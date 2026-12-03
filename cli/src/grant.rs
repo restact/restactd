@@ -114,7 +114,8 @@ pub struct GrantRecord {
 
 /// A grant id a route can carry; the host's ids are of this shape, and a record or argument outside it is refused.
 pub fn valid_grant_id(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
+    // "." and ".." are URL dot segments: a route built from one names a different resource.
+    !matches!(id, "" | "." | "..") && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
 }
 
 impl GrantRecord {
