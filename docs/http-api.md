@@ -390,7 +390,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
-  `widget/{id}:notify`, never the concrete route.
+  `widget/{id}:notify`, never the concrete route. A client treats a frame whose `$publisher` `kind` it does not recognize as unattested, like one with no `$publisher`.
 - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap, `503` when the retained replay does not fit `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, and `503` when the PostgreSQL event log cannot be read at subscribe) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
