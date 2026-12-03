@@ -113,6 +113,9 @@ Q_WALK='function invoke(i){ var o=JSON.parse(i); var cur=null, all=[], guard=0;
 
 # GET a function verb with a JSON input document (feature `query-input`).
 q() { local verb="$1" input="$2"; shift 2; curl -gs -G --data-urlencode "input=$input" "$@" "$B/v1/$verb"; }
+# The paths, and the orderValues, of a page in the order it lists them (comma-joined, one entry per row).
+paths_of() { grep -o '"path":"[^"]*"' | sed 's/^"path":"//; s/"$//' | paste -sd, -; }
+orderval_of() { grep -o '"orderValue":"[^"]*"' | sed 's/^"orderValue":"//; s/"$//' | paste -sd, -; }
 qbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 qnbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
@@ -368,7 +371,13 @@ order_scope_leg() {
   code "[$p] alice seeds ordo/3 (m=z)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"z\",\"body\":\"x\",$PUB}" "$B/v1/ordo/3"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *"$SEC"*) bad "[$p] owner-only P: bob's verb query leaks the value: '$g'";; *) ok "[$p] owner-only P: no value in bob's verb page";; esac
-  case "$g" in *'"orderValue":"ordo/1"'*'"orderValue":"ordo/2"'*'"orderValue":"ordo/3"'*) ok "[$p] owner-only P: orderValue is the path, in path order";; *) bad "[$p] owner-only P: wanted path-valued orderValue in path order, got '$g'";; esac
+  # bob owns none of these rows, so the column is absent on every one: path order, orderValue text("").
+  [ "$(printf '%s' "$g" | paths_of)" = "ordo/1,ordo/2,ordo/3" ] && ok "[$p] owner-only P: bob's rows are in path order" || bad "[$p] owner-only P: bob wanted ordo/1,2,3, got '$g'"
+  [ "$(printf '%s' "$g" | orderval_of)" = ",," ] && ok "[$p] owner-only P: bob's orderValue is text(\"\") on every row" || bad "[$p] owner-only P: bob wanted three empty orderValues, got '$g'"
+  # alice owns every row, so she reads m on all of them and the page orders on the stored value.
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${A[@]}")"
+  [ "$(printf '%s' "$g" | paths_of)" = "ordo/2,ordo/1,ordo/3" ] && ok "[$p] owner-only P: the owner's rows are in m order" || bad "[$p] owner-only P: alice wanted ordo/2,1,3, got '$g'"
+  [ "$(printf '%s' "$g" | orderval_of)" = "$SEC,b,z" ] && ok "[$p] owner-only P: the owner's orderValue is the stored value" || bad "[$p] owner-only P: alice wanted $SEC,b,z, got '$g'"
 
   # (b) the stale instance value: the same instance values, then P is redeployed shared + public.
   code "[$p] P redeployed scope=shared, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","scope":"shared","acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
@@ -398,6 +407,49 @@ order_scope_leg() {
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","descending":true,"limit":10}' "${BOB[@]}")"
   case "$g" in *'"path":"ordo/3"'*'"path":"ordo/2"'*'"path":"ordo/1"'*) ok "[$p] static-deny P desc: path order reversed";; *) bad "[$p] static-deny P desc: wanted ordo/3,2,1, got '$g'";; esac
   [ "$(printf '%s' "$g" | grep -o '"orderValue":""' | wc -l)" -eq 3 ] && ok "[$p] static-deny P desc: every orderValue is text(\"\")" || bad "[$p] static-deny P desc: wanted three orderValue \"\", got '$g'"
+}
+
+# A read ACL that depends on the row (owner, prop:) places each row by what THIS caller reads on it:
+# a readable row orders on its stored value, a hidden one as absent with orderValue text(""), and
+# descending reverses the whole order. Needs the HS256 helpers and q:ord from order_scope_leg. $1 = backend label.
+row_dependent_leg() {
+  local p="$1" A BOB g
+  A=(-H "Authorization: Bearer $(mint alice)"); BOB=(-H "Authorization: Bearer $(mint bob)")
+  local JSON=(-X PUT -H 'Content-Type: application/json')
+  local PUB='"$policy":{"read":["public"]}'
+  say "[$p] A row-dependent read ACL places each row by what the caller reads on it"
+  local pfx
+  for pfx in rowo rowp; do
+    code "[$p] declare $pfx:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=$pfx:decl&exec=public&kind=action&lang=text/javascript&$WALL"
+  done
+  code "[$p] rowo: m readable by its row's owner only" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/rowo:decl/props"
+  code "[$p] rowp: m readable by the subject its row's reader names" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","acl":{"read":["prop:reader"],"write":["owner"]}}]}' "$B/v1/rowp:decl/props"
+  # owner-only: alice owns rowo/1 (c) and rowo/3 (a); bob owns rowo/2 (b) and rowo/4 (d).
+  code "[$p] alice seeds rowo/1" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"c\",\"body\":\"x\",$PUB}" "$B/v1/rowo/1"
+  code "[$p] bob seeds rowo/2"   201 "${BOB[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/v1/rowo/2"
+  code "[$p] alice seeds rowo/3" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"a\",\"body\":\"x\",$PUB}" "$B/v1/rowo/3"
+  code "[$p] bob seeds rowo/4"   201 "${BOB[@]}" "${JSON[@]}" --data "{\"m\":\"d\",\"body\":\"x\",$PUB}" "$B/v1/rowo/4"
+  # prop:: alice names the reader on each row; bob reads rowp/1 (c) and rowp/3 (b), alice rowp/2 (a).
+  code "[$p] alice seeds rowp/1" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"c\",\"reader\":\"bob\",\"body\":\"x\",$PUB}" "$B/v1/rowp/1"
+  code "[$p] alice seeds rowp/2" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"a\",\"reader\":\"alice\",\"body\":\"x\",$PUB}" "$B/v1/rowp/2"
+  code "[$p] alice seeds rowp/3" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"reader\":\"bob\",\"body\":\"x\",$PUB}" "$B/v1/rowp/3"
+
+  # cell NAME PREFIX DESC WHO PATHS VALUES
+  rowcell() {
+    local name="$1" prefix="$2" desc="$3" who="$4" wp="$5" wv="$6" out
+    if [ "$who" = alice ]; then out="$(q q:ord "{\"prefix\":\"$prefix\",\"orderBy\":\"m\",\"descending\":$desc,\"limit\":10}" "${A[@]}")"
+    else out="$(q q:ord "{\"prefix\":\"$prefix\",\"orderBy\":\"m\",\"descending\":$desc,\"limit\":10}" "${BOB[@]}")"; fi
+    [ "$(printf '%s' "$out" | paths_of)" = "$wp" ] && ok "[$p] $name: rows in the placed order" || bad "[$p] $name: wanted $wp, got '$out'"
+    [ "$(printf '%s' "$out" | orderval_of)" = "$wv" ] && ok "[$p] $name: orderValues" || bad "[$p] $name: wanted orderValues '$wv', got '$out'"
+  }
+  rowcell "owner-only, bob asc"    rowo/ false bob   "rowo/1,rowo/3,rowo/2,rowo/4" ",,b,d"
+  rowcell "owner-only, bob desc"   rowo/ true  bob   "rowo/4,rowo/2,rowo/3,rowo/1" "d,b,,"
+  rowcell "owner-only, alice asc"  rowo/ false alice "rowo/2,rowo/4,rowo/3,rowo/1" ",,a,c"
+  rowcell "owner-only, alice desc" rowo/ true  alice "rowo/1,rowo/3,rowo/4,rowo/2" "c,a,,"
+  rowcell "prop:, bob asc"         rowp/ false bob   "rowp/2,rowp/3,rowp/1" ",b,c"
+  rowcell "prop:, bob desc"        rowp/ true  bob   "rowp/1,rowp/3,rowp/2" "c,b,"
+  rowcell "prop:, alice asc"       rowp/ false alice "rowp/1,rowp/3,rowp/2" ",,a"
+  rowcell "prop:, alice desc"      rowp/ true  alice "rowp/2,rowp/3,rowp/1" "a,,"
 }
 
 matrix "inproc"
@@ -473,6 +525,7 @@ if command -v openssl >/dev/null 2>&1; then
   body  "alice's prefix=vault/ listing shows vault/1"           '"path":"vault/1"' "${A[@]}" "$B/v1?prefix=vault/"
 
   order_scope_leg "inproc"
+  row_dependent_leg "inproc"
 fi
 
 say "Under process isolation (the capability runs in the worker over the same store)"
@@ -502,6 +555,7 @@ qbody "[worker] after the restart q:one answers again" '"objects"' q:one '{"pref
 if command -v openssl >/dev/null 2>&1; then
   start_host RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" || exit 1
   order_scope_leg "isolation"
+  row_dependent_leg "isolation"
 fi
 
 say "Results: $PASS passed, $FAIL failed"

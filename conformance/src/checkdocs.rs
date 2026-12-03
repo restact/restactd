@@ -426,6 +426,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJPOL-READ-03" Core "Native representation";
     "OPT/OBJQUERY-01" Objects "Object collection listing";
     "OPT/OBJQUERY-ORDER-01" Objects "Object Data Access";
+    "OPT/OBJQUERY-ORDER-02" Objects "Object Data Access";
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
