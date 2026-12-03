@@ -243,7 +243,7 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             &json!({"grants": [grant_json(true, "listed-label", now() + 3600)]}),
         ),
         ("POST", "/v1/tokens/exchange") => exchange(&mut s, req, auth.is_some()),
-        ("GET", p) if p.starts_with("/v1/") => match s.data_script.pop_front() {
+        ("GET", p) if p == "/v1" || p.starts_with("/v1/") => match s.data_script.pop_front() {
             Some(code) if code != 200 => {
                 json_reply(code, &json!({"status": code, "detail": "scripted"}))
             }

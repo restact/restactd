@@ -30,7 +30,8 @@ trap cleanup_m17 EXIT
 
 ALICE=$(mint_sub alice)
 CLEAN=(-u RESTACT_MCP_HOST_URL -u RESTACT_MCP_HOSTS -u RESTACT_MCP_BEARER -u RESTACT_URL -u RESTACT_CONTEXT -u RESTACT_TOKEN)
-BASE_ENV=(HOME="$HOMED" RESTACT_CONFIG="$CFG")
+# allow: the suite checks the host's own delegation-bound answer, not the bridge's foreign-action scoping.
+BASE_ENV=(HOME="$HOMED" RESTACT_CONFIG="$CFG" RESTACT_MCP_FOREIGN_ACTIONS=allow)
 
 # cli <args...>: the real restact CLI against the private config (stdin: $STDIN_DATA).
 cli() {

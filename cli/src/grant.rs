@@ -382,6 +382,8 @@ pub struct GrantSession<S: SecretStore> {
     url: String,
     allow_plaintext: bool,
     cache: Mutex<Option<Cached>>,
+    /// Held across a cache miss so concurrent callers share one exchange.
+    gate: tokio::sync::Mutex<()>,
 }
 
 impl<S: SecretStore> fmt::Debug for GrantSession<S> {
@@ -412,6 +414,7 @@ impl<S: SecretStore> GrantSession<S> {
             url: url.to_string(),
             allow_plaintext,
             cache: Mutex::new(None),
+            gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -432,6 +435,10 @@ impl<S: SecretStore> GrantSession<S> {
 
     /// The cached token, or a new one when none is held or under [`REFRESH_MARGIN_SECS`] remain.
     pub async fn token(&self) -> Result<Token, GrantError> {
+        if let Some(t) = self.cached() {
+            return Ok(t);
+        }
+        let _gate = self.gate.lock().await;
         match self.cached() {
             Some(t) => Ok(t),
             None => self.refresh().await,

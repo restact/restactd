@@ -249,7 +249,8 @@ async fn the_context_can_come_from_the_environment() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_secret_reaches_the_bridges_output_at_trace_level() {
-    let h = bridge_host(900).await;
+    // Short-lived tokens, so the listing and the call below each exchange and the scripted refusal is reached.
+    let h = bridge_host(2).await;
     let d = setup(&h);
     let mut b = spawn(&d, &["--context", "agent"], &[("RUST_LOG", "trace")]);
     b.handshake();
@@ -477,7 +478,11 @@ async fn a_listening_bridge_takes_the_url_only_and_never_exchanges() {
     assert!(h.exchange_requests().is_empty(), "a listening bridge never exchanges");
     let disco = h.to("GET", "/.well-known/restact");
     assert!(!disco.is_empty(), "the listing never reached the host");
-    for r in &disco {
+    // The start-up document probe is anonymous (the listener holds no token); every credential that
+    // goes out is the HTTP client's own.
+    let sent: Vec<_> = disco.iter().filter(|r| r.header("authorization").is_some()).collect();
+    assert!(!sent.is_empty(), "the client's listing carried no bearer: {disco:?}");
+    for r in sent {
         assert_eq!(r.header("authorization"), Some("Bearer client-tok"), "only the HTTP client's own bearer goes to the host");
     }
     assert!(std::fs::read_to_string(d.grant_file("agent")).unwrap().contains(SECRET0), "the secret must be untouched");

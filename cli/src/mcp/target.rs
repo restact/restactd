@@ -8,6 +8,7 @@
 //! own URL; an ad hoc target (`--url`, `RESTACT_URL`, the default) gets none. The same local
 //! refusals as `restact get` run before the bridge starts.
 
+use super::config::GrantTarget;
 use super::ContextDefault;
 use crate::client::CliError;
 use crate::context::check_token;
@@ -18,7 +19,7 @@ use restact::config::{
     parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target,
     TokenSource,
 };
-use restact::grant::FileStore;
+use restact::grant::{refuse_env_token, FileStore};
 use restact::output::sanitize;
 
 /// The context default for `Config::from_vars_with_default`, or `None` when the `RESTACT_MCP_*`
@@ -46,14 +47,26 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         ),
     };
     let target = resolve_target(&env.inputs(), &cfg)?;
-    // A grant context acts with its grant only, and the bridge has no exchange: any bearer it
-    // sent to the grant's URL would stand in for the grant.
-    if let (Some(c), Some(p)) = (&target.context, &cfg_path) {
-        if is_grant_context(&FileStore::new(p), c)? {
+    let listening = std::env::var("RESTACT_MCP_LISTEN").is_ok_and(|v| !v.trim().is_empty());
+    // A grant context acts with its grant only: a full-authority token beside it would stand in for it.
+    let grant_context = match (&target.context, &cfg_path) {
+        (Some(c), Some(p)) if is_grant_context(&FileStore::new(p), c)? => Some(c.clone()),
+        _ => None,
+    };
+    if let Some(c) = &grant_context {
+        if std::env::var("RESTACT_MCP_BEARER").is_ok_and(|v| !v.is_empty()) {
             return Err(CliError::usage(format!(
-                "context {} is a grant context, and the bridge does not run on a grant context; select a context that holds your own token, or set RESTACT_MCP_HOST_URL",
+                "RESTACT_MCP_BEARER is set, but context {} is a grant context and must act with its grant only; unset RESTACT_MCP_BEARER",
                 sanitize(c)
             )));
+        }
+        refuse_env_token(c, env.token.as_deref()).map_err(|e| CliError::usage(e.to_string()))?;
+        if listening {
+            // Each HTTP client brings its own bearer, so the grant has no role; the URL is still used.
+            eprintln!(
+                "restact mcp: context {} is a grant context; its grant is not used under RESTACT_MCP_LISTEN",
+                sanitize(c)
+            );
         }
     }
     let url = parse_server_url(&target.url)?;
@@ -61,6 +74,24 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         url: url.to_string(),
         ..target
     };
+    if let (Some(context), Some(p), false) = (&grant_context, &cfg_path, listening) {
+        // The grant's token goes to this URL, so the config file is held to the same rules as for a token.
+        check_config_file(p, cfg_meta)?;
+        check_plaintext(&target.url, true, target.allow_plaintext, true)?;
+        if verbose {
+            eprintln!("* target {} (grant context {})", sanitize(&target.url), sanitize(context));
+        }
+        return Ok(Some(ContextDefault {
+            url: target.url,
+            bearer: None,
+            is_default: false,
+            grant: Some(GrantTarget {
+                context: context.clone(),
+                config_path: p.clone(),
+                allow_plaintext: target.allow_plaintext,
+            }),
+        }));
+    }
     // RESTACT_MCP_BEARER wins over every token the CLI would pick, so those are not read then.
     let mcp_bearer = std::env::var("RESTACT_MCP_BEARER").ok();
     let mut bearer = mcp_bearer.clone();
@@ -70,7 +101,6 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     // Under RESTACT_MCP_LISTEN the context supplies the URL only: a token here would become the
     // fallback identity of every header-less HTTP client. An explicit RESTACT_MCP_BEARER is the
     // operator's own choice and still works.
-    let listening = std::env::var("RESTACT_MCP_LISTEN").is_ok_and(|v| !v.trim().is_empty());
     if target.is_default && mcp_bearer.as_deref().is_some_and(|b| !b.is_empty()) {
         bearer = None;
         held_back = Some("RESTACT_MCP_BEARER");
@@ -142,5 +172,6 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         url: target.url,
         bearer,
         is_default: target.is_default,
+        grant: None,
     }))
 }
