@@ -85,6 +85,8 @@ pub struct St {
     pub grant_id: String,
     /// A different `grant_id` for the redeem reply only.
     pub redeem_grant_id: Option<String>,
+    /// The host's own OpenAPI document; served at /openapi.json to a caller with a bearer, and advertised in discovery.
+    pub openapi: Option<Value>,
 }
 
 pub struct GrantHost {
@@ -174,6 +176,7 @@ pub async fn grant_host(expires_in: u64) -> GrantHost {
         redeem_hook: None,
         grant_id: GRANT_ID.to_string(),
         redeem_grant_id: None,
+        openapi: None,
     }));
     let s = st.clone();
     let host = mock_router(move |req| handle(&s, req)).await;
@@ -190,7 +193,17 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
     let path = req.path.split('?').next().unwrap_or("").to_string();
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     match (req.method.as_str(), path.as_str()) {
-        ("GET", "/.well-known/restact") => json_reply(200, &discovery(&s.features.clone())),
+        ("GET", "/.well-known/restact") => {
+            let mut d = discovery(&s.features.clone());
+            if s.openapi.is_some() {
+                d["service"]["openapi"] = json!("/openapi.json");
+            }
+            json_reply(200, &d)
+        }
+        ("GET", "/openapi.json") if s.openapi.is_some() => match auth {
+            Some(_) => json_reply(200, s.openapi.as_ref().unwrap()),
+            None => json_reply(401, &json!({"status": 401})),
+        },
         ("POST", "/v1/tokens/grants") => {
             if auth.as_deref() != Some(&format!("Bearer {USER_TOKEN}")) {
                 return json_reply(401, &json!({"status": 401, "detail": "unauthorized"}));
@@ -252,7 +265,7 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             &json!({"grants": [grant_json(&s.grant_id, true, "listed-label", now() + 3600)]}),
         ),
         ("POST", "/v1/tokens/exchange") => exchange(&mut s, req, auth.is_some()),
-        ("GET", p) if p.starts_with("/v1/") => match s.data_script.pop_front() {
+        ("GET", p) if p == "/v1" || p.starts_with("/v1/") => match s.data_script.pop_front() {
             Some(code) if code != 200 => {
                 json_reply(code, &json!({"status": code, "detail": "scripted"}))
             }
