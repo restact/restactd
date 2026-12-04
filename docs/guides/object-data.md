@@ -253,7 +253,7 @@ The options, all optional:
 | Option | Meaning |
 |---|---|
 | `prefix` | Only objects under this path prefix. It is empty or ends in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. Default: the whole store. |
-| `orderBy` | A property name to sort by. Default: path order. A property declared `shared`, or whose read ACL does not admit the caller on every object (an `owner` or `prop:` ACL, or one that excludes them), is ignored, as if no `orderBy` were given: the page is in path order and each row's `orderValue` is its path. A `shared` declaration by any verb counts. |
+| `orderBy` | A property name to sort by. Default: path order. The page is sorted by the property only if every declaration of that name is per-instance and its read ACL admits the caller on every object; otherwise `orderBy` is ignored and the page is in path order. A declaration by any verb counts. In that case a row reports `orderValue` `text("")` where the property is hidden from the caller and no declaration of that name lets the caller read it (each is `shared` or excludes them). Every other row reports its path: a row that no declaration covers and that holds the property, a property with a declaration the caller can read, and a property whose read ACL depends on the object (`owner` or `prop:`). |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
 | `limit` | Page size. The host clamps it to its per-call maximum. |

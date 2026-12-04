@@ -1921,6 +1921,59 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // A malformed filter (no `=`) is a client error, not an empty result.
         status(&c.send("GET", "/v1?filter=oops", &[], None)?, 400)
     });
+    // An order-by property the caller may not read orders every row as absent, with the order-value
+    // text("") (Objects, verb query). The control orders on a readable property, so a probe that never
+    // reached the query cannot pass the empty values.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-ORDER-01", "verb-object-query") {
+        r.run("OPT/OBJQUERY-ORDER-01", Optional("verb-object-query"), |c| {
+            let hj = [("content-type", "application/json")];
+            dp_deploy(c, "confqord/%7Bid%7D:decl", br#"function invoke(i){ return "x"; }"#)?;
+            props_exposed(c, "confqord/%7Bid%7D:decl")?;
+            dp_props(
+                c,
+                "confqord/%7Bid%7D:decl",
+                r#"[{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}}]"#,
+            )?;
+            for (id, secret, rk) in [("1", "hidden-c", "b"), ("2", "hidden-a", "a"), ("3", "hidden-b", "c")] {
+                let body = format!(r#"{{"secret":"{secret}","rk":"{rk}","body":"x"}}"#);
+                stored(&c.send("PUT", &format!("/v1/confqord/{id}"), &hj, Some(body.as_bytes()))?)?;
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confqordtool:q&kind=function&exec=public&lang=text/javascript&wall_ms=30000",
+                    &[("content-type", "text/javascript")],
+                    Some(br#"function invoke(i){ return JSON.stringify(obj.query(JSON.parse(i))); }"#),
+                )?,
+                201,
+            )?;
+            let rows = |c: &Client, by: &str, descending: bool| -> Result<Vec<(String, serde_json::Value)>, String> {
+                let input = serde_json::json!({"prefix": "confqord/", "orderBy": by, "descending": descending, "limit": 50}).to_string();
+                let got = c.send("GET", &qin("/v1/confqordtool:q", &input), &[], None)?;
+                status(&got, 200)?;
+                if got.body.contains("hidden-") {
+                    return Err(format!("an unreadable value reached the page: {}", truncate(&got.body)));
+                }
+                let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))?;
+                let a = v["objects"].as_array().ok_or("`objects` must be an array")?;
+                Ok(a.iter().map(|o| (o["path"].as_str().unwrap_or_default().to_string(), o["orderValue"].clone())).collect())
+            };
+            let ctrl = rows(c, "rk", false)?;
+            let want_ctrl: Vec<(String, serde_json::Value)> =
+                [("confqord/2", "a"), ("confqord/1", "b"), ("confqord/3", "c")].iter().map(|(p, v)| (p.to_string(), serde_json::json!(v))).collect();
+            if ctrl != want_ctrl {
+                return Err(format!("control: orderBy a readable property must rank on its value: {ctrl:?}"));
+            }
+            for (descending, paths) in [(false, ["confqord/1", "confqord/2", "confqord/3"]), (true, ["confqord/3", "confqord/2", "confqord/1"])] {
+                let got = rows(c, "secret", descending)?;
+                let want: Vec<(String, serde_json::Value)> = paths.iter().map(|p| (p.to_string(), serde_json::json!(""))).collect();
+                if got != want {
+                    return Err(format!("orderBy an unreadable property (descending={descending}) must give path order with every order-value text(\"\"): {got:?}"));
+                }
+            }
+            Ok(())
+        });
+    }
     // Listing by prefix (ADR-0028 amendment, restact#456): `prefix=P` (empty or ending in
     // '/') lists only objects whose path begins with P. A prefix that does not end in '/'
     // or that no object path can begin with is `400 invalid-input`. A page token is bound
