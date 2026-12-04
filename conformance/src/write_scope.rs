@@ -189,6 +189,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     // A host at the atomic-invocation level withdraws object-cas and refuses set-at-if outright (501), so the cell
     // has nothing to scope there.
     let object_cas = r.features.contains("object-cas");
+    let accessor_dispatch = r.features.contains("bare-path-accessor-dispatch");
 
     // The six rows of the stranger's action: Bob's public action writes wherever the caller names.
     r.run("OPT/WSCOPE-ROWS", opt, |c| {
@@ -425,22 +426,17 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         ok2xx(&r3, "a PUT inside the scope")?;
         has(c, &a, "wsput/held", r#""k":"new""#, "the permitted PUT")
     });
-    // PATCH reaches an accessor verb, so the cell deploys one; it skips where the server refuses that deploy or answers 405 to the PATCH.
-    if gate_js(r, has_js, "OPT/WSCOPE-PATCH") {
+    // PATCH reaches an accessor verb, so the cell needs accessor dispatch; it skips where the server does not advertise it.
+    if !accessor_dispatch {
+        r.absent("OPT/WSCOPE-PATCH", "bare-path-accessor-dispatch");
+    } else if gate_js(r, has_js, "OPT/WSCOPE-PATCH") {
     r.run("OPT/WSCOPE-PATCH", opt, |c| {
         // Seeded before the accessor exists: with dispatch on, a PUT after the deploy would run it and write k itself.
         // A rerun drops the accessor an earlier run left (404 when there is none).
         call(c, &a, "DELETE", "/v1/wspatch/%7Bid%7D:update/code", None, None, None)?;
         seed(c, &a, "wspatch/o1", r#"{"seed":"1"}"#)?;
         seed(c, &a, "wspatch/ctl", r#"{"seed":"1"}"#)?;
-        // Sent directly, not through deploy_js: a refused accessor deploy is a skip, not a failure.
-        let h = [("authorization", a.as_str()), ("content-type", "text/javascript")];
-        let q = "/v1/modules?verb=wspatch/%7Bid%7D:update&kind=action&lang=text/javascript&exec=public&object=allow&wall_ms=30000";
-        let src = r#"function invoke(i){ obj.set("k", "v1"); return "ok"; }"#;
-        let dep = c.send("POST", q, &h, Some(src.as_bytes()))?;
-        if ![200, 201].contains(&dep.status) {
-            return Err(format!("{UNAVAILABLE}cannot deploy an :update accessor here ({}): {}", dep.status, truncate(&dep.body)));
-        }
+        deploy_js(c, &a, "wspatch/%7Bid%7D:update", "action", r#"function invoke(i){ obj.set("k", "v1"); return "ok"; }"#, "")?;
         let tx = Some("text/plain");
         let control = call(c, &a, "PATCH", "/v1/wspatch/ctl", None, tx, Some(b"x"))?;
         if control.status == 405 {
