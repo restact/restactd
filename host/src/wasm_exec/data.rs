@@ -4966,6 +4966,20 @@ pub(crate) fn write_stateless_refusal(
     Ok(())
 }
 
+/// The invocation write scope's refusal (ADR-0187): a write by a frame the scope binds, whose `target` the scope does
+/// not hold, is `forbidden` with one fixed sentence. Pure and decided from the target's path alone, so every write site
+/// calls it BEFORE it reads anything stored there and an existing, an absent and an unreadable object answer alike.
+pub(crate) fn write_scope_refusal(
+    scope: Option<&crate::write_scope::TreeWriteScope>,
+    frame: &Principal,
+    target: &str,
+) -> std::result::Result<(), InvokeError> {
+    match scope {
+        Some(s) if s.binds(frame) && !s.contains(target) => Err(InvokeError::Forbidden(crate::write_scope::REFUSAL.to_string())),
+        _ => Ok(()),
+    }
+}
+
 /// The write-authorization core of `write_object_props` (ADR-0034/ADR-0031,
 /// factored out for ADR-0046): every per-name gate, evaluated against an
 /// arbitrary CURRENT view of the object's attrs — a fresh reload under the
@@ -9391,7 +9405,7 @@ mod tests {
             d.instance_attrs.insert("ip".into(), "i".into());
             d.wrote_instance.insert("ip".into());
             arm(&probe);
-            super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
+            super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
             assert_write_event_precedes_delete(&probe, "onChange");
         }
     }
@@ -11394,7 +11408,7 @@ mod tests {
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
         let sub = tracing_subscriber::registry().with(layer.clone());
         tracing::subscriber::with_default(sub, || {
-            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice(), exec.ctx.atomic_invocation);
+            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice(), exec.ctx.atomic_invocation, None);
         });
         assert_eq!(store.injected(), 1, "the commit reload fault must fire");
         layer
@@ -11994,7 +12008,7 @@ mod tests {
                 d.instance_attrs.remove(name);
                 d.wrote_instance.insert(name.into());
                 let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
                 assert!(
                     matches!(&r, Err(InvokeError::Forbidden(m)) if *m == format!("'{name}' is in a reserved namespace")),
                     "[atomic={atomic}] {name}: {r:?}"
@@ -12030,7 +12044,7 @@ mod tests {
             },
         );
         let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
         assert!(
             matches!(&r, Err(InvokeError::Forbidden(m)) if m == "'$policy' is in a reserved namespace"),
             "{r:?}"
@@ -12060,7 +12074,7 @@ mod tests {
         d.wrote_instance.insert("ip".into());
         d.shared_attrs.insert("sp".into(), "s".into());
         d.wrote_shared.insert("sp".into());
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
         assert!(
             matches!(&r, Err(InvokeError::Refused { code, .. }) if code == "ancestor-claim"),
             "the commit's creation is refused: {r:?}"
@@ -12409,7 +12423,7 @@ mod tests {
         cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
         exec.ctx.store.put_attrs("m1/1", &cur).expect("corrupt");
         let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
         assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
         assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "nothing committed");
     }
@@ -12482,7 +12496,7 @@ mod tests {
         cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
         exec.ctx.store.put_attrs("m2/1", &cur).expect("corrupt");
         let before = exec.ctx.store.get_attrs("m2/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
         assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
         assert_eq!(exec.ctx.store.get_attrs("m2/1").expect("attrs"), before, "nothing committed");
     }
@@ -12651,7 +12665,7 @@ mod tests {
             }
             exec.ctx.store.put_attrs("m3/1", &cur).expect("corrupt");
             let before = exec.ctx.store.get_attrs("m3/1").expect("attrs");
-            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
             assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[{shape}] {r:?}");
             assert_eq!(exec.ctx.store.get_attrs("m3/1").expect("attrs"), before, "[{shape}] nothing committed");
         }

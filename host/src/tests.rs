@@ -8,6 +8,9 @@ pub(crate) mod listen_hyper_cap_tests;
 pub(crate) mod listen_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_http_tests;
+/// ADR-0187: the invocation write scope's parser, layers and the request's own write.
+#[cfg(test)]
+pub(crate) mod write_scope_tests;
 /// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
 #[cfg(test)]
 pub(crate) mod unread_body_keepalive_tests;
@@ -444,6 +447,10 @@ pub(crate) mod set_subject_tests;
 #[cfg(test)]
 pub(crate) mod read_limiter_tests;
 pub(crate) mod sse_event_gate_tests;
+
+/// ADR-0187: the invocation write scope across the isolation worker, an async operation and an idempotent replay.
+#[cfg(test)]
+pub(crate) mod write_scope_wire_tests;
 
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]

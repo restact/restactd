@@ -383,6 +383,12 @@ impl Drop for InvocationEventScope {
     }
 }
 
+/// The bytes the running invocation has published so far, for the tests that show a refused publish charged nothing.
+#[cfg(test)]
+pub(crate) fn invocation_event_bytes() -> usize {
+    INVOCATION_EVENT_BYTES.with(|c| c.get())
+}
+
 /// Count one publish against the running invocation's total, refusing it when that would pass the ring
 /// budget. A refused publish adds nothing.
 pub fn charge_invocation_event(topic: &str, name: &str, data: &str) -> Result<(), String> {

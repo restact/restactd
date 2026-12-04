@@ -62,6 +62,18 @@ impl NativeCtx {
         Ok(())
     }
 
+    /// The write scope this frame's call tree runs under (ADR-0187).
+    #[cfg(test)]
+    pub(crate) fn tree_write_scope(&self) -> Option<&Arc<crate::write_scope::TreeWriteScope>> {
+        self.inner.write_scope.as_ref()
+    }
+
+    /// The real subject this frame runs as.
+    #[cfg(test)]
+    pub(crate) fn frame_subject(&self) -> Option<String> {
+        self.inner.principal.subject.clone()
+    }
+
     /// The per-invocation object-data buffer (merged into the store on success).
     pub(super) fn committed_data(&self) -> Option<&ObjData> {
         self.inner.data.as_ref()
