@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wleeaf <ts.solidarity@gmail.com>
+Date: Fri, 30 Oct 2026 18:37:32 +0300
+Subject: [PATCH] Fix use-after-free when freeing a WeakMap with symbol values
+
+A WeakMap whose values are symbols that are also its keys (a WeakMap that maps a symbol to another symbol, or an
+object to a symbol that is itself a key) freed each record's value inside the same walk that removed its weak
+reference. When that value was the last reference to a symbol, freeing it reset and freed every record of the same map
+keyed by that symbol, and if the next record in the walk was one of them the loop went on with freed memory: a heap
+use-after-free in the runner's linear memory, or a trap on the `wr != NULL` assertion in delete_map_weak_ref. A verb's
+script reaches it with plain WeakMap and Symbol calls and no capability; a trap ends the call as a runner fault.
+js_map_finalizer now removes the weak references of every record first and frees the values in a second pass, as
+reset_weak_ref does, so freeing a value cannot reach the records of the map being finalized. Map and Set are
+unchanged. quickjs-ng's tests/bug1835.js is not taken.
+
+Backported from quickjs-ng/quickjs 25a005b4c (quickjs-ng#1844).
+Upstream: https://github.com/quickjs-ng/quickjs/commit/25a005b4c5e51bd8b517c77c1abe053f81d086ce
+License: MIT
+---
+ quickjs.c |   14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index a91e6d95f..79182ad36 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -53933,12 +53933,20 @@ static void js_map_finalizer(JSRuntime *rt, JSValueConst val)
+     if (s) {
+         /* if the object is deleted we are sure that no iterator is
+            using it */
++        if (s->is_weak) {
++            /* first pass to remove the weak references, so that freeing
++               a value (e.g. a symbol that is also a key of this map)
++               cannot reset and free records we have yet to visit */
++            list_for_each(el, &s->records) {
++                mr = list_entry(el, JSMapRecord, link);
++                if (!mr->empty)
++                    delete_map_weak_ref(rt, mr);
++            }
++        }
+         list_for_each_safe(el, el1, &s->records) {
+             mr = list_entry(el, JSMapRecord, link);
+             if (!mr->empty) {
+-                if (s->is_weak)
+-                    delete_map_weak_ref(rt, mr);
+-                else
++                if (!s->is_weak)
+                     JS_FreeValueRT(rt, mr->key);
+                 JS_FreeValueRT(rt, mr->value);
+             }
