@@ -1163,3 +1163,58 @@ fn ident_pairwise_py_runs_without_the_hop_when_composition_is_not_advertised() {
 fn ident_pairwise_py_runs_the_hop_when_composition_is_advertised() {
     leg_gate_with_composition(&PAIRWISE_PY);
 }
+
+// ---- write-scope cells skip without the features they use (restactd#1936) -------------------------
+
+/// Advertises the write scope plus `extra`. Deploys answer `201`, a props read `404`, anything else `404`.
+fn wscope_server(extra: &[&str]) -> stub::Stub {
+    let mut features = vec!["invocation-write-scope"];
+    features.extend_from_slice(extra);
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(features);
+    serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+        ("POST", "/v1/modules") => Reply::json(201, json!({})),
+        _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+    })
+}
+
+fn wscope_run(srv: &stub::Stub, only: &str) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixtures = with_all_fixtures(dir.path());
+    fixtures.push(("RESTACT_FIX_OBJPROBE", dummy_fixture(dir.path(), "objprobe.wasm")));
+    fixtures.push(("RESTACT_FIX_BYTES", dummy_fixture(dir.path(), "bytes.wasm")));
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_TOKEN_ALICE", "alice-tok"));
+    env.push(("RESTACT_TOKEN_BOB", "bob-tok"));
+    env.push(("RESTACT_CONFORMANCE_ONLY", only));
+    run_conformance(&srv.base, &env)
+}
+
+#[test]
+fn wscope_set_bytes_cells_skip_without_object_binary_write() {
+    let srv = wscope_server(&[]);
+    let r = wscope_run(&srv, "OPT/WSCOPE-SETBYTES");
+    for id in ["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"] {
+        assert_eq!(r.tag(id), "SKIP", "{id}\n{}", r.dump());
+        assert!(r.detail(id).contains("object-binary-write"), "{id}: {}\n{}", r.detail(id), r.dump());
+    }
+}
+
+#[test]
+fn wscope_shared_skips_without_data_properties() {
+    let srv = wscope_server(&[]);
+    let r = wscope_run(&srv, "OPT/WSCOPE-SHARED");
+    assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "SKIP", "{}", r.dump());
+    assert!(r.detail("OPT/WSCOPE-SHARED").contains("data-properties"), "{}", r.dump());
+}
+
+/// As `OPT/DATAPLANE-04` does: a server that declares data properties in its own configuration need not expose
+/// `props`, so the cell that declares through it does not apply.
+#[test]
+fn wscope_shared_skips_when_props_is_not_exposed() {
+    let srv = wscope_server(&["data-properties"]);
+    let r = wscope_run(&srv, "OPT/WSCOPE-SHARED");
+    assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "SKIP", "{}", r.dump());
+    assert!(r.detail("OPT/WSCOPE-SHARED").contains("props"), "{}", r.dump());
+}
