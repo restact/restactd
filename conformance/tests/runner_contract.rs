@@ -1166,7 +1166,7 @@ fn ident_pairwise_py_runs_the_hop_when_composition_is_advertised() {
 
 // ---- write-scope cells skip without the features they use (restactd#1936) -------------------------
 
-/// Advertises the write scope plus `extra`. Deploys answer `201`, a `props` read `props`, anything else `404`.
+/// Advertises the write scope plus `extra`. Deploys answer `201`, a `/props` read answers `props`, anything else `404`.
 fn wscope_server(extra: &[&str], props: u16) -> stub::Stub {
     let mut features = vec!["invocation-write-scope"];
     features.extend_from_slice(extra);

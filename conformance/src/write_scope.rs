@@ -162,9 +162,7 @@ fn deny_then_allow(
     landed()
 }
 
-/// As `props_exposed`, but read as the verb's owner, since a `props` read follows the verb's read policy: a server
-/// with data properties need not expose `props`, and the cell that declares through it does not apply when a GET of it
-/// is not 200.
+/// As `props_exposed`, read as the verb's owner, since a `props` read follows the verb's read policy.
 fn props_owned(c: &Client, owner: &str, route_q: &str) -> Result<(), String> {
     let got = call(c, owner, "GET", &format!("/v1/{route_q}/props"), None, None, None)?;
     if got.status == 200 {
