@@ -195,7 +195,7 @@ Two data-plane enablers sit on this store:
 
 - **The query primitive (collections).** `Store::query` — ordered (by a property value), prefix-scoped,
   predicate-filtered, keyset-paginated — backs `GET /v1` object listing and the native `query`
-  capability (ACL-filtered above the store, so listing ⊆ readable). A default scan on Mem/Fs; a real
+  capability (ACL-filtered above the store, so listing ⊆ readable); a verb's query prefix outside the listing grammar is an empty page before any store read. A default scan on Mem/Fs; a real
   indexed SQL query with a `(order, path)` keyset on PostgreSQL.
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so

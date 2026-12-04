@@ -177,7 +177,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   -d @connector.json http://localhost:8080/v1/ws/1/connectors/api
 ```
 
-The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
+The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. `splice.headers` may not name `restact-hop-limit`, `restact-budget` or `restact-deadline`, which the protocol reserves, and the host sends none of them. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
 
 ```json
 {"detail":"\"ws/1/connectors/bad\" is created under the declared connector prefix … so it must be born governed …","restact_code":"connector-birth-ungoverned","status":422,…}

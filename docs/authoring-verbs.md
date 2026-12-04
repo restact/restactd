@@ -18,6 +18,10 @@ This page is the reference for all three. For a task-shaped walkthrough, start w
   it can reach. Everything else is denied.
 - A verb runs with the caller's authority, intersected with what it declared and what the
   target's policy allows. It can never do something the caller could not.
+- A verb that runs past its wall-clock limit ends with `504` `timeout`. A host call the verb starts after the limit
+  takes no effect: a write to another object, a `publish`, an `llm.complete` and a `compose` are refused, and a
+  `set` or `remove` on the bound object is dropped with the timeout. A refused call ends the verb, so it cannot be
+  caught and answered.
 
 See [The model in one page](concepts/overview.md) for the full model.
 
@@ -200,7 +204,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them. To see every child, page with `obj.query`.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
-- `query` reads a page of objects under a path prefix. A call still running past the invocation's wall-clock limit ends it with
+- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
@@ -335,7 +339,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
-| `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
+| `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix gives an empty page), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
@@ -501,7 +505,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent); always, without comparing, when the caller may write but not read the property |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
-| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`) |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` gives an empty page |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
 | `caller.subject()` | `identity.subject` | the caller's id (an opaque pairwise id by default), or `None` when anonymous |
 | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |

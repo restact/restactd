@@ -243,6 +243,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/ADDR-03" Core "Grammar";
     "CORE/ADDR-04" Core "Grammar";
     "CORE/ADDR-05" Core "Grammar";
+    "CORE/CALLS-SCHEME-01" Core "Grammar";
+    "CORE/PATH-UTF8-01" Core "Grammar";
+    "CORE/PATH-UTF8-02" Core "Grammar";
     "CORE/BASE-01" Core "Base URL";
     "CORE/BASE-02" Core "Base URL";
     "CORE/BASE-03" Core "Base URL";
@@ -437,6 +440,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/JS-COMPOSE-DENY" Core "Composition";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-METHOD" HttpVerbs "Verifying a delivery";
     "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
@@ -455,6 +459,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJPOL-READ-02" Core "Native representation";
     "OPT/OBJPOL-READ-03" Core "Native representation";
     "OPT/OBJQUERY-01" Objects "Object collection listing";
+    "OPT/OBJQUERY-PREFIX-01" Objects "Object Data Access";
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";

@@ -591,10 +591,6 @@ Used by:
   smallvec
   socket2
   spki
-  sqlx-core
-  sqlx-macros
-  sqlx-macros-core
-  sqlx-postgres
   sse-stream
   stable_deref_trait
   stacker
@@ -8091,6 +8087,10 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 Used by:
   sqlx
+  sqlx-core
+  sqlx-macros
+  sqlx-macros-core
+  sqlx-postgres
 --------------------------------------------------------------------------------
 Apache License
 Version 2.0, January 2004

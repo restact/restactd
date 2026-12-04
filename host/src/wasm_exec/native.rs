@@ -145,7 +145,8 @@ impl NativeCtx {
     /// Remove a property of ANOTHER object by path (`object.remove-at`), ACL-gated.
     pub fn remove_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string())
+        // A native frame has no wall, so the import never traps; the arm is for the signature.
+        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string()).map_err(|e| ie("internal", e.to_string()))?
     }
 
     // ---- compose (ADR-0009/0022) -----------------------------------------------
@@ -163,12 +164,8 @@ impl NativeCtx {
     pub fn publish(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
         // ADR-0120 D2 (also enforced inside `_EventHost::publish`).
-        _EventHost::publish(
-            &mut self.inner,
-            topic.to_string(),
-            name.to_string(),
-            data.to_string(),
-        )
+        // A native frame has no wall, so the import never traps; the arm is for the signature.
+        _EventHost::publish(&mut self.inner, topic.to_string(), name.to_string(), data.to_string()).map_err(|e| ie("internal", e.to_string()))?
     }
 
     // ---- identity (ADR-0027, ADR-0173 D9), ambient ------------------------------
@@ -314,7 +311,8 @@ impl NativeCtx {
     /// an uploaded `timeline:list` composes). Returns each readable object + an opaque,
     /// SEALED continuation token when more remain (ADR-0071 amendment); pass it back as
     /// `cursor` unchanged. A cursor this host did not issue for this exact query and caller
-    /// is `InvocationError { code: "invalid-input" }`.
+    /// is `InvocationError { code: "invalid-input" }`. A non-empty `prefix` must end in `/`, as the
+    /// object-listing prefix; any other prefix returns an empty page with no cursor and reads nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn query(
         &self,

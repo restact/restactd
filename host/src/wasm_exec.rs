@@ -143,6 +143,11 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.set-bytes-at": trappable,
         "rest-act:plugin/object.set-subject": trappable,
         "rest-act:plugin/object.set-subject-at": trappable,
+        // A call started past the frame's wall ends the frame as a trap too, so a guest cannot catch the
+        // refusal and go on.
+        "rest-act:plugin/object.remove-at": trappable,
+        "rest-act:plugin/event.publish": trappable,
+        "rest-act:plugin/llm.complete": trappable,
         // A pairwise subject needs the identity key; a frame without one traps rather than
         // answering the real value (ADR-0173).
         "rest-act:plugin/identity.subject": trappable,
@@ -3164,6 +3169,8 @@ impl HostState {
                 format!("verb '{}' is not granted the compose capability", self.verb),
             ));
         }
+        // The tree's deadline gates a child's start; this frame's own wall can pass first.
+        self.refuse_past_wall()?;
         let verb = crate::registry::join_verb_alias(&verb).into_owned();
         // Declared call graph (deny-by-default): an exact route, or a declared
         // `*:<verbName>` pattern admitting any object path (ADR-0043).
@@ -3419,6 +3426,20 @@ impl HostState {
         self.ctx.object_get_at_checked(&path, &name, &self.principal)
     }
 
+    /// A host call that starts after the frame's wall takes no effect: it is refused before it touches the
+    /// store, the event bus or a provider. A call already running at the wall may finish. Fuel and epoch
+    /// interruption only run while guest code does, so this is what closes the gap between the wall and the
+    /// guest's next epoch check. The import's wrapper (`trap_on_probe_timeout`) turns the refusal into a
+    /// trap, so a guest cannot catch it and go on.
+    fn refuse_past_wall(&self) -> std::result::Result<(), InvocationError> {
+        if !self.wall.expired() {
+            return Ok(());
+        }
+        self.wall.refused.store(true, Ordering::Release);
+        note_probe_timeout();
+        Err(ie("timeout", "the verb's wall-clock limit passed before this call started".into()))
+    }
+
     fn set_at_value(
         &mut self,
         path: String,
@@ -3430,6 +3451,7 @@ impl HostState {
         // `set`, which repeats them, so this call is what covers the foreign write path.
         self.write_refusal()?;
         refuse_nul(Some(&path), &name, &[&value])?;
+        self.refuse_past_wall()?;
         // A `set-at` targeting the verb's OWN bound object routes to the buffered
         // `set` (uniform read-your-writes via `get` + success-gated merge), so the
         // same key never has divergent in-invocation views; only writes to a
@@ -3492,6 +3514,7 @@ impl HostState {
         if let Some(e) = &expected {
             refuse_nul(None, "", &[e])?;
         }
+        self.refuse_past_wall()?;
         // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
         // invocation executes at the `atomic-invocation` level — no compare, no
         // write. A CAS against committed state cannot join a buffered frame:
@@ -3566,6 +3589,8 @@ impl HostState {
             return Err(ie("forbidden", "object-data state unavailable".into()));
         }
         refuse_nul(path.as_deref(), "", &[])?;
+        // The bytes are written through to the blob store at the call, bound object or not.
+        self.refuse_past_wall()?;
         // A `set-bytes-at` of the verb's OWN bound object is `set-bytes`.
         let bound_path = self.data.as_ref().map(|d| d.object_path.clone());
         let bound = match (&path, &bound_path) {
@@ -4255,40 +4280,44 @@ impl rest_act::plugin::object::Host for HostState {
         trap_on_probe_timeout(self.set_at_value(path, name, v, check_only))
     }
 
-    fn remove_at(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
-        refuse_nul(Some(&path), &name, &[])?;
-        // A `remove-at` of the verb's own bound object is `remove`.
-        let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
-        if is_bound {
-            return self.remove(name);
-        }
-        self.scope_refusal(&path)?;
-        if self.atomic() {
-            return self.buffer_foreign_remove(path, name);
-        }
-        self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
-        // The removal may have exposed an ancestor's value to an `inherit` property of the
-        // bound object: forget what the snapshot seeded for the name, so the next `get` re-resolves.
-        if let Some(d) = self.data.as_mut() {
-            d.inherited.remove(&name);
-            d.inherit_checked.remove(&name);
-        }
-        Ok(())
+    fn remove_at(&mut self, path: String, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
+            if !self.effective.data {
+                return Err(ie(
+                    "forbidden",
+                    format!(
+                        "verb '{}' is not granted the object-data capability",
+                        self.verb
+                    ),
+                ));
+            }
+            if self.kind == VerbKind::Function {
+                return Err(ie(
+                    "forbidden-side-effect",
+                    format!("function '{}' may not write object data", self.verb),
+                ));
+            }
+            refuse_nul(Some(&path), &name, &[])?;
+            self.refuse_past_wall()?;
+            // A `remove-at` of the verb's own bound object is `remove`.
+            let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
+            if is_bound {
+                return self.remove(name);
+            }
+            self.scope_refusal(&path)?;
+            if self.atomic() {
+                return self.buffer_foreign_remove(path, name);
+            }
+            self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
+            // The removal may have exposed an ancestor's value to an `inherit` property of the
+            // bound object: forget what the snapshot seeded for the name, so the next `get` re-resolves.
+            if let Some(d) = self.data.as_mut() {
+                d.inherited.remove(&name);
+                d.inherit_checked.remove(&name);
+            }
+            Ok(())
+        })())
     }
 
     fn shape(&mut self) -> wasmtime::Result<rest_act::plugin::object::ObjectShape> {
@@ -4362,6 +4391,11 @@ impl rest_act::plugin::object::Host for HostState {
         // exactly as `shape`/`shape-at` do (an empty page, not an error — a read-denied
         // result is indistinguishable from an empty one throughout this interface).
         if !self.effective.data {
+            return Ok(empty_query_page());
+        }
+        // A prefix outside the listing grammar is an empty page whatever the cursor holds, so it is judged
+        // before the cursor is looked at.
+        if crate::object_list::prefix_refusal(&prefix).is_some() {
             return Ok(empty_query_page());
         }
         // ADR-0071 A2/A5: the cursor is a SEALED token carried in `order-value`; `path` is
@@ -4454,81 +4488,85 @@ impl rest_act::plugin::event::Host for HostState {
         topic: String,
         name: String,
         data: String,
-    ) -> std::result::Result<(), InvocationError> {
-        if !self.effective.event {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the event-publish capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): publishing an event is an observable side effect, so
-        // a `function` (a `GET`) may not publish.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not publish events", self.verb),
-            ));
-        }
-        // Before the topic is validated and before the payload is charged, retained, buffered or delivered, as for
-        // `set-at`: a refused event leaves no trace.
-        self.scope_refusal(&topic)?;
-        if topic.len() > crate::events::MAX_TOPIC_BYTES {
-            return Err(ie(
-                "invalid-input",
-                format!("event topic is {} bytes; limit is {}", topic.len(), crate::events::MAX_TOPIC_BYTES),
-            ));
-        }
-        if !is_addressable_object_path(&topic) {
-            return Err(ie(
-                "invalid-input",
-                // ADR-0140: never echo a topic holding U+0000; any other topic is named.
-                if topic.contains('\0') {
-                    "the topic contains U+0000, which is not allowed".to_string()
-                } else {
-                    format!("'{topic}' is not an addressable topic path")
-                },
-            ));
-        }
-        if !crate::events::event_name_is_valid(&name) {
-            return Err(ie(
-                "invalid-input",
-                "event name must be 1-128 bytes with no control characters".to_string(),
-            ));
-        }
-        if crate::events::RESERVED_EVENT_NAMES.contains(&name.as_str()) {
-            return Err(ie(
-                "forbidden",
-                "this event name is reserved for the server".to_string(),
-            ));
-        }
-        let publisher = crate::events::verb_publisher(&self.route_pattern);
-        // The payload plus the stamp it will carry is already a floor on the stored size, so an
-        // oversized payload is refused before it is parsed or copied.
-        crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("payload-too-large", m))?;
-        let data = crate::events::stamp_publisher(&data, &publisher)
-            .map_err(|m| ie("invalid-input", m.to_string()))?;
-        // The cap counts the data as stored, `$publisher` included.
-        crate::events::check_event_data_len(&data).map_err(|m| ie("payload-too-large", m))?;
-        // What one invocation publishes in total is bounded too.
-        crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("payload-too-large", m))?;
-        // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
-        // not advertised in discovery — so the guest publish capability must also be
-        // inert (a no-op), or the kill-switch would be incomplete. Keeping the call
-        // a success (rather than a trap) avoids breaking a verb that opportunistically
-        // publishes; the event is simply dropped.
-        if !self.ctx.events_enabled {
-            return Ok(());
-        }
-        // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
-        if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
-            h.buffer_event(topic, name, data);
-            return Ok(());
-        }
-        self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
-        Ok(())
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
+            if !self.effective.event {
+                return Err(ie(
+                    "forbidden",
+                    format!(
+                        "verb '{}' is not granted the event-publish capability",
+                        self.verb
+                    ),
+                ));
+            }
+            // Function purity (C2): publishing an event is an observable side effect, so
+            // a `function` (a `GET`) may not publish.
+            if self.kind == VerbKind::Function {
+                return Err(ie(
+                    "forbidden-side-effect",
+                    format!("function '{}' may not publish events", self.verb),
+                ));
+            }
+            // Before the topic is validated and before the payload is charged, retained, buffered or delivered, as for
+            // `set-at`: a refused event leaves no trace.
+            self.scope_refusal(&topic)?;
+            if topic.len() > crate::events::MAX_TOPIC_BYTES {
+                return Err(ie(
+                    "invalid-input",
+                    format!("event topic is {} bytes; limit is {}", topic.len(), crate::events::MAX_TOPIC_BYTES),
+                ));
+            }
+            if !is_addressable_object_path(&topic) {
+                return Err(ie(
+                    "invalid-input",
+                    // ADR-0140: never echo a topic holding U+0000; any other topic is named.
+                    if topic.contains('\0') {
+                        "the topic contains U+0000, which is not allowed".to_string()
+                    } else {
+                        format!("'{topic}' is not an addressable topic path")
+                    },
+                ));
+            }
+            if !crate::events::event_name_is_valid(&name) {
+                return Err(ie(
+                    "invalid-input",
+                    "event name must be 1-128 bytes with no control characters".to_string(),
+                ));
+            }
+            if crate::events::RESERVED_EVENT_NAMES.contains(&name.as_str()) {
+                return Err(ie(
+                    "forbidden",
+                    "this event name is reserved for the server".to_string(),
+                ));
+            }
+            self.refuse_past_wall()?;
+            let publisher = crate::events::verb_publisher(&self.route_pattern);
+            // The payload plus the stamp it will carry is already a floor on the stored size, so an
+            // oversized payload is refused before it is parsed or copied.
+            crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("payload-too-large", m))?;
+            let data = crate::events::stamp_publisher(&data, &publisher)
+                .map_err(|m| ie("invalid-input", m.to_string()))?;
+            // The cap counts the data as stored, `$publisher` included.
+            crate::events::check_event_data_len(&data).map_err(|m| ie("payload-too-large", m))?;
+            // What one invocation publishes in total is bounded too.
+            crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("payload-too-large", m))?;
+            // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
+            // not advertised in discovery — so the guest publish capability must also be
+            // inert (a no-op), or the kill-switch would be incomplete. Keeping the call
+            // a success (rather than a trap) avoids breaking a verb that opportunistically
+            // publishes; the event is simply dropped.
+            if !self.ctx.events_enabled {
+                return Ok(());
+            }
+            // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
+            if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
+                h.buffer_event(topic, name, data);
+                return Ok(());
+            }
+            self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
+            Ok(())
+        })())
     }
 }
 
@@ -4753,7 +4791,7 @@ impl rest_act::plugin::llm::Host for HostState {
     fn complete(
         &mut self,
         req: rest_act::plugin::llm::CompletionRequest,
-    ) -> std::result::Result<rest_act::plugin::llm::Completion, InvocationError> {
+    ) -> wasmtime::Result<std::result::Result<rest_act::plugin::llm::Completion, InvocationError>> {
         // D2.2's own precedent (`egress.rs`'s `mediated_call`/
         // `mediated_call_inner` split): the process-env read stays at this
         // ONE call site, everything else is a plain parameter — fix round 1
@@ -4775,7 +4813,8 @@ impl rest_act::plugin::llm::Host for HostState {
         // process never configures the mediated-egress feature at all.
         // `egress::mediated_call`'s identical wrapper (`egress.rs:1241`)
         // remains its own, separate seam — not pinned by this test.
-        self.complete_inner(std::env::var("RESTACT_WORKER").is_ok(), req)
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        trap_on_probe_timeout(self.complete_inner(std::env::var("RESTACT_WORKER").is_ok(), req))
     }
 }
 
@@ -4801,6 +4840,9 @@ impl HostState {
         if let Some(e) = llm_refusal(in_worker, self.effective.llm, self.kind, &self.verb) {
             return Err(e);
         }
+        // A call started after the wall never reaches the provider or the ledger, and does not count
+        // against the tree's call cap.
+        self.refuse_past_wall()?;
         // D3: the per-invocation-tree call cap. `llm_calls` is shared down the
         // WHOLE composition tree exactly like the fuel `pool` (cloned at every
         // `HostState` construction site — see `invoke_core`/
@@ -4833,6 +4875,7 @@ impl HostState {
             &self.call_stack.billing(&self.invoker),
             &self.verb,
             converted,
+            self.wall.deadline,
             self.write_scope.as_deref().filter(|s| s.binds(&self.principal)),
         ) {
             Ok(resp) => Ok(rest_act::plugin::llm::Completion {
@@ -5045,7 +5088,7 @@ fn write_probe_scope(frame_deadline: Option<std::time::Instant>) -> crate::store
 /// A creating write whose ancestor-creation probe ran past its deadline ends the frame as a trap, so a
 /// guest cannot catch the error and go on (ADR-0118). Only the probe's own timeout does: any other
 /// `timeout` a write returns stays a value the guest sees, as does every other refusal.
-fn trap_on_probe_timeout(r: std::result::Result<(), InvocationError>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+fn trap_on_probe_timeout<T>(r: std::result::Result<T, InvocationError>) -> wasmtime::Result<std::result::Result<T, InvocationError>> {
     match r {
         Err(e) if e.code == "timeout" && PROBE_TIMED_OUT.with(|c| c.replace(false)) => {
             Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Timeout)))
@@ -5081,7 +5124,7 @@ mod probe_timeout_trap_tests {
     #[test]
     fn another_refusal_is_a_value_even_with_the_probe_mark_set() {
         note_probe_timeout();
-        let r = trap_on_probe_timeout(Err(ie("forbidden", "no".into()))).expect("not a trap");
+        let r = trap_on_probe_timeout::<()>(Err(ie("forbidden", "no".into()))).expect("not a trap");
         assert_eq!(r.expect_err("the guest's value").code, "forbidden");
         assert!(trap_on_probe_timeout(Ok(())).expect("ok").is_ok());
     }
@@ -5200,14 +5243,40 @@ fn compose_invoke_trampoline(
     let lent = caller.get_fuel().unwrap_or(0);
     // Only lend if we could zero the parent first — otherwise the same fuel would be
     // counted in both the pool and the (still-fueled) parent store (double-spend).
-    if lent > 0 && caller.set_fuel(0).is_ok() {
+    let out = if lent > 0 && caller.set_fuel(0).is_ok() {
         refund_fuel(&pool, lent);
         let out = caller.data_mut().compose_invoke_inner(verb, input);
         let reclaim = reserve_fuel(&pool, lent);
         let _ = caller.set_fuel(reclaim);
-        Ok((out,))
+        out
     } else {
-        Ok((caller.data_mut().compose_invoke_inner(verb, input),))
+        caller.data_mut().compose_invoke_inner(verb, input)
+    };
+    trap_on_own_wall_refusal(&caller.data().wall, out).map(|o| (o,))
+}
+
+/// This frame's own refusal for starting past its wall ends the frame as a trap; a child's `timeout` is an
+/// ordinary value the guest sees, and the frame's own flag tells the two apart.
+fn trap_on_own_wall_refusal(
+    wall: &WallGuard,
+    out: std::result::Result<Vec<u8>, InvocationError>,
+) -> wasmtime::Result<std::result::Result<Vec<u8>, InvocationError>> {
+    if wall.refused() && matches!(&out, Err(e) if e.code == "timeout") {
+        return Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Timeout)));
+    }
+    Ok(out)
+}
+
+/// The verdict on a frame's result once its wall is known. Host calls can carry a frame past its wall
+/// without reaching a guest epoch check, so a success returned past the armed deadline is a timeout; an
+/// error keeps its own code, except a guest error after the frame was refused a call for starting past the
+/// wall, which is the guest reporting that refusal.
+fn settle_at_wall(r: std::result::Result<Vec<u8>, InvokeError>, wall: &WallGuard) -> std::result::Result<Vec<u8>, InvokeError> {
+    let ended_by_wall = r.is_ok() || (wall.refused() && matches!(r, Err(InvokeError::Guest { .. })));
+    if wall.expired() && ended_by_wall {
+        Err(InvokeError::Timeout)
+    } else {
+        r
     }
 }
 
@@ -5247,9 +5316,7 @@ fn instantiate_and_call(
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
-    // Host calls can carry a frame past its wall without reaching a guest epoch check, so a success
-    // returned past this frame's armed deadline is a timeout; an error keeps its own code.
-    let r = if r.is_ok() && store.data().wall.expired() { Err(InvokeError::Timeout) } else { r };
+    let r = settle_at_wall(r, &store.data().wall);
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
@@ -5272,6 +5339,10 @@ fn instantiate_and_call(
 struct WallGuard {
     deadline: Option<std::time::Instant>,
     slack: std::time::Duration,
+    /// Set when a host call was refused for starting past the deadline, so the frame ends as a timeout
+    /// even if the guest caught the refusal and returned its own error. The compose trampoline reads it
+    /// to tell this frame's own refusal, which traps, from a child's `timeout`, which is a value.
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl WallGuard {
@@ -5291,6 +5362,10 @@ impl WallGuard {
 
     fn expired(&self) -> bool {
         self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    }
+
+    fn refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
     }
 }
 
@@ -7852,6 +7927,48 @@ mod llm_call_site_tests {
         assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
     }
 
+    /// A call started after the frame's wall is refused before it reaches the provider or the ledger;
+    /// the control above (`an_admitted_frame_reaches_the_stub_and_advances_the_counter`) shows the
+    /// same frame with the wall ahead connects.
+    #[test]
+    fn a_call_started_after_the_wall_never_reaches_the_provider() {
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.wall.deadline = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+        assert!(state.wall.expired(), "the fixture's wall must have passed");
+        state
+            .complete_inner(false, one_message_req())
+            .expect_err("a call started after the wall must be refused");
+        assert_eq!(listener.connections(), 0, "a call started after the wall reached the provider");
+        let (egress_calls, _, _) = exec.ctx().quotas().egress_usage("alice");
+        assert_eq!(egress_calls, 0, "a call started after the wall debited the egress ledger");
+    }
+
+    /// A provider that never answers is cut to the frame's time left, not the egress ceiling, so the call
+    /// ends within about a tick of the wall.
+    #[test]
+    fn a_provider_that_hangs_is_cut_to_the_frames_time_left() {
+        let server = crate::tests::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+            let Some(mut sock) = incoming.next() else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        });
+        let exec = executor_with(server.addr.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.wall.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        state.complete_inner(false, one_message_req()).expect_err("a hung provider must not complete");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the call outlived the frame's time left by {:?}",
+            started.elapsed()
+        );
+    }
+
     /// ADR-0187: a frame the write scope binds goes only through a connector the scoping caller owns, and a frame
     /// it does not bind is unaffected. The connector here is alice's: a bound bob frame (scope rooted at bob) is refused
     /// before any send even though bob may read the connector, alice's own frame is admitted under a scope rooted at
@@ -8370,6 +8487,9 @@ pub(crate) mod store_read_fault_tests;
 
 #[cfg(test)]
 mod set_at_if_non_reader_tests;
+
+#[cfg(test)]
+mod wall_effects_tests;
 
 #[cfg(test)]
 mod write_scope_tests;

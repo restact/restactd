@@ -221,12 +221,15 @@ pub(crate) fn complete(
     verb: &str,
     req: CompletionRequest,
 ) -> Result<CompletionResponse, LlmError> {
-    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req, None)
+    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req, None, None)
 }
 
 /// [`complete`] with the tree's cost account, which pays the call's egress tallies; the budget
-/// reservation stays with the billed principal. `scope` is the write scope when it binds the calling frame: the call is
-/// then refused unless the scoping caller owns the connector (ADR-0187).
+/// reservation stays with the billed principal. `deadline` is the calling frame's wall-clock deadline;
+/// the provider timeout is cut to what is left of it when the request goes out, so a call running at the wall ends
+/// within about a tick. `scope` is the write scope when it binds the calling frame: the call is then refused unless
+/// the scoping caller owns the connector (ADR-0187).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn complete_for(
     ctx: &ExecCtx,
     principal: &Principal,
@@ -234,6 +237,7 @@ pub(crate) fn complete_for(
     account: &CostAccount,
     verb: &str,
     req: CompletionRequest,
+    deadline: Option<std::time::Instant>,
     scope: Option<&crate::write_scope::TreeWriteScope>,
 ) -> Result<CompletionResponse, LlmError> {
     let cfg = match ctx.egress_config() {
@@ -249,7 +253,7 @@ pub(crate) fn complete_for(
     };
     let requested_model = req.model.clone();
     let mut out = DispatchOut::default();
-    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, scope, &mut out);
+    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, deadline, scope, &mut out);
     let DispatchOut { plane, provider, reserved } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
@@ -467,6 +471,7 @@ fn dispatch(
     account: &CostAccount,
     verb: &str,
     req: &CompletionRequest,
+    deadline: Option<std::time::Instant>,
     scope: Option<&crate::write_scope::TreeWriteScope>,
     out: &mut DispatchOut,
 ) -> Result<MediatedResponse, LlmError> {
@@ -576,7 +581,7 @@ fn dispatch(
             ),
         ));
     }
-    let prepared = Prepared {
+    let mut prepared = Prepared {
         connector: req.connector.clone(),
         destination: parsed.destination.clone(),
         // The module doc's seam note: host ceilings only, no per-connector
@@ -785,6 +790,13 @@ fn dispatch(
             estimate_usd_micros,
             pricing: parsed.pricing.clone(),
         });
+        // Cut to the frame's time left as late as this layer can: the connector, budget and secret steps
+        // are behind us. `send` resolves the destination before ureq's clock starts, so a slow lookup is
+        // not covered.
+        if let Some(deadline) = deadline {
+            let left = u64::try_from(deadline.saturating_duration_since(std::time::Instant::now()).as_millis()).unwrap_or(u64::MAX);
+            prepared.limits.timeout_ms = prepared.limits.timeout_ms.min(left.max(1));
+        }
         egress::send(cfg, &prepared, &spliced)
     })();
     // D7.1's backstop, applied to EVERY plane the caller can see — mirrors
@@ -2658,7 +2670,7 @@ mod tests {
         scope: Option<&crate::write_scope::TreeWriteScope>,
     ) -> Result<CompletionResponse, LlmError> {
         let account = CostAccount::principal(principal.label());
-        complete_for(exec.ctx(), principal, principal, &account, TEST_VERB, req(one_message()), scope)
+        complete_for(exec.ctx(), principal, principal, &account, TEST_VERB, req(one_message()), None, scope)
     }
 
     /// A connector another owner holds, readable by alice: under a scope rooted at alice the call is `forbidden` with the
@@ -3888,7 +3900,7 @@ mod tests {
         );
         let cfg = exec.ctx().egress_config().expect("egress configured").clone();
         let mut out = DispatchOut::default();
-        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), None, &mut out)
+        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), None, None, &mut out)
             .expect_err("the secret reference is never seeded, so D4's read gate refuses");
         // n-8: assert the error CODE, not merely that
         // dispatch failed — the same strengthening `i5_…` already applies,
