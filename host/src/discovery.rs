@@ -326,6 +326,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // every verb-management write, `If-None-Match: *` create-only on
         // `POST /v1/modules`. Unconditional.
         "verb-conditional-requests",
+        // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
+        // Unconditional, with no off-switch.
+        "invocation-write-scope",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

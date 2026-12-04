@@ -647,6 +647,10 @@ path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on
 attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
 	./scripts/attested-codes-test.sh
 
+.PHONY: write-scope-test
+write-scope-test: build ## Invocation write scope (Restact-Write-Scope): a caller bounds what one request writes; every write outside is 403 forbidden, on both backends and both consistency levels (ADR-0187)
+	./scripts/write-scope-test.sh
+
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
 	./scripts/object-parity-test.sh

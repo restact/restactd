@@ -220,6 +220,8 @@ pub(crate) async fn invoke_op(
     headers: Vec<(String, String)>,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
@@ -247,7 +249,9 @@ pub(crate) async fn invoke_op(
         crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke(&route2, Some(required), &principal, input))
+                    crate::write_scope::with_invoke_write_scope(write_scope, || {
+                        crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke(&route2, Some(required), &principal, input))
+                    })
                 })
             })
         })
@@ -532,6 +536,18 @@ async fn idem_gate_in(
 /// an asynchronous start, or the unknown-outcome refusal. An unreadable record is a 500, never served
 /// as data; `http` is whether the route is an HTTP verb, which stores envelope v2.
 fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bool) -> Response {
+    // ADR-0187: the record names the scope the original ran under; the replay answers with it, whatever scope (or none)
+    // the replaying request carried, and a record that cannot be read is never served as though it were unscoped.
+    let Some((scope, inner)) = unwrap_scoped(&stored) else {
+        tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the stored result for this Idempotency-Key is unreadable".to_string(), route);
+    };
+    let mut resp = replay_unwrapped(state, route, inner.to_vec(), http);
+    resp.extensions_mut().insert(crate::write_scope::ReplayedScope(scope));
+    resp
+}
+
+fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bool) -> Response {
     if stored == [ENVELOPE_UNKNOWN] {
         return problem(
             StatusCode::CONFLICT,
@@ -566,6 +582,32 @@ const ENVELOPE_V2: u8 = 2;
 /// A stored marker, not a response: the first request's worker was lost and it may have committed, so
 /// the key answers `409` and the verb never runs again under it (ADR-0161 D21).
 const ENVELOPE_UNKNOWN: u8 = 3;
+/// A stored record whose original ran under a write scope (ADR-0187): this byte, the scope's text as a 4-byte
+/// big-endian length and the bytes, then the record as it would have been stored unscoped. No other format opens with it
+/// (a sync record opens with 0, HTTP v2 with 2, the unknown marker 3, an async start 0xff), and a record stored before
+/// the feature opens with one of those, so it reads as unscoped.
+const ENVELOPE_SCOPED: u8 = 4;
+
+/// `inner`, wrapped with the scope the original ran under; unchanged when it ran unscoped.
+fn wrap_scoped(scope: Option<&crate::write_scope::WriteScope>, inner: Vec<u8>) -> Vec<u8> {
+    let Some(scope) = scope else { return inner };
+    let text = scope.wire_text();
+    let mut out = Vec::with_capacity(5 + text.len() + inner.len());
+    out.push(ENVELOPE_SCOPED);
+    put_len_prefixed(&mut out, text.as_bytes());
+    out.extend_from_slice(&inner);
+    out
+}
+
+/// The scope a record's original ran under (`None`: unscoped) and the record inside. `None` overall for a wrapper that is
+/// cut short or holds text that is no scope.
+fn unwrap_scoped(stored: &[u8]) -> Option<(Option<HeaderValue>, &[u8])> {
+    let Some(rest) = stored.strip_prefix(&[ENVELOPE_SCOPED]) else { return Some((None, stored)) };
+    let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    let text = std::str::from_utf8(rest.get(4..4usize.checked_add(n)?)?).ok()?;
+    let scope = crate::write_scope::WriteScope::parse_value(text).ok()?;
+    Some((Some(scope.echo), &rest[4 + n..]))
+}
 
 /// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
 /// the original successful result instead of re-executing the side effect.
@@ -579,6 +621,8 @@ pub(crate) async fn invoke_action(
     headers: Vec<(String, String)>,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     deadline: Option<std::time::Instant>,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
@@ -586,7 +630,7 @@ pub(crate) async fn invoke_action(
     // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
     // skip another's action. So an anonymous request ignores the key and just runs.
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
-        return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor, deadline).await;
+        return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor, write_scope, deadline).await;
     };
     // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
     // verb runs.
@@ -601,6 +645,7 @@ pub(crate) async fn invoke_action(
     // ADR-0083's disclosure filter runs against the REQUESTING principal — see the
     // matching comment in `invoke_op`.
     let requesting_principal = principal.clone();
+    let stored_scope = write_scope.clone();
     let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
         Ok(s) => s,
         Err(r) => return refuse_after_claim(Some(claim), r).await,
@@ -610,8 +655,10 @@ pub(crate) async fn invoke_action(
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    crate::wasm_exec::with_request_deadline(deadline, || {
-                        claim.state.exec.invoke(&route2, Some(VerbKind::Action), &principal, input)
+                    crate::write_scope::with_invoke_write_scope(write_scope, || {
+                        crate::wasm_exec::with_request_deadline(deadline, || {
+                            claim.state.exec.invoke(&route2, Some(VerbKind::Action), &principal, input)
+                        })
                     })
                 })
             })
@@ -619,12 +666,12 @@ pub(crate) async fn invoke_action(
         // A failed run records no result, so the key is released and a retry can run.
         match &res {
             Ok(bytes) => {
-                claim.state.shared.idem_commit(&claim.ck, encode_replay(response_media_type(&reqctx2).as_deref(), bytes));
+                claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), encode_replay(response_media_type(&reqctx2).as_deref(), bytes)));
                 claim.disarm();
             }
             // A worker lost without a reply may have committed: the key stays taken (ADR-0161 D21).
             Err(_) if reqctx2.unknown_outcome() => {
-                claim.state.shared.idem_commit(&claim.ck, vec![ENVELOPE_UNKNOWN]);
+                claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), vec![ENVELOPE_UNKNOWN]));
                 claim.disarm();
             }
             Err(_) => claim.release_inline(),
@@ -856,6 +903,8 @@ async fn run_http_verb(
     body: Bytes,
     headers: Vec<(String, String)>,
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     mut claim: Option<IdemClaim>,
     mut webhook: Option<WebhookRun>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
@@ -865,6 +914,7 @@ async fn run_http_verb(
     let reqctx = Arc::new(entry.request_context(headers).with_redirect_origins(origins));
     let reqctx2 = reqctx.clone();
     let requesting_principal = principal.clone();
+    let stored_scope = write_scope.clone();
     // A verified delivery holds its owner's webhook-account slot, taken before the claim's cost step.
     let slot = match webhook.as_mut() {
         Some(w) => w.slot.take(),
@@ -895,7 +945,9 @@ async fn run_http_verb(
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke_http(&route2, Some(kind), &principal, input, entry))
+                    crate::write_scope::with_invoke_write_scope(write_scope, || {
+                        crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke_http(&route2, Some(kind), &principal, input, entry))
+                    })
                 })
             })
         });
@@ -933,11 +985,11 @@ async fn run_http_verb(
                 // Stored only below 400; a refusal or an error releases the claim.
                 Ok(o) if o.status < 400 => {
                     let ct = o.content_type.clone().or_else(|| reqctx2.ran_produces());
-                    claim.state.shared.idem_commit(&claim.ck, encode_http_replay(o, ct.as_deref()));
+                    claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), encode_http_replay(o, ct.as_deref())));
                     claim.disarm();
                 }
                 Err(_) if reqctx2.unknown_outcome() => {
-                    claim.state.shared.idem_commit(&claim.ck, vec![ENVELOPE_UNKNOWN]);
+                    claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), vec![ENVELOPE_UNKNOWN]));
                     claim.disarm();
                 }
                 _ => claim.release_inline(),
@@ -1002,10 +1054,12 @@ pub(crate) async fn invoke_http_function(
     pre: Preconditions,
     headers: Vec<(String, String)>,
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
-    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, None, None, deadline).await {
+    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, write_scope, None, None, deadline).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Function, run, &reqctx, &who, Some(&pre)),
         Err(resp) => *resp,
     }
@@ -1024,6 +1078,8 @@ pub(crate) async fn invoke_http_action(
     body: Bytes,
     headers: Vec<(String, String)>,
     actor: Option<String>,
+    // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
@@ -1051,7 +1107,7 @@ pub(crate) async fn invoke_http_action(
         }
         None => None,
     };
-    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, claim, webhook, deadline).await {
+    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, write_scope, claim, webhook, deadline).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, &who, None),
         Err(resp) => *resp,
     }
@@ -1274,6 +1330,8 @@ struct AsyncStart {
     route: String,
     principal: Principal,
     actor: Option<String>,
+    /// ADR-0187: the scope the start was made under; the continuation runs under it and a replay of the start names it.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     input: Vec<u8>,
     claim: Option<IdemClaim>,
     /// ADR-0165 D4: the input stays charged to the body budget until the operation ends.
@@ -1287,7 +1345,7 @@ impl AsyncStart {
     /// spawned and the key committed in this same closure, so a request dropped mid-hop strands neither the
     /// operation nor the key. A refusal after a keyed claim releases it directly before the answer (D5).
     fn register(self) -> Response {
-        let Self { state, route, principal, actor, input, mut claim, charge, rt } = self;
+        let Self { state, route, principal, actor, write_scope, input, mut claim, charge, rt } = self;
         let refuse = |claim: &mut Option<IdemClaim>, resp: Response| {
             if let Some(c) = claim.as_mut() {
                 c.release_inline();
@@ -1326,7 +1384,8 @@ impl AsyncStart {
         // links to it.
         use tracing::Instrument as _;
         let root = crate::telemetry::new_async_root_linked_to_kickoff();
-        rt.spawn(continue_operation(state, id.clone(), route, principal, actor, input, slot, charge).instrument(root));
+        let stored_scope = write_scope.clone();
+        rt.spawn(continue_operation(state, id.clone(), route, principal, actor, write_scope, input, slot, charge).instrument(root));
 
         let status_url = format!("/operations/{id}");
         // One serialization feeds the response and the stored record, so a replay is identical.
@@ -1338,7 +1397,7 @@ impl AsyncStart {
             resp.headers_mut().insert(LOCATION, v);
         }
         if let Some(mut c) = claim.take() {
-            c.state.shared.idem_commit(&c.ck, encode_async_replay(&status_url, &body));
+            c.state.shared.idem_commit(&c.ck, wrap_scoped(stored_scope.as_deref(), encode_async_replay(&status_url, &body)));
             c.disarm();
         }
         resp
@@ -1354,6 +1413,7 @@ async fn continue_operation(
     route: String,
     principal: Principal,
     actor: Option<String>,
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     input: Vec<u8>,
     slot: Option<crate::principal_inflight::Slot>,
     charge: Option<Arc<crate::body_budget::Charge>>,
@@ -1364,8 +1424,12 @@ async fn continue_operation(
         let _slot = slot;
         // The actor is captured at start and moves into the continuation (D6 a): the operation completes
         // under the bounds it started with and carries the same actor, whatever the grant does later.
+        // The scope is captured at start as well (ADR-0187): a write inside the operation is bounded as it would have been
+        // in the request that started it, however long the operation runs.
         let res = crate::delegation::with_invoke_delegated(actor.is_some(), || {
-            crate::delegation::with_invoke_actor(actor, || st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input))
+            crate::delegation::with_invoke_actor(actor, || {
+                crate::write_scope::with_invoke_write_scope(write_scope, || st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input))
+            })
         });
         let outcome = match res {
             Ok(bytes) => Ok(bytes),
@@ -1399,6 +1463,8 @@ pub(crate) async fn start_async(
     body: Bytes,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    // ADR-0187: the request's write scope; the operation keeps it for its whole run.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     idem: Option<String>,
 ) -> Response {
     // The share slot and one deadline cover every starting hop; the slot drops when they return, before the
@@ -1430,6 +1496,7 @@ pub(crate) async fn start_async(
         route: route.to_string(),
         principal,
         actor,
+        write_scope,
         input: body.to_vec(),
         claim,
         charge: crate::body_budget::current_charge(),
@@ -2019,5 +2086,91 @@ mod tests {
         }
         let out = read_set_headers(&exec, &raw, false, &anon());
         assert!(matches!(out, ReadSetHeader::None));
+    }
+
+    // ---- ADR-0187: the scope an idempotent original ran under is stored with its record ------------------
+
+    fn scope_of(v: &str) -> crate::write_scope::WriteScope {
+        crate::write_scope::WriteScope::parse_value(v).expect("a valid scope")
+    }
+
+    /// One record of each inner format a result is stored in.
+    fn inner_records() -> Vec<(&'static str, Vec<u8>)> {
+        let out = crate::http_verb::frame::HttpOutcome { status: 201, headers: vec![("x-a".into(), "b".into())], content_type: Some("text/plain".into()), body: b"hello".to_vec() };
+        vec![
+            ("sync", encode_replay(Some("text/html"), b"body")),
+            ("http", encode_http_replay(&out, Some("text/plain"))),
+            ("async", encode_async_replay("/operations/op-1", b"{\"done\":false}")),
+            ("unknown", vec![ENVELOPE_UNKNOWN]),
+        ]
+    }
+
+    #[test]
+    fn a_scoped_record_wraps_every_inner_format_and_unwraps_to_it() {
+        for text in [r#""ws/1", "ws/2""#, "none"] {
+            let ws = scope_of(text);
+            for (what, inner) in inner_records() {
+                let stored = wrap_scoped(Some(&ws), inner.clone());
+                assert_eq!(stored[0], ENVELOPE_SCOPED, "{what}: a scoped record opens with the scoped marker");
+                let (echo, rest) = unwrap_scoped(&stored).unwrap_or_else(|| panic!("{what} under {text}: unreadable"));
+                assert_eq!(echo.as_ref(), Some(&ws.echo), "{what}: the scope text survives");
+                assert_eq!(rest, inner.as_slice(), "{what}: the inner record is intact");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unscoped_record_is_stored_unchanged_and_reads_as_unscoped() {
+        for (what, inner) in inner_records() {
+            assert_eq!(wrap_scoped(None, inner.clone()), inner, "{what}: no scope, no wrapper");
+            let (echo, rest) = unwrap_scoped(&inner).unwrap_or_else(|| panic!("{what}: a record from before the feature is unreadable"));
+            assert!(echo.is_none(), "{what}: a record from before the feature has no scope");
+            assert_eq!(rest, inner.as_slice(), "{what}: and is read whole");
+        }
+        // The marker is a byte no unscoped record opens with: a sync record opens with the high byte of a
+        // length (0), HTTP v2 with 2, the unknown marker with 3, an async start with 0xff.
+        for (what, inner) in inner_records() {
+            assert_ne!(inner[0], ENVELOPE_SCOPED, "{what}: the scoped marker is free");
+        }
+    }
+
+    #[test]
+    fn a_damaged_scoped_record_is_unreadable_not_unscoped() {
+        let ws = scope_of(r#""ws/1""#);
+        let stored = wrap_scoped(Some(&ws), encode_replay(None, b"x"));
+        for cut in [1, 3, 5, 7] {
+            assert!(unwrap_scoped(&stored[..cut]).is_none(), "cut at {cut}");
+        }
+        // A length that runs past the record, and scope text that is no scope, are refused rather than served unscoped.
+        assert!(unwrap_scoped(&[ENVELOPE_SCOPED, 0, 0, 0, 9, b'x']).is_none());
+        let mut bad = vec![ENVELOPE_SCOPED, 0, 0, 0, 5];
+        bad.extend_from_slice(b"nope!");
+        bad.extend_from_slice(&encode_replay(None, b"x"));
+        assert!(unwrap_scoped(&bad).is_none(), "text that is not a scope");
+    }
+
+    fn replayed(resp: &Response) -> Option<Option<String>> {
+        resp.extensions().get::<crate::write_scope::ReplayedScope>().map(|r| r.0.as_ref().map(|v| v.to_str().expect("ascii").to_string()))
+    }
+
+    #[test]
+    fn a_replay_carries_the_original_scope_over_every_record_format() {
+        let state = crate::tests::http_tests::fresh_state();
+        let ws = scope_of(r#""ws/1""#);
+        for (what, inner) in inner_records() {
+            let http = what == "http";
+            let scoped = replay_response(&state, "ws:act", wrap_scoped(Some(&ws), inner.clone()), http);
+            assert_eq!(replayed(&scoped), Some(Some(r#""ws/1""#.to_string())), "{what}: a scoped original's replay names its scope");
+            let unscoped = replay_response(&state, "ws:act", inner, http);
+            assert_eq!(replayed(&unscoped), Some(None), "{what}: an unscoped original's replay names none, whatever the replaying request sent");
+        }
+        let unknown = replay_response(&state, "ws:act", wrap_scoped(Some(&ws), vec![ENVELOPE_UNKNOWN]), false);
+        assert_eq!(unknown.status(), StatusCode::CONFLICT, "the unknown-outcome marker still answers 409 inside the wrapper");
+        let accepted = replay_response(&state, "ws:act", wrap_scoped(Some(&ws), encode_async_replay("/operations/op-1", b"{}")), false);
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        assert_eq!(accepted.headers().get(LOCATION).and_then(|v| v.to_str().ok()), Some("/operations/op-1"));
+        let broken = replay_response(&state, "ws:act", vec![ENVELOPE_SCOPED, 0, 0], false);
+        assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR, "a damaged scoped record is never served");
+        assert_eq!(replayed(&broken), None, "and claims no scope");
     }
 }

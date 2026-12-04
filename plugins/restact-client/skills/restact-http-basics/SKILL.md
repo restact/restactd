@@ -97,6 +97,7 @@ taken from discovery, input placement, problem+json decoding). A function is a
 restact call docs:wordCount --query input='some text'      # function (GET)
 restact call demo:run --input 'echo hi'                    # action (POST); demo:run exists only on a host started with RESTACT_EXAMPLES=1
 restact call notes:publish --idempotency-key k1            # retry-safe
+restact call ws/1:summarize --write-scope ws/1             # bound every write of the call to ws/1 (or --write-scope-none)
 restact call docs:render --accept text/html -o out.html    # pick the Accept type, save the body
 restact call hooks:recv --input x --header x-event-type=push  # only headers the verb declares
 ```
