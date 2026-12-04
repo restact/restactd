@@ -16,9 +16,14 @@ pub struct Req {
     /// Path plus query, as sent.
     pub target: String,
     pub body: Vec<u8>,
+    /// Request headers, names lower-cased.
+    pub headers: HashMap<String, String>,
 }
 
 impl Req {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
     pub fn path(&self) -> &str {
         self.target.split('?').next().unwrap_or("")
     }
@@ -121,7 +126,7 @@ fn handle(mut stream: TcpStream, handler: &(dyn Fn(&Req) -> Reply + Send + Sync)
     let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut body = vec![0u8; len];
     let _ = reader.read_exact(&mut body);
-    let reply = handler(&Req { method, target, body });
+    let reply = handler(&Req { method, target, body, headers });
     let location = reply.location.as_ref().map(|l| format!("location: {l}\r\n")).unwrap_or_default();
     let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     let head = format!(

@@ -6966,7 +6966,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
         status(&c.send("POST", "/v1/schedules", &bj, Some(reg))?, 403)
     });
-    if gate(r, "AUTHZ/READERS-COMPOSE", "readers-matchers") {
+    if gate(r, "AUTHZ/READERS-COMPOSE", "readers-matchers") && gate(r, "AUTHZ/READERS-COMPOSE", "composition") {
     r.run(
         "AUTHZ/READERS-COMPOSE", Level::Optional("source-languages"),
         |c| {
@@ -7431,6 +7431,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // owner-only JS callee is authorized at the inner hop against the ORIGINAL
     // caller, not the composer's owner. Owner composes through (200); a non-owner
     // is refused at the inner hop, surfacing as 403 from the outer invoke.
+    // Without `composition` the host grants no `compose` interface.
+    if gate(r, "AUTHZ/JS-COMPOSE-CALLER", "composition") {
     r.run("AUTHZ/JS-COMPOSE-CALLER", Level::Optional("source-languages"), |c| {
         let callee = br#"function invoke(i){ return "inner"; }"#;
         let caller = br#"function invoke(i){ return compose("jschain:inner", i); }"#;
@@ -7442,6 +7444,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
     });
+    }
     // runs-as-caller holds for a Python (source) verb too, and propagates through
     // compose — identical to the JS cases above. Gated on `text/x-python`.
     if has_py {
@@ -7454,6 +7457,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
         });
+        if gate(r, "AUTHZ/PY-COMPOSE-CALLER", "composition") {
         r.run("AUTHZ/PY-COMPOSE-CALLER", Level::Optional("source-languages"), |c| {
             let callee = b"def invoke(i): return \"inner\"";
             let caller = b"def invoke(i): return compose(\"pychain:inner\", i)";
@@ -7463,6 +7467,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
         });
+        }
     } else {
         r.skip("AUTHZ/PY-OTHER-403", "text/x-python not advertised");
         r.skip("AUTHZ/PY-COMPOSE-CALLER", "text/x-python not advertised");
@@ -9236,6 +9241,8 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     // throws the code is an ordinary application error (`422`) that does not carry it, a verb
     // that propagates a real refusal gets `403 delegation-bound` in the server's words even when
     // it rewrote the message.
+    // Without `composition` the host grants no `compose` interface.
+    if gate(r, "AUTHZ/DELEG-BOUND-NOT-FORGEABLE", "composition") {
     r.run("AUTHZ/DELEG-BOUND-NOT-FORGEABLE", opt, |c| {
         let reap = Reap::new();
         let res = (|| {
@@ -9271,6 +9278,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         reap.reap(c);
         res
     });
+    }
 
     // The elevated door: a write grant lets the agent leave elevated code behind; it
     // pauses with the grant, and only the user's own re-save un-pauses it. (The
@@ -10593,6 +10601,8 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     );
     let any = |c: &Client| c.anonymous();
     let real = reads_real(&r.features);
+    // The composed-hop leg needs `composition`; the rest of the check does not.
+    let has_comp = r.features.contains("composition");
     if !(has_deleg && has_js) {
         r.skip("AUTHZ/DELEG-ACTOR", "needs delegated-tokens and a JS tier");
         return;
@@ -10606,10 +10616,12 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 put_obj_as(c, ah, o, r#"{"v":"1"}"#)?;
             }
             status(&deploy_kind(c, ah, &format!("{d}:run"), "action", "&exec=public", ACTOR_PROBE_SRC)?, 201)?;
-            let hop_src = format!(
-                r#"function invoke(i){{ return JSON.stringify({{o: {{s: caller.subject() || null, a: caller.actor() || null}}, i: compose("{d}:run","")}}); }}"#
-            );
-            status(&deploy_kind(c, ah, &format!("{hop}:run"), "action", &format!("&exec=public&calls={d}:run"), hop_src.as_bytes())?, 201)?;
+            if has_comp {
+                let hop_src = format!(
+                    r#"function invoke(i){{ return JSON.stringify({{o: {{s: caller.subject() || null, a: caller.actor() || null}}, i: compose("{d}:run","")}}); }}"#
+                );
+                status(&deploy_kind(c, ah, &format!("{hop}:run"), "action", &format!("&exec=public&calls={d}:run"), hop_src.as_bytes())?, 201)?;
+            }
             let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
             let call = |auth: Option<&str>, route: &str| -> Result<serde_json::Value, String> {
                 let h: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
@@ -10650,10 +10662,12 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             // Direct, delegated.
             want(&call(Some(&dt), &dr)?, Some("alice"), Some("bob"), "delegated direct call")?;
             // Composition hop: both frames.
-            let v = call(Some(&dt), &format!("{hop}:run"))?;
-            want(&v["o"], Some("alice"), Some("bob"), "hop, outer frame")?;
-            let inner: serde_json::Value = serde_json::from_str(v["i"].as_str().unwrap_or("")).map_err(|_| format!("hop inner: {v}"))?;
-            want(&inner, Some("alice"), Some("bob"), "hop, inner frame")?;
+            if has_comp {
+                let v = call(Some(&dt), &format!("{hop}:run"))?;
+                want(&v["o"], Some("alice"), Some("bob"), "hop, outer frame")?;
+                let inner: serde_json::Value = serde_json::from_str(v["i"].as_str().unwrap_or("")).map_err(|_| format!("hop inner: {v}"))?;
+                want(&inner, Some("alice"), Some("bob"), "hop, inner frame")?;
+            }
             // A switched frame and a stamped verb.
             if has_ro {
                 let (sw, st) = (format!("dgac{u}s"), format!("dgac{u}k"));
@@ -10728,6 +10742,8 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
     let has_deleg = r.features.contains("delegated-tokens");
     let any = |c: &Client| c.anonymous();
     let real = reads_real(&r.features);
+    // The composed-hop leg needs `composition`; the rest of the check does not.
+    let has_comp = r.features.contains("composition");
     if !(has_py && has_deleg) {
         r.skip("AUTHZ/DELEG-ACTOR-PY", "needs delegated-tokens and a Python tier");
         return;
@@ -10745,14 +10761,16 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
                 any(c).send("POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/x-python&wall_ms=30000{q}"), &h, Some(src.as_bytes()))
             };
             status(&deploy_py(&format!("{d}:run"), "&exec=public", "def invoke(i):\n    return {\"s\": caller.subject(), \"a\": caller.actor()}\n")?, 201)?;
-            status(
-                &deploy_py(
-                    &format!("{hop}:run"),
-                    &format!("&exec=public&calls={d}:run"),
-                    &format!("def invoke(i):\n    return {{\"o\": {{\"s\": caller.subject(), \"a\": caller.actor()}}, \"i\": compose(\"{d}:run\", \"\")}}\n"),
-                )?,
-                201,
-            )?;
+            if has_comp {
+                status(
+                    &deploy_py(
+                        &format!("{hop}:run"),
+                        &format!("&exec=public&calls={d}:run"),
+                        &format!("def invoke(i):\n    return {{\"o\": {{\"s\": caller.subject(), \"a\": caller.actor()}}, \"i\": compose(\"{d}:run\", \"\")}}\n"),
+                    )?,
+                    201,
+                )?;
+            }
             let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
             let call = |auth: Option<&str>, route: &str| -> Result<serde_json::Value, String> {
                 let hh: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
@@ -10790,10 +10808,12 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
             want(&call(Some(bh), &dr)?, Some("bob"), None, "bob's own bearer")?;
             want(&call(None, &dr)?, None, None, "an anonymous caller")?;
             want(&call(Some(&dt), &dr)?, Some("alice"), Some("bob"), "delegated direct call")?;
-            let v = call(Some(&dt), &format!("{hop}:run"))?;
-            want(&v["o"], Some("alice"), Some("bob"), "hop, outer frame")?;
-            let inner: serde_json::Value = serde_json::from_str(v["i"].as_str().unwrap_or("")).map_err(|_| format!("hop inner: {v}"))?;
-            want(&inner, Some("alice"), Some("bob"), "hop, inner frame")?;
+            if has_comp {
+                let v = call(Some(&dt), &format!("{hop}:run"))?;
+                want(&v["o"], Some("alice"), Some("bob"), "hop, outer frame")?;
+                let inner: serde_json::Value = serde_json::from_str(v["i"].as_str().unwrap_or("")).map_err(|_| format!("hop inner: {v}"))?;
+                want(&inner, Some("alice"), Some("bob"), "hop, inner frame")?;
+            }
             Ok(())
         })();
         reap.reap(c);
@@ -10941,7 +10961,8 @@ fn chk_ident_subject_kind(c: &Client, ah: &str, bh: &str, py: bool, disclosing: 
     Ok(())
 }
 
-fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+/// `composes` adds the cross-owner hop, which a server without `composition` cannot run.
+fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool, composes: bool) -> Result<(), String> {
     let (u, l) = (run_uid(), ident_lang(py));
     let (oa, ob) = (format!("pwa{u}{l}"), format!("pwb{u}{l}"));
     let probe = ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY);
@@ -10949,13 +10970,15 @@ fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), St
     ident_deploy(c, ah, &format!("{oa}:one"), "action", "&exec=public", py, probe)?;
     ident_deploy(c, ah, &format!("{oa}:two"), "action", "&exec=public", py, probe)?;
     ident_deploy(c, bh, &format!("{ob}:one"), "action", "&exec=public", py, probe)?;
-    ident_deploy(c, bh, &format!("{ob}:s"), "action", "&exec=public", py, text)?;
-    let hop = if py {
-        format!("def invoke(i):\n    return (caller.subject() or \"anon\") + \"|\" + compose(\"{ob}:s\", \"\")\n")
-    } else {
-        format!(r#"function invoke(i){{ return (caller.subject()||"anon") + "|" + compose("{ob}:s", ""); }}"#)
-    };
-    ident_deploy(c, ah, &format!("{oa}:hop"), "action", &format!("&exec=public&calls={ob}:s"), py, &hop)?;
+    if composes {
+        ident_deploy(c, bh, &format!("{ob}:s"), "action", "&exec=public", py, text)?;
+        let hop = if py {
+            format!("def invoke(i):\n    return (caller.subject() or \"anon\") + \"|\" + compose(\"{ob}:s\", \"\")\n")
+        } else {
+            format!(r#"function invoke(i){{ return (caller.subject()||"anon") + "|" + compose("{ob}:s", ""); }}"#)
+        };
+        ident_deploy(c, ah, &format!("{oa}:hop"), "action", &format!("&exec=public&calls={ob}:s"), py, &hop)?;
+    }
     let read = |auth: Option<&str>, route: &str| -> Result<String, String> { Ok(ident_str(&ident_json(c, auth, route)?, "s")) };
     let a_one = read(Some(ah), &format!("{oa}:one"))?;
     reading_of(false, &a_one, "alice")?;
@@ -10980,10 +11003,12 @@ fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), St
         return Err("an anonymous caller must read no subject".into());
     }
     // Composition across two owners: each frame reads its own owner's identifier for alice.
-    let hopped = ident_text(c, Some(ah), &format!("{oa}:hop"))?;
-    let (outer, inner) = hopped.split_once('|').ok_or_else(|| format!("hop answered {hopped:?}"))?;
-    if outer != a_one || inner != a_of_b {
-        return Err(format!("the outer frame must read {a_one:?} and bob's composed frame {a_of_b:?}, got {hopped:?}"));
+    if composes {
+        let hopped = ident_text(c, Some(ah), &format!("{oa}:hop"))?;
+        let (outer, inner) = hopped.split_once('|').ok_or_else(|| format!("hop answered {hopped:?}"))?;
+        if outer != a_one || inner != a_of_b {
+            return Err(format!("the outer frame must read {a_one:?} and bob's composed frame {a_of_b:?}, got {hopped:?}"));
+        }
     }
     Ok(())
 }
@@ -11108,6 +11133,7 @@ fn pairwise_identity_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool, ha
     let kind_tok = r.features.contains("identity-subject-kind");
     let disclosing = r.features.contains("identity-real");
     let set_subject_ok = r.features.contains("prop-matchers");
+    let composes = r.features.contains("composition");
     // Whether a check can run: the tier it is authored in, and (for the pairwise ones) a server that is pairwise.
     let tier = |r: &mut Runner, id: &'static str, have: bool, py: bool| -> bool {
         if !have {
@@ -11136,10 +11162,10 @@ fn pairwise_identity_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool, ha
         r.run("IDENT/SUBJECT-KIND-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_subject_kind(c, ah, bh, true, disclosing));
     }
     if pairwise_only(r, "IDENT/PAIRWISE", has_js, false) {
-        r.run("IDENT/PAIRWISE", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, false));
+        r.run("IDENT/PAIRWISE", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, false, composes));
     }
     if pairwise_only(r, "IDENT/PAIRWISE-PY", has_py, true) {
-        r.run("IDENT/PAIRWISE-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, true));
+        r.run("IDENT/PAIRWISE-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, true, composes));
     }
     if pairwise_only(r, "IDENT/INVOKER-PAIRWISE", has_js, false) {
         r.run("IDENT/INVOKER-PAIRWISE", Level::Optional("identity-invoker"), |c| chk_ident_invoker_pairwise(c, ah, bh, false));
