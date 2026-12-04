@@ -193,7 +193,7 @@ It returns `null` (`None` in Rust) when the verb is not bound to an object, as w
 
 ### Query a subtree
 
-`obj.query` returns one page of objects under a path prefix, each with its readable properties. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
+`obj.query` returns one page of objects under a path prefix, each with its readable properties. The prefix is empty or ends in `/`, as it does for the listing; any other prefix returns an empty page. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
 
 Here is a verb that lists a project's open tasks, highest priority first. Seed some tasks:
 
@@ -250,7 +250,7 @@ The options, all optional:
 
 | Option | Meaning |
 |---|---|
-| `prefix` | Only objects whose path starts with this string. Default: the whole store. |
+| `prefix` | Only objects under this path prefix. It is empty or ends in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. Default: the whole store. |
 | `orderBy` | A property name to sort by. Default: path order. A row the caller may read the property on sorts on its stored value (not an inherited one); a row where the caller may not read it sorts as if the property were absent, and reports `orderValue` `text("")`, so a hidden value never shows in the order or the cursor. Rows that tie, hidden ones included, sort by path, and `descending` reverses the whole order, the path tie-break included. A declaration by any verb counts. If the order needs every row examined (the property's read access depends on the object, as `owner` and `prop:` do) and the prefix holds more rows than one call may examine, the call fails `501` `unsupported-feature`; narrow the prefix, for instance one prefix per owner (`tasks/<owner>/`), since the count is of every row under the prefix before any filter. |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |

@@ -808,6 +808,20 @@ async fn the_owned_by_caller_token_is_advertised_to_every_caller() {
     }
 }
 
+/// Honouring `Idempotency-Key` is always on, so the token is in every caller's discovery.
+#[tokio::test]
+async fn the_idempotency_key_token_is_advertised_to_every_caller() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        for who in [None, Some(tok("alice"))] {
+            let (s, _, v) = w.disc(who.as_deref()).await;
+            assert_eq!(s, StatusCode::OK, "{}", w.backend);
+            let feats: Vec<&str> = v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str()).collect();
+            assert!(feats.contains(&"idempotency-key"), "{}: idempotency-key missing from {feats:?}", w.backend);
+        }
+    }
+}
+
 /// The marker is the caller's own bit: true on what she deployed, false on what another principal
 /// deployed, whatever the verb's policy lets her do with it.
 #[tokio::test]

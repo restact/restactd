@@ -293,6 +293,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // owner's authority (execute policy still gates the real caller).
         "runs-as-owner",
         "query-input",
+        // Honouring `Idempotency-Key` on an action. Always on; an anonymous caller's key is ignored, as the section allows.
+        "idempotency-key",
         // `GET /operations` — the owner-scoped async-operation listing beside
         // the `/operations/{id}` item route (ADR-0049). Unconditional: the
         // operations table always exists.
@@ -326,6 +328,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // every verb-management write, `If-None-Match: *` create-only on
         // `POST /v1/modules`. Unconditional.
         "verb-conditional-requests",
+        // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
+        // Unconditional, with no off-switch.
+        "invocation-write-scope",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

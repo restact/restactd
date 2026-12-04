@@ -243,6 +243,8 @@ pub(crate) fn cors_layer(
             // MOD-T7: an EventSource resuming a cross-origin SSE stream sends
             // `Last-Event-ID`; without it in the allow-list the preflight blocks resume.
             HeaderName::from_static("last-event-id"),
+            // ADR-0187: a browser client bounds a request's writes with it.
+            HeaderName::from_static(crate::write_scope::FIELD),
         ])
         // Response headers a browser client must be able to read: the ETag/Location
         // pair above, plus the ADR-0083 half-1 read-set headers a targeted-
@@ -255,6 +257,7 @@ pub(crate) fn cors_layer(
             HeaderName::from_static("restact-read-set"),
             HeaderName::from_static("restact-read-set-coarse"),
             HeaderName::from_static("restact-warning"),
+            HeaderName::from_static(crate::write_scope::FIELD),
         ]);
     // NB: no `.allow_credentials(true)` — see the call site in `run()`.
 

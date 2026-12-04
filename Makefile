@@ -24,7 +24,7 @@ WR_HARNESS_MANIFEST := examples/wasm-runner/harness/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host m16-foreign-actions
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host m16-foreign-actions m17-delegated
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -381,7 +381,7 @@ workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck o
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
-STATIC_GATES += check-deny-legs check-notices
+STATIC_GATES += check-deny-legs check-notices quickjs-differential-selftest
 .PHONY: check-deny-legs
 check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
 	bash scripts/ci/test-deny-legs.sh
@@ -465,12 +465,15 @@ check-pins-current-test: ## Offline self-test of scripts/ci/check-pins-current.s
 update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against a stubbed gh: a SKIPPED line or a failed producer never closes the issue
 	bash scripts/ci/test-update-pins-issue.sh
 
-.PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential quickjs-memlimit-asan
+.PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential quickjs-differential-selftest quickjs-memlimit-asan
 quickjs-upstream-test: ## SLOW, opt-in: quickjs-ng's own tests on upstream + the patch series, under ASan/UBSan (UPDATE_TEST262=1 adds test262; ADR-0182)
 	bash scripts/quickjs-upstream-test.sh
 
-quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
+quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree, and the cost corpus's overhead of the per-side median fuel over eight heap offsets within budget (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
 	bash scripts/quickjs-differential.sh
+
+quickjs-differential-selftest: ## Self-test of the cost gate of scripts/quickjs-differential.sh (median over heap offsets, budgets, named limits, exact controls) against fixture tables; builds no runner
+	bash scripts/quickjs-differential-selftest.sh
 
 quickjs-memlimit-asan: ## SLOW, opt-in: the memory-limit cells (a failed allocation at every point) on the vendored engine under ASan/UBSan; needs clang (CC overrides)
 	bash examples/js-runner/quickjs/tests/memlimit/run.sh
@@ -647,6 +650,10 @@ path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on
 attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
 	./scripts/attested-codes-test.sh
 
+.PHONY: write-scope-test
+write-scope-test: build ## Invocation write scope (Restact-Write-Scope): a caller bounds what one request writes; every write outside is 403 forbidden, on both backends and both consistency levels (ADR-0187)
+	./scripts/write-scope-test.sh
+
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
 	./scripts/object-parity-test.sh
@@ -716,7 +723,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m16-foreign-actions.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m17-delegated.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 
@@ -834,11 +841,11 @@ help: ## Show this help
 # comment in this block sits on its own line.
 
 # Pinned by digest, the same image stackumi's docs gate uses.
-STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b9e1e774cd6d75a84ce45d74ae70eb783876182fe7db31a2
 # The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
 # version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
-PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
 # Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
 # Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
 # which differs from the Node 24 mise pins; a Playwright bump can change it.

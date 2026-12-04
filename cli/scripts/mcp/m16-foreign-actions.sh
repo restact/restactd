@@ -357,17 +357,19 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   put_obj bob/stale "$BOB"
   call "${OLD:-alice__ping}" '{"path":"bob/stale"}'
   hit bob/stale && bad "[stale] the old name wrote through a stale list" || ok "[stale] the old name is scoped at call time"
-  # A shadow: bob's template route, alice's exact entry on her own object.
-  put_obj docs/a1 "$ALICE"; put_obj docs/b1 "$BOB"; put_obj bob/sh_a "$BOB"; put_obj bob/sh_b "$BOB"
-  deploy "$BOB" "docs/%7Bid%7D:render&kind=action&exec=public&object=allow" "$POKE"
+  # A shadow: bob's template route, alice's exact entry on her own object. Strict binding needs the
+  # template's object first; compose=deny keeps bob's template provably his (a composer is not).
+  put_obj docs "$BOB"; put_obj docs/a1 "$ALICE"; put_obj docs/b1 "$BOB"; put_obj bob/sh_a "$BOB"; put_obj bob/sh_b "$BOB"
+  deploy "$BOB" "docs/%7Bid%7D:render&kind=action&exec=public&object=allow&compose=deny" "$POKE"
   deploy "$ALICE" "docs/a1:render&kind=action&exec=public&object=allow" "$POKE"
   call invoke_verb '{"route":"docs/a1:render","input":{"path":"bob/sh_a"}}'
   hit bob/sh_a && bad "[shadow] alice's shadow wrote bob's object" || ok "[shadow] the shadowed object's call is scoped"
   call invoke_verb '{"route":"docs/b1:render","input":{"path":"bob/sh_b"}}'
   hit bob/sh_b && ok "[shadow] the unshadowed object runs bob's own code and writes" || bad "[shadow] bob's own template did not write: $(call_msg)"
   mcp_stop
-  # An accessor reached by put_object is scoped: it cannot write outside its target.
-  put_obj bob/acc "$BOB"
+  # An accessor reached by put_object is scoped: it cannot write outside its target. An earlier
+  # case left .hit on bob/acc and a PUT merges, so the object is deleted before it is made afresh.
+  req DELETE "$BASE/v1/bob/acc" "" "$BOB"; put_obj bob/acc "$BOB"
   start_bob read-only
   call put_object '{"path":"alice","value":{"x":1}}'
   hit bob/acc && bad "[scope] an accessor wrote bob's object under Restact-Write-Scope: none" || ok "[scope] the accessor's write outside its target is blocked"

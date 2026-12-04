@@ -47,7 +47,7 @@ The server offers four tools:
 | Tool | What it does |
 |---|---|
 | `list_verbs` | Returns the route, kind and descriptor of each verb you may read or invoke, the same listing `GET /.well-known/restact` gives you. |
-| `invoke_verb` | Invokes a verb by its concrete route, for example `me:whoami`. A function runs as `GET` and an action as `POST`. Takes an optional `input` object. |
+| `invoke_verb` | Invokes a verb by its concrete route, for example `me:whoami`. A function runs as `GET` and an action as `POST`. Takes an optional `input` object. A `Restact-Write-Scope` request header on the `POST` bounds what the call may write ([Write scope](../http-api.md#write-scope-invocation-write-scope)); any other tool, or any other message, that carries the header is refused `400`. |
 | `list_objects` | Lists readable objects, like `GET /v1`. Takes a `prefix`; end it with `/`. A page can come back short or empty while it still carries a `nextPageToken`, so keep paging until there is none. |
 | `get_object` | Reads one object by `path`. |
 
@@ -70,6 +70,21 @@ The `subject` is the pairwise identifier a verb reads by default (opaque; the re
 For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
 
 Give an agent a delegated token, not the user's own. An agent holding the user's own bearer has the user's whole authority. A delegated token acts as the user within a grant the user made and can revoke ([Add authentication](authentication.md#revoking-access)), and the facet admits one while delegation is on (discovery lists `mcp-delegated-tokens`). Each tool then has the outcome of the equivalent HTTP request made with that token. Under a read-only grant `invoke_verb` runs functions but refuses an action with a tool error whose problem is `403` `delegation-bound`; once the user deletes the grant, the next call is a tool error `unauthorized`. `list_verbs` still lists the actions the grant refuses, and a read-only grant limits changes only, so the agent can read whatever the user can, including text other principals wrote. A path-scoped sub-token is refused at `/mcp`.
+
+To give an agent a grant of its own from the command line, create one and run the agent's `restact` commands on the context it makes:
+
+```sh
+restact grant create agent --ttl 8h
+restact --context agent ls verbs
+```
+
+To run the bridge as that agent, start it on the same context:
+
+```sh
+restact --context agent mcp
+```
+
+The grant is read-only unless you pass `--write`. `restact` exchanges the grant for a short-lived token on its own, so you never copy a token by hand. The bridge exchanges for its own token and refreshes it. After the grant ends, each tool call is an error that names `restact grant create agent`. End a grant with `restact grant rm agent`. A grant narrows the agent only if the agent cannot read your own token, so keep `~/.config/restact` out of reach of its shell. See [Grants](../cli.md#grants) and [Tokens](../cli.md#tokens).
 
 ## 2. Use the restact mcp bridge
 
@@ -119,7 +134,7 @@ The common settings:
 |---|---|
 | `RESTACT_MCP_HOST_URL` | The server to bridge, as a base URL that may carry a path (`https://h.example/restact`). Without any chosen server (this variable, `RESTACT_MCP_HOSTS`, `RESTACT_URL`, `--url` or a context) the bridge uses `http://127.0.0.1:8080` and sends it no token. |
 | `RESTACT_MCP_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. Give each its own token with `RESTACT_MCP_BEARER_<NAME>` (name uppercased, `RESTACT_MCP_BEARER_ALPHA`). `RESTACT_MCP_BEARER` with a host that has no token of its own refuses to start, over stdio and as a listener, unless `RESTACT_MCP_SHARED_BEARER=1` shares it. A name may not contain `--` or end in `-`. |
-| `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. It is not sent to the unchosen default `http://127.0.0.1:8080`, so set a server too (for example `RESTACT_MCP_HOST_URL`). `RESTACT_MCP_LISTEN` refuses to start with no chosen server. |
+| `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. On a grant context it exits 2. It is not sent to the unchosen default `http://127.0.0.1:8080`, so set a server too (for example `RESTACT_MCP_HOST_URL`). `RESTACT_MCP_LISTEN` refuses to start with no chosen server. |
 | `RESTACT_MCP_ALLOW_PLAINTEXT` | The bridge refuses to start when it would send a token to a non-loopback `http://` server named by `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS`. `1` accepts plain http for those. A context follows its own `allow-plaintext` setting, and `RESTACT_URL` and `--url` are never covered. Whatever the token, a server URL must be http or https with a host and no credentials, query or fragment, or the bridge exits 2. |
 | `RESTACT_MCP_ALLOW_DEPLOY` | Set a false value (`0`, `false`, `off` or `no`) to hide the deploy, rollback and delete tools and give the agent a read and invoke bridge only. |
 | `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object` and to refuse `get_blob` with `overwrite: true`. |
@@ -157,7 +172,7 @@ For Codex CLI and Cursor, which both read `.agents/skills/`, copy the skills fro
 
 `--check` reports which installed skills are out of date, and `--uninstall` removes them.
 
-On Claude Code, `restact-client` starts the bridge through a script that locates a `restact` binary, so it picks up the same `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_BEARER` variables from the environment Claude Code is launched in. The first start can take several minutes if the bridge has to be built from source. If the connection times out, raise `MCP_TIMEOUT` and reconnect. The binary is cached for later sessions.
+On Claude Code, `restact-client` starts the bridge through a script that locates a `restact` binary, so it picks up the same `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_BEARER` variables from the environment Claude Code is launched in. To run it as a grant, launch Claude Code with `RESTACT_CONTEXT` set to the grant context and leave `RESTACT_MCP_BEARER` unset. The first start can take several minutes if the bridge has to be built from source. If the connection times out, raise `MCP_TIMEOUT` and reconnect. The binary is cached for later sessions.
 
 ## Models in verbs
 

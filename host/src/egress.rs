@@ -2658,6 +2658,11 @@ fn parse_splice(raw: &str) -> Result<Splice, String> {
                     "`splice.headers` name {name:?} is not a lowercase header name"
                 ));
             }
+            if is_reserved_budget_header(name) {
+                return Err(format!(
+                    "`splice.headers` name {name:?} is reserved for an extension this host does not offer"
+                ));
+            }
             let t = template
                 .as_str()
                 .ok_or_else(|| format!("`splice.headers.{name}` is not a string template"))?;
@@ -2976,7 +2981,7 @@ pub(crate) fn send(
     let framed: Vec<&(String, zeroize::Zeroizing<String>)> = spliced
         .headers
         .iter()
-        .filter(|(n, _)| !is_host_owned_header(n))
+        .filter(|(n, _)| !is_host_owned_header(n) && !is_reserved_budget_header(n))
         .collect();
     if framed.len() > cfg.ceilings.max_request_headers {
         return Err(EgressError::new(
@@ -3110,7 +3115,7 @@ pub(crate) fn send(
         .uri(url.as_str());
     for (name, value) in &spliced.headers {
         // D6: the host owns the framing headers; a caller may not set them.
-        if is_host_owned_header(name) {
+        if is_host_owned_header(name) || is_reserved_budget_header(name) {
             continue;
         }
         match (
@@ -3293,6 +3298,12 @@ fn is_host_owned_header(name: &str) -> bool {
         name,
         "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade"
     )
+}
+
+/// The composition-budget fields the protocol reserves for an extension that defines calls between
+/// servers: this host sends none of them, whatever case a handler spells the name in.
+fn is_reserved_budget_header(name: &str) -> bool {
+    ["restact-hop-limit", "restact-budget", "restact-deadline"].iter().any(|r| name.eq_ignore_ascii_case(r))
 }
 
 /// The reason a ureq failure happened, without its URL (which could carry a
@@ -5650,6 +5661,36 @@ mod tests {
         );
         assert!(head.contains("content-length: 3"), "the real body length: {head}");
         assert!(!head.contains("transfer-encoding"), "framing smuggled in: {head}");
+    }
+
+    /// A server sends none of the reserved composition-budget headers until an extension defines them, so
+    /// a connector owner cannot name one in `splice.headers`, in any letter case.
+    #[test]
+    fn a_splice_header_named_a_reserved_restact_budget_field_is_refused() {
+        for name in ["restact-hop-limit", "restact-budget", "restact-deadline", "Restact-Hop-Limit", "RESTACT-BUDGET", "Restact-Deadline"] {
+            let raw = format!(r#"{{"headers":{{"{name}":"1"}}}}"#);
+            assert!(parse_splice(&raw).is_err(), "splice header {name} was accepted");
+        }
+        // Control: an ordinary lowercase header still parses.
+        assert!(parse_splice(r#"{"headers":{"x-api-key":"${secret:ws/1/secrets/k}"}}"#).is_ok());
+    }
+
+    /// The same names set by an embedder handler (or any caller of the mediated call) never reach the wire.
+    #[test]
+    fn a_handler_set_reserved_restact_budget_field_is_not_sent() {
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let mut r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"abc".to_vec());
+        for n in ["restact-hop-limit", "Restact-Budget", "RESTACT-DEADLINE"] {
+            r.headers.push((n.to_string(), "1".to_string()));
+        }
+        r.headers.push(("x-control".to_string(), "kept".to_string()));
+        dispatch(&st, &cfg, &alice(), &r).expect("performed");
+        let head = listener.requests()[0].to_ascii_lowercase();
+        assert!(head.contains("x-control: kept"), "the control header travels: {head}");
+        for n in ["restact-hop-limit", "restact-budget", "restact-deadline"] {
+            assert!(!head.contains(n), "{n} was sent: {head}");
+        }
     }
 
     #[test]

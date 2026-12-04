@@ -103,6 +103,7 @@
         "verb-subscriptions",
         "verb-subscriptions-read-gate",
         "query-input",
+        "idempotency-key",
         "source-languages",
         "admin-reset",
         "admin-checkpoint",
@@ -129,7 +130,8 @@
         "verb-schemas",
         "verb-owned-by-caller",
         "verb-http-handler",
-        "webhook-verification"
+        "webhook-verification",
+        "invocation-write-scope"
       ]
     },
     "httpVerb": {
