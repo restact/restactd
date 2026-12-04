@@ -11,12 +11,14 @@
 use super::ContextDefault;
 use crate::client::CliError;
 use crate::context::check_token;
+use crate::grantcmd::is_grant_context;
 use crate::Env;
 use restact::config::{
     check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials,
     parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target,
     TokenSource,
 };
+use restact::grant::FileStore;
 use restact::output::sanitize;
 
 /// The context default for `Config::from_vars_with_default`, or `None` when the `RESTACT_MCP_*`
@@ -44,6 +46,16 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         ),
     };
     let target = resolve_target(&env.inputs(), &cfg)?;
+    // A grant context acts with its grant only, and the bridge has no exchange: any bearer it
+    // sent to the grant's URL would stand in for the grant.
+    if let (Some(c), Some(p)) = (&target.context, &cfg_path) {
+        if is_grant_context(&FileStore::new(p), c)? {
+            return Err(CliError::usage(format!(
+                "context {} is a grant context, and the bridge does not run on a grant context; select a context that holds your own token, or set RESTACT_MCP_HOST_URL",
+                sanitize(c)
+            )));
+        }
+    }
     let url = parse_server_url(&target.url)?;
     let target = Target {
         url: url.to_string(),

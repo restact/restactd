@@ -83,6 +83,11 @@ pub fn json_reply(status: u16, body: &serde_json::Value) -> Reply {
     )
 }
 
+/// A reply that closes the connection without answering: a transport error for the client.
+pub fn drop_reply() -> Reply {
+    (0, String::new(), Vec::new())
+}
+
 /// A `problem+json` reply.
 pub fn problem_reply(status: u16, detail: &str) -> Reply {
     (
@@ -135,6 +140,9 @@ pub async fn mock_router(
             let (status, extra_headers, body) = handler(&request);
             if let Ok(mut guard) = sink.lock() {
                 guard.push(request);
+            }
+            if status == 0 {
+                continue;
             }
             let head = format!(
                 "HTTP/1.1 {status} status\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n",

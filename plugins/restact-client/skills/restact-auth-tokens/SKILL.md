@@ -45,6 +45,11 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
   `PUT`/`PATCH`/`DELETE`) is `401` for anonymous callers.
 - Pass tokens as `Authorization: Bearer <jwt>`. The `restact` CLI reads the token from
   the `RESTACT_TOKEN` env var (never from an argument).
+- To give an agent less authority than the user, run `restact grant create AGENT` (read-only unless
+  `--write`) and run the agent's `restact` commands with `--context AGENT`. `restact` exchanges the
+  grant for a 15-minute token itself. `RESTACT_TOKEN` set on a grant context is refused, and so is
+  `restact mcp` (the bridge has no exchange). The grant
+  narrows the agent only if its shell cannot read the user's own token (`~/.config/restact`).
 
 ## Minting an HS256 token (dev / self-hosted servers)
 
