@@ -36,9 +36,11 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `verb-not-deployed` | A route that resolves to no verb answers `404` with the code `verb-not-deployed`, and a verb that ran never passes that code on to its caller. | **default** | [HTTP API](../http-api.md) |
 | `runs-as-owner` | A verb deployed with `runs_as=owner` runs with its owner's authority; the execute policy still checks the real caller. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `query-input` | A function reads its input from `?input=` as well as the request body. A core rule rather than an optional feature: every function path takes `?input=`, and the token is advertised on every host. | **always** | [HTTP API](../http-api.md) |
+| `idempotency-key` | The host honours `Idempotency-Key` on an action: a repeat by the same authenticated caller on the same route replays the first result. An anonymous caller's key is ignored. | **always** | [HTTP API](../http-api.md#idempotency) |
 | `async-operations` | An action `POST` with `Prefer: respond-async` returns `202` and `Location: /operations/{id}`, an operation resource to poll. | **default** | [HTTP API](../http-api.md) |
 | `operations-listing` | `GET /operations` lists the caller's own operations. | **default** | [HTTP API](../http-api.md) |
 | `conditional-requests` | `ETag`, `If-None-Match` and `If-Match` on the data plane. | **default** | [HTTP API](../http-api.md) |
+| `invocation-write-scope` | A request can send `Restact-Write-Scope`, a list of object path prefixes or `none`; every write the call tree makes as the caller outside them is `403 forbidden`, and the host echoes the applied scope. | **default** | [HTTP API](../http-api.md#write-scope-invocation-write-scope) |
 | `atomic-conditional` | A conditional write is checked inside the object's write lock, so at most one of two racing writers succeeds. | **default** | [HTTP API](../http-api.md) |
 
 ## Object data

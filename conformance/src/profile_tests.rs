@@ -68,6 +68,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "The simple (MOO-style) profile",
         "Ownership is fixed",
         "Execution identity",
+        "Invocation write scope",
         "Consistency",
         "Collections: Listing, Pagination, Filtering, Field Masks",
         "Asynchronous Operations",
@@ -166,6 +167,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Which rules are fixed",
         "Discovery",
         "Codes",
+        "Verifying a delivery",
         "Scheme rules",
         "Security Considerations",
         "IANA Considerations",
@@ -258,6 +260,36 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/REDEPLOY-MANAGE-403",
     "AUTHZ/REDEPLOY-NONGRANTEE-403",
     "AUTHZ/ROOT-SCOPE-DEFINE-403",
+    "OPT/WSCOPE-ROWS",
+    "OPT/WSCOPE-INSIDE",
+    "OPT/WSCOPE-SAME-ANSWER",
+    "OPT/WSCOPE-SET",
+    "OPT/WSCOPE-SETAT",
+    "OPT/WSCOPE-SETATIF",
+    "OPT/WSCOPE-REMOVE",
+    "OPT/WSCOPE-REMOVEAT",
+    "OPT/WSCOPE-SETBYTES",
+    "OPT/WSCOPE-SETBYTESAT",
+    "OPT/WSCOPE-SETSUBJECT",
+    "OPT/WSCOPE-SETSUBJECTAT",
+    "OPT/WSCOPE-CREATE",
+    "OPT/WSCOPE-SHARED",
+    "OPT/WSCOPE-PUBLISH",
+    "OPT/WSCOPE-PUT",
+    "OPT/WSCOPE-PATCH",
+    "OPT/WSCOPE-DELETE",
+    "OPT/WSCOPE-400-SYNTAX",
+    "OPT/WSCOPE-400-EMPTY",
+    "OPT/WSCOPE-400-TOO-MANY",
+    "OPT/WSCOPE-400-ADDRESSABLE",
+    "OPT/WSCOPE-400-ROUTE",
+    "OPT/WSCOPE-NONE",
+    "OPT/WSCOPE-FUNCTION",
+    "OPT/WSCOPE-COMPOSED",
+    "OPT/WSCOPE-RUNS-AS-OWN",
+    "OPT/WSCOPE-RUNS-AS-OTHER",
+    "OPT/WSCOPE-RUNS-AS-OTHER-COMPOSED",
+    "OPT/WSCOPE-ECHO",
     "AUTHZ/ROOT-SCOPE-REPLACE-403",
     "AUTHZ/RUNS-AS-OWNER",
     "AUTHZ/SUBDELIVER-DELETE",
@@ -278,6 +310,9 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/ADDR-03",
     "CORE/ADDR-04",
     "CORE/ADDR-05",
+    "CORE/CALLS-SCHEME-01",
+    "CORE/PATH-UTF8-01",
+    "CORE/PATH-UTF8-02",
     "CORE/BASE-01",
     "CORE/BASE-02",
     "CORE/BASE-03",
@@ -443,6 +478,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-STATUS-REFUSED",
     "OPT/SECRETS-BIRTH-POLICY",
     "OPT/WEBHOOK-GITHUB",
+    "OPT/WEBHOOK-METHOD",
     "OPT/WEBHOOK-SLACK",
     "OPT/WEBHOOK-STANDARD",
     "OPT/WEBHOOK-STRIPE",
@@ -462,6 +498,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJQUERY-01",
     "OPT/OBJQUERY-ORDER-01",
     "OPT/OBJQUERY-ORDER-02",
+    "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJREMOVE-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
@@ -523,7 +560,8 @@ const RENAMED_TO: [(&str, Doc, &str); 3] = [
 fn runner_source() -> String {
     let src = include_str!("main.rs").replace("\r\n", "\n");
     match src.split_once("#[cfg(test)]\nmod tests") {
-        Some((head, _)) => head.to_string(),
+        // The write-scope group lives in its own file; its call sites register ids like any other.
+        Some((head, _)) => format!("{head}\n{}", include_str!("write_scope.rs").replace("\r\n", "\n")),
         None => panic!("the test module marker moved; update runner_source"),
     }
 }
@@ -1251,7 +1289,8 @@ fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
 }
 
 /// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
-const WEBHOOK_ROWS: [(&str, &str); 4] = [
+const WEBHOOK_ROWS: [(&str, &str); 5] = [
+    ("OPT/WEBHOOK-METHOD", "Verifying a delivery"),
     ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
     ("OPT/WEBHOOK-SLACK", "Scheme rules"),
     ("OPT/WEBHOOK-STANDARD", "Scheme rules"),
@@ -1281,4 +1320,11 @@ fn the_webhook_checks_are_gated_on_the_webhook_token() {
         assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
     }
     assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
+}
+
+/// `REC/IDEM-01` runs only under the `idempotency-key` token.
+#[test]
+fn the_idempotency_check_is_gated_on_its_token() {
+    let src = runner_source();
+    assert!(src.contains("r.run(\"REC/IDEM-01\", Level::Optional(\"idempotency-key\")"), "REC/IDEM-01 is not gated on idempotency-key");
 }

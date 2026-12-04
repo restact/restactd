@@ -5,6 +5,7 @@ sources:
   - path: cli/src/mcp/mod.rs
   - path: cli/src/mcp/bridge.rs
   - path: cli/src/host.rs
+  - path: cli/src/grant.rs
   - path: cli/src/mcp/tools.rs
   - path: cli/src/discovery.rs
   - path: cli/src/route.rs
@@ -29,6 +30,8 @@ The HTTP client itself is the `restact` library core in `cli/src/`: `HostClient`
 (`cli/src/host.rs`), the discovery model (`cli/src/discovery.rs`), RFC 9457 parsing
 (`cli/src/problem.rs`), whose error an HTTP verb's answer is and the discovery lookup behind it (`cli/src/http_verb.rs`), the route rules, `resolve_route_kind` and `resolve_route_entry` (`cli/src/route.rs`). `cli/src/mcp/` keeps the
 rmcp half, in the same crate.
+
+A grant context (`restact grant create`) holds a rotating grant secret in a per-context store (`cli/src/grant.rs`: a 0600 file under `grants/` next to `config.toml`, locked so only one process exchanges at a time) and trades it for a 15-minute access token on demand. The commands use it, and so does the stdio bridge, which exchanges for itself on demand (concurrent tool calls share one exchange) and answers an ended grant with a tool error naming `restact grant create`. A listening bridge takes the URL only, and `RESTACT_MCP_HOSTS` or `RESTACT_MCP_HOST_URL` reads no context; `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` beside a grant context exits 2.
 
 The mapping: MCP `tools/list` ← the host's discovery document (`cli/src/host.rs` `discover`,
 `cli/src/discovery.rs`, encoded into tool names by `cli/src/mcp/tools.rs`); the bridge builds the catalog per request from the calling

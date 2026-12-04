@@ -34,6 +34,16 @@ pub struct ContextDefault {
     pub bearer: Option<String>,
     /// Nothing named a server and the built-in default address was used.
     pub is_default: bool,
+    /// The context is a grant context and the bridge is on stdio: its token is exchanged on demand.
+    pub grant: Option<GrantTarget>,
+}
+
+/// The grant a stdio bridge exchanges for its own short-lived token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantTarget {
+    pub context: String,
+    pub config_path: std::path::PathBuf,
+    pub allow_plaintext: bool,
 }
 
 /// Which token a host holds: its own variable, the one global token, or none.
@@ -149,6 +159,8 @@ pub struct Config {
     pub max_source_bytes: usize,
     // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190).
     pub foreign_actions: crate::mcp::foreign::ForeignActions,
+    /// Set only for a stdio bridge on a grant context; its hosts then hold no bearer of their own.
+    pub grant: Option<GrantTarget>,
 }
 
 /// Loopback means a parsed IP in 127.0.0.0/8 or `::1`. An IPv4-mapped IPv6 address
@@ -199,6 +211,7 @@ impl Config {
         // An explicit target variable keeps today's meaning: the context supplies nothing then.
         let explicit_target = explicit_target_var(get).is_some();
         let default = if explicit_target { None } else { default };
+        let grant = default.as_ref().and_then(|d| d.grant.clone());
         // Nothing named a server: the target is the built-in default address, which takes no
         // environment bearer, and which a listening bridge may not forward client tokens to.
         let no_host_chosen = !explicit_target && default.as_ref().is_none_or(|d| d.is_default);
@@ -434,6 +447,7 @@ impl Config {
             max_source_bytes,
             shared_listener,
             foreign_actions,
+            grant,
         })
     }
 }
@@ -548,6 +562,7 @@ mod tests {
             url: DEFAULT_HOST_URL.to_string(),
             bearer: None,
             is_default: true,
+            grant: None,
         });
         let cfg = Config::from_vars_with_default(&vars(&[("RESTACT_MCP_BEARER", "tok")]), d).unwrap();
         assert_eq!(cfg.bearer, None);
@@ -559,6 +574,7 @@ mod tests {
             url: url.to_string(),
             bearer: bearer.map(str::to_string),
             is_default: false,
+            grant: None,
         })
     }
 

@@ -262,6 +262,8 @@ let (rows, next) = ctx.query(
 // issue for this query and caller is InvocationError { code: "invalid-input" }.
 ```
 
+The prefix is empty or ends in `/`, as the `GET /v1` listing prefix does. Any other prefix returns an empty page with no cursor and reads nothing, from a native verb's `ctx.query` and from an uploaded verb's `object.query` alike.
+
 ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what
 the caller could read, with honest keyset pagination (it over-fetches so a page is never silently
 truncated by ACL drops). On the PostgreSQL backend this is a real indexed SQL query with a

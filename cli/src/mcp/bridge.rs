@@ -167,6 +167,11 @@ pub struct BridgeServer {
     max_source_bytes: usize,
     // `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190): every constructor names it, so no path runs ungated by omission.
     foreign_actions: crate::mcp::foreign::ForeignActions,
+    // Where each request's bearer comes from; `Static` outside a grant context.
+    bearer_source: crate::mcp::bearer::BearerSource,
+    // On a grant context the bearer-free shared OpenAPI resolve (probe and lazy retry) never runs:
+    // nothing leaves that bridge without the grant's token. The per-caller fetch still does.
+    skip_shared_openapi: bool,
 }
 
 impl BridgeServer {
@@ -201,7 +206,27 @@ impl BridgeServer {
             listeners: std::sync::Arc::default(),
             max_source_bytes: crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             foreign_actions,
+            bearer_source: crate::mcp::bearer::BearerSource::Static,
+            skip_shared_openapi: false,
         }
+    }
+
+    /// Take every request's bearer from `source` (a grant context on stdio).
+    pub fn with_bearer_source(mut self, source: crate::mcp::bearer::BearerSource) -> BridgeServer {
+        self.skip_shared_openapi = matches!(source, crate::mcp::bearer::BearerSource::Grant(_));
+        self.bearer_source = source;
+        self
+    }
+
+    /// The bearer for one MCP request; an ended or unreachable grant is a protocol error.
+    async fn request_bearer(
+        &self,
+        extensions: &rmcp::model::Extensions,
+    ) -> Result<Option<String>, McpError> {
+        self.bearer_source
+            .bearer(crate::mcp::bearer::bearer_override(extensions))
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))
     }
 
     /// Set `RESTACT_MCP_MAX_SOURCE_BYTES` (the default is 256 KiB).
@@ -444,6 +469,78 @@ impl BridgeServer {
         if self.hosts.len() > 1 { None } else { client }
     }
 
+    /// One `tools/call` with the bearer already resolved: every host call it makes uses that same value,
+    /// so one MCP request is one runs-as-caller identity end to end.
+    async fn dispatch_tool(
+        &self,
+        params: CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResponse, McpError> {
+        let name = params.name.as_ref();
+
+        // Reserved names, checked before the discovered-verb catalog lookup below (see
+        // `tools::RESERVED_NAMES` and `call_builtin_tool_impl`'s doc comment).
+        if name == tools::DEPLOY_VERB_TOOL_NAME || name == tools::DELETE_VERB_TOOL_NAME {
+            let (result, catalog_changed) = self
+                .call_builtin_tool_impl(name, params.arguments, bearer)
+                .await?;
+            if catalog_changed {
+                // The deploy/delete already happened on the host by this point; the
+                // notification only tells the client to list again.
+                self.announce_tools_changed(context, name).await;
+            }
+            return Ok(result.into());
+        }
+
+        if admin_tools::is_admin_tool(name) {
+            let result = self
+                .call_admin_tool_impl(name, params.arguments, bearer)
+                .await?;
+            // A rollback swaps the verb's version, and with it the tool's schema.
+            if name == admin_tools::ROLLBACK_VERB && result.is_error != Some(true) {
+                self.announce_tools_changed(context, name).await;
+            }
+            return Ok(result.into());
+        }
+
+        // The four M7 data-plane built-ins — same "reserved name, dispatched before the
+        // catalog" posture, but no catalog refresh/notify afterward (see
+        // `call_builtin_data_tool_impl`'s doc comment for why).
+        if name == tools::LIST_OBJECTS_TOOL_NAME
+            || name == tools::GET_OBJECT_TOOL_NAME
+            || name == tools::PUT_OBJECT_TOOL_NAME
+            || name == tools::DELETE_OBJECT_TOOL_NAME
+        {
+            return self
+                .call_builtin_data_tool_impl(name, params.arguments, bearer)
+                .await
+                .map(Into::into);
+        }
+
+        // M8: the static generic invoker — reserved name, dispatched before the
+        // catalog like every other built-in. No refresh/notify afterward: invoking a
+        // verb never changes the route set (the refresh `call_invoke_verb_impl` may do
+        // INTERNALLY is kind resolution for its own call, not a catalog change to
+        // announce).
+        if name == tools::INVOKE_VERB_TOOL_NAME {
+            return self
+                .call_invoke_verb_impl(params.arguments, bearer)
+                .await
+                .map(Into::into);
+        }
+
+        match self.call_discovered_verb_flagged(name, params.arguments, bearer).await {
+            Ok(result) => Ok(result.into()),
+            Err((err, stale_list)) => {
+                if stale_list {
+                    self.notify_peer_tools_changed(context, name).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Re-fetch discovery from every host and rebuild the catalog. The host is
     /// authoritative and there is no staleness tolerance here by design (see
     /// `list_tools`): every `tools/list` call re-discovers from scratch. `bearer` is
@@ -532,7 +629,7 @@ impl BridgeServer {
         let lazy_openapi = docs_needed == CatalogDocs::ListAll;
 
         for (idx, discovery_doc) in &fetched {
-            if !lazy_openapi || self.openapi_env_configured[*idx] {
+            if !lazy_openapi || self.openapi_env_configured[*idx] || self.skip_shared_openapi {
                 continue;
             }
             let already_resolved = self.docs.read().await[*idx].is_some();
@@ -1692,7 +1789,7 @@ impl ServerHandler for BridgeServer {
         // If ANY configured host's discovery fails, the whole call errors (unchanged
         // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
         // just means there's more than one to fail on).
-        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
+        let bearer = self.request_bearer(&context.extensions).await?;
         let catalog = self
             .refresh_catalog(self.fanout_bearer(bearer.as_deref()))
             .await?;
@@ -1713,73 +1810,33 @@ impl ServerHandler for BridgeServer {
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let name = params.name.as_ref();
-        // The caller's own `Authorization: Bearer ...`, if this request arrived over
-        // Streamable HTTP (see `crate::mcp::bearer::bearer_override`) — every host call this method
-        // makes uses the SAME resolved value, matching one MCP request to one runs-as-
-        // caller identity end to end.
-        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        let bearer = bearer.as_deref();
-
-        // Reserved names, checked before the discovered-verb catalog lookup below (see
-        // `tools::RESERVED_NAMES` and `call_builtin_tool_impl`'s doc comment).
-        if name == tools::DEPLOY_VERB_TOOL_NAME || name == tools::DELETE_VERB_TOOL_NAME {
-            let (result, catalog_changed) = self
-                .call_builtin_tool_impl(name, params.arguments, bearer)
-                .await?;
-            if catalog_changed {
-                // The deploy/delete already happened on the host by this point; the
-                // notification only tells the client to list again.
-                self.announce_tools_changed(&context, name).await;
-            }
-            return Ok(result.into());
-        }
-
-        if admin_tools::is_admin_tool(name) {
-            let result = self
-                .call_admin_tool_impl(name, params.arguments, bearer)
-                .await?;
-            // A rollback swaps the verb's version, and with it the tool's schema.
-            if name == admin_tools::ROLLBACK_VERB && result.is_error != Some(true) {
-                self.announce_tools_changed(&context, name).await;
-            }
-            return Ok(result.into());
-        }
-
-        // The four M7 data-plane built-ins — same "reserved name, dispatched before the
-        // catalog" posture, but no catalog refresh/notify afterward (see
-        // `call_builtin_data_tool_impl`'s doc comment for why).
-        if name == tools::LIST_OBJECTS_TOOL_NAME
-            || name == tools::GET_OBJECT_TOOL_NAME
-            || name == tools::PUT_OBJECT_TOOL_NAME
-            || name == tools::DELETE_OBJECT_TOOL_NAME
+        let grant_error = |e: restact::grant::GrantError| {
+            let text = e.to_string();
+            let mut result = CallToolResult::structured_error(
+                serde_json::json!({"title": "grant", "detail": text}),
+            );
+            result.content = vec![rmcp::model::ContentBlock::text(text)];
+            Ok(result.into())
+        };
+        let bearer = match self
+            .bearer_source
+            .bearer(crate::mcp::bearer::bearer_override(&context.extensions))
+            .await
         {
-            return self
-                .call_builtin_data_tool_impl(name, params.arguments, bearer)
-                .await
-                .map(Into::into);
-        }
-
-        // M8: the static generic invoker — reserved name, dispatched before the
-        // catalog like every other built-in. No refresh/notify afterward: invoking a
-        // verb never changes the route set (the refresh `call_invoke_verb_impl` may do
-        // INTERNALLY is kind resolution for its own call, not a catalog change to
-        // announce).
-        if name == tools::INVOKE_VERB_TOOL_NAME {
-            return self
-                .call_invoke_verb_impl(params.arguments, bearer)
-                .await
-                .map(Into::into);
-        }
-
-        match self.call_discovered_verb_flagged(name, params.arguments, bearer).await {
-            Ok(result) => Ok(result.into()),
-            Err((err, stale_list)) => {
-                if stale_list {
-                    self.notify_peer_tools_changed(&context, name).await;
-                }
-                Err(err)
-            }
+            Ok(bearer) => bearer,
+            Err(e) => return grant_error(e),
+        };
+        // Only a grant context can renew its token, so only it keeps the arguments for a retry.
+        let retry = self.bearer_source.renews().then(|| params.clone());
+        let first = self.dispatch_tool(params, &context, bearer.as_deref()).await;
+        let (Some(params), Some(failed), true) = (retry, bearer.as_deref(), is_unauthorized(&first)) else {
+            return first;
+        };
+        // The host refused the grant's token: one more exchange and one retry, then the refusal stands.
+        match self.bearer_source.after_401(failed).await {
+            Ok(Some(fresh)) => self.dispatch_tool(params, &context, Some(&fresh)).await,
+            Ok(None) => first,
+            Err(e) => grant_error(e),
         }
     }
 
@@ -1793,7 +1850,7 @@ impl ServerHandler for BridgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         let cursor = request.and_then(|r| r.cursor);
-        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
+        let bearer = self.request_bearer(&context.extensions).await?;
         self.list_resources_impl(cursor, self.fanout_bearer(bearer.as_deref()))
             .await
             .map(|result| {
@@ -1814,7 +1871,7 @@ impl ServerHandler for BridgeServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
+        let bearer = self.request_bearer(&context.extensions).await?;
         let templates = self
             .list_resource_templates_impl(self.fanout_bearer(bearer.as_deref()))
             .await;
@@ -1834,7 +1891,7 @@ impl ServerHandler for BridgeServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
+        let bearer = self.request_bearer(&context.extensions).await?;
         self.read_resource_impl(&request.uri, bearer.as_deref())
             .await
             .map(|result| {
@@ -1844,6 +1901,13 @@ impl ServerHandler for BridgeServer {
                     .into()
             })
     }
+}
+
+/// A tool result carrying the host's 401: the grant's token was refused.
+fn is_unauthorized(r: &Result<CallToolResponse, McpError>) -> bool {
+    matches!(r, Ok(CallToolResponse::Complete(c))
+        if c.is_error == Some(true)
+            && c.structured_content.as_ref().and_then(|v| v.get("status")).and_then(serde_json::Value::as_u64) == Some(401))
 }
 
 /// The stderr line for a host whose discovery failed while listing resource templates. The error

@@ -232,6 +232,18 @@ own cap is tested before the host's, and an identity already present answers bef
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
 
+## The write scope under isolation (ADR-0187)
+
+The invocation write scope (`Restact-Write-Scope`, see `restact-execution-engine`) bounds every write of a call tree,
+so a worker, which runs the whole tree out of process, must hold it. `WireRequest.write_scope` carries the tree's scope
+as its canonical text (`WriteScope::wire_text`), filled in `wire_request` from the thread-local hand-off beside `actor`,
+and absent for an unscoped request, so an unscoped request is byte-identical to one sent before the feature and an older
+payload reads as unscoped. `run_worker` re-parses it (`write_scope::from_wire`) and sets it around its invoke with
+`with_invoke_write_scope`; `run_tree` then derives the scoping caller's subject from the principal the worker rebuilt, as in
+process, so the checks are the same code on both backends. Text the worker cannot parse is refused like a failed restore
+(a typed `internal` reply, with no store-fault tag): the verb never runs unbounded. No environment variable is involved,
+so the worker allowlist is untouched.
+
 ## Identity under isolation (ADR-0173)
 
 The worker computes pairwise subjects itself with the same `identity::Host` code as the in-process backend, because it
