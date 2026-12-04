@@ -58,6 +58,10 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > `cargo install --locked --git https://github.com/stackumi/restactd restact`. The
 > plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
 
+> On a grant context, a deploy answers `403` `delegation-bound` while the grant is read-only. Ask the user to run
+> `restact grant set AGENT --write` in their own terminal; the agent never runs `restact grant` commands
+> (see `restact-auth-tokens`).
+
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
 > then target it with `--context NAME`, not `--url` or `RESTACT_URL`.
