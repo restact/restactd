@@ -221,11 +221,12 @@ pub(crate) fn complete(
     verb: &str,
     req: CompletionRequest,
 ) -> Result<CompletionResponse, LlmError> {
-    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req)
+    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req, None)
 }
 
 /// [`complete`] with the tree's cost account, which pays the call's egress tallies; the budget
-/// reservation stays with the billed principal.
+/// reservation stays with the billed principal. `scope` is the write scope when it binds the calling frame: the call is
+/// then refused unless the scoping caller owns the connector (ADR-0187).
 pub(crate) fn complete_for(
     ctx: &ExecCtx,
     principal: &Principal,
@@ -233,6 +234,7 @@ pub(crate) fn complete_for(
     account: &CostAccount,
     verb: &str,
     req: CompletionRequest,
+    scope: Option<&crate::write_scope::TreeWriteScope>,
 ) -> Result<CompletionResponse, LlmError> {
     let cfg = match ctx.egress_config() {
         Some(cfg) => cfg.clone(),
@@ -247,7 +249,7 @@ pub(crate) fn complete_for(
     };
     let requested_model = req.model.clone();
     let mut out = DispatchOut::default();
-    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, &mut out);
+    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, scope, &mut out);
     let DispatchOut { plane, provider, reserved } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
@@ -465,6 +467,7 @@ fn dispatch(
     account: &CostAccount,
     verb: &str,
     req: &CompletionRequest,
+    scope: Option<&crate::write_scope::TreeWriteScope>,
     out: &mut DispatchOut,
 ) -> Result<MediatedResponse, LlmError> {
     // D2.1 (ADR-0094, reused): a credentialed call on behalf of nobody is
@@ -521,6 +524,23 @@ fn dispatch(
             ),
         ));
     }
+    // A store fault reading the owner refuses the call (fail closed) as `unavailable`; it is not an unowned connector.
+    let owner_unreadable = || {
+        EgressError::new("unavailable", "the connector's record could not be read from the object store".to_string())
+    };
+    // ADR-0187: a scoped call goes only through a connector the scoping caller owns, decided here, after the read checks
+    // (a non-reader learns no owner) and before any quota, slot, budget or send. An unscoped call reads the owner at the
+    // budget step, as before.
+    let early_owner = match scope {
+        Some(s) => {
+            let owner = ctx.object_owner(&req.connector).map_err(|_| owner_unreadable())?;
+            if !owner.as_deref().is_some_and(|o| s.admits_owner(o)) {
+                return Err(EgressError::new("forbidden", crate::write_scope::CONNECTOR_REFUSAL.to_string()));
+            }
+            Some(owner)
+        }
+        None => None,
+    };
     let parsed = validate_llm_record(&req.connector, &record)?;
     // The metering label: set only once the record names a registered provider.
     out.provider = Some(parsed.provider);
@@ -600,15 +620,11 @@ fn dispatch(
     // point (secret resolution, splice, send) is confined to what's left once
     // a reservation IS open, so a budget-exhausted call never reaches the
     // credential.
-    // A store fault refuses the call (fail closed) as `unavailable`; it is not an unowned connector.
-    let connector_owner = ctx
-        .object_owner(&req.connector)
-        .map_err(|_| {
-            EgressError::new(
-                "unavailable",
-                "the connector's record could not be read from the object store".to_string(),
-            )
-        })?
+    let stored_owner = match early_owner {
+        Some(owner) => owner,
+        None => ctx.object_owner(&req.connector).map_err(|_| owner_unreadable())?,
+    };
+    let connector_owner = stored_owner
         .filter(|o| o != crate::store::UNMATCHABLE_OWNER)
         .ok_or_else(|| {
         EgressError::new(
@@ -2626,6 +2642,86 @@ mod tests {
         assert_eq!(resp.text, "hi");
     }
 
+    // ---- the invocation write scope's connector gate (ADR-0187) -----------
+
+    const PUBLIC_READ: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+
+    /// A scope that binds a frame running as `root`.
+    fn tree_scope(root: &Principal) -> crate::write_scope::TreeWriteScope {
+        let scope = crate::write_scope::WriteScope::parse_value("\"ws/9\"").expect("a valid scope");
+        crate::write_scope::TreeWriteScope::new(Arc::new(scope), root)
+    }
+
+    fn complete_scoped(
+        exec: &WasmtimeExecutor,
+        principal: &Principal,
+        scope: Option<&crate::write_scope::TreeWriteScope>,
+    ) -> Result<CompletionResponse, LlmError> {
+        let account = CostAccount::principal(principal.label());
+        complete_for(exec.ctx(), principal, principal, &account, TEST_VERB, req(one_message()), scope)
+    }
+
+    /// A connector another owner holds, readable by alice: under a scope rooted at alice the call is `forbidden` with the
+    /// fixed sentence, nothing reaches the destination, and no budget reservation is opened.
+    #[test]
+    fn a_scoped_call_through_another_owners_connector_is_forbidden_before_any_send_or_reservation() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[("$owner", "bob"), ("$policy", PUBLIC_READ)]);
+        let scope = tree_scope(&alice());
+        let err = complete_scoped(&exec, &alice(), Some(&scope)).expect_err("another owner's connector is refused");
+        assert_eq!((err.code, err.detail.as_str()), ("forbidden", crate::write_scope::CONNECTOR_REFUSAL));
+        assert!(!err.detail.contains("bob"), "the refusal names no stored value: {}", err.detail);
+        assert!(listener.requests().is_empty(), "nothing was sent to the destination");
+        assert_eq!(budget_totals(&exec).get("nextLedgerSeq").and_then(Value::as_str), Some("1"), "no reservation was opened");
+        assert!(exec.object_get(&format!("{BUDGET}/ledger/1"), &alice()).is_none(), "no ledger row was written");
+    }
+
+    /// A connector the scoping caller owns is called as without a scope.
+    #[test]
+    fn a_scoped_call_through_the_callers_own_connector_proceeds() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        let scope = tree_scope(&alice());
+        let resp = complete_scoped(&exec, &alice(), Some(&scope)).expect("the caller's own connector is admitted");
+        assert_eq!(resp.text, "hi");
+        assert_eq!(listener.requests().len(), 1, "the call reached the destination");
+    }
+
+    /// Without a scope the gate is absent: another owner's connector is not refused by it.
+    #[test]
+    fn an_unscoped_call_through_another_owners_connector_is_not_refused_by_the_gate() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[("$owner", "bob"), ("$policy", PUBLIC_READ)]);
+        let r = complete_scoped(&exec, &alice(), None);
+        assert!(!matches!(&r, Err(e) if e.detail == crate::write_scope::CONNECTOR_REFUSAL), "{r:?}");
+    }
+
+    /// A caller who may not read the connector gets the connector-read refusal, scoped or not, so the scope
+    /// reveals no owner to a non-reader.
+    #[test]
+    fn a_scoped_non_reader_gets_the_connector_read_refusal_not_an_owner_answer() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        let scope = tree_scope(&bob());
+        let scoped = complete_scoped(&exec, &bob(), Some(&scope)).expect_err("bob cannot read alice's connector");
+        let unscoped = complete_scoped(&exec, &bob(), None).expect_err("bob cannot read alice's connector");
+        assert_eq!(scoped.code, egress::EGRESS_DENIED);
+        assert!(scoped.detail.contains("connector-read"), "{}", scoped.detail);
+        assert_eq!((scoped.code, &scoped.detail), (unscoped.code, &unscoped.detail));
+        assert!(listener.requests().is_empty());
+    }
+
+    /// A scoped anonymous-rooted tree admits no owner; the anonymous refusal comes first, so the answer is unchanged.
+    #[test]
+    fn a_scoped_anonymous_call_keeps_the_anonymous_refusal() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        let anon = Principal::default();
+        let scope = tree_scope(&anon);
+        let err = complete_scoped(&exec, &anon, Some(&scope)).expect_err("anonymous is refused");
+        assert!(err.detail.contains("rule anonymous"), "{}", err.detail);
+    }
+
     // ---- (5) function-frame refusal — the pure precedence check -----------
     // (`crate::wasm_exec::llm_refusal` is `wasm_exec.rs`'s own, tested there;
     // this module's `complete`/`dispatch` are called only once that check has
@@ -3792,7 +3888,7 @@ mod tests {
         );
         let cfg = exec.ctx().egress_config().expect("egress configured").clone();
         let mut out = DispatchOut::default();
-        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), &mut out)
+        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), None, &mut out)
             .expect_err("the secret reference is never seeded, so D4's read gate refuses");
         // n-8: assert the error CODE, not merely that
         // dispatch failed — the same strengthening `i5_…` already applies,

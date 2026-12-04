@@ -102,6 +102,8 @@ pub struct Reply {
     pub etag: Option<String>,
     pub location: Option<String>,
     pub warnings: Vec<restact::warning::AccessorReadBoundary>,
+    /// The `Restact-Write-Scope` the host says it applied.
+    pub write_scope: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -404,6 +406,11 @@ impl Client {
                 .iter()
                 .filter_map(|v| v.to_str().ok()),
         );
+        let write_scope = resp
+            .headers()
+            .get("restact-write-scope")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         if resp.content_length().is_some_and(|n| n > self.max_bytes) {
             return Err(self.too_large());
         }
@@ -422,6 +429,7 @@ impl Client {
                 etag,
                 location,
                 warnings,
+                write_scope,
                 body,
             });
         }

@@ -18,7 +18,7 @@
   "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
  },
  "pair_inputs": {
-  "sha256": "344e318854263caa84765792f09489a428f64fe4b1bfc7d8cb14850656e91132",
+  "sha256": "58c20d0eb2088620e17fd0c0c6ea0e85d527d3e6c89cb22d42d8dd0388fa4785",
   "files": {
    "examples/wasm-runner/Cargo.lock": "30602a158cedafc5daf43ef3890f565d25b614f7",
    "examples/wasm-runner/Cargo.toml": "2494b0ef0f5a2dafa80719e4a972de7e423b9047",
@@ -66,7 +66,7 @@
    "wit/world.wit": "2fb6d59201414d5a725c59f9275a04df4fa7ce57"
   },
   "stages": {
-   "rust-toolchain": "f9ffe48ddf3d54a2a55bae220321bc8684c8d3a5caa66907c76ce95c9adfca1b",
+   "rust-toolchain": "66f75fca9001b4b09e124925270b7e77d00a9b9b0e99e5677fa26ee8d527970c",
    "wasm-runner": "d8c032d665cc38f609c05017d2662ebeeab2256312e0434ebd4515863f855cbc"
   }
  },
@@ -11189,15 +11189,15 @@
   },
   "release": {
    "compiler_sha256": "2b531dc0f94abafd793fdecf60d4c681e637afc07f1cbf5a3b0d9546bc7b7122",
-   "load1_end": 1.41,
-   "load1_start": 1.54,
+   "load1_end": 3.12,
+   "load1_start": 2.09,
    "pair": "dist/runners/wasm-runner",
    "points": [
     {
      "name": "VALIDATE trivial verb",
      "peak_bytes": 1769472,
      "peak_pages": 27,
-     "time_ms": 1.496143,
+     "time_ms": 1.498003,
      "reference_peak_bytes": 1769472,
      "reference_time_ms": 1.5134040000000002,
      "peak_agrees": true,
@@ -11207,7 +11207,7 @@
      "name": "VALIDATE code-heavy 10 MiB",
      "peak_bytes": 166723584,
      "peak_pages": 2544,
-     "time_ms": 18411.381679000002,
+     "time_ms": 19026.934364,
      "reference_peak_bytes": 166723584,
      "reference_time_ms": 18276.493868999998,
      "peak_agrees": true,
@@ -11217,7 +11217,7 @@
      "name": "VALIDATE nested_br_table_one depth 10000",
      "peak_bytes": 609091584,
      "peak_pages": 9294,
-     "time_ms": 329.468838,
+     "time_ms": 362.186681,
      "reference_peak_bytes": 609091584,
      "reference_time_ms": 331.796206,
      "peak_agrees": true,
@@ -11227,7 +11227,7 @@
      "name": "VALIDATE nested_br_table_one depth 15000",
      "peak_bytes": 1073676288,
      "peak_pages": 16383,
-     "time_ms": 467.06514500000003,
+     "time_ms": 505.859103,
      "reference_peak_bytes": 1073676288,
      "reference_time_ms": 467.620591,
      "peak_agrees": true,
@@ -11235,19 +11235,19 @@
     },
     {
      "name": "VALIDATE js_runner",
-     "peak_bytes": 37879808,
-     "peak_pages": 578,
-     "time_ms": 2309.69539,
+     "peak_bytes": 40960000,
+     "peak_pages": 625,
+     "time_ms": 2554.42574,
      "reference_peak_bytes": 37879808,
      "reference_time_ms": 2312.5852999999997,
-     "peak_agrees": true,
-     "time_agrees": true
+     "peak_agrees": false,
+     "time_agrees": false
     },
     {
      "name": "VALIDATE py_runner",
      "peak_bytes": 154206208,
      "peak_pages": 2353,
-     "time_ms": 10310.743573,
+     "time_ms": 10546.138302,
      "reference_peak_bytes": 154206208,
      "reference_time_ms": 10328.053686000001,
      "peak_agrees": true,
@@ -11257,7 +11257,7 @@
      "name": "RUN D13: echo, 32 MiB cap, 12 MiB input",
      "peak_bytes": 43057152,
      "peak_pages": 657,
-     "time_ms": 23.805923999999997,
+     "time_ms": 23.93624,
      "reference_peak_bytes": 43057152,
      "reference_time_ms": 23.147478999999997,
      "peak_agrees": true,
@@ -11268,59 +11268,59 @@
   },
   "agreement": {
    "local_matches_a": true,
-   "release_matches_a": true,
+   "release_matches_a": false,
    "local_vs_release": {
-    "all_peaks_equal": true,
-    "all_times_agree": true,
+    "all_peaks_equal": false,
+    "all_times_agree": false,
     "points": [
      {
       "name": "VALIDATE trivial verb",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 1.5870039999999999,
-      "release_ms": 1.496143
+      "release_ms": 1.498003
      },
      {
       "name": "VALIDATE code-heavy 10 MiB",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 18481.657925,
-      "release_ms": 18411.381679000002
+      "release_ms": 19026.934364
      },
      {
       "name": "VALIDATE nested_br_table_one depth 10000",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 334.453173,
-      "release_ms": 329.468838
+      "release_ms": 362.186681
      },
      {
       "name": "VALIDATE nested_br_table_one depth 15000",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 470.717293,
-      "release_ms": 467.06514500000003
+      "release_ms": 505.859103
      },
      {
       "name": "VALIDATE js_runner",
-      "peaks_equal_to_page": true,
-      "times_agree": true,
+      "peaks_equal_to_page": false,
+      "times_agree": false,
       "local_ms": 2321.875564,
-      "release_ms": 2309.69539
+      "release_ms": 2554.42574
      },
      {
       "name": "VALIDATE py_runner",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 10353.258833,
-      "release_ms": 10310.743573
+      "release_ms": 10546.138302
      },
      {
       "name": "RUN D13: echo, 32 MiB cap, 12 MiB input",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 23.625488,
-      "release_ms": 23.805923999999997
+      "release_ms": 23.93624
      }
     ]
    }
