@@ -590,7 +590,14 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   under answers `404` too, as does any of those directories when it resolves outside the
   working directory or to the working directory itself.
 - **Resource limits.** Epoch (wall-clock → `504`), fuel (CPU → `429`), memory (`507`) on every
-  invocation, on both executor backends.
+  invocation, on both executor backends. The wall is checked at epoch ticks (10 ms) while guest code runs, so a
+  verb can run one tick plus scheduling delay past it, and past that for as long as a host call already running at
+  the wall takes (an `llm.complete` is cut to the frame's time left, but not its DNS lookup). A host call the verb
+  starts after the wall is refused and takes no effect, and the request still ends `504`. Under
+  `RESTACT_ISOLATION=process` the worker stops guest code at the wall the same way, but the parent kills it only
+  at `RESTACT_WORKER_TIMEOUT_MS` (30 s by default), and a commit request the worker has made moves that kill
+  later (5 s each, 10 s in total). A worker stuck in a host call can therefore run to the worker timeout plus up to
+  10 s.
 - **Host and origin checks.** Every request's `Host` must be a loopback name or listed in
   `RESTACT_ALLOWED_HOSTS`, which stops DNS-rebinding pages from reaching a local host; a non-loopback
   bind without that list refuses to start. So does a non-loopback bind with no authentication
