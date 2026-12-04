@@ -526,6 +526,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp.bridge.registrations -> mcp.bridge.problem "uses"
         mcp.bridge.registrations -> mcp.bridge.tools "uses"
         mcp.bridge.resources -> mcp.bridge.tools "uses"
+        mcp.bridge.target -> mcp.bridge.config "uses"
         mcp.bridge.tools -> mcp.bridge.bridge "uses"
         mcp.bridge.tools -> mcp.bridge.foreign "uses"
         mcp.bridge.tools -> mcp.bridge.forge "uses"

@@ -18,6 +18,10 @@ This page is the reference for all three. For a task-shaped walkthrough, start w
   it can reach. Everything else is denied.
 - A verb runs with the caller's authority, intersected with what it declared and what the
   target's policy allows. It can never do something the caller could not.
+- A verb that runs past its wall-clock limit ends with `504` `timeout`. A host call the verb starts after the limit
+  takes no effect: a write to another object, a `publish`, an `llm.complete` and a `compose` are refused, and a
+  `set` or `remove` on the bound object is dropped with the timeout. A refused call ends the verb, so it cannot be
+  caught and answered.
 
 See [The model in one page](concepts/overview.md) for the full model.
 

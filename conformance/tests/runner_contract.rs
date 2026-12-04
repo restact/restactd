@@ -43,6 +43,15 @@ fn bare_server(doc: Value) -> stub::Stub {
                 location: None,
                 headers: Vec::new(),
             }
+        } else if req.path().starts_with("/v1/") && stub::percent_decode(req.path()).contains('\u{FFFD}') {
+            // A path that is not UTF-8 once decoded is a client error with a problem body.
+            Reply {
+                status: 400,
+                content_type: "application/problem+json",
+                body: json!({"title": "bad request", "restact_code": "invalid-input"}).to_string(),
+                location: None,
+                headers: Vec::new(),
+            }
         } else if req.path() == "/v1/nocolon" {
             Reply::json(400, json!({"title": "bad request"}))
         } else if req.path().starts_with("/v1/") && req.path().contains(':') {

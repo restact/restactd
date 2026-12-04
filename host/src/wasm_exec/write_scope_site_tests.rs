@@ -162,7 +162,7 @@ fn set_at_if_outside_the_scope_is_refused_before_any_read() {
 
 #[test]
 fn remove_at_outside_the_scope_is_refused_before_any_read() {
-    both_levels("remove-at", |st, t| st.remove_at(t.to_string(), "k".into()));
+    both_levels("remove-at", |st, t| trapped(st.remove_at(t.to_string(), "k".into())));
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn a_bound_remove_outside_the_scope_is_refused() {
 fn a_bound_remove_at_of_the_bound_path_is_decided_as_a_remove() {
     bound_site("remove-at of the bound path", |st| {
         let p = st.data.as_ref().unwrap().object_path.clone();
-        st.remove_at(p, "k".into())
+        trapped(st.remove_at(p, "k".into()))
     });
 }
 
@@ -261,7 +261,7 @@ fn a_none_scope_refuses_every_write() {
     refused(st.set_at_value("ws/in/doc2".into(), "k".into(), json!("w"), false), "set-at");
     refused(st.remove("k".into()), "remove");
     st.effective.event = true;
-    refused(st.publish("ws/in/doc".into(), "changed".into(), "{}".into()), "publish");
+    refused(trapped(st.publish("ws/in/doc".into(), "changed".into(), "{}".into())), "publish");
     assert_eq!(st.get_value("k".into()).unwrap(), Some(json!("v")), "reads are not scoped");
 }
 
@@ -344,16 +344,16 @@ fn a_publish_outside_the_scope_leaves_no_trace() {
             let mark = f.exec.ctx().event_bus.replay_mark();
             let charged = crate::events::invocation_event_bytes();
             let case = format!("events enabled={enabled}, http frame={http}");
-            refused(st.publish("ws/out/topic".into(), "changed".into(), r#"{"a":1}"#.into()), &case);
+            refused(trapped(st.publish("ws/out/topic".into(), "changed".into(), r#"{"a":1}"#.into())), &case);
             assert_eq!(f.exec.ctx().event_bus.replay_mark(), mark, "{case}: not retained");
             assert_eq!(crate::events::invocation_event_bytes(), charged, "{case}: not charged to the invocation");
             if let Some(h) = st.http.as_mut() {
                 assert!(h.take_events().is_empty(), "{case}: not buffered for the commit");
             }
             // The scope bounds the topic as it does an object: a prefix of it does not hold it, a boundary-sharing sibling neither.
-            refused(st.publish("ws/inside".into(), "changed".into(), "{}".into()), &format!("{case}: a sibling prefix"));
+            refused(trapped(st.publish("ws/inside".into(), "changed".into(), "{}".into())), &format!("{case}: a sibling prefix"));
             // Inside the scope the call is unchanged.
-            st.publish("ws/in/topic".into(), "changed".into(), "{}".into()).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            trapped(st.publish("ws/in/topic".into(), "changed".into(), "{}".into())).unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert!(crate::events::invocation_event_bytes() > charged, "{case}: an admitted publish is charged");
             match st.http.as_mut() {
                 Some(h) => assert_eq!(h.take_events().len(), usize::from(enabled), "{case}: an HTTP frame buffers it, unless events are off"),
@@ -373,8 +373,8 @@ fn a_function_still_answers_the_purity_refusal_before_the_scope() {
     st.effective.event = true;
     let code = |r: std::result::Result<(), InvocationError>| r.unwrap_err().code;
     assert_eq!(code(st.set_at_value("ws/out/theirs".into(), "k".into(), json!("w"), false)), "forbidden-side-effect");
-    assert_eq!(code(st.remove_at("ws/out/theirs".into(), "k".into())), "forbidden-side-effect");
-    assert_eq!(code(st.publish("ws/out/t".into(), "changed".into(), "{}".into())), "forbidden-side-effect");
+    assert_eq!(code(trapped(st.remove_at("ws/out/theirs".into(), "k".into()))), "forbidden-side-effect");
+    assert_eq!(code(trapped(st.publish("ws/out/t".into(), "changed".into(), "{}".into()))), "forbidden-side-effect");
 }
 
 // ---- the commit re-checks what the call-time checks decided -------------------------------------------------

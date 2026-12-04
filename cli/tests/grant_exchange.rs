@@ -93,6 +93,25 @@ async fn refresh_exchanges_even_when_the_cached_token_is_fresh() {
 }
 
 #[tokio::test]
+async fn concurrent_failures_on_one_token_make_one_exchange_and_share_its_result() {
+    let h = grant_host(900).await;
+    let d = Dir::new("after401");
+    let s = Arc::new(session(&d, &h.url()));
+    let failed = bounded(s.token()).await.unwrap().value.expose().to_string();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let (s, failed) = (s.clone(), failed.clone());
+        tasks.push(tokio::spawn(async move { s.refresh_after(&failed).await.unwrap().value.expose().to_string() }));
+    }
+    let mut got = Vec::new();
+    for t in tasks {
+        got.push(bounded(t).await.unwrap());
+    }
+    assert!(got.iter().all(|t| *t != failed && *t == got[0]), "{got:?}");
+    assert_eq!(h.exchange_requests().len(), 2, "one for the first token, one shared renewal");
+}
+
+#[tokio::test]
 async fn a_token_is_never_kept_longer_than_900_seconds() {
     let h = grant_host(86_400).await;
     let d = Dir::new("cap");

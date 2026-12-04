@@ -167,6 +167,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Which rules are fixed",
         "Discovery",
         "Codes",
+        "Verifying a delivery",
         "Scheme rules",
         "Security Considerations",
         "IANA Considerations",
@@ -309,6 +310,9 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/ADDR-03",
     "CORE/ADDR-04",
     "CORE/ADDR-05",
+    "CORE/CALLS-SCHEME-01",
+    "CORE/PATH-UTF8-01",
+    "CORE/PATH-UTF8-02",
     "CORE/BASE-01",
     "CORE/BASE-02",
     "CORE/BASE-03",
@@ -474,6 +478,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-STATUS-REFUSED",
     "OPT/SECRETS-BIRTH-POLICY",
     "OPT/WEBHOOK-GITHUB",
+    "OPT/WEBHOOK-METHOD",
     "OPT/WEBHOOK-SLACK",
     "OPT/WEBHOOK-STANDARD",
     "OPT/WEBHOOK-STRIPE",
@@ -1282,7 +1287,8 @@ fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
 }
 
 /// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
-const WEBHOOK_ROWS: [(&str, &str); 4] = [
+const WEBHOOK_ROWS: [(&str, &str); 5] = [
+    ("OPT/WEBHOOK-METHOD", "Verifying a delivery"),
     ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
     ("OPT/WEBHOOK-SLACK", "Scheme rules"),
     ("OPT/WEBHOOK-STANDARD", "Scheme rules"),
@@ -1312,4 +1318,11 @@ fn the_webhook_checks_are_gated_on_the_webhook_token() {
         assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
     }
     assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
+}
+
+/// `REC/IDEM-01` runs only under the `idempotency-key` token.
+#[test]
+fn the_idempotency_check_is_gated_on_its_token() {
+    let src = runner_source();
+    assert!(src.contains("r.run(\"REC/IDEM-01\", Level::Optional(\"idempotency-key\")"), "REC/IDEM-01 is not gated on idempotency-key");
 }

@@ -3125,7 +3125,7 @@ t1847_real() {
 sec_of() { sed -n 's/^secret = "\(.*\)"/\1/p' "$CFGDIR/grants/$1.toml" 2>/dev/null; }
 gid_of() { sed -n 's/^grant_id = "\(.*\)"/\1/p' "$CFGDIR/grants/$1.toml" 2>/dev/null; }
 grant_real() {
-  local L="$1" tok base="http://127.0.0.1:$P" sec gid i rc pids=() n bad_runs=0 prov
+  local L="$1" tok base="http://127.0.0.1:$P" sec gid i pids=() n bad_runs=0 prov
   tok="$(mint alice)"
   say "[$L] grant contexts: create, a read-only grant refuses a write, --write, parallel runs, rm"
   start_host "${@:2}" || return
