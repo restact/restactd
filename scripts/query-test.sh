@@ -452,6 +452,45 @@ row_dependent_leg() {
   rowcell "prop:, alice desc"      rowp/ true  alice "rowp/2,rowp/3,rowp/1" "a,,"
 }
 
+# An ordering on a column whose read ACL depends on the row examines the whole prefix before it can name
+# the first row, so past the per-call scan bound (10000 rows, no knob) it answers 501 unsupported-feature
+# through a verb. The same prefix ordered by an undeclared column is a static order and answers 200.
+# Needs mint. $1 = backend label; $2 = seed (declare, deploy and store the rows) or check (rows already there).
+scan_bound_leg() {
+  local p="$1" mode="$2" A out c cfg tok tok_next n=0 stored=0 rows=10001
+  A=(-H "Authorization: Bearer $(mint alice)")
+  say "[$p] A row-dependent ordering over more rows than one call may examine is 501"
+  if [ "$mode" = seed ]; then
+    code "[$p] declare bnd:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=bnd:decl&exec=public&kind=action&lang=text/javascript&$WALL"
+    code "[$p] bnd: m readable by its row's owner only" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/bnd:decl/props"
+    code "[$p] deploy q:bord" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:bord&exec=public&kind=function&lang=text/javascript&$WALL"
+    # One curl process: the rows go in as a batch from a config file (a `next` after the last entry would be
+    # "no URL specified" and abort the transfers still queued), and each answer is counted.
+    cfg="$RUN_DIR/bound-seed.curl"; tok="$(mint alice)"
+    seq 0 $((rows - 1)) | awk -v b="$B" -v t="$tok" '{ printf "%surl = \"http://%s/v1/bnd/r%05d\"\nrequest = \"PUT\"\nheader = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json\"\ndata = \"{\\\"m\\\":\\\"x\\\",\\\"body\\\":\\\"x\\\"}\"\noutput = \"/dev/null\"\nwrite-out = \"%%{http_code}\\n\"\n", (NR > 1 ? "next\n" : ""), b, $1, t }' > "$cfg"
+    out="$(curl -gs -Z --parallel-max 8 -K "$cfg" | sort | uniq -c | tr -s ' \n' ' ')"
+    [ "$out" = " $rows 201 " ] && ok "[$p] all $rows seed PUTs answered 201" || bad "[$p] wanted $rows PUTs answered 201, got '$out'"
+  fi
+  # The listing counts what is stored: more than the bound, or the 501 below proves nothing.
+  tok_next=""
+  while :; do
+    out="$(curl -gs "${A[@]}" "$B/v1?prefix=bnd/&pageSize=1000${tok_next:+&pageToken=$tok_next}")"
+    n=$(printf '%s' "$out" | grep -o '"path":"bnd/' | wc -l); stored=$((stored + n))
+    tok_next="$(printf '%s' "$out" | pagetok_of)"
+    [ -n "$tok_next" ] || break
+  done
+  [ "$stored" = "$rows" ] && ok "[$p] all $rows rows are stored under bnd/ (past the 10000 bound)" || bad "[$p] wanted $rows rows under bnd/, found $stored"
+  out="$(q q:bord '{"prefix":"bnd/","orderBy":"body","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
+  [ "$c" = 200 ] && ok "[$p] control: a static order over $stored rows is 200" || bad "[$p] control: wanted 200, got HTTP $c: '$out'"
+  out="$(q q:bord '{"prefix":"bnd/","orderBy":"m","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
+  case "$out" in
+    *unsupported-feature*) [ "$c" = 501 ] && ok "[$p] a row-dependent order over $stored rows is 501 unsupported-feature" || bad "[$p] wanted 501, got HTTP $c: '$out'";;
+    *) bad "[$p] a row-dependent order over $stored rows must name unsupported-feature, got HTTP $c: '$out'";;
+  esac
+  out="$(q q:bord '{"prefix":"bnd/r0000","orderBy":"m","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
+  [ "$c" = 200 ] && ok "[$p] a narrower prefix of the same column is 200" || bad "[$p] a narrower prefix wanted 200, got HTTP $c: '$out'"
+}
+
 matrix "inproc"
 typed_query_matrix "inproc"
 cap_leg
@@ -556,6 +595,13 @@ if command -v openssl >/dev/null 2>&1; then
   start_host RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" || exit 1
   order_scope_leg "isolation"
   row_dependent_leg "isolation"
+
+  # Last, because seeding the rows costs the most: stored once under the in-process host, then checked
+  # again by an isolating host over the same data directory.
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  scan_bound_leg "inproc" seed
+  KEEP_DATA=1 start_host RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" || exit 1
+  scan_bound_leg "isolation" check
 fi
 
 # PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
