@@ -355,6 +355,7 @@ async fn a_secret_rotated_by_another_process_is_picked_up_and_the_bridge_keeps_w
         .env_clear()
         .env("HOME", &d.0)
         .env("RESTACT_CONFIG", d.config())
+        .env("RESTACT_TEST_GRANT_STORE", "file")
         .args(["--context", "agent", "get", "x"])
         .output()
         .unwrap();

@@ -142,7 +142,7 @@ sleep 1
   for _ in $(seq 1 120); do grep -q '"id":2' "$TMP/mcp.out" && break; sleep 1; done
 } | env -i PATH="$PATH" HOME="$HOME" RESTACT_CONFIG="$CFG" XDG_CONFIG_HOME="$TMP/xdg" "$CLI" --context agent mcp \
   >>"$TMP/mcp.out" 2>"$TMP/mcp.err"
-if grep -q '"id":2' "$TMP/mcp.out" && ! grep -q '"isError":true' "$TMP/mcp.out"; then
+if grep '"id":2' "$TMP/mcp.out" | grep -q '"result"' && ! grep -q '"isError":true' "$TMP/mcp.out"; then
   ok "the bridge reads gdemo with the grant's token"
 else
   bad "the bridge call failed: $(head -c 300 "$TMP/mcp.out") $(head -c 300 "$TMP/mcp.err")"
