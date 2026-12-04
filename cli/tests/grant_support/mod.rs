@@ -81,6 +81,10 @@ pub struct St {
     pub create_omit: Option<String>,
     /// Runs when a redeem arrives, the way another process's write would.
     pub redeem_hook: Option<Box<dyn Fn() + Send>>,
+    /// The id the host hands out, [`GRANT_ID`] to start with.
+    pub grant_id: String,
+    /// A different `grant_id` for the redeem reply only.
+    pub redeem_grant_id: Option<String>,
     /// The host's own OpenAPI document; served at /openapi.json to a caller with a bearer, and advertised in discovery.
     pub openapi: Option<Value>,
 }
@@ -93,6 +97,9 @@ pub struct GrantHost {
 impl GrantHost {
     pub fn url(&self) -> String {
         self.host.url.clone()
+    }
+    pub fn id(&self) -> String {
+        self.with(|s| s.grant_id.clone())
     }
     pub fn requests(&self) -> Vec<CapturedRequest> {
         self.host.requests()
@@ -133,9 +140,9 @@ pub fn challenge_of(verifier: &str) -> String {
     b64url(d.as_ref())
 }
 
-fn grant_json(read_only: bool, label: &str, expires_at: u64) -> Value {
+fn grant_json(id: &str, read_only: bool, label: &str, expires_at: u64) -> Value {
     json!({
-        "id": GRANT_ID, "subject": SUBJECT,
+        "id": id, "subject": SUBJECT,
         "actor": {"kind": "client", "id": ACTOR, "label": label},
         "read_only": read_only, "created_at": now(), "expires_at": expires_at,
         "label": label
@@ -167,6 +174,8 @@ pub async fn grant_host(expires_in: u64) -> GrantHost {
         exchanges: 0,
         create_omit: None,
         redeem_hook: None,
+        grant_id: GRANT_ID.to_string(),
+        redeem_grant_id: None,
         openapi: None,
     }));
     let s = st.clone();
@@ -208,7 +217,7 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             let read_only = body["read_only"].as_bool().unwrap_or(true);
             let ttl = body["ttl_seconds"].as_u64().unwrap_or(3600);
             let label = c["label"].as_str().unwrap_or("").to_string();
-            let mut g = grant_json(read_only, &label, now() + ttl);
+            let mut g = grant_json(&s.grant_id, read_only, &label, now() + ttl);
             g["code"] = json!("code-1");
             if let (Some(k), Some(o)) = (s.create_omit.clone(), g.as_object_mut()) {
                 o.remove(&k);
@@ -232,11 +241,11 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             }
             json_reply(
                 200,
-                &json!({"grant_id": GRANT_ID, "grant_secret": s.secret,
+                &json!({"grant_id": s.redeem_grant_id.clone().unwrap_or_else(|| s.grant_id.clone()), "grant_secret": s.secret,
                         "actor": {"kind": "client", "id": ACTOR, "label": "x"}}),
             )
         }
-        ("DELETE", p) if p == format!("/v1/tokens/grants/{GRANT_ID}") => {
+        ("DELETE", p) if p == format!("/v1/tokens/grants/{}", s.grant_id) => {
             if auth.as_deref() != Some(&format!("Bearer {USER_TOKEN}")) {
                 s.protocol_errors.push("revoke without the user's bearer".into());
             }
@@ -245,15 +254,15 @@ fn handle(st: &Arc<Mutex<St>>, req: &CapturedRequest) -> Reply {
             }
             (s.delete_status, String::new(), Vec::new())
         }
-        ("PATCH", p) if p == format!("/v1/tokens/grants/{GRANT_ID}") => {
+        ("PATCH", p) if p == format!("/v1/tokens/grants/{}", s.grant_id) => {
             let ro = body["read_only"].as_bool().unwrap_or(true);
             let ttl = body["ttl_seconds"].as_u64().unwrap_or(3600);
             let label = body["label"].as_str().unwrap_or("x").to_string();
-            json_reply(200, &grant_json(ro, &label, now() + ttl))
+            json_reply(200, &grant_json(&s.grant_id, ro, &label, now() + ttl))
         }
         ("GET", "/v1/tokens/grants") => json_reply(
             200,
-            &json!({"grants": [grant_json(true, "listed-label", now() + 3600)]}),
+            &json!({"grants": [grant_json(&s.grant_id, true, "listed-label", now() + 3600)]}),
         ),
         ("POST", "/v1/tokens/exchange") => exchange(&mut s, req, auth.is_some()),
         ("GET", p) if p == "/v1" || p.starts_with("/v1/") => match s.data_script.pop_front() {
@@ -277,11 +286,12 @@ fn exchange(s: &mut St, req: &CapturedRequest, has_auth: bool) -> Reply {
     {
         s.protocol_errors.push("exchange is not form encoded".into());
     }
+    let gid = s.grant_id.clone();
     let f = form(&req.body);
     let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     for (k, want) in [
         ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
-        ("subject_token", GRANT_ID),
+        ("subject_token", gid.as_str()),
         ("subject_token_type", "urn:restact:params:oauth:token-type:grant"),
         ("actor_token_type", "urn:restact:params:oauth:token-type:grant-secret"),
     ] {
@@ -323,8 +333,12 @@ fn exchange(s: &mut St, req: &CapturedRequest, has_auth: bool) -> Reply {
 
 /// A stored grant record, written the way the implementation must read it.
 pub fn record_toml(url: &str, secret: &str) -> String {
+    record_toml_for(url, secret, GRANT_ID)
+}
+
+pub fn record_toml_for(url: &str, secret: &str, grant_id: &str) -> String {
     format!(
-        "format = 1\nurl = \"{url}\"\ngrant_id = \"{GRANT_ID}\"\nactor = \"{ACTOR}\"\nsubject = \"{SUBJECT}\"\nread_only = true\nexpires_at = {}\nstore = \"file\"\nsecret = \"{secret}\"\n",
+        "format = 1\nurl = \"{url}\"\ngrant_id = \"{grant_id}\"\nactor = \"{ACTOR}\"\nsubject = \"{SUBJECT}\"\nread_only = true\nexpires_at = {}\nstore = \"file\"\nsecret = \"{secret}\"\n",
         now() + 3600
     )
 }

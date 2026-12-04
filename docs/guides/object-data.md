@@ -176,6 +176,8 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
 | The object's own path | `obj.path()` | `obj.path()` | `path()` |
 
+`shape` and `shape_at` examine at most the first 10,000 direct children in path order, readable or not, and list the readable ones among them, so the bound counts children the caller cannot read. Use `query` to see them all.
+
 Reads of an absent or unreadable property return `undefined` (JavaScript), `None` (Python, Rust) and are indistinguishable from each other. A write the caller may not make throws `forbidden`. Only actions may write: a `kind=function` verb that calls a write is refused with `403` and `forbidden-side-effect`.
 
 ### Find the object's own path
@@ -234,7 +236,7 @@ curl -g 'localhost:8080/v1/proj/p1:openTasks'
 {"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{…}}
 ```
 
-Pass `next` back unchanged as `cursor`; it is an opaque value sealed by the host. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
+Pass `next` back unchanged as `cursor`; it is opaque and chosen by the server, so never build or edit one. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
 
 ```sh
 NEXT=$(curl -sg 'localhost:8080/v1/proj/p1:openTasks' | jq -c .next)

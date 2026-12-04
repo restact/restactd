@@ -60,6 +60,8 @@ tool call) picks up the now-cached binary instantly. Raise the client-side
 timeout while a cold build is expected by setting `MCP_TIMEOUT` (milliseconds)
 in Claude Code's environment before launching.
 
+To run the bridge as a read-only agent, you create a grant in your own terminal (`restact grant create AGENT`; add `--write` only when the agent must change things) and launch Claude Code with `RESTACT_CONTEXT=AGENT` in the environment the MCP server starts in. The agent never runs `restact grant` commands. `.mcp.json` names no context, because a fixed name would break every user who named theirs differently. Without a context the bridge uses the current context's stored token, which is your own full authority, so check that a write tool such as `put_object` fails with `403` `delegation-bound` on a read-only grant. A grant restrains the agent only if its shell cannot read `~/.config/restact`; see [Keep your own token away from the agent](../../docs/guides/ai-agents.md#keep-your-own-token-away-from-the-agent), which also covers Codex and Cursor.
+
 | Skill | Covers |
 |---|---|
 | `restact-http-basics` | **Start here.** Discovery (`/.well-known/restact`), addressing, invoking functions/actions, RFC 9457 error triage. `restact discover` / `restact call`; script: `verify-discovery.sh` |

@@ -123,7 +123,7 @@ How each guest maps values:
   stored script verb keeps its deploy-time runner blob. With unchanged signatures, the old runner
   still links, so stackumi's stored verbs would silently misbehave. They would read `"\"abc\""` for
   `abc`, a legacy `obj.set(k,"123")` would store a number, and `obj.set(k,"abc")` would fail. The
-  variant makes that runner fail loudly (`500 verb-unlinkable`). This option also escapes every
+  variant makes that runner fail loudly (`500` trap). This option also escapes every
   string crossing, and strings are nearly all of today's values.
 - *A string raw and anything else as JSON text, in `string`* (#815's shim). `"123"` and `123` cross
   identically, so the value is lossy on a read-modify-write.
@@ -303,7 +303,7 @@ No deployed verb's source has to change. The observable changes:
 | 3 | Python `obj.set(k, 5)`: silently stores `""` (`as_str` default) → stores `5`. `obj.set(k, None)`: `""` → `invalid-input` | Acceptable: fixes silent data loss; stackumi has no Python verbs |
 | 4 | A reader that `JSON.parse`s a property another writer typed now gets an object and throws | Acceptable only under the rule that a property goes typed when all its readers are typed-aware |
 | 5 | An edge-case object's ETag changes once (D2) | Acceptable |
-| 6 | Stored script verbs: `500 verb-unlinkable` until rebound | Acceptable only with D8's mitigation |
+| 6 | Stored script verbs: `500` trap until rebound | Acceptable only with D8's mitigation |
 | 7 | Compiled object components and the SDK API break | Acceptable: pre-adoption (ADR-0116 D3); stackumi has none |
 | 8 | `NativeCtx` (ADR-0052) | Signatures kept, since stackumi's `src/wake.rs` calls `get_at`/`set_at`. A non-string reads as canonical text. Typed siblings are added |
 | 9 | Non-string `dataProperty.default`: refused → admitted (the schema already allows one) | Acceptable |

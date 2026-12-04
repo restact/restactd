@@ -48,6 +48,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     };
     let target = resolve_target(&env.inputs(), &cfg)?;
     let listening = std::env::var("RESTACT_MCP_LISTEN").is_ok_and(|v| !v.trim().is_empty());
+    // Metadata only: the record file exists for every store kind, so FileStore answers it without the Keychain.
     // A grant context acts with its grant only: a full-authority token beside it would stand in for it.
     let grant_context = match (&target.context, &cfg_path) {
         (Some(c), Some(p)) if is_grant_context(&FileStore::new(p), c)? => Some(c.clone()),
