@@ -316,6 +316,32 @@ pub(crate) async fn raw_connect(url: &str) -> sqlx::Result<sqlx::PgConnection> {
     sqlx::PgConnection::connect(url).await
 }
 
+/// A scratch database name no other call in this process gets: the pid and the clock tell processes apart, and
+/// a process-wide counter tells apart two calls that read the clock in the same nanosecond (restactd#1930).
+/// `prefix` is lowercase letters, digits and `_`, so the name needs no quoting.
+pub(crate) fn scratch_db_name(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    scratch_db_name_at(prefix, nanos)
+}
+
+fn scratch_db_name_at(prefix: &str, nanos: u128) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    assert!(
+        prefix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'),
+        "scratch database prefix {prefix:?} must be lowercase letters, digits and _"
+    );
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}{}x{}x{seq}", std::process::id(), nanos % 10u128.pow(19))
+}
+
+/// Create a fresh scratch database over `admin` and return its name. The only way test code creates a database
+/// (`tests/pg_test_isolation_guards.rs`), so every name comes from [`scratch_db_name`].
+pub(crate) async fn create_scratch_database(admin: &mut sqlx::PgConnection, prefix: &str) -> sqlx::Result<String> {
+    let name = scratch_db_name(prefix);
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut *admin).await?;
+    Ok(name)
+}
+
 /// The bare backend under a connected set, for a test that needs the pool.
 pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
     pg.event_transport.backend().clone()
@@ -358,6 +384,44 @@ pub(crate) fn scope_for(nodes: u32, lockers: u32) -> Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_names_read_in_the_same_nanosecond_differ() {
+        let (a, b) = (scratch_db_name_at("t", 7), scratch_db_name_at("t", 7));
+        assert_ne!(a, b, "two names from one clock reading must differ");
+    }
+
+    #[test]
+    fn scratch_names_are_distinct_under_a_thread_burst() {
+        let start = Arc::new(std::sync::Barrier::new(16));
+        let names: Vec<String> = (0..16)
+            .map(|_| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    (0..500).map(|_| scratch_db_name("burst")).collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        let distinct: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len());
+    }
+
+    #[test]
+    fn scratch_names_are_plain_identifiers_within_the_postgres_limit() {
+        let n = scratch_db_name_at("rprace", u128::from(u64::MAX));
+        assert!(n.len() <= 63, "{n} is longer than PostgreSQL's 63-byte identifier limit");
+        assert!(n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'), "{n}");
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch database prefix")]
+    fn a_scratch_prefix_that_needs_quoting_is_refused() {
+        let _ = scratch_db_name("Bad-Name");
+    }
 
     #[test]
     #[should_panic(expected = "whole budget")]

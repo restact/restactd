@@ -422,3 +422,31 @@ fn the_connect_scan_covers_the_known_test_regions() {
     let off = prod.blanked.find("PgPoolOptions::new()").expect("production pool builder");
     assert!(!in_test(prod, off), "the production pool builder must not be classed as test code");
 }
+
+/// restactd#1930. Two tests that read the clock in the same nanosecond got one scratch database name, and the
+/// second `CREATE DATABASE` failed with 23505. Only the shared helper creates a scratch database, and it adds a
+/// process-wide counter to the name.
+#[test]
+fn every_test_scratch_database_is_created_by_the_shared_helper() {
+    let srcs = load_sources();
+    let mut offenders = vec![];
+    let mut seen_in_helper = 0;
+    for s in &srcs {
+        let raw = fs::read_to_string(&s.path).unwrap();
+        for (off, _) in raw.match_indices("CREATE DATABASE") {
+            if s.rel == SHARED_TEST_HELPER {
+                seen_in_helper += 1;
+            } else if in_test(s, off) {
+                offenders.push(format!("{}:{} (in fn {})", s.rel, line_of(&raw, off), enclosing_fn(&s.blanked, off)));
+            }
+        }
+    }
+    assert!(seen_in_helper > 0, "{SHARED_TEST_HELPER} no longer creates scratch databases; the scan is vacuous");
+    assert!(
+        offenders.is_empty(),
+        "{} test site(s) create a database without test_support::create_scratch_database, so their names can \
+         collide (restactd#1930):\n  {}",
+        offenders.len(),
+        offenders.join("\n  ")
+    );
+}
