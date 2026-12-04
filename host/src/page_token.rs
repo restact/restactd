@@ -10,7 +10,8 @@
 //! Token = base64url-no-pad of `0x02 || nonce(12) || ciphertext || tag(16)`. Plaintext is
 //! `rank(1) || u32be(len(order_value)) || order_value || u32be(len(path)) || path`, zero-padded to a
 //! multiple of 64. Under path order the order value IS the path, so that field is left empty.
-//! The AAD binds the plane, the prefix, the effective ordering, the predicate and the subject.
+//! The AAD binds the plane, the prefix, the effective ordering (and whether it places rows per caller), the
+//! predicate and the subject.
 //! A token a caller cannot present for exactly that binding is `PageTokenError::Refused`.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -54,6 +55,9 @@ pub(crate) struct QueryIdentity<'a> {
     pub predicate: Option<(&'a str, &'a str)>,
     /// `Principal.subject`; anonymous is `None`.
     pub subject: Option<&'a str>,
+    /// The ordering places each row by what this caller may read on it (a row-dependent column), so the
+    /// token's position is an effective key, not a stored value, and no static-order token fits it.
+    pub placed: bool,
 }
 
 /// Why a token operation failed. One fixed message per variant, nothing about which check failed.
@@ -68,6 +72,9 @@ pub enum PageTokenError {
     /// every query entry point already returns it, and a page with no rows and no token cannot
     /// be told apart from an empty one.
     StoreUnavailable,
+    /// The query would examine more objects than one call may: an ordering that needs every row before
+    /// it can place the first. Not retryable; a narrower prefix or predicate, or path order, avoids it.
+    ScanBound,
     /// The invocation's wall-clock limit passed while the query ran. Only a verb-tier call carries a
     /// deadline; the host maps this to `timeout`.
     DeadlinePassed,
@@ -79,6 +86,9 @@ impl std::fmt::Display for PageTokenError {
             PageTokenError::Refused => f.write_str("page token is not one this server issued for this query and caller"),
             PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
             PageTokenError::StoreUnavailable => f.write_str("the object store could not be read"),
+            PageTokenError::ScanBound => {
+                f.write_str("the query examines more objects than one call may; narrow the prefix or the filter, or order by path")
+            }
             PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
         }
     }
@@ -133,6 +143,9 @@ fn aad(version: u8, plane: TokenPlane, id: &QueryIdentity<'_>) -> Vec<u8> {
             a.push(0x01);
             lp(&mut a, s.as_bytes());
         }
+    }
+    if id.placed {
+        a.push(0x01);
     }
     a
 }

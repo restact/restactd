@@ -420,7 +420,7 @@ mod pg {
 // ---- 6. page-token compatibility -----------------------------------------------------------
 
 fn id() -> QueryIdentity<'static> {
-    QueryIdentity { prefix: "p/", order_by: Some("m"), descending: false, predicate: None, subject: Some("alice") }
+    QueryIdentity { prefix: "p/", order_by: Some("m"), descending: false, predicate: None, subject: Some("alice"), placed: false }
 }
 
 fn lp(out: &mut Vec<u8>, b: &[u8]) {

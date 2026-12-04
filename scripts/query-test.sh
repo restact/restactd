@@ -115,7 +115,7 @@ Q_WALK='function invoke(i){ var o=JSON.parse(i); var cur=null, all=[], guard=0;
 q() { local verb="$1" input="$2"; shift 2; curl -gs -G --data-urlencode "input=$input" "$@" "$B/v1/$verb"; }
 # The paths, and the orderValues, of a page in the order it lists them (comma-joined, one entry per row).
 paths_of() { grep -o '"path":"[^"]*"' | sed 's/^"path":"//; s/"$//' | paste -sd, -; }
-orderval_of() { grep -o '"orderValue":"[^"]*"' | sed 's/^"orderValue":"//; s/"$//' | paste -sd, -; }
+orderrows_of() { grep -o '"orderValue":"[^"]*"' | sed 's/^"orderValue":"//; s/"$//' | paste -sd, -; }
 qbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 qnbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
@@ -373,11 +373,11 @@ order_scope_leg() {
   case "$g" in *"$SEC"*) bad "[$p] owner-only P: bob's verb query leaks the value: '$g'";; *) ok "[$p] owner-only P: no value in bob's verb page";; esac
   # bob owns none of these rows, so the column is absent on every one: path order, orderValue text("").
   [ "$(printf '%s' "$g" | paths_of)" = "ordo/1,ordo/2,ordo/3" ] && ok "[$p] owner-only P: bob's rows are in path order" || bad "[$p] owner-only P: bob wanted ordo/1,2,3, got '$g'"
-  [ "$(printf '%s' "$g" | orderval_of)" = ",," ] && ok "[$p] owner-only P: bob's orderValue is text(\"\") on every row" || bad "[$p] owner-only P: bob wanted three empty orderValues, got '$g'"
+  [ "$(printf '%s' "$g" | orderrows_of)" = ",," ] && ok "[$p] owner-only P: bob's orderValue is text(\"\") on every row" || bad "[$p] owner-only P: bob wanted three empty orderValues, got '$g'"
   # alice owns every row, so she reads m on all of them and the page orders on the stored value.
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${A[@]}")"
   [ "$(printf '%s' "$g" | paths_of)" = "ordo/2,ordo/1,ordo/3" ] && ok "[$p] owner-only P: the owner's rows are in m order" || bad "[$p] owner-only P: alice wanted ordo/2,1,3, got '$g'"
-  [ "$(printf '%s' "$g" | orderval_of)" = "$SEC,b,z" ] && ok "[$p] owner-only P: the owner's orderValue is the stored value" || bad "[$p] owner-only P: alice wanted $SEC,b,z, got '$g'"
+  [ "$(printf '%s' "$g" | orderrows_of)" = "$SEC,b,z" ] && ok "[$p] owner-only P: the owner's orderValue is the stored value" || bad "[$p] owner-only P: alice wanted $SEC,b,z, got '$g'"
 
   # (b) the stale instance value: the same instance values, then P is redeployed shared + public.
   code "[$p] P redeployed scope=shared, read public" 204 "${A[@]}" "${JSON[@]}" -d '{"dataProperties":[{"name":"m","scope":"shared","acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/ordo:decl/props"
@@ -440,7 +440,7 @@ row_dependent_leg() {
     if [ "$who" = alice ]; then out="$(q q:ord "{\"prefix\":\"$prefix\",\"orderBy\":\"m\",\"descending\":$desc,\"limit\":10}" "${A[@]}")"
     else out="$(q q:ord "{\"prefix\":\"$prefix\",\"orderBy\":\"m\",\"descending\":$desc,\"limit\":10}" "${BOB[@]}")"; fi
     [ "$(printf '%s' "$out" | paths_of)" = "$wp" ] && ok "[$p] $name: rows in the placed order" || bad "[$p] $name: wanted $wp, got '$out'"
-    [ "$(printf '%s' "$out" | orderval_of)" = "$wv" ] && ok "[$p] $name: orderValues" || bad "[$p] $name: wanted orderValues '$wv', got '$out'"
+    [ "$(printf '%s' "$out" | orderrows_of)" = "$wv" ] && ok "[$p] $name: orderValues" || bad "[$p] $name: wanted orderValues '$wv', got '$out'"
   }
   rowcell "owner-only, bob asc"    rowo/ false bob   "rowo/1,rowo/3,rowo/2,rowo/4" ",,b,d"
   rowcell "owner-only, bob desc"   rowo/ true  bob   "rowo/4,rowo/2,rowo/3,rowo/1" "d,b,,"

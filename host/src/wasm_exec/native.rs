@@ -502,6 +502,7 @@ fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
         crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
         // Native queries carry no deadline, so this is unreachable; treated as unavailable.
         crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => ie("unavailable", e.to_string()),
+        crate::PageTokenError::ScanBound => ie("unsupported-feature", e.to_string()),
         crate::PageTokenError::SealFailed => ie("internal", e.to_string()),
     }
 }
@@ -516,6 +517,7 @@ mod tests {
         assert_eq!(page_token_ie(Refused).code, "invalid-input");
         assert_eq!(page_token_ie(StoreUnavailable).code, "unavailable");
         assert_eq!(page_token_ie(SealFailed).code, "internal");
+        assert_eq!(page_token_ie(ScanBound).code, "unsupported-feature");
     }
 
     #[test]

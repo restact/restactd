@@ -30079,10 +30079,12 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
     assert_eq!(s, StatusCode::OK, "{out}");
     assert!(!out.contains("LEGACY-PLAINTEXT"), "{out}");
     let at = |p: &str| out.find(&format!("\"path\":\"{p}\"")).unwrap_or_else(|| panic!("{p} missing: {out}"));
+    // The slot orders as a row where `value` is absent: ahead of the valued rows, which keep their own order.
     assert!(
-        at("ws/w1/a") < at(MOUNT_PATH) && at(MOUNT_PATH) < at("ws/w1/z"),
-        "orderBy value ranked the slot by its stored value: {out}"
+        at(MOUNT_PATH) < at("ws/w1/z") && at("ws/w1/z") < at("ws/w1/a"),
+        "orderBy value ranked the slot by its stored value, or the rows by path: {out}"
     );
+    assert!(out.contains("\"path\":\"ws/w1/secrets/stripe-key\",\"properties\":{") && out.contains("\"orderValue\":\"\""), "{out}");
 }
 
 // ---- a binary value stored at a slot before the mount existed -------------------------------------
