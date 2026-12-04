@@ -36,6 +36,40 @@ pub fn bearer_override(extensions: &rmcp::model::Extensions) -> Option<String> {
         })
 }
 
+/// Where the bridge gets the bearer for each MCP request.
+pub enum BearerSource {
+    /// The per-request HTTP bearer, else the host's configured one.
+    Static,
+    /// stdio on a grant context: one shared session, so concurrent calls share one exchange.
+    Grant(std::sync::Arc<restact::grant::GrantSession<restact::grant::FileStore>>),
+}
+
+impl BearerSource {
+    /// The bearer for one MCP request; call once per request and use it for every host call of it.
+    pub async fn bearer(&self, client: Option<String>) -> Result<Option<String>, restact::grant::GrantError> {
+        match self {
+            Self::Static => Ok(client),
+            Self::Grant(session) => Ok(Some(session.token().await?.value.expose().to_string())),
+        }
+    }
+
+    /// Whether a 401 can be answered with a new token (so the caller keeps its arguments for a retry).
+    pub fn renews(&self) -> bool {
+        matches!(self, Self::Grant(_))
+    }
+
+    /// After a 401 on a call that carried `failed`: a token from one exchange shared by every call
+    /// that failed on it. `None` when there is nothing to renew.
+    pub async fn after_401(&self, failed: &str) -> Result<Option<String>, restact::grant::GrantError> {
+        match self {
+            Self::Static => Ok(None),
+            Self::Grant(session) => {
+                Ok(Some(session.refresh_after(failed).await?.value.expose().to_string()))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

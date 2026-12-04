@@ -403,23 +403,23 @@ async fn parallel_commands_on_one_grant_context_leave_the_grant_live() {
 // ---- the bridge on a grant context ----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_bridge_on_a_grant_context_is_exit_2_and_sends_nothing() {
-    let h = grant_host(900).await;
-    let d = Dir::new("bridge");
-    both(&d, &h.url());
-    let env = [("RESTACT_TOKEN", "full-authority-token"), ("RESTACT_MCP_BEARER", "full-authority-bearer")];
-    let o = restact(&d, &env, None, &["--context", "agent", "mcp"]);
-    assert_eq!(o.code, 2, "{}", o.all());
-    assert!(o.err.contains("grant context") && o.err.contains("bridge"), "{}", o.err);
-    let mut with_env = env.to_vec();
-    with_env.push(("RESTACT_CONTEXT", "agent"));
-    let o = restact(&d, &with_env, None, &["mcp"]);
-    assert_eq!(o.code, 2, "{}", o.all());
-    assert!(o.err.contains("grant context") && o.err.contains("bridge"), "{}", o.err);
-    for leak in ["full-authority-token", "full-authority-bearer"] {
-        assert!(!o.all().contains(leak), "{}", o.all());
+async fn an_env_token_on_a_grant_context_is_exit_2_for_the_bridge_and_sends_nothing() {
+    for var in ["RESTACT_MCP_BEARER", "RESTACT_TOKEN"] {
+        let h = grant_host(900).await;
+        let d = Dir::new("bridge");
+        both(&d, &h.url());
+        let env = [(var, "full-authority-token")];
+        let o = restact(&d, &env, None, &["--context", "agent", "mcp"]);
+        assert_eq!(o.code, 2, "{var}: {}", o.all());
+        assert!(o.err.contains(var) && o.err.contains("grant context"), "{var}: {}", o.err);
+        let mut with_env = env.to_vec();
+        with_env.push(("RESTACT_CONTEXT", "agent"));
+        let o = restact(&d, &with_env, None, &["mcp"]);
+        assert_eq!(o.code, 2, "{var}: {}", o.all());
+        assert!(o.err.contains(var) && o.err.contains("grant context"), "{var}: {}", o.err);
+        assert!(!o.all().contains("full-authority-token"), "{}", o.all());
+        assert!(h.requests().is_empty(), "{var}: nothing may reach the host: {:?}", h.requests());
     }
-    assert!(h.requests().is_empty(), "nothing may reach the host: {:?}", h.requests());
 }
 
 #[tokio::test(flavor = "multi_thread")]
