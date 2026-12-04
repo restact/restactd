@@ -882,8 +882,8 @@ fn seen_dump(seen: &Seen) -> String {
     seen.lock().unwrap().join("\n")
 }
 
-/// The checks under test authenticate as alice and bob; each run is narrowed to `only` so the rest
-/// of the suite does not add noise or time.
+/// The checks under test authenticate as alice and bob. `only` is a prefix filter, so a run also
+/// includes sibling checks whose ids extend it (`-PY`, `-NO-MINT`).
 fn compose_run(srv: &stub::Stub, only: &str) -> stub::Report {
     let dir = tempfile::tempdir().unwrap();
     let fixtures = with_all_fixtures(dir.path());
@@ -895,6 +895,12 @@ fn compose_run(srv: &stub::Stub, only: &str) -> stub::Report {
 }
 
 fn compose_doc(composition: bool, extra: &[&str]) -> Value {
+    compose_doc_for(composition, extra, &["text/javascript", "text/x-python"])
+}
+
+/// A leg test advertises only the language under test, so the other language's sibling check skips
+/// and cannot satisfy this one's request assertions.
+fn compose_doc_for(composition: bool, extra: &[&str], langs: &[&str]) -> Value {
     let mut features = vec!["source-languages", "delegated-tokens"];
     features.extend_from_slice(extra);
     if composition {
@@ -902,12 +908,12 @@ fn compose_doc(composition: bool, extra: &[&str]) -> Value {
     }
     let mut doc = discovery_doc(json!([]));
     doc["service"]["features"] = json!(features);
-    doc["service"]["acceptedSourceLanguages"] = json!(["text/javascript", "text/x-python"]);
+    doc["service"]["acceptedSourceLanguages"] = json!(langs);
     doc
 }
 
-// Whole-check gates: the check composes from its first step, so a server without `composition`
-// skips it and sees none of its requests.
+// Whole-check gates: the check's composed hops are its subject, so a server without `composition`
+// skips it and sees none of its composing requests.
 
 /// Accepts every deploy; a non-owner is refused `403` at the composed hop, the owner gets `200`.
 fn chain_server(composition: bool, seen: Seen) -> stub::Stub {
@@ -1013,10 +1019,10 @@ fn pairwise_id(owner: &str, who: &str) -> String {
 /// A server that reads identity: alice and bob bearers, one delegated token (alice's, with bob as the actor),
 /// verbs owned by whoever deployed their object, and a composed hop only when `composition` is on.
 /// `real` serves names (`identity-real`), else a pairwise identifier per (owner, caller).
-fn identity_server(real: bool, composition: bool, seen: Seen) -> stub::Stub {
+fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) -> stub::Stub {
     let mut extra = vec!["identity-actor"];
     extra.push(if real { "identity-real" } else { "identity-subject-kind" });
-    let doc = compose_doc(composition, &extra);
+    let doc = compose_doc_for(composition, &extra, langs);
     let owners: Mutex<std::collections::HashMap<String, String>> = Mutex::default();
     let who = |req: &Req| -> Option<(&'static str, Option<&'static str>)> {
         match req.header("authorization") {
@@ -1076,59 +1082,83 @@ fn identity_server(real: bool, composition: bool, seen: Seen) -> stub::Stub {
     })
 }
 
-fn leg_gate_without_composition(id: &str, only: &str, real: bool) {
-    let seen: Seen = Arc::default();
-    let srv = identity_server(real, false, seen.clone());
-    let r = compose_run(&srv, only);
-    assert_eq!(r.tag(id), "PASS", "{id} must run without the hop\n{}\n{}", r.dump(), seen_dump(&seen));
-    assert!(!seen_has(&seen, "calls="), "{id} deployed a composing verb:\n{}", seen_dump(&seen));
-    assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("POST ") && (l.contains("h:run") || l.contains(":hop"))), "{id} invoked the hop:\n{}", seen_dump(&seen));
+const JS: &str = "text/javascript";
+const PY: &str = "text/x-python";
+
+/// What a leg-gate test pins: the check, the language it advertises, a request the check makes
+/// before and without the hop (an object only this check names), and a request that is the hop itself.
+struct Leg {
+    id: &'static str,
+    lang: &'static str,
+    real: bool,
+    non_hop: &'static str,
+    hop: &'static str,
 }
 
-fn leg_gate_with_composition(id: &str, only: &str, real: bool) {
-    let seen: Seen = Arc::default();
-    let srv = identity_server(real, true, seen.clone());
-    let r = compose_run(&srv, only);
-    assert_eq!(r.tag(id), "PASS", "{id}\n{}\n{}", r.dump(), seen_dump(&seen));
-    assert!(seen_has(&seen, "calls="), "{id} never deployed the composing verb:\n{}", seen_dump(&seen));
+fn posted(seen: &Seen, needle: &str) -> bool {
+    seen.lock().unwrap().iter().any(|l| l.starts_with("POST ") && l.contains(needle))
 }
+
+fn leg_gate_without_composition(leg: &Leg) {
+    let seen: Seen = Arc::default();
+    let srv = identity_server(leg.real, false, &[leg.lang], seen.clone());
+    let r = compose_run(&srv, leg.id);
+    assert_eq!(r.tag(leg.id), "PASS", "{} must run without the hop\n{}\n{}", leg.id, r.dump(), seen_dump(&seen));
+    assert!(posted(&seen, leg.non_hop), "{} never reached its non-hop legs:\n{}", leg.id, seen_dump(&seen));
+    assert!(!seen_has(&seen, "calls="), "{} deployed a composing verb:\n{}", leg.id, seen_dump(&seen));
+    assert!(!posted(&seen, leg.hop), "{} invoked the hop:\n{}", leg.id, seen_dump(&seen));
+}
+
+fn leg_gate_with_composition(leg: &Leg) {
+    let seen: Seen = Arc::default();
+    let srv = identity_server(leg.real, true, &[leg.lang], seen.clone());
+    let r = compose_run(&srv, leg.id);
+    assert_eq!(r.tag(leg.id), "PASS", "{}\n{}\n{}", leg.id, r.dump(), seen_dump(&seen));
+    assert!(seen_has(&seen, "calls="), "{} never deployed the composing verb:\n{}", leg.id, seen_dump(&seen));
+    assert!(posted(&seen, leg.hop), "{} never invoked the hop:\n{}", leg.id, seen_dump(&seen));
+}
+
+const DELEG_ACTOR: Leg = Leg { id: "AUTHZ/DELEG-ACTOR", lang: JS, real: true, non_hop: "/v1/dgac", hop: "h:run" };
+const DELEG_ACTOR_PY: Leg = Leg { id: "AUTHZ/DELEG-ACTOR-PY", lang: PY, real: true, non_hop: "/v1/dgacpy", hop: "h:run" };
+const PAIRWISE: Leg = Leg { id: "IDENT/PAIRWISE", lang: JS, real: false, non_hop: ":one", hop: ":hop" };
+const PAIRWISE_PY: Leg = Leg { id: "IDENT/PAIRWISE-PY", lang: PY, real: false, non_hop: ":one", hop: ":hop" };
 
 #[test]
 fn deleg_actor_runs_without_the_hop_when_composition_is_not_advertised() {
-    leg_gate_without_composition("AUTHZ/DELEG-ACTOR", "AUTHZ/DELEG-ACTOR", true);
+    leg_gate_without_composition(&DELEG_ACTOR);
 }
 
 #[test]
 fn deleg_actor_runs_the_hop_when_composition_is_advertised() {
-    leg_gate_with_composition("AUTHZ/DELEG-ACTOR", "AUTHZ/DELEG-ACTOR", true);
+    leg_gate_with_composition(&DELEG_ACTOR);
 }
 
 #[test]
 fn deleg_actor_py_runs_without_the_hop_when_composition_is_not_advertised() {
-    leg_gate_without_composition("AUTHZ/DELEG-ACTOR-PY", "AUTHZ/DELEG-ACTOR-PY", true);
+    leg_gate_without_composition(&DELEG_ACTOR_PY);
 }
 
 #[test]
 fn deleg_actor_py_runs_the_hop_when_composition_is_advertised() {
-    leg_gate_with_composition("AUTHZ/DELEG-ACTOR-PY", "AUTHZ/DELEG-ACTOR-PY", true);
+    leg_gate_with_composition(&DELEG_ACTOR_PY);
 }
 
 #[test]
 fn ident_pairwise_runs_without_the_hop_when_composition_is_not_advertised() {
-    leg_gate_without_composition("IDENT/PAIRWISE", "IDENT/PAIRWISE", false);
+    leg_gate_without_composition(&PAIRWISE);
 }
 
 #[test]
 fn ident_pairwise_runs_the_hop_when_composition_is_advertised() {
-    leg_gate_with_composition("IDENT/PAIRWISE", "IDENT/PAIRWISE", false);
+    leg_gate_with_composition(&PAIRWISE);
 }
 
 #[test]
 fn ident_pairwise_py_runs_without_the_hop_when_composition_is_not_advertised() {
-    leg_gate_without_composition("IDENT/PAIRWISE-PY", "IDENT/PAIRWISE-PY", false);
+    leg_gate_without_composition(&PAIRWISE_PY);
 }
 
 #[test]
 fn ident_pairwise_py_runs_the_hop_when_composition_is_advertised() {
-    leg_gate_with_composition("IDENT/PAIRWISE-PY", "IDENT/PAIRWISE-PY", false);
+    leg_gate_with_composition(&PAIRWISE_PY);
 }
