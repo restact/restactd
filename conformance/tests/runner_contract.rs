@@ -1166,8 +1166,8 @@ fn ident_pairwise_py_runs_the_hop_when_composition_is_advertised() {
 
 // ---- write-scope cells skip without the features they use (restactd#1936) -------------------------
 
-/// Advertises the write scope plus `extra`. Deploys answer `201`, a props read `404`, anything else `404`.
-fn wscope_server(extra: &[&str]) -> stub::Stub {
+/// Advertises the write scope plus `extra`. Deploys answer `201`, a `props` read `props`, anything else `404`.
+fn wscope_server(extra: &[&str], props: u16) -> stub::Stub {
     let mut features = vec!["invocation-write-scope"];
     features.extend_from_slice(extra);
     let mut doc = discovery_doc(json!([]));
@@ -1175,6 +1175,7 @@ fn wscope_server(extra: &[&str]) -> stub::Stub {
     serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
         ("POST", "/v1/modules") => Reply::json(201, json!({})),
+        ("GET", p) if p.ends_with("/props") => Reply::json(props, json!({})),
         _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
     })
 }
@@ -1193,7 +1194,7 @@ fn wscope_run(srv: &stub::Stub, only: &str) -> stub::Report {
 
 #[test]
 fn wscope_set_bytes_cells_skip_without_object_binary_write() {
-    let srv = wscope_server(&[]);
+    let srv = wscope_server(&[], 404);
     let r = wscope_run(&srv, "OPT/WSCOPE-SETBYTES");
     for id in ["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"] {
         assert_eq!(r.tag(id), "SKIP", "{id}\n{}", r.dump());
@@ -1203,7 +1204,7 @@ fn wscope_set_bytes_cells_skip_without_object_binary_write() {
 
 #[test]
 fn wscope_shared_skips_without_data_properties() {
-    let srv = wscope_server(&[]);
+    let srv = wscope_server(&[], 404);
     let r = wscope_run(&srv, "OPT/WSCOPE-SHARED");
     assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "SKIP", "{}", r.dump());
     assert!(r.detail("OPT/WSCOPE-SHARED").contains("data-properties"), "{}", r.dump());
@@ -1213,8 +1214,34 @@ fn wscope_shared_skips_without_data_properties() {
 /// `props`, so the cell that declares through it does not apply.
 #[test]
 fn wscope_shared_skips_when_props_is_not_exposed() {
-    let srv = wscope_server(&["data-properties"]);
+    let srv = wscope_server(&["data-properties"], 404);
     let r = wscope_run(&srv, "OPT/WSCOPE-SHARED");
     assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "SKIP", "{}", r.dump());
     assert!(r.detail("OPT/WSCOPE-SHARED").contains("props"), "{}", r.dump());
+}
+
+/// The fixture also reads bytes, so the set-bytes cells skip without `object-binary` too.
+#[test]
+fn wscope_set_bytes_cells_skip_without_object_binary() {
+    let srv = wscope_server(&["object-binary-write"], 404);
+    let r = wscope_run(&srv, "OPT/WSCOPE-SETBYTES");
+    for id in ["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"] {
+        assert_eq!(r.tag(id), "SKIP", "{id}\n{}", r.dump());
+        assert!(r.detail(id).contains("object-binary"), "{id}: {}\n{}", r.detail(id), r.dump());
+    }
+}
+
+/// The gates name tokens a server advertises: with them the cells run (and fail here, on the stub's `404` seed).
+#[test]
+fn wscope_gated_cells_run_when_their_features_are_advertised() {
+    let srv = wscope_server(&["object-binary-write", "object-binary", "data-properties"], 200);
+    for (only, ids) in [
+        ("OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"][..]),
+        ("OPT/WSCOPE-SHARED", &["OPT/WSCOPE-SHARED"][..]),
+    ] {
+        let r = wscope_run(&srv, only);
+        for id in ids {
+            assert_eq!(r.tag(id), "FAIL", "{id}\n{}", r.dump());
+        }
+    }
 }

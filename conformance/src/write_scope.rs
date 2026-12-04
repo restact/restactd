@@ -162,8 +162,9 @@ fn deny_then_allow(
     landed()
 }
 
-/// As `props_exposed`, read as the verb's owner: a server with data properties need not expose `props`, and the
-/// cell that declares through it does not apply when a GET of it is not 200.
+/// As `props_exposed`, but read as the verb's owner, since a `props` read follows the verb's read policy: a server
+/// with data properties need not expose `props`, and the cell that declares through it does not apply when a GET of it
+/// is not 200.
 fn props_owned(c: &Client, owner: &str, route_q: &str) -> Result<(), String> {
     let got = call(c, owner, "GET", &format!("/v1/{route_q}/props"), None, None, None)?;
     if got.status == 200 {
@@ -316,8 +317,9 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             });
         }
     }
-    // set-bytes is optional (object-binary-write); a host without it refuses the fixture at deploy.
-    if gate(r, "OPT/WSCOPE-SETBYTES", "object-binary-write") {
+    // The bytes fixture imports set-bytes (object-binary-write) and get-bytes-at (object-binary); a host without either
+    // refuses it at deploy.
+    if gate(r, "OPT/WSCOPE-SETBYTES", "object-binary-write") && gate(r, "OPT/WSCOPE-SETBYTES", "object-binary") {
         r.run("OPT/WSCOPE-SETBYTES", opt, |c| {
             let bytes = fixture("RESTACT_FIX_BYTES")?;
             deploy_wasm(c, &b, "wssetbytes/%7Bid%7D:act", "action", &bytes, "")?;
@@ -331,7 +333,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
                 || blob("set-bytes refused", false), || blob("set-bytes permitted", true))
         });
     }
-    if gate(r, "OPT/WSCOPE-SETBYTESAT", "object-binary-write") {
+    if gate(r, "OPT/WSCOPE-SETBYTESAT", "object-binary-write") && gate(r, "OPT/WSCOPE-SETBYTESAT", "object-binary") {
         r.run("OPT/WSCOPE-SETBYTESAT", opt, |c| {
             let bytes = fixture("RESTACT_FIX_BYTES")?;
             deploy_wasm(c, &b, "wssetbytesat:act", "action", &bytes, "")?;
