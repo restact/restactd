@@ -247,26 +247,6 @@ async fn a_token_is_never_returned_when_the_new_secret_could_not_be_saved() {
     assert_eq!(on_disk(&d).secret.unwrap().expose(), SECRET0);
 }
 
-// ---- macOS keeps no grant until the Keychain store exists ------------------------------------------------------
-
-#[test]
-fn the_file_store_is_refused_on_macos_with_exit_3_and_only_there() {
-    let e = restact::grant::refuse_without_keychain(true).unwrap_err();
-    assert_eq!(e.exit_code(), 3, "{e}");
-    assert!(e.to_string().contains("Keychain"), "{e}");
-    assert!(restact::grant::refuse_without_keychain(false).is_ok());
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn on_macos_a_session_refuses_before_any_request() {
-    let h = grant_host(900).await;
-    let d = Dir::new("macos-session");
-    let e = bounded(session(&d, &h.url()).token()).await.unwrap_err();
-    assert_eq!(e.exit_code(), 3, "{e}");
-    assert!(h.requests().is_empty());
-}
-
 // ---- removal and the lock ------------------------------------------------------------------------------------
 
 struct SlowSave {

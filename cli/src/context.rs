@@ -4,7 +4,7 @@
 use crate::client::CliError;
 use crate::grantcmd::{is_grant_context, local_record, utc, GrantView};
 use crate::Env;
-use restact::grant::{FileStore, SecretStore as _};
+use restact::grant::{platform_store, GrantStore as _, SecretStore as _};
 use restact::config::{
     credentials_path, load_config, load_credentials, origin_of, parse_server_url, save_config,
     save_credentials, ConfigFile, ContextEntry, Credentials,
@@ -200,6 +200,10 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     if cfg.current_context.as_deref() == Some(name) {
         cfg.current_context = None;
     }
+    // Everything that can fail without changing anything comes first. Then the grant's record and Keychain
+    // item go: if the item cannot be deleted nothing else has changed. The host's grant is untouched.
+    let store = platform_store(&cfg_path);
+    let holds_grant = is_grant_context(store.files(), name)?;
     let cred_path = credentials_path(&cfg_path);
     let creds = if cred_path.exists() {
         let mut c: Credentials = load_credentials(&cred_path)?;
@@ -208,30 +212,34 @@ pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
     } else {
         None
     };
+    if holds_grant {
+        let held = store.files().load(name).ok().flatten();
+        store.delete(name)?;
+        // Said now, not at the end: the record is gone, so a later write that fails must not hide it.
+        say_grant_stays_live(held.as_ref());
+    }
     if let Some(c) = &creds {
         save_credentials(&cred_path, c)?;
     }
     save_config(&cfg_path, &cfg)?;
-    // The grant file goes with the context, but the host's grant is untouched.
-    let store = FileStore::new(&cfg_path);
-    if is_grant_context(&store, name)? {
-        let held = store.load(name).ok().flatten();
-        store.delete(name)?;
-        match held {
-            Some(r) => eprintln!(
-                "restact: the grant {id} stays live on the host until {until}; `restact grant rm {id}` revokes it",
-                id = sanitize_line(&r.grant_id),
-                until = utc(r.expires_at)
-            ),
-            None => eprintln!(
-                "restact: the grant this context held stays live on the host until it ends; find it with `restact grant ls` and revoke it with `restact grant rm GRANT_ID`"
-            ),
-        }
-    }
     Ok(Printed {
         human: String::new(),
         json: json!({ "removed": name }),
     })
+}
+
+/// A removed grant context leaves its grant live on the host; say how to end it.
+fn say_grant_stays_live(held: Option<&restact::grant::GrantRecord>) {
+    match held {
+        Some(r) => eprintln!(
+            "restact: the grant {id} stays live on the host until {until}; `restact grant rm -- {id}` revokes it",
+            id = sanitize_line(&r.grant_id),
+            until = utc(r.expires_at)
+        ),
+        None => eprintln!(
+            "restact: the grant this context held stays live on the host until it ends; find it with `restact grant ls` and revoke it with `restact grant rm -- GRANT_ID`"
+        ),
+    }
 }
 
 pub fn show(env: &Env, name: Option<&str>) -> Result<Printed, CliError> {

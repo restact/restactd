@@ -41,7 +41,7 @@ pub enum BearerSource {
     /// The per-request HTTP bearer, else the host's configured one.
     Static,
     /// stdio on a grant context: one shared session, so concurrent calls share one exchange.
-    Grant(std::sync::Arc<restact::grant::GrantSession<restact::grant::FileStore>>),
+    Grant(std::sync::Arc<restact::grant::GrantSession<restact::grant::PlatformStore>>),
 }
 
 impl BearerSource {

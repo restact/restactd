@@ -113,7 +113,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
     // The session is shared by every request, so concurrent calls make one exchange per token life.
     let grant = config.grant.as_ref().map(|g| {
         std::sync::Arc::new(restact::grant::GrantSession::new(
-            restact::grant::FileStore::new(&g.config_path),
+            restact::grant::platform_store(&g.config_path),
             &g.context,
             &config.hosts[0].url,
             g.allow_plaintext,
