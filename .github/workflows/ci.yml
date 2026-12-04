@@ -841,11 +841,13 @@ jobs:
           RESTACT_REQUIRE_JS: "1"
         run: bash scripts/replay-floor-test.sh
       # ADR-0071: the verb-tier object query's PostgreSQL leg (row-dependent ordering placed as on Mem and Fs), in-process
-      # and under isolation, each on a fresh database of the service container. The JS runner and obj-probe (built above) are used.
+      # and under isolation, each on a fresh database of the service container, with the suite's other legs left to lane C.
+      # The JS runner (built above) is required.
       - name: object query placement against PostgreSQL (ADR-0071)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_TEST_REQUIRE_PG: "1"
+          RESTACT_QUERY_TEST_ONLY_PG: "1"
         run: bash scripts/query-test.sh
       - name: cpu throttling probe (end)
         if: always()
