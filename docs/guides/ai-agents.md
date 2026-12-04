@@ -47,7 +47,7 @@ The server offers four tools:
 | Tool | What it does |
 |---|---|
 | `list_verbs` | Returns the route, kind and descriptor of each verb you may read or invoke, the same listing `GET /.well-known/restact` gives you. |
-| `invoke_verb` | Invokes a verb by its concrete route, for example `me:whoami`. A function runs as `GET` and an action as `POST`. Takes an optional `input` object. |
+| `invoke_verb` | Invokes a verb by its concrete route, for example `me:whoami`. A function runs as `GET` and an action as `POST`. Takes an optional `input` object. A `Restact-Write-Scope` request header on the `POST` bounds what the call may write ([Write scope](../http-api.md#write-scope-invocation-write-scope)); any other tool, or any other message, that carries the header is refused `400`. |
 | `list_objects` | Lists readable objects, like `GET /v1`. Takes a `prefix`; end it with `/`. A page can come back short or empty while it still carries a `nextPageToken`, so keep paging until there is none. |
 | `get_object` | Reads one object by `path`. |
 
@@ -70,6 +70,15 @@ The `subject` is the pairwise identifier a verb reads by default (opaque; the re
 For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
 
 Give an agent a delegated token, not the user's own. An agent holding the user's own bearer has the user's whole authority. A delegated token acts as the user within a grant the user made and can revoke ([Add authentication](authentication.md#revoking-access)), and the facet admits one while delegation is on (discovery lists `mcp-delegated-tokens`). Each tool then has the outcome of the equivalent HTTP request made with that token. Under a read-only grant `invoke_verb` runs functions but refuses an action with a tool error whose problem is `403` `delegation-bound`; once the user deletes the grant, the next call is a tool error `unauthorized`. `list_verbs` still lists the actions the grant refuses, and a read-only grant limits changes only, so the agent can read whatever the user can, including text other principals wrote. A path-scoped sub-token is refused at `/mcp`.
+
+To give an agent a grant of its own from the command line, create one and run the agent's `restact` commands on the context it makes:
+
+```sh
+restact grant create agent --ttl 8h
+restact --context agent ls verbs
+```
+
+The grant is read-only unless you pass `--write`. `restact` exchanges the grant for a short-lived token on its own, so you never copy a token by hand. End it with `restact grant rm agent`. A grant narrows the agent only if the agent cannot read your own token, so keep `~/.config/restact` out of reach of its shell. See [Grants](../cli.md#grants) and [Tokens](../cli.md#tokens).
 
 ## 2. Use the restact mcp bridge
 

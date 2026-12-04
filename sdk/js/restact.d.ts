@@ -65,7 +65,7 @@ interface RestactShape {
 
 /** Options for obj.query. Every field is optional, and null counts as left out. */
 interface RestactQueryOptions {
-  /** Path prefix to search under. The default is the whole store. */
+  /** Path prefix to search under. Empty or ending in `/`; any other prefix gives an empty page. The default is the whole store. */
   prefix?: string | null;
   /** Property to sort by. The default is path order. */
   orderBy?: string | null;

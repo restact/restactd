@@ -3018,6 +3018,8 @@ pub mod rest_act {
             ///
             /// - `prefix` scopes the scan to a path prefix (e.g. `"tables/t1/rows/"`); `""`
             ///   is the whole store (rarely what a verb wants).
+            ///   A non-empty prefix must end in `/`, as the object-listing prefix; any other
+            ///   prefix returns a page with no objects and no cursor.
             /// - `order-by` names a property to order on; `none` orders by object path.
             ///   Rows order by the stored value's type first — strings and absent, then
             ///   numbers, booleans, arrays, objects — then within a type: strings

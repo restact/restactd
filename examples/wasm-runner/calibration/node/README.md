@@ -14,3 +14,6 @@ harness's figure to the 64 KiB page.
 
 `package.json` overrides jco-std's exact `minimatch` pin to a release with the GHSA-g3hv-75wg-m249 fix. jco-std
 declares minimatch but never imports it. Drop the override once a jco-std release pins a fixed minimatch.
+
+The `tar` override takes tar 7's advisories out of the tree (a security fix, so it skips the dependency cooldown).
+`@bytecodealliance/weval` asks for `tar ^7` but only its installer uses tar, and nothing here calls the installer.

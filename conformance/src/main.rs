@@ -22,6 +22,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod write_scope;
 use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
@@ -202,6 +203,15 @@ impl Runner {
         }
         self.records.push(Record::new(id, Outcome::Skip(reason.to_string())));
     }
+}
+
+fn forced_features() -> Vec<String> {
+    std::env::var("RESTACT_CONFORMANCE_FORCE_FEATURES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 fn require_features() -> Vec<String> {
@@ -1197,9 +1207,16 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let features = parse_features(&disc.body);
+    let mut features = parse_features(&disc.body);
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
+    // `RESTACT_CONFORMANCE_FORCE_FEATURES=a,b` runs the checks gated on those tokens against a server that does not
+    // advertise them, so a check written ahead of its implementation fails on the behaviour it asserts.
+    let forced = forced_features();
+    if !forced.is_empty() {
+        eprintln!("forced features (not read from discovery): {}", forced.join(", "));
+    }
+    features.extend(forced);
     let coupled = matches!(advertised_binding(&disc.body).as_str(), "strict");
     client::COUPLED_BINDING.store(coupled, std::sync::atomic::Ordering::Relaxed);
     client::ANCHOR_DEPLOYS.store(coupled, std::sync::atomic::Ordering::Relaxed);
@@ -1918,6 +1935,52 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    // The verb tier's `query` prefix is empty or ends in '/', as the object-listing prefix; any other
+    // prefix returns a `query-page` with no rows and no cursor (Objects, Object Data Access). The
+    // control proves the probe verb reaches the query, so the empty pages are the prefix rule's.
+    if r.features.contains("source-languages") && disc.body.contains("text/javascript") {
+        r.run("OPT/OBJQUERY-PREFIX-01", Optional("verb-object-query"), |c| {
+            let hj = [("content-type", "application/json")];
+            for p in ["confqpfx/a/1", "confqpfx/a/2", "confqpfx/ab/1", "confqpfxz/1"] {
+                stored(&c.send("PUT", &format!("/v1/{p}"), &hj, Some(br#"{"k":"v"}"#))?)?;
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confqpfxtool:q&kind=function&exec=public&lang=text/javascript&wall_ms=30000",
+                    &[("content-type", "text/javascript")],
+                    Some(br#"function invoke(i){ return JSON.stringify(obj.query(JSON.parse(i))); }"#),
+                )?,
+                201,
+            )?;
+            let page = |c: &Client, prefix: &str, limit: u32| -> Result<serde_json::Value, String> {
+                let input = serde_json::json!({"prefix": prefix, "limit": limit}).to_string();
+                let got = c.send("GET", &qin("/v1/confqpfxtool:q", &input), &[], None)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            let ctrl = page(c, "confqpfx/a/", 50)?;
+            let rows = ctrl["objects"].as_array().ok_or("`objects` must be an array")?;
+            if rows.len() != 2 {
+                return Err(format!("control: confqpfx/a/ must list its two objects: {ctrl}"));
+            }
+            let first = page(c, "confqpfx/a/", 1)?;
+            if first["cursor"].is_null() {
+                return Err(format!("control: a one-row page of two must carry a cursor: {first}"));
+            }
+            for bad in ["confqpfx", "confqpfx/a", "confqpfx/a/1", "/confqpfx/", "confqpfx//a/", "confqpfx/@x/"] {
+                for limit in [1, 50] {
+                    let got = page(c, bad, limit)?;
+                    if got["objects"].as_array().is_none_or(|a| !a.is_empty()) || !got["cursor"].is_null() {
+                        return Err(format!("prefix '{bad}' (limit {limit}) must give a page with no rows and no cursor: {got}"));
+                    }
+                }
+            }
+            Ok(())
+        });
+    } else {
+        r.skip("OPT/OBJQUERY-PREFIX-01", "needs a JS source tier to author the probe verb");
+    }
     // Property removal on the data plane (ADR-0127 D2, restact#197): a JSON `null` member in a
     // PUT body removes that property. Gated on the put-null-removes feature.
     r.run("OPT/PUTNULL-01", Optional("put-null-removes"), |c| {
@@ -4226,6 +4289,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // than running with a `Bearer ` empty token and FAILing.
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
+    write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {

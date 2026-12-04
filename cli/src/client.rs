@@ -102,6 +102,8 @@ pub struct Reply {
     pub etag: Option<String>,
     pub location: Option<String>,
     pub warnings: Vec<restact::warning::AccessorReadBoundary>,
+    /// The `Restact-Write-Scope` the host says it applied.
+    pub write_scope: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -123,8 +125,16 @@ pub struct Client {
     stream_http: reqwest::Client,
     base: String,
     bearer: Option<String>,
+    /// A grant context's token source; it replaces `bearer` and renews it once on a 401.
+    grant: Option<restact::grant::GrantSession<restact::grant::FileStore>>,
     max_bytes: u64,
     verbose: bool,
+}
+
+impl From<restact::grant::GrantError> for CliError {
+    fn from(e: restact::grant::GrantError) -> CliError {
+        CliError::new(e.exit_code(), e.to_string())
+    }
 }
 
 impl Client {
@@ -160,9 +170,39 @@ impl Client {
             stream_http,
             base: base.trim_end_matches('/').to_string(),
             bearer,
+            grant: None,
             max_bytes,
             verbose,
         })
+    }
+
+    /// Send the grant's exchanged token instead of a stored one.
+    pub fn with_grant(
+        mut self,
+        grant: restact::grant::GrantSession<restact::grant::FileStore>,
+    ) -> Client {
+        self.grant = Some(grant);
+        self
+    }
+
+    /// The bearer for the next request: the grant's cached token (exchanged when none is held or
+    /// it is nearly spent), else the stored or environment token.
+    async fn current_bearer(&self) -> Result<Option<String>, CliError> {
+        match &self.grant {
+            Some(g) => Ok(Some(g.token().await?.value.expose().to_string())),
+            None => Ok(self.bearer.clone()),
+        }
+    }
+
+    /// A new token after a 401. The caller retries once and a second 401 is final.
+    async fn renewed_bearer(&self, e: &CliError) -> Option<Result<String, CliError>> {
+        let g = self.grant.as_ref().filter(|_| e.status == Some(401))?;
+        Some(
+            g.refresh()
+                .await
+                .map(|t| t.value.expose().to_string())
+                .map_err(CliError::from),
+        )
     }
 
     pub fn base(&self) -> &str {
@@ -177,6 +217,23 @@ impl Client {
     /// `{method} {base}{path}` with the given headers and body. A 2xx comes back as a [`Reply`];
     /// every other outcome is a [`CliError`].
     pub async fn request(&self, method: &str, path: &str, opts: Opts) -> Result<Reply, CliError> {
+        let bearer = self.current_bearer().await?;
+        match self.send(method, path, &opts, bearer.as_deref()).await {
+            Err(e) => match self.renewed_bearer(&e).await {
+                Some(fresh) => self.send(method, path, &opts, Some(&fresh?)).await,
+                None => Err(e),
+            },
+            ok => ok,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        opts: &Opts,
+        bearer: Option<&str>,
+    ) -> Result<Reply, CliError> {
         let url = format!("{}{path}", self.base);
         if self.verbose {
             eprintln!("> {method} {}", restact::output::sanitize(&url));
@@ -191,10 +248,10 @@ impl Client {
         for (k, v) in &opts.extra_headers {
             req = req.header(k.as_str(), v);
         }
-        if let Some(b) = opts.body {
-            req = req.body(b);
+        if let Some(b) = &opts.body {
+            req = req.body(b.clone());
         }
-        if let Some(t) = &self.bearer {
+        if let Some(t) = bearer {
             req = req.bearer_auth(t);
         }
         let resp = req.send().await.map_err(|e| self.transport_error(&e))?;
@@ -239,6 +296,31 @@ impl Client {
         accept: impl Fn(&str) -> bool,
         what: &str,
     ) -> Result<reqwest::Response, CliError> {
+        let bearer = self.current_bearer().await?;
+        match self
+            .open_stream_with(path, headers, idle, &accept, what, bearer.as_deref())
+            .await
+        {
+            Err(e) => match self.renewed_bearer(&e).await {
+                Some(fresh) => {
+                    self.open_stream_with(path, headers, idle, &accept, what, Some(&fresh?))
+                        .await
+                }
+                None => Err(e),
+            },
+            ok => ok,
+        }
+    }
+
+    async fn open_stream_with(
+        &self,
+        path: &str,
+        headers: &[(&'static str, String)],
+        idle: Duration,
+        accept: &dyn Fn(&str) -> bool,
+        what: &str,
+        bearer: Option<&str>,
+    ) -> Result<reqwest::Response, CliError> {
         let url = format!("{}{path}", self.base);
         if self.verbose {
             eprintln!("> GET {}", restact::output::sanitize(&url));
@@ -247,7 +329,7 @@ impl Client {
         for (k, v) in headers {
             req = req.header(*k, v);
         }
-        if let Some(t) = &self.bearer {
+        if let Some(t) = bearer {
             req = req.bearer_auth(t);
         }
         let resp = match tokio::time::timeout(idle, req.send()).await {
@@ -324,6 +406,11 @@ impl Client {
                 .iter()
                 .filter_map(|v| v.to_str().ok()),
         );
+        let write_scope = resp
+            .headers()
+            .get("restact-write-scope")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         if resp.content_length().is_some_and(|n| n > self.max_bytes) {
             return Err(self.too_large());
         }
@@ -342,6 +429,7 @@ impl Client {
                 etag,
                 location,
                 warnings,
+                write_scope,
                 body,
             });
         }
