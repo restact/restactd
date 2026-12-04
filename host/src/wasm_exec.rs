@@ -4364,6 +4364,11 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data {
             return Ok(empty_query_page());
         }
+        // A prefix outside the listing grammar is an empty page whatever the cursor holds, so it is judged
+        // before the cursor is looked at.
+        if crate::object_list::prefix_refusal(&prefix).is_some() {
+            return Ok(empty_query_page());
+        }
         // ADR-0071 A2/A5: the cursor is a SEALED token carried in `order-value`; `path` is
         // always empty on the wire. A cursor with a path, or one this host did not issue for
         // this exact query and caller, is refused (the guest traps, mapped to `invalid-input`).

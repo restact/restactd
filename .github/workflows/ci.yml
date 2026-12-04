@@ -300,6 +300,8 @@ jobs:
         run: make otel-tests-test
       - name: QuickJS advisory watch self-test
         run: make quickjs-watch-selftest
+      - name: QuickJS cost differential gate self-test
+        run: make quickjs-differential-selftest
       - name: vendored QuickJS is the pinned crate plus its patch series (+ self-test)
         run: make check-quickjs-vendor
       # Every scripts/release/*-test.sh but package-check-test.sh: package-test, release-runners-test, crate-metadata-test, build-target-test, ...
