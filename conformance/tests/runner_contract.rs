@@ -1085,8 +1085,8 @@ fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) ->
 const JS: &str = "text/javascript";
 const PY: &str = "text/x-python";
 
-/// What a leg-gate test pins: the check, the language it advertises, a request the check makes
-/// before and without the hop (an object only this check names), and a request that is the hop itself.
+/// What a leg-gate test pins: the check, the language it advertises, an invocation the check makes
+/// apart from the hop, and the hop's own invocation.
 struct Leg {
     id: &'static str,
     lang: &'static str,
@@ -1095,8 +1095,9 @@ struct Leg {
     hop: &'static str,
 }
 
+/// An invocation, not a deploy: a deploy's `verb=` query names the same route.
 fn posted(seen: &Seen, needle: &str) -> bool {
-    seen.lock().unwrap().iter().any(|l| l.starts_with("POST ") && l.contains(needle))
+    seen.lock().unwrap().iter().any(|l| l.starts_with("POST /v1/") && !l.starts_with("POST /v1/modules") && l.contains(needle))
 }
 
 fn leg_gate_without_composition(leg: &Leg) {
