@@ -3054,6 +3054,70 @@ assert v["redirects"] == "same-origin", v'; then ok "[$L] discovery reports the 
   err_has "[$L] ...listing the declared name" x-event-type
 }
 
+# ---- 4d. invocation write scope (restact#1847, feature invocation-write-scope) -------------------
+# --write-scope / --write-scope-none on call, put and rm against restactd: an out-of-scope write is the host's 403 (exit 4)
+# and leaves nothing behind, an in-scope write lands, the segment boundary holds, local refusals send nothing, and the token-less host refusal (exit 3) is covered by the cargo mock-host test.
+t1847_real() {
+  local L="$1" doc
+  # A usage error from clap's own argument parsing would pass a usage-error cell for the wrong reason: it must be the option's validation.
+  known_opt() { case "$ERR" in *"unexpected argument"*) bad "$1: refused by clap's argument parsing, not the option's validation" ;; *) ok "$1: refused by the option's own validation" ;; esac; }
+  local REFUSAL="outside this request's write scope"
+  say "[$L] write scope: --write-scope / --write-scope-none on restactd"
+  start_host "${@:2}" || return
+  doc="$(curl -s "localhost:$P/.well-known/restact")"
+  case "$doc" in *invocation-write-scope*) ok "[$L] the host advertises invocation-write-scope" ;; *) bad "[$L] invocation-write-scope is not advertised (every cell below is vacuous)"; return ;; esac
+  cli --context real put --write-scope t1847/a t1847/a/doc "$T7/data.json"
+  rc_is "[$L] put inside the scope" 0
+  cli --context real get t1847/a/doc
+  rc_is "[$L] ...the object was written" 0
+  cli --context real put --write-scope t1847/a t1847/b "$T7/data.json"
+  rc_is "[$L] put outside the scope is the host's 403 (exit 4)" 4
+  err_has "[$L] ...with the host's refusal detail" "$REFUSAL"
+  cli --context real get t1847/b
+  rc_is "[$L] ...and nothing was stored" 1
+  cli --context real put --write-scope t1847/a t1847/a0 "$T7/data.json"
+  rc_is "[$L] a sibling that only shares the prefix text is outside (segment boundary)" 4
+  cli --context real put --write-scope-none t1847/a/doc2 "$T7/data.json"
+  rc_is "[$L] --write-scope-none refuses a put" 4
+  err_has "[$L] ...with the host's refusal detail" "$REFUSAL"
+  cli --context real rm --yes --write-scope-none t1847/a/doc
+  rc_is "[$L] --write-scope-none refuses an rm" 4
+  cli --context real get t1847/a/doc
+  rc_is "[$L] ...the object is still there" 0
+  cli --context real rm --yes --write-scope t1847/b t1847/a/doc
+  rc_is "[$L] rm outside the scope is exit 4" 4
+  err_has "[$L] ...with the host's refusal detail" "$REFUSAL"
+  cli --context real rm --yes --write-scope t1847/a t1847/a/doc
+  rc_is "[$L] rm inside the scope" 0
+  cli --context real put --write-scope t1847/x --write-scope t1847/a t1847/a/doc3 "$T7/data.json"
+  rc_is "[$L] a two-member scope holds the second member" 0
+  cli --context real put --write-scope /t1847/a t1847/a/doc4 "$T7/data.json"
+  rc_is "[$L] a leading slash is refused locally" 2
+  known_opt "[$L] leading slash"
+  cli --context real get t1847/a/doc4
+  rc_is "[$L] ...and nothing was sent" 1
+  cli --context real put --write-scope t1847/a/ t1847/a/doc4 "$T7/data.json"
+  rc_is "[$L] a trailing slash is refused locally, not widened" 2
+  known_opt "[$L] trailing slash"
+  err_has "[$L] ...naming the form without the slash" '"t1847/a"'
+  cli --context real put --write-scope 't1847/my docs' 't1847/my docs/d1' "$T7/data.json"
+  rc_is "[$L] a member with a space is sent encoded and holds its object" 0
+  cli --context real put --write-scope 't1847/my docs' 't1847/my docs2' "$T7/data.json"
+  rc_is "[$L] ...and the segment boundary holds for it" 4
+  cli --context real put --write-scope t1847/a --write-scope-none t1847/a/doc4 "$T7/data.json"
+  rc_is "[$L] --write-scope with --write-scope-none is a usage error" 2
+  known_opt "[$L] exclusivity"
+  if [ -n "$JS_RUNNER" ]; then
+    printf 'function invoke(i){ return "x"; }\n' > "$T7/ws.js"
+    cli --context real put t1847a "$T7/data.json" # strict binding: the verb's object must exist
+    cli --context real deploy "$T7/ws.js" --verb t1847a:fn --kind function --exec public
+    cli --context real call --write-scope t1847a --write-scope t1847b t1847a:fn
+    rc_is "[$L] a scoped call of a function succeeds" 0
+    case "$ERR" in *Restact-Write-Scope*|*restact-write-scope*) bad "[$L] a host that echoes drew an echo warning: $ERR" ;; *) [ "$RC" = 0 ] && ok "[$L] ...and the echo was present (no warning)" || bad "[$L] ...no echo check without a successful scoped call" ;; esac
+  else need_art "$JS_RUNNER" "JavaScript runner" RESTACT_REQUIRE_JS; fi
+
+}
+
 host_section() { # host_section LABEL [extra env...]
   local label="$1"; shift
   say "restactd [$label]: HS256 auth on, strict binding"
@@ -3098,6 +3162,7 @@ assert json.loads(sys.stdin.read()) == json.loads(os.environ["DOC"])'; then ok "
   t7_real "$label"
   t8_real "$label" "$@"
   t27_real "$label" "$@"
+  t1847_real "$label" "$@"
 }
 
 host_section in-process

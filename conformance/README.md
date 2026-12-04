@@ -53,6 +53,8 @@ one that does not advertise `delegated-tokens` refuses with `401` a bearer whose
 the feature. `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and
 delegation off (a core-minimal host), on both executor backends, and requires both to PASS there.
 
+`RESTACT_CONFORMANCE_FORCE_FEATURES=a,b` treats those tokens as advertised, so the checks gated on them run against a server that does not advertise them yet (a check written ahead of its implementation fails on its behaviour, not on the missing token).
+
 The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile,
 format or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
 `--profile` every check runs, each gated on discovery.

@@ -22,6 +22,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod write_scope;
 use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
@@ -202,6 +203,15 @@ impl Runner {
         }
         self.records.push(Record::new(id, Outcome::Skip(reason.to_string())));
     }
+}
+
+fn forced_features() -> Vec<String> {
+    std::env::var("RESTACT_CONFORMANCE_FORCE_FEATURES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 fn require_features() -> Vec<String> {
@@ -1197,9 +1207,16 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let features = parse_features(&disc.body);
+    let mut features = parse_features(&disc.body);
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
+    // `RESTACT_CONFORMANCE_FORCE_FEATURES=a,b` runs the checks gated on those tokens against a server that does not
+    // advertise them, so a check written ahead of its implementation fails on the behaviour it asserts.
+    let forced = forced_features();
+    if !forced.is_empty() {
+        eprintln!("forced features (not read from discovery): {}", forced.join(", "));
+    }
+    features.extend(forced);
     let coupled = matches!(advertised_binding(&disc.body).as_str(), "strict");
     client::COUPLED_BINDING.store(coupled, std::sync::atomic::Ordering::Relaxed);
     client::ANCHOR_DEPLOYS.store(coupled, std::sync::atomic::Ordering::Relaxed);
@@ -4272,6 +4289,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // than running with a `Bearer ` empty token and FAILing.
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
+    write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
