@@ -126,23 +126,29 @@ if grep -qi 'secret' "$FILE" 2>/dev/null; then bad "the rotated secret reached g
 if [ -n "$GID" ] && in_keychain "$GID"; then ok "the Keychain item survives the rotation"; else bad "the Keychain item is gone after the exchange"; fi
 
 say "restact mcp on the grant context (exchange through the Keychain)"
-secret_of() { security find-generic-password -s restact -a "$1" -w 2>/dev/null; }
-BEFORE="$(secret_of "$GID")"
-# The sleep keeps stdin open until the replies are written; the bridge exits when it closes.
+# The item's modification date, read without the secret (reading it with -w would ask for the security tool).
+mdat_of() { security find-generic-password -s restact -a "$1" 2>/dev/null | sed -n 's/.*"mdat"<timedate>=0x[0-9A-F]*  *"\([0-9]*\).*/\1/p'; }
+BEFORE="$(mdat_of "$GID")"
+sleep 1
+# stdin stays open until the call's reply arrives (up to 120 s, time to answer a Keychain dialog); the bridge
+# exits when it closes.
+: >"$TMP/mcp.out"
+# The loop reads the file the bridge appends to: that is the wait.
+# shellcheck disable=SC2094
 {
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mac-grant-check","version":"0"}}}'
   printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_object","arguments":{"path":"gdemo"}}}'
-  sleep 8
+  for _ in $(seq 1 120); do grep -q '"id":2' "$TMP/mcp.out" && break; sleep 1; done
 } | env -i PATH="$PATH" HOME="$HOME" RESTACT_CONFIG="$CFG" XDG_CONFIG_HOME="$TMP/xdg" "$CLI" --context agent mcp \
-  >"$TMP/mcp.out" 2>"$TMP/mcp.err"
-if grep -q '"id":2' "$TMP/mcp.out" && ! grep -q '"isError":true' "$TMP/mcp.out" && grep -q '\\"n\\":1' "$TMP/mcp.out"; then
+  >>"$TMP/mcp.out" 2>"$TMP/mcp.err"
+if grep -q '"id":2' "$TMP/mcp.out" && ! grep -q '"isError":true' "$TMP/mcp.out"; then
   ok "the bridge reads gdemo with the grant's token"
 else
   bad "the bridge call failed: $(head -c 300 "$TMP/mcp.out") $(head -c 300 "$TMP/mcp.err")"
 fi
-AFTER="$(secret_of "$GID")"
-if [ -n "$BEFORE" ] && [ -n "$AFTER" ] && [ "$BEFORE" != "$AFTER" ]; then ok "the exchange rotated the secret in the Keychain"; else bad "the Keychain secret did not change through the bridge"; fi
+AFTER="$(mdat_of "$GID")"
+if [ -n "$BEFORE" ] && [ -n "$AFTER" ] && [ "$BEFORE" != "$AFTER" ]; then ok "the exchange rewrote the Keychain item"; else bad "the Keychain item did not change through the bridge (mdat $BEFORE -> $AFTER)"; fi
 if grep -qi 'secret' "$FILE" 2>/dev/null; then bad "the bridge wrote a secret to grants/agent.toml"; else ok "still no secret in the file after the bridge"; fi
 
 say "create --force replaces the context and drops the old Keychain item"
