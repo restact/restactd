@@ -21,7 +21,7 @@ use restact::config::{
     FileMeta, Target, TargetInputs, TokenSource,
 };
 use restact::exit;
-use restact::grant::{refuse_env_token, FileStore, GrantSession};
+use restact::grant::{platform_store, refuse_env_token, GrantSession, GrantStore as _};
 use restact::output::{json_text, sanitize, sanitize_line};
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -431,9 +431,9 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     let env_token = env.token.as_deref().filter(|t| !t.is_empty());
     // A context with a grant file acts with its grant only: neither RESTACT_TOKEN nor a stored
     // token may stand in for it, or the grant would limit nothing.
-    let store = cfg_path.as_deref().map(FileStore::new);
+    let store = cfg_path.as_deref().map(platform_store);
     let grant_context = match (&store, &target.context) {
-        (Some(s), Some(c)) if grantcmd::is_grant_context(s, c)? => Some(c.clone()),
+        (Some(s), Some(c)) if grantcmd::is_grant_context(s.files(), c)? => Some(c.clone()),
         _ => None,
     };
     if let Some(c) = &grant_context {
