@@ -12,6 +12,8 @@ pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::tim
         .route("/healthz", probe_routes(get(healthz)))
         .route("/readyz", probe_routes(get(readyz)))
         .with_state(state)
+        // ADR-0187: a probe takes no write scope, so the field is refused `400` here as on any other route.
+        .layer(axum::middleware::from_fn(crate::write_scope::gate_layer))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
         // ADR-0165 D11: outermost, as in `serve()`.
         .layer(axum::middleware::from_fn(crate::unread_body::layer))
@@ -372,6 +374,9 @@ pub(crate) fn build_router_rooted(
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::body_budget::layer))
         // ADR-0169 D2: directly outside it, so the request charge is back before a response waits for room.
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::response_budget::layer))
+        // ADR-0187: a malformed or misplaced Restact-Write-Scope is refused here, outside the budgets (the gate's own 400
+        // charges none) and inside the transport guards below (they keep precedence).
+        .layer(axum::middleware::from_fn(crate::write_scope::gate_layer))
         // #863: innermost of the transport guards, so they keep precedence; refused before auth.
         .layer(axum::middleware::from_fn(nul_path_guard))
         .layer(axum::middleware::from_fn_with_state(state.clone(), restore_guard))
@@ -403,6 +408,8 @@ pub(crate) fn build_router_rooted(
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        // ADR-0187: outermost, so every response to a scoped request that reached a reading route echoes the scope.
+        .layer(axum::middleware::from_fn(crate::write_scope::echo_layer))
         .with_state(state)
 }
 
