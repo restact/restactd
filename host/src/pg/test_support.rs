@@ -318,8 +318,9 @@ pub(crate) async fn raw_connect(url: &str) -> sqlx::Result<sqlx::PgConnection> {
 
 /// A scratch database name no other call in this process gets: the pid and the clock tell processes apart, and
 /// a process-wide counter tells apart two calls that read the clock in the same nanosecond (restactd#1930).
-/// `prefix` is lowercase letters, digits and `_`, so the name needs no quoting.
-pub(crate) fn scratch_db_name(prefix: &str) -> String {
+/// `prefix` starts with a lowercase letter and holds only lowercase letters, digits and `_`, so the name needs
+/// no quoting.
+fn scratch_db_name(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     scratch_db_name_at(prefix, nanos)
 }
@@ -327,11 +328,15 @@ pub(crate) fn scratch_db_name(prefix: &str) -> String {
 fn scratch_db_name_at(prefix: &str, nanos: u128) -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     assert!(
-        prefix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'),
-        "scratch database prefix {prefix:?} must be lowercase letters, digits and _"
+        prefix.bytes().next().is_some_and(|c| c.is_ascii_lowercase())
+            && prefix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'),
+        "scratch database prefix {prefix:?} must start with a lowercase letter and hold only lowercase letters, digits and _"
     );
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{prefix}{}x{}x{seq}", std::process::id(), nanos % 10u128.pow(19))
+    let name = format!("{prefix}{}x{}x{seq}", std::process::id(), nanos % 10u128.pow(19));
+    // PostgreSQL cuts a longer name to 63 bytes with only a notice, and the counter is what it would cut.
+    assert!(name.len() <= 63, "scratch database name {name} is longer than PostgreSQL's 63-byte limit");
+    name
 }
 
 /// Create a fresh scratch database over `admin` and return its name. The only way test code creates a database
@@ -421,6 +426,18 @@ mod tests {
     #[should_panic(expected = "scratch database prefix")]
     fn a_scratch_prefix_that_needs_quoting_is_refused() {
         let _ = scratch_db_name("Bad-Name");
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch database prefix")]
+    fn a_scratch_prefix_starting_with_a_digit_is_refused() {
+        let _ = scratch_db_name("1x");
+    }
+
+    #[test]
+    #[should_panic(expected = "63-byte limit")]
+    fn a_scratch_name_past_the_postgres_limit_is_refused() {
+        let _ = scratch_db_name("a_prefix_long_enough_to_push_the_name_past_63");
     }
 
     #[test]

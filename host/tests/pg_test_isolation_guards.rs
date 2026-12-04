@@ -423,9 +423,9 @@ fn the_connect_scan_covers_the_known_test_regions() {
     assert!(!in_test(prod, off), "the production pool builder must not be classed as test code");
 }
 
-/// restactd#1930. Two tests that read the clock in the same nanosecond got one scratch database name, and the
-/// second `CREATE DATABASE` failed with 23505. Only the shared helper creates a scratch database, and it adds a
-/// process-wide counter to the name.
+/// restactd#1930. Two tests that read the clock in the same nanosecond get one scratch database name from pid
+/// and clock alone, and the second `CREATE DATABASE` fails with 23505. Only the shared helper creates a scratch
+/// database, and it adds a process-wide counter to the name. The match ignores case and spacing.
 #[test]
 fn every_test_scratch_database_is_created_by_the_shared_helper() {
     let srcs = load_sources();
@@ -433,7 +433,12 @@ fn every_test_scratch_database_is_created_by_the_shared_helper() {
     let mut seen_in_helper = 0;
     for s in &srcs {
         let raw = fs::read_to_string(&s.path).unwrap();
-        for (off, _) in raw.match_indices("CREATE DATABASE") {
+        let up = raw.to_ascii_uppercase();
+        let sql = up.match_indices("CREATE").map(|(i, _)| i).filter(|&i| {
+            let rest = &up[i + "CREATE".len()..];
+            rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with("DATABASE")
+        });
+        for off in sql.chain(find_all(s, "create_database(")) {
             if s.rel == SHARED_TEST_HELPER {
                 seen_in_helper += 1;
             } else if in_test(s, off) {
