@@ -872,31 +872,41 @@ fn script_compose_deny_runs_when_composition_is_advertised() {
 
 // ---- OPT/WSCOPE-PATCH accessor deploy ------------------------------------------------------------
 
-/// What the stub saw of the PATCH cell: the paths PATCHed, and the stored objects.
+/// What the stub saw of the PATCH cell: the paths PATCHed, the verbs deployed, and the stored objects.
 #[derive(Default)]
 struct PatchState {
     patches: Vec<String>,
+    deploys: Vec<String>,
     objects: std::collections::HashMap<String, String>,
 }
 
-/// A server that runs JavaScript and advertises write scope. `accept_accessor` decides whether the `:update` accessor
-/// deploy lands (201) or is refused as a reserved name (400 invalid-input, as restact-js answers). The stub has no
-/// request headers, so it reads the scope from the order of the PATCHes on `wspatch/o1`: the first is the one outside
-/// the scope (403, object untouched), the next is inside it (the accessor's write lands).
-fn patch_server(accept_accessor: bool) -> (stub::Stub, Arc<Mutex<PatchState>>) {
+/// A server that runs JavaScript and advertises write scope; `dispatches_accessors` adds the
+/// `bare-path-accessor-dispatch` token. `accept_accessor` is the status of the `:update` accessor deploy (a refusal
+/// is 400 invalid-input as restact-js answers, other deploys always land). The stub reads the scope from the order of
+/// the PATCHes on `wspatch/o1`: the first is outside the scope (403, object untouched), the next is inside it.
+fn patch_server(dispatches_accessors: bool, accessor_status: u16) -> (stub::Stub, Arc<Mutex<PatchState>>) {
     let state = Arc::new(Mutex::new(PatchState::default()));
     let s = state.clone();
     let mut doc = discovery_doc(json!([]));
-    doc["service"]["features"] = json!(["source-languages", "invocation-write-scope"]);
+    let mut features = vec!["source-languages", "invocation-write-scope"];
+    if dispatches_accessors {
+        features.push("bare-path-accessor-dispatch");
+    }
+    doc["service"]["features"] = json!(features);
     doc["service"]["acceptedSourceLanguages"] = json!(["text/javascript"]);
     let srv = serve(move |req: &Req| {
         let path = stub::percent_decode(req.path());
         let mut st = s.lock().unwrap();
         match (req.method.as_str(), path.as_str()) {
             (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-            ("POST", "/v1/modules") if accept_accessor => Reply::json(201, json!({})),
             ("POST", "/v1/modules") => {
-                Reply::json(400, json!({"title": "reserved name", "restact_code": "invalid-input"}))
+                let verb = req.query("verb").unwrap_or_default();
+                st.deploys.push(verb.clone());
+                match (verb.ends_with(":update"), accessor_status) {
+                    (true, 400) => Reply::json(400, json!({"title": "reserved name", "restact_code": "invalid-input"})),
+                    (true, code) => Reply::json(code, json!({})),
+                    (false, _) => Reply::json(201, json!({})),
+                }
             }
             ("PUT", p) if p.starts_with("/v1/wspatch/") => {
                 st.objects.insert(p.to_string(), String::from_utf8_lossy(&req.body).into_owned());
@@ -936,23 +946,39 @@ fn patch_cell_env(dir: &std::path::Path) -> Vec<(&'static str, String)> {
     env
 }
 
+fn updates_deployed(state: &Arc<Mutex<PatchState>>) -> usize {
+    state.lock().unwrap().deploys.iter().filter(|v| v.ends_with(":update")).count()
+}
+
 #[test]
-fn wscope_patch_skips_when_the_accessor_deploy_is_refused() {
+fn wscope_patch_skips_without_the_accessor_dispatch_token() {
     let dir = tempfile::tempdir().unwrap();
     let env = patch_cell_env(dir.path());
-    let (srv, state) = patch_server(false);
+    let (srv, state) = patch_server(false, 400);
     let r = run_conformance(&srv.base, &as_env(&env));
     assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "SKIP", "{}", r.dump());
-    assert!(r.detail("OPT/WSCOPE-PATCH").contains(":update"), "{}", r.dump());
-    assert!(state.lock().unwrap().patches.is_empty(), "no PATCH should follow a refused accessor deploy\n{}", r.dump());
+    assert!(r.detail("OPT/WSCOPE-PATCH").contains("bare-path-accessor-dispatch"), "{}", r.dump());
+    assert_eq!(updates_deployed(&state), 0, "no accessor deploy without the token\n{}", r.dump());
+    assert!(state.lock().unwrap().patches.is_empty(), "no PATCH without the token\n{}", r.dump());
+}
+
+#[test]
+fn wscope_patch_fails_when_an_advertising_server_refuses_the_accessor_deploy() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = patch_cell_env(dir.path());
+    let (srv, state) = patch_server(true, 400);
+    let r = run_conformance(&srv.base, &as_env(&env));
+    assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "FAIL", "{}", r.dump());
+    assert_eq!(updates_deployed(&state), 1, "the refused deploy must have been attempted\n{}", r.dump());
 }
 
 #[test]
 fn wscope_patch_passes_when_the_accessor_deploy_is_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let env = patch_cell_env(dir.path());
-    let (srv, state) = patch_server(true);
+    let (srv, state) = patch_server(true, 200);
     let r = run_conformance(&srv.base, &as_env(&env));
     assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "PASS", "{}", r.dump());
+    assert_eq!(updates_deployed(&state), 1, "{}", r.dump());
     assert_eq!(state.lock().unwrap().patches.len(), 3, "the control and both scoped PATCHes must reach the stub\n{}", r.dump());
 }
