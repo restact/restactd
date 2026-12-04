@@ -1359,8 +1359,7 @@ impl ExecCtx {
         // read ACL that STATICALLY admits this caller (`shared` state is never part of an
         // instance representation; a hidden, or row-dependent `owner`/`prop:` ACL needs the
         // row). Otherwise each row is placed by what this caller may read on it (`query_objects_placed`),
-        // on the stores that read the whole prefix per ordered call; PostgreSQL still falls back to path
-        // order, and `orderValue` is the path, or `text("")` on the rows the filter hid the column from.
+        // on every store: a row the filter hid the column from orders as absent, with order-value `text("")`.
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
@@ -1375,7 +1374,7 @@ impl ExecCtx {
         // hides nothing from an uncovered row: `text("")` is reported per row, where the filter hid the column.
         if let Some(col) = order_by {
             let admitted = !mount_value && decls.iter().all(|d| d.statically_admits_member_read(principal));
-            if !admitted && self.store.ordered_query_scans_prefix() {
+            if !admitted {
                 let identity = QueryIdentity {
                     prefix,
                     order_by: Some(col),
@@ -8512,9 +8511,11 @@ mod tests {
         }
     }
 
+    type NamedStores = Vec<(&'static str, Arc<dyn VerbStore>)>;
+
     /// Mem, Fs and, when `RESTACT_DATABASE_URL` is set, PostgreSQL: a placement rule must hold on every
     /// store, not drift on one.
-    fn all_stores() -> (StoreSet, Vec<(&'static str, Arc<dyn VerbStore>)>) {
+    fn all_stores() -> (StoreSet, NamedStores) {
         let dir = tempfile::tempdir().expect("tempdir");
         #[allow(unused_mut)]
         let mut stores: Vec<(&'static str, Arc<dyn VerbStore>)> = vec![
@@ -8834,7 +8835,7 @@ mod tests {
     /// scopes, groups and claims too: one minted under a bare credential is refused under a scoped one.
     #[test]
     fn placed_token_is_bound_to_the_callers_roles_scopes_groups_and_claims() {
-        on_each_store(|backend, store| {
+        on_each_store(|_backend, store| {
         let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, owner, m) in [("bnd/1", "alice", "a"), ("bnd/2", "bob", "b"), ("bnd/3", "alice", "c")] {
                 put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
@@ -8866,7 +8867,7 @@ mod tests {
     /// does not.
     #[test]
     fn a_placed_cursor_survives_a_token_refresh_but_not_a_change_in_what_the_caller_may_match() {
-        on_each_store(|backend, store| {
+        on_each_store(|_backend, store| {
         let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, owner, m) in [("rf/1", "alice", "a"), ("rf/2", "bob", "b"), ("rf/3", "alice", "c")] {
                 put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);

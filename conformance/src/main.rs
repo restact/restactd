@@ -1922,8 +1922,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     }
     // A row-dependent read ACL: a declaration that covers some rows and not others hides the property on
     // the covered row only, so that row sorts as absent (order-value text("")) among rows that order on their
-    // stored value. Path order would put it elsewhere, so a server that drops the sort fails it. A host
-    // on PostgreSQL still reports path order for such a column, so this check fails there until it places rows.
+    // stored value. Path order would put it elsewhere, so a server that drops the sort fails it.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-ORDER-02", "verb-object-query") {
         r.run("OPT/OBJQUERY-ORDER-02", Optional("verb-object-query"), |c| {
             let hj = [("content-type", "application/json")];
