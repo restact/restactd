@@ -381,7 +381,7 @@ workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck o
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
-STATIC_GATES += check-deny-legs check-notices
+STATIC_GATES += check-deny-legs check-notices quickjs-differential-selftest
 .PHONY: check-deny-legs
 check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
 	bash scripts/ci/test-deny-legs.sh
@@ -465,12 +465,15 @@ check-pins-current-test: ## Offline self-test of scripts/ci/check-pins-current.s
 update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against a stubbed gh: a SKIPPED line or a failed producer never closes the issue
 	bash scripts/ci/test-update-pins-issue.sh
 
-.PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential quickjs-memlimit-asan
+.PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential quickjs-differential-selftest quickjs-memlimit-asan
 quickjs-upstream-test: ## SLOW, opt-in: quickjs-ng's own tests on upstream + the patch series, under ASan/UBSan (UPDATE_TEST262=1 adds test262; ADR-0182)
 	bash scripts/quickjs-upstream-test.sh
 
-quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
+quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree, and the cost corpus's overhead of the per-side median fuel over eight heap offsets within budget (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
 	bash scripts/quickjs-differential.sh
+
+quickjs-differential-selftest: ## Self-test of the cost gate of scripts/quickjs-differential.sh (median over heap offsets, budgets, named limits, exact controls) against fixture tables; builds no runner
+	bash scripts/quickjs-differential-selftest.sh
 
 quickjs-memlimit-asan: ## SLOW, opt-in: the memory-limit cells (a failed allocation at every point) on the vendored engine under ASan/UBSan; needs clang (CC overrides)
 	bash examples/js-runner/quickjs/tests/memlimit/run.sh
@@ -646,6 +649,10 @@ path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on
 .PHONY: attested-codes-test
 attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
 	./scripts/attested-codes-test.sh
+
+.PHONY: write-scope-test
+write-scope-test: build ## Invocation write scope (Restact-Write-Scope): a caller bounds what one request writes; every write outside is 403 forbidden, on both backends and both consistency levels (ADR-0187)
+	./scripts/write-scope-test.sh
 
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels

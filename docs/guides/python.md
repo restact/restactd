@@ -143,7 +143,7 @@ For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out 
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |
 | `obj.set_at_if(path, name, value, expected=None)` | Write only if the current value equals `expected` (`None` means absent). Raises an error carrying `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
-| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix. See below. |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix gives an empty page). See below. |
 
 `get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
 

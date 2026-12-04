@@ -18,7 +18,7 @@
   "runner": "fc27cef8012e5f8fdf133b41eeb866152fa6e57b79212e2bd850707749b39356"
  },
  "pair_inputs": {
-  "sha256": "d7b02cb55dd06f4f1a7cb5e43fbebac78c795c547bb417cec802092073c2e969",
+  "sha256": "1ab1c7995effb9b89a298a089bce0e91159b36ecec86950f0a8b3038247c76df",
   "files": {
    "examples/wasm-runner/Cargo.lock": "30602a158cedafc5daf43ef3890f565d25b614f7",
    "examples/wasm-runner/Cargo.toml": "2494b0ef0f5a2dafa80719e4a972de7e423b9047",
@@ -59,9 +59,9 @@
    "wit/event.wit": "be660b9c8244ba72d052aacc8b30d539838cd866",
    "wit/host.wit": "3a2b1676080b646860386ab80ee9d5df350eec4b",
    "wit/http.wit": "30b4f00f60928d88c203ee7353f839b9df79ba56",
-   "wit/identity.wit": "1dbe36c493518516471cb2af8cda4318ee37a774",
-   "wit/llm.wit": "c550e7ba2f7f79fd50453c21e7083f49a85c7218",
-   "wit/object.wit": "5fc8b630b6192886979d1bec2489a1d1e26f460b",
+   "wit/identity.wit": "fb0a0a0e19161823e0d7fea1c46001d082c186d8",
+   "wit/llm.wit": "2767b617908b939123fbebe6dac846605c9cfc02",
+   "wit/object.wit": "0d64969481669c2eddbd05cbdf54dabfe5cd7022",
    "wit/types.wit": "e137553937a015baf7f328f3890d8ac50470ca71",
    "wit/world.wit": "2fb6d59201414d5a725c59f9275a04df4fa7ce57"
   },

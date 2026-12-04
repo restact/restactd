@@ -1494,7 +1494,7 @@ pub(crate) fn fire_hook(
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, resolved, None);
+    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None);
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
     // worker's response, and the parent debits it, so the charge is the same on both backends.
@@ -1762,6 +1762,9 @@ struct HostState {
     /// The delegation record on this frame (ADR-0109 D6 a): the actor whose grant
     /// bounds the work, or `None`. Beside `invoker`; see `invoke_core`.
     actor: Option<String>,
+    /// The write scope of the request this tree serves (ADR-0187), or `None`. One value per tree, set once by
+    /// `run_tree` and passed down unchanged, so a composed or `runs_as=owner` frame cannot drop or widen it.
+    write_scope: Option<Arc<crate::write_scope::TreeWriteScope>>,
     /// Whether THIS frame's verb was deployed with the invoker grant
     /// (`?invoker=1`, ADR-0084) — evaluated per-frame from the resolved verb's
     /// own `invoker_grant`, not inherited down the tree. Deny-by-default:
@@ -1884,7 +1887,31 @@ const MAX_FOREIGN_PATHS: usize = 32;
 /// drive a commit and read the store.
 #[cfg(test)]
 fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
-    let _ = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation);
+    let _ = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, None);
+}
+
+/// Every object a frame's buffer holds a write for lies inside the scope that bound the frame, before any lock is taken.
+fn recheck_write_scope(
+    d: &ObjData,
+    principal: &Principal,
+    scope: Option<&crate::write_scope::TreeWriteScope>,
+) -> std::result::Result<(), InvokeError> {
+    if scope.is_none() {
+        return Ok(());
+    }
+    let check = |target: &str| data::write_scope_refusal(scope, principal, target);
+    if !d.wrote_instance.is_empty() {
+        check(&d.object_path)?;
+    }
+    if !d.wrote_shared.is_empty() {
+        check(&d.def_path)?;
+    }
+    for (path, buf) in &d.foreign {
+        if !buf.wrote.is_empty() {
+            check(path)?;
+        }
+    }
+    d.blob_holds.keys().try_for_each(|path| check(path))
 }
 
 /// Defence in depth for the capability layer's refusal (restact#784): every buffered tombstone
@@ -1916,7 +1943,15 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// A refusal discards the invocation's writes and the caller receives it. The policy drops at
 /// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
 /// governing policy cannot be resolved fails the commit with `Unavailable`.
-fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal, atomic: bool) -> std::result::Result<(), InvokeError> {
+fn persist_object_data_checked(
+    ctx: &ExecCtx,
+    d: &ObjData,
+    principal: &Principal,
+    atomic: bool,
+    scope: Option<&crate::write_scope::TreeWriteScope>,
+) -> std::result::Result<(), InvokeError> {
+    // The call-time checks decided every write; this is the backstop for a site that missed one (ADR-0187).
+    recheck_write_scope(d, principal, scope)?;
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
     refuse_reserved_tombstones(d)?;
@@ -2922,6 +2957,29 @@ impl HostState {
         Ok(())
     }
 
+    /// The invocation write scope (ADR-0187), asked of every write BEFORE anything stored at `target` is read.
+    fn scope_refusal(&self, target: &str) -> std::result::Result<(), InvocationError> {
+        data::write_scope_refusal(self.write_scope.as_deref(), &self.principal, target).map_err(invoke_error_to_ie)
+    }
+
+    /// [`Self::scope_refusal`] for a write of `name` on the bound object; the target is resolved only when a scope applies.
+    fn bound_scope_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
+        if self.write_scope.is_none() {
+            return Ok(());
+        }
+        self.scope_refusal(&self.bound_write_target(name))
+    }
+
+    /// The object a write of `name` on the bound object lands on: the definition object for a `shared`-scoped member
+    /// (the registry says, no stored state is read), else the bound object. An unbound frame has none, which no scope holds.
+    fn bound_write_target(&self, name: &str) -> String {
+        let Some(d) = self.data.as_ref() else { return String::new() };
+        match self.ctx.registry.resolve_property(&d.object_path, name) {
+            Some((p, _, def)) if p.scope == PropScope::Shared => def,
+            _ => d.object_path.clone(),
+        }
+    }
+
     /// ADR-0181: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
     /// owner started the work, directly or through `runs_as=owner`); decided from per-frame state only, never from
     /// anything a verb controls. Runs after the refusals above and before any store access.
@@ -3200,6 +3258,7 @@ impl HostState {
             &self.principal,
             &self.invoker,
             &self.actor,
+            &self.write_scope,
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
@@ -3267,6 +3326,7 @@ impl HostState {
         // Refused before any buffering.
         self.write_refusal()?;
         refuse_nul(None, &name, &[&value])?;
+        self.bound_scope_refusal(&name)?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
         let decision = {
@@ -3382,6 +3442,7 @@ impl HostState {
         if is_bound {
             return self.set_value(name, value, check_only);
         }
+        self.scope_refusal(&path)?;
         // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
         // write set (bound + foreign) commits together at frame success, and a
         // trap discards everything. The write-check runs NOW against the buffered
@@ -3467,6 +3528,7 @@ impl HostState {
         // under the target's write lock, an explicit external effect that is not
         // rolled back if the invocation later traps. Gated exactly as `set-at`
         // (cross-object write-policy intersection).
+        self.scope_refusal(&path)?;
         self.ctx
             .object_set_at_if(&path, &name, value, expected, &self.principal)
             .map_err(object_write_error_to_ie)
@@ -3516,6 +3578,7 @@ impl HostState {
             (None, Some(b)) if !b.is_empty() => b.clone(),
             _ => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
+        self.scope_refusal(&target)?;
         let ctx = self.ctx.clone();
         let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
         ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
@@ -4077,6 +4140,8 @@ impl rest_act::plugin::object::Host for HostState {
         if is_reserved_property(&name) {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
+        // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
+        self.bound_scope_refusal(&name)?;
         let decision = {
             let d = match self.data.as_ref() {
                 Some(d) => d,
@@ -4212,6 +4277,7 @@ impl rest_act::plugin::object::Host for HostState {
         if is_bound {
             return self.remove(name);
         }
+        self.scope_refusal(&path)?;
         if self.atomic() {
             return self.buffer_foreign_remove(path, name);
         }
@@ -4296,6 +4362,11 @@ impl rest_act::plugin::object::Host for HostState {
         // exactly as `shape`/`shape-at` do (an empty page, not an error — a read-denied
         // result is indistinguishable from an empty one throughout this interface).
         if !self.effective.data {
+            return Ok(empty_query_page());
+        }
+        // A prefix outside the listing grammar is an empty page whatever the cursor holds, so it is judged
+        // before the cursor is looked at.
+        if crate::object_list::prefix_refusal(&prefix).is_some() {
             return Ok(empty_query_page());
         }
         // ADR-0071 A2/A5: the cursor is a SEALED token carried in `order-value`; `path` is
@@ -4406,6 +4477,9 @@ impl rest_act::plugin::event::Host for HostState {
                 format!("function '{}' may not publish events", self.verb),
             ));
         }
+        // Before the topic is validated and before the payload is charged, retained, buffered or delivered, as for
+        // `set-at`: a refused event leaves no trace.
+        self.scope_refusal(&topic)?;
         if topic.len() > crate::events::MAX_TOPIC_BYTES {
             return Err(ie(
                 "invalid-input",
@@ -4764,6 +4838,7 @@ impl HostState {
             &self.call_stack.billing(&self.invoker),
             &self.verb,
             converted,
+            self.write_scope.as_deref().filter(|s| s.binds(&self.principal)),
         ) {
             Ok(resp) => Ok(rest_act::plugin::llm::Completion {
                 text: resp.text,
@@ -5500,12 +5575,13 @@ fn invoke_core(
     principal: &Principal,
     invoker: &Principal,
     actor: &Option<String>,
+    write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     caller: CallerCtx,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, verb) = split_route(route);
     let resolved = resolve_route_def(&ctx.registry, object_path, verb)?;
     let result = invoke_core_resolved(
-        ctx, route, input, pool, llm_calls, tree_deadline, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved, None,
+        ctx, route, input, pool, llm_calls, tree_deadline, delegation_refusal, call_stack, principal, invoker, actor, write_scope, caller, resolved, None,
     )
     .map_err(rewrite_not_deployed);
     // A composed child is judged at its own boundary, so its caller never reads a forged code.
@@ -5540,6 +5616,9 @@ fn invoke_core_resolved(
     // actor), and never re-derived from anything but the caller's own frame --
     // except that a switch into STAMPED code takes the stamp's actor (D6 c).
     actor: &Option<String>,
+    // The request's write scope (ADR-0187), beside `actor`: set once by `run_tree`, passed down unchanged through every
+    // hop and across a `runs_as=owner` switch, and `None` for a tree no request scoped (a hook, a firing).
+    write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     caller: CallerCtx,
     // Resolved by `invoke_core`, or by the root before `run_tree` (the ancestor walk, draft §Resolution): the DEFINITION, its
     // definition path (the pattern, e.g. `counters/{id}`, which a `shared` data property's single
@@ -5662,6 +5741,14 @@ fn invoke_core_resolved(
     let owner_authority;
     let mut frame_actor: Option<String> = actor.clone();
     let principal: &Principal = if dv.runs_as_owner {
+        // ADR-0187 R2: a scoped tree does not run with another owner's authority, whoever started it and whether this is
+        // the root or a composed call. Decided from the record alone, before the stamp read below, so the answer does
+        // not depend on stored state.
+        if let Some(ws) = write_scope {
+            if !ws.admits_owner(&dv.policy.owner) {
+                return Err(InvokeError::Forbidden(crate::write_scope::SWITCH_REFUSAL.to_string()));
+            }
+        }
         // ADR-0109 D6 c, stamp-check site 1 of 3: every authority switch into a
         // stamped verb, whoever the caller and whatever the path (a direct
         // request, a composition hop, a registration firing, an anonymous GET of
@@ -5726,6 +5813,7 @@ fn invoke_core_resolved(
             principal,
             invoker,
             &frame_actor,
+            write_scope,
             owner_chain,
             effective,
             native_fn,
@@ -5849,6 +5937,7 @@ fn invoke_core_resolved(
                 owner: dv.policy.owner.clone(),
                 owner_chain,
                 actor: frame_actor.clone(),
+                write_scope: write_scope.clone(),
                 invoker_granted: dv.invoker_grant,
                 effective,
                 fan_out: 0,
@@ -5891,7 +5980,7 @@ fn invoke_core_resolved(
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() && !discarded {
                     if let Some(d) = store.data().data.as_ref() {
-                        if let Err(e) = persist_object_data_checked(ctx, d, principal, frame_atomic(ctx, store.data().http.as_ref())) {
+                        if let Err(e) = persist_object_data_checked(ctx, d, principal, frame_atomic(ctx, store.data().http.as_ref()), write_scope.as_deref()) {
                             r = Err(e);
                         }
                     }
@@ -6196,6 +6285,7 @@ fn invoke_native(
     principal: &Principal,
     invoker: &Principal,
     actor: &Option<String>,
+    write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     owner_chain: bool,
     effective: CapSet,
     native_fn: NativeHandler,
@@ -6263,6 +6353,7 @@ fn invoke_native(
         owner: dv.policy.owner.clone(),
         owner_chain,
         actor: actor.clone(),
+        write_scope: write_scope.clone(),
         invoker_granted: dv.invoker_grant,
         effective,
         fan_out: 0,
@@ -6293,7 +6384,7 @@ fn invoke_native(
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
-                if let Err(e) = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation) {
+                if let Err(e) = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, write_scope.as_deref()) {
                     result = Err(match e {
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
@@ -6970,6 +7061,7 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
+            crate::write_scope::invoke_write_scope(),
             resolved,
             entry,
         );
@@ -7069,6 +7161,7 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
+            crate::write_scope::invoke_write_scope(),
             resolved,
             entry,
         );
@@ -7092,6 +7185,8 @@ fn run_tree(
     principal: &Principal,
     // ADR-0109 D6 a: the delegation actor of this tree's root frame, or `None`.
     actor: Option<String>,
+    // ADR-0187: the request's write scope, or `None` (a hook, a firing, an unscoped request). Bound to the root principal here.
+    write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
     resolved: (Arc<DeployedVerb>, String, String),
     entry: Option<&crate::http_verb::frame::HttpEntry>,
@@ -7131,8 +7226,9 @@ fn run_tree(
         under_http: false,
         owner_chain: false,
     };
+    let write_scope = write_scope.map(|s| Arc::new(crate::write_scope::TreeWriteScope::new(s, principal)));
     let result = invoke_core_resolved(
-        ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
+        ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, &write_scope, root, resolved, entry,
     )
     .map_err(rewrite_not_deployed);
     let result = gate_guest_codes(result, &delegation_refusal);
@@ -7657,6 +7753,7 @@ mod llm_call_site_tests {
             owner: "alice".to_string(),
             owner_chain: true,
             actor: None,
+            write_scope: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
@@ -7758,6 +7855,52 @@ mod llm_call_site_tests {
             .expect("an admitted frame must complete");
         assert_eq!(listener.connections(), 1, "the admitted call must reach the stub");
         assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// ADR-0187: a frame the write scope binds goes only through a connector the scoping caller owns, and a frame
+    /// it does not bind is unaffected. The connector here is alice's: a bound bob frame (scope rooted at bob) is refused
+    /// before any send even though bob may read the connector, alice's own frame is admitted under a scope rooted at
+    /// alice, and alice's frame under a scope rooted at bob is not bound.
+    #[test]
+    fn a_bound_frame_calls_only_a_connector_its_scoping_caller_owns() {
+        let scope_of = |root: &Principal| {
+            let s = crate::write_scope::WriteScope::parse_value("\"ws/9\"").expect("a valid scope");
+            Arc::new(crate::write_scope::TreeWriteScope::new(Arc::new(s), root))
+        };
+        let bob = Principal { subject: Some("bob".into()), ..Default::default() };
+        // Alice's frame, scope rooted at alice, alice's connector: admitted.
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.write_scope = Some(scope_of(&alice()));
+        state.complete_inner(false, one_message_req()).expect("the caller's own connector is admitted");
+        assert_eq!(listener.connections(), 1);
+        // Alice's frame under a scope rooted at bob does not bind it: unchanged.
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.write_scope = Some(scope_of(&bob));
+        state.complete_inner(false, one_message_req()).expect("an unbound frame is not gated");
+        assert_eq!(listener.connections(), 1);
+        // Bob's frame under a scope rooted at bob, over a connector bob can read but alice owns: refused, nothing sent.
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        for path in [CONN, SECRET, "ws/1/budgets/default/state"] {
+            let mut open = exec.ctx().store.get_attrs(path).expect("read the object");
+            open.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#.to_string()));
+            exec.ctx().store.put_attrs(path, &open).expect("open the object to readers");
+        }
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.principal = bob.clone();
+        state.invoker = bob.clone();
+        state.write_scope = Some(scope_of(&bob));
+        let err = state.complete_inner(false, one_message_req()).expect_err("a bound frame may not use a connector its scoping caller does not own");
+        assert_eq!(err.code, "forbidden");
+        assert_eq!(listener.connections(), 0, "the refused call reached no provider");
+        // Control: the same bob frame with no scope reaches the stub, so the refusal above was the scope's.
+        state.write_scope = None;
+        state.complete_inner(false, one_message_req()).expect("an unscoped bob frame may use a connector he can read");
+        assert_eq!(listener.connections(), 1);
     }
 
     /// A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label
@@ -7869,6 +8012,7 @@ mod script_blob_read_tests {
             owner: who.to_string(),
             owner_chain: true,
             actor: None,
+            write_scope: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,
@@ -8231,6 +8375,12 @@ pub(crate) mod store_read_fault_tests;
 
 #[cfg(test)]
 mod set_at_if_non_reader_tests;
+
+#[cfg(test)]
+mod write_scope_tests;
+
+#[cfg(test)]
+mod write_scope_site_tests;
 
 #[cfg(test)]
 mod component_charge_tests;

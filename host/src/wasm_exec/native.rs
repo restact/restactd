@@ -62,6 +62,18 @@ impl NativeCtx {
         Ok(())
     }
 
+    /// The write scope this frame's call tree runs under (ADR-0187).
+    #[cfg(test)]
+    pub(crate) fn tree_write_scope(&self) -> Option<&Arc<crate::write_scope::TreeWriteScope>> {
+        self.inner.write_scope.as_ref()
+    }
+
+    /// The real subject this frame runs as.
+    #[cfg(test)]
+    pub(crate) fn frame_subject(&self) -> Option<String> {
+        self.inner.principal.subject.clone()
+    }
+
     /// The per-invocation object-data buffer (merged into the store on success).
     pub(super) fn committed_data(&self) -> Option<&ObjData> {
         self.inner.data.as_ref()
@@ -302,7 +314,8 @@ impl NativeCtx {
     /// an uploaded `timeline:list` composes). Returns each readable object + an opaque,
     /// SEALED continuation token when more remain (ADR-0071 amendment); pass it back as
     /// `cursor` unchanged. A cursor this host did not issue for this exact query and caller
-    /// is `InvocationError { code: "invalid-input" }`.
+    /// is `InvocationError { code: "invalid-input" }`. A non-empty `prefix` must end in `/`, as the
+    /// object-listing prefix; any other prefix returns an empty page with no cursor and reads nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn query(
         &self,

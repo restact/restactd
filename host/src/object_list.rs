@@ -47,6 +47,22 @@ impl EqFilter {
     }
 }
 
+/// Why `prefix` is outside the listing grammar, or `None` when it is empty or ends in '/' and could
+/// begin some addressable object path. The text never carries the value (attacker-controlled).
+/// `GET /v1` refuses with it and a verb's `query` answers an empty page, so the two planes agree.
+pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    if !prefix.ends_with('/') {
+        return Some("prefix must be empty or end in '/'");
+    }
+    if prefix.contains('\0') || !crate::wasm_exec::has_addressable_shape(prefix.strip_suffix('/').unwrap_or(prefix)) {
+        return Some("prefix cannot begin any object path (a leading '/', an empty segment, a '.' or '..' segment, a segment starting with '@', or U+0000)");
+    }
+    None
+}
+
 /// `GET /v1` — list the objects that have stored data and are readable by
 /// `principal`, paginated (AIP-158). Response:
 /// `{ "objects": [ { "path": <str>, "properties": <n>, "values"?: {…} }, … ], "nextPageToken"?: <str> }`,
@@ -92,29 +108,11 @@ pub(crate) fn list_objects_op(
         },
         None => None,
     };
-    // The optional path prefix (ADR-0028 amendment, restact#456): empty, or a string ending
-    // in '/' that could begin some addressable object path. The refusal text never carries
+    // The optional path prefix (ADR-0028 amendment, restact#456). The refusal text never carries
     // the value (attacker-controlled).
     let prefix = prefix.unwrap_or("");
-    if !prefix.is_empty() {
-        if !prefix.ends_with('/') {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "prefix must be empty or end in '/'".into(),
-                "",
-            );
-        }
-        if prefix.contains('\0')
-            || !crate::wasm_exec::has_addressable_shape(prefix.strip_suffix('/').unwrap_or(prefix))
-        {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "prefix cannot begin any object path (a leading '/', an empty segment, a '.' or '..' segment, a segment starting with '@', or U+0000)".into(),
-                "",
-            );
-        }
+    if let Some(why) = prefix_refusal(prefix) {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", why.into(), "");
     }
     // The projection mask: a comma-separated set of property names (AIP-161).
     let mask: Option<Vec<String>> = read_mask.map(|m| {
