@@ -24,7 +24,7 @@ fn base_id() -> QueryIdentity<'static> {
         descending: false,
         predicate: Some(("k", "v")),
         subject: Some("alice"),
-        placed: false,
+        placed: None,
     }
 }
 

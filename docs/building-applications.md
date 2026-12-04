@@ -275,7 +275,10 @@ queryable. The same primitive backs `GET /v1` object listing
 > work (a low-privilege query over a large store would otherwise scan everything), `query()` caps the
 > candidates it examines per call; if it hits the cap it returns a short page plus a continuation
 > cursor. So a `next` of `Some(cursor)` means "call again from here," even when fewer than `limit`
-> rows came back; only `next == None` means the collection is exhausted.
+> rows came back; only `next == None` means the collection is exhausted. The exception is an
+> ordering by a property whose read access depends on the object (an `owner` or `prop:` ACL): placing
+> the first row needs every row, so past 10,000 rows under the prefix the call fails `501`
+> `unsupported-feature` instead. Narrow the prefix, for example `tasks/<owner>/`.
 
 ### Binary / media values
 

@@ -55,9 +55,10 @@ pub(crate) struct QueryIdentity<'a> {
     pub predicate: Option<(&'a str, &'a str)>,
     /// `Principal.subject`; anonymous is `None`.
     pub subject: Option<&'a str>,
-    /// The ordering places each row by what this caller may read on it (a row-dependent column), so the
-    /// token's position is an effective key, not a stored value, and no static-order token fits it.
-    pub placed: bool,
+    /// Set when the ordering places each row by what this caller may read on it (a row-dependent column):
+    /// the token's position is an effective key, so no static-order token fits it, and it is bound to
+    /// [`caller_digest`], since two credentials of one subject can read different rows.
+    pub placed: Option<[u8; 32]>,
 }
 
 /// Why a token operation failed. One fixed message per variant, nothing about which check failed.
@@ -73,7 +74,8 @@ pub enum PageTokenError {
     /// be told apart from an empty one.
     StoreUnavailable,
     /// The query would examine more objects than one call may: an ordering that needs every row before
-    /// it can place the first. Not retryable; a narrower prefix or predicate, or path order, avoids it.
+    /// it can place the first. The bound counts rows before the predicate, so only a narrower prefix, or path
+    /// order, avoids it.
     ScanBound,
     /// The invocation's wall-clock limit passed while the query ran. Only a verb-tier call carries a
     /// deadline; the host maps this to `timeout`.
@@ -87,7 +89,7 @@ impl std::fmt::Display for PageTokenError {
             PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
             PageTokenError::StoreUnavailable => f.write_str("the object store could not be read"),
             PageTokenError::ScanBound => {
-                f.write_str("the query examines more objects than one call may; narrow the prefix or the filter, or order by path")
+                f.write_str("the query examines more objects than one call may; narrow the prefix, or order by path")
             }
             PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
         }
@@ -144,10 +146,36 @@ fn aad(version: u8, plane: TokenPlane, id: &QueryIdentity<'_>) -> Vec<u8> {
             lp(&mut a, s.as_bytes());
         }
     }
-    if id.placed {
+    if let Some(d) = &id.placed {
         a.push(0x01);
+        a.extend_from_slice(d);
     }
     a
+}
+
+/// A digest of everything a read ACL can match on besides the subject: roles, scopes, groups and claims.
+pub(crate) fn caller_digest(p: &crate::auth::Principal) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut put = |tag: u8, s: &str| {
+        ctx.update(&[tag]);
+        ctx.update(&(s.len() as u32).to_be_bytes());
+        ctx.update(s.as_bytes());
+    };
+    for (tag, list) in [(1u8, &p.roles), (2, &p.scopes), (3, &p.groups)] {
+        let mut v: Vec<&String> = list.iter().collect();
+        v.sort_unstable();
+        for s in v {
+            put(tag, s);
+        }
+        put(0xff, "");
+    }
+    for (k, v) in &p.claims {
+        put(4, k);
+        put(5, v);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
 }
 
 fn padded_len(n: usize) -> usize {

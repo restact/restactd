@@ -704,15 +704,25 @@ impl Registry {
         None
     }
 
-    /// Every registered declaration of data property `name`, at ANY object path.
-    /// Backs the query ordering gate (restact#261): whether the caller can read the
-    /// column on EVERY row is decided from these, without a per-path probe.
-    pub fn declarations_named(&self, name: &str) -> Vec<PropertyDef> {
+    /// The declarations of `name` whose pattern can cover some row under the string prefix `prefix`: the
+    /// pattern is an ancestor of, equal to, or below the prefix's path, wildcards matching any segment. A
+    /// declaration elsewhere covers none of those rows, so it must not decide how this query orders them.
+    pub fn declarations_named_under(&self, name: &str, prefix: &str) -> Vec<PropertyDef> {
         if crate::wasm_exec::props::is_reserved_property(name) {
             return Vec::new();
         }
+        let segs = split_segments(prefix);
+        let partial = !prefix.is_empty() && !prefix.ends_with('/');
+        let covers = |pattern: &[Seg]| {
+            pattern.iter().zip(&segs).enumerate().all(|(i, (p, s))| match p {
+                Seg::Wild => true,
+                Seg::Lit(l) if partial && i + 1 == segs.len() => l.starts_with(*s),
+                Seg::Lit(l) => l == s,
+            })
+        };
         let r = self.inner.read_safe();
         r.iter()
+            .filter(|e| covers(&e.path))
             .flat_map(|e| e.dv.data_properties.iter())
             .filter(|p| p.name == name)
             .cloned()

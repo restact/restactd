@@ -7342,6 +7342,14 @@ mod page_token_trap_tests {
     }
 
     #[test]
+    fn a_scan_bound_classifies_as_unsupported_feature() {
+        match classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::ScanBound)) {
+            InvokeError::Refused { code, .. } => assert_eq!(code, "unsupported-feature"),
+            other => panic!("expected Refused {{ unsupported-feature }}, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_seal_failure_is_a_host_fault_not_a_refusal() {
         let got = classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::SealFailed));
         assert!(

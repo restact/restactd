@@ -244,8 +244,9 @@ u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
   running as the same owner.
-- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, scopes,
-  roles, groups, and time. There is no expiry. A token grants nothing: it positions a scan whose
+- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, and time.
+  Scopes, roles, groups and claims are bound only on a placed ordering, by a digest of them beside
+  the subject, because two credentials of one subject can read different rows there. There is no expiry. A token grants nothing: it positions a scan whose
   rows are each re-checked against the presenting caller's current authority. The draft permits
   expiry without requiring it, and a resumable job may keep a cursor in object data between runs.
 
