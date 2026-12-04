@@ -1974,6 +1974,60 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Ok(())
         });
     }
+    // A row-dependent read ACL: a declaration that covers some rows and not others hides the property on
+    // the covered row only, so that row sorts as absent (order-value text("")) among rows that order on their
+    // stored value. Path order would put it elsewhere, so a server that drops the sort fails it. A host
+    // on PostgreSQL still reports path order for such a column, so this check fails there until it places rows.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-ORDER-02", "verb-object-query") {
+        r.run("OPT/OBJQUERY-ORDER-02", Optional("verb-object-query"), |c| {
+            let hj = [("content-type", "application/json")];
+            dp_deploy(c, "confqordm/a/%7Bid%7D:decl", br#"function invoke(i){ return "x"; }"#)?;
+            props_exposed(c, "confqordm/a/%7Bid%7D:decl")?;
+            dp_props(
+                c,
+                "confqordm/a/%7Bid%7D:decl",
+                r#"[{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}}]"#,
+            )?;
+            for (path, secret) in [("a/1", "hidden-zz"), ("b/1", "mm"), ("b/2", "aa")] {
+                let body = format!(r#"{{"secret":"{secret}","body":"x"}}"#);
+                stored(&c.send("PUT", &format!("/v1/confqordm/{path}"), &hj, Some(body.as_bytes()))?)?;
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confqordmtool:q&kind=function&exec=public&lang=text/javascript&wall_ms=30000",
+                    &[("content-type", "text/javascript")],
+                    Some(br#"function invoke(i){ return JSON.stringify(obj.query(JSON.parse(i))); }"#),
+                )?,
+                201,
+            )?;
+            for (descending, want) in [
+                (false, [("confqordm/a/1", ""), ("confqordm/b/2", "aa"), ("confqordm/b/1", "mm")]),
+                (true, [("confqordm/b/1", "mm"), ("confqordm/b/2", "aa"), ("confqordm/a/1", "")]),
+            ] {
+                let input = serde_json::json!({"prefix": "confqordm/", "orderBy": "secret", "descending": descending, "limit": 50}).to_string();
+                let got = c.send("GET", &qin("/v1/confqordmtool:q", &input), &[], None)?;
+                status(&got, 200)?;
+                if got.body.contains("hidden-") {
+                    return Err(format!("an unreadable value reached the page: {}", truncate(&got.body)));
+                }
+                let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))?;
+                let rows: Vec<(String, String)> = v["objects"]
+                    .as_array()
+                    .ok_or("`objects` must be an array")?
+                    .iter()
+                    .map(|o| (o["path"].as_str().unwrap_or_default().to_string(), o["orderValue"].as_str().unwrap_or("?").to_string()))
+                    .collect();
+                let want: Vec<(String, String)> = want.iter().map(|(p, v)| (p.to_string(), v.to_string())).collect();
+                if rows != want {
+                    return Err(format!(
+                        "a row whose order-by property the caller may not read orders as absent with order-value text(\"\") among rows that order on their value (descending={descending}): wanted {want:?}, got {rows:?}"
+                    ));
+                }
+            }
+            Ok(())
+        });
+    }
     // Listing by prefix (ADR-0028 amendment, restact#456): `prefix=P` (empty or ending in
     // '/') lists only objects whose path begins with P. A prefix that does not end in '/'
     // or that no object path can begin with is `400 invalid-input`. A page token is bound

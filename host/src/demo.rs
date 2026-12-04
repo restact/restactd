@@ -171,6 +171,7 @@ pub(crate) fn configure_host() -> HostBuilder {
                 .map_err(|e| match e {
                     // No deadline is passed here, so DeadlinePassed cannot occur; it reads as unavailable.
                     crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => RouteError::new(503, e.to_string()),
+                    crate::PageTokenError::ScanBound => RouteError::new(501, e.to_string()),
                     _ => RouteError::new(500, e.to_string()),
                 })?;
             let body = serde_json::json!({

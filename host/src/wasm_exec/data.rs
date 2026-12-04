@@ -1365,19 +1365,37 @@ impl ExecCtx {
         // is ordered as ABSENT unless EVERY declaration of it is instance-scoped and has a
         // read ACL that STATICALLY admits this caller (`shared` state is never part of an
         // instance representation; a hidden, or row-dependent `owner`/`prop:` ACL needs the
-        // row). Absent means the scan falls back to path order, and `orderValue` is the path, never the value.
-        // Where no declaration lets this caller read the column, `orderValue` is `text("")` on the rows
-        // the filter hid it from; every other row keeps the path.
+        // row). Otherwise each row is placed by what this caller may read on it (`query_objects_placed`),
+        // on the stores that read the whole prefix per ordered call; PostgreSQL still falls back to path
+        // order, and `orderValue` is the path, or `text("")` on the rows the filter hid the column from.
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
         // One registry read feeds both decisions, so a redeploy cannot split them.
-        let decls = order_by.map(|col| self.registry.declarations_named(col)).unwrap_or_default();
+        // Only declarations that can cover a row under the prefix decide the ordering: another subtree's
+        // declaration must not move this query onto the scan that examines the whole prefix.
+        let decls = order_by.map(|col| self.registry.declarations_named_under(col, prefix)).unwrap_or_default();
         // ADR-0087 D4: while a mount is configured, `value` never orders a page (a slot's
         // pre-mount value would rank its row).
         let mount_value = order_by == Some("value") && self.secrets_mount_pattern.is_some();
         // A row is judged by the declaration that covers its own path, so a denying declaration elsewhere
         // hides nothing from an uncovered row: `text("")` is reported per row, where the filter hid the column.
+        if let Some(col) = order_by {
+            let admitted = !mount_value && decls.iter().all(|d| d.statically_admits_member_read(principal));
+            if !admitted && self.store.ordered_query_scans_prefix() {
+                let identity = QueryIdentity {
+                    prefix,
+                    order_by: Some(col),
+                    descending,
+                    predicate,
+                    subject: principal.subject.as_deref(),
+                    placed: Some(crate::page_token::caller_digest(principal)),
+                };
+                return self.query_objects_placed(
+                    plane, &identity, col, limit, token, principal, max_scan, max_ancestor_reads, deadline, reads_at_start,
+                );
+            }
+        }
         let hidden_col = order_by.filter(|_| {
             !mount_value && !decls.is_empty() && decls.iter().all(|d| d.statically_denies_member_read(principal))
         });
@@ -1391,6 +1409,7 @@ impl ExecCtx {
             descending,
             predicate,
             subject: principal.subject.as_deref(),
+            placed: None,
         };
         let cursor = match token {
             Some(t) => Some(self.page_token_key.open(plane, &identity, t)?),
@@ -1582,6 +1601,160 @@ impl ExecCtx {
         } else {
             Ok((out, None))
         }
+    }
+
+    /// A query ordered by `col` where this caller's read of `col` depends on the row (an owner or `prop:`
+    /// ACL, declarations that differ, a mount slot). A row the caller may read orders on its stored value;
+    /// any other orders as absent, with order-value `text("")`, so a hidden row's place is its path's alone.
+    /// Descending reverses the whole order, the path tie-break included.
+    ///
+    /// The first row of the order can be any row, so the prefix is examined in path order and only the
+    /// page's window is kept. Past the scan or ancestor-read bound there is no honest short page (a
+    /// cursor into an order not yet seen), so the call fails `ScanBound` instead of ending a page early.
+    /// The token carries the effective key only, never a stored value the caller may not read.
+    #[allow(clippy::too_many_arguments)]
+    fn query_objects_placed(
+        &self,
+        plane: TokenPlane,
+        identity: &QueryIdentity<'_>,
+        col: &str,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        max_scan: usize,
+        max_ancestor_reads: usize,
+        deadline: Option<std::time::Instant>,
+        reads_at_start: usize,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        type Key = (u8, String, String);
+        let after: Option<Key> = match token {
+            Some(t) => {
+                let c = self.page_token_key.open(plane, identity, t)?;
+                Some((c.rank, c.order_value, c.path))
+            }
+            None => None,
+        };
+        let descending = identity.descending;
+        let cmp = |a: &Key, b: &Key| {
+            let o = crate::store::cmp_keys(a, b);
+            if descending {
+                o.reverse()
+            } else {
+                o
+            }
+        };
+        let want = if limit == 0 { usize::MAX } else { limit + 1 };
+        let pred = identity.predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
+        let mut window: Vec<(Key, crate::store::QueryObject)> = Vec::new();
+        let mut cur: Option<crate::store::Cursor> = None;
+        let mut scanned = 0usize;
+        loop {
+            wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+            let q = crate::store::Query {
+                prefix: identity.prefix.to_string(),
+                order_by: None,
+                descending: false,
+                predicate: None,
+                limit: 256,
+                cursor: cur.clone(),
+                deadline,
+            };
+            let (rows, next) = {
+                let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
+                let _entered = span.enter();
+                let op_start = std::time::Instant::now();
+                let result = self.store.query(&q);
+                crate::telemetry::facade::record_store_op_duration(
+                    self.store.backend_tag(),
+                    "list",
+                    result.is_ok(),
+                    op_start.elapsed().as_secs_f64(),
+                );
+                match result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                        tracing::error!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "{} store_error plane=placed err={e}",
+                            crate::telemetry::facade::LOG_QUERY,
+                        );
+                        return Err(PageTokenError::StoreUnavailable);
+                    }
+                }
+            };
+            ancestor_memo_clear();
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                if scanned >= max_scan
+                    || (scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
+                {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "{} scan_bound_hit plane={} scanned={scanned}",
+                        crate::telemetry::facade::LOG_QUERY,
+                        match plane {
+                            TokenPlane::Listing => "listing",
+                            TokenPlane::Query => "query",
+                        }
+                    );
+                    return Err(PageTokenError::ScanBound);
+                }
+                scanned += 1;
+                if !is_addressable_object_path(&row.path) {
+                    continue;
+                }
+                let Ok(Some((readable, holders))) = self.read_object_from_attrs_held(&row.path, &row.attrs, principal)
+                else {
+                    continue;
+                };
+                if readable.is_empty() && row.attrs.str_of("$owner") != Some(principal.label()) {
+                    continue;
+                }
+                if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
+                    continue;
+                }
+                observe_read(&row.path);
+                holders.iter().for_each(|h| observe_read(h));
+                // The stored value, not an inherited or shown one; a row whose column the caller may not
+                // read is absent.
+                let (order_rank, order_value) = if readable.contains_key(col) {
+                    crate::store::order_key(row.attrs.get(col))
+                } else {
+                    (1, String::new())
+                };
+                let key: Key = (order_rank, order_value.clone(), row.path.clone());
+                if after.as_ref().is_some_and(|a| cmp(&key, a) != std::cmp::Ordering::Greater) {
+                    continue;
+                }
+                window.push((key, crate::store::QueryObject { path: row.path.clone(), readable, order_value, order_rank }));
+                if want != usize::MAX && window.len() >= want.saturating_mul(2) {
+                    window.sort_by(|a, b| cmp(&a.0, &b.0));
+                    window.truncate(want);
+                }
+            }
+            if next.is_none() {
+                break;
+            }
+            cur = next;
+        }
+        window.sort_by(|a, b| cmp(&a.0, &b.0));
+        let mut out: Vec<crate::store::QueryObject> = window.into_iter().map(|(_, o)| o).collect();
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+            let next_cur = out
+                .last()
+                .map(|last| {
+                    let pos = crate::store::Cursor::with_rank(last.order_value.clone(), last.path.clone(), last.order_rank);
+                    self.page_token_key.seal(plane, identity, &pos)
+                })
+                .transpose()?;
+            return Ok((out, next_cur));
+        }
+        Ok((out, None))
     }
 
     /// Read a bare object's instance-scoped representation as a name→value map,
@@ -7972,6 +8145,7 @@ mod tests {
                         descending,
                         predicate: None,
                         subject: Some("bob"),
+                        placed: None,
                     };
                     let plane = if plane_is_query { TokenPlane::Query } else { TokenPlane::Listing };
                     let at = exec
@@ -8031,41 +8205,42 @@ mod tests {
         assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon, None).is_ok());
     }
 
-    /// restact#261 x #291: the token binds the EFFECTIVE ordering. Minted while `m` is
-    /// statically readable (order by `m`); presented after `m` gains an owner-only ACL,
-    /// so the effective order falls back to path: refused, not silently re-ordered.
+    /// The token binds the EFFECTIVE ordering. Minted while `m` is readable on every row (order by `m`);
+    /// presented after `m` gains an owner-only ACL, so bob's rows are placed by what he reads on them
+    /// and the ordering the token was issued for is gone: refused, not silently re-ordered. A token
+    /// minted under the new placement resumes it, and is refused once the ACL is dropped again.
     #[test]
     fn token_is_bound_to_the_effective_ordering() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        for (p, m) in [("ord/1", "c"), ("ord/2", "b"), ("ord/3", "a")] {
-            put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m)]);
+        for (p, owner, m) in [("ord/1", "alice", "c"), ("ord/2", "bob", "b"), ("ord/3", "alice", "a")] {
+            put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
         }
         let bob = bob();
-        let (_, tok) = exec
-            .ctx
-            .verb_query("ord/", Some("m"), false, None, 1, None, &bob, None)
-            .expect("first page");
+        let page = |token: Option<&str>| exec.ctx.verb_query("ord/", Some("m"), false, None, 1, token, &bob, None);
+        let (_, tok) = page(None).expect("first page");
         let tok = tok.expect("a token");
-        assert!(
-            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None).is_ok(),
-            "control: the token resumes while `m` is statically readable"
-        );
+        assert!(page(Some(&tok)).is_ok(), "control: the token resumes while `m` is readable on every row");
 
         exec.ctx.registry.insert(
             "ord",
             "decl",
-            verb_owned_by(
-                "alice",
-                acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner),
-            ),
+            verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
         );
         assert!(
-            matches!(
-                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None),
-                Err(crate::PageTokenError::Refused)
-            ),
-            "after `m` became owner-only the effective order is path: the m-order token is stale"
+            matches!(page(Some(&tok)), Err(crate::PageTokenError::Refused)),
+            "after `m` became owner-only the effective ordering changed: the earlier token is stale"
+        );
+        let (rows, tok) = page(None).expect("first page under the new placement");
+        assert_eq!(rows[0].path, "ord/1", "bob reads m on ord/2 only: ord/1 and ord/3 sort as absent, path order first");
+        let tok = tok.expect("a token under the new placement");
+        let (rows, _) = page(Some(&tok)).expect("a token minted under the new placement resumes it");
+        assert_eq!(rows[0].path, "ord/3");
+
+        exec.ctx.registry.remove_exact("ord", "decl");
+        assert!(
+            matches!(page(Some(&tok)), Err(crate::PageTokenError::Refused)),
+            "dropping the ACL changes the effective ordering again: the placed token is stale"
         );
     }
 
@@ -8242,42 +8417,27 @@ mod tests {
         }
     }
 
-    /// A denying declaration of the column on a path the rows do not sit under hides nothing from them:
-    /// the rows are readable, so none reports text(""); the page stays in path order and reports each path.
+    /// A denying declaration that covers other paths hides nothing from an uncovered row: that row is
+    /// readable, so it orders on its stored value and reports it, whatever a declaration elsewhere says.
     #[test]
-    fn a_denying_declaration_elsewhere_leaves_uncovered_readable_rows_untouched() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let stores: Vec<(&str, Arc<dyn VerbStore>)> = vec![
-            ("mem", Arc::new(MemStore::new())),
-            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
-        ];
-        for (backend, store) in stores {
+    fn a_denying_declaration_elsewhere_leaves_uncovered_rows_ordered_by_their_value() {
+        on_mem_and_fs(|backend, store| {
             let exec = order_rows_on(store);
             exec.ctx.registry.insert(
                 "secretz",
                 "decl",
                 verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Sub("alice".into()), Subject::Owner)),
             );
-            let bob = bob();
-            for plane_is_query in [false, true] {
-                for descending in [false, true] {
-                    let what = format!("{backend} query={plane_is_query} desc={descending}");
-                    let (rows, _) = if plane_is_query {
-                        exec.ctx.verb_query("ord/", Some("m"), descending, None, 10, None, &bob, None)
-                    } else {
-                        exec.query_objects("ord/", Some("m"), descending, None, 10, None, &bob)
-                    }
-                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-                    let want: Vec<&str> =
-                        if descending { vec!["ord/3", "ord/2", "ord/1"] } else { vec!["ord/1", "ord/2", "ord/3"] };
-                    let got: Vec<(&str, &str)> =
-                        rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
-                    let expect: Vec<(&str, &str)> = want.iter().map(|p| (*p, *p)).collect();
-                    assert_eq!(got, expect, "{what}: readable rows keep the path order-value");
-                    assert!(rows.iter().all(|r| r.readable.contains_key("m")), "{what}: precondition, m is readable here");
-                }
-            }
-        }
+            assert_placement(
+                &exec,
+                backend,
+                "m",
+                "ord/",
+                &bob(),
+                &[("ord/2", STALE_SECRET), ("ord/1", "b"), ("ord/3", "z")],
+                &[],
+            );
+        });
     }
 
     /// Guard: a mixed page. A readable column still ranks on its stored value, and a row that
@@ -8316,6 +8476,461 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Both stores, so a placement rule cannot hold on one and drift on the other.
+    fn on_mem_and_fs(mut f: impl FnMut(&str, Arc<dyn VerbStore>)) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        f("mem", Arc::new(MemStore::new()));
+        f("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore")));
+    }
+
+    type Placed = Vec<(String, String)>;
+
+    /// One page ordered by `col` as `(path, order_value)` rows, and the continuation token.
+    #[allow(clippy::too_many_arguments)]
+    fn placed_page(
+        exec: &WasmtimeExecutor,
+        plane_is_query: bool,
+        col: &str,
+        prefix: &str,
+        descending: bool,
+        who: &Principal,
+        limit: u32,
+        token: Option<&str>,
+    ) -> (Placed, Option<String>) {
+        let (rows, next) = if plane_is_query {
+            exec.ctx.verb_query(prefix, Some(col), descending, None, limit, token, who, None)
+        } else {
+            exec.query_objects(prefix, Some(col), descending, None, limit as usize, token, who)
+        }
+        .unwrap_or_else(|e| panic!("page: {e:?}"));
+        (rows.iter().map(|r| (r.path.clone(), r.order_value.clone())).collect(), next)
+    }
+
+    /// The rows `who` gets ordering `prefix` by `col` are `asc` ascending and its reverse descending, on
+    /// both planes, as one page and as a keyset walk of one row per page. No token on the walk carries
+    /// a value in `hidden` (the stored values `who` may not read), in its text or its decoded bytes.
+    fn assert_placement(
+        exec: &WasmtimeExecutor,
+        backend: &str,
+        col: &str,
+        prefix: &str,
+        who: &Principal,
+        asc: &[(&str, &str)],
+        hidden: &[&str],
+    ) {
+        for plane_is_query in [false, true] {
+            for descending in [false, true] {
+                let what = format!(
+                    "{backend} {} query={plane_is_query} desc={descending}",
+                    who.subject.as_deref().unwrap_or("anonymous")
+                );
+                let mut want: Placed = asc.iter().map(|(p, v)| (p.to_string(), v.to_string())).collect();
+                if descending {
+                    want.reverse();
+                }
+                let (got, _) = placed_page(exec, plane_is_query, col, prefix, descending, who, 50, None);
+                assert_eq!(got, want, "{what}: one page");
+
+                let mut walked: Placed = Vec::new();
+                let mut token: Option<String> = None;
+                for _ in 0..=want.len() + 1 {
+                    let (page, next) =
+                        placed_page(exec, plane_is_query, col, prefix, descending, who, 1, token.as_deref());
+                    walked.extend(page);
+                    token = next;
+                    let Some(t) = token.as_deref() else { break };
+                    for h in hidden {
+                        assert!(!t.contains(h), "{what}: token text carries a hidden value {h}");
+                        assert!(!has_sub(&token_bytes(t), h), "{what}: token bytes carry a hidden value {h}");
+                    }
+                    // The seal hides the bytes, so open it: the position is the last row's effective key.
+                    let id = QueryIdentity {
+                        prefix,
+                        order_by: Some(col),
+                        descending,
+                        predicate: None,
+                        subject: who.subject.as_deref(),
+                        placed: Some(crate::page_token::caller_digest(who)),
+                    };
+                    let plane = if plane_is_query { TokenPlane::Query } else { TokenPlane::Listing };
+                    // A caller who may read every row (a static admit) gets a stored-value cursor, which
+                    // names nothing hidden; one with hidden rows must hold the placed binding.
+                    let key = exec.ctx.page_token_key();
+                    let at = match key.open(plane, &id, t) {
+                        Ok(at) => at,
+                        Err(e) if hidden.is_empty() => key
+                            .open(plane, &QueryIdentity { placed: None, ..id }, t)
+                            .unwrap_or_else(|e2| panic!("{what}: the token opens under neither binding: {e:?} {e2:?}")),
+                        Err(e) => panic!("{what}: the token opens under its own binding: {e:?}"),
+                    };
+                    let (last_path, last_ov) = walked.last().cloned().expect("a page precedes its token");
+                    assert_eq!((at.path.as_str(), at.order_value.as_str()), (last_path.as_str(), last_ov.as_str()), "{what}: the position is the last row's effective key");
+                    for h in hidden {
+                        assert!(!at.order_value.contains(h) && !at.path.contains(h), "{what}: the opened position carries a hidden value {h}");
+                    }
+                }
+                assert!(token.is_none(), "{what}: the walk ends");
+                assert_eq!(walked, want, "{what}: a walk of one row per page");
+            }
+        }
+    }
+
+    const A_C: &str = "m-c-alice-row-7d41";
+    const A_A: &str = "m-a-alice-row-9e02";
+    const B_B: &str = "m-b-bob-row-2c5f";
+    const B_D: &str = "m-d-bob-row-8a13";
+
+    /// An owner-only column: the owner reads and orders on the value, everyone else sees the row's column
+    /// as absent (order-value text("")), and a caller who owns nothing sees them all so.
+    #[test]
+    fn owner_only_column_places_each_row_by_what_the_caller_reads() {
+        on_mem_and_fs(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner, m) in [("own/1", "alice", A_C), ("own/2", "bob", B_B), ("own/3", "alice", A_A), ("own/4", "bob", B_D)] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "own",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let carol = Principal { subject: Some("carol".into()), ..Default::default() };
+            // Path order would be 1,2,3,4: every expectation differs from it.
+            assert_placement(
+                &exec, backend, "m", "own/", &bob(),
+                &[("own/1", ""), ("own/3", ""), ("own/2", B_B), ("own/4", B_D)],
+                &[A_C, A_A],
+            );
+            assert_placement(
+                &exec, backend, "m", "own/", &alice(),
+                &[("own/2", ""), ("own/4", ""), ("own/3", A_A), ("own/1", A_C)],
+                &[B_B, B_D],
+            );
+            assert_placement(
+                &exec, backend, "m", "own/", &carol,
+                &[("own/1", ""), ("own/2", ""), ("own/3", ""), ("own/4", "")],
+                &[A_C, A_A, B_B, B_D],
+            );
+        });
+    }
+
+    /// A `prop:` column: the subject each row names reads it; the rest of the rows are absent to that caller.
+    #[test]
+    fn prop_matcher_column_places_each_row_by_what_the_caller_reads() {
+        on_mem_and_fs(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, reader, m) in [("pr/1", Some("bob"), A_C), ("pr/2", Some("alice"), A_A), ("pr/3", Some("bob"), B_B), ("pr/4", None, B_D)] {
+                let mut body = vec![("m", m), ("body", "x")];
+                if let Some(r) = reader {
+                    body.push(("reader", r));
+                }
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &body);
+            }
+            exec.ctx.registry.insert(
+                "pr",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Prop("reader".into()), Subject::Owner)),
+            );
+            assert_placement(
+                &exec, backend, "m", "pr/", &bob(),
+                &[("pr/2", ""), ("pr/4", ""), ("pr/3", B_B), ("pr/1", A_C)],
+                &[A_A, B_D],
+            );
+            assert_placement(
+                &exec, backend, "m", "pr/", &alice(),
+                &[("pr/1", ""), ("pr/3", ""), ("pr/4", ""), ("pr/2", A_A)],
+                &[A_C, B_B, B_D],
+            );
+        });
+    }
+
+    /// A declaration that denies the caller covers some rows and none covers the others: the covered row
+    /// sorts as absent, the uncovered rows on their stored value, in one order.
+    #[test]
+    fn a_covered_denying_row_sorts_among_uncovered_readable_rows() {
+        on_mem_and_fs(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            const Z: &str = "m-z-covered-row-3f9a";
+            for (p, m) in [("mixd/a/1", Z), ("mixd/b/1", "m-m-uncovered"), ("mixd/b/2", "m-a-uncovered")] {
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "mixd/a",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Sub("alice".into()), Subject::Owner)),
+            );
+            assert_placement(
+                &exec, backend, "m", "mixd/", &bob(),
+                &[("mixd/a/1", ""), ("mixd/b/2", "m-a-uncovered"), ("mixd/b/1", "m-m-uncovered")],
+                &[Z],
+            );
+            assert_placement(
+                &exec, backend, "m", "mixd/", &alice(),
+                &[("mixd/b/2", "m-a-uncovered"), ("mixd/b/1", "m-m-uncovered"), ("mixd/a/1", Z)],
+                &[],
+            );
+        });
+    }
+
+    /// With a secrets mount configured, `value` is hidden only on mount-slot paths: those rows sort as
+    /// absent and every other row orders on its `value`.
+    #[test]
+    fn mount_value_column_places_slot_rows_as_absent_and_the_rest_by_value() {
+        const SLOT: &str = "v-z-slot-secret-3f9a";
+        on_mem_and_fs(|backend, store| {
+            let mut exec = WasmtimeExecutor::new(store).expect("executor");
+            exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+            for (p, v) in [("ws/w1/notes/n1", "v-m-open"), ("ws/w1/notes/n2", "v-a-open"), ("ws/w1/secrets/s1", SLOT)] {
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("value", v), ("body", "x")]);
+            }
+            for who in [alice(), bob()] {
+                assert_placement(
+                    &exec, backend, "value", "ws/w1/", &who,
+                    &[("ws/w1/secrets/s1", ""), ("ws/w1/notes/n2", "v-a-open"), ("ws/w1/notes/n1", "v-m-open")],
+                    &[SLOT],
+                );
+            }
+        });
+    }
+
+    /// Two hidden rows with different stored values are indistinguishable: both sort as "", in path order
+    /// whatever their values, ahead of every readable row. Were a hidden value used, `nd/1` ("zzz")
+    /// would trail `nd/2` and sort after the readable "0-..." row, which bisection could read off.
+    #[test]
+    fn hidden_rows_tie_at_empty_by_path_and_never_rank_on_the_hidden_value() {
+        const H1: &str = "zzz-hidden-1-5b7c";
+        const H2: &str = "aaa-hidden-2-1d9e";
+        on_mem_and_fs(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner, m) in [("nd/1", "bob", H1), ("nd/2", "bob", H2), ("nd/3", "alice", "m-readable-mid"), ("nd/4", "alice", "0-readable-low")] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "nd",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            assert_placement(
+                &exec, backend, "m", "nd/", &alice(),
+                &[("nd/1", ""), ("nd/2", ""), ("nd/4", "0-readable-low"), ("nd/3", "m-readable-mid")],
+                &[H1, H2],
+            );
+            for plane_is_query in [false, true] {
+                let (rows, _) = if plane_is_query {
+                    exec.ctx.verb_query("nd/", Some("m"), false, None, 10, None, &alice(), None)
+                } else {
+                    exec.query_objects("nd/", Some("m"), false, None, 10, None, &alice())
+                }
+                .expect("page");
+                for r in rows.iter().filter(|r| r.path == "nd/1" || r.path == "nd/2") {
+                    assert!(!r.readable.contains_key("m"), "{backend}: {} shows no m", r.path);
+                }
+            }
+        });
+    }
+
+    /// A capped scan in `m` order over a row the caller may not read resumes without the row's value
+    /// in any token, and the walk still returns the readable rows in order. Both planes, both directions,
+    /// a cap of one and of two rows examined per call.
+    #[test]
+    fn capped_walk_in_m_order_never_discloses_the_read_denied_row() {
+        for plane_is_query in [false, true] {
+            for descending in [false, true] {
+                for cap in [1usize, 2] {
+                    let what = format!("query={plane_is_query} desc={descending} cap={cap}");
+                    let exec = disclosure_fixture();
+                    let bob = bob();
+                    let run = |token: Option<&str>| -> Result<_, crate::PageTokenError> {
+                        if plane_is_query {
+                            exec.ctx.query_objects_capped(TokenPlane::Query, "q/", Some("m"), descending, None, 10, token, &bob, cap)
+                        } else {
+                            exec.query_objects_capped("q/", Some("m"), descending, None, 10, token, &bob, cap)
+                        }
+                    };
+                    let mut paths: Vec<String> = Vec::new();
+                    let mut token: Option<String> = None;
+                    for _ in 0..12 {
+                        let (rows, next) = run(token.as_deref()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                        paths.extend(rows.iter().map(|r| r.path.clone()));
+                        token = next;
+                        let Some(t) = token.as_deref() else { break };
+                        assert!(token_chars_ok(t), "{what}: base64url token");
+                        for needle in [DENIED_PATH, DENIED_ORDER] {
+                            assert!(!t.contains(needle), "{what}: token text contains {needle}");
+                            assert!(!has_sub(&token_bytes(t), needle), "{what}: token bytes contain {needle}");
+                        }
+                    }
+                    assert!(token.is_none(), "{what}: the capped walk ends");
+                    let want: Vec<&str> = if descending { vec!["q/3", "q/1"] } else { vec!["q/1", "q/3"] };
+                    assert_eq!(paths, want, "{what}: the readable rows, never the denied one");
+                }
+            }
+        }
+    }
+
+    /// Two credentials of one subject can read different rows, so a placed cursor is bound to the roles,
+    /// scopes, groups and claims too: one minted under a bare credential is refused under a scoped one.
+    #[test]
+    fn placed_token_is_bound_to_the_callers_roles_scopes_groups_and_claims() {
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+        for (p, owner, m) in [("bnd/1", "alice", "a"), ("bnd/2", "bob", "b"), ("bnd/3", "alice", "c")] {
+            put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+        }
+        exec.ctx.registry.insert(
+            "bnd",
+            "decl",
+            verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+        );
+        let plain = bob();
+        let variants = [
+            Principal { scopes: vec!["s".into()], ..bob() },
+            Principal { roles: vec!["r".into()], ..bob() },
+            Principal { groups: vec!["g".into()], ..bob() },
+            Principal { claims: [("k".to_string(), "v".to_string())].into(), ..bob() },
+        ];
+        let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("bnd/", Some("m"), false, None, 1, token, who, None);
+        let (_, tok) = page(&plain, None).expect("first page");
+        let tok = tok.expect("a token");
+        assert!(page(&plain, Some(&tok)).is_ok(), "control: the same credential resumes it");
+        for v in &variants {
+            assert!(matches!(page(v, Some(&tok)), Err(crate::PageTokenError::Refused)), "{v:?} must not resume a bare credential's cursor");
+        }
+    }
+
+    /// A refreshed token of the same user differs in exp, iat, nbf, jti, auth_time and nonce, none of which
+    /// a read ACL can usefully match, so it resumes the cursor; a changed role or a changed matchable claim
+    /// does not.
+    #[test]
+    fn a_placed_cursor_survives_a_token_refresh_but_not_a_change_in_what_the_caller_may_match() {
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+        for (p, owner, m) in [("rf/1", "alice", "a"), ("rf/2", "bob", "b"), ("rf/3", "alice", "c")] {
+            put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+        }
+        exec.ctx.registry.insert(
+            "rf",
+            "decl",
+            verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+        );
+        let minted = |role: &str, dept: &str, n: u64| Principal {
+            roles: vec![role.into()],
+            claims: crate::auth::scalar_claims_from_value(&serde_json::json!({
+                "sub": "bob", "dept": dept, "exp": 9_000_000_000u64 + n, "iat": 1_000 + n, "nbf": 1_000 + n,
+                "jti": format!("id-{n}"), "auth_time": 900 + n, "nonce": format!("n-{n}"),
+            })),
+            ..bob()
+        };
+        let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("rf/", Some("m"), false, None, 1, token, who, None);
+        let first = minted("editor", "eng", 1);
+        let (_, tok) = page(&first, None).expect("first page");
+        let tok = tok.expect("a token");
+        assert!(page(&minted("editor", "eng", 2), Some(&tok)).is_ok(), "a refreshed token resumes the cursor");
+        assert!(matches!(page(&minted("viewer", "eng", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a role change is refused");
+        assert!(matches!(page(&minted("editor", "ops", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a changed claim is refused");
+    }
+
+    /// A declaration whose pattern can cover rows under the prefix puts the query on the placed scan, which
+    /// examines every row and so fails past the bound where the static scan would end a short page.
+    #[test]
+    fn a_declaration_that_can_cover_rows_under_the_prefix_places_the_query() {
+        for (pattern, prefix) in [
+            ("mine/{id}", "mine/"),
+            ("mine/{id}/x", "mine/"),
+            ("mine", "mine/"),
+            ("{t}/{id}", "mine/"),
+            ("mine/{id}", ""),
+        ] {
+            on_mem_and_fs(|backend, store| {
+                let exec = WasmtimeExecutor::new(store).expect("executor");
+                for (p, m) in [("mine/1", "d"), ("mine/2", "c"), ("mine/3", "b"), ("mine/4", "a")] {
+                    put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+                }
+                exec.ctx.registry.insert(
+                    pattern,
+                    "decl",
+                    verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+                );
+                let got = exec.ctx.query_objects_capped(TokenPlane::Query, prefix, Some("m"), false, None, 10, None, &bob(), 2);
+                assert!(matches!(got, Err(crate::PageTokenError::ScanBound)), "{backend}: {pattern} under {prefix:?}: {got:?}");
+            });
+        }
+    }
+
+    /// A row the caller may not read at all never appears in a placed walk, and its stored value stays out
+    /// of every cursor; the other rows place by what the caller may read on each.
+    #[test]
+    fn placed_walk_skips_an_object_level_denied_row() {
+        const SECRET: &str = "m-z-denied-row-5b3e";
+        on_mem_and_fs(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            put_protected(&exec, "od/1", "alice", r#"{"read":["public"]}"#, &[("m", "a"), ("body", "x")]);
+            put_protected(&exec, "od/2", "alice", r#"{"read":["owner"]}"#, &[("m", SECRET), ("body", "x")]);
+            put_protected(&exec, "od/3", "bob", r#"{"read":["public"]}"#, &[("m", "b"), ("body", "x")]);
+            put_protected(&exec, "od/4", "alice", r#"{"read":["public"]}"#, &[("m", "c"), ("body", "x")]);
+            exec.ctx.registry.insert(
+                "od",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            assert_placement(&exec, backend, "m", "od/", &bob(), &[("od/1", ""), ("od/4", ""), ("od/3", "b")], &[SECRET]);
+            assert_placement(&exec, backend, "m", "od/", &alice(), &[("od/3", ""), ("od/1", "a"), ("od/4", "c"), ("od/2", SECRET)], &[]);
+        });
+    }
+
+    /// A row-dependent declaration of the column outside the queried prefix covers none of its rows, so it
+    /// leaves a readable column on the stored-value order: a scan bound smaller than the prefix ends a short
+    /// page with a cursor (the static scan), never `ScanBound` (the placed one). Another tenant's
+    /// declaration must not move this caller's query onto the scan that examines the whole prefix.
+    #[test]
+    fn a_row_dependent_declaration_outside_the_prefix_leaves_a_readable_column_on_static_order() {
+        on_mem_and_fs(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, m) in [("mine/1", "d"), ("mine/2", "c"), ("mine/3", "b"), ("mine/4", "a")] {
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "theirs/{id}",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let bob = bob();
+            for plane in [TokenPlane::Listing, TokenPlane::Query] {
+                let (rows, tok) = exec
+                    .ctx
+                    .query_objects_capped(plane, "mine/", Some("m"), false, None, 10, None, &bob, 2)
+                    .unwrap_or_else(|e| panic!("{backend}: {plane:?}: {e:?}"));
+                let got: Vec<(&str, &str)> = rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
+                assert_eq!(got, vec![("mine/4", "a"), ("mine/3", "b")], "{backend}: {plane:?}: value order, capped");
+                assert!(tok.is_some(), "{backend}: {plane:?}: a short page carries a cursor");
+            }
+        });
+    }
+
+    /// A placed ordering needs every row before it can name the first, so a scan bound smaller than the
+    /// prefix fails `ScanBound` on both planes, never a short page that looks like the end; a bound that
+    /// fits the prefix answers.
+    #[test]
+    fn placed_ordering_past_the_scan_bound_fails_instead_of_ending_early() {
+        on_mem_and_fs(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner) in [("cap/1", "alice"), ("cap/2", "bob"), ("cap/3", "alice"), ("cap/4", "bob")] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", "v"), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "cap",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let bob = bob();
+            for plane in [TokenPlane::Listing, TokenPlane::Query] {
+                let run = |cap: usize| exec.ctx.query_objects_capped(plane, "cap/", Some("m"), false, None, 10, None, &bob, cap);
+                assert!(matches!(run(3), Err(crate::PageTokenError::ScanBound)), "{backend}: {plane:?} cap below the prefix");
+                let (rows, tok) = run(4).unwrap_or_else(|e| panic!("{backend}: {plane:?} cap at the prefix: {e:?}"));
+                assert_eq!(rows.len(), 4, "{backend}: {plane:?}");
+                assert!(tok.is_none(), "{backend}: {plane:?}");
+            }
+        });
     }
 
     /// A reserved `$` ordering column is an empty page BEFORE the token is looked at
