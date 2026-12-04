@@ -69,6 +69,7 @@ use crate::http_util::problem_value;
 use crate::invoke::{invoke_action, invoke_op};
 use crate::object_list::list_objects_op;
 use crate::wasm_exec::VerbKind;
+use crate::write_scope::{Parsed, RequestWriteScope};
 
 /// `RESTACT_MCP=1` (any of `1`/`true`, case-insensitive — `env_bool`'s own
 /// grammar) enables the facet; unset/anything else keeps it off (ADR-0093 D1).
@@ -152,8 +153,10 @@ const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// (which would answer it with a 500).
 async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::header;
+    // ADR-0187: the write scope is read on a `tools/call` only, so any other message that carries it is refused.
+    let scoped = req.headers().contains_key(crate::write_scope::FIELD);
     if req.method() != axum::http::Method::POST {
-        return next.run(req).await;
+        return if scoped { refuse_scope_off_a_tool_call() } else { next.run(req).await };
     }
     let declared = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|l| l.parse::<usize>().ok());
     if declared.is_some_and(|l| l > MCP_MAX_BODY_BYTES) {
@@ -187,7 +190,22 @@ async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middlew
         resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
         return resp;
     }
+    if scoped && !is_single_tool_call(&bytes) {
+        return refuse_scope_off_a_tool_call();
+    }
     next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
+}
+
+/// `400 invalid-input` for `Restact-Write-Scope` on an `/mcp` message that is not one `tools/call`: an initialize, a
+/// notification, a list, a ping, a batch, a body that is no JSON-RPC message, or a `GET` or `DELETE`. No echo (ADR-0187).
+fn refuse_scope_off_a_tool_call() -> axum::response::Response {
+    crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", "only a tools/call takes Restact-Write-Scope".into(), "")
+}
+
+/// Is `body` one JSON-RPC `tools/call` request (a string or number `id`, not a notification or batch)? Which tool, and whether the value is well formed, is the tool's to judge.
+fn is_single_tool_call(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .is_ok_and(|v| v.get("method").and_then(Value::as_str) == Some("tools/call") && v.get("id").is_some_and(|id| id.is_string() || id.is_number()))
 }
 
 /// The facet's rmcp transport config. `StreamableHttpServerConfig` is `#[non_exhaustive]`
@@ -212,6 +230,8 @@ pub(crate) fn mcp_server_config(hosts: &crate::origin_guard::HostAllowlist) -> S
         // available — prefer it over an SSE stream for a one-shot MCP call
         // (still falls back to SSE automatically if that assumption is ever
         // violated; see the field's own doc comment upstream).
+        // The write-scope echo (ADR-0187) depends on it: the JSON head is built after the handler's first message, whereas
+        // SSE or a legacy session sends the head first and the echo is lost (invoke_verb_applies_a_scope_and_the_http_response_carries_it).
         .with_json_response(true)
         .with_max_request_body_bytes(MCP_MAX_BODY_BYTES);
     match hosts.rmcp_hosts() {
@@ -235,6 +255,11 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
         .get::<axum::http::request::Parts>()
         .map(|parts| parts.headers.clone())
         .unwrap_or_default()
+}
+
+/// The `400 invalid-input` tool error of a `Restact-Write-Scope` the call may not carry or that is malformed (ADR-0187).
+fn scope_refusal(detail: &'static str) -> CallToolResult {
+    CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), ""))
 }
 
 /// What a cancelled `tools/call` answers. rmcp has already dropped the transport, so nobody reads it.
@@ -640,7 +665,8 @@ impl RestactMcpServer {
             .get::<axum::http::request::Parts>()
             .and_then(|p| p.extensions.get::<crate::compile_cache::sched::RequestDeadline>())
             .map(|d| d.0);
-        self.call_tool_core(params, headers, context.protocol_version(), deadline, &context.ct).await
+        let echo = context.extensions.get::<axum::http::request::Parts>().and_then(|p| p.extensions.get::<crate::write_scope::EchoSlot>()).cloned();
+        self.call_tool_core(params, headers, context.protocol_version(), deadline, echo, &context.ct).await
     }
 
     /// The body of `tools/call` without the rmcp context, so a test can drive it with a token of its own.
@@ -651,12 +677,27 @@ impl RestactMcpServer {
         headers: axum::http::HeaderMap,
         version: Option<ProtocolVersion>,
         deadline: Option<std::time::Instant>,
+        echo: Option<crate::write_scope::EchoSlot>,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         // A call cancelled before it starts takes no permit and reads nothing; its result goes nowhere.
         if ct.is_cancelled() {
             return Err(cancelled());
         }
+
+        // ADR-0187: only `invoke_verb` takes a write scope; another tool or a malformed value is a `400 invalid-input` tool
+        // error that runs nothing, before authentication. An applied scope is echoed on the HTTP response.
+        let name = params.name.as_ref();
+        let write_scope = match crate::write_scope::parse_headers(&headers) {
+            Parsed::Absent => None,
+            _ if name != INVOKE_VERB_TOOL => return Ok(scope_refusal("this tool does not take Restact-Write-Scope")),
+            Parsed::Malformed(m) => return Ok(scope_refusal(m)),
+            Parsed::Valid(scope) => {
+                let applied = RequestWriteScope::new(scope, echo);
+                applied.applied();
+                Some(applied.scope)
+            }
+        };
 
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
@@ -690,7 +731,6 @@ impl RestactMcpServer {
             return Ok(CallToolResult::structured_error(problem));
         }
 
-        let name = params.name.as_ref();
         // ADR-0100 D10: at least one exported LOG record must
         // exist in an MCP call's trace (previously none did — the facet
         // emitted no access line and no `restact.*` event fires inside a
@@ -711,7 +751,7 @@ impl RestactMcpServer {
             (ToolClass::Invocation, INVOKE_VERB_TOOL) => {
                 let origin = request_origin(&headers);
                 // `ct` is not passed on: an invocation that has started runs to its own end.
-                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, deadline).await
+                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, write_scope, deadline).await
             }
             (ToolClass::Read, LIST_VERBS_TOOL) => Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&headers), ct).await),
             (ToolClass::Read, LIST_OBJECTS_TOOL) => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
@@ -729,6 +769,7 @@ impl RestactMcpServer {
         deleg: Option<crate::delegation::Delegation>,
         version: Option<&ProtocolVersion>,
         origin: &str,
+        write_scope: Option<Arc<crate::write_scope::WriteScope>>,
         deadline: Option<std::time::Instant>,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
@@ -794,9 +835,9 @@ impl RestactMcpServer {
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             if kind == VerbKind::Function {
-                crate::invoke::invoke_http_function(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("GET"), principal, body, crate::Preconditions::default(), Vec::new(), actor, deadline).await
+                crate::invoke::invoke_http_function(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("GET"), principal, body, crate::Preconditions::default(), Vec::new(), actor, write_scope, deadline).await
             } else {
-                crate::invoke::invoke_http_action(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("POST"), principal, None, body, Vec::new(), actor, deadline).await
+                crate::invoke::invoke_http_action(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("POST"), principal, None, body, Vec::new(), actor, write_scope, deadline).await
             }
         } else if kind == VerbKind::Function {
             invoke_op(
@@ -808,11 +849,12 @@ impl RestactMcpServer {
                 crate::Preconditions::default(),
                 crate::collect_request_headers(&headers, &deleg),
                 deleg.as_ref().map(|d| d.actor.clone()),
+                write_scope,
                 deadline,
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline).await
+            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), write_scope, deadline).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }
@@ -2009,7 +2051,7 @@ mod tests {
         let ct = tokio_util::sync::CancellationToken::new();
         let params = CallToolRequestParams::new("x".repeat(200_000));
         let r = server
-            .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, &ct)
+            .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, None, &ct)
             .await;
         assert!(matches!(&r, Err(e) if e.code == rmcp::model::ErrorCode::INVALID_PARAMS), "got {r:?}");
     }
@@ -2032,13 +2074,164 @@ mod tests {
         ] {
             let params = CallToolRequestParams::new(name.to_string()).with_arguments(args.as_object().unwrap().clone());
             let r = server
-                .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, &ct)
+                .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, None, &ct)
                 .await;
             assert!(r.is_err(), "{name}: a cancelled call must not dispatch");
         }
         assert!(store.recorded_reads().is_empty(), "a cancelled call read the store: {:?}", store.recorded_reads());
         assert_eq!(state.read_limiter.available().0, 2);
         assert_eq!(state.wasm_limiter.available_permits(), wasm_free);
+    }
+
+    // ---- ADR-0187: the write scope on the facet ------------------------------------------------
+
+    const TARGET: &str = "ws/elsewhere";
+
+    /// A host whose native action `wr:go` writes `TARGET` as the caller; the store is returned to read it back.
+    fn state_with_writer() -> (Arc<AppState>, Arc<MemStore>) {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("build executor");
+        let handler: NativeHandler = Arc::new(|ctx| {
+            ctx.set_at(TARGET, "k", "v")?;
+            Ok(serde_json::to_vec(&json!({"ok": true})).unwrap())
+        });
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
+        spec.granted_data = true;
+        exec.register_native_verb("wr:go", spec, handler);
+        (with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default())), store)
+    }
+
+    fn written(store: &MemStore) -> bool {
+        use crate::store::Store;
+        store.get_attrs(TARGET).is_ok_and(|a| a.get("k") == Some(&json!("v")))
+    }
+
+    /// A raw `POST`/`GET` to `/mcp` carrying `Restact-Write-Scope: scope`, with the status, the field of the response and its body.
+    async fn mcp_scoped(state: &Arc<AppState>, method: &str, body: Option<Value>, scope: &str) -> (StatusCode, Option<String>, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", TEST_PROTOCOL_VERSION)
+            .header(crate::write_scope::FIELD, scope)
+            .body(body.map_or_else(Body::empty, |b| Body::from(serde_json::to_vec(&b).unwrap())))
+            .unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let echo = resp.headers().get(crate::write_scope::FIELD).map(|v| v.to_str().unwrap().to_string());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, echo, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn tool_error_status(body: &Value) -> Option<u64> {
+        (body["result"]["isError"] == true).then(|| body["result"]["structuredContent"]["status"].as_u64()).flatten()
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_applies_a_scope_and_the_http_response_carries_it() {
+        let (state, store) = state_with_writer();
+        let call = tools_call_body(1, "invoke_verb", json!({"route": "wr:go"}));
+
+        // A scope that excludes the target: the write is a 403 tool error, the scope was applied, so the response echoes it.
+        let (status, echo, body) = mcp_scoped(&state, "POST", Some(call.clone()), r#""ws/inside""#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(tool_error_status(&body), Some(403), "{body}");
+        assert_eq!(body["result"]["structuredContent"]["restact_code"], "forbidden", "{body}");
+        assert_eq!(echo.as_deref(), Some(r#""ws/inside""#));
+        assert!(!written(&store), "a refused write must not land");
+
+        // `none` admits no write at all.
+        let (_, echo, body) = mcp_scoped(&state, "POST", Some(call.clone()), "none").await;
+        assert_eq!(tool_error_status(&body), Some(403), "{body}");
+        assert_eq!(echo.as_deref(), Some("none"));
+        assert!(!written(&store));
+
+        // A scope that holds the target runs the verb and echoes too.
+        let (_, echo, body) = mcp_scoped(&state, "POST", Some(call.clone()), r#""ws/elsewhere""#).await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(echo.as_deref(), Some(r#""ws/elsewhere""#));
+        assert!(written(&store));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_without_the_field_is_unchanged() {
+        let (state, store) = state_with_writer();
+        let (status, body) = mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "wr:go"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert!(written(&store));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_with_a_malformed_scope_is_a_400_tool_error_and_runs_nothing() {
+        let (state, store) = state_with_writer();
+        let call = tools_call_body(1, "invoke_verb", json!({"route": "wr:go"}));
+        for bad in ["", "ws/inside", r#""ws/inside" "x""#, r#""a b""#, r#""ws/t:act""#, "None"] {
+            let (status, echo, body) = mcp_scoped(&state, "POST", Some(call.clone()), bad).await;
+            assert_eq!(status, StatusCode::OK, "{bad:?}: {body}");
+            assert_eq!(tool_error_status(&body), Some(400), "{bad:?}: {body}");
+            assert_eq!(body["result"]["structuredContent"]["restact_code"], "invalid-input", "{bad:?}: {body}");
+            assert_eq!(echo, None, "{bad:?}: a refused field is not echoed");
+        }
+        let seventeen = (0..17).map(|i| format!("\"m{i}\"")).collect::<Vec<_>>().join(", ");
+        let (_, echo, body) = mcp_scoped(&state, "POST", Some(call), &seventeen).await;
+        assert_eq!(tool_error_status(&body), Some(400), "{body}");
+        assert_eq!(echo, None);
+        assert!(!written(&store), "nothing ran");
+    }
+
+    #[tokio::test]
+    async fn the_other_tools_refuse_the_field_as_a_400_tool_error() {
+        let (state, _store) = state_with_writer();
+        for (name, args) in [("list_verbs", json!({})), ("list_objects", json!({})), ("get_object", json!({"path": "doc"})), ("no_such_tool", json!({}))] {
+            for scope in [r#""ws/inside""#, "none", "bare words"] {
+                let (status, echo, body) = mcp_scoped(&state, "POST", Some(tools_call_body(1, name, args.clone())), scope).await;
+                assert_eq!(status, StatusCode::OK, "{name}: {body}");
+                assert_eq!(tool_error_status(&body), Some(400), "{name} {scope}: {body}");
+                assert_eq!(body["result"]["structuredContent"]["restact_code"], "invalid-input", "{name}: {body}");
+                assert_eq!(echo, None, "{name}: a refused field is not echoed");
+            }
+            // Control: the same call without the field is no tool error of that kind.
+            let (_, body) = mcp_call(&state, None, tools_call_body(1, name, args)).await;
+            assert_ne!(tool_error_status(&body), Some(400), "{name} without the field: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_message_carrying_the_field_is_an_http_400_with_no_echo() {
+        let (state, store) = state_with_writer();
+        let call = tools_call_body(1, "invoke_verb", json!({"route": "wr:go"}));
+        let messages = [
+            ("initialize", initialize_body()),
+            ("tools/list", tools_list_body(2)),
+            ("ping", json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})),
+            ("notification", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+            ("batch", json!([call.clone()])),
+            ("not a message", json!("hello")),
+            ("tools/call with no id", json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": "wr:go"}}})),
+            ("tools/call with a null id", json!({"jsonrpc": "2.0", "id": null, "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": "wr:go"}}})),
+        ];
+        for (what, body) in messages {
+            for scope in [r#""ws/elsewhere""#, "none", "bare words"] {
+                let (status, echo, v) = mcp_scoped(&state, "POST", Some(body.clone()), scope).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what} {scope}: {v}");
+                assert_eq!(v["restact_code"], "invalid-input", "{what}: {v}");
+                assert_eq!(echo, None, "{what}");
+            }
+        }
+        for method in ["GET", "DELETE"] {
+            let (status, echo, v) = mcp_scoped(&state, method, None, "none").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method}: {v}");
+            assert_eq!(echo, None);
+        }
+        assert!(!written(&store), "a batch carrying a tools/call did not run it");
+        // Control: the same messages without the field are not refused by this rule.
+        let (status, _) = mcp_call(&state, None, initialize_body()).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = mcp_call(&state, None, tools_list_body(2)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     // ---- D4: list_objects / get_object -----------------------------------

@@ -40,6 +40,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `async-operations` | An action `POST` with `Prefer: respond-async` returns `202` and `Location: /operations/{id}`, an operation resource to poll. | **default** | [HTTP API](../http-api.md) |
 | `operations-listing` | `GET /operations` lists the caller's own operations. | **default** | [HTTP API](../http-api.md) |
 | `conditional-requests` | `ETag`, `If-None-Match` and `If-Match` on the data plane. | **default** | [HTTP API](../http-api.md) |
+| `invocation-write-scope` | A request can send `Restact-Write-Scope`, a list of object path prefixes or `none`; every write the call tree makes as the caller outside them is `403 forbidden`, and the host echoes the applied scope. | **default** | [HTTP API](../http-api.md#write-scope-invocation-write-scope) |
 | `atomic-conditional` | A conditional write is checked inside the object's write lock, so at most one of two racing writers succeeds. | **default** | [HTTP API](../http-api.md) |
 
 ## Object data

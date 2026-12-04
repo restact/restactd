@@ -130,7 +130,8 @@
         "verb-schemas",
         "verb-owned-by-caller",
         "verb-http-handler",
-        "webhook-verification"
+        "webhook-verification",
+        "invocation-write-scope"
       ]
     },
     "httpVerb": {

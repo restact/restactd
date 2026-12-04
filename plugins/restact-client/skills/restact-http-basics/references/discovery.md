@@ -103,6 +103,7 @@ owner-only, `403` for others).
 | `verb-owned-by-caller` | every discovery entry carries a boolean `ownedByCaller` (always advertised; ADR-0191). Absent member or token: another principal's code |
 | `verb-http-handler` | `http=true` deploys (with `request_headers`, `http_produces`, `redirects`): the verb sets its own status, `Location`, header fields and content type. `service.httpVerbs.requestHeaders` lists the request-header ceiling. An HTTP verb's descriptor carries `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) and lists `rest-act:plugin/request` and `/response` in `interfaces`. Send the parameters only when the token is present |
 | `webhook-verification` | `verify=<scheme>` and `verify_secret=<ref>` deploys: the host checks a webhook's signature and replay before the verb runs. `service.httpVerbs.webhookSchemes` lists the schemes (`github`, `stripe`, `slack`, `standard-webhooks`). Send the parameters only when the token is present; see `restact-publish-verbs/references/verifiers.md` |
+| `invocation-write-scope` | a request may send `Restact-Write-Scope` (a list of object path prefixes, or `none`) to bound every write its call tree makes as the caller; a write outside it is `403 forbidden`, and the host echoes the applied scope. Send the field only when the token is present; see `http-cheatsheet.md` |
 
 A host may omit any of these. An optional feature that is not advertised is not
 a bug — calling it anyway typically yields `501`, `415`, or `404`.

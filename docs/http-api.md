@@ -79,7 +79,8 @@ curl -X POST --data-binary 'echo hello' localhost:8080/v1/demo:run
 The response body is the verb's output payload (`200`). Send `Prefer: respond-async` on an action
 `POST` and the host answers `202` with `Location: /operations/{id}` instead (see
 [Async operations](#async-operations); an anonymous caller on a host with authentication configured
-is the exception and gets the synchronous result).
+is the exception and gets the synchronous result). A caller can bound what the action writes with
+[`Restact-Write-Scope`](#write-scope-invocation-write-scope), which a function accepts too.
 
 ### HTTP verbs
 
@@ -216,6 +217,8 @@ Boundaries:
   longer be read or deleted over HTTP.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
+
+A `PUT`, `PATCH` or `DELETE` of an object outside a request's [`Restact-Write-Scope`](#write-scope-invocation-write-scope) is `403 forbidden`, decided from the path before any stored state is read and before an accessor verb would run.
 
 ### Binary object values
 
@@ -769,6 +772,54 @@ passes it up from a call it made, the caller of that verb gets `404 not-found` w
 message. A composing verb can therefore read `verb-not-deployed`, and only that, as "nothing is
 deployed there". See [Composition](authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
+### Write scope (`invocation-write-scope`)
+
+A caller can bound what one request writes with the request field `Restact-Write-Scope`. It only ever turns an allow
+into a deny: a write the caller could not make anyway stays refused, and it is checked together with any bound a delegated
+token carries. Discovery advertises the feature token `invocation-write-scope`.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Restact-Write-Scope: "ws/1", "ws/2/notes"' \
+     --data-binary '...' localhost:8080/v1/ws/1:summarize
+curl -X POST -H 'Restact-Write-Scope: none' localhost:8080/v1/ws/1:summarize   # writes nothing
+```
+
+**Syntax.** The value is an RFC 9651 List of 1 to 16 Strings with no parameters, or the single Token `none`. Each string
+is an object path as written after `/v1/`: no leading `/`, concrete segments (no `:`, `*`, `{` or `}`, no empty, `.`,
+`..` or `@` segment), no verb, percent-decoded once. A member holds the object it names and everything beneath it, matched
+by segment: `ws/1` holds `ws/1` and `ws/1/a`, not `ws/10`. An empty value, a malformed one, more than 16 members or a
+member that is not an address a client could use is `400 invalid-input` with a fixed detail that names no member, and
+nothing runs. The limit of 16 is fixed.
+
+**Where it applies.** A verb invocation (a function accepts and echoes it and changes nothing, since it writes nothing) and
+an object-data request, including its own `PUT`, `PATCH` and `DELETE`. On a `/mcp` request it is read on the `POST` that carries a
+`tools/call` of `invoke_verb`; any other tool answers a `400` tool error, and any other `/mcp` message that carries the field
+is HTTP `400`. On every other route, including a `:verb/<property>` route, the field is `400 invalid-input`.
+
+**The rule.** Every write made with the scoping caller's authority anywhere in the call tree, including the composed calls
+and the asynchronous operation the request starts, whose target lies outside the scope is `403 forbidden`. The
+writes are `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, `set-bytes`, `set-bytes-at`, `set-subject` and `set-subject-at`, object
+creation, `event.publish` (its target is the topic) and the request's own data-plane write. The target of a `shared` property
+is the object it is declared on. The answer is decided from the path before any stored state at the target is read, so it is
+the same whether or not the object exists, and it carries the fixed detail "outside this request's write scope". The
+guest sees its ordinary `forbidden` error; there is no new `restact_code`. Reads are not scoped, and a lifecycle hook
+the caller registered runs as the caller outside the scope.
+
+**Other principals' authority.** A frame is bound when it runs as the scoping caller: the caller's own verb, a composed
+call, or a `runs_as=owner` verb the caller owns. A scoped request that would enter a `runs_as=owner` verb owned by
+someone else, as the request's own verb or beneath it, a function included, is `403 forbidden` ("a scoped request does
+not enter a verb that runs with another owner's authority"). A typed connector call (`llm.complete`) is refused the same
+way unless the connector's stored `$owner` is the caller ("a scoped request calls only a connector its caller owns"), because
+it sends the caller's data to a destination the connector's owner chose. An anonymous scoped caller is bound like any other
+and owns nothing, so it enters no owner's verb and calls no connector.
+
+**Response.** A response to a scoped request carries `Restact-Write-Scope` with the applied scope, except the `400` that
+refused the field. The scope is applied from dispatch on, so a `504` after dispatch echoes it and a refusal before dispatch
+(the `Host` check, the in-flight cap) or a `408` does not. A cacheable response that carries it also carries
+`Vary: Restact-Write-Scope`. A result replayed for an `Idempotency-Key` carries the scope of the original request, and no
+field when the original was unscoped, whatever the replaying request sent. The `restact` option is
+[`--write-scope`](cli.md#call).
+
 ### Errors — RFC 9457 Problem Details
 
 Errors use `application/problem+json` with REST:ACT extension members (`restact_code`,
@@ -950,6 +1001,8 @@ second. A keyed call or `respond-async` start that holds its share but finds the
 This covers keyed actions and HTTP-verb actions, every `respond-async` start (keyed or not) and verified webhook deliveries; a replay
 takes a share too, because the claim is what decides it.
 
+A replay of a scoped call carries the [write scope](#write-scope-invocation-write-scope) its original ran under (or none), not the replaying request's. In a PostgreSQL cluster of mixed versions, a node that predates the feature answers `500` to a replay of a scoped record; nothing re-runs, so it is safe to retry on an upgraded node.
+
 The claim key is the caller, the route and the `Idempotency-Key` value, not the method. So when two methods reach
 the same route, one key replays the first response to the other: a `PUT /v1/o` and a `PATCH /v1/o` that both
 dispatch to an `update` accessor, or `POST /v1/o:update` and `PUT /v1/o`. This follows from the host ignoring the
@@ -970,6 +1023,7 @@ DELETE /operations/{id}      # cancel
 
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
 absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts a settled operation past a bound of 1024, never an in-flight one (once evicted, its poll answers `404`): in memory the bound covers the whole host, which keeps at most 1024 operations, and the evicted one is the oldest settled operation of the caller holding the most, so each caller keeps about an even share among the callers holding them; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. A start that finds its caller's share of the node's start capacity full for a second is refused `429` `quota` with `Retry-After: 1`, and one that finds the whole node full for that second `503` `unavailable` with `Retry-After: 1`; no operation was created and a key on the request is free to send again. The listing can also answer `503` `unavailable` while the retention prune holds an at-cap caller's old settled rows, until that prune commits (or, if it fails, until the caller's next accepted create or the next prune tick); retry. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+An operation keeps the [write scope](#write-scope-invocation-write-scope) of the request that started it for its whole run, and the `202` echoes it.
 A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
 `status` `200` ([Errors](reference/errors.md)).
 
