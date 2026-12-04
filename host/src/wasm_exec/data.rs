@@ -8504,9 +8504,13 @@ mod tests {
             drop(self.pg.take());
             if let Some(mut admin) = self.admin.take() {
                 let name = self.name.clone();
-                let _ = self.rt.block_on(async {
+                let dropped = self.rt.block_on(async {
                     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut admin).await
                 });
+                // A panic here during unwinding would abort the run, so a failed drop only fails a passing test.
+                if let Err(e) = dropped {
+                    assert!(std::thread::panicking(), "could not drop scratch database {name}: {e}");
+                }
             }
         }
     }
@@ -8836,7 +8840,7 @@ mod tests {
     #[test]
     fn placed_token_is_bound_to_the_callers_roles_scopes_groups_and_claims() {
         on_each_store(|_backend, store| {
-        let exec = WasmtimeExecutor::new(store).expect("executor");
+            let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, owner, m) in [("bnd/1", "alice", "a"), ("bnd/2", "bob", "b"), ("bnd/3", "alice", "c")] {
                 put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
             }
@@ -8868,7 +8872,7 @@ mod tests {
     #[test]
     fn a_placed_cursor_survives_a_token_refresh_but_not_a_change_in_what_the_caller_may_match() {
         on_each_store(|_backend, store| {
-        let exec = WasmtimeExecutor::new(store).expect("executor");
+            let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, owner, m) in [("rf/1", "alice", "a"), ("rf/2", "bob", "b"), ("rf/3", "alice", "c")] {
                 put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
             }

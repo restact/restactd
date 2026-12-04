@@ -64,7 +64,13 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; PG_CONTAINER=; run_dir_init query; LOG="$RUN_DIR/host.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init query; LOG="$RUN_DIR/host.log"
+# RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server) turns on the PostgreSQL leg at the end. It is taken
+# out of the environment so every other host start stays on its data directory.
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0; unset RESTACT_DATABASE_URL
+if [ -z "$PG_ADMIN_URL" ] && [ -n "${RESTACT_TEST_REQUIRE_PG:-}" ]; then
+  echo "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"; exit 2
+fi
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 # Must match `MAX_VERB_QUERY_LIMIT` in host/src/wasm_exec/data.rs (itself the HTTP
 # plane's `object_list::MAX_PAGE_SIZE`) — the cap this suite proves is enforced.
@@ -78,7 +84,28 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$PG_CONTAINER" ] && docker rm -f "$PG_CONTAINER" >/dev/null 2>&1; run_dir_finish "$rc"; }
+# The postgres:16 image's psql on the host network is the fallback for a runner with no psql on PATH.
+pg_sql() { # one SQL statement against the admin database
+  if command -v psql >/dev/null 2>&1; then
+    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  fi
+}
+# pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
+pg_fresh_db() {
+  local base="${PG_ADMIN_URL%%\?*}" q=''
+  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  PG_N=$((PG_N+1)); PG_DB="qpg$$_$PG_N"
+  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
+  PG_URL="${base%/*}/$PG_DB$q"
+}
+cleanup()   {
+  local rc=$?; stop_host
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"
+}
 trap cleanup EXIT
 
 start_host() {
@@ -285,7 +312,13 @@ cap_leg() { # the per-call limit cap — seeded once, in the in-process leg only
 }
 
 say "Build host"
-cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+# The PostgreSQL leg needs the feature; a binary with it runs every other leg the same.
+if [ -n "$PG_ADMIN_URL" ]; then
+  command -v psql >/dev/null 2>&1 || command -v docker >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
+  cargo build -p restactd --features postgres >/dev/null || { echo "host build failed"; exit 2; }
+else
+  cargo build -p restactd >/dev/null || { echo "host build failed"; exit 2; }
+fi
 [ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
 
 say "Discovery advertises the ADR-0071 feature token"
@@ -605,25 +638,21 @@ if command -v openssl >/dev/null 2>&1; then
 fi
 
 # PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
-# and under isolation, each on a fresh database of one throwaway server. Needs docker and openssl.
-if command -v openssl >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
+# and under isolation, each on a fresh database of the server RESTACT_DATABASE_URL names.
+if [ -z "$PG_ADMIN_URL" ]; then
+  echo "SKIP the PostgreSQL leg: RESTACT_DATABASE_URL unset"
+else
   say "PostgreSQL: row-dependent placement"
-  PG_PORT="${RESTACT_PG_TEST_PORT:-5433}"
-  PG_CONTAINER="restact-query-pg-$$"
-  docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
-    -p "127.0.0.1:$PG_PORT:5432" postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c >/dev/null || { echo "failed to start postgres"; exit 2; }
-  for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done
-  cargo build -p restactd --features postgres >/dev/null 2>&1 || { echo "postgres host build failed"; exit 2; }
   pg_leg() {
-    local label="$1" db="qpg$2"; shift 2
-    docker exec "$PG_CONTAINER" psql -U postgres -qc "CREATE DATABASE $db" >/dev/null || { echo "create database failed"; exit 2; }
-    # The throwaway server offers no TLS: the loopback opt-out is the host's own switch for that.
-    start_host RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:$PG_PORT/$db" RESTACT_JWT_SECRET="$SECRET" "$@" || exit 1
+    local label="$1"; shift
+    pg_fresh_db || { echo "create database failed"; exit 2; }
+    # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
+    start_host RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL" RESTACT_JWT_SECRET="$SECRET" "$@" || exit 1
     order_scope_leg "$label"
     row_dependent_leg "$label"
   }
-  pg_leg "pg" 1
-  pg_leg "pg-isolation" 2 RESTACT_ISOLATION=process
+  pg_leg "pg"
+  pg_leg "pg-isolation" RESTACT_ISOLATION=process
 fi
 
 say "Results: $PASS passed, $FAIL failed"
