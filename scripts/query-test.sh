@@ -64,7 +64,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; run_dir_init query; LOG="$RUN_DIR/host.log"
+PASS=0; FAIL=0; HOST=; DATA=; PG_CONTAINER=; run_dir_init query; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 # Must match `MAX_VERB_QUERY_LIMIT` in host/src/wasm_exec/data.rs (itself the HTTP
 # plane's `object_list::MAX_PAGE_SIZE`) — the cap this suite proves is enforced.
@@ -78,7 +78,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$PG_CONTAINER" ] && docker rm -f "$PG_CONTAINER" >/dev/null 2>&1; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -556,6 +556,28 @@ if command -v openssl >/dev/null 2>&1; then
   start_host RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" || exit 1
   order_scope_leg "isolation"
   row_dependent_leg "isolation"
+fi
+
+# PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
+# and under isolation, each on a fresh database of one throwaway server. Needs docker and openssl.
+if command -v openssl >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
+  say "PostgreSQL: row-dependent placement"
+  PG_PORT="${RESTACT_PG_TEST_PORT:-5433}"
+  PG_CONTAINER="restact-query-pg-$$"
+  docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
+    -p "127.0.0.1:$PG_PORT:5432" postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c >/dev/null || { echo "failed to start postgres"; exit 2; }
+  for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done
+  cargo build -p restactd --features postgres >/dev/null 2>&1 || { echo "postgres host build failed"; exit 2; }
+  pg_leg() {
+    local label="$1" db="qpg$2"; shift 2
+    docker exec "$PG_CONTAINER" psql -U postgres -qc "CREATE DATABASE $db" >/dev/null || { echo "create database failed"; exit 2; }
+    # The throwaway server offers no TLS: the loopback opt-out is the host's own switch for that.
+    start_host RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:$PG_PORT/$db" RESTACT_JWT_SECRET="$SECRET" "$@" || exit 1
+    order_scope_leg "$label"
+    row_dependent_leg "$label"
+  }
+  pg_leg "pg" 1
+  pg_leg "pg-isolation" 2 RESTACT_ISOLATION=process
 fi
 
 say "Results: $PASS passed, $FAIL failed"
