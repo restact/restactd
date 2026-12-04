@@ -8778,6 +8778,85 @@ mod tests {
         }
     }
 
+    /// A refreshed token of the same user differs in exp, iat, nbf, jti, auth_time and nonce, none of which
+    /// a read ACL can usefully match, so it resumes the cursor; a changed role or a changed matchable claim
+    /// does not.
+    #[test]
+    fn a_placed_cursor_survives_a_token_refresh_but_not_a_change_in_what_the_caller_may_match() {
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+        for (p, owner, m) in [("rf/1", "alice", "a"), ("rf/2", "bob", "b"), ("rf/3", "alice", "c")] {
+            put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+        }
+        exec.ctx.registry.insert(
+            "rf",
+            "decl",
+            verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+        );
+        let minted = |role: &str, dept: &str, n: u64| Principal {
+            roles: vec![role.into()],
+            claims: crate::auth::scalar_claims_from_value(&serde_json::json!({
+                "sub": "bob", "dept": dept, "exp": 9_000_000_000u64 + n, "iat": 1_000 + n, "nbf": 1_000 + n,
+                "jti": format!("id-{n}"), "auth_time": 900 + n, "nonce": format!("n-{n}"),
+            })),
+            ..bob()
+        };
+        let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("rf/", Some("m"), false, None, 1, token, who, None);
+        let first = minted("editor", "eng", 1);
+        let (_, tok) = page(&first, None).expect("first page");
+        let tok = tok.expect("a token");
+        assert!(page(&minted("editor", "eng", 2), Some(&tok)).is_ok(), "a refreshed token resumes the cursor");
+        assert!(matches!(page(&minted("viewer", "eng", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a role change is refused");
+        assert!(matches!(page(&minted("editor", "ops", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a changed claim is refused");
+    }
+
+    /// A declaration whose pattern can cover rows under the prefix puts the query on the placed scan, which
+    /// examines every row and so fails past the bound where the static scan would end a short page.
+    #[test]
+    fn a_declaration_that_can_cover_rows_under_the_prefix_places_the_query() {
+        for (pattern, prefix) in [
+            ("mine/{id}", "mine/"),
+            ("mine/{id}/x", "mine/"),
+            ("mine", "mine/"),
+            ("{t}/{id}", "mine/"),
+            ("mine/{id}", "mi"),
+        ] {
+            on_mem_and_fs(|backend, store| {
+                let exec = WasmtimeExecutor::new(store).expect("executor");
+                for (p, m) in [("mine/1", "d"), ("mine/2", "c"), ("mine/3", "b"), ("mine/4", "a")] {
+                    put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+                }
+                exec.ctx.registry.insert(
+                    pattern,
+                    "decl",
+                    verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+                );
+                let got = exec.ctx.query_objects_capped(TokenPlane::Query, prefix, Some("m"), false, None, 10, None, &bob(), 2);
+                assert!(matches!(got, Err(crate::PageTokenError::ScanBound)), "{backend}: {pattern} under {prefix:?}: {got:?}");
+            });
+        }
+    }
+
+    /// A row the caller may not read at all never appears in a placed walk, and its stored value stays out
+    /// of every cursor; the other rows place by what the caller may read on each.
+    #[test]
+    fn placed_walk_skips_an_object_level_denied_row() {
+        const SECRET: &str = "m-z-denied-row-5b3e";
+        on_mem_and_fs(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            put_protected(&exec, "od/1", "alice", r#"{"read":["public"]}"#, &[("m", "a"), ("body", "x")]);
+            put_protected(&exec, "od/2", "alice", r#"{"read":["owner"]}"#, &[("m", SECRET), ("body", "x")]);
+            put_protected(&exec, "od/3", "bob", r#"{"read":["public"]}"#, &[("m", "b"), ("body", "x")]);
+            put_protected(&exec, "od/4", "alice", r#"{"read":["public"]}"#, &[("m", "c"), ("body", "x")]);
+            exec.ctx.registry.insert(
+                "od",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            assert_placement(&exec, backend, "m", "od/", &bob(), &[("od/1", ""), ("od/4", ""), ("od/3", "b")], &[SECRET]);
+            assert_placement(&exec, backend, "m", "od/", &alice(), &[("od/3", ""), ("od/1", "a"), ("od/4", "c"), ("od/2", SECRET)], &[]);
+        });
+    }
+
     /// A row-dependent declaration of the column outside the queried prefix covers none of its rows, so it
     /// leaves a readable column on the stored-value order: a scan bound smaller than the prefix ends a short
     /// page with a cursor (the static scan), never `ScanBound` (the placed one). Another tenant's

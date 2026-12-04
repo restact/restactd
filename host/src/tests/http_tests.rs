@@ -30108,6 +30108,10 @@ async fn placed_ordering_past_the_scan_bound_is_501_through_a_verb() {
     store.put_attrs_batch(&rows).expect("seed rows");
     let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
     let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    if !artifact(JS_RUNNER).exists() {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "the JS runner");
+        return;
+    }
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let (s, b) = upload_src_as(

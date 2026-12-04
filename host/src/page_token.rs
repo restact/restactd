@@ -153,7 +153,10 @@ fn aad(version: u8, plane: TokenPlane, id: &QueryIdentity<'_>) -> Vec<u8> {
     a
 }
 
-/// A digest of everything a read ACL can match on besides the subject: roles, scopes, groups and claims.
+/// A digest of what a read ACL can match on besides the subject: roles, scopes, groups and claims. A `claim:`
+/// matcher may name any claim, so all are bound except the registered ones that change on every refresh of
+/// the same credential (`exp`, `iat`, `nbf`, `jti`, `auth_time`, `nonce`), which would end a cursor at the
+/// first token renewal.
 pub(crate) fn caller_digest(p: &crate::auth::Principal) -> [u8; 32] {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut put = |tag: u8, s: &str| {
@@ -170,6 +173,9 @@ pub(crate) fn caller_digest(p: &crate::auth::Principal) -> [u8; 32] {
         put(0xff, "");
     }
     for (k, v) in &p.claims {
+        if matches!(k.as_str(), "exp" | "iat" | "nbf" | "jti" | "auth_time" | "nonce") {
+            continue;
+        }
         put(4, k);
         put(5, v);
     }
