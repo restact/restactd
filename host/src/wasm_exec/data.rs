@@ -8839,7 +8839,7 @@ mod tests {
             ("mine/{id}/x", "mine/"),
             ("mine", "mine/"),
             ("{t}/{id}", "mine/"),
-            ("mine/{id}", "mi"),
+            ("mine/{id}", ""),
         ] {
             on_mem_and_fs(|backend, store| {
                 let exec = WasmtimeExecutor::new(store).expect("executor");
