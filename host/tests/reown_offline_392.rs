@@ -1706,7 +1706,9 @@ mod pg {
     impl Db {
         pub fn create(base: &str, template: Option<&Db>) -> Db {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let name = format!("reown392_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            // The pid and counter are unique in this process; the clock keeps a leftover from an earlier run apart.
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let name = format!("reown392_{}_{}_{}", std::process::id(), nanos % 10u128.pow(19), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
             let sql = match template {
                 Some(t) => format!("CREATE DATABASE {name} TEMPLATE {}", t.name),
                 None => format!("CREATE DATABASE {name}"),

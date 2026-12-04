@@ -5626,12 +5626,11 @@ mod tests {
         let _scope = crate::pg::test_support::scope_for(1, 2);
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
-        let db = format!("rprace{}x{n}", std::process::id());
-        let scratch_url = format!("{}/{db}{query}", &base[..base.rfind('/').expect("database url has a database name")]);
         let (raced, kept) = (format!("rprace{n}/obj"), format!("rprace{n}/kept"));
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let mut admin = rt.block_on(crate::pg::test_support::raw_connect(&url)).expect("admin connection");
-        rt.block_on(sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}"))).execute(&mut admin)).expect("create scratch database");
+        let db = rt.block_on(crate::pg::test_support::create_scratch_database(&mut admin, "rprace")).expect("create scratch database");
+        let scratch_url = format!("{}/{db}{query}", &base[..base.rfind('/').expect("database url has a database name")]);
         let pg = crate::pg::test_support::connect(&scratch_url).expect("connect the parent's backend");
 
         let dir = tempfile::tempdir().unwrap();
