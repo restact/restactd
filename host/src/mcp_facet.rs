@@ -1385,6 +1385,19 @@ mod tests {
         assert_eq!(body["result"]["structuredContent"]["ok"], true);
     }
 
+    /// A route that begins with a scheme names no verb on this host: the facet refuses it as it
+    /// refuses an unaddressable route, and runs nothing.
+    #[tokio::test]
+    async fn invoke_verb_refuses_a_scheme_qualified_route() {
+        let state = state_with_native(VerbKind::Function, "demo:hello", Policy::default_for("anonymous"), None);
+        for route in ["https://x/y:hello", "HTTPS://x/y:hello", "https://x/hello", "HTTPS://x/hello"] {
+            let (status, body) = mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": route}))).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            assert_eq!(body["result"]["isError"], true, "{route}: {body}");
+            assert_ne!(body["result"]["structuredContent"]["ok"], true, "{route} ran a verb: {body}");
+        }
+    }
+
     /// A native verb whose handler returns exactly `body` (odd spacing kept on purpose, so a
     /// re-serialisation is visible), as the facet's `invoke_verb` and the HTTP plane both see it.
     fn state_with_raw_body(route: &str, body: &'static str) -> Arc<AppState> {

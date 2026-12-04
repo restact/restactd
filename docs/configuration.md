@@ -144,7 +144,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 >   format character unless `RESTACT_EXTERNAL_SUBJECT_ALLOW` relaxes the first two. Issuers that put a
 >   colon in `sub` on purpose (GitHub Actions, GitLab CI, Kubernetes service accounts, SPIFFE, tsidp)
 >   need `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`. Plain overlapping names such as `alice` still rely on
->   the one-source rule.
+>   the one-source rule. Do not give a local identity a subject that begins with `https://` or `did:` (an HS256 `sub`, `restactd token mint --sub`, a `colon`-relaxed header subject) unless the mechanism verified that the identity controls that identifier; each of those can produce one.
 
 > [!WARNING]
 > **Trusted-header mode trusts the header at face value — only enable it when restact is

@@ -86,7 +86,7 @@ applies only to the table.
   memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
-  (or refuses the changed payload with `422`); one that re-executes is skipped, since honouring it is optional.
+  (or refuses the changed payload with `422`); one that re-executes fails, except with no `RESTACT_CONFORMANCE_TOKEN`, where it skips, since a server may ignore an anonymous key.
 - **`SHOULD`:** a compute limit in a deterministic
   unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
   limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture
@@ -135,7 +135,8 @@ with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the dele
 checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
 `CORE/RESERVED-DELEG-AUD-01`.
 With no `RESTACT_CONFORMANCE_TOKEN`, ASYNC-01..03 skip when the server declines
-`Prefer: respond-async` for the anonymous principal.
+`Prefer: respond-async` for the anonymous principal, and `REC/IDEM-01` skips when the server ignores the
+anonymous caller's `Idempotency-Key`.
 Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
 `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable
 that is set always wins.

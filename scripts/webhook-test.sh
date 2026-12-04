@@ -243,6 +243,17 @@ main_cells() { # main_cells <label> <iso>
   chk "[$p] none of the refused deliveries ran" "$(count rf)" 0
   ghdl rf:recv "$BF"; expect_status "[$p] control: the correctly signed body runs" 200
 
+  say "[$p] a method the verb does not accept is 405 before verification"
+  local meth
+  for meth in GET PUT DELETE; do
+    RS="$(curl -gs --max-time 30 -o "$RUN_DIR/rm.body" -D "$RUN_DIR/rm.hdr" -w '%{http_code}' -X "$meth" "$B/v1/rf:recv")"
+    RH="$(tr '[:upper:]' '[:lower:]' < "$RUN_DIR/rm.hdr" | tr -d '\r')"; RB="$(cat "$RUN_DIR/rm.body")"
+    expect_status "[$p] $meth with no signature" 405
+    has "[$p] $meth names POST in Allow" 'allow: post' "$RH"
+    hasnt "[$p] $meth is not a signature refusal" 'signature-invalid' "$RB"
+  done
+  chk "[$p] none of the refused methods ran the verb" "$(count rf)" 1
+
   route sl slack "$RUN" || return 1
   nb; local now ts; now="$(date +%s)"
   ts=$((now - 1000)); dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
