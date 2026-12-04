@@ -31,12 +31,13 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 | Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
 | Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
 | Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
+| Bound the writes | `Restact-Write-Scope: "ws/1", "ws/2/notes"` (RFC 9651 List of 1-16 Strings, each an object path after `/v1/`, held by segment: `ws/1` holds `ws/1/a`, not `ws/10`) or the Token `none`; feature `invocation-write-scope`. A write anywhere in the call tree outside it, or entering another owner's `runs_as=owner` verb, or a connector the caller does not own → `403 forbidden`; a bad field, or the field on any other route → `400`. Echoed on the response; replays carry the original's. `restact call --write-scope P` / `--write-scope-none` |
 | Long-running | → `202` + `Location: /operations/{id}` | see async below. An HTTP verb's own `202` is not this operation |
 
 Output `Content-Type` is the verb's declared `produces` (default
 `application/octet-stream`). A function whose `produces` is
 `application/vnd.restact.ui+json` is a **presentation verb** (feature
-`presentation-verbs`, ADR-0056): its output is a declarative UI document a
+`presentation-verbs`): its output is a declarative UI document a
 catalog-aware client renders; such verbs carry `role: "view"` in their
 discovery descriptor.
 
@@ -131,7 +132,7 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 | Poll an operation | `GET /operations/{id}` → AIP-151 `{done, result?, error?, metadata}` |
 | List own operations | `GET /operations` (feature `operations-listing`; owner-scoped; with auth configured an anonymous caller gets no operations: respond-async ignored, list empty, `GET` 404, `DELETE` 401) |
 | Cancel | `DELETE /operations/{id}` |
-| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; a repeat while the first is still running (even if its client timed out) → `409`, then a replay (under process isolation a worker lost without a reply, or a store fault at the commit when the host can't tell what was written, leaves the key at `409`; send a new key); `503` `unavailable` while the whole server's table of in-flight keys is full, `429` `quota` (`Retry-After: 1`) while the caller holds its share of them (retry with backoff) |
+| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; a repeat while the first is still running (even if its client timed out) → `409`, then a replay (under process isolation a worker lost without a reply, or a store fault at the commit when the host can't tell what was written, leaves the key at `409`: read back the state the call would have changed and send a new key only if the write is missing); a synchronous run that ended in an error normally keeps no result, so a repeat with the same key runs again; `503` `unavailable` while the whole server's table of in-flight keys is full, `429` `quota` (`Retry-After: 1`) while the caller holds its share of them (retry with backoff) |
 | Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`); an action (`POST …:action`) or an accessor-served write with either header is `400 invalid-input`, never ignored |
 
 ## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)

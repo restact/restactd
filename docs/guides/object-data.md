@@ -193,7 +193,7 @@ It returns `null` (`None` in Rust) when the verb is not bound to an object, as w
 
 ### Query a subtree
 
-`obj.query` returns one page of objects under a path prefix, each with its readable properties. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
+`obj.query` returns one page of objects under a path prefix, each with its readable properties. The prefix is empty or ends in `/`, as it does for the listing; any other prefix returns an empty page. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
 
 Here is a verb that lists a project's open tasks, highest priority first. Seed some tasks:
 
@@ -250,7 +250,7 @@ The options, all optional:
 
 | Option | Meaning |
 |---|---|
-| `prefix` | Only objects whose path starts with this string. Default: the whole store. |
+| `prefix` | Only objects under this path prefix. It is empty or ends in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. Default: the whole store. |
 | `orderBy` | A property name to sort by. Default: path order. The page is sorted by the property only if every declaration of that name is per-instance and its read ACL admits the caller on every object; otherwise `orderBy` is ignored and the page is in path order. A declaration by any verb counts. In that case a row reports `orderValue` `text("")` where the property is hidden from the caller and no declaration of that name lets the caller read it (each is `shared` or excludes them). Every other row reports its path: a row that no declaration covers and that holds the property, a property with a declaration the caller can read, and a property whose read ACL depends on the object (`owner` or `prop:`). |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |

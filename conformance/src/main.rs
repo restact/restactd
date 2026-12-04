@@ -22,6 +22,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod write_scope;
 use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
@@ -202,6 +203,15 @@ impl Runner {
         }
         self.records.push(Record::new(id, Outcome::Skip(reason.to_string())));
     }
+}
+
+fn forced_features() -> Vec<String> {
+    std::env::var("RESTACT_CONFORMANCE_FORCE_FEATURES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 fn require_features() -> Vec<String> {
@@ -1197,9 +1207,16 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let features = parse_features(&disc.body);
+    let mut features = parse_features(&disc.body);
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
+    // `RESTACT_CONFORMANCE_FORCE_FEATURES=a,b` runs the checks gated on those tokens against a server that does not
+    // advertise them, so a check written ahead of its implementation fails on the behaviour it asserts.
+    let forced = forced_features();
+    if !forced.is_empty() {
+        eprintln!("forced features (not read from discovery): {}", forced.join(", "));
+    }
+    features.extend(forced);
     let coupled = matches!(advertised_binding(&disc.body).as_str(), "strict");
     client::COUPLED_BINDING.store(coupled, std::sync::atomic::Ordering::Relaxed);
     client::ANCHOR_DEPLOYS.store(coupled, std::sync::atomic::Ordering::Relaxed);
@@ -1669,22 +1686,59 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 204).and_then(|_| contains(&r.allow.clone().unwrap_or_default(), "POST"))
     });
 
-    // Draft §taxonomy (Idempotency-Key): honouring the key is optional and has no feature token, so a
-    // server that re-executes is skipped; one that honours it must replay the original.
-    r.run_cond("REC/IDEM-01", |c| {
+    // Draft §taxonomy (Idempotency-Key): a server that advertises `idempotency-key` honours the key, so a
+    // repeat with the same key replays the original result (or is refused for a different payload).
+    // The draft lets a server ignore the key of the anonymous principal, so with no token a repeat that
+    // re-executes is the server declining, not a failure; a server that replays still passes.
+    let idem_anon = r.anonymous;
+    r.run("REC/IDEM-01", Level::Optional("idempotency-key"), |c| {
         let h = &[("idempotency-key", "conf-K1")];
         c.send("POST", "/v1/conf:run", h, Some(b"echo one"))?;
         let replay = c.send("POST", "/v1/conf:run", h, Some(b"echo two"))?;
         if replay.status == 200 && replay.body.contains("two") && !replay.body.contains("one") {
-            return Ok(Some("the server does not honour Idempotency-Key (the repeat re-executed)".into()));
+            if idem_anon {
+                return Err(format!("{UNAVAILABLE}no RESTACT_CONFORMANCE_TOKEN: the server ignored an Idempotency-Key from the anonymous principal"));
+            }
+            return Err("the server advertises idempotency-key but the repeat re-executed".into());
         }
         // The repeat carries a different payload, which the draft lets a server refuse.
         if replay.status == 422 {
-            return contains(&replay.body, "invalid-input").map(|_| None);
+            return contains(&replay.body, "invalid-input");
         }
         status(&replay, 200)?;
-        contains(&replay.body, "one")?;
-        Ok(None)
+        contains(&replay.body, "one")
+    });
+
+    // A deploy's `calls` entry is a verb route on this server, never a URL: a scheme-qualified entry is refused
+    // whole and nothing is deployed. A path that is not UTF-8 once decoded is a client error with a problem body
+    // on the data plane, and a `verb=` route that is not UTF-8 is refused at deploy.
+    r.run("CORE/CALLS-SCHEME-01", Must, |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let d = c.send("POST", "/v1/modules?verb=conf-cs:a&kind=action&calls=https://other.example/v1/a:b", &ct, Some(&wc))?;
+        vnd_problem(&d, 400, "invalid-input")?;
+        let disc = c.send("GET", "/.well-known/restact", &[], None)?;
+        if disc.body.contains("conf-cs:a") {
+            return Err("the refused deploy reached discovery".into());
+        }
+        Ok(())
+    });
+    r.run("CORE/PATH-UTF8-01", Must, |c| {
+        let g = c.send("GET", "/v1/conf-u8%FF", &[], None)?;
+        vnd_problem(&g, 400, "invalid-input").map_err(|e| format!("GET: {e}"))?;
+        let p = c.send("PUT", "/v1/conf-u8%FF", &[("content-type", "application/json")], Some(b"{\"k\":\"v\"}"))?;
+        vnd_problem(&p, 400, "invalid-input").map_err(|e| format!("PUT: {e}"))
+    });
+    r.run("CORE/PATH-UTF8-02", Must, |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let d = c.send("POST", "/v1/modules?verb=conf-u8d%FF:x&kind=action", &ct, Some(&wc))?;
+        vnd_problem(&d, 400, "invalid-input")?;
+        let disc = c.send("GET", "/.well-known/restact", &[], None)?;
+        if disc.body.contains("conf-u8d") {
+            return Err("the refused deploy reached discovery".into());
+        }
+        Ok(())
     });
 
     // Optional features, gated on the advertised set. Draft §Conformance.
@@ -1971,6 +2025,52 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    // The verb tier's `query` prefix is empty or ends in '/', as the object-listing prefix; any other
+    // prefix returns a `query-page` with no rows and no cursor (Objects, Object Data Access). The
+    // control proves the probe verb reaches the query, so the empty pages are the prefix rule's.
+    if r.features.contains("source-languages") && disc.body.contains("text/javascript") {
+        r.run("OPT/OBJQUERY-PREFIX-01", Optional("verb-object-query"), |c| {
+            let hj = [("content-type", "application/json")];
+            for p in ["confqpfx/a/1", "confqpfx/a/2", "confqpfx/ab/1", "confqpfxz/1"] {
+                stored(&c.send("PUT", &format!("/v1/{p}"), &hj, Some(br#"{"k":"v"}"#))?)?;
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=confqpfxtool:q&kind=function&exec=public&lang=text/javascript&wall_ms=30000",
+                    &[("content-type", "text/javascript")],
+                    Some(br#"function invoke(i){ return JSON.stringify(obj.query(JSON.parse(i))); }"#),
+                )?,
+                201,
+            )?;
+            let page = |c: &Client, prefix: &str, limit: u32| -> Result<serde_json::Value, String> {
+                let input = serde_json::json!({"prefix": prefix, "limit": limit}).to_string();
+                let got = c.send("GET", &qin("/v1/confqpfxtool:q", &input), &[], None)?;
+                status(&got, 200)?;
+                serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))
+            };
+            let ctrl = page(c, "confqpfx/a/", 50)?;
+            let rows = ctrl["objects"].as_array().ok_or("`objects` must be an array")?;
+            if rows.len() != 2 {
+                return Err(format!("control: confqpfx/a/ must list its two objects: {ctrl}"));
+            }
+            let first = page(c, "confqpfx/a/", 1)?;
+            if first["cursor"].is_null() {
+                return Err(format!("control: a one-row page of two must carry a cursor: {first}"));
+            }
+            for bad in ["confqpfx", "confqpfx/a", "confqpfx/a/1", "/confqpfx/", "confqpfx//a/", "confqpfx/@x/"] {
+                for limit in [1, 50] {
+                    let got = page(c, bad, limit)?;
+                    if got["objects"].as_array().is_none_or(|a| !a.is_empty()) || !got["cursor"].is_null() {
+                        return Err(format!("prefix '{bad}' (limit {limit}) must give a page with no rows and no cursor: {got}"));
+                    }
+                }
+            }
+            Ok(())
+        });
+    } else {
+        r.skip("OPT/OBJQUERY-PREFIX-01", "needs a JS source tier to author the probe verb");
+    }
     // Property removal on the data plane (ADR-0127 D2, restact#197): a JSON `null` member in a
     // PUT body removes that property. Gated on the put-null-removes feature.
     r.run("OPT/PUTNULL-01", Optional("put-null-removes"), |c| {
@@ -4279,6 +4379,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // than running with a `Bearer ` empty token and FAILing.
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
+    write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
@@ -4742,6 +4843,42 @@ fn webhook_headers(scheme: &str, key: &[u8], ts: u64, msg_id: &str, body: &[u8])
             vec![("webhook-id".into(), msg_id.into()), ("webhook-timestamp".into(), t), ("webhook-signature".into(), format!("v1,{mac}"))]
         }
     }
+}
+
+/// A verify-gated action accepts POST only: any other method is `405` with `Allow` before verification, so the
+/// refusal needs no signature and carries no `signature-invalid` code.
+fn webhook_method_check(c: &Client) -> Result<(), String> {
+    let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
+        return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
+    };
+    let owner = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_OWNER").ok().filter(|p| !p.is_empty()).ok_or_else(|| {
+        format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_OWNER names no subject for the secret's verifiers member")
+    })?;
+    let key = format!("conformance-webhook-key-{}-padding", httpv_fresh_key("method"));
+    let route = "confwhmethod:recv";
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
+    let put = c.send(
+        "PUT",
+        &format!("/v1/{mount}/confwhmethod"),
+        &[("content-type", "application/json")],
+        Some(serde_json::json!({"value": key, "verifiers": verifiers}).to_string().as_bytes()),
+    )?;
+    if !(200..300).contains(&put.status) {
+        return Err(format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", put.status, truncate(&put.body)));
+    }
+    httpv_deploy(c, route, "action", &format!("&exec=public&runs_as=owner&verify=github&verify_secret={mount}/confwhmethod"))?;
+    let anon = c.anonymous();
+    for method in ["GET", "PUT", "DELETE"] {
+        let r = anon.send(method, &format!("/v1/{route}"), &[], None)?;
+        status(&r, 405).map_err(|e| format!("{method} with no signature: {e}"))?;
+        if r.body.contains("signature-invalid") {
+            return Err(format!("{method}: the refusal came from verification, not method routing: {}", truncate(&r.body)));
+        }
+        if !r.allow.clone().unwrap_or_default().contains("POST") {
+            return Err(format!("{method}: the 405 carries no Allow naming POST"));
+        }
+    }
+    Ok(())
 }
 
 /// One scheme: a correctly signed delivery runs the verb and its redelivery is the replay; a bad signature, a
@@ -5611,6 +5748,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/WEBHOOK-STRIPE", wtok, |c| webhook_scheme_check(c, "stripe", &listed));
         r.run("OPT/WEBHOOK-SLACK", wtok, |c| webhook_scheme_check(c, "slack", &listed));
         r.run("OPT/WEBHOOK-STANDARD", wtok, |c| webhook_scheme_check(c, "standard-webhooks", &listed));
+        r.run("OPT/WEBHOOK-METHOD", wtok, webhook_method_check);
     }
 
     // Discovery: an HTTP verb's descriptor carries `httpVerb`, and names the world and interfaces it imports.
