@@ -1,8 +1,8 @@
 //! Grant contexts: a delegated grant held by a client actor, exchanged for short-lived tokens.
 //!
-//! A grant context keeps one rotating secret on disk. Every exchange retires the secret it
-//! presents, so the exchange runs under a per-context file lock, re-reads the secret inside it
-//! and saves the new one before the token is used (ADR-0192, ADR-0109 D8).
+//! A grant context keeps one rotating secret, on disk or in the login Keychain on macOS. Every exchange
+//! retires the secret it presents, so the exchange runs under a per-context file lock, re-reads the
+//! secret inside it and saves the new one before the token is used (ADR-0192, ADR-0109 D8).
 
 use crate::config;
 use crate::discovery::DiscoveryDoc;
@@ -112,6 +112,12 @@ pub struct GrantRecord {
     pub secret: Option<Secret>,
 }
 
+/// A grant id a route can carry; the host's ids are of this shape, and a record or argument outside it is refused.
+pub fn valid_grant_id(id: &str) -> bool {
+    // "." and ".." are URL dot segments: a route built from one names a different resource.
+    !matches!(id, "" | "." | "..") && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
+}
+
 impl GrantRecord {
     pub fn to_toml(&self) -> String {
         // Plain scalars and strings: serialization cannot fail.
@@ -123,6 +129,10 @@ impl GrantRecord {
             .map_err(|e| anyhow::anyhow!("invalid grant record: {}", e.message()))?;
         if r.format != GRANT_FORMAT {
             anyhow::bail!("unsupported grant record format {}", r.format);
+        }
+        // The id reaches a request path and a shell line; the message never carries it.
+        if !valid_grant_id(&r.grant_id) {
+            anyhow::bail!("invalid grant record: the grant id has characters a route cannot carry");
         }
         Ok(r)
     }
@@ -141,8 +151,8 @@ pub enum GrantError {
     Plaintext(String),
     Store(String),
     LockTimeout { context: String, path: String },
-    /// This build cannot keep the grant secret on this platform.
-    Unavailable(String),
+    /// The host revoked the grant but its local copy could not be removed.
+    RevokedKept(String),
     Usage(String),
 }
 
@@ -154,10 +164,11 @@ impl GrantError {
             | GrantError::Server { .. }
             | GrantError::SubjectMismatch => exit::FAILED,
             GrantError::Refused { status, .. } => exit::for_http_status(*status),
-            GrantError::Unsupported { .. } | GrantError::Unavailable(_) => exit::UNSUPPORTED,
+            GrantError::Unsupported { .. } => exit::UNSUPPORTED,
             GrantError::Transport(_) => exit::TRANSPORT,
             GrantError::Plaintext(_)
             | GrantError::Store(_)
+            | GrantError::RevokedKept(_)
             | GrantError::LockTimeout { .. }
             | GrantError::Usage(_) => exit::USAGE,
         }
@@ -195,7 +206,7 @@ impl fmt::Display for GrantError {
                 "timed out waiting for the lock on the grant for context {context} ({path}); another restact process is refreshing it"
             ),
             GrantError::Transport(m)
-            | GrantError::Unavailable(m)
+            | GrantError::RevokedKept(m)
             | GrantError::Plaintext(m)
             | GrantError::Store(m)
             | GrantError::Usage(m) => f.write_str(m),
@@ -204,22 +215,6 @@ impl fmt::Display for GrantError {
 }
 
 impl std::error::Error for GrantError {}
-
-/// macOS keeps grant secrets in the Keychain, which this build has no store for: the file store is
-/// refused there, so a synced dotfile never becomes a secret store.
-pub fn refuse_without_keychain(macos: bool) -> Result<(), GrantError> {
-    if macos {
-        return Err(GrantError::Unavailable(
-            "the Keychain store for grant secrets is not available in this build, and grants are not kept in a file on macOS".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// [`refuse_without_keychain`] for the platform this binary runs on.
-pub fn check_platform() -> Result<(), GrantError> {
-    refuse_without_keychain(cfg!(target_os = "macos"))
-}
 
 /// An exclusive lock on `grants/AGENT.lock`, released on drop.
 pub struct Lock(std::fs::File);
@@ -233,6 +228,10 @@ impl Drop for Lock {
 /// Where a context's grant record lives.
 pub trait SecretStore: Send + Sync {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError>;
+    /// The record without its secret, for callers that never use it, so a Keychain store asks for nothing.
+    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.load(context)
+    }
     /// Durable: temp file, fsync, rename, fsync the directory.
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError>;
     /// Takes the context's lock, so it waits for a refresh in flight; the lock file stays.
@@ -362,6 +361,377 @@ impl SecretStore for FileStore {
     }
 }
 
+// ---- the Keychain seam ----------------------------------------------------------------------
+
+/// Where the secret of a Keychain-stored grant lives, by account: the grant id, so a context
+/// that is made over never shares an item with the grant it replaces. The macOS Keychain
+/// implements it; tests drive the same store logic through `MemoryVault`.
+pub trait SecretVault: Send + Sync {
+    fn get(&self, account: &str) -> Result<Option<Secret>, GrantError>;
+    fn set(&self, account: &str, secret: &Secret) -> Result<(), GrantError>;
+    /// Deleting a secret that is not there is fine.
+    fn delete(&self, account: &str) -> Result<(), GrantError>;
+}
+
+/// The record store for `store = "keychain"`: the non-secret record in `grants/AGENT.toml`, the
+/// secret in the vault under the record's grant id.
+pub struct KeychainStore<V: SecretVault> {
+    files: FileStore,
+    vault: V,
+}
+
+impl<V: SecretVault> KeychainStore<V> {
+    /// `config` is the path of `config.toml`, as for [`FileStore::new`].
+    pub fn new(config: &Path, vault: V) -> KeychainStore<V> {
+        KeychainStore { files: FileStore::new(config), vault }
+    }
+
+    /// A vault error as exit 2 naming the Keychain; the vault's own text carries no secret.
+    fn vault_err(what: &str, whose: &str, e: GrantError) -> GrantError {
+        GrantError::Store(format!("the Keychain could not {what} the grant secret of {whose}: {e}"))
+    }
+
+    /// A failed delete leaves an item only the user can remove, so the message carries the command.
+    fn delete_err(whose: &str, account: &str, e: GrantError) -> GrantError {
+        if !valid_grant_id(account) {
+            return GrantError::Store(format!("the Keychain could not delete the grant secret of {whose}: {e}"));
+        }
+        GrantError::Store(format!(
+            "the Keychain could not delete the grant secret of {whose}: {e}; remove the item with `security delete-generic-password -s restact -a {account}`"
+        ))
+    }
+}
+
+impl<V: SecretVault> SecretStore for KeychainStore<V> {
+    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.files.load(context)
+    }
+
+    fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        let Some(mut rec) = self.files.load(context)? else {
+            return Ok(None);
+        };
+        // A record that keeps its secret in the file (or has none left) never asks the Keychain.
+        if rec.store == StoreKind::Keychain && !rec.ended {
+            rec.secret = self
+                .vault
+                .get(&rec.grant_id)
+                .map_err(|e| Self::vault_err("read", &format!("context {context}"), e))?;
+        }
+        Ok(Some(rec))
+    }
+
+    /// The secret goes to the Keychain first, so a failure there writes no record.
+    fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
+        self.save_noting(context, record, &mut false)
+    }
+
+    fn delete(&self, context: &str) -> Result<(), GrantError> {
+        let lock = self.files.lock(context, Duration::from_secs(LOCK_WAIT_SECS))?;
+        self.delete_locked(context, &lock)
+    }
+
+    fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError> {
+        self.files.lock(context, wait)
+    }
+}
+
+/// What `grant` commands need of a store beyond [`SecretStore`].
+pub trait GrantStore: SecretStore {
+    fn kind(&self) -> StoreKind;
+    /// The grant files, for paths and the directory listing.
+    fn files(&self) -> &FileStore;
+    /// Remove the record, and the secret it names, while the caller holds the context's lock.
+    fn delete_locked(&self, context: &str, held: &Lock) -> Result<(), GrantError>;
+    /// Drop the secret of a grant that no context holds any more. Absent is fine.
+    fn forget_secret(&self, grant_id: &str) -> Result<(), GrantError>;
+    /// [`SecretStore::save`], setting `reached_secret_store` once the secret is written to a separate
+    /// store, so a caller that undoes the save removes an item only if one exists.
+    fn save_noting(
+        &self,
+        context: &str,
+        record: &GrantRecord,
+        reached_secret_store: &mut bool,
+    ) -> Result<(), GrantError>;
+}
+
+impl GrantStore for FileStore {
+    fn kind(&self) -> StoreKind {
+        StoreKind::File
+    }
+    fn files(&self) -> &FileStore {
+        self
+    }
+    fn delete_locked(&self, context: &str, held: &Lock) -> Result<(), GrantError> {
+        self.delete_held(context, held)
+    }
+    fn forget_secret(&self, _grant_id: &str) -> Result<(), GrantError> {
+        Ok(())
+    }
+    /// The secret lives in the record, so there is no separate item to track.
+    fn save_noting(&self, context: &str, record: &GrantRecord, _reached: &mut bool) -> Result<(), GrantError> {
+        self.save(context, record)
+    }
+}
+
+impl<V: SecretVault> GrantStore for KeychainStore<V> {
+    fn kind(&self) -> StoreKind {
+        StoreKind::Keychain
+    }
+    fn files(&self) -> &FileStore {
+        &self.files
+    }
+    /// The item is found through the record, and a failed delete keeps the record that names it.
+    fn delete_locked(&self, context: &str, held: &Lock) -> Result<(), GrantError> {
+        if let Some(rec) = self.files.load(context)? {
+            self.vault
+                .delete(&rec.grant_id)
+                .map_err(|e| Self::delete_err(&format!("context {context}"), &rec.grant_id, e))?;
+        }
+        self.files.delete_held(context, held)
+    }
+    fn forget_secret(&self, grant_id: &str) -> Result<(), GrantError> {
+        self.vault
+            .delete(grant_id)
+            .map_err(|e| Self::delete_err(&format!("grant {grant_id}"), grant_id, e))
+    }
+    fn save_noting(&self, context: &str, record: &GrantRecord, reached_secret_store: &mut bool) -> Result<(), GrantError> {
+        if let Some(secret) = &record.secret {
+            self.vault
+                .set(&record.grant_id, secret)
+                .map_err(|e| Self::vault_err("save", &format!("context {context}"), e))?;
+            *reached_secret_store = true;
+        }
+        let mut meta = record.clone();
+        meta.secret = None;
+        meta.store = StoreKind::Keychain;
+        self.files.save(context, &meta)
+    }
+}
+
+/// A Keychain failure, `code` being its OSStatus, as exit 2 with what to do about it; the OS text never holds the secret.
+pub fn keychain_error(code: i32, os_text: &str) -> GrantError {
+    // errSecInteractionNotAllowed, errSecInteractionRequired, errSecNoDefaultKeychain, errSecNotAvailable.
+    const LOCKED: [i32; 4] = [-25308, -25315, -25307, -25291];
+    // errSecAuthFailed, errSecUserCanceled: the user answered a prompt, so the Keychain is not locked.
+    const DENIED: [i32; 2] = [-25293, -128];
+    if LOCKED.contains(&code) {
+        GrantError::Store(format!(
+            "the login Keychain is locked or unavailable: {os_text}; run `security unlock-keychain`"
+        ))
+    } else if DENIED.contains(&code) {
+        GrantError::Store(format!(
+            "the login Keychain refused access, a dialog was denied or cancelled: {os_text}"
+        ))
+    } else {
+        GrantError::Store(format!("the login Keychain refused: {os_text}"))
+    }
+}
+
+/// The login Keychain: one generic password per grant, service `restact`, account the grant id.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeychainSecrets;
+
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "restact";
+
+#[cfg(target_os = "macos")]
+impl SecretVault for KeychainSecrets {
+    fn get(&self, account: &str) -> Result<Option<Secret>, GrantError> {
+        use security_framework::passwords::{generic_password, PasswordOptions};
+        match generic_password(PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account)) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map(|s| Some(Secret::new(s)))
+                .map_err(|_| GrantError::Store("the Keychain item is not text".into())),
+            Err(e) if e.code() == security_framework_sys::base::errSecItemNotFound => Ok(None),
+            Err(e) => Err(keychain_error(e.code(), &e.to_string())),
+        }
+    }
+    fn set(&self, account: &str, secret: &Secret) -> Result<(), GrantError> {
+        security_framework::passwords::set_generic_password(
+            KEYCHAIN_SERVICE,
+            account,
+            secret.expose().as_bytes(),
+        )
+        .map_err(|e| keychain_error(e.code(), &e.to_string()))
+    }
+    fn delete(&self, account: &str) -> Result<(), GrantError> {
+        match security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, account) {
+            Err(e) if e.code() == security_framework_sys::base::errSecItemNotFound => Ok(()),
+            r => r.map_err(|e| keychain_error(e.code(), &e.to_string())),
+        }
+    }
+}
+
+/// The store this platform keeps grant secrets in: the Keychain on macOS, a file elsewhere (ADR-0192).
+#[cfg(not(target_os = "macos"))]
+pub type PlatformStore = FileStore;
+
+/// The store this platform keeps grant secrets in: the Keychain on macOS, a file elsewhere (ADR-0192).
+/// A build with the `testing` feature can also hold the file store, see [`platform_store`].
+#[cfg(target_os = "macos")]
+pub enum PlatformStore {
+    Keychain(KeychainStore<KeychainSecrets>),
+    #[cfg(feature = "testing")]
+    File(FileStore),
+}
+
+#[cfg(target_os = "macos")]
+impl PlatformStore {
+    fn inner(&self) -> &dyn GrantStore {
+        match self {
+            PlatformStore::Keychain(s) => s,
+            #[cfg(feature = "testing")]
+            PlatformStore::File(s) => s,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SecretStore for PlatformStore {
+    fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.inner().load(context)
+    }
+    fn load_meta(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
+        self.inner().load_meta(context)
+    }
+    fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
+        self.inner().save(context, record)
+    }
+    fn delete(&self, context: &str) -> Result<(), GrantError> {
+        self.inner().delete(context)
+    }
+    fn lock(&self, context: &str, wait: Duration) -> Result<Lock, GrantError> {
+        self.inner().lock(context, wait)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl GrantStore for PlatformStore {
+    fn kind(&self) -> StoreKind {
+        self.inner().kind()
+    }
+    fn files(&self) -> &FileStore {
+        self.inner().files()
+    }
+    fn delete_locked(&self, context: &str, held: &Lock) -> Result<(), GrantError> {
+        self.inner().delete_locked(context, held)
+    }
+    fn forget_secret(&self, grant_id: &str) -> Result<(), GrantError> {
+        self.inner().forget_secret(grant_id)
+    }
+    fn save_noting(&self, context: &str, record: &GrantRecord, reached: &mut bool) -> Result<(), GrantError> {
+        self.inner().save_noting(context, record, reached)
+    }
+}
+
+/// The [`PlatformStore`] beside the config file at `config`.
+///
+/// A build with the `testing` feature (the crate's own tests, never a release build) takes
+/// `RESTACT_TEST_GRANT_STORE=file` to use the file store on macOS too, so a test process never
+/// reaches the login Keychain, where an unsigned binary raises an access dialog per item.
+pub fn platform_store(config: &Path) -> PlatformStore {
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(feature = "testing")]
+        if std::env::var_os("RESTACT_TEST_GRANT_STORE").is_some_and(|v| v == "file") {
+            return PlatformStore::File(FileStore::new(config));
+        }
+        PlatformStore::Keychain(KeychainStore::new(config, KeychainSecrets))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        FileStore::new(config)
+    }
+}
+
+/// The stderr warning for a grant secret kept at `location`; none when the store is bound to the program.
+pub fn secret_location_warning(kind: StoreKind, location: &str) -> Option<String> {
+    match kind {
+        StoreKind::File => Some(format!(
+            "restact: the grant secret is stored in {location}. Programs that run as you, an agent's shell included, may be able to read it and act with this grant until it ends; keep the agent from reading it."
+        )),
+        StoreKind::Keychain => None,
+    }
+}
+
+/// An in-memory vault for tests; clones share one state.
+#[cfg(feature = "testing")]
+#[derive(Clone, Default)]
+pub struct MemoryVault(std::sync::Arc<Mutex<MemoryVaultState>>);
+
+#[cfg(feature = "testing")]
+#[derive(Default)]
+struct MemoryVaultState {
+    secrets: std::collections::HashMap<String, String>,
+    fail_get: bool,
+    fail_set: bool,
+    fail_delete: bool,
+    ops: Vec<String>,
+}
+
+#[cfg(feature = "testing")]
+#[allow(clippy::unwrap_used)]
+impl MemoryVault {
+    pub fn new() -> MemoryVault {
+        MemoryVault::default()
+    }
+    fn state(&self) -> std::sync::MutexGuard<'_, MemoryVaultState> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// What the vault holds for `account`, without going through the trait.
+    pub fn peek(&self, account: &str) -> Option<String> {
+        self.state().secrets.get(account).cloned()
+    }
+    pub fn put(&self, account: &str, secret: &str) {
+        self.state().secrets.insert(account.to_string(), secret.to_string());
+    }
+    pub fn fail_get(&self, on: bool) {
+        self.state().fail_get = on;
+    }
+    pub fn fail_set(&self, on: bool) {
+        self.state().fail_set = on;
+    }
+    pub fn fail_delete(&self, on: bool) {
+        self.state().fail_delete = on;
+    }
+    /// Every trait call so far, as `get ACCOUNT`, `set ACCOUNT` or `delete ACCOUNT`.
+    pub fn ops(&self) -> Vec<String> {
+        self.state().ops.clone()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl SecretVault for MemoryVault {
+    fn get(&self, account: &str) -> Result<Option<Secret>, GrantError> {
+        let mut s = self.state();
+        s.ops.push(format!("get {account}"));
+        if s.fail_get {
+            return Err(GrantError::Store("simulated vault failure".into()));
+        }
+        Ok(s.secrets.get(account).map(Secret::new))
+    }
+    fn set(&self, account: &str, secret: &Secret) -> Result<(), GrantError> {
+        let mut s = self.state();
+        s.ops.push(format!("set {account}"));
+        if s.fail_set {
+            return Err(GrantError::Store("simulated vault failure".into()));
+        }
+        s.secrets.insert(account.to_string(), secret.expose().to_string());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> Result<(), GrantError> {
+        let mut s = self.state();
+        s.ops.push(format!("delete {account}"));
+        if s.fail_delete {
+            return Err(GrantError::Store("simulated vault failure".into()));
+        }
+        s.secrets.remove(account);
+        Ok(())
+    }
+}
+
 /// A token for one request run.
 #[derive(Clone, Debug)]
 pub struct Token {
@@ -471,7 +841,6 @@ impl<S: SecretStore> GrantSession<S> {
     /// A new token whatever is cached.
     pub async fn refresh(&self) -> Result<Token, GrantError> {
         check_url(&self.url, self.allow_plaintext)?;
-        check_platform()?;
         let _lock = self.acquire().await?;
         // The secret is read inside the lock: another process may have rotated it since.
         let mut rec = self.store.load(&self.context)?.ok_or_else(|| {
@@ -491,8 +860,14 @@ impl<S: SecretStore> GrantSession<S> {
                 c = self.context
             )));
         }
-        let secret = rec.secret.clone().ok_or_else(|| {
-            GrantError::Store(format!("the grant file for context {} holds no secret", self.context))
+        let secret = rec.secret.clone().ok_or_else(|| match rec.store {
+            StoreKind::Keychain => GrantError::Store(format!(
+                "the Keychain holds no secret for the grant of context {c}; run `restact grant create {c}` again",
+                c = self.context
+            )),
+            StoreKind::File => {
+                GrantError::Store(format!("the grant file for context {} holds no secret", self.context))
+            }
         })?;
 
         let client = http_client(&rec.url)?;
@@ -610,7 +985,6 @@ pub async fn create_and_redeem(
     allow_plaintext: bool,
 ) -> Result<GrantRecord, GrantError> {
     check_url(url, allow_plaintext)?;
-    check_platform()?;
     let base = trim_url(url);
     let client = http_client(base)?;
 
@@ -656,6 +1030,12 @@ pub async fn create_and_redeem(
     let g: Value = serde_json::from_slice(&a.body).map_err(|_| unreadable())?;
     let text = |k: &str| g.get(k).and_then(Value::as_str).map(str::to_string);
     let id = text("id");
+    // The id reaches the record and copy-paste lines; one a route cannot carry also cannot be revoked by.
+    if id.as_deref().is_some_and(|i| !valid_grant_id(i)) {
+        return Err(GrantError::Transport(
+            "the host returned an unusable grant id, so a grant it made cannot be revoked from here".into(),
+        ));
+    }
     let (Some(subject), Some(code), Some(expires_at), Some(id)) = (
         text("subject"),
         text("code"),
@@ -695,9 +1075,13 @@ pub async fn create_and_redeem(
 /// the id and the command that ends it go to stderr.
 pub async fn revoke_reporting(url: &str, bearer: &str, grant_id: &str, allow_plaintext: bool) {
     if let Err(e) = revoke(url, bearer, grant_id, allow_plaintext).await {
-        let id = crate::output::sanitize_line(grant_id);
+        // No id outside the route alphabet is printed, so the line is never a command to paste.
+        if !valid_grant_id(grant_id) {
+            eprintln!("restact: a grant with an unusable id could not be revoked ({e}) and stays live until it ends");
+            return;
+        }
         eprintln!(
-            "restact: grant {id} could not be revoked ({e}) and stays live until it ends; revoke it with `restact grant rm {id}`"
+            "restact: grant {grant_id} could not be revoked ({e}) and stays live until it ends; revoke it with `restact grant rm -- {grant_id}`"
         );
     }
 }
@@ -729,6 +1113,9 @@ async fn redeem(
         v.get("actor").and_then(|a| field(a, "id")),
         field(&v, "grant_secret"),
     ) {
+        (Some(id), Some(_), Some(_)) if !valid_grant_id(&id) => {
+            Err(GrantError::Transport("the redeem reply carried an unusable grant id".into()))
+        }
         (Some(id), Some(actor), Some(secret)) => Ok((id, actor, Secret::new(secret))),
         _ => Err(GrantError::Transport("the redeem reply was not understood".into())),
     }
@@ -748,11 +1135,7 @@ pub async fn revoke(
     allow_plaintext: bool,
 ) -> Result<Revoked, GrantError> {
     check_url(url, allow_plaintext)?;
-    if grant_id.is_empty()
-        || !grant_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
-    {
+    if !valid_grant_id(grant_id) {
         return Err(GrantError::Usage("the grant id has characters a route cannot carry".into()));
     }
     let base = trim_url(url);
@@ -780,11 +1163,16 @@ pub async fn remove(
     bearer: &str,
     allow_plaintext: bool,
 ) -> Result<Revoked, GrantError> {
-    let rec = store.load(context)?.ok_or_else(|| {
+    let rec = store.load_meta(context)?.ok_or_else(|| {
         GrantError::Usage(format!("no grant is stored for context {context}"))
     })?;
     let r = revoke(&rec.url, bearer, &rec.grant_id, allow_plaintext).await?;
-    store.delete(context)?;
+    store.delete(context).map_err(|e| {
+        GrantError::RevokedKept(format!(
+            "grant {} was revoked on the host; only its local copy for context {context} remains: {e}",
+            rec.grant_id
+        ))
+    })?;
     Ok(r)
 }
 

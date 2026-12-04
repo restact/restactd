@@ -132,6 +132,11 @@ ring = { version = "0.17", default-features = false, optional = true }
 # geteuid, for the credentials file's owner check. Already in the tree through wasmtime.
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"], optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The login Keychain behind the grant secret store; the versions rustls-platform-verifier already resolves.
+security-framework = { version = "=3.7.0", default-features = false }
+security-framework-sys = { version = "=2.17.0", default-features = false }
+
 [dev-dependencies]
 # Turns the `testing` feature on for this crate's own unit and integration tests, so
 # `cargo test -p restact` needs no flags.

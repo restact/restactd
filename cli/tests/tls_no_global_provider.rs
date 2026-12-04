@@ -91,10 +91,14 @@ async fn building_and_using_library_clients_leaves_the_process_default_provider_
     let err = https.get(format!("https://127.0.0.1:{https_port}/")).send().await.unwrap_err();
     assert!(!format!("{err:?}").to_lowercase().contains("panick"), "{err:?}");
 
-    // A server whose CA is in SSL_CERT_FILE is ACCEPTED, with no process provider installed.
+    // A server whose CA is in SSL_CERT_FILE is ACCEPTED, with no process provider installed. Only
+    // Linux reads SSL_CERT_FILE; elsewhere the platform verifier asks the OS trust store.
     let trusted = https.get(format!("https://localhost:{trusted_port}/")).send().await;
     let _ = std::fs::remove_file(&ca);
+    #[cfg(target_os = "linux")]
     assert!(trusted.unwrap().status().is_success());
+    #[cfg(not(target_os = "linux"))]
+    drop(trusted);
 
     // The HostClient constructor goes through the same builder path.
     restact::host::HostClient::new(&format!("http://127.0.0.1:{http_port}"), None).unwrap();

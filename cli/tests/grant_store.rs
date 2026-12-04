@@ -252,3 +252,12 @@ fn a_grant_context_is_an_ordinary_context_entry_an_older_binary_can_read() {
     // And the credentials file is not where a grant's secret goes.
     assert!(!d.0.join("credentials.toml").exists());
 }
+
+#[test]
+fn a_dot_segment_is_not_a_grant_id() {
+    // "." and ".." are normalised out of a URL path, so the route would name another resource.
+    assert!(!restact::grant::valid_grant_id("."));
+    assert!(!restact::grant::valid_grant_id(".."));
+    assert!(restact::grant::valid_grant_id("g.1"));
+    assert!(restact::grant::valid_grant_id("..g"));
+}
