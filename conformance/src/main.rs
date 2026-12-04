@@ -4845,8 +4845,8 @@ fn webhook_headers(scheme: &str, key: &[u8], ts: u64, msg_id: &str, body: &[u8])
     }
 }
 
-/// The deploy parameters of a webhook receiver. `runs_as` only where `runs-as-owner` is advertised: elsewhere the
-/// server refuses the parameter, and a verified delivery needs no owner authority (HTTP Verbs §Execution identity).
+/// `&runs_as=owner` where `runs-as-owner` is advertised, else nothing: a server without the token refuses the
+/// parameter, and these deliveries use no owner authority (HTTP Verbs §Cost of a delivery).
 fn webhook_runs_as(owner_run: bool) -> &'static str {
     if owner_run { "&runs_as=owner" } else { "" }
 }

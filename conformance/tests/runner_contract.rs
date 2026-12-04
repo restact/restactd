@@ -872,9 +872,10 @@ fn script_compose_deny_runs_when_composition_is_advertised() {
 
 // ---- webhook receivers deploy runs_as only with runs-as-owner (restactd#1937) -------------------
 
-/// Advertises HTTP verbs and webhook verification, with or without `runs-as-owner`. Like a server
-/// without it, a deploy that names `runs_as` is refused `400` there. A deployed receiver answers
-/// a non-POST method `405` and an unsigned POST `403` `signature-invalid`.
+/// Advertises HTTP verbs and webhook verification, with or without `runs-as-owner`. Without it, a
+/// deploy naming `runs_as` is refused `400`, as the draft's unrecognized-parameter rule requires. A
+/// deployed receiver answers a non-POST method `405` and every POST `403` `signature-invalid`
+/// `missing-header`.
 fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub::Stub {
     let mut features = vec!["verb-http-handler", "webhook-verification"];
     if runs_as_owner {
@@ -919,8 +920,10 @@ fn webhook_deploys_runs_as(runs_as_owner: bool) {
     let r = webhook_run(&srv, "OPT/WEBHOOK-");
     // METHOD needs no signature, so against this stub it passes once its deploy is accepted.
     assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "PASS", "{}", r.dump());
+    // Each scheme check gets past its deploy and its first refusal; this stub refuses every POST the same way, so the
+    // second refusal is where it stops.
     for id in ["OPT/WEBHOOK-GITHUB", "OPT/WEBHOOK-STRIPE", "OPT/WEBHOOK-SLACK", "OPT/WEBHOOK-STANDARD"] {
-        assert!(!r.detail(id).contains("deploying"), "{id} failed at its deploy:\n{}", r.dump());
+        assert!(r.detail(id).contains("a signature made with another key"), "{id} stopped early:\n{}", r.dump());
     }
     let seen = deploys.lock().unwrap().clone();
     assert_eq!(seen.len(), 5, "one deploy per check: {seen:?}");
