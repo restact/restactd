@@ -1676,6 +1676,13 @@ fn the_dump_comparison_ignores_row_order_but_not_rows() {
     assert_eq!(pg::normalize_dump(a), pg::normalize_dump(b));
     assert_ne!(pg::normalize_dump(a), pg::normalize_dump(c));
     assert!(pg::normalize_dump(a).contains("x\t1\ny\t2\n\\.\n"), "{}", pg::normalize_dump(a));
+    // Each block sorts on its own, an empty block passes through, an escaped `\\.` row is data, and a row
+    // that looks like a `\restrict` line inside a block is kept.
+    let multi = "COPY public.e (a) FROM stdin;\n\\.\nCOPY public.u (a) FROM stdin;\nz\n\\\\.\n\\restrict r\n\\.\nSET x;\nCOPY public.v (a) FROM stdin;\nb\na\n\\.\n";
+    assert_eq!(
+        pg::normalize_dump(multi),
+        "COPY public.e (a) FROM stdin;\n\\.\nCOPY public.u (a) FROM stdin;\n\\\\.\n\\restrict r\nz\n\\.\nSET x;\nCOPY public.v (a) FROM stdin;\na\nb\n\\.\n"
+    );
 }
 
 #[cfg(feature = "postgres")]
@@ -1763,9 +1770,6 @@ mod pg {
         let mut out = String::with_capacity(raw.len());
         let mut rows: Option<Vec<&str>> = None;
         for l in raw.lines() {
-            if l.starts_with("\\restrict ") || l.starts_with("\\unrestrict ") {
-                continue;
-            }
             match rows.as_mut() {
                 Some(r) if l != "\\." => r.push(l),
                 Some(r) => {
@@ -1777,6 +1781,7 @@ mod pg {
                     out.push_str("\\.\n");
                     rows = None;
                 }
+                None if l.starts_with("\\restrict ") || l.starts_with("\\unrestrict ") => {}
                 None => {
                     out.push_str(l);
                     out.push('\n');
