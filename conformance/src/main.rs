@@ -22,6 +22,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod write_scope;
 use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
@@ -202,6 +203,15 @@ impl Runner {
         }
         self.records.push(Record::new(id, Outcome::Skip(reason.to_string())));
     }
+}
+
+fn forced_features() -> Vec<String> {
+    std::env::var("RESTACT_CONFORMANCE_FORCE_FEATURES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 fn require_features() -> Vec<String> {
@@ -1197,9 +1207,16 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let features = parse_features(&disc.body);
+    let mut features = parse_features(&disc.body);
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
+    // `RESTACT_CONFORMANCE_FORCE_FEATURES=a,b` runs the checks gated on those tokens against a server that does not
+    // advertise them, so a check written ahead of its implementation fails on the behaviour it asserts.
+    let forced = forced_features();
+    if !forced.is_empty() {
+        eprintln!("forced features (not read from discovery): {}", forced.join(", "));
+    }
+    features.extend(forced);
     let coupled = matches!(advertised_binding(&disc.body).as_str(), "strict");
     client::COUPLED_BINDING.store(coupled, std::sync::atomic::Ordering::Relaxed);
     client::ANCHOR_DEPLOYS.store(coupled, std::sync::atomic::Ordering::Relaxed);
@@ -2941,16 +2958,19 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // the `source-languages` feature (advertised only when a runtime is registered)
     // so these run on every JS-capable backend and skip cleanly elsewhere. Source
     // is uploaded inline, so no extra fixture is required.
-    r.run("OPT/JS-COMPOSE-DENY", Optional("source-languages"), |c| {
-        // compose is gated by allowed_calls: a target not declared via `calls=`
-        // is denied (not-declared → 403), exactly as for a wasm verb.
-        let src = br#"function invoke(i){ return compose("noexist:verb", i); }"#;
-        let h = [("content-type", "text/javascript")];
-        let dep = c.send("POST", "/v1/modules?verb=jsx-nc:go&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
-        status(&dep, 201)?;
-        let inv = c.send("POST", "/v1/jsx-nc:go", &[], Some(b"x"))?;
-        status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
-    });
+    // Without `composition` a script is granted no `compose` at all, so there is no 403 to check.
+    if gate(r, "OPT/JS-COMPOSE-DENY", "composition") {
+        r.run("OPT/JS-COMPOSE-DENY", Optional("source-languages"), |c| {
+            // compose is gated by allowed_calls: a target not declared via `calls=`
+            // is denied (not-declared → 403), exactly as for a wasm verb.
+            let src = br#"function invoke(i){ return compose("noexist:verb", i); }"#;
+            let h = [("content-type", "text/javascript")];
+            let dep = c.send("POST", "/v1/modules?verb=jsx-nc:go&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
+            status(&dep, 201)?;
+            let inv = c.send("POST", "/v1/jsx-nc:go", &[], Some(b"x"))?;
+            status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
+        });
+    }
     if gate(r, "OPT/JS-OBJECT-DENY", "object-data-access") {
         r.run("OPT/JS-OBJECT-DENY", Optional("source-languages"), |c| {
             // object data withheld at deploy (`object=deny`) → forbidden (403) at invoke.
@@ -3218,14 +3238,16 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // to JS. Gated on the finer `text/x-python` signal so they skip on a host with
     // only the JS runtime registered (where `source-languages` is still advertised).
     if has_py {
-        r.run("OPT/PY-COMPOSE-DENY", Optional("source-languages"), |c| {
-            let src = b"def invoke(i): return compose(\"noexist:verb\", i)";
-            let h = [("content-type", "text/x-python")];
-            let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
-            status(&dep, 201)?;
-            let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
-            status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
-        });
+        if gate(r, "OPT/PY-COMPOSE-DENY", "composition") {
+            r.run("OPT/PY-COMPOSE-DENY", Optional("source-languages"), |c| {
+                let src = b"def invoke(i): return compose(\"noexist:verb\", i)";
+                let h = [("content-type", "text/x-python")];
+                let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
+                status(&dep, 201)?;
+                let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
+                status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
+            });
+        }
         if gate(r, "OPT/PY-OBJECT-DENY", "object-data-access") {
             r.run("OPT/PY-OBJECT-DENY", Optional("source-languages"), |c| {
                 let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
@@ -4221,6 +4243,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // than running with a `Bearer ` empty token and FAILing.
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
+    write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
