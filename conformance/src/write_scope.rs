@@ -190,6 +190,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     // has nothing to scope there.
     let object_cas = r.features.contains("object-cas");
     let accessor_dispatch = r.features.contains("bare-path-accessor-dispatch");
+    let accessor_verbs = r.features.contains("active-properties");
 
     // The six rows of the stranger's action: Bob's public action writes wherever the caller names.
     r.run("OPT/WSCOPE-ROWS", opt, |c| {
@@ -426,8 +427,10 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         ok2xx(&r3, "a PUT inside the scope")?;
         has(c, &a, "wsput/held", r#""k":"new""#, "the permitted PUT")
     });
-    // PATCH reaches an accessor verb, so the cell needs accessor dispatch; it skips where the server does not advertise it.
-    if !accessor_dispatch {
+    // PATCH reaches an :update accessor verb, so the cell needs accessor verbs (active-properties) and their bare-path dispatch.
+    if !accessor_verbs {
+        r.absent("OPT/WSCOPE-PATCH", "active-properties");
+    } else if !accessor_dispatch {
         r.absent("OPT/WSCOPE-PATCH", "bare-path-accessor-dispatch");
     } else if gate_js(r, has_js, "OPT/WSCOPE-PATCH") {
     r.run("OPT/WSCOPE-PATCH", opt, |c| {
