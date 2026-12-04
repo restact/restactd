@@ -457,18 +457,19 @@ row_dependent_leg() {
 # through a verb. The same prefix ordered by an undeclared column is a static order and answers 200.
 # Needs mint. $1 = backend label; $2 = seed (declare, deploy and store the rows) or check (rows already there).
 scan_bound_leg() {
-  local p="$1" mode="$2" A out c cfg tok tok_next n=0 stored=0 rows=10200
+  local p="$1" mode="$2" A out c cfg tok tok_next n=0 stored=0 rows=10001
   A=(-H "Authorization: Bearer $(mint alice)")
   say "[$p] A row-dependent ordering over more rows than one call may examine is 501"
   if [ "$mode" = seed ]; then
     code "[$p] declare bnd:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=bnd:decl&exec=public&kind=action&lang=text/javascript&$WALL"
     code "[$p] bnd: m readable by its row's owner only" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/bnd:decl/props"
     code "[$p] deploy q:bord" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:bord&exec=public&kind=function&lang=text/javascript&$WALL"
-    # One curl process: the rows go in as a batch from a config file. The first few connections of a batch
-    # can fail, so there are more rows than the bound needs.
+    # One curl process: the rows go in as a batch from a config file (a `next` after the last entry would be
+    # "no URL specified" and abort the transfers still queued), and each answer is counted.
     cfg="$RUN_DIR/bound-seed.curl"; tok="$(mint alice)"
-    seq 0 $((rows - 1)) | awk -v b="$B" -v t="$tok" '{ printf "%surl = \"http://%s/v1/bnd/r%05d\"\nrequest = \"PUT\"\nheader = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json\"\ndata = \"{\\\"m\\\":\\\"x\\\",\\\"body\\\":\\\"x\\\"}\"\noutput = \"/dev/null\"\n", (NR > 1 ? "next\n" : ""), b, $1, t }' > "$cfg"
-    curl -gs -Z --parallel-max 8 -K "$cfg"
+    seq 0 $((rows - 1)) | awk -v b="$B" -v t="$tok" '{ printf "%surl = \"http://%s/v1/bnd/r%05d\"\nrequest = \"PUT\"\nheader = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json\"\ndata = \"{\\\"m\\\":\\\"x\\\",\\\"body\\\":\\\"x\\\"}\"\noutput = \"/dev/null\"\nwrite-out = \"%%{http_code}\\n\"\n", (NR > 1 ? "next\n" : ""), b, $1, t }' > "$cfg"
+    out="$(curl -gs -Z --parallel-max 8 -K "$cfg" | sort | uniq -c | tr -s ' \n' ' ')"
+    [ "$out" = " $rows 201 " ] && ok "[$p] all $rows seed PUTs answered 201" || bad "[$p] wanted $rows PUTs answered 201, got '$out'"
   fi
   # The listing counts what is stored: more than the bound, or the 501 below proves nothing.
   tok_next=""
@@ -478,7 +479,7 @@ scan_bound_leg() {
     tok_next="$(printf '%s' "$out" | pagetok_of)"
     [ -n "$tok_next" ] || break
   done
-  [ "$stored" -gt 10000 ] && ok "[$p] $stored rows are stored under bnd/ (past the 10000 bound)" || bad "[$p] wanted more than 10000 rows under bnd/, found $stored"
+  [ "$stored" = "$rows" ] && ok "[$p] all $rows rows are stored under bnd/ (past the 10000 bound)" || bad "[$p] wanted $rows rows under bnd/, found $stored"
   out="$(q q:bord '{"prefix":"bnd/","orderBy":"body","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
   [ "$c" = 200 ] && ok "[$p] control: a static order over $stored rows is 200" || bad "[$p] control: wanted 200, got HTTP $c: '$out'"
   out="$(q q:bord '{"prefix":"bnd/","orderBy":"m","limit":5}' -w '\n%{http_code}' "${A[@]}")"; c="${out##*$'\n'}"
