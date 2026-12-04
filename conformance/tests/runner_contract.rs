@@ -881,16 +881,19 @@ struct PatchState {
 }
 
 /// A server that runs JavaScript and advertises write scope; `dispatches_accessors` adds the
-/// `bare-path-accessor-dispatch` token. `accept_accessor` is the status of the `:update` accessor deploy (a refusal
+/// `bare-path-accessor-dispatch` token and `accessor_verbs` the `active-properties` token. `accessor_status` is the status of the `:update` accessor deploy (a refusal
 /// is 400 invalid-input as restact-js answers, other deploys always land). The stub reads the scope from the order of
 /// the PATCHes on `wspatch/o1`: the first is outside the scope (403, object untouched), the next is inside it.
-fn patch_server(dispatches_accessors: bool, accessor_status: u16) -> (stub::Stub, Arc<Mutex<PatchState>>) {
+fn patch_server(dispatches_accessors: bool, accessor_verbs: bool, accessor_status: u16) -> (stub::Stub, Arc<Mutex<PatchState>>) {
     let state = Arc::new(Mutex::new(PatchState::default()));
     let s = state.clone();
     let mut doc = discovery_doc(json!([]));
     let mut features = vec!["source-languages", "invocation-write-scope"];
     if dispatches_accessors {
         features.push("bare-path-accessor-dispatch");
+    }
+    if accessor_verbs {
+        features.push("active-properties");
     }
     doc["service"]["features"] = json!(features);
     doc["service"]["acceptedSourceLanguages"] = json!(["text/javascript"]);
@@ -954,7 +957,7 @@ fn updates_deployed(state: &Arc<Mutex<PatchState>>) -> usize {
 fn wscope_patch_skips_without_the_accessor_dispatch_token() {
     let dir = tempfile::tempdir().unwrap();
     let env = patch_cell_env(dir.path());
-    let (srv, state) = patch_server(false, 400);
+    let (srv, state) = patch_server(false, true, 400);
     let r = run_conformance(&srv.base, &as_env(&env));
     assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "SKIP", "{}", r.dump());
     assert!(r.detail("OPT/WSCOPE-PATCH").contains("bare-path-accessor-dispatch"), "{}", r.dump());
@@ -963,10 +966,22 @@ fn wscope_patch_skips_without_the_accessor_dispatch_token() {
 }
 
 #[test]
+fn wscope_patch_skips_without_the_active_properties_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = patch_cell_env(dir.path());
+    let (srv, state) = patch_server(true, false, 200);
+    let r = run_conformance(&srv.base, &as_env(&env));
+    assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "SKIP", "{}", r.dump());
+    assert!(r.detail("OPT/WSCOPE-PATCH").contains("active-properties"), "{}", r.dump());
+    assert_eq!(updates_deployed(&state), 0, "no accessor deploy without the token\n{}", r.dump());
+    assert!(state.lock().unwrap().patches.is_empty(), "no PATCH without the token\n{}", r.dump());
+}
+
+#[test]
 fn wscope_patch_fails_when_an_advertising_server_refuses_the_accessor_deploy() {
     let dir = tempfile::tempdir().unwrap();
     let env = patch_cell_env(dir.path());
-    let (srv, state) = patch_server(true, 400);
+    let (srv, state) = patch_server(true, true, 400);
     let r = run_conformance(&srv.base, &as_env(&env));
     assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "FAIL", "{}", r.dump());
     assert_eq!(updates_deployed(&state), 1, "the refused deploy must have been attempted\n{}", r.dump());
@@ -976,7 +991,7 @@ fn wscope_patch_fails_when_an_advertising_server_refuses_the_accessor_deploy() {
 fn wscope_patch_passes_when_the_accessor_deploy_is_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let env = patch_cell_env(dir.path());
-    let (srv, state) = patch_server(true, 200);
+    let (srv, state) = patch_server(true, true, 200);
     let r = run_conformance(&srv.base, &as_env(&env));
     assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "PASS", "{}", r.dump());
     assert_eq!(updates_deployed(&state), 1, "{}", r.dump());
