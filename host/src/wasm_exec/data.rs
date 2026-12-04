@@ -8499,17 +8499,15 @@ mod tests {
                 eprintln!("SKIP the PostgreSQL leg: RESTACT_DATABASE_URL unset");
                 return None;
             };
-            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            let name = format!("plc{}x{nanos}x{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
-            let slash = base.rfind('/').expect("database url has a database name");
-            let scratch_url = format!("{}/{name}{query}", &base[..slash]);
             let scope = crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS);
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
             let mut admin = rt.block_on(crate::pg::test_support::raw_connect(&url)).expect("admin connection");
-            rt.block_on(async { sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await })
+            let name = rt
+                .block_on(crate::pg::test_support::create_scratch_database(&mut admin, "plc"))
                 .expect("create scratch database");
+            let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+            let slash = base.rfind('/').expect("database url has a database name");
+            let scratch_url = format!("{}/{name}{query}", &base[..slash]);
             let pg = crate::pg::test_support::connect(&scratch_url).expect("connect scratch database");
             Some(PgLeg { rt, admin: Some(admin), name, pg: Some(pg), _scope: scope })
         }
