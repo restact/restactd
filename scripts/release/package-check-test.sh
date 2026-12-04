@@ -79,7 +79,9 @@ else bad "ci.yml has no step running 'make package-check' on an arc-* (self-host
 scratch="$tmp/scratch"; mkdir -p "$scratch"
 # Committed content, as package-check.sh packages it: earlier CI job steps can modify tracked files or leave unignored ones.
 git -C "$R" archive HEAD | tar -x -C "$scratch"
-( cd "$scratch" && git init -q && git add -A && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q -m base ) >/dev/null 2>&1
+# -f: the root Cargo.lock is tracked despite .gitignore's Cargo.lock pattern; without it --locked resolves offline
+# against whatever the CARGO_HOME holds.
+( cd "$scratch" && git init -q && git add -A -f && git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q -m base ) >/dev/null 2>&1
 pc() { ( cd "$scratch" && timeout 600 make package-check 2>&1 ); }
 # Enough of a failing run to diagnose it: cargo's error lines, else the last lines.
 why() { { printf '%s\n' "$1" | grep -E 'error|failed|lock file|package-check:' | tail -15; printf '%s\n' "$1" | tail -5; } | tr '\n' '|'; }
