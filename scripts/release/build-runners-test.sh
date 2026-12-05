@@ -205,6 +205,13 @@ if [ -n "$df_canon" ] && [ "$df_canon" = "$canon_set" ]; then ok "runners-inner.
 else bad "runners-inner.sh must remap /usr/local/cargo to the script's value ('$canon_set'); found '$df_canon'"; fi
 
 chk "release/build.Dockerfile exists" test -f "$DF"
+fx_stage="$(awk '/^FROM runners AS fixtures[[:space:]]*$/{p=1;next} /^FROM /{p=0} p' "$DF")"
+for need in 'COPY sdk ./sdk' 'COPY examples/obj-probe-sdk ./examples/obj-probe-sdk' 'COPY examples/bytes-sdk ./examples/bytes-sdk'; do
+  chk "the fixtures stage has '$need' (the SDK examples depend on sdk/rust by path)" sh -c 'printf "%s\n" "$1" | grep -qxF "$2"' _ "$fx_stage" "$need"
+done
+for out in obj_probe_sdk.wasm bytes_sdk.wasm; do
+  chk "fixtures-inner.sh builds and copies $out" grep -q "$out" "$R/scripts/release/fixtures-inner.sh"
+done
 chk "build.Dockerfile has a runners stage" grep -qiE '^FROM .* AS runners[[:space:]]*$' "$DF"
 chk "runners-inner.sh exists and is executable" test -x "$RI"
 chk "runners-inner.sh is shellcheck-clean" sh -c "! command -v shellcheck >/dev/null || shellcheck '$RI'"
