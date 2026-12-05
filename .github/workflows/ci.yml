@@ -491,8 +491,9 @@ jobs:
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     # About 45 min of black-box suites at 3 lanes and 26 min of restactd tests on a warm cache; a lockfile change
-    # makes the builds cold and adds about 7 min. The rest is headroom.
-    timeout-minutes: 100
+    # makes the builds cold and adds about 7 min. A node without the persistent workdir runs this job in up to
+    # about 103 min (p95 measured), so the cap is that plus 25%.
+    timeout-minutes: 130
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -595,7 +596,7 @@ jobs:
       # was a job of its own with the same gate; it now uses the JS runner built above and the binaries the warmup
       # builds).
       - name: black-box suites (scripts/ci/lanes.sh)
-        timeout-minutes: 55
+        timeout-minutes: 70  # p95 about 53 min on the slower node, plus 30%
         env:
           RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'

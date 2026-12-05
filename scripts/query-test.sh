@@ -483,19 +483,24 @@ row_dependent_leg() {
 # through a verb. The same prefix ordered by an undeclared column is a static order and answers 200.
 # Needs mint. $1 = backend label; $2 = seed (declare, deploy and store the rows) or check (rows already there).
 scan_bound_leg() {
-  local p="$1" mode="$2" A out c cfg tok tok_next n=0 stored=0 rows=10001
+  local p="$1" mode="$2" A out c tok_next n=0 stored=0 chunks=0 hi rows=10001
   A=(-H "Authorization: Bearer $(mint alice)")
   say "[$p] A row-dependent ordering over more rows than one call may examine is 501"
   if [ "$mode" = seed ]; then
     code "[$p] declare bnd:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=bnd:decl&exec=public&kind=action&lang=text/javascript&$WALL"
     code "[$p] bnd: m readable by its row's owner only" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/v1/bnd:decl/props"
     code "[$p] deploy q:bord" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:bord&exec=public&kind=function&lang=text/javascript&$WALL"
-    # One curl process: the rows go in as a batch from a config file (a `next` after the last entry would be
-    # "no URL specified" and abort the transfers still queued), and each answer is counted.
-    cfg="$RUN_DIR/bound-seed.curl"; tok="$(mint alice)"
-    seq 0 $((rows - 1)) | awk -v b="$B" -v t="$tok" '{ printf "%surl = \"http://%s/v1/bnd/r%05d\"\nrequest = \"PUT\"\nheader = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json\"\ndata = \"{\\\"m\\\":\\\"x\\\",\\\"body\\\":\\\"x\\\"}\"\noutput = \"/dev/null\"\nwrite-out = \"%%{http_code}\\n\"\n", (NR > 1 ? "next\n" : ""), b, $1, t }' > "$cfg"
-    out="$(curl -gs -Z --parallel-max 8 -K "$cfg" | sort | uniq -c | tr -s ' \n' ' ')"
-    [ "$out" = " $rows 201 " ] && ok "[$p] all $rows seed PUTs answered 201" || bad "[$p] wanted $rows PUTs answered 201, got '$out'"
+    # Rows go in through an action verb, 32 per call (the per-invocation write cap), as alice so she owns them.
+    # Run under atomic-invocation, a chunk is one commit; a request per row costs minutes on a loaded runner.
+    code "[$p] deploy bnd:seed" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ var r=i.split(","), a=Number(r[0]), z=Number(r[1]); for (var k=a;k<z;k++){ var p="bnd/r"+("00000"+k).slice(-5); obj.setAt(p,"m","x"); obj.setAt(p,"body","x"); } return String(z-a); }' "$B/v1/modules?verb=bnd:seed&exec=public&kind=action&lang=text/javascript&$WALL"
+    for ((n = 0; n < rows; n += 32)); do
+      hi=$((n + 32 < rows ? n + 32 : rows))
+      out="$(curl -gs "${A[@]}" -X POST --data-binary "$n,$hi" "$B/v1/bnd:seed")"
+      [ "$out" = "$((hi - n))" ] || { bad "[$p] seed chunk at $n answered '$out', wanted $((hi - n))"; break; }
+      chunks=$((chunks + 1))
+    done
+    [ "$chunks" = $(((rows + 31) / 32)) ] && ok "[$p] all $chunks seed chunks answered" || bad "[$p] only $chunks seed chunks answered"
+    return
   fi
   # The listing counts what is stored: more than the bound, or the 501 below proves nothing.
   tok_next=""
@@ -622,10 +627,12 @@ if command -v openssl >/dev/null 2>&1; then
   order_scope_leg "isolation"
   row_dependent_leg "isolation"
 
-  # Last, because seeding the rows costs the most: stored once under the in-process host, then checked
-  # again by an isolating host over the same data directory.
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
-  scan_bound_leg "inproc" seed
+  # Last, because seeding the rows costs the most: seeded once under atomic-invocation, then checked by a
+  # default-consistency host and by an isolating host over the same data directory.
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation || exit 1
+  scan_bound_leg "seed" seed
+  KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  scan_bound_leg "inproc" check
   KEEP_DATA=1 start_host RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" || exit 1
   scan_bound_leg "isolation" check
 fi
