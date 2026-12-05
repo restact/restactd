@@ -1,5 +1,5 @@
 {
-  "wasmtime": "50.0.3",
+  "wasmtime": "50.0.4",
   "features": {
     "compiler": ["runtime", "component-model", "pulley", "std", "custom-virtual-memory", "cranelift"],
     "runner": ["runtime", "component-model", "pulley", "std", "custom-virtual-memory"]
