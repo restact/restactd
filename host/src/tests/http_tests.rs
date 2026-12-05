@@ -29977,8 +29977,15 @@ impl MountPins {
         for h in &hooks {
             assert!(clean(h), "a hook received the value: {h}");
         }
+        // Exact fields and their values, so a copy under a new key or in place of a field fails too.
+        let fields = |raw: &str| -> (String, String) {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            (v["event"].as_str().unwrap_or_default().to_owned(), v["object"].as_str().unwrap_or_default().to_owned())
+        };
         for input in self.hook_inputs() {
             assert_eq!(keys(&input, "hook input"), ["event", "object", "subject"], "hook input fields: {input}");
+            let (event, object) = fields(&input);
+            assert!(want_events.contains(&event.as_str()) && object == MOUNT_PATH, "hook input: {input}");
         }
         let (retained, _rx) = self.bus.subscribe(MOUNT_PATH, 0);
         let names: Vec<&str> = retained.iter().map(|e| e.name.as_str()).collect();
@@ -29986,23 +29993,23 @@ impl MountPins {
         for e in &retained {
             assert!(clean(&e.data), "an event carried the value: {}", e.data);
             assert_eq!(keys(&e.data, "event data"), ["$publisher", "event", "object", "subject"], "event fields: {}", e.data);
+            assert_eq!(fields(&e.data), (e.name.clone(), MOUNT_PATH.to_owned()), "event data: {}", e.data);
         }
         let want_last = want_events.last().copied().unwrap_or("onCreate");
         let sse = sse_replay_as(&self.st, &format!("/v1/{MOUNT_PATH}"), token, None, want_last).await;
         // A policy change is a replay floor (ADR-0158), so the stream may start after the first events.
         assert!(sse.contains(want_last) && clean(&sse), "SSE: {sse}");
-        for path in self.store.list_objects().unwrap() {
+        let paths = self.store.list_objects().unwrap();
+        assert!(paths.iter().any(|p| p == MOUNT_PATH), "the scan reaches the slot's stored metadata: {paths:?}");
+        for path in paths {
             let attrs = serde_json::to_string(&self.store.get_attrs(&path).unwrap()).unwrap();
             assert!(clean(&attrs), "{path} stores the value: {attrs}");
         }
     }
 }
 
-/// ADR-0087 D4: no verb ever receives a mount slot's value. With accessors deployed on the slot pattern
-/// and above it, and an `onCreate`/`onChange` hook bound above it, a create and a rotation write the
-/// value; no accessor runs (the other methods are refused), the hook inputs and the hook's own reads and
-/// the published events carry only the lifecycle fields, and no stored object holds the value; only the
-/// backend does.
+/// ADR-0087 D4: no verb receives a mount slot's value. A create and a rotation under accessors on and
+/// above the slot and an ancestor hook: no accessor runs, and no hook, event or stored object sees it.
 #[tokio::test]
 async fn secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event() {
     let p = mount_pins("alice");
@@ -30035,6 +30042,7 @@ async fn secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event() {
     // Reads are the data plane's; PATCH and POST reach no accessor and change nothing.
     let (s, out) = get_as(&p.st, &uri, &alice).await;
     assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(!out.contains(SENTINEL) && !out.contains(ROTATED), "a read returned the value: {out}");
     let body = serde_json::json!({ "value": ROTATED }).to_string();
     for method in ["PATCH", "POST"] {
         let req = Request::builder()
@@ -30055,7 +30063,7 @@ async fn secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event() {
     p.assert_value_absent(&alice, &["onCreate", "onChange"]).await;
 }
 
-/// The attack the draft names: bob registers an ancestor `onChange` hook, alice grants bob read on her
+/// The attack the Connectors draft's "No accessor dispatch" rule names: bob registers an ancestor `onChange` hook, alice grants bob read on her
 /// reference and then rotates. Bob's hook fires (it could not before the grant) and never sees the value.
 #[tokio::test]
 async fn secret_mount_value_never_reaches_a_granted_readers_hook() {
@@ -30069,7 +30077,7 @@ async fn secret_mount_value_never_reaches_a_granted_readers_hook() {
 
     let grant = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
     let (s, b) = put_json_body(&p.st, &uri, &alice, grant).await;
-    assert!(s.is_success(), "the grant: {s} {b}");
+    assert_eq!(s, StatusCode::NO_CONTENT, "the grant: {b}");
     assert_eq!(p.hook_seen.lock().unwrap().len(), 1, "the grant is a write bob can now read: {:?}", p.hook_seen.lock().unwrap());
 
     let rotate = serde_json::json!({ "value": ROTATED }).to_string();
