@@ -214,12 +214,11 @@ impl Host {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // These cases check which runner is served, not latency, and the CI pod can be
-            // CPU-starved by sibling tests, so the verb wall (deploy_source), its ceiling, the
-            // worker kill and the request deadline all leave room above the 30 s defaults.
+            // These cases check which runner is served, not latency, and sibling tests can starve the
+            // CI pod's CPU: the verb wall gets room, with the worker kill and request deadline above it.
             .env("RESTACT_MAX_VERB_WALL_MS", VERB_WALL_MS.to_string())
-            .env("RESTACT_WORKER_TIMEOUT_MS", "150000")
-            .env("RESTACT_REQUEST_TIMEOUT_MS", "170000");
+            .env("RESTACT_WORKER_TIMEOUT_MS", (VERB_WALL_MS + 30_000).to_string())
+            .env("RESTACT_REQUEST_TIMEOUT_MS", (VERB_WALL_MS + 50_000).to_string());
         for k in SCRUBBED {
             cmd.env_remove(k);
         }
