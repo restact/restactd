@@ -324,3 +324,32 @@ async fn source_validation_timeout_is_503_and_changes_nothing_under_process_isol
         run_paths(store, Some(dir.path()), t, "process/fs").await;
     }
 }
+
+/// The built-in examples are trusted operator files, so the upload window does not gate their seed
+/// (a slow node otherwise left `hello-py:greet` undeployed), while an upload still meets the window.
+#[tokio::test]
+async fn built_in_examples_seed_under_a_tight_window_but_uploads_still_time_out() {
+    if !have_runners() {
+        return;
+    }
+    let examples = runner("site/examples");
+    for (t, route) in [(TIERS[0], "hello:greet"), (TIERS[1], "hello-py:greet")] {
+        let w = World::new(Arc::new(crate::store::MemStore::new()), Some(SHORT_WINDOW_MS), None, t);
+        if t.media == JS {
+            crate::bootstrap::bootstrap_js_examples(&w.st, examples.to_str().unwrap());
+        } else {
+            crate::bootstrap::bootstrap_py_examples(&w.st, examples.to_str().unwrap());
+        }
+        let r = w.get(&format!("/v1/{route}?input=Ada")).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}: the seeded example {route} must answer under a {SHORT_WINDOW_MS} ms validation window: {}",
+            t.name,
+            r.text()
+        );
+        // The window keeps guarding uploads: the same executor still refuses a big source.
+        let up = w.deploy(&format!("seedguard:{}", t.name), t, &t.big("x")).await;
+        assert_timeout(&up, &format!("{} upload under the same window", t.name));
+    }
+}

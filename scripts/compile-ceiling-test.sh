@@ -28,7 +28,8 @@
 #               a rollback with the cache off wait without holding the verb key (in-process only: isolation needs the cache)
 #   reset       POST /admin/reset takes a priority slot before it wipes: it answers only after the running compile
 #               ends, never runs a compile beside it, wipes nothing while it waits, and brings the runners back; at the
-#               defaults (cache off, examples on, in-process only) it answers 200 and every built-in answers; the request
+#               defaults (cache off, examples on, in-process only) it answers 200 and every built-in answers, also under a
+#               100 ms RESTACT_SOURCE_VALIDATE_WALL_MS (the examples are trusted, the window guards uploads); the request
 #               timeout does not cut it; with no slot in one backstop it answers 503 and changes nothing
 #   charge      the charge and contention rows again on PostgreSQL, where the debit is a database write. Only
 #               RESTACT_DATABASE_URL names the database, and only this leg passes it to a host; scripts/postgres-test.sh
@@ -564,9 +565,26 @@ property_nocache_rows() {
 # reset_smoke <label>: every built-in of the examples host answers its call.
 reset_smoke() {
   local a=(-H "Authorization: Bearer $(mint alice)") out
+  local code
   out=$(curl -gs --max-time 10 "${a[@]}" -X POST --data-binary 'count w x y z' "$B/v1/demo:run"); [ "$out" = 4 ] && ok "$1: demo:run answers its call" || bad "$1: demo:run answered '$out'"
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' --max-time 10 "${a[@]}" "$B/v1/hello:greet")" = 200 ] && ok "$1: the JS example answers" || bad "$1: hello:greet did not answer 200"
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' --max-time 10 "${a[@]}" "$B/v1/hello-py:greet")" = 200 ] && ok "$1: the Python example answers" || bad "$1: hello-py:greet did not answer 200"
+  # The status and a body head name what a missing example answered (404 is an undeployed verb).
+  code=$(curl -gs -o "$RUN_DIR/smoke.body" -w '%{http_code}' --max-time 10 "${a[@]}" "$B/v1/hello:greet")
+  [ "$code" = 200 ] && ok "$1: the JS example answers" || bad "$1: hello:greet did not answer 200 (got $code: $(head -c 200 "$RUN_DIR/smoke.body"))"
+  code=$(curl -gs -o "$RUN_DIR/smoke.body" -w '%{http_code}' --max-time 10 "${a[@]}" "$B/v1/hello-py:greet")
+  [ "$code" = 200 ] && ok "$1: the Python example answers" || bad "$1: hello-py:greet did not answer 200 (got $code: $(head -c 200 "$RUN_DIR/smoke.body"))"
+}
+
+# The examples are trusted files, so a validation window far below a slow node's compile time (the floor, 100 ms) must
+# not leave one undeployed at boot or after a reset.
+reset_tight_window_row() {
+  [ -n "${ISO:-}" ] && return 0
+  say "reset: built-in examples under a 100 ms source-validation window"
+  AUTH=1; local r
+  start_host rw RESTACT_ADMIN_RESET=sub:ops RESTACT_SOURCE_VALIDATE_WALL_MS=100 RESTACT_COMPILE_CACHE_DIR=off RESTACT_EXAMPLES=1 RESTACT_SITE_DIR="$ROOT/site" RESTACT_DOCS_DIR="$ROOT/docs" RESTACT_RENDER_WASM="$ROOT/$ALT" || { bad "tight-window host did not boot"; return; }
+  reset_smoke "tight window, before any reset"
+  r=$(req POST /admin/reset ops application/json - 300)
+  [ "${r%% *}" = 200 ] && ok "the reset under the tight window answers 200 (${r#* }s)" || bad "reset under the tight window: $r $(cat "$RUN_DIR/r.body")"
+  reset_smoke "tight window, after the reset"
 }
 
 # The defaults: the compile cache off, the examples on, neither the request timeout nor the CPU limit set. In-process
@@ -984,7 +1002,7 @@ if [ -z "$PG_ONLY" ]; then
     want deadline && deadline_row
     want queue && queue_rows
     want property && { property_rows; property_burst_rows; property_nocache_rows; }
-    want reset && { reset_rows; reset_default_rows; reset_timeout_row; reset_refused_row; }
+    want reset && { reset_rows; reset_default_rows; reset_tight_window_row; reset_timeout_row; reset_refused_row; }
     want charge && charge_rows
     want core && core_rows
     want lazy && lazy_rows
