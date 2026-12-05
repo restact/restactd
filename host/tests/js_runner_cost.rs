@@ -265,8 +265,6 @@ fn print_the_fuel_table() {
     });
     let wasm = std::fs::read(&wasm_path).unwrap_or_else(|e| panic!("no runner at {}: {e}", wasm_path.display()));
     let mut cfg = Config::new();
-    // nextest runs each test in its own process, so a parallel compile per process oversubscribes the CPUs (#1967).
-    cfg.parallel_compilation(false);
     cfg.consume_fuel(true);
     let engine = Engine::new(&cfg).unwrap();
     let component = Component::new(&engine, &wasm).unwrap();
