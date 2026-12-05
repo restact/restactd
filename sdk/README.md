@@ -113,7 +113,8 @@ crate is on crates.io, depend on it by path from a checkout, as shown above.
 
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
 [`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature), plus
-[`examples/obj-probe-sdk`](../examples/obj-probe-sdk) (the `object` and `event` features).
+[`examples/obj-probe-sdk`](../examples/obj-probe-sdk) (the `object` and `event` features) and
+[`examples/obj-probe-wscope-sdk`](../examples/obj-probe-wscope-sdk) (the `object` feature alone).
 
 ## Editor types for JavaScript and Python verbs
 
