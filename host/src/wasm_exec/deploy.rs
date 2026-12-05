@@ -453,7 +453,7 @@ impl WasmtimeExecutor {
         if want_wasm {
             self.prepare_wasm(route, bytes, opts)
         } else {
-            self.prepare_source(route, bytes, opts, None)
+            self.prepare_source(route, bytes, opts, None, self.ctx.validate_wall_ms)
         }
     }
 
@@ -925,6 +925,19 @@ impl WasmtimeExecutor {
     /// (`bound`) instead of the tier's currently registered one. A policy-only rewrite of a
     /// running verb passes it, so the verb stays manageable on a tier that has been withdrawn;
     /// its source is still re-validated, against that runner.
+    /// [`Self::deploy_source`] for a host-shipped example: validated under the fixed
+    /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, so a slow node
+    /// cannot leave a built-in verb undeployed. Never reachable from a request.
+    pub fn deploy_source_trusted(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        let prepared = self.prepare_source(route, source, &opts, None, super::frame::SEED_SOURCE_VALIDATE_WALL_MS)?;
+        self.commit_deploy_with(route, source, prepared, opts, EdgeKinds::Record)
+    }
+
     pub(super) fn deploy_source_bound(
         &self,
         route: &str,
@@ -933,7 +946,7 @@ impl WasmtimeExecutor {
         bound: Option<ScriptRuntime>,
         edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        let prepared = self.prepare_source(route, source, &opts, bound)?;
+        let prepared = self.prepare_source(route, source, &opts, bound, self.ctx.validate_wall_ms)?;
         self.commit_deploy_with(route, source, prepared, opts, edges)
     }
 
@@ -943,6 +956,7 @@ impl WasmtimeExecutor {
         source: &[u8],
         opts: &DeployOptions,
         bound: Option<ScriptRuntime>,
+        validate_wall_ms: u64,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         let kind = opts.kind;
         let allowed_calls = &opts.allowed_calls;
@@ -992,7 +1006,7 @@ impl WasmtimeExecutor {
         // failing only at first invoke. Runs under a TIGHT budget so a pathological
         // parser is bounded well below the run-time limits (sec-F1 / perf-F5).
         // Runtime errors still surface at invoke.
-        let validate_limits = Limits { wall_clock_ms: self.ctx.validate_wall_ms, ..VALIDATE_LIMITS };
+        let validate_limits = Limits { wall_clock_ms: validate_wall_ms, ..VALIDATE_LIMITS };
         let (validated, validate_fuel) =
             self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), validate_limits);
         note_validation_spend(validate_fuel);

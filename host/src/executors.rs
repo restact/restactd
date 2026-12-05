@@ -112,6 +112,18 @@ pub(crate) trait Executor: Send + Sync {
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
 
+    /// [`Self::deploy_source`] for a host-shipped example (boot and reset seeding): the source check
+    /// is not bound by the operator's upload window, which bounds untrusted uploads (ADR-0123).
+    /// Default: the ordinary deploy.
+    fn deploy_source_trusted(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError> {
+        self.deploy_source(route, source, opts)
+    }
+
     /// The slow, lock-free half of a deploy: compile and validate `bytes` (a wasm
     /// component when `want_wasm`, else source), touching neither the store nor the
     /// registry. [`Self::commit_deploy`] finishes it.

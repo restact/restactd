@@ -552,6 +552,9 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
     bootstrap_tier(state, Tier::Py, &RunnerChoice::Explicit(path.into()), &tier_pin(Tier::Py));
 }
 
+/// The example seeds validate under `deploy_source_trusted`: they are operator files, so the upload
+/// window (`RESTACT_SOURCE_VALIDATE_WALL_MS`) does not apply (ADR-0123).
+///
 /// Pre-deploy the JavaScript example verbs (`hello:greet`, the counter on
 /// `counters/{id}`) from `dir` — the same `site/examples/*.js` the playground
 /// offers — so discovery and the demos page are non-empty on first load. Skipped
@@ -562,7 +565,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
     for v in paths.js_verbs() {
         let Ok(bytes) = std::fs::read(&v.file) else { continue };
         ensure_backing_object(state, &v.route);
-        match state.exec.deploy_source(&v.route, &bytes, v.options_on(state)) {
+        match state.exec.deploy_source_trusted(&v.route, &bytes, v.options_on(state)) {
             Ok(_) => done.push(v.route.clone()),
             Err(e) => {
                 let route = &v.route;
@@ -589,7 +592,7 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
     for v in paths.py_verbs() {
         let Ok(bytes) = std::fs::read(&v.file) else { continue };
         ensure_backing_object(state, &v.route);
-        match state.exec.deploy_source(&v.route, &bytes, v.options_on(state)) {
+        match state.exec.deploy_source_trusted(&v.route, &bytes, v.options_on(state)) {
             Ok(_) => done.push(v.route.clone()),
             Err(e) => {
                 let route = &v.route;
