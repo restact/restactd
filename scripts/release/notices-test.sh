@@ -76,7 +76,7 @@ fresh() { # fresh NAME : a private fixture root with no generated files; sets R 
   lock tokio@1.40.0 serde@1.0.200 > "$R/Cargo.lock"
   local m
   for m in host cli conformance; do mkdir -p "$R/$m"; printf '[package]\nname = "%s"\n' "$m" > "$R/$m/Cargo.toml"; done
-  for m in js-runner py-runner wasm-runner demo word-count http-probe netizen; do
+  for m in js-runner py-runner wasm-runner demo word-count http-probe netizen obj-probe-sdk bytes-sdk; do
     mkdir -p "$R/examples/$m"; printf '[package]\nname = "%s"\n' "$m" > "$R/examples/$m/Cargo.toml"
     lock "dep-$m@1.0.0" > "$R/examples/$m/Cargo.lock"
   done

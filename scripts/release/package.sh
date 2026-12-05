@@ -91,7 +91,7 @@ if product == "restactd-runners":
     for f in names + ["SHA256SUMS"]:
         files["share/restactd/runners/wasm-runner/" + f] = (os.path.join(wr, f), 0o644)
 if product == "restact-conformance":
-    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "http_probe.wasm", "counter.js"):
+    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "http_probe.wasm", "obj_probe_sdk.wasm", "bytes_sdk.wasm", "counter.js"):
         files["share/restact-conformance/fixtures/" + f] = (need(os.path.join(fixtures, f), "fixture " + f), 0o644)
 if product != "restactd-runners":
     for f in ("README.md", "CHANGELOG.md"):

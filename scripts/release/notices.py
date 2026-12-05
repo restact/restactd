@@ -66,14 +66,15 @@ def build_graphs():
     for n in ("js-runner", "py-runner", "wasm-runner"):
         g[n] = Graph(n, "examples/%s/Cargo.toml" % n, "wasm32-wasip2")
     g["wasm-runner-nodefault"] = Graph("wasm-runner-nodefault", "examples/wasm-runner/Cargo.toml", "wasm32-wasip2", nodefault=True)
-    for n, t in (("demo", "wasm32-wasip1"), ("word-count", "wasm32-wasip1"), ("http-probe", "wasm32-wasip1"), ("netizen", "wasm32-wasip2")):
+    for n, t in (("demo", "wasm32-wasip1"), ("word-count", "wasm32-wasip1"), ("http-probe", "wasm32-wasip1"), ("netizen", "wasm32-wasip2"),
+                 ("obj-probe-sdk", "wasm32-wasip2"), ("bytes-sdk", "wasm32-wasip2")):
         g[n] = Graph(n, "examples/%s/Cargo.toml" % n, t)
     return g
 
 
 GRAPHS = build_graphs()
 RUNNER_GRAPHS = ["js-runner", "py-runner"]
-FIXTURE_GRAPHS = ["demo", "word-count", "http-probe", "netizen"]
+FIXTURE_GRAPHS = ["demo", "word-count", "http-probe", "netizen", "obj-probe-sdk", "bytes-sdk"]
 
 
 class Art:

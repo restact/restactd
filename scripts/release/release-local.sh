@@ -15,9 +15,9 @@
 #                  same glibc floor. Runners and fixtures are x86_64 builds (the runner wasm bytes are the x86_64-built ones), so
 #                  name them as on macOS: RUNNERS_TARBALL or RUNNERS_DIR, and FIXTURES_DIR.
 #   macOS:         binaries are built natively (`cargo build --profile dist`), no Docker. Fixtures build natively
-#                  too when cargo-component is installed. Runners are built on Linux only, so name them: RUNNERS_TARBALL=<restactd-runners-v*.tar.gz> (or RUNNERS_DIR=<dir
+#                  too when cargo-component is installed (and the wasm32-wasip2 target, for the two SDK fixtures). Runners are built on Linux only, so name them: RUNNERS_TARBALL=<restactd-runners-v*.tar.gz> (or RUNNERS_DIR=<dir
 #                  with js_runner.wasm py_runner.wasm SHA256SUMS wasm-runner/>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
-#                  netizen.wasm http_probe.wasm counter.js> skips the fixture build, e.g. unpacked from a Linux build's conformance tarball.
+#                  netizen.wasm http_probe.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js> skips the fixture build, e.g. unpacked from a Linux build's conformance tarball.
 # A *-dev VERSION builds without RESTACT_RELEASE_VERSION (the version token is `dev`). Any other VERSION must equal
 # the crate version in Cargo.toml, as the build requires. Env: RESTACT_TEST_PORT (smoke port), SKIP_SMOKE=1, IMAGES=1 (then build the slim and -full images from the tarballs, scripts/release/images-local.sh;
 # Linux x86_64, OUT=dist).

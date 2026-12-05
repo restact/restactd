@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build the four conformance wasm fixtures (demo.wasm, word_count.wasm, netizen.wasm, http_probe.wasm) and copy counter.js
-# next to them, into OUT (default dist/fixtures). They are target-independent, so one build serves every
+# Build the six conformance wasm fixtures (demo.wasm, word_count.wasm, netizen.wasm, http_probe.wasm, obj_probe_sdk.wasm,
+# bytes_sdk.wasm) and copy counter.js next to them, into OUT (default dist/fixtures). They are target-independent, so one build serves every
 # conformance tarball. On Linux with Docker they are built in release/build.Dockerfile (stage `fixtures`, the
-# same pinned toolchain as the runners); otherwise natively with cargo-component (macOS).
+# same pinned toolchain as the runners); otherwise natively with cargo-component and the wasm32-wasip2 target (macOS).
 # Usage: build-fixtures.sh [OUT]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
