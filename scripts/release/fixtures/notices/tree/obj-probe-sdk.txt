@@ -1,0 +1,3 @@
+fx-obj-probe-sdk v0.1.0 (@ROOT@/examples/obj-probe-sdk)
+wit-bindgen-rt v0.39.0 (proc-macro)
+wit-bindgen-rt v0.39.0 (proc-macro) (*)

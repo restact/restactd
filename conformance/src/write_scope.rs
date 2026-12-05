@@ -3,9 +3,10 @@
 //!
 //! Every check is gated on the discovery token `invocation-write-scope`. A stranger's verb (deployed by Bob) is invoked by
 //! Alice with a scope that excludes its target; the refusal is `403 forbidden` and the target is untouched. The two-user
-//! cells need `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB`; the Wasm cells need `RESTACT_FIX_OBJPROBE` (examples/obj-probe-sdk),
-//! `RESTACT_FIX_BYTES` (examples/bytes-sdk); the composed, PATCH, remove, set-at-if and set-subject cells need the
-//! JavaScript tier. A typed connector call is not driven here: it needs a connector with a stored owner, which
+//! cells need `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB`; the Wasm cells need
+//! `RESTACT_FIX_OBJPROBE` (examples/obj-probe-wscope-sdk, base object ops only) and `RESTACT_FIX_BYTES` (examples/bytes-sdk); the publish cell
+//! needs `RESTACT_FIX_OBJPROBE_EVENT` (examples/obj-probe-sdk, which imports `event`); the composed, PATCH, remove, set-at-if and set-subject
+//! cells need the JavaScript tier. A typed connector call is not driven here: it needs a connector with a stored owner, which
 //! `scripts/write-scope-test.sh` sets up.
 
 use super::*;
@@ -390,7 +391,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     // A host with eventing off publishes nothing, so there is no stream for the permitted publish to reach.
     let publish_level = if r.features.contains(TOKEN) { Optional("event-subscriptions") } else { opt };
     r.run("OPT/WSCOPE-PUBLISH", publish_level, |c| {
-        let probe = fixture("RESTACT_FIX_OBJPROBE")?;
+        let probe = fixture("RESTACT_FIX_OBJPROBE_EVENT")?;
         deploy_wasm(c, &b, "wspub:act", "action", &probe, "")?;
         seed(c, &a, "wspub/t", r#"{"seed":"1"}"#)?;
         let answers: RefCell<Vec<Result<Resp, String>>> = RefCell::new(Vec::new());

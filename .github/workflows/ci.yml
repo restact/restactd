@@ -542,6 +542,7 @@ jobs:
             examples/word-count-sdk -> target
             examples/summarize-sdk -> target
             examples/clock-probe-sdk -> target
+            examples/obj-probe-wscope-sdk -> target
             examples/obj-probe-sdk -> target
             examples/bytes-sdk -> target
             examples/http-sdk -> target
