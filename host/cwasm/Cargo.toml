@@ -33,7 +33,7 @@ panic = "deny"
 # cache (wasmtime-internal-cache) is not in the build at all; `cargo tree -i
 # wasmtime-internal-cache` finds nothing. Keep this list equal to wasmtime's `default` features
 # without `cache` when bumping wasmtime.
-wasmtime = { version = "50.0.3", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
+wasmtime = { version = "50.0.4", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 hmac = "0.13"
 # restact#386: `zeroize` makes sha2's hash cores wipe their state on drop, which is where the
 # keyed (ipad/opad) HMAC state lives; hmac itself holds nothing else key-derived.
