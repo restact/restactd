@@ -87,6 +87,16 @@ pub enum CodeFault {
     Missing,
 }
 
+/// The grants a deployment declared (`?compose=`, `?object=`, `?event=`, `?llm=`; allow unless `deny`),
+/// before the code's imports narrow them. Mirrors the stored record's `granted_*` fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeclaredGrants {
+    pub compose: bool,
+    pub data: bool,
+    pub event: bool,
+    pub llm: bool,
+}
+
 /// A deployed verb.
 pub struct DeployedVerb {
     /// Content hash: the lazy-compile cache key (and the content-addressed store
@@ -103,7 +113,7 @@ pub struct DeployedVerb {
     pub action_calls: HashSet<String>,
     /// Authorization policy (MOO subset; ADR-0017).
     pub policy: Policy,
-    /// Whether the host GRANTS the compose capability (⊆ declared; E-3).
+    /// Whether the host GRANTS the compose capability: declared AND imported (E-3).
     pub granted_compose: bool,
     /// Whether the host GRANTS the object-data capability (⊆ declared; ADR-0023).
     pub granted_data: bool,
@@ -113,6 +123,10 @@ pub struct DeployedVerb {
     /// declared; ADR-0095). A `function`-kind verb can never have this true in
     /// practice — deploy refuses a `function` that declares `llm` (D4).
     pub granted_llm: bool,
+    /// The declared grants the four above are derived from. A code-only replacement or a policy write
+    /// re-derives the effective grants from these, so an import a replacement drops and a later one
+    /// restores does not withdraw the grant for good.
+    pub declared: DeclaredGrants,
     /// The HTTP-verb declaration (ADR-0161 D4); `None` for a verb that is not one.
     pub http: Option<crate::http_verb::HttpDecl>,
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
@@ -1359,6 +1373,7 @@ mod tests {
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
+            declared: Default::default(),
             owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
