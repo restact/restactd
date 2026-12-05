@@ -12,7 +12,7 @@ description = "Native test harness for the wasm-runner component pair"
 [dependencies]
 # gc, gc-drc, threads and pooling-allocator only so restactd's engine config calls compile; pulley so tests can cross-compile artifacts.
 wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "cranelift", "component-model", "wat", "std", "anyhow", "gc", "gc-drc", "threads", "pulley", "pooling-allocator"] }
-wasmtime-wasi = "=50.0.4"
+wasmtime-wasi = "=51.0.0"
 # The compiler's stderr capture implements wasmtime-wasi's stream traits.
 bytes = "1"
 async-trait = "0.1"

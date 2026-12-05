@@ -110,7 +110,7 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 wasmtime = { version = "50.0.4", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
-wasmtime-wasi = "50.0.4"
+wasmtime-wasi = "51.0.0"
 # The census decodes Wasmtime's artifact metadata (ADR-0168); same version as wasmtime, so one copy is in the lock.
 wasmtime-environ = { version = "50.0.4", default-features = false, features = ["component-model"] }
 # The census decodes that metadata with the same format crate Wasmtime uses.
