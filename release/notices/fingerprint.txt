@@ -1959,7 +1959,6 @@ host@aarch64-apple-darwin	futures-task	MIT OR Apache-2.0	52b86d7cac180bbb9dca8eb
 host@aarch64-apple-darwin	futures-util	MIT OR Apache-2.0	52b86d7cac180bbb9dca8ebe3c9e66ac7cc8e704735ef151a514b6beff85600e,be1847dc49ef1ef89acc076d21a0499c7dd8131db9b5322a2a0333f4a16c1c64	-
 host@aarch64-apple-darwin	fxprof-processed-profile	MIT OR Apache-2.0	-	-
 host@aarch64-apple-darwin	generic-array	MIT	2f1ac698186584433271fd1c5ea35ec0da31cacfa13d75ae278969ddeed12f78	-
-host@aarch64-apple-darwin	getrandom	MIT OR Apache-2.0	1e13a8a06f81a470e5014ba676ebb33ff06f7a560afd221fd9a95a9babea8960,a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5	-
 host@aarch64-apple-darwin	getrandom	MIT OR Apache-2.0	84bde97c229ee49bbec08b2f27ddfb92a4f08dec605025df423e1bdfe4cda702,a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5	-
 host@aarch64-apple-darwin	getrandom	MIT OR Apache-2.0	a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5,cb140e49d1fab067368f600b35180ac7db34064581a51d37730d2c6ac8864a15	-
 host@aarch64-apple-darwin	gimli	MIT OR Apache-2.0	0ffddef9e48f8a09aed5caf2d44f7ba1c1be2d9b8e0a6f693b1635b2d5566645,d1442c3bc874608ba5ed80a044a1f7aa115565c30214e2e4ef8563acf0309d39	-
@@ -2263,7 +2262,6 @@ host@aarch64-unknown-linux-gnu	futures-task	MIT OR Apache-2.0	52b86d7cac180bbb9d
 host@aarch64-unknown-linux-gnu	futures-util	MIT OR Apache-2.0	52b86d7cac180bbb9dca8ebe3c9e66ac7cc8e704735ef151a514b6beff85600e,be1847dc49ef1ef89acc076d21a0499c7dd8131db9b5322a2a0333f4a16c1c64	-
 host@aarch64-unknown-linux-gnu	fxprof-processed-profile	MIT OR Apache-2.0	-	-
 host@aarch64-unknown-linux-gnu	generic-array	MIT	2f1ac698186584433271fd1c5ea35ec0da31cacfa13d75ae278969ddeed12f78	-
-host@aarch64-unknown-linux-gnu	getrandom	MIT OR Apache-2.0	1e13a8a06f81a470e5014ba676ebb33ff06f7a560afd221fd9a95a9babea8960,a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5	-
 host@aarch64-unknown-linux-gnu	getrandom	MIT OR Apache-2.0	84bde97c229ee49bbec08b2f27ddfb92a4f08dec605025df423e1bdfe4cda702,a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5	-
 host@aarch64-unknown-linux-gnu	getrandom	MIT OR Apache-2.0	a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5,cb140e49d1fab067368f600b35180ac7db34064581a51d37730d2c6ac8864a15	-
 host@aarch64-unknown-linux-gnu	gimli	MIT OR Apache-2.0	0ffddef9e48f8a09aed5caf2d44f7ba1c1be2d9b8e0a6f693b1635b2d5566645,d1442c3bc874608ba5ed80a044a1f7aa115565c30214e2e4ef8563acf0309d39	-
@@ -2572,7 +2570,6 @@ host@x86_64-unknown-linux-gnu	futures-task	MIT OR Apache-2.0	52b86d7cac180bbb9dc
 host@x86_64-unknown-linux-gnu	futures-util	MIT OR Apache-2.0	52b86d7cac180bbb9dca8ebe3c9e66ac7cc8e704735ef151a514b6beff85600e,be1847dc49ef1ef89acc076d21a0499c7dd8131db9b5322a2a0333f4a16c1c64	-
 host@x86_64-unknown-linux-gnu	fxprof-processed-profile	MIT OR Apache-2.0	-	-
 host@x86_64-unknown-linux-gnu	generic-array	MIT	2f1ac698186584433271fd1c5ea35ec0da31cacfa13d75ae278969ddeed12f78	-
-host@x86_64-unknown-linux-gnu	getrandom	MIT OR Apache-2.0	1e13a8a06f81a470e5014ba676ebb33ff06f7a560afd221fd9a95a9babea8960,a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5	-
 host@x86_64-unknown-linux-gnu	getrandom	MIT OR Apache-2.0	84bde97c229ee49bbec08b2f27ddfb92a4f08dec605025df423e1bdfe4cda702,a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5	-
 host@x86_64-unknown-linux-gnu	getrandom	MIT OR Apache-2.0	a0b9af0d1614b5e8f3004aaf2092bf005b64398ef067ca868d81a8beeb6cb0b5,cb140e49d1fab067368f600b35180ac7db34064581a51d37730d2c6ac8864a15	-
 host@x86_64-unknown-linux-gnu	gimli	MIT OR Apache-2.0	0ffddef9e48f8a09aed5caf2d44f7ba1c1be2d9b8e0a6f693b1635b2d5566645,d1442c3bc874608ba5ed80a044a1f7aa115565c30214e2e4ef8563acf0309d39	-
