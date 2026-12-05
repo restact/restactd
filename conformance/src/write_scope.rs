@@ -1,12 +1,13 @@
 //! Invocation write scope (core `Invocation write scope, with the Objects, Events, Connectors and MCP paragraphs
 //! that point at it): a caller bounds what one request may write with the `Restact-Write-Scope` field.
 //!
-//! Every check is gated on the discovery token `invocation-write-scope`. A stranger's verb (deployed by Bob) is invoked by
-//! Alice with a scope that excludes its target; the refusal is `403 forbidden` and the target is untouched. The two-user
-//! cells need `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB`; the Wasm cells need
-//! `RESTACT_FIX_OBJPROBE` (examples/obj-probe-wscope-sdk, base object ops only) and `RESTACT_FIX_BYTES` (examples/bytes-sdk); the publish cell
-//! needs `RESTACT_FIX_OBJPROBE_EVENT` (examples/obj-probe-sdk, which imports `event`); the composed, PATCH, remove, set-at-if and set-subject
-//! cells need the JavaScript tier. A typed connector call is not driven here: it needs a connector with a stored owner, which
+//! Every check is gated on the discovery token `invocation-write-scope`, and a cell that uses an optional feature also
+//! on that feature's token. A stranger's verb (deployed by Bob) is invoked by Alice with a scope that excludes its
+//! target; the refusal is `403 forbidden` and the target is untouched. The two-user cells need `RESTACT_TOKEN_ALICE`
+//! and `RESTACT_TOKEN_BOB`; the Wasm cells need `RESTACT_FIX_OBJPROBE` (examples/obj-probe-wscope-sdk, base object ops
+//! only) and `RESTACT_FIX_BYTES` (examples/bytes-sdk); the publish cell needs `RESTACT_FIX_OBJPROBE_EVENT`
+//! (examples/obj-probe-sdk, which imports `event`); the composed, PATCH, remove, set-at-if and set-subject cells need the
+//! JavaScript tier. A typed connector call is not driven here: it needs a connector with a stored owner, which
 //! `scripts/write-scope-test.sh` sets up.
 
 use super::*;
@@ -162,6 +163,15 @@ fn deny_then_allow(
     landed()
 }
 
+/// As `props_exposed`, read as the verb's owner, since a `props` read follows the verb's read policy.
+fn props_owned(c: &Client, owner: &str, route_q: &str) -> Result<(), String> {
+    let got = call(c, owner, "GET", &format!("/v1/{route_q}/props"), None, None, None)?;
+    if got.status == 200 {
+        return Ok(());
+    }
+    Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (GET answered {})", got.status))
+}
+
 fn gate_js(r: &mut Runner, has_js: bool, id: &'static str) -> bool {
     if has_js {
         true
@@ -308,30 +318,36 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             });
         }
     }
-    r.run("OPT/WSCOPE-SETBYTES", opt, |c| {
-        let bytes = fixture("RESTACT_FIX_BYTES")?;
-        deploy_wasm(c, &b, "wssetbytes/%7Bid%7D:act", "action", &bytes, "")?;
-        seed(c, &a, "wssetbytes/o1", r#"{"seed":"1"}"#)?;
-        let blob = |what: &'static str, want: bool| -> Result<(), String> {
-            let g = read(c, &a, "wssetbytes/o1")?;
-            let is_blob = g.status == 200 && g.body.contains("hello-bytes");
-            if is_blob == want { Ok(()) } else { Err(format!("{what}: GET wssetbytes/o1 answered {} {}", g.status, truncate(&g.body))) }
-        };
-        deny_then_allow(c, &a, "wssetbytes/o1:act", "set text/plain hello-bytes", "wssetbytes-elsewhere", "wssetbytes/o1",
-            || blob("set-bytes refused", false), || blob("set-bytes permitted", true))
-    });
-    r.run("OPT/WSCOPE-SETBYTESAT", opt, |c| {
-        let bytes = fixture("RESTACT_FIX_BYTES")?;
-        deploy_wasm(c, &b, "wssetbytesat:act", "action", &bytes, "")?;
-        seed(c, &a, "wssetbytesat/t", r#"{"seed":"1"}"#)?;
-        let blob = |what: &'static str, want: bool| -> Result<(), String> {
-            let g = read(c, &a, "wssetbytesat/t")?;
-            let is_blob = g.status == 200 && g.body.contains("hello-bytes");
-            if is_blob == want { Ok(()) } else { Err(format!("{what}: GET wssetbytesat/t answered {} {}", g.status, truncate(&g.body))) }
-        };
-        deny_then_allow(c, &a, "wssetbytesat:act", "setat wssetbytesat/t text/plain hello-bytes", "wssetbytesat-elsewhere", "wssetbytesat/t",
-            || blob("set-bytes-at refused", false), || blob("set-bytes-at permitted", true))
-    });
+    // The bytes fixture imports set-bytes (object-binary-write) and get-bytes-at (object-binary); a host without either
+    // refuses it at deploy.
+    if gate(r, "OPT/WSCOPE-SETBYTES", "object-binary-write") && gate(r, "OPT/WSCOPE-SETBYTES", "object-binary") {
+        r.run("OPT/WSCOPE-SETBYTES", opt, |c| {
+            let bytes = fixture("RESTACT_FIX_BYTES")?;
+            deploy_wasm(c, &b, "wssetbytes/%7Bid%7D:act", "action", &bytes, "")?;
+            seed(c, &a, "wssetbytes/o1", r#"{"seed":"1"}"#)?;
+            let blob = |what: &'static str, want: bool| -> Result<(), String> {
+                let g = read(c, &a, "wssetbytes/o1")?;
+                let is_blob = g.status == 200 && g.body.contains("hello-bytes");
+                if is_blob == want { Ok(()) } else { Err(format!("{what}: GET wssetbytes/o1 answered {} {}", g.status, truncate(&g.body))) }
+            };
+            deny_then_allow(c, &a, "wssetbytes/o1:act", "set text/plain hello-bytes", "wssetbytes-elsewhere", "wssetbytes/o1",
+                || blob("set-bytes refused", false), || blob("set-bytes permitted", true))
+        });
+    }
+    if gate(r, "OPT/WSCOPE-SETBYTESAT", "object-binary-write") && gate(r, "OPT/WSCOPE-SETBYTESAT", "object-binary") {
+        r.run("OPT/WSCOPE-SETBYTESAT", opt, |c| {
+            let bytes = fixture("RESTACT_FIX_BYTES")?;
+            deploy_wasm(c, &b, "wssetbytesat:act", "action", &bytes, "")?;
+            seed(c, &a, "wssetbytesat/t", r#"{"seed":"1"}"#)?;
+            let blob = |what: &'static str, want: bool| -> Result<(), String> {
+                let g = read(c, &a, "wssetbytesat/t")?;
+                let is_blob = g.status == 200 && g.body.contains("hello-bytes");
+                if is_blob == want { Ok(()) } else { Err(format!("{what}: GET wssetbytesat/t answered {} {}", g.status, truncate(&g.body))) }
+            };
+            deny_then_allow(c, &a, "wssetbytesat:act", "setat wssetbytesat/t text/plain hello-bytes", "wssetbytesat-elsewhere", "wssetbytesat/t",
+                || blob("set-bytes-at refused", false), || blob("set-bytes-at permitted", true))
+        });
+    }
     if !set_subject {
         r.absent("OPT/WSCOPE-SETSUBJECT", "object-set-subject");
         r.absent("OPT/WSCOPE-SETSUBJECTAT", "object-set-subject");
@@ -362,31 +378,35 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             || absent_obj(c, &a, "wscreate/fresh", "creation"), || has(c, &a, "wscreate/fresh", r#""k":"v1""#, "creation"))
     });
     // A shared-scoped property lives on the definition, so its target is the object that declares it.
-    r.run("OPT/WSCOPE-SHARED", opt, |c| {
-        let probe = fixture("RESTACT_FIX_OBJPROBE")?;
-        deploy_wasm(c, &b, "wssh/%7Bid%7D:act", "action", &probe, "")?;
-        let decl = r#"{"dataProperties":[{"name":"g","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#;
-        let h = [("authorization", b.as_str()), ("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/wssh/%7Bid%7D:act/props", &h, Some(decl.as_bytes()))?, 204)?;
-        seed(c, &a, "wssh/1", r#"{"seed":"1"}"#)?;
-        let shared = || -> Result<String, String> {
-            let g = act(c, &a, "wssh/1:act", "get g", None)?;
-            ok2xx(&g, "reading the shared value")?;
-            Ok(g.body)
-        };
-        // The shared value outlives the object, so a rerun starts it from a known value.
-        ok2xx(&act(c, &a, "wssh/1:act", "set g initial", None)?, "resetting the shared value")?;
-        let r1 = act(c, &a, "wssh/1:act", "set g sharedval", Some(&list(&["wssh-elsewhere"])))?;
-        refused(&r1, "a shared-scoped set outside the scope")?;
-        let v = shared()?;
-        if v.contains("sharedval") {
-            return Err(format!("the refused shared-scoped set changed the shared value: {v}"));
-        }
-        let r2 = act(c, &a, "wssh/1:act", "set g sharedval", Some(&list(&["wssh"])))?;
-        ok2xx(&r2, "a shared-scoped set inside a scope that holds the declaring object")?;
-        let v = shared()?;
-        if v.contains("sharedval") { Ok(()) } else { Err(format!("the permitted shared-scoped set did not land: {v}")) }
-    });
+    // It declares the property through `props`, so it needs data properties and a server that exposes `props`.
+    if gate(r, "OPT/WSCOPE-SHARED", "data-properties") {
+        r.run("OPT/WSCOPE-SHARED", opt, |c| {
+            let probe = fixture("RESTACT_FIX_OBJPROBE")?;
+            deploy_wasm(c, &b, "wssh/%7Bid%7D:act", "action", &probe, "")?;
+            props_owned(c, &b, "wssh/%7Bid%7D:act")?;
+            let decl = r#"{"dataProperties":[{"name":"g","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#;
+            let h = [("authorization", b.as_str()), ("content-type", "application/json")];
+            status(&c.send("PUT", "/v1/wssh/%7Bid%7D:act/props", &h, Some(decl.as_bytes()))?, 204)?;
+            seed(c, &a, "wssh/1", r#"{"seed":"1"}"#)?;
+            let shared = || -> Result<String, String> {
+                let g = act(c, &a, "wssh/1:act", "get g", None)?;
+                ok2xx(&g, "reading the shared value")?;
+                Ok(g.body)
+            };
+            // The shared value outlives the object, so a rerun starts it from a known value.
+            ok2xx(&act(c, &a, "wssh/1:act", "set g initial", None)?, "resetting the shared value")?;
+            let r1 = act(c, &a, "wssh/1:act", "set g sharedval", Some(&list(&["wssh-elsewhere"])))?;
+            refused(&r1, "a shared-scoped set outside the scope")?;
+            let v = shared()?;
+            if v.contains("sharedval") {
+                return Err(format!("the refused shared-scoped set changed the shared value: {v}"));
+            }
+            let r2 = act(c, &a, "wssh/1:act", "set g sharedval", Some(&list(&["wssh"])))?;
+            ok2xx(&r2, "a shared-scoped set inside a scope that holds the declaring object")?;
+            let v = shared()?;
+            if v.contains("sharedval") { Ok(()) } else { Err(format!("the permitted shared-scoped set did not land: {v}")) }
+        });
+    }
     // A publish is a write whose target is the topic; a refused one is neither retained nor delivered.
     // A host with eventing off publishes nothing, so there is no stream for the permitted publish to reach.
     let publish_level = if r.features.contains(TOKEN) { Optional("event-subscriptions") } else { opt };
