@@ -89,14 +89,15 @@ on:
 permissions:
   contents: read
 
-# A new push cancels the same ref's in-flight run, on main as on a PR branch. Every PR is fully
-# tested before it merges, so a main run only re-checks merged code. In a burst of merges the
-# newest main run replaces the older ones and frees the heavy runners for the PRs waiting behind
-# them. The docs-only skip for main classifies diffs against the last SUCCESSFUL main run, so a
-# cancelled run's code is still covered by the next run that completes (restact#675).
+# A new push cancels the same ref's in-flight run on a PR branch. A main run is never cancelled
+# once it starts (a newer push only replaces the run still waiting): rust-cache saves only from a
+# main run that finishes, and under cancellation almost none did, so every PR run after a
+# Cargo.lock change rebuilt from a stale cache. The docs-only skip for main classifies diffs
+# against the last SUCCESSFUL main run, so a replaced run's code is still covered by the next
+# run that completes (restact#675).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -491,8 +492,9 @@ jobs:
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     # About 45 min of black-box suites at 3 lanes and 26 min of restactd tests on a warm cache; a lockfile change
-    # makes the builds cold and adds about 7 min. The rest is headroom.
-    timeout-minutes: 100
+    # makes the builds cold and adds about 7 min. A node without the persistent workdir runs this job in up to
+    # about 103 min (p95 measured), so the cap is that plus 25%.
+    timeout-minutes: 130
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -594,7 +596,7 @@ jobs:
       # was a job of its own with the same gate; it now uses the JS runner built above and the binaries the warmup
       # builds).
       - name: black-box suites (scripts/ci/lanes.sh)
-        timeout-minutes: 55
+        timeout-minutes: 70  # 50 min measured on the slower node, plus 30%
         env:
           RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'

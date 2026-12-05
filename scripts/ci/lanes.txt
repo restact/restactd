@@ -46,13 +46,13 @@ A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
 A|sdk-http-world|./scripts/sdk-http-world-test.sh
 A|http-verb-edge|./scripts/http-verb-edge-test.sh
 A|identity-scrub|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/identity-scrub-test.sh
+A|body-budget|./scripts/body-budget-test.sh
 C|parent-dumpable|./scripts/parent-dumpable-test.sh
 
 # --- lane B: spinners and host boots ------------------------------------------------------------
 # compile-ceiling runs as one entry per backend, so each stays well inside lanes.sh's per-entry timeout.
 B|compile-ceiling-inproc|RESTACT_COMPILE_CEILING_BACKENDS=inproc ./scripts/compile-ceiling-test.sh
 B|compile-ceiling-process|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh
-B|body-budget|./scripts/body-budget-test.sh
 B|read-limit|./scripts/read-limit-test.sh
 B|response-budget|./scripts/response-budget-test.sh
 B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook,strict ./scripts/conformance-test.sh
