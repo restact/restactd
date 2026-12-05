@@ -112,7 +112,7 @@ wasmtime = { version = "50.0.4", default-features = false, features = ["anyhow",
 restact-cwasm.workspace = true
 wasmtime-wasi = "50.0.4"
 # The census decodes Wasmtime's artifact metadata (ADR-0168); same version as wasmtime, so one copy is in the lock.
-wasmtime-environ = { version = "50.0.4", default-features = false, features = ["component-model"] }
+wasmtime-environ = { version = "51.0.0", default-features = false, features = ["component-model"] }
 # The census decodes that metadata with the same format crate Wasmtime uses.
 postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 # Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
