@@ -1163,3 +1163,75 @@ fn ident_pairwise_py_runs_without_the_hop_when_composition_is_not_advertised() {
 fn ident_pairwise_py_runs_the_hop_when_composition_is_advertised() {
     leg_gate_with_composition(&PAIRWISE_PY);
 }
+
+// ---- webhook receivers deploy runs_as only with runs-as-owner (restactd#1937) -------------------
+
+/// Advertises HTTP verbs and webhook verification, with or without `runs-as-owner`. Without it, a
+/// deploy naming `runs_as` is refused `400`, as the draft's unrecognized-parameter rule requires. A
+/// deployed receiver answers a non-POST method `405` and every POST `403` `signature-invalid`
+/// `missing-header`.
+fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub::Stub {
+    let mut features = vec!["verb-http-handler", "webhook-verification"];
+    if runs_as_owner {
+        features.push("runs-as-owner");
+    }
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(features);
+    serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+        ("POST", "/v1/modules") => {
+            deploys.lock().unwrap().push(req.target.clone());
+            if !runs_as_owner && req.target.contains("runs_as") {
+                Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input", "detail": "unrecognized parameter runs_as"}))
+            } else {
+                Reply::json(201, json!({}))
+            }
+        }
+        ("PUT", p) if p.starts_with("/v1/confsecrets/") => Reply::json(201, json!({})),
+        ("POST", p) if p.ends_with(":recv") => Reply::json(
+            403,
+            json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": "this route accepts only signed deliveries: missing-header"}),
+        ),
+        (_, p) if p.ends_with(":recv") => Reply::json(405, json!({"title": "method not allowed"})).with_header("allow", "POST"),
+        _ => Reply::json(404, json!({"title": "not found"})),
+    })
+}
+
+fn webhook_run(srv: &stub::Stub, only: &str) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixtures = with_all_fixtures(dir.path());
+    fixtures.push(("RESTACT_FIX_HTTP", dummy_fixture(dir.path(), "http.wasm")));
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH", "confsecrets"));
+    env.push(("RESTACT_CONFORMANCE_WEBHOOK_OWNER", "alice"));
+    env.push(("RESTACT_CONFORMANCE_ONLY", only));
+    run_conformance(&srv.base, &env)
+}
+
+fn webhook_deploys_runs_as(runs_as_owner: bool) {
+    let deploys: Arc<Mutex<Vec<String>>> = Arc::default();
+    let srv = webhook_server(runs_as_owner, deploys.clone());
+    let r = webhook_run(&srv, "OPT/WEBHOOK-");
+    // METHOD needs no signature, so against this stub it passes once its deploy is accepted.
+    assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "PASS", "{}", r.dump());
+    // Each scheme check gets past its deploy and its first refusal; this stub refuses every POST the same way, so the
+    // second refusal is where it stops.
+    for id in ["OPT/WEBHOOK-GITHUB", "OPT/WEBHOOK-STRIPE", "OPT/WEBHOOK-SLACK", "OPT/WEBHOOK-STANDARD"] {
+        assert!(r.detail(id).contains("a signature made with another key"), "{id} stopped early:\n{}", r.dump());
+    }
+    let seen = deploys.lock().unwrap().clone();
+    assert_eq!(seen.len(), 5, "one deploy per check: {seen:?}");
+    for t in &seen {
+        assert_eq!(t.contains("runs_as=owner"), runs_as_owner, "{t}");
+    }
+}
+
+#[test]
+fn webhook_checks_send_no_runs_as_without_runs_as_owner() {
+    webhook_deploys_runs_as(false);
+}
+
+#[test]
+fn webhook_checks_send_runs_as_owner_when_advertised() {
+    webhook_deploys_runs_as(true);
+}
