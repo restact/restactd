@@ -107,7 +107,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 # WebAssembly execution. Default features minus `cache` (ADR-0119 D1); keep equal to wasmtime's defaults minus `cache`.
-wasmtime = { version = "50.0.4", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
 wasmtime-wasi = "50.0.4"
