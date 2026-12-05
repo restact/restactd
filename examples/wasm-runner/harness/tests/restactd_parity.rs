@@ -290,8 +290,8 @@ fn a_wasi_core_module_or_function_import_is_a_disallowed_import() {
 #[test]
 fn the_artifacts_of_two_fixed_components_are_unchanged() {
     for (name, wasm, want) in [
-        ("trivial verb", fixtures::verb_component(""), "3c8f0f5460602f83bf2f9b224dc763b9f1afe3f6b0a860e777a196c00cd49520"),
-        ("oob component", fixtures::oob_component(), "ce71d51f5b7daab8051a0f946dbd1468e981b345a64f45731fbf5b9fdced5792"),
+        ("trivial verb", fixtures::verb_component(""), "68751a6e7fbdd3a995bbdd2dade53e20475b6ea6c57bc60f0a579e4b3ce05d84"),
+        ("oob component", fixtures::oob_component(), "9f5ed2d7ece10247abc544e23626f93f60c9c55e5e8ba159f845e3f3c95a2e52"),
     ] {
         let env = Pair::get().validate(&wasm).unwrap_or_else(|e| panic!("{name}: {}: {}", e.code, e.message));
         assert_eq!(hex(&env.sha256), want, "{name}: the artifact changed");

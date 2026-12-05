@@ -387,6 +387,7 @@ fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
         num_imported_globals,
         num_imported_tags,
         needs_gc_heap,
+        component_internal,
         num_escaped_funcs,
         functions,
         tables,
@@ -404,6 +405,7 @@ fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
     leaf(num_imported_globals);
     leaf(num_imported_tags);
     leaf(needs_gc_heap);
+    leaf(component_internal);
     leaf(num_escaped_funcs);
     // One per defined global, paid by field 4.
     let _: &TryVec<(DefinedGlobalIndex, GlobalConstValue)> = global_initializers;
