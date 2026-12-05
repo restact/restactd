@@ -199,6 +199,8 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     // A host at the atomic-invocation level withdraws object-cas and refuses set-at-if outright (501), so the cell
     // has nothing to scope there.
     let object_cas = r.features.contains("object-cas");
+    let accessor_dispatch = r.features.contains("bare-path-accessor-dispatch");
+    let accessor_verbs = r.features.contains("active-properties");
 
     // The six rows of the stranger's action: Bob's public action writes wherever the caller names.
     r.run("OPT/WSCOPE-ROWS", opt, |c| {
@@ -445,8 +447,12 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         ok2xx(&r3, "a PUT inside the scope")?;
         has(c, &a, "wsput/held", r#""k":"new""#, "the permitted PUT")
     });
-    // PATCH reaches an accessor verb, so the cell deploys one; a server without accessor dispatch skips it.
-    if gate_js(r, has_js, "OPT/WSCOPE-PATCH") {
+    // PATCH reaches an :update accessor verb, so the cell needs accessor verbs (active-properties) and their bare-path dispatch.
+    if !accessor_verbs {
+        r.absent("OPT/WSCOPE-PATCH", "active-properties");
+    } else if !accessor_dispatch {
+        r.absent("OPT/WSCOPE-PATCH", "bare-path-accessor-dispatch");
+    } else if gate_js(r, has_js, "OPT/WSCOPE-PATCH") {
     r.run("OPT/WSCOPE-PATCH", opt, |c| {
         // Seeded before the accessor exists: with dispatch on, a PUT after the deploy would run it and write k itself.
         // A rerun drops the accessor an earlier run left (404 when there is none).

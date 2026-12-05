@@ -11122,7 +11122,7 @@ async fn js_data_properties_shared_instance_final() {
 // `llm.complete` refuses `forbidden-side-effect` (D4.1's own code), not the
 // generic not-granted `forbidden`. Fix round 1 (I-1) moved `llm_refusal`'s
 // `kind == Function` arm AHEAD of its `!granted` arm precisely so this
-// holds — `source_granted_llm` (deploy.rs) STILL never grants a
+// holds — `effective_llm_grant` (deploy.rs) STILL never grants a
 // `function`-kind source verb `llm` (the coordinator ruling pinned
 // by
 // `deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it`,
@@ -11132,7 +11132,7 @@ async fn js_data_properties_shared_instance_final() {
 // this section asserted the opposite — that the observed code is the
 // generic `forbidden`, and that getting `forbidden-side-effect` here would
 // require revising that ruling. Both claims were tested and found
-// false: moving the arm order is sufficient, `source_granted_llm` is
+// false: moving the arm order is sufficient, `effective_llm_grant` is
 // untouched, and the review that caught this verified the fix by running
 // it, not by re-reading the code.) The user-visible effect now matches the
 // six-cell wasm test's two refusing cells exactly — same code, same phase
@@ -11565,7 +11565,7 @@ async fn js_action_verb_completes_a_real_llm_call_and_refuses_when_ungranted() {
 /// here). Fix round 1 (I-1): the observed code is `forbidden-side-effect`
 /// (ADR-0095 D4.1, unconditional for a `function` frame) — `llm_refusal`'s
 /// purity arm is checked AHEAD of the grant, so this fires regardless of
-/// what `source_granted_llm` decided, not the generic `forbidden` an
+/// what `effective_llm_grant` decided, not the generic `forbidden` an
 /// earlier revision of this test (and this comment) asserted.
 #[tokio::test]
 async fn js_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
@@ -11586,7 +11586,7 @@ async fn js_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
 
     // A plain `function` — DEPLOY succeeds (201), unlike the wasm-component
     // case, per this section's header comment. It is never GRANTED llm
-    // (`source_granted_llm` excludes `Function` kind unconditionally) AND
+    // (`effective_llm_grant` excludes `Function` kind unconditionally) AND
     // `llm_refusal`'s purity arm fires ahead of the grant check either way
     // (fix round 1/I-1) — the runtime refusal is `forbidden-side-effect`,
     // D4.1's own code, not the generic not-granted `forbidden`.

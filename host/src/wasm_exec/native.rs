@@ -485,6 +485,7 @@ impl WasmtimeExecutor {
             granted_data: spec.granted_data,
             granted_event: spec.granted_event,
             granted_llm: spec.granted_llm,
+            declared: DeclaredGrants { compose: spec.granted_compose, data: spec.granted_data, event: spec.granted_event, llm: spec.granted_llm },
             source_media_type: "application/x-native".to_string(),
             source_sha256: None,
             produces: spec.produces,
