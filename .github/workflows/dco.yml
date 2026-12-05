@@ -1,0 +1,40 @@
+# DCO sign-off check (restactd#896): every non-merge commit in a pull request must carry a
+# Signed-off-by matching its author. Separate from ci.yml so it can be required on its own.
+name: DCO
+
+on:
+  pull_request:
+    # edited: a retargeted base re-runs the check.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  dco:
+    name: DCO sign-off
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
+      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
+      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
+      # public repository (docs/development.md, Pull requests). Fails closed.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: every commit is signed off
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: scripts/ci/check-dco.sh "$BASE" "$HEAD"

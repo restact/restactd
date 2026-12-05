@@ -215,6 +215,9 @@ change touches its inputs. A pull request that is ready for review also runs the
 and the unit tests first, then restactd's own tests and the black-box suites. Each later push runs
 them again, so a draft is a cheap place for work in progress.
 
+The DCO check ([`dco.yml`](../.github/workflows/dco.yml)) runs on every pull request and fails
+when a non-merge commit lacks a matching `Signed-off-by:` line.
+
 In the public repository every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
 runs, and pull requests, forks included. The self-hosted runners serve only a private repository
 and are not registered to the public one. That registration is the

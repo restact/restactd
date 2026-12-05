@@ -313,6 +313,8 @@ jobs:
         run: make bootstrap-test
       - name: env-namespace guard (host vs client)
         run: make check-env-namespaces check-env-namespaces-selftest
+      - name: DCO sign-off check self-test
+        run: make check-dco-selftest
       - name: seeded docs pages exist and agree (docs-only PRs skip the cargo test)
         run: make check-seeded-docs check-seeded-docs-selftest
       - name: no internal pointers in the public tree (+ self-test)
