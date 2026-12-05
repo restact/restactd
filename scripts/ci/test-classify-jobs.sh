@@ -92,10 +92,12 @@ t "false true true true" host/src/provenance.rs host/src/registrations.rs
 # wasm_runner: only its own paths, not the rest of the common set.
 for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/codes.rs wit/world.wit Makefile \
          scripts/build-wasm-runner.sh scripts/build-examples.sh rust-toolchain.toml \
-         host/src/wasm_exec/lifecycle.rs host/src/wasm_exec/component_count.rs host/src/wasi_limits.rs examples/demo/src/lib.rs examples/word-count/src/lib.rs examples/netizen/src/lib.rs examples/http-probe/src/lib.rs examples/http-probe/src/ops.rs examples/obj-probe-sdk/src/lib.rs examples/bytes-sdk/src/lib.rs \
+         host/src/wasm_exec/lifecycle.rs host/src/wasm_exec/component_count.rs host/src/wasi_limits.rs examples/demo/src/lib.rs examples/word-count/src/lib.rs examples/netizen/src/lib.rs examples/http-probe/src/lib.rs examples/http-probe/src/ops.rs \
          .github/workflows/ci.yml; do tw true "$p"; done
 for p in host/Cargo.toml Cargo.lock scripts/check-unsafe.sh scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
          host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done
+# The wasm-runner job builds only demo, word-count, netizen and http-probe (Makefile), so the SDK conformance fixtures do not trigger it.
+for p in examples/obj-probe-sdk/src/lib.rs examples/obj-probe-wscope-sdk/src/lib.rs examples/bytes-sdk/src/lib.rs examples/obj-probe-wscope-sdk/Cargo.toml; do tw false "$p"; done
 # quickjs_asan: the vendored engine, its patches and the harness (examples/js-runner/quickjs/**) only; a heavy main push
 # and a manual run run every gate. The runner's own sources are not compiled by the harness, so they do not trigger it.
 for p in examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.c examples/js-runner/quickjs/patches/0074-x.patch \

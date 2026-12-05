@@ -478,6 +478,62 @@ fn t7_fixtures_next_to_the_binary_are_found_when_the_env_is_unset() {
     );
 }
 
+/// The write-scope cells find their three probes beside the binary with no variable set, so a release tarball runs them.
+/// Each variable is looked up under its own installed file name; none may report "fixture path env ... is not set".
+#[test]
+fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset() {
+    let root = tempfile::tempdir().unwrap();
+    let d = root.path().join("share/restact-conformance/fixtures");
+    std::fs::create_dir_all(&d).unwrap();
+    // Distinct contents, so the deploy a cell sends shows which installed file its variable resolved to.
+    for f in ["obj_probe_wscope_sdk.wasm", "obj_probe_sdk.wasm", "bytes_sdk.wasm"] {
+        std::fs::write(d.join(f), format!("\0asm-{f}")).unwrap();
+    }
+    let deploys: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = deploys.clone();
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(["invocation-write-scope"]);
+    let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+        ("POST", "/v1/modules") => {
+            seen.lock().unwrap().push((req.query("verb").unwrap_or_default(), req.body.clone()));
+            Reply::json(201, json!({}))
+        }
+        _ => Reply::json(404, json!({"title": "not found"})),
+    });
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("restact-conformance");
+    std::fs::copy(env!("CARGO_BIN_EXE_restact-conformance"), &exe).unwrap();
+    let mut cmd = std::process::Command::new(&exe);
+    for k in ["RESTACT_FIX_OBJPROBE", "RESTACT_FIX_OBJPROBE_EVENT", "RESTACT_FIX_BYTES", "RESTACT_FIX_HTTP", "RESTACT_FIX_DEMO", "RESTACT_FIX_WC", "RESTACT_FIX_NET", "RESTACT_FIX_COUNTER", "RESTACT_CONFORMANCE_NO_SETUP"] {
+        cmd.env_remove(k);
+    }
+    cmd.env("RESTACT_BASE_URL", &srv.base)
+        .env("RESTACT_TOKEN_ALICE", "a")
+        .env("RESTACT_TOKEN_BOB", "b")
+        .env("RESTACT_CONFORMANCE_ONLY", "OPT/WSCOPE")
+        .current_dir(root.path());
+    // A parallel test's fork can briefly hold the just-copied file open for writing (ETXTBSY): retry.
+    let mut out = cmd.output();
+    for _ in 0..50 {
+        if !matches!(&out, Err(e) if e.raw_os_error() == Some(26)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        out = cmd.output();
+    }
+    let rep = stub::report_from(out.unwrap());
+    assert!(rep.verdicts.keys().any(|id| id.starts_with("OPT/WSCOPE-")), "the intercept did not fire: no write-scope cell ran\n{}", rep.dump());
+    let body_of = |verb: &str| deploys.lock().unwrap().iter().find(|(v, _)| v == verb).map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+    assert_eq!(body_of("wsrow:act").as_deref(), Some("\0asm-obj_probe_wscope_sdk.wasm"), "the rows cell must deploy the base probe\n{}", rep.dump());
+    assert_eq!(body_of("wspub:act").as_deref(), Some("\0asm-obj_probe_sdk.wasm"), "the publish cell must deploy the event probe\n{}", rep.dump());
+    for var in ["RESTACT_FIX_OBJPROBE_EVENT", "RESTACT_FIX_OBJPROBE", "RESTACT_FIX_BYTES"] {
+        let needle = format!("fixture path env {var} is not set");
+        assert!(!rep.stderr.contains(&needle) && !rep.stdout.contains(&needle), "{var} was not found beside the binary\n{}", rep.dump());
+    }
+}
+
 #[test]
 fn t7_an_explicit_variable_wins_over_the_installed_fixture() {
     let root = tempfile::tempdir().unwrap();
