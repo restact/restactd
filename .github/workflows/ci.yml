@@ -596,7 +596,7 @@ jobs:
       # was a job of its own with the same gate; it now uses the JS runner built above and the binaries the warmup
       # builds).
       - name: black-box suites (scripts/ci/lanes.sh)
-        timeout-minutes: 70  # 50 min measured on the slower node, plus 30%
+        timeout-minutes: 70  # p95 about 53 min on the slower node, plus 30%
         env:
           RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
