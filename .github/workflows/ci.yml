@@ -89,15 +89,14 @@ on:
 permissions:
   contents: read
 
-# A new push cancels the same ref's in-flight run on a PR branch. A main run is never cancelled
-# once it starts (a newer push only replaces the run still waiting): rust-cache saves only from a
-# main run that finishes, and under cancellation almost none did, so every PR run after a
-# Cargo.lock change rebuilt from a stale cache. The docs-only skip for main classifies diffs
-# against the last SUCCESSFUL main run, so a replaced run's code is still covered by the next
-# run that completes (restact#675).
+# A new push cancels the same ref's in-flight run, on main as on a PR branch. Every PR is fully
+# tested before it merges, so a main run only re-checks merged code. In a burst of merges the
+# newest main run replaces the older ones and frees the heavy runners for the PRs waiting behind
+# them. The docs-only skip for main classifies diffs against the last SUCCESSFUL main run, so a
+# cancelled run's code is still covered by the next run that completes (restact#675).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
