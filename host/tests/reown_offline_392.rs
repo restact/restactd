@@ -1665,6 +1665,26 @@ fn d5_no_secrets_beside_a_set_variable_is_exit_2_naming_it() {
 // RESTACT_DATABASE_URL (RESTACT_TEST_REQUIRE_PG=1 turns a missing one into a failure).
 // =================================================================================================
 
+/// Two dumps of the same rows compare equal in any row order, and still differ when a row differs.
+#[cfg(feature = "postgres")]
+#[test]
+fn the_dump_comparison_ignores_row_order_but_not_rows() {
+    let a = "\\restrict k1\nCOPY public.t (a, b) FROM stdin;\nx\t1\ny\t2\n\\.\n\\unrestrict k1\n";
+    let b = "\\restrict k2\nCOPY public.t (a, b) FROM stdin;\ny\t2\nx\t1\n\\.\n\\unrestrict k2\n";
+    let c = "COPY public.t (a, b) FROM stdin;\ny\t2\nx\t3\n\\.\n";
+    assert_ne!(a, b, "control: the raw dumps differ");
+    assert_eq!(pg::normalize_dump(a), pg::normalize_dump(b));
+    assert_ne!(pg::normalize_dump(a), pg::normalize_dump(c));
+    assert!(pg::normalize_dump(a).contains("x\t1\ny\t2\n\\.\n"), "{}", pg::normalize_dump(a));
+    // Each block sorts on its own, an empty block passes through, an escaped `\\.` row is data, and a row
+    // that looks like a `\restrict` line inside a block is kept.
+    let multi = "COPY public.e (a) FROM stdin;\n\\.\nCOPY public.u (a) FROM stdin;\nz\n\\\\.\n\\restrict r\n\\.\nSET x;\nCOPY public.v (a) FROM stdin;\nb\na\n\\.\n";
+    assert_eq!(
+        pg::normalize_dump(multi),
+        "COPY public.e (a) FROM stdin;\n\\.\nCOPY public.u (a) FROM stdin;\n\\\\.\n\\restrict r\nz\n\\.\nSET x;\nCOPY public.v (a) FROM stdin;\na\nb\n\\.\n"
+    );
+}
+
 #[cfg(feature = "postgres")]
 mod pg {
     use super::*;
@@ -1735,23 +1755,46 @@ mod pg {
                 .output()
                 .expect("pg_dump on PATH");
             assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.starts_with("\\restrict ") && !l.starts_with("\\unrestrict "))
-                .map(|l| format!("{l}\n"))
-                .collect()
+            normalize_dump(&String::from_utf8_lossy(&o.stdout))
         }
         pub fn dump(&self) -> String {
             let o = Command::new("pg_dump").args(["--data-only", "--no-owner", &self.url]).output().expect("pg_dump on PATH");
             assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
-            // pg_dump 17.6+/18 wraps every dump in `\restrict <key>` ... `\unrestrict <key>` with a
-            // fresh random key, so two dumps of the same data differ only there; drop those lines.
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.starts_with("\\restrict ") && !l.starts_with("\\unrestrict "))
-                .map(|l| format!("{l}\n"))
-                .collect()
+            normalize_dump(&String::from_utf8_lossy(&o.stdout))
         }
+    }
+
+    /// A data-only dump in a form two databases holding the same rows share. pg_dump writes each table's rows in
+    /// heap order, which differs between databases that wrote the same rows in a different order, so the rows of
+    /// each `COPY` block are sorted. pg_dump 17.6+/18 wraps every dump in `\restrict <key>` ... `\unrestrict <key>`
+    /// with a fresh random key, so those lines are dropped.
+    pub fn normalize_dump(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rows: Option<Vec<&str>> = None;
+        for l in raw.lines() {
+            match rows.as_mut() {
+                Some(r) if l != "\\." => r.push(l),
+                Some(r) => {
+                    r.sort_unstable();
+                    for row in r.drain(..) {
+                        out.push_str(row);
+                        out.push('\n');
+                    }
+                    out.push_str("\\.\n");
+                    rows = None;
+                }
+                None if l.starts_with("\\restrict ") || l.starts_with("\\unrestrict ") => {}
+                None => {
+                    out.push_str(l);
+                    out.push('\n');
+                    if l.starts_with("COPY ") && l.ends_with(" FROM stdin;") {
+                        rows = Some(vec![]);
+                    }
+                }
+            }
+        }
+        assert!(rows.is_none(), "a COPY block in the dump has no \\. terminator");
+        out
     }
 
     impl Drop for Db {

@@ -870,6 +870,372 @@ fn script_compose_deny_runs_when_composition_is_advertised() {
     }
 }
 
+// ---- composing checks gated on `composition` ----------------------------------------------------
+
+type Seen = Arc<Mutex<Vec<String>>>;
+
+fn seen_has(seen: &Seen, needle: &str) -> bool {
+    seen.lock().unwrap().iter().any(|l| l.contains(needle))
+}
+
+fn seen_dump(seen: &Seen) -> String {
+    seen.lock().unwrap().join("\n")
+}
+
+/// The checks under test authenticate as alice and bob. `only` is a prefix filter, so a run also
+/// includes sibling checks whose ids extend it (`-PY`, `-NO-MINT`).
+fn compose_run(srv: &stub::Stub, only: &str) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = with_all_fixtures(dir.path());
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_TOKEN_ALICE", "alice-tok"));
+    env.push(("RESTACT_TOKEN_BOB", "bob-tok"));
+    env.push(("RESTACT_CONFORMANCE_ONLY", only));
+    run_conformance(&srv.base, &env)
+}
+
+fn compose_doc(composition: bool, extra: &[&str]) -> Value {
+    compose_doc_for(composition, extra, &["text/javascript", "text/x-python"])
+}
+
+/// A leg test advertises only the language under test, so the other language's sibling check skips
+/// and cannot satisfy this one's request assertions.
+fn compose_doc_for(composition: bool, extra: &[&str], langs: &[&str]) -> Value {
+    let mut features = vec!["source-languages", "delegated-tokens"];
+    features.extend_from_slice(extra);
+    if composition {
+        features.push("composition");
+    }
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(features);
+    doc["service"]["acceptedSourceLanguages"] = json!(langs);
+    doc
+}
+
+// Whole-check gates: the check's composed hops are its subject, so a server without `composition`
+// skips it and sees none of its composing requests.
+
+/// Accepts every deploy; a non-owner is refused `403` at the composed hop, the owner gets `200`.
+fn chain_server(composition: bool, seen: Seen) -> stub::Stub {
+    let doc = compose_doc(composition, &["readers-matchers", "runs-as-owner"]);
+    serve(move |req: &Req| {
+        seen.lock().unwrap().push(format!("{} {}", req.method, req.target));
+        match (req.method.as_str(), req.path()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/v1/modules") => Reply::json(201, json!({})),
+            ("POST", "/v1/jschain:outer" | "/v1/pychain:outer") if req.header("authorization") == Some("Bearer bob-tok") => {
+                Reply::json(403, json!({"title": "forbidden", "restact_code": "forbidden"}))
+            }
+            ("POST", "/v1/jschain:outer" | "/v1/pychain:outer") => Reply::json(200, json!("inner")),
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    })
+}
+
+/// (check id, a request the check makes once it has started composing, a request every run of it makes).
+const WHOLE_GATED: [(&str, &str, &str); 4] = [
+    ("AUTHZ/JS-COMPOSE-CALLER", "jschain:", "verb=jschain:inner"),
+    ("AUTHZ/PY-COMPOSE-CALLER", "pychain:", "verb=pychain:inner"),
+    ("AUTHZ/READERS-COMPOSE", "rdchain:", "confrdc/ws"),
+    ("AUTHZ/DELEG-BOUND-NOT-FORGEABLE", "dgbf:", "/v1/tokens/grants"),
+];
+
+fn whole_gate_skips_without_composition(i: usize) {
+    let (id, composing, _) = WHOLE_GATED[i];
+    let seen: Seen = Arc::default();
+    let srv = chain_server(false, seen.clone());
+    let r = compose_run(&srv, id);
+    assert_eq!(r.tag(id), "SKIP", "{id}\n{}", r.dump());
+    assert!(r.detail(id).contains("composition"), "{id}\n{}", r.dump());
+    assert!(!seen_has(&seen, composing), "{id} composed anyway:\n{}", seen_dump(&seen));
+}
+
+fn whole_gate_runs_with_composition(i: usize) {
+    let (id, _, started) = WHOLE_GATED[i];
+    let seen: Seen = Arc::default();
+    let srv = chain_server(true, seen.clone());
+    let r = compose_run(&srv, id);
+    assert_ne!(r.tag(id), "SKIP", "{id}\n{}", r.dump());
+    assert!(seen_has(&seen, started), "{id} never reached the server:\n{}", seen_dump(&seen));
+    if id.contains("COMPOSE-CALLER") {
+        assert_eq!(r.tag(id), "PASS", "{id}\n{}", r.dump());
+    }
+}
+
+#[test]
+fn js_compose_caller_skips_without_composition() {
+    whole_gate_skips_without_composition(0);
+}
+
+#[test]
+fn js_compose_caller_runs_with_composition() {
+    whole_gate_runs_with_composition(0);
+}
+
+#[test]
+fn py_compose_caller_skips_without_composition() {
+    whole_gate_skips_without_composition(1);
+}
+
+#[test]
+fn py_compose_caller_runs_with_composition() {
+    whole_gate_runs_with_composition(1);
+}
+
+#[test]
+fn readers_compose_skips_without_composition() {
+    whole_gate_skips_without_composition(2);
+}
+
+#[test]
+fn readers_compose_runs_with_composition() {
+    whole_gate_runs_with_composition(2);
+}
+
+#[test]
+fn deleg_bound_not_forgeable_skips_without_composition() {
+    whole_gate_skips_without_composition(3);
+}
+
+#[test]
+fn deleg_bound_not_forgeable_runs_with_composition() {
+    whole_gate_runs_with_composition(3);
+}
+
+// Leg gates: only the composed hop needs `composition`. Without it the check still runs and passes,
+// and the hop is neither deployed (a deploy that names `calls=`) nor invoked.
+
+fn pairwise_id(owner: &str, who: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut out = String::new();
+    for salt in 0..2u8 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (salt, owner, who).hash(&mut h);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+/// A server that reads identity: alice and bob bearers, one delegated token (alice's, with bob as the actor),
+/// verbs owned by whoever deployed their object, and a composed hop only when `composition` is on.
+/// `real` serves names (`identity-real`), else a pairwise identifier per (owner, caller).
+fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) -> stub::Stub {
+    let mut extra = vec!["identity-actor"];
+    extra.push(if real { "identity-real" } else { "identity-subject-kind" });
+    let doc = compose_doc_for(composition, &extra, langs);
+    let owners: Mutex<std::collections::HashMap<String, String>> = Mutex::default();
+    let who = |req: &Req| -> Option<(&'static str, Option<&'static str>)> {
+        match req.header("authorization") {
+            Some("Bearer alice-tok") => Some(("alice", None)),
+            Some("Bearer bob-tok") => Some(("bob", None)),
+            Some("Bearer dtok") => Some(("alice", Some("bob"))),
+            _ => None,
+        }
+    };
+    let read = move |owner: &str, name: &str| if real { name.to_string() } else { pairwise_id(owner, name) };
+    let no_store = |r: Reply| r.with_header("cache-control", "no-store");
+    serve(move |req: &Req| {
+        seen.lock().unwrap().push(format!("{} {}", req.method, req.target));
+        let path = req.path();
+        let caller = who(req);
+        match (req.method.as_str(), path) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/v1/modules") => {
+                let verb = req.query("verb").unwrap_or_default();
+                if req.query("calls").is_some() && !composition {
+                    return Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"}));
+                }
+                let obj = verb.split(':').next().unwrap_or("").to_string();
+                owners.lock().unwrap().insert(obj, caller.map(|c| c.0).unwrap_or("").to_string());
+                Reply::json(201, json!({}))
+            }
+            ("PUT", _) => Reply::empty(204),
+            ("POST", "/v1/tokens/grants") => no_store(Reply::json(201, json!({"id": "g1"}))),
+            ("POST", "/v1/tokens/exchange") => Reply::json(200, json!({"access_token": "dtok"})),
+            ("DELETE", p) if p.starts_with("/v1/tokens/grants/") => no_store(Reply::empty(204)),
+            ("POST", p) if p.starts_with("/v1/") && p.contains(':') => {
+                let (obj, verb) = p["/v1/".len()..].split_once(':').unwrap_or_default();
+                let Some(owner) = owners.lock().unwrap().get(obj).cloned() else {
+                    return Reply::json(404, json!({"title": "not found"}));
+                };
+                let is_hop = verb == "hop" || (verb == "run" && obj.ends_with('h'));
+                if is_hop && !composition {
+                    return Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"}));
+                }
+                let subject = caller.map(|c| read(&owner, c.0));
+                let actor = caller.and_then(|c| c.1).map(|a| if real { a.to_string() } else { "delegated".to_string() });
+                let probe = json!({"s": subject, "a": actor});
+                match verb {
+                    "hop" => {
+                        // The cross-owner hop: the composed verb belongs to bob.
+                        let inner = caller.map(|c| read("bob", c.0)).unwrap_or_else(|| "anon".to_string());
+                        Reply::json(200, json!(format!("{}|{inner}", subject.unwrap_or_else(|| "anon".to_string()))))
+                    }
+                    "run" if obj.ends_with('h') => Reply::json(200, json!({"o": probe, "i": probe.to_string()})),
+                    "run" => Reply::json(200, probe),
+                    "s" => Reply::json(200, json!(subject.unwrap_or_else(|| "anon".to_string()))),
+                    _ => Reply::json(200, json!({"s": subject, "k": if real { "real" } else { "pairwise" }, "c": null})),
+                }
+            }
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    })
+}
+
+const JS: &str = "text/javascript";
+const PY: &str = "text/x-python";
+
+/// What a leg-gate test pins: the check, the language it advertises, an invocation the check makes
+/// apart from the hop, and the hop's own invocation.
+struct Leg {
+    id: &'static str,
+    lang: &'static str,
+    real: bool,
+    non_hop: &'static str,
+    hop: &'static str,
+}
+
+/// An invocation, not a deploy: a deploy's `verb=` query names the same route.
+fn posted(seen: &Seen, needle: &str) -> bool {
+    seen.lock().unwrap().iter().any(|l| l.starts_with("POST /v1/") && !l.starts_with("POST /v1/modules") && l.contains(needle))
+}
+
+fn leg_gate_without_composition(leg: &Leg) {
+    let seen: Seen = Arc::default();
+    let srv = identity_server(leg.real, false, &[leg.lang], seen.clone());
+    let r = compose_run(&srv, leg.id);
+    assert_eq!(r.tag(leg.id), "PASS", "{} must run without the hop\n{}\n{}", leg.id, r.dump(), seen_dump(&seen));
+    assert!(posted(&seen, leg.non_hop), "{} never reached its non-hop legs:\n{}", leg.id, seen_dump(&seen));
+    assert!(!seen_has(&seen, "calls="), "{} deployed a composing verb:\n{}", leg.id, seen_dump(&seen));
+    assert!(!posted(&seen, leg.hop), "{} invoked the hop:\n{}", leg.id, seen_dump(&seen));
+}
+
+fn leg_gate_with_composition(leg: &Leg) {
+    let seen: Seen = Arc::default();
+    let srv = identity_server(leg.real, true, &[leg.lang], seen.clone());
+    let r = compose_run(&srv, leg.id);
+    assert_eq!(r.tag(leg.id), "PASS", "{}\n{}\n{}", leg.id, r.dump(), seen_dump(&seen));
+    assert!(seen_has(&seen, "calls="), "{} never deployed the composing verb:\n{}", leg.id, seen_dump(&seen));
+    assert!(posted(&seen, leg.hop), "{} never invoked the hop:\n{}", leg.id, seen_dump(&seen));
+}
+
+const DELEG_ACTOR: Leg = Leg { id: "AUTHZ/DELEG-ACTOR", lang: JS, real: true, non_hop: "/v1/dgac", hop: "h:run" };
+const DELEG_ACTOR_PY: Leg = Leg { id: "AUTHZ/DELEG-ACTOR-PY", lang: PY, real: true, non_hop: "/v1/dgacpy", hop: "h:run" };
+const PAIRWISE: Leg = Leg { id: "IDENT/PAIRWISE", lang: JS, real: false, non_hop: ":one", hop: ":hop" };
+const PAIRWISE_PY: Leg = Leg { id: "IDENT/PAIRWISE-PY", lang: PY, real: false, non_hop: ":one", hop: ":hop" };
+
+#[test]
+fn deleg_actor_runs_without_the_hop_when_composition_is_not_advertised() {
+    leg_gate_without_composition(&DELEG_ACTOR);
+}
+
+#[test]
+fn deleg_actor_runs_the_hop_when_composition_is_advertised() {
+    leg_gate_with_composition(&DELEG_ACTOR);
+}
+
+#[test]
+fn deleg_actor_py_runs_without_the_hop_when_composition_is_not_advertised() {
+    leg_gate_without_composition(&DELEG_ACTOR_PY);
+}
+
+#[test]
+fn deleg_actor_py_runs_the_hop_when_composition_is_advertised() {
+    leg_gate_with_composition(&DELEG_ACTOR_PY);
+}
+
+#[test]
+fn ident_pairwise_runs_without_the_hop_when_composition_is_not_advertised() {
+    leg_gate_without_composition(&PAIRWISE);
+}
+
+#[test]
+fn ident_pairwise_runs_the_hop_when_composition_is_advertised() {
+    leg_gate_with_composition(&PAIRWISE);
+}
+
+#[test]
+fn ident_pairwise_py_runs_without_the_hop_when_composition_is_not_advertised() {
+    leg_gate_without_composition(&PAIRWISE_PY);
+}
+
+#[test]
+fn ident_pairwise_py_runs_the_hop_when_composition_is_advertised() {
+    leg_gate_with_composition(&PAIRWISE_PY);
+}
+
+// ---- webhook receivers deploy runs_as only with runs-as-owner (restactd#1937) -------------------
+
+/// Advertises HTTP verbs and webhook verification, with or without `runs-as-owner`. Without it, a
+/// deploy naming `runs_as` is refused `400`, as the draft's unrecognized-parameter rule requires. A
+/// deployed receiver answers a non-POST method `405` and every POST `403` `signature-invalid`
+/// `missing-header`.
+fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub::Stub {
+    let mut features = vec!["verb-http-handler", "webhook-verification"];
+    if runs_as_owner {
+        features.push("runs-as-owner");
+    }
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(features);
+    serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+        ("POST", "/v1/modules") => {
+            deploys.lock().unwrap().push(req.target.clone());
+            if !runs_as_owner && req.target.contains("runs_as") {
+                Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input", "detail": "unrecognized parameter runs_as"}))
+            } else {
+                Reply::json(201, json!({}))
+            }
+        }
+        ("PUT", p) if p.starts_with("/v1/confsecrets/") => Reply::json(201, json!({})),
+        ("POST", p) if p.ends_with(":recv") => Reply::json(
+            403,
+            json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": "this route accepts only signed deliveries: missing-header"}),
+        ),
+        (_, p) if p.ends_with(":recv") => Reply::json(405, json!({"title": "method not allowed"})).with_header("allow", "POST"),
+        _ => Reply::json(404, json!({"title": "not found"})),
+    })
+}
+
+fn webhook_run(srv: &stub::Stub, only: &str) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixtures = with_all_fixtures(dir.path());
+    fixtures.push(("RESTACT_FIX_HTTP", dummy_fixture(dir.path(), "http.wasm")));
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH", "confsecrets"));
+    env.push(("RESTACT_CONFORMANCE_WEBHOOK_OWNER", "alice"));
+    env.push(("RESTACT_CONFORMANCE_ONLY", only));
+    run_conformance(&srv.base, &env)
+}
+
+fn webhook_deploys_runs_as(runs_as_owner: bool) {
+    let deploys: Arc<Mutex<Vec<String>>> = Arc::default();
+    let srv = webhook_server(runs_as_owner, deploys.clone());
+    let r = webhook_run(&srv, "OPT/WEBHOOK-");
+    // METHOD needs no signature, so against this stub it passes once its deploy is accepted.
+    assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "PASS", "{}", r.dump());
+    // Each scheme check gets past its deploy and its first refusal; this stub refuses every POST the same way, so the
+    // second refusal is where it stops.
+    for id in ["OPT/WEBHOOK-GITHUB", "OPT/WEBHOOK-STRIPE", "OPT/WEBHOOK-SLACK", "OPT/WEBHOOK-STANDARD"] {
+        assert!(r.detail(id).contains("a signature made with another key"), "{id} stopped early:\n{}", r.dump());
+    }
+    let seen = deploys.lock().unwrap().clone();
+    assert_eq!(seen.len(), 5, "one deploy per check: {seen:?}");
+    for t in &seen {
+        assert_eq!(t.contains("runs_as=owner"), runs_as_owner, "{t}");
+    }
+}
+
+#[test]
+fn webhook_checks_send_no_runs_as_without_runs_as_owner() {
+    webhook_deploys_runs_as(false);
+}
+
+#[test]
+fn webhook_checks_send_runs_as_owner_when_advertised() {
+    webhook_deploys_runs_as(true);
+}
+
 // ---- OPT/WSCOPE-PATCH accessor deploy ------------------------------------------------------------
 
 /// What the stub saw of the PATCH cell: the paths PATCHed, the verbs deployed, and the stored objects.

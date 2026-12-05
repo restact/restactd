@@ -59,8 +59,9 @@ export function writeBulkRun(cal, run, { offset = 0, omit = [], pair = PAIR, leg
 /** `bulk`: also write the bulk-operation items of all three legs into run1, run2, run3 (every run joined) and w1 (offsets in
  *  BULK_RUN_OFFSETS from each median; workerd's single run is at its median); `bulkOmit` leaves `leg/item` out of every run.
  *  `crash`: also add one point that trapped with no memory marker. `rerun`: the two runs disagree on a translation_cost point
- *  (its data is an object that holds the point list) and a third run measures it. */
-export function build({ project = false, crash = false, workerd = false, rerun = false, bulk = false, bulkOmit = [] } = {}) {
+ *  (its data is an object that holds the point list) and a third run measures it. `rerunUnnamed`: the same for a node-hash
+ *  point, whose rows carry no name. */
+export function build({ project = false, crash = false, workerd = false, rerun = false, rerunUnnamed = false, bulk = false, bulkOmit = [] } = {}) {
   const out = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'calibration-synthetic.'));
   made.push(out);
   const runner = join(out, 'examples/wasm-runner');
@@ -117,6 +118,22 @@ export function build({ project = false, crash = false, workerd = false, rerun =
     writeFileSync(join(cal, 'runs', 'run3', 'translation_cost.json'), JSON.stringify(third));
     at('run2', 2000);
   }
+  // node-hash rows carry no name: the runs disagree on the third row only, and run3's first row differs from its third.
+  if (rerunUnnamed) {
+    const at = (run, i, ms) => {
+      const f = join(cal, 'runs', run, 'node-hash.json');
+      const j = JSON.parse(readFileSync(f, 'utf8'));
+      j.data[i].skip_arm_ms = ms;
+      writeFileSync(f, JSON.stringify(j));
+      return j;
+    };
+    at('run1', 2, 100); at('run2', 2, 200);
+    mkdirSync(join(cal, 'runs', 'run3'), { recursive: true });
+    const third = structuredClone(at('run2', 2, 105));
+    third.data[0].skip_arm_ms = 1;
+    writeFileSync(join(cal, 'runs', 'run3', 'node-hash.json'), JSON.stringify(third));
+    at('run2', 2, 200);
+  }
   // One workerd run: a completed point and one stopped at the maximum, which must not count as completed.
   if (workerd) {
     mkdirSync(join(cal, 'runs', 'w1'), { recursive: true });
@@ -130,7 +147,7 @@ export function build({ project = false, crash = false, workerd = false, rerun =
     writeBulkRun(cal, 'w1', { omit: bulkOmit, legs: ['workerd'] });
   }
   const withWorkerd = workerd || bulk;
-  const withRerun = rerun || bulk;
+  const withRerun = rerun || rerunUnnamed || bulk;
   execFileSync('node', [join(cal, 'assemble.mjs'), ...(withWorkerd ? ['--workerd', 'w1'] : []), ...(withRerun ? ['--rerun', 'run3'] : [])], { cwd: cal, env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
   const results = JSON.parse(readFileSync(join(cal, 'results.json'), 'utf8'));
   const page = join(out, 'page.md');

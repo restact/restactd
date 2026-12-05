@@ -30079,10 +30079,72 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
     assert_eq!(s, StatusCode::OK, "{out}");
     assert!(!out.contains("LEGACY-PLAINTEXT"), "{out}");
     let at = |p: &str| out.find(&format!("\"path\":\"{p}\"")).unwrap_or_else(|| panic!("{p} missing: {out}"));
+    // The slot orders as a row where `value` is absent: ahead of the valued rows, which keep their own order.
     assert!(
-        at("ws/w1/a") < at(MOUNT_PATH) && at(MOUNT_PATH) < at("ws/w1/z"),
-        "orderBy value ranked the slot by its stored value: {out}"
+        at(MOUNT_PATH) < at("ws/w1/z") && at("ws/w1/z") < at("ws/w1/a"),
+        "orderBy value ranked the slot by its stored value, or the rows by path: {out}"
     );
+    assert!(out.contains("\"path\":\"ws/w1/secrets/stripe-key\",\"properties\":{") && out.contains("\"orderValue\":\"\""), "{out}");
+}
+
+/// A placed ordering over more rows than one call may examine answers `501` `unsupported-feature`
+/// through the verb tier, not a short page: the verb's `obj.query` cannot be swallowed by a `catch`.
+#[tokio::test]
+async fn placed_ordering_past_the_scan_bound_is_501_through_a_verb() {
+    let store = Arc::new(MemStore::new());
+    let rows: Vec<(String, crate::store::Attrs)> = (0..10_001)
+        .map(|i| {
+            let a: crate::store::Attrs = [
+                ("$owner".to_string(), serde_json::json!("bob")),
+                ("$policy".to_string(), serde_json::json!(r#"{"read":["public"]}"#)),
+                ("m".to_string(), serde_json::json!("v")),
+                ("body".to_string(), serde_json::json!("x")),
+            ]
+            .into_iter()
+            .collect();
+            (format!("big/r{i:05}"), a)
+        })
+        .collect();
+    store.put_attrs_batch(&rows).expect("seed rows");
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    if !artifact(JS_RUNNER).exists() {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "the JS runner");
+        return;
+    }
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=big:decl&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "d"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/big:decl/props",
+            &alice,
+            br#"{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=big:q&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ try { return JSON.stringify(obj.query({prefix: "big/", orderBy: "m", limit: 5})); } catch (e) { return "caught"; } }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, out) = post_as(&st, "/v1/big:q", &alice, b"{}").await;
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{out}");
+    assert!(out.contains("unsupported-feature"), "{out}");
 }
 
 // ---- a binary value stored at a slot before the mount existed -------------------------------------
