@@ -56,7 +56,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_CONFORMANCE_NORMALIZED_PATHS` | *(unset)* | Set to `1` for a server whose platform normalizes dot segments first: `CORE/ADDR-03`/`-04` probe the deployed `conf:wc` (SKIP without it) and accept a dotted path that answers as the clean path does, or `400 invalid-input`; `CORE/ADDR-05` (a remaining dot name, literal or percent-encoded) still needs `400 invalid-input`. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
 | `RESTACT_FIX_HTTP` | *(unset)* | Path to the HTTP-verb probe component (`http_probe.wasm`); the `HTTPV-*` checks need it. |
-| `RESTACT_FIX_OBJPROBE` | *(unset)* | Path to the write-scope probe (`obj_probe_wscope_sdk.wasm`, base object ops only); every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH`. |
+| `RESTACT_FIX_OBJPROBE` | *(unset)* | Path to the write-scope probe (`obj_probe_wscope_sdk.wasm`, base object ops only); every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH` and the two set-bytes checks. |
 | `RESTACT_FIX_OBJPROBE_EVENT` | *(unset)* | Path to the probe that imports `event` (`obj_probe_sdk.wasm`); only `OPT/WSCOPE-PUBLISH` reads it, and SKIPs naming the variable without it. |
 | `RESTACT_FIX_BYTES` | *(unset)* | Path to the binary-value writer (`bytes_sdk.wasm`); the `OPT/WSCOPE-*` checks that write bytes need it. |
 

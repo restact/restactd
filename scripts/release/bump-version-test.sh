@@ -147,7 +147,7 @@ TOML
 - An SDK fixture entry.
 MD
   : > "$d/sdk/rust/src/lib.rs"
-  # The SDK lock and the six example locks each carry a restact-sdk entry, plus a neighbour with
+  # The SDK lock and the seven example locks each carry a restact-sdk entry, plus a neighbour with
   # the SAME version number that must never be touched.
   local lk
   for lk in sdk/rust examples/word-count-sdk examples/summarize-sdk examples/clock-probe-sdk examples/obj-probe-wscope-sdk examples/obj-probe-sdk examples/bytes-sdk examples/http-sdk; do
@@ -415,7 +415,7 @@ bump "$D" 0.1.0 --sdk 0.2.0 --date 2026-11-01
 [ "$RC" -eq 0 ] && ok "bump with --sdk succeeds" || bad "bump with --sdk succeeds" "rc=$RC $OUT"
 exp="CHANGELOG.md Cargo.lock Cargo.toml examples/bytes-sdk/Cargo.lock examples/clock-probe-sdk/Cargo.lock examples/http-sdk/Cargo.lock examples/obj-probe-sdk/Cargo.lock examples/obj-probe-wscope-sdk/Cargo.lock examples/summarize-sdk/Cargo.lock examples/word-count-sdk/Cargo.lock sdk/rust/CHANGELOG.md sdk/rust/Cargo.lock sdk/rust/Cargo.toml "
 [ "$(changed_files "$D")" = "$exp" ] \
-  && ok "--sdk touches exactly: the workspace files, sdk/rust/{Cargo.toml,Cargo.lock,CHANGELOG.md} and the six example locks" \
+  && ok "--sdk touches exactly: the workspace files, sdk/rust/{Cargo.toml,Cargo.lock,CHANGELOG.md} and the seven example locks" \
   || bad "--sdk touches exactly the expected files" "changed: $(changed_files "$D")"
 for lk in sdk/rust examples/word-count-sdk examples/summarize-sdk examples/clock-probe-sdk examples/obj-probe-wscope-sdk examples/obj-probe-sdk examples/bytes-sdk examples/http-sdk; do
   n="$(n_changed "$D" "$lk/Cargo.lock")"

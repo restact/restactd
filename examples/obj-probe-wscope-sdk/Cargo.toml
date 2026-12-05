@@ -6,9 +6,7 @@ license = "Apache-2.0"
 rust-version = "1.88"
 publish = false
 
-# Conformance fixture for the write-scope checks (restactd#1953): `object` alone, so its imports stay on the base
-# object ops and a server without `event`, `get-bytes` or the other gated tokens still accepts the upload.
-# Build with plain `cargo build --release --target wasm32-wasip2`.
+# Write-scope conformance probe: `object` alone, so a server without `event` or `get-bytes` still accepts it.
 [dependencies]
 restact-sdk = { path = "../../sdk/rust", features = ["object"] }
 
