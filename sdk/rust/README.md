@@ -72,7 +72,7 @@ from its actual imports and still grant-gates `compose`, `object` and `event`.
 
 ## More
 
-- Examples: [`word-count-sdk`](https://github.com/stackumi/restactd/tree/main/examples/word-count-sdk), [`summarize-sdk`](https://github.com/stackumi/restactd/tree/main/examples/summarize-sdk) and [`obj-probe-sdk`](https://github.com/stackumi/restactd/tree/main/examples/obj-probe-sdk), and [`http-sdk`](https://github.com/stackumi/restactd/tree/main/examples/http-sdk) for the `http` feature.
+- Examples: [`word-count-sdk`](https://github.com/stackumi/restactd/tree/main/examples/word-count-sdk), [`summarize-sdk`](https://github.com/stackumi/restactd/tree/main/examples/summarize-sdk) and [`obj-probe-sdk`](https://github.com/stackumi/restactd/tree/main/examples/obj-probe-sdk) (with [`obj-probe-wscope-sdk`](https://github.com/stackumi/restactd/tree/main/examples/obj-probe-wscope-sdk), its `object`-only subset), and [`http-sdk`](https://github.com/stackumi/restactd/tree/main/examples/http-sdk) for the `http` feature.
 - Authoring guide: [authoring verbs](https://github.com/stackumi/restactd/blob/main/docs/authoring-verbs.md) and [Write verbs in Rust](https://github.com/stackumi/restactd/blob/main/docs/guides/rust.md).
 - The WIT contract the bindings are generated from ships inside this crate (`wit/`), so it builds without a repository checkout.
 

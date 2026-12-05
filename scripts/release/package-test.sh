@@ -8,7 +8,7 @@
 #   top dir = asset name minus .tar.gz; bin/<binary> (0755); data 0644; entries sorted; owner 0/0 (numeric);
 #   every mtime = --mtime; gzip header carries no name/time; byte-identical under any umask / input modes.
 #   --runners DIR holds js_runner.wasm py_runner.wasm SHA256SUMS -> share/restactd/runners/ (server flavours + runners tarball)
-#   --fixtures DIR holds demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js -> share/restact-conformance/fixtures/
+#   --fixtures DIR holds demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js -> share/restact-conformance/fixtures/
 #   --runners DIR also holds wasm-runner/{wasm-runner.json,wasm_compiler.wasm,wasm_runner.wasm,SHA256SUMS}; the runners tarball
 #       carries those four under share/restactd/runners/wasm-runner/ and the server flavours do not. Its SHA256SUMS must be exactly
 #       three bare-name lines in that order that match the files, else the run fails closed with nothing left in --out.
@@ -39,7 +39,7 @@ in="$tmp/in"; mkdir -p "$in/runners" "$in/fix" "$in/docs"
 printf '#!/bin/sh\necho restactd\n' >"$in/restactd";   printf 'full\n' >"$in/restactd-full"
 printf 'cli\n' >"$in/restact"; printf 'conf\n' >"$in/restact-conformance"
 printf 'js\n' >"$in/runners/js_runner.wasm"; printf 'py\n' >"$in/runners/py_runner.wasm"; printf 'sums\n' >"$in/runners/SHA256SUMS"
-for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do printf '%s\n' "$f" >"$in/fix/$f"; done
+for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do printf '%s\n' "$f" >"$in/fix/$f"; done
 printf 'readme\n' >"$in/docs/README.md"; printf 'log\n' >"$in/docs/CHANGELOG.md"; printf 'lic\n' >"$in/docs/LICENSE"
 # The WebAssembly runner pair: sums written from inside the directory, bare names, C-locale byte order.
 mkwasm() { # DIR: a valid wasm-runner directory
@@ -109,7 +109,9 @@ PY
       grep -q '/share/' <<<"$NAMES" && bad "$p: has a share/ tree" || ok "$p: nothing under share/" ;;
     restact-conformance)
       has bin/restact-conformance && ok "$p: bin/restact-conformance" || bad "$p: binary missing"
-      for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done ;;
+      for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done
+      nfx="$(grep -c '^[^ ]*/share/restact-conformance/fixtures/[^/]*$' <<<"$NAMES" || true)"
+      [ "$nfx" = 8 ] && ok "$p: exactly eight fixtures" || bad "$p: $nfx fixtures, want eight" ;;
     restactd-runners)
       grep -q '/bin/' <<<"$NAMES" && bad "$p: has bin/" || ok "$p: no bin/"
       has share/restactd/runners/js_runner.wasm && ok "$p: runners/js_runner.wasm" || bad "$p: runner missing"
@@ -220,10 +222,12 @@ for miss in "runners/py_runner.wasm" "restactd" "docs/README.md"; do
   [ -z "$(ls -A "$o" 2>/dev/null)" ] && ok "missing $miss leaves nothing in --out" || bad "partial output after missing $miss: $(ls -A "$o")"
   mv "$save" "$in/$miss"
 done
-o="$tmp/fc2"; mv "$in/fix/netizen.wasm" "$save"; rm -rf "$o"
-if run restact-conformance "$o" 022 >/dev/null 2>&1; then bad "missing fixture must exit non-zero"; else ok "missing fixture exits non-zero"; fi
-[ -z "$(ls -A "$o" 2>/dev/null)" ] && ok "missing fixture leaves nothing" || bad "partial output after missing fixture"
-mv "$save" "$in/fix/netizen.wasm"
+for fx in netizen.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm; do
+  o="$tmp/fc2"; mv "$in/fix/$fx" "$save"; rm -rf "$o"
+  if run restact-conformance "$o" 022 >/dev/null 2>&1; then bad "missing fixture $fx must exit non-zero"; else ok "missing fixture $fx exits non-zero"; fi
+  [ -z "$(ls -A "$o" 2>/dev/null)" ] && ok "missing fixture $fx leaves nothing" || bad "partial output after missing fixture $fx"
+  mv "$save" "$in/fix/$fx"
+done
 
 # a flag a product needs must not silently fall back to the cwd
 nf() { # label product extra-args...: package with one required flag left out

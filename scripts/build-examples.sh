@@ -26,7 +26,7 @@ echo "built Rust example verbs -> examples/*/target/wasm32-wasip1/release/*.wasm
 # SDK-authored examples (restact-sdk, ADR-0036) build with PLAIN cargo: the SDK
 # carries the wit-bindgen export, and the wasm32-wasip2 target componentizes the
 # cdylib — no cargo-component needed. Output is under wasm32-wasip2/release/.
-for ex in word-count-sdk summarize-sdk clock-probe-sdk obj-probe-sdk bytes-sdk http-sdk; do
+for ex in word-count-sdk summarize-sdk clock-probe-sdk obj-probe-wscope-sdk obj-probe-sdk bytes-sdk http-sdk; do
   if want "$ex" && [ -d "examples/$ex" ]; then
     echo "==> building examples/$ex (restact-sdk, wasm32-wasip2)"
     ( cd "examples/$ex" && cargo build --release --target wasm32-wasip2 )

@@ -96,6 +96,8 @@ for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/code
          .github/workflows/ci.yml; do tw true "$p"; done
 for p in host/Cargo.toml Cargo.lock scripts/check-unsafe.sh scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
          host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done
+# The wasm-runner job builds only demo, word-count, netizen and http-probe (Makefile), so the SDK conformance fixtures do not trigger it.
+for p in examples/obj-probe-sdk/src/lib.rs examples/obj-probe-wscope-sdk/src/lib.rs examples/bytes-sdk/src/lib.rs examples/obj-probe-wscope-sdk/Cargo.toml; do tw false "$p"; done
 # quickjs_asan: the vendored engine, its patches and the harness (examples/js-runner/quickjs/**) only; a heavy main push
 # and a manual run run every gate. The runner's own sources are not compiled by the harness, so they do not trigger it.
 for p in examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.c examples/js-runner/quickjs/patches/0074-x.patch \

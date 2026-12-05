@@ -23,7 +23,8 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 HTTP=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm  # the HTTP-verb fixture (verb-http-handler)
-OBJPROBE=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm  # the write-scope checks' stranger's action (invocation-write-scope)
+OBJPROBE=examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm  # the write-scope checks' stranger's action (invocation-write-scope)
+OBJPROBE_EVENT=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm  # the publish check's probe (imports event)
 BYTES=examples/bytes-sdk/target/wasm32-wasip2/release/bytes_sdk.wasm
 COUNTER=site/examples/counter.js  # JavaScript counter fixture (source) for data-properties
 LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
@@ -92,6 +93,7 @@ build_guest component demo || { echo "demo build failed"; exit 2; }
 build_guest component word-count || { echo "word-count build failed"; exit 2; }
 build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
 build_guest component http-probe || { echo "http-probe build failed"; exit 2; }
+build_guest sdk obj-probe-wscope-sdk || { echo "obj-probe-wscope-sdk build failed"; exit 2; }
 build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
 build_guest sdk bytes-sdk || { echo "bytes-sdk build failed"; exit 2; }
 # The data-properties checks deploy a JavaScript counter fixture (source), which
@@ -129,7 +131,7 @@ MCP_ON=; http_verbs_on && MCP_ON=RESTACT_MCP=1
 # takes, plus any arguments (e.g. `--profile core`).
 conf() {
   RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
-    RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" RESTACT_FIX_OBJPROBE="$OBJPROBE" RESTACT_FIX_BYTES="$BYTES" \
+    RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" RESTACT_FIX_OBJPROBE="$OBJPROBE" RESTACT_FIX_OBJPROBE_EVENT="$OBJPROBE_EVENT" RESTACT_FIX_BYTES="$BYTES" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
     RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,verb-owned-by-caller,object-data-read,invocation-write-scope,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -n "${HV_REQ-$HV_DEFAULT}" ] && echo mcp-delegated-tokens),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \

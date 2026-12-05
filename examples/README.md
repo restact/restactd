@@ -26,6 +26,9 @@ bindings` does it without compiling.
 - **[`obj-probe-sdk/`](obj-probe-sdk)** — a test fixture on the SDK's `object` and `event` features (the
   `plugin-object-event` world): bound and foreign reads and writes, the caller's identity, the object's own path and
   `event::publish`. `scripts/spike-smoke.sh` and `scripts/isolation-test.sh` drive it.
+- **[`obj-probe-wscope-sdk/`](obj-probe-wscope-sdk)** — the write-scope conformance probe on the SDK's `object` feature
+  alone: only `set`, `setat`, `get` and `getat`, so a server without `event` or the gated object functions still takes
+  the upload. `scripts/write-scope-test.sh` and `scripts/conformance-test.sh` drive it.
 - **[`bytes-sdk/`](bytes-sdk)** — a test fixture on the SDK's `object` feature that reads and writes binary
   values through `object::get_bytes_at`, `set_bytes` and `set_bytes_at`. `scripts/binary-test.sh` drives it.
 - **[`http-sdk/`](http-sdk)** — a verb on the SDK's `http` feature (the `plugin-http-handler` world): it imports
