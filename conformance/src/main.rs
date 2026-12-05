@@ -4936,8 +4936,8 @@ fn webhook_method_check(c: &Client) -> Result<(), String> {
 }
 
 /// One scheme: a correctly signed delivery runs the verb and its redelivery is the replay; a bad signature, a
-/// missing field and (where the scheme has a timestamp) a stale timestamp are `403` `signature-invalid` with
-/// the draft's reason.
+/// missing field, (where the scheme has a timestamp) a stale timestamp and (for `standard-webhooks`) an empty
+/// `webhook-id` are `403` `signature-invalid` with the draft's reason.
 fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>) -> Result<(), String> {
     let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
         return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
@@ -4994,6 +4994,10 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>) 
     if scheme != "github" {
         let stale = webhook_headers(scheme, &key, now - 1000, &nonce, body);
         refused(&send(&stale, body)?, "stale-timestamp", "a timestamp 1000 s in the past, correctly signed")?;
+    }
+    if scheme == "standard-webhooks" {
+        let empty = webhook_headers(scheme, &key, now, "", body);
+        refused(&send(&empty, body)?, "malformed-header", "an empty webhook-id, correctly signed")?;
     }
 
     let first = send(&good, body)?;
