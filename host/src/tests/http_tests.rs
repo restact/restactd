@@ -29889,6 +29889,198 @@ async fn secret_mount_get_ignores_an_ancestor_get_accessor() {
     assert!(out.contains("\"version\":\"1\"") && !out.contains("restact_verb"), "the data plane answered: {out}");
 }
 
+/// What the secrets-mount value pins observe: the accessors and hooks registered over a slot, the events
+/// the writes publish, and the store the writes land in.
+struct MountPins {
+    st: Arc<AppState>,
+    store: Arc<MemStore>,
+    backend: Arc<TestSecretsBackend>,
+    bus: Arc<crate::events::EventBus>,
+    accessor_runs: Arc<std::sync::Mutex<Vec<String>>>,
+    hook_seen: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+const ROTATED: &str = "sk_live_ROTATED_SENTINEL_never_persisted_or_returned";
+
+/// A mount host whose accessors (on the slot pattern and above it) and `onCreate`/`onChange` hooks (above it)
+/// are native verbs that record what they receive. The hooks are owned by `hook_owner`.
+fn mount_pins(hook_owner: &str) -> MountPins {
+    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let accessor_runs: Seen = Arc::default();
+    let hook_seen: Seen = Arc::default();
+    let native = |kind: crate::wasm_exec::VerbKind, owner: &str| {
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, crate::policy::Policy::default_for(owner));
+        spec.granted_data = true;
+        spec
+    };
+    for route in [
+        "ws/{ws}:update",
+        "ws/{ws}:set",
+        "ws/{ws}:create",
+        "ws/{ws}:get",
+        "ws/{ws}/secrets/{name}:update",
+        "ws/{ws}/secrets/{name}:set",
+        "ws/{ws}/secrets/{name}:create",
+        "ws/{ws}/secrets/{name}:get",
+    ] {
+        let runs = accessor_runs.clone();
+        let tag = route.to_string();
+        let kind = if route.ends_with(":get") { crate::wasm_exec::VerbKind::Function } else { crate::wasm_exec::VerbKind::Action };
+        let handler: crate::wasm_exec::NativeHandler = Arc::new(move |ctx: &mut crate::wasm_exec::NativeCtx| {
+            runs.lock().unwrap().push(format!("{tag} {}", String::from_utf8_lossy(ctx.input())));
+            Ok(Vec::new())
+        });
+        exec.register_native_verb(route, native(kind, "alice"), handler);
+    }
+    for route in ["ws/{ws}:onCreate", "ws/{ws}:onChange"] {
+        let seen = hook_seen.clone();
+        let handler: crate::wasm_exec::NativeHandler = Arc::new(move |ctx: &mut crate::wasm_exec::NativeCtx| {
+            // The hook's own reads of the bound slot are part of what it receives.
+            let own = format!("{:?}", ctx.get("value"));
+            let at = format!("{:?}", ctx.get_at(ctx.object_path().to_string().as_str(), "value"));
+            seen.lock().unwrap().push(format!("{} | {own} | {at}", String::from_utf8_lossy(ctx.input())));
+            Ok(Vec::new())
+        });
+        exec.register_native_verb(route, native(crate::wasm_exec::VerbKind::Action, hook_owner), handler);
+    }
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+    MountPins { st, store, backend, bus, accessor_runs, hook_seen }
+}
+
+impl MountPins {
+    /// The hook inputs seen so far (the part before the hook's own read results).
+    fn hook_inputs(&self) -> Vec<String> {
+        self.hook_seen.lock().unwrap().iter().map(|h| h.split(" | ").next().unwrap_or("").to_string()).collect()
+    }
+
+    /// Every channel the value could ride on holds neither marker, and each carries exactly the fields
+    /// the lifecycle payload defines (a value smuggled under an encoded or renamed key shows as an extra key).
+    async fn assert_value_absent(&self, token: &str, want_events: &[&str]) {
+        use crate::store::Store;
+        let markers = [SENTINEL, ROTATED];
+        let clean = |s: &str| markers.iter().all(|m| !s.contains(m));
+        let keys = |raw: &str, what: &str| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_else(|e| panic!("{what} is not JSON ({e}): {raw}"));
+            let mut k: Vec<String> = v.as_object().unwrap_or_else(|| panic!("{what} is not an object: {raw}")).keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let hooks = self.hook_seen.lock().unwrap().clone();
+        for h in &hooks {
+            assert!(clean(h), "a hook received the value: {h}");
+        }
+        for input in self.hook_inputs() {
+            assert_eq!(keys(&input, "hook input"), ["event", "object", "subject"], "hook input fields: {input}");
+        }
+        let (retained, _rx) = self.bus.subscribe(MOUNT_PATH, 0);
+        let names: Vec<&str> = retained.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, want_events, "the writes published these events: {retained:?}");
+        for e in &retained {
+            assert!(clean(&e.data), "an event carried the value: {}", e.data);
+            assert_eq!(keys(&e.data, "event data"), ["$publisher", "event", "object", "subject"], "event fields: {}", e.data);
+        }
+        let want_last = want_events.last().copied().unwrap_or("onCreate");
+        let sse = sse_replay_as(&self.st, &format!("/v1/{MOUNT_PATH}"), token, None, want_last).await;
+        // A policy change is a replay floor (ADR-0158), so the stream may start after the first events.
+        assert!(sse.contains(want_last) && clean(&sse), "SSE: {sse}");
+        for path in self.store.list_objects().unwrap() {
+            let attrs = serde_json::to_string(&self.store.get_attrs(&path).unwrap()).unwrap();
+            assert!(clean(&attrs), "{path} stores the value: {attrs}");
+        }
+    }
+}
+
+/// ADR-0087 D4: no verb ever receives a mount slot's value. With accessors deployed on the slot pattern
+/// and above it, and an `onCreate`/`onChange` hook bound above it, a create and a rotation write the
+/// value; no accessor runs (the other methods are refused), the hook inputs and the hook's own reads and
+/// the published events carry only the lifecycle fields, and no stored object holds the value; only the
+/// backend does.
+#[tokio::test]
+async fn secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event() {
+    let p = mount_pins("alice");
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+
+    // Control: the same accessors serve a non-mount object under the same ancestors, so a run
+    // that never happens on the slot is the mount's doing and not a dead fixture.
+    assert!(put_json_as(&p.st, "/v1/ws/w1/notes/n1", &alice, br#"{"k":"v"}"#).await.is_success());
+    assert!(
+        p.accessor_runs.lock().unwrap().iter().any(|r| r.starts_with("ws/{ws}:")),
+        "control: an ancestor accessor serves a non-mount path: {:?}",
+        p.accessor_runs.lock().unwrap()
+    );
+    p.accessor_runs.lock().unwrap().clear();
+    p.hook_seen.lock().unwrap().clear();
+
+    for (marker, want_status, want_hook) in [(SENTINEL, StatusCode::CREATED, "onCreate"), (ROTATED, StatusCode::NO_CONTENT, "onChange")] {
+        let body = serde_json::json!({ "value": marker }).to_string();
+        assert_eq!(put_json_as(&p.st, &uri, &alice, body.as_bytes()).await, want_status);
+        assert!(
+            p.hook_seen.lock().unwrap().iter().any(|h| h.contains(want_hook) && h.contains(MOUNT_PATH)),
+            "the {want_hook} hook fired for the slot: {:?}",
+            p.hook_seen.lock().unwrap()
+        );
+    }
+    let held = |p: &MountPins| p.backend.versions.lock().unwrap().get(MOUNT_PATH).map(|&(v, _)| v);
+    assert_eq!(held(&p), Some(2), "both writes reached the backend");
+
+    // Reads are the data plane's; PATCH and POST reach no accessor and change nothing.
+    let (s, out) = get_as(&p.st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let body = serde_json::json!({ "value": ROTATED }).to_string();
+    for method in ["PATCH", "POST"] {
+        let req = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone().into_bytes()))
+            .unwrap();
+        let (s, _, b) = send(&p.st, req).await;
+        assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{method}: {}", String::from_utf8_lossy(&b));
+    }
+    assert_eq!(held(&p), Some(2), "the refused methods left the backend alone");
+
+    let accessors = p.accessor_runs.lock().unwrap().clone();
+    assert!(accessors.is_empty(), "no accessor ran for the slot: {accessors:?}");
+    assert_eq!(p.hook_seen.lock().unwrap().len(), 2, "one hook firing per write: {:?}", p.hook_seen.lock().unwrap());
+    p.assert_value_absent(&alice, &["onCreate", "onChange"]).await;
+}
+
+/// The attack the draft names: bob registers an ancestor `onChange` hook, alice grants bob read on her
+/// reference and then rotates. Bob's hook fires (it could not before the grant) and never sees the value.
+#[tokio::test]
+async fn secret_mount_value_never_reaches_a_granted_readers_hook() {
+    let p = mount_pins("bob");
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+
+    let first = serde_json::json!({ "value": SENTINEL }).to_string();
+    assert_eq!(put_json_as(&p.st, &uri, &alice, first.as_bytes()).await, StatusCode::CREATED);
+    assert!(p.hook_seen.lock().unwrap().is_empty(), "bob cannot read the slot yet, so his hook does not fire: {:?}", p.hook_seen.lock().unwrap());
+
+    let grant = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let (s, b) = put_json_body(&p.st, &uri, &alice, grant).await;
+    assert!(s.is_success(), "the grant: {s} {b}");
+    assert_eq!(p.hook_seen.lock().unwrap().len(), 1, "the grant is a write bob can now read: {:?}", p.hook_seen.lock().unwrap());
+
+    let rotate = serde_json::json!({ "value": ROTATED }).to_string();
+    assert_eq!(put_json_as(&p.st, &uri, &alice, rotate.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(p.hook_seen.lock().unwrap().len(), 2, "the rotation fired bob's hook: {:?}", p.hook_seen.lock().unwrap());
+    assert!(p.hook_inputs().iter().all(|i| i.contains("onChange") && i.contains(MOUNT_PATH)), "{:?}", p.hook_inputs());
+    assert_eq!(p.backend.versions.lock().unwrap().get(MOUNT_PATH).map(|&(v, _)| v), Some(2));
+    assert!(p.accessor_runs.lock().unwrap().is_empty(), "no accessor ran: {:?}", p.accessor_runs.lock().unwrap());
+    p.assert_value_absent(&alice, &["onCreate", "onChange", "onChange"]).await;
+}
+
 /// A pre-mount `value` member at a mount path never comes back through the verb-tier reads: bound
 /// `get`, `get-at`, `query` rows and `orderBy:"value"`, and `shape` (which lists readable names).
 #[tokio::test]
