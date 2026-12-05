@@ -179,7 +179,7 @@ pub fn parse(scheme: Scheme, headers: &HeaderMap, now_secs: i64) -> Result<Parse
                 return Err(Reason::MissingHeader);
             }
             let (id, ts_raw, sig) = (id?, ts_raw?, sig?);
-            // An empty id names no message, so a sender's retries could not be told apart.
+            // An empty id names no message, so one message could not be told from another.
             if id.is_empty() {
                 return Err(Reason::MalformedHeader);
             }

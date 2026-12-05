@@ -230,7 +230,7 @@ fn a_non_text_field_value_is_malformed() {
 
 #[test]
 fn a_non_ascii_webhook_id_is_malformed_even_when_signed() {
-    // Signed over the id's raw bytes, so no server picks an encoding for it.
+    // Correctly signed over the raw bytes, so only the field's form refuses it.
     let id: &[u8] = "msg_\u{e9}".as_bytes();
     let key = dk(Scheme::StandardWebhooks, SW_KEY).unwrap();
     let sig = format!("v1,{}", b64(&mac(&key, &[id, b".", SW_TS.as_bytes(), b".", SW_BODY])));
@@ -241,6 +241,7 @@ fn a_non_ascii_webhook_id_is_malformed_even_when_signed() {
 
 #[test]
 fn a_non_ascii_stripe_signature_is_malformed() {
+    // An unknown element is otherwise ignored, so only the field's form refuses it.
     let v = format!("{},x=\u{e9}", st_header("1614265330", ""));
     let mut h = HeaderMap::new();
     h.insert(HeaderName::from_static("stripe-signature"), HeaderValue::from_bytes(v.as_bytes()).unwrap());
@@ -373,6 +374,10 @@ fn sw_empty_id_is_malformed_even_when_signed() {
     let key = dk(Scheme::StandardWebhooks, SW_KEY).unwrap();
     let sig = format!("v1,{}", b64(&mac(&key, &[b".", SW_TS.as_bytes(), b".", SW_BODY])));
     expect(run(Scheme::StandardWebhooks, SW_KEY, &sw("", SW_TS, &sig), SW_BODY, NOW), Reason::MalformedHeader);
+    // Form comes after presence and before the window.
+    expect(run(Scheme::StandardWebhooks, SW_KEY, &sw("", SW_TS, &sig), SW_BODY, NOW + 301), Reason::MalformedHeader);
+    let h = hdrs(&[("webhook-id", ""), ("webhook-timestamp", SW_TS)]);
+    expect(run(Scheme::StandardWebhooks, SW_KEY, &h, SW_BODY, NOW), Reason::MissingHeader);
 }
 
 #[test]
