@@ -168,6 +168,9 @@ const SCRUBBED: &[&str] = &[
     "OTEL_SDK_DISABLED",
 ];
 
+/// The wall clock `deploy_source` asks for, and the host ceiling `Host::start` raises to match.
+const VERB_WALL_MS: u64 = 120_000;
+
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
@@ -210,7 +213,13 @@ impl Host {
             .env("RESTACT_BIND", "127.0.0.1:0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // These cases check which runner is served, not latency, and the CI pod can be
+            // CPU-starved by sibling tests, so the verb wall (deploy_source), its ceiling, the
+            // worker kill and the request deadline all leave room above the 30 s defaults.
+            .env("RESTACT_MAX_VERB_WALL_MS", VERB_WALL_MS.to_string())
+            .env("RESTACT_WORKER_TIMEOUT_MS", "150000")
+            .env("RESTACT_REQUEST_TIMEOUT_MS", "170000");
         for k in SCRUBBED {
             cmd.env_remove(k);
         }
@@ -271,7 +280,7 @@ impl Host {
 
     fn deploy_source(&self, route: &str, kind: &str, media: &str, src: &str) -> u16 {
         let url = format!(
-            "{}/v1/modules?verb={}&kind={kind}&lang={media}&wall_ms=30000",
+            "{}/v1/modules?verb={}&kind={kind}&lang={media}&wall_ms={VERB_WALL_MS}",
             self.base,
             route.replace('{', "%7B").replace('}', "%7D"),
         );
