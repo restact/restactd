@@ -921,13 +921,10 @@ impl WasmtimeExecutor {
         self.deploy_source_bound(route, source, opts, None, EdgeKinds::Record)
     }
 
-    /// `deploy_source`, optionally bound to the runner a verb's own record already names
-    /// (`bound`) instead of the tier's currently registered one. A policy-only rewrite of a
-    /// running verb passes it, so the verb stays manageable on a tier that has been withdrawn;
-    /// its source is still re-validated, against that runner.
     /// [`Self::deploy_source`] for a host-shipped example: validated under the fixed
     /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, so a slow node
-    /// cannot leave a built-in verb undeployed. Never reachable from a request.
+    /// cannot leave a built-in verb undeployed. Its source is always a file the host ships, read
+    /// at boot or at an admin reset, never request content.
     pub fn deploy_source_trusted(
         &self,
         route: &str,
@@ -938,6 +935,10 @@ impl WasmtimeExecutor {
         self.commit_deploy_with(route, source, prepared, opts, EdgeKinds::Record)
     }
 
+    /// `deploy_source`, optionally bound to the runner a verb's own record already names
+    /// (`bound`) instead of the tier's currently registered one. A policy-only rewrite of a
+    /// running verb passes it, so the verb stays manageable on a tier that has been withdrawn;
+    /// its source is still re-validated, against that runner.
     pub(super) fn deploy_source_bound(
         &self,
         route: &str,
