@@ -34,7 +34,7 @@ use crate::coordinator::Coordinator;
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::quota::Quotas;
-use crate::registry::{CodeFault, DeployedVerb, Registry, VerbInfo};
+use crate::registry::{CodeFault, DeclaredGrants, DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -60,7 +60,7 @@ pub(crate) mod component_charge;
 mod data;
 mod deploy;
 pub use deploy::{PreparedDeploy, PreparedReplace};
-pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
+pub(crate) use deploy::{begin_validation_ledger, effective_llm_grant, take_validation_spend};
 mod executor_impl;
 mod component_count;
 mod lifecycle;
@@ -7570,7 +7570,7 @@ mod llm_seam_tests {
     /// the generic `forbidden` an ungranted non-function frame gets
     /// (`ungranted_refuses_forbidden_when_not_in_a_worker` above). This is
     /// exactly the case a source-language `function`/`view` verb hits in
-    /// practice (`source_granted_llm` never grants `Function` kind, so
+    /// practice (`effective_llm_grant` never grants `Function` kind, so
     /// `granted` is always `false` here for that verb class) — pinning it
     /// with `granted: false` closes the gap the review's own EXP mutation
     /// (move the purity arm above the grant arm) proved by execution.

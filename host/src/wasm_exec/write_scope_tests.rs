@@ -231,6 +231,7 @@ fn the_switch_is_refused_before_the_stamp_is_read() {
     let e = exec();
     // A stamped runs_as=owner verb whose grant is gone: unscoped, the stamp check refuses it `delegation-bound`.
     let dv = DeployedVerb {
+        declared: Default::default(),
         http: None,
         sha256: "native:ws".into(),
         kind: VerbKind::Action,

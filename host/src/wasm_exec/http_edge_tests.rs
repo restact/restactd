@@ -112,6 +112,7 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
         object,
         verb,
         DeployedVerb {
+            declared: Default::default(),
             owner_authored: false,
             sha256: SHA.to_string(),
             kind: if kind == "action" { VerbKind::Action } else { VerbKind::Function },
