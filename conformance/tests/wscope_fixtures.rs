@@ -14,9 +14,11 @@ const BASE: &[u8] = b"\0asm-WSCOPE-BASE-PROBE";
 const EVENT: &[u8] = b"\0asm-WSCOPE-EVENT-PROBE";
 const EVENT_VAR: &str = "RESTACT_FIX_OBJPROBE_EVENT";
 
+type Deploys = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 /// A host that advertises write scope and events, accepts every module deploy and records (verb, body); the cells fail
 /// after their deploy, which is all these tests read.
-fn host() -> (stub::Stub, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+fn host() -> (stub::Stub, Deploys) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
     let doc = json!({

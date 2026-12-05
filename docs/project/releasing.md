@@ -6,7 +6,7 @@ A release is a version bump merged to `main`, then a tag on the merge commit. Th
 
 The lockstep crates (`restactd`, `restact-cwasm`, `restact-conformance` and `restact`) share one number: `[workspace.package] version` in the root `Cargo.toml`. Each says `version.workspace = true`. The same file carries the exact `=` requirements in `[workspace.dependencies]`, and `Cargo.lock` carries the members' `version` lines. `CHANGELOG.md` has an `## [Unreleased]` heading that becomes the release heading.
 
-`restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the six SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-sdk`, `bytes-sdk`, `http-sdk`) must match it.
+`restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the seven SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-wscope-sdk`, `obj-probe-sdk`, `bytes-sdk`, `http-sdk`) must match it.
 
 A tag `vX.Y.Z` must equal the workspace version. A binary built with `RESTACT_RELEASE_VERSION=X.Y.Z` fails to build if the crate version differs, and a build without the variable prints `dev` as its version.
 

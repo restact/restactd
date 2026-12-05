@@ -206,7 +206,7 @@ else bad "runners-inner.sh must remap /usr/local/cargo to the script's value ('$
 
 chk "release/build.Dockerfile exists" test -f "$DF"
 fx_stage="$(awk '/^FROM runners AS fixtures[[:space:]]*$/{p=1;next} /^FROM /{p=0} p' "$DF")"
-for need in 'COPY sdk ./sdk' 'COPY examples/obj-probe-wscope-sdk ./examples/obj-probe-wscope-sdk' 'COPY examples/obj-probe-sdk ./examples/obj-probe-sdk' 'COPY examples/bytes-sdk ./examples/bytes-sdk'; do
+for need in 'COPY sdk/rust ./sdk/rust' 'COPY examples/obj-probe-wscope-sdk ./examples/obj-probe-wscope-sdk' 'COPY examples/obj-probe-sdk ./examples/obj-probe-sdk' 'COPY examples/bytes-sdk ./examples/bytes-sdk'; do
   chk "the fixtures stage has '$need' (the SDK examples depend on sdk/rust by path)" sh -c 'printf "%s\n" "$1" | grep -qxF "$2"' _ "$fx_stage" "$need"
 done
 for pair in obj-probe-wscope-sdk:obj_probe_wscope_sdk.wasm obj-probe-sdk:obj_probe_sdk.wasm bytes-sdk:bytes_sdk.wasm; do

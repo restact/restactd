@@ -140,9 +140,12 @@ anonymous caller's `Idempotency-Key`.
 Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
 `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable
 that is set always wins.
-A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`) that is unset or unreadable
-makes the checks needing it SKIP, naming the variable, and the run continues; an empty `verbs[]` in
-discovery is compliant.
+A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`, `RESTACT_FIX_HTTP`, `RESTACT_FIX_OBJPROBE`,
+`RESTACT_FIX_OBJPROBE_EVENT`, `RESTACT_FIX_BYTES`) that is unset or unreadable makes the checks needing it SKIP, naming the
+variable, and the run continues. `RESTACT_FIX_OBJPROBE` (the write-scope probe, `obj_probe_wscope_sdk.wasm`) serves every
+`OPT/WSCOPE-*` check that drives a Wasm verb except `OPT/WSCOPE-PUBLISH`, which reads `RESTACT_FIX_OBJPROBE_EVENT`
+(`obj_probe_sdk.wasm`, the probe that imports `event`); `RESTACT_FIX_HTTP` is `http_probe.wasm` and `RESTACT_FIX_BYTES` is
+`bytes_sdk.wasm`. An empty `verbs[]` in discovery is compliant.
 `RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
 checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run
 shows 0 ms. The output is unchanged when the variable is unset or has any other value.

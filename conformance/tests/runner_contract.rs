@@ -489,10 +489,12 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
     for f in ["obj_probe_wscope_sdk.wasm", "obj_probe_sdk.wasm", "bytes_sdk.wasm"] {
         std::fs::write(d.join(f), format!("\0asm-{f}")).unwrap();
     }
-    let deploys: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    type Deploys = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    let deploys: Deploys = Arc::new(Mutex::new(Vec::new()));
     let seen = deploys.clone();
     let mut doc = discovery_doc(json!([]));
-    doc["service"]["features"] = json!(["invocation-write-scope"]);
+    // The publish cell is gated on eventing as well, so a host that advertises only write scope never reaches its deploy.
+    doc["service"]["features"] = json!(["invocation-write-scope", "event-subscriptions"]);
     let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
         ("POST", "/v1/modules") => {

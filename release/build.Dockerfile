@@ -37,9 +37,10 @@ COPY examples/demo ./examples/demo
 COPY examples/word-count ./examples/word-count
 COPY examples/netizen ./examples/netizen
 COPY examples/http-probe ./examples/http-probe
+COPY examples/obj-probe-wscope-sdk ./examples/obj-probe-wscope-sdk
 COPY examples/obj-probe-sdk ./examples/obj-probe-sdk
 COPY examples/bytes-sdk ./examples/bytes-sdk
-COPY sdk ./sdk
+COPY sdk/rust ./sdk/rust
 COPY scripts/release/fixtures-inner.sh /usr/local/bin/fixtures-inner.sh
 RUN fixtures-inner.sh /fixtures
 
