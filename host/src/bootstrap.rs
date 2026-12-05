@@ -136,15 +136,13 @@ impl BootVerb {
     /// Is `rec` exactly the record this bootstrap deploy writes for this file, whose content hash
     /// is `hash`? Everything `options()` and the file decide is compared: kind, limits, code hash
     /// and media type, allowed calls, the policy (owner and the three ACLs), the effective grants
-    /// (a grant is the capability the component declares AND the option), produces, no HTTP declaration, description, the declared input/output
+    /// (the record keeps the declared grants, so each is the option itself), produces, no HTTP declaration, description, the declared input/output
     /// schemas, runs-as-owner, invoker, paused, deployer and delegation state, and no declared data
     /// property. The times, the provenance of the version and the history ring are not compared.
     pub(crate) fn matches_record(&self, hash: &str, rec: &store::DeploymentRecord) -> bool {
         use crate::policy::render_subjects;
-        use crate::wasm_exec::{declares_compose, declares_data, declares_event, declares_llm};
         // Exhaustive on purpose: a new record field must be classed compared or excluded here.
-        // Excluded: `imports` (derived from the component or runner, used only to evaluate the
-        // grants), the runner `sha256` of a source verb (shared by every script verb, derived by
+        // Excluded: `imports` (derived from the component or runner), the runner `sha256` of a source verb (shared by every script verb, derived by
         // the host), the three times and the history ring.
         let store::DeploymentRecord {
             route: _,
@@ -156,7 +154,7 @@ impl BootVerb {
             allowed_calls,
             // Derived at the write from the registry, like `imports`.
             action_calls: _,
-            imports,
+            imports: _,
             source_media_type,
             created_at_unix: _,
             owner,
@@ -194,7 +192,6 @@ impl BootVerb {
         let code = if source { source_sha256.as_deref() == Some(hash) } else { sha256 == hash && source_sha256.is_none() };
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
         calls.sort();
-        let llm = declares_llm(imports) && o.grant_llm && !(source && o.kind == VerbKind::Function);
         code && http.is_none() && *kind == o.kind.as_str()
             && (*fuel, *memory_bytes, *wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
             && *allowed_calls == calls
@@ -203,12 +200,12 @@ impl BootVerb {
             && *read == render_subjects(&o.policy.read)
             && *execute == render_subjects(&o.policy.execute)
             && *write == render_subjects(&o.policy.write)
-            && *granted_compose == (declares_compose(imports) && o.grant_compose)
-            && *granted_data == (declares_data(imports) && o.grant_data)
-            && *granted_event == (declares_event(imports) && o.grant_event)
+            && *granted_compose == o.grant_compose
+            && *granted_data == o.grant_data
+            && *granted_event == o.grant_event
             // Not exact for a script verb's `llm`: the record reflects the connector at the last
             // boot, not this (possibly offline) audit's environment, and a narrower grant can do less.
-            && (*granted_llm == llm || (source && !*granted_llm))
+            && (*granted_llm == o.grant_llm || (source && !*granted_llm))
             && *produces == o.produces
             && *description == o.description
             && *requires == o.requires
@@ -765,7 +762,8 @@ fn bootstrap_content(state: &AppState) {
 mod tests {
     use super::*;
 
-    /// A stored record for a JS bootstrap verb written exactly the way `options()` deploys it.
+    /// A stored record for a JS bootstrap verb written exactly the way `options()` deploys it: the
+    /// declared grants, whatever the verb imports.
     fn stored_like(v: &BootVerb, hash: &str) -> store::DeploymentRecord {
         let o = v.options();
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
@@ -774,10 +772,18 @@ mod tests {
             "route": v.route, "kind": o.kind.as_str(), "sha256": "runner", "source_sha256": hash,
             "fuel": o.limits.fuel, "memory_bytes": o.limits.memory_bytes, "wall_clock_ms": o.limits.wall_clock_ms,
             "allowed_calls": calls, "source_media_type": v.media, "owner": "anonymous",
-            "granted_compose": false, "granted_data": false, "granted_event": false, "granted_llm": false,
+            "granted_compose": o.grant_compose, "granted_data": o.grant_data, "granted_event": o.grant_event, "granted_llm": o.grant_llm,
             "produces": v.produces,
         }))
         .unwrap()
+    }
+
+    fn rec_grant(rec: &store::DeploymentRecord, grant: &str) -> bool {
+        match grant {
+            "granted_compose" => rec.granted_compose,
+            "granted_data" => rec.granted_data,
+            _ => rec.granted_event,
+        }
     }
 
     #[test]
@@ -856,10 +862,11 @@ mod tests {
         let mut r = rec.clone();
         r.write = vec!["alice".into()];
         assert!(!v.matches_record("h", &r), "write ACL");
-        for grant in ["granted_compose", "granted_data", "granted_event", "granted_llm"] {
-            // The record stores a grant its imports do not declare.
+        // `granted_llm` is not exact for a script verb; the tolerance test below covers it.
+        for grant in ["granted_compose", "granted_data", "granted_event"] {
+            // The record stores the opposite of the grant the deploy declares.
             let mut j = serde_json::to_value(&rec).unwrap();
-            j[grant] = serde_json::json!(true);
+            j[grant] = serde_json::json!(!rec_grant(&rec, grant));
             let r: store::DeploymentRecord = serde_json::from_value(j).unwrap();
             assert!(!v.matches_record("h", &r), "{grant}");
         }
@@ -899,7 +906,6 @@ mod tests {
     fn matches_record_tolerates_a_withheld_llm_only_for_a_script_verb() {
         let with_llm = |v: &BootVerb, granted: bool| {
             let mut j = serde_json::to_value(stored_like(v, "h")).unwrap();
-            j["imports"] = serde_json::json!(["rest-act:plugin/llm@0.1.0"]);
             j["granted_llm"] = serde_json::json!(granted);
             serde_json::from_value::<store::DeploymentRecord>(j).unwrap()
         };

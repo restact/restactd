@@ -61,6 +61,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
         object,
         verb,
         DeployedVerb {
+            declared: Default::default(),
             owner_authored: false,
             sha256: SHA.to_string(),
             kind,

@@ -495,7 +495,10 @@ the typed-connector capability. Deploy refuses a `function`-kind wasm-component 
 that declares `llm` at all. A source-language verb is never refused at deploy time; its
 effective `llm` grant is withheld instead. Either way `llm=deny` has no effect on a `function`,
 since it never has the grant `deny` would withhold. `object`, `compose`, `event` and `llm` each take
-exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter.
+exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter. The host keeps what the
+deployment declared and grants it only while the code imports the capability, so `PUT :verb/code`, a
+rollback and a policy write keep the declaration: a replacement that drops an import and a later one that
+restores it end granted, and a declared `deny` stays denied.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to
