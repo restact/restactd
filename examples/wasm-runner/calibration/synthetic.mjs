@@ -59,7 +59,8 @@ export function writeBulkRun(cal, run, { offset = 0, omit = [], pair = PAIR, leg
 /** `bulk`: also write the bulk-operation items of all three legs into run1, run2, run3 (every run joined) and w1 (offsets in
  *  BULK_RUN_OFFSETS from each median; workerd's single run is at its median); `bulkOmit` leaves `leg/item` out of every run.
  *  `crash`: also add one point that trapped with no memory marker. `rerun`: the two runs disagree on a translation_cost point
- *  (its data is an object that holds the point list) and a third run measures it. */
+ *  (its data is an object that holds the point list) and a third run measures it. `rerunUnnamed`: the same for a node-hash
+ *  point, whose rows carry no name. */
 export function build({ project = false, crash = false, workerd = false, rerun = false, rerunUnnamed = false, bulk = false, bulkOmit = [] } = {}) {
   const out = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'calibration-synthetic.'));
   made.push(out);
