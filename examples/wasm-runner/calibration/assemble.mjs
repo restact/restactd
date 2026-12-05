@@ -213,7 +213,9 @@ if (rerunId) {
     const nested = !Array.isArray(A[item].data) ? [segs.shift()] : [];
     const [idx, ...rest] = segs;
     const ent = walk(A[item].data, [...nested, idx]), key = ent.name ?? ent.verb;
-    const e3 = walk(R3[item]?.data, nested)?.find((x) => (x.name ?? x.verb) === key);
+    // A point with no name (node-hash) is matched by position: its driver lists the same points in the same order.
+    const list3 = walk(R3[item]?.data, nested);
+    const e3 = key === undefined ? list3?.[idx] : list3?.find((x) => (x.name ?? x.verb) === key);
     const v3 = e3 ? walk(e3, rest) : undefined;
     if (typeof v3 !== 'number') { reruns.push({ path: d.path, point: key, run1: d.a, run2: d.b, run3: null, note: 'not re-run' }); continue; }
     const vals = [d.a, d.b, v3];

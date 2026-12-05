@@ -95,6 +95,14 @@ test('a third run settles a point whose item keeps its points under a key', () =
   assert.equal(R[0].agrees, true);
 });
 
+test('a third run settles a point with no name by its position, not by the first unnamed row', () => {
+  const R = build({ rerunUnnamed: true }).results.reruns.points.filter((p) => p.path === 'node-hash/2/skip_arm_ms');
+  assert.equal(R.length, 1);
+  assert.equal(R[0].run3, 105);
+  assert.equal(R[0].final, 100);
+  assert.equal(R[0].agrees, true);
+});
+
 // Bulk operations (ADR-0162 H6): one Wasm bulk op runs to completion with no fuel check, so each leg records what one op costs in time.
 // A run carries `{ name, time_ms, fuel_charged? }` per item in bulk_ops.json (native), node-bulk.json and workerd-bulk.json;
 // results.json carries `bulk_ops.<leg>.<item> = { ms, fuel_charged, pair_sha256 }`, ms the median over every run joined.
