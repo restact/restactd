@@ -8566,6 +8566,9 @@ mod pre_cache_tests;
 pub(crate) mod loaded_cache_tests;
 
 #[cfg(test)]
+mod trap_fuel_refund_tests;
+
+#[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
 
