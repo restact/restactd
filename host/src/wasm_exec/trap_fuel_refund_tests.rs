@@ -1,20 +1,21 @@
-//! A frame that traps for any reason but running out of fuel is charged for the CPU it burned (ADR-0022).
+//! A frame whose guest call ends in a wasm trap is charged its whole grant on the tenant quota (ADR-0022).
 //!
 //! Cranelift keeps the fuel counter in a register and writes it back to the store only at calls, returns,
 //! `unreachable` and out-of-gas (the epoch check does not write it back), so after a trap in a call-free loop
-//! the store still reads almost the whole grant. A refund computed from it hands back fuel the verb burned,
-//! which evades the per-tenant fuel quota and, under composition, the shared budget.
+//! the store still reads almost the whole grant. A refund computed from it would hand back fuel the verb burned
+//! and evade the per-tenant fuel quota.
 //!
 //! Each cell runs on three backends: in-process over Mem, in-process over Fs, and process isolation over Fs,
 //! where the worker's measure is what the parent debits. The fixtures are call-free loops over locals only, so
-//! nothing in the guest flushes the counter before the stop.
+//! nothing in the guest flushes the counter before the stop; a fixture that stops with `unreachable` would pass
+//! on a broken host and prove nothing.
 //!
-//! The split: the quota debit charges a frame that ends in a wasm trap its whole grant, while the shared
-//! invocation pool still takes the stale refund, so a parent receives a trapping child's error. A fixture that stops with `unreachable` would
-//! pass on a broken host and prove nothing.
+//! The split: the quota charges a trapped frame its whole grant, while the shared invocation pool still takes the
+//! stale refund, so a parent receives a trapping child's error. A stop by a host function, or a verb's own error,
+//! comes after a call that saved the counter, so it is charged what it burned.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::invoke_http_tests::{guest, ECHO_METHOD, PLAIN};
+use super::invoke_http_tests::{guest, PLAIN};
 use super::webhook_account_tests::{combos, Be, Rig, Stored};
 use super::*;
 use crate::http_verb::webhook::account::CostAccount;
@@ -221,7 +222,7 @@ fn a_verb_that_returns_its_own_error_is_charged_what_it_burned() {
         if be == Be::InProc {
             assert!(matches!(result, Err(InvokeError::Guest { .. })), "{n} the verb's own error: {result:?}");
         }
-        assert!(MIN_BURNED <= charged && charged < 150_000_000, "{n} charged what the loop burned, not the grant: {charged}");
+        assert!((MIN_BURNED..150_000_000).contains(&charged), "{n} charged what the loop burned, not the grant: {charged}");
     }
 }
 
@@ -301,9 +302,55 @@ fn a_composed_child_that_returns_after_a_loop_is_charged_what_it_burned() {
     }
 }
 
-/// Control: a child stopped by a host function (`request.method()` in a verb deployed without `http`) after the
-/// loop is a host-side error, not a stale counter: the call saved it, so the tree is charged what the child
-/// burned and the parent, still holding fuel, receives the error.
+/// A guest that runs `body`, then asks WASI `output-stream.write-zeroes` for far more than the host permits. The
+/// host function refuses with an ordinary error, not a wasm trap, and the call that reached it saved the fuel counter.
+fn host_error_guest(body: &str) -> Vec<u8> {
+    let src = format!(
+        r#"(component
+  (import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
+  (alias export $e "error" (type $error))
+  (import "wasi:io/streams@0.2.0" (instance $s
+    (alias outer 1 $error (type $er))
+    (export "error" (type $ee (eq $er)))
+    (type $se (variant (case "last-operation-failed" (own $ee)) (case "closed")))
+    (export "stream-error" (type $see (eq $se)))
+    (export "output-stream" (type $os (sub resource)))
+    (export "[method]output-stream.write-zeroes" (func (param "self" (borrow $os)) (param "len" u64) (result (result (error $see)))))))
+  (alias export $s "output-stream" (type $out))
+  (import "wasi:cli/stdout@0.2.0" (instance $so
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stdout" (func (result (own $oe))))))
+  (core module $mem
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096))
+  (core instance $mi (instantiate $mem))
+  (core func $get (canon lower (func $so "get-stdout")))
+  (core func $wr (canon lower (func $s "[method]output-stream.write-zeroes") (memory (core memory $mi "memory"))))
+  (core module $m
+    (import "m" "memory" (memory 1))
+    (import "h" "get" (func $get (result i32)))
+    (import "h" "wr" (func $wr (param i32 i64 i32)))
+    (func (export "invoke") (param i32 i32) (result i32)
+      {body}
+      (call $wr (call $get) (i64.const 1099511627776) (i32.const 64))
+      (i32.store (i32.const 0) (i32.const 0))
+      (i32.store (i32.const 4) (i32.const 0))
+      (i32.store (i32.const 8) (i32.const 0))
+      (i32.const 0)))
+  (core instance $i (instantiate $m (with "m" (instance $mi)) (with "h" (instance (export "get" (func $get)) (export "wr" (func $wr))))))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $mi "memory")) (realloc (core func $mi "realloc")))))"#
+    );
+    wat::parse_str(&src).expect("fixture is valid WAT")
+}
+
+/// Control: a child stopped by a host function after the loop (a stream write past the host's limit) is a
+/// host-side error, not a stale counter: the call saved it, so the tree is charged what the child burned and the
+/// parent, still holding fuel, receives the error.
 #[test]
 fn a_composed_child_stopped_by_a_host_error_after_a_loop_is_charged_what_it_burned() {
     for (be, stored) in combos() {
@@ -311,10 +358,32 @@ fn a_composed_child_stopped_by_a_host_error_after_a_loop_is_charged_what_it_burn
         let rig = rig(be, stored);
         let child = route("child");
         let parent = route("parent");
-        deploy(&rig, &child, &guest(true, &format!("{} {ECHO_METHOD}", burn())), limits(), None, true);
+        deploy(&rig, &child, &host_error_guest(&burn()), limits(), None, false);
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
         assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")), b"trap", "{n} the child ran and was stopped");
-        assert!(MIN_BURNED <= charged && charged < 150_000_000, "{n} charged what the child burned, not its grant: {charged}");
+        assert!((MIN_BURNED..150_000_000).contains(&charged), "{n} charged what the child burned, not its grant: {charged}");
+    }
+}
+
+// ---- a lifecycle hook -----------------------------------------------------------------------------------
+
+/// A hook is its own tree, billed to its registrant through `debit_hook`: one that burns the loop and traps is
+/// charged at least what it burned, however the write that fired it ends.
+#[test]
+fn a_lifecycle_hook_that_traps_after_a_loop_is_charged_to_its_registrant() {
+    for (be, stored) in combos() {
+        let n = format!("[{be:?}/{stored:?}]");
+        let rig = rig(be, stored);
+        let root = format!("tfh{}", NEXT.fetch_add(1, Ordering::SeqCst));
+        let mut o = opts(VerbKind::Action, false, false);
+        o.limits = limits();
+        o.policy = crate::policy::Policy::default_for("alice");
+        rig.exec.deploy(&format!("{root}:onChange"), &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), o).expect("deploys the hook");
+        let mut attrs = crate::store::Attrs::new();
+        attrs.insert("n".into(), serde_json::json!(1));
+        rig.exec.object_put(&format!("{root}/o1"), &who("alice"), attrs, None).unwrap_or_else(|e| panic!("{n} the write succeeds, the hook's trap is not its error: {e:?}"));
+        let charged = rig.quotas.account_usage(&CostAccount::principal("alice")).0;
+        assert!(charged >= MIN_BURNED, "{n} the hook burned at least {MIN_BURNED} fuel but its registrant was charged {charged}");
     }
 }

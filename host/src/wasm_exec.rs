@@ -5308,7 +5308,7 @@ fn instantiate_and_call(
     if let Err(e) = store.set_fuel(fuel) {
         return (Err(InvokeError::Trap(e.to_string())), store, false);
     }
-    // Compiled code saves the fuel counter to the store only at host calls, returns, `unreachable` and out-of-gas,
+    // Compiled code saves the fuel counter to the store only at calls, returns, `unreachable` and out-of-gas,
     // so after any `wasmtime::Trap` the reading is stale and every other error comes from a host call, which saved
     // it. An epoch callback or a limiter that returned Err would raise a non-Trap error mid-loop and break that.
     let mut trapped = false;
