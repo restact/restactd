@@ -562,7 +562,8 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
     for v in paths.js_verbs() {
         let Ok(bytes) = std::fs::read(&v.file) else { continue };
         ensure_backing_object(state, &v.route);
-        match state.exec.deploy_source(&v.route, &bytes, v.options_on(state)) {
+        // A host-shipped file: validated outside the upload window, so a slow node still seeds it (ADR-0123).
+        match state.exec.deploy_source_trusted(&v.route, &bytes, v.options_on(state)) {
             Ok(_) => done.push(v.route.clone()),
             Err(e) => {
                 let route = &v.route;
@@ -589,7 +590,8 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
     for v in paths.py_verbs() {
         let Ok(bytes) = std::fs::read(&v.file) else { continue };
         ensure_backing_object(state, &v.route);
-        match state.exec.deploy_source(&v.route, &bytes, v.options_on(state)) {
+        // A host-shipped file: validated outside the upload window, so a slow node still seeds it (ADR-0123).
+        match state.exec.deploy_source_trusted(&v.route, &bytes, v.options_on(state)) {
             Ok(_) => done.push(v.route.clone()),
             Err(e) => {
                 let route = &v.route;

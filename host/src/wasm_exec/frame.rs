@@ -54,6 +54,10 @@ pub(crate) const VALIDATE_FUEL_PER_BYTE: u64 = 5500;
 
 /// The default `RESTACT_SOURCE_VALIDATE_WALL_MS` (restact#491, ADR-0123).
 pub(crate) const DEFAULT_SOURCE_VALIDATE_WALL_MS: u64 = 5000;
+/// The wall bound on validating a host-shipped example source at boot or reset. The operator's
+/// `RESTACT_SOURCE_VALIDATE_WALL_MS` bounds untrusted uploads; a trusted file needs only a backstop
+/// (ADR-0123).
+pub(crate) const SEED_SOURCE_VALIDATE_WALL_MS: u64 = 60_000;
 /// The floor of `RESTACT_SOURCE_VALIDATE_WALL_MS`.
 pub(crate) const MIN_SOURCE_VALIDATE_WALL_MS: u64 = 100;
 

@@ -1804,6 +1804,14 @@ impl Executor for ProcessExecutor {
     ) -> Result<DeployInfo, DeployError> {
         self.inner.deploy_source(route, source, opts)
     }
+    fn deploy_source_trusted(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError> {
+        self.inner.deploy_source_trusted(route, source, opts)
+    }
     fn withdraw_script_runtime(&self, media_type: &str) {
         self.inner.withdraw_script_runtime(media_type)
     }
