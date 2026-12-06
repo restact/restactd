@@ -400,11 +400,13 @@ fn nested_poll_wasm(k: u32) -> Vec<u8> {
 }
 
 #[test]
-fn poll_list_of_one_borrow_is_refused_above_the_cap() {
+fn poll_list_of_one_borrow_is_refused_at_the_handle_cap() {
+    // Each lent copy counts against the handle cap, which the live handles share, so the lend traps
+    // at that cap; the poll cap's own refusal is pinned under a lowered poll cap.
     let exec = in_process();
     let n = served_len(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 copies of one borrow");
     assert_eq!(n, 9_000, "every copy is the one ready pollable, so the ready list has one entry per element");
-    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP + 1)), "nested poll over cap+1 copies of one borrow");
+    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP)), "nested poll over cap copies of one borrow");
     assert_refused(invoke(&exec, &nested_poll_wasm(1_000_000)), "nested poll over 1,000,000 copies of one borrow");
 }
 
