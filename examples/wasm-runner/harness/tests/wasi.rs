@@ -39,6 +39,7 @@ fn refused(wasm: &[u8], what: &str) {
     }
 }
 
+
 #[test]
 fn the_environment_and_arguments_are_empty() {
     assert_eq!(text(&probe("env")), "0|0");
@@ -205,9 +206,11 @@ fn a_wait_ends_when_the_outer_wait_does() {
 
 #[test]
 fn a_poll_over_the_list_cap_traps_and_one_under_it_is_served() {
-    // Borrows are not charged against the handle cap, so the list check alone bounds this: the
-    // cap itself is served, one past it is refused.
-    assert_eq!(served(&wf::nested_poll(10_000), "poll over 10000 copies of one borrow"), 10_000);
+    // Each lent copy counts against the handle cap, which the live handles share, so the list cap
+    // itself is refused by the handle cap during the lift; one past it is refused by the list check
+    // before the lift.
+    assert_eq!(served(&wf::nested_poll(9_000), "poll over 9000 copies of one borrow"), 9_000);
+    refused(&wf::nested_poll(10_000), "poll over 10000 copies of one borrow");
     refused(&wf::nested_poll(10_001), "poll over 10001 copies of one borrow");
     refused(&wf::nested_poll(1_000_000), "poll over 1,000,000 copies of one borrow");
     assert_eq!(served(&wf::poll_list(9_000), "poll over 9000 own pollables"), 9_000);

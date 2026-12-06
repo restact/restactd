@@ -240,7 +240,7 @@ fn direct_serves_every_wasi_fixture_at_a_count_under_its_cap() {
     assert_eq!(served_directly(&wf::write_zeroes("write-zeroes", 65_536)), 0);
     assert_eq!(served_directly(&wf::write_zeroes("blocking-write-zeroes-and-flush", 4096)), 0);
     assert_eq!(served_directly(&wf::check_write()), 65_536);
-    assert_eq!(served_directly(&wf::nested_poll(10_000)), 10_000);
+    assert_eq!(served_directly(&wf::nested_poll(9_000)), 9_000);
     assert_eq!(served_directly(&wf::poll_list(9_000)), 9_000);
     let _ = served_directly(&wf::own_resources(9_999));
     let _ = served_directly(&wf::handles(9_999));

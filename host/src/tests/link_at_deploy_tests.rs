@@ -464,7 +464,8 @@ async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_
     }
 }
 
-/// An import name holding an escape sequence, a bidi override and a newline around a visible word.
+/// An import name holding an escape sequence, a bidi override and a newline around a visible word. No extern
+/// name form admits these characters, so the parse refuses it and its text quotes the name.
 const HOSTILE_IMPORT: &str = r#"(component (import "url=<\1b[31m\u{202e}EVIL\0a>" (instance)))"#;
 
 /// The refusal detail, as a client sees it after JSON decoding, carries no character that can
@@ -489,8 +490,8 @@ async fn http_deploy_refusal_of_a_hostile_import_name_is_clean_text() {
         let route = format!("{}:probe", tag());
         let (s, body, text) =
             req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
-        assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
+        assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
         assert_detail_is_clean(&body, &ctx);
     }
 }
@@ -506,8 +507,8 @@ async fn http_code_replace_refusal_of_a_hostile_import_name_is_clean_text() {
             req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&good)).await;
         assert_eq!(s, StatusCode::CREATED, "{ctx}: {text}");
         let (s, body, text) = req(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), Some(&bytes)).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
-        assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
+        assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
         assert_detail_is_clean(&body, &ctx);
     }
 }

@@ -371,9 +371,10 @@ check_code "externref (gc types) upload rejected" 400 -X POST --data-binary @"$E
 check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
 check_body "externref rejection names gc types" "gc types are disallowed" -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
 rm -f "$EXTREF_PROBE"
-# A component's import name is attacker text and reaches the refusal detail: the detail a client
-# decodes must hold no control, format or line-separator character, and the visible word stays.
-# Fixture: the wasm-tools parse of
+# A component's import name is attacker text and reaches the refusal detail: no extern name form admits
+# these characters, so the parse refuses it, and the detail a client decodes must hold no control,
+# format or line-separator character while the visible word stays.
+# Fixture: the binary encoding of
 #   (component (import "url=<\1b[31m\u{202e}EVIL\0a>" (instance)))
 # embedded base64 so the check needs no toolchain at run time.
 HOSTILE_WASM="$(mktemp "${TMPDIR:-/tmp}/spike-smoke-hostile.XXXXXX")"
@@ -381,20 +382,20 @@ printf '%s' "AGFzbQ0AAQAHAwFCAAoYAQATdXJsPTwbWzMxbeKArkVWSUwKPgUA" | base64 -d >
 HOSTILE_RESP="$(curl -gs -X POST --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/v1/modules?verb=evil:ansi&$WALL")"
 HOSTILE_CODE="${HOSTILE_RESP##*$'\n'}"
 HOSTILE_BODY="${HOSTILE_RESP%$'\n'*}"
-if [ "$HOSTILE_CODE" = 403 ]; then ok "hostile import name -> 403"; else bad "hostile import name: wanted 403, got $HOSTILE_CODE ($HOSTILE_BODY)"; fi
+if [ "$HOSTILE_CODE" = 400 ]; then ok "hostile import name -> 400"; else bad "hostile import name: wanted 400, got $HOSTILE_CODE ($HOSTILE_BODY)"; fi
 printf '%s' "$HOSTILE_BODY" | python3 -c "
 import sys, json, unicodedata
 d = json.load(sys.stdin)
 detail = d.get('detail', '')
-if d.get('restact_code') != 'disallowed-import':
-    sys.exit('restact_code is %r, not disallowed-import' % d.get('restact_code'))
+if d.get('restact_code') != 'invalid-component':
+    sys.exit('restact_code is %r, not invalid-component' % d.get('restact_code'))
 bad = [hex(ord(c)) for c in detail if unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') or 0xE0000 <= ord(c) <= 0xE007F]
 if bad:
     sys.exit('detail keeps control/format characters %s: %r' % (bad, detail))
 if 'EVIL' not in detail:
     sys.exit('detail lost the visible name: %r' % detail)
-" && ok "hostile import name: the 403 detail is clean text and still names it" \
-  || bad "hostile import name: the 403 detail is not clean text ($HOSTILE_BODY)"
+" && ok "hostile import name: the 400 detail is clean text and still names it" \
+  || bad "hostile import name: the 400 detail is not clean text ($HOSTILE_BODY)"
 rm -f "$HOSTILE_WASM"
 
 say "Routing & method taxonomy (function=GET, action=POST)"

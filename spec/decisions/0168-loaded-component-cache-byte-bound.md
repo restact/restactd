@@ -81,7 +81,7 @@ The image is the length of `Component::image_range()`. The terms are:
 
 The counted items are the component's census. They are read from the compiled form, not the upload, because
 Wasmtime's heap follows what its translation builds: the inliner copies an exported instance's items once for every
-name it is exported under, at every level, ignores an export's type ascription, records an instantiation argument
+name it is exported under, at every level, records an instantiation argument
 whole, adds an initializer for every instantiation, and fuses adapter modules the upload never declares. So a 2 KB
 upload can hold about 970,000 export leaves. After the compile, in the process that compiled, the census takes the
 `.wasmtime.info` section out of the serialized artifact and decodes it as
@@ -406,7 +406,7 @@ is no interim version that evicts without them.
 - **Check the ceiling after `open` returns.** The parent would build an over-ceiling entry's heap before refusing it.
   Lost to the admit closure.
 - **Count what the upload declares, before the compile.** Wasmtime's inliner copies an exported instance's items once
-  per name at every level, ignores ascription, and adds initializers and adapter modules, so a syntactic count misses
+  per name at every level and adds initializers and adapter modules, so a syntactic count misses
   most of what a hostile component builds. Mirroring the inliner would be a second implementation that has to agree
   with Wasmtime's on every shape and every upgrade. Lost to reading Wasmtime's output.
 - **Walk the component's public type for export leaves.** The inliner records an export's definition, not its declared

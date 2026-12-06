@@ -226,8 +226,8 @@ mod tests {
         }
     }
 
-    /// A valid extern name (`url=<...>`) can carry control and bidi characters; the refusal that
-    /// quotes it never carries them.
+    /// The parse refuses an extern name with control or bidi characters before the allowlist sees
+    /// it; the allowlist's refusal cleans the name anyway, so its text is safe whatever reaches it.
     #[test]
     fn a_valid_extern_name_with_control_characters_is_quoted_clean() {
         let e = check_imports(&[imp("url=<\u{1b}[31m\u{202e}EVIL\n>")]).unwrap_err();

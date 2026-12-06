@@ -327,7 +327,6 @@ sync_wrapper Apache-2.0
 synstructure MIT
 tap MIT
 target-lexicon Apache-2.0 WITH LLVM-exception
-tempfile MIT OR Apache-2.0
 termcolor Unlicense OR MIT
 thin-vec MIT OR Apache-2.0
 thiserror MIT OR Apache-2.0
@@ -597,7 +596,6 @@ Used by:
   static_assertions
   syn
   sync_wrapper
-  tempfile
   thin-vec
   thiserror
   thiserror-impl
