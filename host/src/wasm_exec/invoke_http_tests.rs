@@ -91,7 +91,7 @@ pub(crate) fn guest(http: bool, body: &str) -> Vec<u8> {
 /// Returns the constant `plain-bytes`.
 pub(crate) const PLAIN: &str = "(i32.store (i32.const 64) (i32.const 176)) (i32.store (i32.const 68) (i32.const 11))";
 /// Returns the request method it sees.
-pub(crate) const ECHO_METHOD: &str = "(call $method (i32.const 64))";
+const ECHO_METHOD: &str = "(call $method (i32.const 64))";
 /// Echoes the method, then writes `x` on `hk/obj`, which fires that object's `onChange` hook.
 pub(crate) const ECHO_THEN_WRITE: &str = "(call $method (i32.const 64))
       (call $setat (i32.const 148) (i32.const 6) (i32.const 160) (i32.const 1) (i32.const 0) (i32.const 164) (i32.const 1) (i32.const 96))";

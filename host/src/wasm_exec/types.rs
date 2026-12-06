@@ -618,12 +618,10 @@ pub struct Limits {
 /// A verb's default fuel budget; the webhook account's fuel default is a count of these.
 pub const DEFAULT_VERB_FUEL: u64 = 200_000_000;
 
-/// A ceiling on how much fuel one core can burn per microsecond of wall time, far above any measured rate. After
-/// a trap the store's fuel reading is stale, so a trapped frame's quota forfeit is capped at this rate times its
-/// run time: what it really burned cannot exceed that, and an instant trap forfeits almost nothing. Too low
-/// reopens a small quota evasion; too high lets a wall stop overcharge more. The rate-pinning test in
-/// `trap_fuel_refund_tests` fails if hardware outruns half of it.
-pub const FUEL_PER_US_CEILING: u64 = 120_000;
+/// Fuel one core can burn per MICROsecond (the docs say per nanosecond: 120 per ns), above any measured rate.
+/// After a trap the store's reading is stale, so a trapped frame's quota forfeit is capped at this times its own
+/// run time (ADR-0022 item 12). Too low reopens a quota evasion; too high lets a wall stop overcharge more.
+pub(crate) const FUEL_PER_US_CEILING: u64 = 120_000;
 
 /// The most fuel a frame can burn in `ran` of wall time.
 pub(crate) fn fuel_burnable_in(ran: std::time::Duration) -> u64 {

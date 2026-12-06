@@ -5295,11 +5295,8 @@ impl Drop for FrameClock {
     }
 }
 
-/// Times a region that runs another tree on the calling frame's thread and adds it to that frame's excluded
-/// time on drop. Whatever a tree nested in the region counted is discarded, so a region inside another is never
-/// counted twice. The frame is charged for neither: the other tree is billed for its own run, and a frame that
-/// traps afterwards must not forfeit the time again. A wait the frame's own host calls make (an LLM call, egress,
-/// a lock) stays in its run time.
+/// Times a region that runs another tree on the frame's thread and adds it to the frame's excluded time on drop;
+/// what a nested region counted is discarded, so nothing counts twice. That tree is billed for its own run.
 struct OtherTree {
     outer: u64,
     started: std::time::Instant,
@@ -5349,8 +5346,9 @@ fn settle_at_wall(r: std::result::Result<Vec<u8>, InvokeError>, wall: &WallGuard
 /// component, so the limit wiring and trap classification can't drift between
 /// them. The store is returned alongside the result so the caller can read back
 /// consumed fuel and any buffered object-data writes (only `invoke_core` does). The last element is how long
-/// the guest call ran its own code, on the monotonic clock and without the time other trees ran inside it (compose calls, lifecycle hooks), when it
-/// ended in a `wasmtime::Trap` (whose store fuel reading may be stale) and `None` otherwise.
+/// the guest call ran its own code, on the monotonic clock and without the time other trees ran inside it
+/// (compose calls, lifecycle hooks), when it ended in a `wasmtime::Trap` (whose store fuel reading may be
+/// stale) and `None` otherwise.
 fn instantiate_and_call(
     engine: &wasmtime::Engine,
     pre: &VerbPre,
@@ -5391,7 +5389,8 @@ fn instantiate_and_call(
             }
         }
     })();
-    let ran = started.elapsed().saturating_sub(clock.excluded());    let r = settle_at_wall(r, &store.data().wall);
+    let ran = started.elapsed().saturating_sub(clock.excluded());
+    let r = settle_at_wall(r, &store.data().wall);
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {

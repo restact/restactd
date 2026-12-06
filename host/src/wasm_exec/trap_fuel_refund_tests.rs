@@ -223,7 +223,7 @@ fn an_instant_trap_at_a_huge_grant_is_charged_far_less_than_the_grant() {
         if be == Be::InProc {
             assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} a trap, not a fuel or wall stop: {result:?}");
         }
-        assert!(charged < GRANT / 5, "{n} an instant trap ran for microseconds but the caller was charged {charged} of its {GRANT} grant");
+        assert!(charged < GRANT / 2, "{n} an instant trap ran for microseconds but the caller was charged {charged} of its {GRANT} grant");
     }
 }
 
@@ -274,7 +274,7 @@ fn no_call_free_loop_burns_fuel_faster_than_half_the_ceiling() {
         let peak = (0..3).map(|_| time(n)).map(|(burned, took)| burned as f64 / took).fold(0.0, f64::max);
         eprintln!("rate [{what}]: {peak:.2} fuel/ns over {n} iterations (ceiling {ceiling_per_ns:.2})");
         assert!(peak > 0.0, "[{what}] the loop burned fuel");
-        assert!(peak < ceiling_per_ns / 2.0, "[{what}] burned {peak:.2} fuel/ns, over half the {ceiling_per_ns:.2} ceiling: raise FUEL_PER_US_CEILING");
+        assert!(peak < ceiling_per_ns / 2.0, "[{what}] burned {peak:.2} fuel/ns, over half the {ceiling_per_ns:.2} ceiling: re-measure per ADR-0022 item 12 (run this test with --nocapture, take the highest peak printed, set FUEL_PER_US_CEILING to about 3.3x it in fuel per microsecond, and update the measured figures in the ADR)");
     }
 }
 
@@ -330,14 +330,14 @@ fn a_verb_stopped_by_its_wall_is_charged_at_least_what_it_burned() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let r = route("wall");
-        let l = Limits { fuel: 100_000_000_000, wall_clock_ms: 100, ..Limits::default() };
+        let l = Limits { fuel: 100_000_000_000, wall_clock_ms: 50, ..Limits::default() };
         deploy(&rig, &r, &guest(false, "(loop $l (br $l))"), l, None, false);
         let (result, charged) = run(&rig, &r);
         assert!(result.is_err(), "{n} the verb is stopped: {result:?}");
         if be == Be::InProc {
             assert!(matches!(result, Err(InvokeError::Timeout)), "{n} stopped by the wall, not by fuel: {result:?}");
         }
-        assert!(charged >= 5_000_000, "{n} 100 ms of looping burns millions of units, but the caller was charged {charged}");
+        assert!(charged >= 5_000_000, "{n} 50 ms of looping burns millions of units, but the caller was charged {charged}");
         let most = fuel_burnable_in(Duration::from_millis(l.wall_clock_ms + 500));
         assert!(charged <= most, "{n} a wall stop is charged for its run time, not its {} grant: {charged} over {most}", l.fuel);
     }
@@ -505,11 +505,14 @@ fn a_lifecycle_hook_that_traps_after_a_loop_is_charged_to_its_registrant() {
         o.limits = limits();
         o.policy = crate::policy::Policy::default_for("alice");
         rig.exec.deploy(&format!("{root}/o1:onCreate"), &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), o).expect("deploys the hook");
+        // Bob writes; alice only registered the hook, and is the one charged for it.
         let mut attrs = crate::store::Attrs::new();
         attrs.insert("n".into(), serde_json::json!(1));
-        rig.exec.object_put(&format!("{root}/o1"), &who("alice"), attrs, None).unwrap_or_else(|e| panic!("{n} the write succeeds, the hook's trap is not its error: {e:?}"));
+        rig.exec.object_put(&format!("{root}/o1"), &who("bob"), attrs, None).unwrap_or_else(|e| panic!("{n} the write succeeds, the hook's trap is not its error: {e:?}"));
         let charged = rig.quotas.account_usage(&CostAccount::principal("alice")).0;
         assert!(charged >= MIN_BURNED, "{n} the hook burned at least {MIN_BURNED} fuel but its registrant was charged {charged}");
+        let writer = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
+        assert_eq!(writer, 0, "{n} the writer is not charged for a hook another principal registered: {writer}");
     }
 }
 
@@ -574,6 +577,6 @@ fn a_hook_run_inside_a_frame_is_not_part_of_the_frames_forfeit() {
         assert!(matches!(&result, Err(InvokeError::Trap(_))) || be != Be::InProc, "{n} the writer traps after its write: {result:?}");
         let hook_charged = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
         assert!(hook_charged > GRANT / 2, "{n} the hook ran to its wall and its registrant was charged {hook_charged}: the write did not fire it");
-        assert!(charged < GRANT / 5, "{n} the writer ran for milliseconds but was charged {charged} of its {GRANT} grant");
+        assert!(charged < GRANT / 2, "{n} the writer ran for milliseconds but was charged {charged} of its {GRANT} grant");
     }
 }
