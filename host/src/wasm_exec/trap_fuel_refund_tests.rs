@@ -1,16 +1,20 @@
 //! A frame that traps for any reason but running out of fuel is charged for the CPU it burned (ADR-0022).
 //!
-//! Cranelift keeps the fuel counter in a register and writes it back to the store only at calls, returns and
-//! out-of-gas, so after a trap in a call-free loop the store still reads almost the whole grant. A refund
-//! computed from it hands back fuel the verb burned, which evades the per-tenant fuel quota and, under
-//! composition, the shared budget.
+//! Cranelift keeps the fuel counter in a register and writes it back to the store only at calls, returns,
+//! `unreachable` and out-of-gas (the epoch check does not write it back), so after a trap in a call-free loop
+//! the store still reads almost the whole grant. A refund computed from it hands back fuel the verb burned,
+//! which evades the per-tenant fuel quota and, under composition, the shared budget.
 //!
-//! Each cell runs on the in-process executor and under process isolation, where the worker's measure is
-//! what the parent debits. The fixtures are call-free loops over locals only, so nothing in the guest flushes
-//! the counter before the trap.
+//! Each cell runs on three backends: in-process over Mem, in-process over Fs, and process isolation over Fs,
+//! where the worker's measure is what the parent debits. The fixtures are call-free loops over locals only, so
+//! nothing in the guest flushes the counter before the stop.
+//!
+//! The split: the quota debit charges a frame that ends in a wasm trap its whole grant, while the shared
+//! invocation pool still takes the stale refund, so a parent receives a trapping child's error. A fixture that stops with `unreachable` would
+//! pass on a broken host and prove nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::invoke_http_tests::{guest, PLAIN};
+use super::invoke_http_tests::{guest, ECHO_METHOD, PLAIN};
 use super::webhook_account_tests::{combos, Be, Rig, Stored};
 use super::*;
 use crate::http_verb::webhook::account::CostAccount;
@@ -21,18 +25,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// Iterations of the burning loop. Each costs at least 3 fuel units (it is six operators) and at most about 10,
-/// so the loop burns between 30M and 100M of the default 200M grant: far from empty, never out of fuel.
+/// Iterations of the burning loop. Each costs exactly 6 fuel units (six operators at one unit each; `loop` and
+/// `end` are free), so the loop burns about 60M of the default 200M grant: far from empty, never out of fuel.
 const LOOP_ITERATIONS: u64 = 10_000_000;
 /// The least the loop can have burned, with room under the real figure.
 const MIN_BURNED: u64 = 3 * LOOP_ITERATIONS;
+/// A wall far past what the loop needs, so a slow machine never ends a cell by the wall.
+const WALL_MS: u64 = 10_000;
 
-/// Counts local 0 (a parameter) down from ten million in a loop with no call, leaving it zero.
-const BURN: &str = "(local.set 0 (i32.const 10000000)) (loop $l (local.set 0 (i32.sub (local.get 0) (i32.const 1))) (br_if $l (local.get 0)))";
+/// Counts local 0 (a parameter) down in a loop with no call, leaving it zero.
+fn burn() -> String {
+    format!("(local.set 0 (i32.const {LOOP_ITERATIONS})) (loop $l (local.set 0 (i32.sub (local.get 0) (i32.const 1))) (br_if $l (local.get 0)))")
+}
 /// A load past the end of memory, from an address the loop's result decides.
 const OUT_OF_BOUNDS: &str = "(drop (i32.load (i32.add (local.get 0) (i32.const -16))))";
 /// An integer divide by a zero the loop's result decides.
 const DIVIDE_BY_ZERO: &str = "(drop (i32.div_u (i32.const 1) (local.get 0)))";
+/// Returns `Err{code: "plain", message: "plain"}` through the return area at 32, clear of the output at 64.
+const ERR: &str = "(i32.store8 (i32.const 32) (i32.const 1)) (i32.store (i32.const 36) (i32.const 176)) (i32.store (i32.const 40) (i32.const 5)) (i32.store (i32.const 44) (i32.const 176)) (i32.store (i32.const 48) (i32.const 5)) (return (i32.const 32))";
+/// Grows memory past the 32 MiB default: the limiter refuses, and the host flags the frame as out of memory.
+const GROW_PAST_LIMIT: &str = "(drop (memory.grow (i32.const 1000)))";
 
 fn who(s: &str) -> Principal {
     Principal { subject: Some(s.into()), ..Default::default() }
@@ -47,9 +59,15 @@ fn route(object: &str) -> String {
     format!("tf{}/{object}:run", NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
-/// Deploy `bytes` as the action `route` under `limits`; `compose_to` declares one callee and grants `compose`.
-fn deploy(rig: &Rig, route: &str, bytes: &[u8], limits: Limits, compose_to: Option<&str>) {
-    let mut o = opts(VerbKind::Action, compose_to.is_some(), false);
+/// The default limits with a wall no cell reaches.
+fn limits() -> Limits {
+    Limits { wall_clock_ms: WALL_MS, ..Limits::default() }
+}
+
+/// Deploy `bytes` as the action `route` under `limits`; `compose_to` declares one callee and grants `compose`,
+/// and `data` grants `object` (a fixture that imports it needs the grant to link).
+fn deploy(rig: &Rig, route: &str, bytes: &[u8], limits: Limits, compose_to: Option<&str>, data: bool) {
+    let mut o = opts(VerbKind::Action, compose_to.is_some(), data);
     o.limits = limits;
     if let Some(callee) = compose_to {
         o.allowed_calls.insert(callee.to_string());
@@ -120,7 +138,7 @@ fn a_trap_after_a_call_free_loop_is_charged_at_least_what_the_loop_burned() {
             let n = format!("[{be:?}/{stored:?}, {what}]");
             let rig = rig(be, stored);
             let r = route("trap");
-            deploy(&rig, &r, &guest(false, &format!("{BURN} {trap}")), Limits::default(), None);
+            deploy(&rig, &r, &guest(false, &format!("{} {trap}", burn())), limits(), None, false);
             let (result, charged) = run(&rig, &r);
             assert!(result.is_err(), "{n} the verb traps: {result:?}");
             if be == Be::InProc {
@@ -128,6 +146,23 @@ fn a_trap_after_a_call_free_loop_is_charged_at_least_what_the_loop_burned() {
             }
             assert!(charged >= MIN_BURNED, "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}");
         }
+    }
+}
+
+/// A trap after the memory limiter refused a grow is answered `memory-limit`, and is still charged for the loop.
+#[test]
+fn a_trap_after_a_refused_memory_grow_is_charged_at_least_what_the_loop_burned() {
+    for (be, stored) in combos() {
+        let n = format!("[{be:?}/{stored:?}]");
+        let rig = rig(be, stored);
+        let r = route("grow");
+        deploy(&rig, &r, &guest(false, &format!("{GROW_PAST_LIMIT} {} {OUT_OF_BOUNDS}", burn())), limits(), None, false);
+        let (result, charged) = run(&rig, &r);
+        assert!(result.is_err(), "{n} the verb is stopped: {result:?}");
+        if be == Be::InProc {
+            assert!(matches!(result, Err(InvokeError::OutOfMemory)), "{n} the refused grow classifies the trap as out of memory: {result:?}");
+        }
+        assert!(charged >= MIN_BURNED, "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}");
     }
 }
 
@@ -139,7 +174,7 @@ fn a_verb_that_runs_out_of_fuel_is_charged_its_whole_grant() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let r = route("spin");
-        deploy(&rig, &r, &guest(false, "(loop $l (br $l))"), Limits { fuel: GRANT, ..Limits::default() }, None);
+        deploy(&rig, &r, &guest(false, "(loop $l (br $l))"), Limits { fuel: GRANT, ..limits() }, None, false);
         let (result, charged) = run(&rig, &r);
         assert!(result.is_err(), "{n} the verb is stopped: {result:?}");
         if be == Be::InProc {
@@ -157,7 +192,7 @@ fn a_normal_return_is_charged_what_was_burned_and_refunded_the_rest() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let r = route("burn");
-        deploy(&rig, &r, &guest(false, &format!("{BURN} {PLAIN}")), Limits::default(), None);
+        deploy(&rig, &r, &guest(false, &format!("{} {PLAIN}", burn())), limits(), None, false);
         let (result, charged) = run(&rig, &r);
         assert_eq!(result.expect("the verb returns"), b"plain-bytes", "{n}");
         assert!(charged >= MIN_BURNED, "{n} the loop burned at least {MIN_BURNED} fuel but the caller was charged {charged}");
@@ -165,23 +200,42 @@ fn a_normal_return_is_charged_what_was_burned_and_refunded_the_rest() {
 
         let rig = self::rig(be, stored);
         let r = route("plain");
-        deploy(&rig, &r, &guest(false, PLAIN), Limits::default(), None);
+        deploy(&rig, &r, &guest(false, PLAIN), limits(), None, false);
         let (result, charged) = run(&rig, &r);
         result.expect("the verb returns");
         assert!(charged < 100_000, "{n} a verb that does almost nothing is charged almost nothing: {charged}");
     }
 }
 
-/// A wall-clock stop in a loop is charged for the CPU it burned in the wall (an epoch interrupt traps mid-loop
-/// like any other). The grant is far past what 300 ms can burn, so the fuel limit is not what ends it.
+/// Control: a verb that burns the loop and returns its own error finished cleanly, so its fuel is measured
+/// and the rest refunded. A fix keyed on any error would charge the whole grant here.
 #[test]
-fn a_verb_stopped_by_its_wall_is_charged_what_it_burned() {
+fn a_verb_that_returns_its_own_error_is_charged_what_it_burned() {
+    for (be, stored) in combos() {
+        let n = format!("[{be:?}/{stored:?}]");
+        let rig = rig(be, stored);
+        let r = route("err");
+        deploy(&rig, &r, &guest(false, &format!("{} {ERR}", burn())), limits(), None, false);
+        let (result, charged) = run(&rig, &r);
+        assert!(result.is_err(), "{n} the verb returns an error: {result:?}");
+        if be == Be::InProc {
+            assert!(matches!(result, Err(InvokeError::Guest { .. })), "{n} the verb's own error: {result:?}");
+        }
+        assert!(MIN_BURNED <= charged && charged < 150_000_000, "{n} charged what the loop burned, not the grant: {charged}");
+    }
+}
+
+/// A wall-clock stop in a loop is charged at least what it burned (an epoch interrupt traps mid-loop like any
+/// other, and the check does not save the counter). The grant is far past what 300 ms can burn, so the fuel
+/// limit is not what ends it.
+#[test]
+fn a_verb_stopped_by_its_wall_is_charged_at_least_what_it_burned() {
     for (be, stored) in combos() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let r = route("wall");
-        let limits = Limits { fuel: 50_000_000_000, wall_clock_ms: 300, ..Limits::default() };
-        deploy(&rig, &r, &guest(false, "(loop $l (br $l))"), limits, None);
+        let l = Limits { fuel: 50_000_000_000, wall_clock_ms: 300, ..Limits::default() };
+        deploy(&rig, &r, &guest(false, "(loop $l (br $l))"), l, None, false);
         let (result, charged) = run(&rig, &r);
         assert!(result.is_err(), "{n} the verb is stopped: {result:?}");
         if be == Be::InProc {
@@ -193,20 +247,40 @@ fn a_verb_stopped_by_its_wall_is_charged_what_it_burned() {
 
 // ---- a composition tree ---------------------------------------------------------------------------------
 
-/// A parent composes a child that burns the loop and traps: the tree's charge is not refunded by the child's
-/// stale counter, so the shared budget reflects the burn.
+/// A parent composes a child that burns the loop and traps, and the child's grant is below the shared budget:
+/// the parent catches the trap, and the tree's quota charge includes the child's whole grant, not the stale
+/// counter's remainder.
 #[test]
-fn a_composed_child_that_traps_after_a_loop_is_charged_to_the_tree() {
+fn a_composed_child_that_traps_after_a_loop_forfeits_its_whole_grant_to_the_quota() {
+    const CHILD_GRANT: u64 = 100_000_000;
     for (be, stored) in combos() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let child = route("child");
         let parent = route("parent");
-        deploy(&rig, &child, &guest(false, &format!("{BURN} {OUT_OF_BOUNDS}")), Limits::default(), None);
-        deploy(&rig, &parent, &composing_guest(&child), Limits::default(), Some(&child));
+        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), Limits { fuel: CHILD_GRANT, ..limits() }, None, false);
+        deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
         assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")), b"trap", "{n} the child ran and trapped");
-        assert!(charged >= MIN_BURNED, "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}");
+        assert!(charged >= CHILD_GRANT, "{n} the child forfeits its whole {CHILD_GRANT} grant but the tree was charged {charged}");
+    }
+}
+
+/// The same at default limits: the parent lends its whole remaining budget, so the child's grant is
+/// `min(200M, pool)`, within a few hundred units of 200M (`reserve_fuel`). The parent still receives the child's
+/// error, because the shared pool is refunded as before; only the quota charge forfeits the grant.
+#[test]
+fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_its_whole_grant() {
+    for (be, stored) in combos() {
+        let n = format!("[{be:?}/{stored:?}]");
+        let rig = rig(be, stored);
+        let child = route("child");
+        let parent = route("parent");
+        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), limits(), None, false);
+        deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
+        let (result, charged) = run(&rig, &parent);
+        assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent catches the trap at default limits: {e:?}")), b"trap", "{n} the child ran and trapped");
+        assert!(charged >= 190_000_000, "{n} the child's grant is almost the whole 200M budget but the tree was charged {charged}");
     }
 }
 
@@ -218,11 +292,29 @@ fn a_composed_child_that_returns_after_a_loop_is_charged_what_it_burned() {
         let rig = rig(be, stored);
         let child = route("child");
         let parent = route("parent");
-        deploy(&rig, &child, &guest(false, &format!("{BURN} {PLAIN}")), Limits::default(), None);
-        deploy(&rig, &parent, &composing_guest(&child), Limits::default(), Some(&child));
+        deploy(&rig, &child, &guest(false, &format!("{} {PLAIN}", burn())), limits(), None, false);
+        deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
         assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent returns the child's output: {e:?}")), b"plain-bytes", "{n}");
         assert!(charged >= MIN_BURNED, "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}");
         assert!(charged < 150_000_000, "{n} the unused part of the shared budget is refunded, not charged: {charged}");
+    }
+}
+
+/// Control: a child stopped by a host function (`request.method()` in a verb deployed without `http`) after the
+/// loop is a host-side error, not a stale counter: the call saved it, so the tree is charged what the child
+/// burned and the parent, still holding fuel, receives the error.
+#[test]
+fn a_composed_child_stopped_by_a_host_error_after_a_loop_is_charged_what_it_burned() {
+    for (be, stored) in combos() {
+        let n = format!("[{be:?}/{stored:?}]");
+        let rig = rig(be, stored);
+        let child = route("child");
+        let parent = route("parent");
+        deploy(&rig, &child, &guest(true, &format!("{} {ECHO_METHOD}", burn())), limits(), None, true);
+        deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
+        let (result, charged) = run(&rig, &parent);
+        assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")), b"trap", "{n} the child ran and was stopped");
+        assert!(MIN_BURNED <= charged && charged < 150_000_000, "{n} charged what the child burned, not its grant: {charged}");
     }
 }
