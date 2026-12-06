@@ -64,6 +64,13 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
+# RESTACT_DATABASE_URL (an admin URL on a PostgreSQL server) turns on the PostgreSQL leg at the end. It is taken
+# out of the environment so every other host start stays on its data directory. RESTACT_QUERY_TEST_ONLY_PG=1 runs
+# that leg alone. Both refusals come before the run directory exists, so they leave nothing behind.
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0; unset RESTACT_DATABASE_URL
+if [ -z "$PG_ADMIN_URL" ] && [ -n "${RESTACT_TEST_REQUIRE_PG:-}${RESTACT_QUERY_TEST_ONLY_PG:-}" ]; then
+  echo "RESTACT_TEST_REQUIRE_PG or RESTACT_QUERY_TEST_ONLY_PG is set but RESTACT_DATABASE_URL is not"; exit 2
+fi
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init query; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 # Must match `MAX_VERB_QUERY_LIMIT` in host/src/wasm_exec/data.rs (itself the HTTP
@@ -78,7 +85,28 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
+# The postgres:16 image's psql on the host network is the fallback for a runner with no psql on PATH.
+pg_sql() { # one SQL statement against the admin database
+  if command -v psql >/dev/null 2>&1; then
+    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  fi
+}
+# pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
+pg_fresh_db() {
+  local base="${PG_ADMIN_URL%%\?*}" q=''
+  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  PG_N=$((PG_N+1)); PG_DB="qpg$$_$PG_N"
+  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
+  PG_URL="${base%/*}/$PG_DB$q"
+}
+cleanup()   {
+  local rc=$?; stop_host
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"
+}
 trap cleanup EXIT
 
 start_host() {
@@ -311,16 +339,52 @@ cap_leg() { # the per-call limit cap — seeded once, in the in-process leg only
 }
 
 say "Build host"
-cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-[ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+# The PostgreSQL leg needs the feature; a binary with it runs every other leg the same.
+if [ -n "$PG_ADMIN_URL" ]; then
+  command -v psql >/dev/null 2>&1 || command -v docker >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
+  cargo build -p restactd --features postgres >/dev/null || { echo "host build failed"; exit 2; }
+else
+  cargo build -p restactd >/dev/null || { echo "host build failed"; exit 2; }
+fi
+if [ ! -f "$JS_RUNNER" ]; then
+  [ -n "${RESTACT_TEST_REQUIRE_PG:-}" ] && { echo "RESTACT_TEST_REQUIRE_PG is set but the JS runner is not built (scripts/build-js-runner.sh)"; exit 2; }
+  echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
+fi
 
-say "Discovery advertises the ADR-0071 feature token"
-start_host || exit 1
-body "discovery advertises verb-object-query" '"verb-object-query"' "$B/.well-known/restact"
-# The HTTP-plane token (ADR-0038) is a DIFFERENT capability and stays advertised — the
-# two must never be conflated, which is why the verb tier got its own name.
-body "discovery still advertises object-query" '"object-query"'     "$B/.well-known/restact"
-body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/.well-known/restact"
+# The pg leg is a function so RESTACT_QUERY_TEST_ONLY_PG can run it first and alone; it otherwise runs last.
+# PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
+# and under isolation, each on a fresh database of the server RESTACT_DATABASE_URL names.
+pg_legs() {
+  if [ -z "$PG_ADMIN_URL" ]; then
+    echo "SKIP the PostgreSQL leg: RESTACT_DATABASE_URL unset"; return 0
+  fi
+  if ! command -v openssl >/dev/null 2>&1; then
+    [ -n "${RESTACT_TEST_REQUIRE_PG:-}" ] && { echo "RESTACT_TEST_REQUIRE_PG is set but openssl is not installed"; exit 2; }
+    echo "skip: the PostgreSQL leg needs openssl to mint JWTs"; return 0
+  fi
+  say "PostgreSQL: row-dependent placement"
+  pg_leg() {
+    local label="$1"; shift
+    pg_fresh_db || { echo "create database failed"; exit 2; }
+    # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
+    start_host RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL" RESTACT_JWT_SECRET="$SECRET" "$@" || exit 1
+    order_scope_leg "$label"
+    row_dependent_leg "$label"
+  }
+  pg_leg "pg"
+  pg_leg "pg-isolation" RESTACT_ISOLATION=process
+}
+finish() { say "Results: $PASS passed, $FAIL failed"; [ "$FAIL" = 0 ] || exit 1; }
+
+# The JWT helpers the ACL legs and the pg leg share.
+SECRET="query-test-secret-$$-padding-to-32-bytes"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"; }
+
 
 # ---- (13) typed rows and the D4 rank order (ADR-0136, #816) ---------------------------------------
 #
@@ -522,6 +586,17 @@ scan_bound_leg() {
   [ "$c" = 200 ] && ok "[$p] a narrower prefix of the same column is 200" || bad "[$p] a narrower prefix wanted 200, got HTTP $c: '$out'"
 }
 
+# Everything above only defines; the legs start here, after the one the pg-only switch runs alone.
+if [ -n "${RESTACT_QUERY_TEST_ONLY_PG:-}" ]; then pg_legs; finish; exit 0; fi
+
+say "Discovery advertises the ADR-0071 feature token"
+start_host || exit 1
+body "discovery advertises verb-object-query" '"verb-object-query"' "$B/.well-known/restact"
+# The HTTP-plane token (ADR-0038) is a DIFFERENT capability and stays advertised — the
+# two must never be conflated, which is why the verb tier got its own name.
+body "discovery still advertises object-query" '"object-query"'     "$B/.well-known/restact"
+body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/.well-known/restact"
+
 matrix "inproc"
 typed_query_matrix "inproc"
 cap_leg
@@ -529,13 +604,6 @@ cap_leg
 say "ACL parity under HS256 auth — the query never widens authority"
 command -v openssl >/dev/null 2>&1 || { echo "skip: ACL leg needs openssl to mint JWTs"; }
 if command -v openssl >/dev/null 2>&1; then
-  SECRET="query-test-secret-$$-padding-to-32-bytes"
-  b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-  mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
-    h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
-    p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
-    sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
-    printf '%s.%s.%s' "$h" "$p" "$sig"; }
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
   A=(-H "Authorization: Bearer $(mint alice)")
   BOB=(-H "Authorization: Bearer $(mint bob)")
@@ -637,5 +705,6 @@ if command -v openssl >/dev/null 2>&1; then
   scan_bound_leg "isolation" check
 fi
 
-say "Results: $PASS passed, $FAIL failed"
-[ "$FAIL" = 0 ] || exit 1
+pg_legs
+
+finish

@@ -238,8 +238,8 @@ u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
   placement is refused, and its sealed position is the effective key, never a stored value the caller
   may not read. The first row of the order can be any row, so the prefix is examined in path order and
   past the scan or ancestor-read bound the call fails `unsupported-feature` (`501`) rather than ending
-  a page whose cursor would point into an order not yet seen. PostgreSQL keeps path order for these
-  columns, with `text("")` on the rows the filter hid the column from, until it places rows too.
+  a page whose cursor would point into an order not yet seen. PostgreSQL places rows the same way,
+  reading the prefix in path order in batches and keeping only the page's window.
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame

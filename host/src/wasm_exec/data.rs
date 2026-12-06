@@ -1366,8 +1366,7 @@ impl ExecCtx {
         // read ACL that STATICALLY admits this caller (`shared` state is never part of an
         // instance representation; a hidden, or row-dependent `owner`/`prop:` ACL needs the
         // row). Otherwise each row is placed by what this caller may read on it (`query_objects_placed`),
-        // on the stores that read the whole prefix per ordered call; PostgreSQL still falls back to path
-        // order, and `orderValue` is the path, or `text("")` on the rows the filter hid the column from.
+        // on every store: a row the filter hid the column from orders as absent, with order-value `text("")`.
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
@@ -1382,7 +1381,7 @@ impl ExecCtx {
         // hides nothing from an uncovered row: `text("")` is reported per row, where the filter hid the column.
         if let Some(col) = order_by {
             let admitted = !mount_value && decls.iter().all(|d| d.statically_admits_member_read(principal));
-            if !admitted && self.store.ordered_query_scans_prefix() {
+            if !admitted {
                 let identity = QueryIdentity {
                     prefix,
                     order_by: Some(col),
@@ -8361,11 +8360,7 @@ mod tests {
     /// stay in path order, and `descending` reverses the whole order, the path tie-break included.
     #[test]
     fn column_unreadable_on_every_row_reports_empty_order_value() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let stores: Vec<(&str, Arc<dyn VerbStore>)> = vec![
-            ("mem", Arc::new(MemStore::new())),
-            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
-        ];
+        let (_keep, stores) = all_stores();
         let denials = [
             ("static-deny", PropScope::Instance, Subject::Sub("alice".into())),
             ("shared", PropScope::Shared, Subject::Public),
@@ -8422,7 +8417,7 @@ mod tests {
     /// readable, so it orders on its stored value and reports it, whatever a declaration elsewhere says.
     #[test]
     fn a_denying_declaration_elsewhere_leaves_uncovered_rows_ordered_by_their_value() {
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let exec = order_rows_on(store);
             exec.ctx.registry.insert(
                 "secretz",
@@ -8445,11 +8440,7 @@ mod tests {
     /// lacks the property reports text("") and sorts before the valued rows.
     #[test]
     fn readable_column_reports_values_and_absent_rows_report_empty() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let stores: Vec<(&str, Arc<dyn VerbStore>)> = vec![
-            ("mem", Arc::new(MemStore::new())),
-            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
-        ];
+        let (_keep, stores) = all_stores();
         for (backend, store) in stores {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             put_protected(&exec, "mix/1", "alice", r#"{"read":["public"]}"#, &[("m", "b"), ("body", "x")]);
@@ -8479,11 +8470,104 @@ mod tests {
         }
     }
 
-    /// Both stores, so a placement rule cannot hold on one and drift on the other.
-    fn on_mem_and_fs(mut f: impl FnMut(&str, Arc<dyn VerbStore>)) {
+    /// Keeps what the stores of [`all_stores`] stand on alive: the data directory and, when
+    /// PostgreSQL is in the set, its scratch database.
+    struct StoreSet {
+        _dir: tempfile::TempDir,
+        #[cfg(feature = "postgres")]
+        _pg: Option<PgLeg>,
+    }
+
+    /// A scratch database on the server `RESTACT_DATABASE_URL` names, so a placement case sees only its
+    /// own rows whatever else runs against the shared database. Dropped with the leg.
+    #[cfg(feature = "postgres")]
+    struct PgLeg {
+        rt: tokio::runtime::Runtime,
+        admin: Option<sqlx::PgConnection>,
+        name: String,
+        pg: Option<crate::pg::PgBackends>,
+        _scope: crate::pg::test_support::Scope,
+    }
+
+    #[cfg(feature = "postgres")]
+    impl PgLeg {
+        fn open() -> Option<PgLeg> {
+            let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+                assert!(
+                    std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                    "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+                );
+                eprintln!("SKIP the PostgreSQL leg: RESTACT_DATABASE_URL unset");
+                return None;
+            };
+            let scope = crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            let mut admin = rt.block_on(crate::pg::test_support::raw_connect(&url)).expect("admin connection");
+            let name = rt
+                .block_on(crate::pg::test_support::create_scratch_database(&mut admin, "plc"))
+                .expect("create scratch database");
+            let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+            let slash = base.rfind('/').expect("database url has a database name");
+            let scratch_url = format!("{}/{name}{query}", &base[..slash]);
+            let pg = crate::pg::test_support::connect(&scratch_url).expect("connect scratch database");
+            Some(PgLeg { rt, admin: Some(admin), name, pg: Some(pg), _scope: scope })
+        }
+
+        fn store(&self) -> Arc<dyn VerbStore> {
+            self.pg.as_ref().expect("connected").store.clone()
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    impl Drop for PgLeg {
+        fn drop(&mut self) {
+            drop(self.pg.take());
+            if let Some(mut admin) = self.admin.take() {
+                let name = self.name.clone();
+                let dropped = self.rt.block_on(async {
+                    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut admin).await
+                });
+                // A panic here during unwinding would abort the run, so a failed drop only fails a passing test.
+                if let Err(e) = dropped {
+                    assert!(std::thread::panicking(), "could not drop scratch database {name}: {e}");
+                }
+            }
+        }
+    }
+
+    type NamedStores = Vec<(&'static str, Arc<dyn VerbStore>)>;
+
+    /// Mem, Fs and, when `RESTACT_DATABASE_URL` is set, PostgreSQL: a placement rule must hold on every
+    /// store, not drift on one.
+    fn all_stores() -> (StoreSet, NamedStores) {
         let dir = tempfile::tempdir().expect("tempdir");
-        f("mem", Arc::new(MemStore::new()));
-        f("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore")));
+        #[allow(unused_mut)]
+        let mut stores: Vec<(&'static str, Arc<dyn VerbStore>)> = vec![
+            ("mem", Arc::new(MemStore::new())),
+            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
+        ];
+        #[cfg(feature = "postgres")]
+        let pg = PgLeg::open();
+        #[cfg(feature = "postgres")]
+        if let Some(leg) = &pg {
+            stores.push(("pg", leg.store()));
+        }
+        (
+            StoreSet {
+                _dir: dir,
+                #[cfg(feature = "postgres")]
+                _pg: pg,
+            },
+            stores,
+        )
+    }
+
+    /// Runs `f` on each store of [`all_stores`].
+    fn on_each_store(mut f: impl FnMut(&str, Arc<dyn VerbStore>)) {
+        let (_keep, stores) = all_stores();
+        for (backend, store) in stores {
+            f(backend, store);
+        }
     }
 
     type Placed = Vec<(String, String)>;
@@ -8587,7 +8671,7 @@ mod tests {
     /// as absent (order-value text("")), and a caller who owns nothing sees them all so.
     #[test]
     fn owner_only_column_places_each_row_by_what_the_caller_reads() {
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, owner, m) in [("own/1", "alice", A_C), ("own/2", "bob", B_B), ("own/3", "alice", A_A), ("own/4", "bob", B_D)] {
                 put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
@@ -8620,7 +8704,7 @@ mod tests {
     /// A `prop:` column: the subject each row names reads it; the rest of the rows are absent to that caller.
     #[test]
     fn prop_matcher_column_places_each_row_by_what_the_caller_reads() {
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, reader, m) in [("pr/1", Some("bob"), A_C), ("pr/2", Some("alice"), A_A), ("pr/3", Some("bob"), B_B), ("pr/4", None, B_D)] {
                 let mut body = vec![("m", m), ("body", "x")];
@@ -8651,7 +8735,7 @@ mod tests {
     /// sorts as absent, the uncovered rows on their stored value, in one order.
     #[test]
     fn a_covered_denying_row_sorts_among_uncovered_readable_rows() {
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             const Z: &str = "m-z-covered-row-3f9a";
             for (p, m) in [("mixd/a/1", Z), ("mixd/b/1", "m-m-uncovered"), ("mixd/b/2", "m-a-uncovered")] {
@@ -8680,7 +8764,7 @@ mod tests {
     #[test]
     fn mount_value_column_places_slot_rows_as_absent_and_the_rest_by_value() {
         const SLOT: &str = "v-z-slot-secret-3f9a";
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
             exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
             for (p, v) in [("ws/w1/notes/n1", "v-m-open"), ("ws/w1/notes/n2", "v-a-open"), ("ws/w1/secrets/s1", SLOT)] {
@@ -8703,7 +8787,7 @@ mod tests {
     fn hidden_rows_tie_at_empty_by_path_and_never_rank_on_the_hidden_value() {
         const H1: &str = "zzz-hidden-1-5b7c";
         const H2: &str = "aaa-hidden-2-1d9e";
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, owner, m) in [("nd/1", "bob", H1), ("nd/2", "bob", H2), ("nd/3", "alice", "m-readable-mid"), ("nd/4", "alice", "0-readable-low")] {
                 put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
@@ -8775,29 +8859,31 @@ mod tests {
     /// scopes, groups and claims too: one minted under a bare credential is refused under a scoped one.
     #[test]
     fn placed_token_is_bound_to_the_callers_roles_scopes_groups_and_claims() {
-        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
-        for (p, owner, m) in [("bnd/1", "alice", "a"), ("bnd/2", "bob", "b"), ("bnd/3", "alice", "c")] {
-            put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
-        }
-        exec.ctx.registry.insert(
-            "bnd",
-            "decl",
-            verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
-        );
-        let plain = bob();
-        let variants = [
-            Principal { scopes: vec!["s".into()], ..bob() },
-            Principal { roles: vec!["r".into()], ..bob() },
-            Principal { groups: vec!["g".into()], ..bob() },
-            Principal { claims: [("k".to_string(), "v".to_string())].into(), ..bob() },
-        ];
-        let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("bnd/", Some("m"), false, None, 1, token, who, None);
-        let (_, tok) = page(&plain, None).expect("first page");
-        let tok = tok.expect("a token");
-        assert!(page(&plain, Some(&tok)).is_ok(), "control: the same credential resumes it");
-        for v in &variants {
-            assert!(matches!(page(v, Some(&tok)), Err(crate::PageTokenError::Refused)), "{v:?} must not resume a bare credential's cursor");
-        }
+        on_each_store(|_backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner, m) in [("bnd/1", "alice", "a"), ("bnd/2", "bob", "b"), ("bnd/3", "alice", "c")] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "bnd",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let plain = bob();
+            let variants = [
+                Principal { scopes: vec!["s".into()], ..bob() },
+                Principal { roles: vec!["r".into()], ..bob() },
+                Principal { groups: vec!["g".into()], ..bob() },
+                Principal { claims: [("k".to_string(), "v".to_string())].into(), ..bob() },
+            ];
+            let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("bnd/", Some("m"), false, None, 1, token, who, None);
+            let (_, tok) = page(&plain, None).expect("first page");
+            let tok = tok.expect("a token");
+            assert!(page(&plain, Some(&tok)).is_ok(), "control: the same credential resumes it");
+            for v in &variants {
+                assert!(matches!(page(v, Some(&tok)), Err(crate::PageTokenError::Refused)), "{v:?} must not resume a bare credential's cursor");
+            }
+        });
     }
 
     /// A refreshed token of the same user differs in exp, iat, nbf, jti, auth_time and nonce, none of which
@@ -8805,30 +8891,32 @@ mod tests {
     /// does not.
     #[test]
     fn a_placed_cursor_survives_a_token_refresh_but_not_a_change_in_what_the_caller_may_match() {
-        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
-        for (p, owner, m) in [("rf/1", "alice", "a"), ("rf/2", "bob", "b"), ("rf/3", "alice", "c")] {
-            put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
-        }
-        exec.ctx.registry.insert(
-            "rf",
-            "decl",
-            verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
-        );
-        let minted = |role: &str, dept: &str, n: u64| Principal {
-            roles: vec![role.into()],
-            claims: crate::auth::scalar_claims_from_value(&serde_json::json!({
-                "sub": "bob", "dept": dept, "exp": 9_000_000_000u64 + n, "iat": 1_000 + n, "nbf": 1_000 + n,
-                "jti": format!("id-{n}"), "auth_time": 900 + n, "nonce": format!("n-{n}"),
-            })),
-            ..bob()
-        };
-        let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("rf/", Some("m"), false, None, 1, token, who, None);
-        let first = minted("editor", "eng", 1);
-        let (_, tok) = page(&first, None).expect("first page");
-        let tok = tok.expect("a token");
-        assert!(page(&minted("editor", "eng", 2), Some(&tok)).is_ok(), "a refreshed token resumes the cursor");
-        assert!(matches!(page(&minted("viewer", "eng", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a role change is refused");
-        assert!(matches!(page(&minted("editor", "ops", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a changed claim is refused");
+        on_each_store(|_backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner, m) in [("rf/1", "alice", "a"), ("rf/2", "bob", "b"), ("rf/3", "alice", "c")] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "rf",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let minted = |role: &str, dept: &str, n: u64| Principal {
+                roles: vec![role.into()],
+                claims: crate::auth::scalar_claims_from_value(&serde_json::json!({
+                    "sub": "bob", "dept": dept, "exp": 9_000_000_000u64 + n, "iat": 1_000 + n, "nbf": 1_000 + n,
+                    "jti": format!("id-{n}"), "auth_time": 900 + n, "nonce": format!("n-{n}"),
+                })),
+                ..bob()
+            };
+            let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("rf/", Some("m"), false, None, 1, token, who, None);
+            let first = minted("editor", "eng", 1);
+            let (_, tok) = page(&first, None).expect("first page");
+            let tok = tok.expect("a token");
+            assert!(page(&minted("editor", "eng", 2), Some(&tok)).is_ok(), "a refreshed token resumes the cursor");
+            assert!(matches!(page(&minted("viewer", "eng", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a role change is refused");
+            assert!(matches!(page(&minted("editor", "ops", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a changed claim is refused");
+        });
     }
 
     /// A declaration whose pattern can cover rows under the prefix puts the query on the placed scan, which
@@ -8842,7 +8930,7 @@ mod tests {
             ("{t}/{id}", "mine/"),
             ("mine/{id}", ""),
         ] {
-            on_mem_and_fs(|backend, store| {
+            on_each_store(|backend, store| {
                 let exec = WasmtimeExecutor::new(store).expect("executor");
                 for (p, m) in [("mine/1", "d"), ("mine/2", "c"), ("mine/3", "b"), ("mine/4", "a")] {
                     put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
@@ -8863,7 +8951,7 @@ mod tests {
     #[test]
     fn placed_walk_skips_an_object_level_denied_row() {
         const SECRET: &str = "m-z-denied-row-5b3e";
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             put_protected(&exec, "od/1", "alice", r#"{"read":["public"]}"#, &[("m", "a"), ("body", "x")]);
             put_protected(&exec, "od/2", "alice", r#"{"read":["owner"]}"#, &[("m", SECRET), ("body", "x")]);
@@ -8885,7 +8973,7 @@ mod tests {
     /// declaration must not move this caller's query onto the scan that examines the whole prefix.
     #[test]
     fn a_row_dependent_declaration_outside_the_prefix_leaves_a_readable_column_on_static_order() {
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, m) in [("mine/1", "d"), ("mine/2", "c"), ("mine/3", "b"), ("mine/4", "a")] {
                 put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
@@ -8908,12 +8996,39 @@ mod tests {
         });
     }
 
+    /// A column the caller may read on every row stays an ordered store query on every backend: a page of
+    /// two from thirty rows answers under a scan bound of eight, where a scan of the whole prefix would fail
+    /// `ScanBound`. Guards the placement from taking over the static case.
+    #[test]
+    fn a_statically_readable_column_is_ordered_by_the_store_not_by_scanning_the_prefix() {
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for i in 0..30 {
+                put_protected(&exec, &format!("st/{i:02}"), "alice", r#"{"read":["public"]}"#, &[("m", &format!("v{:02}", 29 - i)), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "st",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Public, Subject::Owner)),
+            );
+            for plane in [TokenPlane::Listing, TokenPlane::Query] {
+                let (rows, tok) = exec
+                    .ctx
+                    .query_objects_capped(plane, "st/", Some("m"), false, None, 2, None, &bob(), 8)
+                    .unwrap_or_else(|e| panic!("{backend}: {plane:?}: {e:?}"));
+                let got: Vec<(&str, &str)> = rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
+                assert_eq!(got, vec![("st/29", "v00"), ("st/28", "v01")], "{backend}: {plane:?}: ordered by the stored value");
+                assert!(tok.is_some(), "{backend}: {plane:?}: more rows follow");
+            }
+        });
+    }
+
     /// A placed ordering needs every row before it can name the first, so a scan bound smaller than the
     /// prefix fails `ScanBound` on both planes, never a short page that looks like the end; a bound that
     /// fits the prefix answers.
     #[test]
     fn placed_ordering_past_the_scan_bound_fails_instead_of_ending_early() {
-        on_mem_and_fs(|backend, store| {
+        on_each_store(|backend, store| {
             let exec = WasmtimeExecutor::new(store).expect("executor");
             for (p, owner) in [("cap/1", "alice"), ("cap/2", "bob"), ("cap/3", "alice"), ("cap/4", "bob")] {
                 put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", "v"), ("body", "x")]);

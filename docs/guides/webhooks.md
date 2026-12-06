@@ -223,7 +223,7 @@ stripe trigger invoice.paid
 
 ### Standard Webhooks
 
-The signed content is the message id, `.`, the timestamp, `.` and the body. The headers are `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64>`. The stored value is `whsec_` followed by the base64 of the key, or that base64 alone, and the key is the decoded bytes. The signature is padded base64 of the raw 32-byte MAC, so the key goes to openssl as hex:
+The signed content is the message id, `.`, the timestamp, `.` and the body. The headers are `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64>`, and an empty `webhook-id` is refused as `malformed-header`. The stored value is `whsec_` followed by the base64 of the key, or that base64 alone, and the key is the decoded bytes. The signature is padded base64 of the raw 32-byte MAC, so the key goes to openssl as hex:
 
 ```sh
 WHSEC='whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'
