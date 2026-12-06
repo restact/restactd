@@ -1499,7 +1499,12 @@ pub(crate) fn fire_hook(
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None);
+    // The write that fired this hook runs inside a guest frame; the hook is its own tree, billed to its
+    // registrant, so the frame's own run time leaves it out.
+    let (result, consumed) = {
+        let _other = OtherTree::enter();
+        run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None)
+    };
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
     // worker's response, and the parent debits it, so the charge is the same on both backends.
@@ -5246,14 +5251,68 @@ fn compose_invoke_trampoline(
     // counted in both the pool and the (still-fueled) parent store (double-spend).
     let out = if lent > 0 && caller.set_fuel(0).is_ok() {
         refund_fuel(&pool, lent);
-        let out = caller.data_mut().compose_invoke_inner(verb, input);
+        let out = timed_child_call(caller.data_mut(), verb, input);
         let reclaim = reserve_fuel(&pool, lent);
         let _ = caller.set_fuel(reclaim);
         out
     } else {
-        caller.data_mut().compose_invoke_inner(verb, input)
+        timed_child_call(caller.data_mut(), verb, input)
     };
     trap_on_own_wall_refusal(&caller.data().wall, out).map(|o| (o,))
+}
+
+/// One compose call, timed so the calling frame's own run time leaves it out.
+fn timed_child_call(state: &mut HostState, verb: String, input: Vec<u8>) -> std::result::Result<Vec<u8>, InvocationError> {
+    let _other = OtherTree::enter();
+    state.compose_invoke_inner(verb, input)
+}
+
+thread_local! {
+    /// Nanoseconds the guest call running on this thread has spent inside other trees (a compose child, a
+    /// lifecycle hook a write fired). A frame's host calls run on its own thread, so one counter per thread
+    /// suffices, and [`FrameClock`] and [`OtherTree`] swap it so nested frames never share a reading.
+    static OTHER_TREES_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks one guest call, so [`FrameClock::excluded`] reads only what the other trees run inside it took.
+struct FrameClock {
+    outer: u64,
+}
+
+impl FrameClock {
+    fn enter() -> Self {
+        FrameClock { outer: OTHER_TREES_NS.replace(0) }
+    }
+
+    fn excluded(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(OTHER_TREES_NS.get())
+    }
+}
+
+impl Drop for FrameClock {
+    fn drop(&mut self) {
+        OTHER_TREES_NS.set(self.outer);
+    }
+}
+
+/// Times a region that runs another tree on the frame's thread and adds it to the frame's excluded time on drop;
+/// what a nested region counted is discarded, so nothing counts twice. That tree is billed for its own run.
+struct OtherTree {
+    outer: u64,
+    started: std::time::Instant,
+}
+
+impl OtherTree {
+    fn enter() -> Self {
+        OtherTree { outer: OTHER_TREES_NS.replace(0), started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for OtherTree {
+    fn drop(&mut self) {
+        let ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        OTHER_TREES_NS.set(self.outer.saturating_add(ns));
+    }
 }
 
 /// This frame's own refusal for starting past its wall ends the frame as a trap; a child's `timeout` is an
@@ -5286,7 +5345,10 @@ fn settle_at_wall(r: std::result::Result<Vec<u8>, InvokeError>, wall: &WallGuard
 /// request path (`invoke_core`) and the validate path (`run_runtime`) drive a
 /// component, so the limit wiring and trap classification can't drift between
 /// them. The store is returned alongside the result so the caller can read back
-/// consumed fuel and any buffered object-data writes (only `invoke_core` does).
+/// consumed fuel and any buffered object-data writes (only `invoke_core` does). The last element is how long
+/// the guest call ran its own code, on the monotonic clock and without the time other trees ran inside it
+/// (compose calls, lifecycle hooks), when it ended in a `wasmtime::Trap` (whose store fuel reading may be
+/// stale) and `None` otherwise.
 fn instantiate_and_call(
     engine: &wasmtime::Engine,
     pre: &VerbPre,
@@ -5295,7 +5357,7 @@ fn instantiate_and_call(
     tick_ms: u64,
     fuel: u64,
     payload: Vec<u8>,
-) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
+) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>, Option<std::time::Duration>) {
     let mut state = state;
     state.wall.arm(deadline, tick_ms);
     let max_handles = state.ctx.wasi_limits.handles;
@@ -5305,18 +5367,29 @@ fn instantiate_and_call(
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
-        return (Err(InvokeError::Trap(e.to_string())), store);
+        return (Err(InvokeError::Trap(e.to_string())), store, None);
     }
+    // Compiled code saves the fuel counter to the store only at calls, returns, `unreachable` and out-of-gas,
+    // so after any `wasmtime::Trap` the reading is stale and every other error comes from a host call, which saved
+    // it. An epoch callback or a limiter that returned Err would raise a non-Trap error mid-loop and break that.
+    let mut trapped = false;
+    let clock = FrameClock::enter();
+    let started = std::time::Instant::now();
     let r = (|| {
-        let plugin = pre
-            .instantiate(&mut store)
-            .map_err(|e| classify_trap(&store, e))?;
+        let plugin = pre.instantiate(&mut store).map_err(|e| {
+            trapped = e.downcast_ref::<wasmtime::Trap>().is_some();
+            classify_trap(&store, e)
+        })?;
         match plugin.call_invoke(&mut store, &payload) {
             Ok(Ok(bytes)) => Ok(bytes),
             Ok(Err(g)) => Err(guest_error(g.code, g.message)),
-            Err(e) => Err(classify_trap(&store, e)),
+            Err(e) => {
+                trapped = e.downcast_ref::<wasmtime::Trap>().is_some();
+                Err(classify_trap(&store, e))
+            }
         }
     })();
+    let ran = started.elapsed().saturating_sub(clock.excluded());
     let r = settle_at_wall(r, &store.data().wall);
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
@@ -5328,7 +5401,7 @@ fn instantiate_and_call(
         }
         None => r,
     };
-    (r, store)
+    (r, store, trapped.then_some(ran))
 }
 
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
@@ -6022,7 +6095,7 @@ fn invoke_core_resolved(
             // fire -- is scoped to THIS frame's record, never to whatever the thread
             // was last doing. The scope is set and restored here, per frame, so a
             // frame with no actor (or a different one) cannot inherit its caller's.
-            let (r, store) = crate::delegation::with_request_actor(frame_actor.clone(), || {
+            let (r, store, trap_ran) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
                 let tree_at = tree_deadline.get();
@@ -6030,7 +6103,7 @@ fn invoke_core_resolved(
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
-                    return (Err(InvokeError::Timeout), store);
+                    return (Err(InvokeError::Timeout), store, None);
                 }
                 // No frame runs past the root's wall (fuel is one pool for the tree, wall is one deadline).
                 let tree_ticks = tree_at.map_or(u64::MAX, |at| {
@@ -6038,7 +6111,7 @@ fn invoke_core_resolved(
                     left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
                 });
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
-                let (mut r, mut store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                let (mut r, mut store, trap_ran) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
                 if r.is_ok() {
                     if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
@@ -6072,7 +6145,7 @@ fn invoke_core_resolved(
                 if let (true, Some(h), Some(req)) = (r.is_ok(), store.data().http.as_ref(), request.as_ref()) {
                     h.finish_root(req);
                 }
-                (r, store)
+                (r, store, trap_ran)
             });
             // The script runners mint these themselves and refuse a script's forgery of them, so
             // from a script frame they are the host's.
@@ -6084,7 +6157,13 @@ fn invoke_core_resolved(
             // net effect on the pool is exactly `-consumed`, so after the whole tree
             // unwinds `pool == budget - total_consumed`. The tenant quota (run_tree)
             // is therefore debited the TRUE total with no saturation loss (C3).
+            // A trapped frame's leftover is a stale reading, not a measure, so the pool still takes it (a parent
+            // receives the child's error) while the quota is also charged what the frame could have burned
+            // unmeasured: the stale leftover, capped by the most fuel its run time can burn (ADR-0022).
             let leftover = store.get_fuel().unwrap_or(0);
+            if let Some(ran) = trap_ran {
+                call_stack.forfeit(leftover.min(fuel_burnable_in(ran)));
+            }
             refund_fuel(pool, leftover);
             r
         }
@@ -7303,7 +7382,10 @@ fn run_tree(
     )
     .map_err(rewrite_not_deployed);
     let result = gate_guest_codes(result, &delegation_refusal);
-    let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
+    // The figure every debit and metric reads: what the pool measured plus what trapped frames left unmeasured.
+    let consumed = budget
+        .saturating_sub(pool.load(Ordering::Relaxed))
+        .saturating_add(call_stack.forfeited.load(Ordering::Acquire));
     (result, consumed)
 }
 
@@ -7321,6 +7403,8 @@ pub(crate) struct CallStack {
     inflight: Mutex<InflightBytes>,
     /// Who pays the tree's fuel, calls, egress and guest log (ADR-0161 D20); `None` is the root caller.
     account: Option<CostAccount>,
+    /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
+    forfeited: std::sync::atomic::AtomicU64,
 }
 
 /// Per tree, never touching the store. `through` is every byte the tree pinned that is not the committed
@@ -7358,7 +7442,13 @@ impl CallStack {
             pinned: std::sync::atomic::AtomicBool::new(false),
             inflight: Mutex::new(InflightBytes::default()),
             account: None,
+            forfeited: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// A trapped frame's stale leftover, which the quota is charged on top of what the pool measured.
+    fn forfeit(&self, fuel: u64) {
+        let _ = self.forfeited.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_add(fuel)));
     }
 
     fn billed_to(mut self, account: Option<CostAccount>) -> Self {
@@ -8564,6 +8654,9 @@ mod pre_cache_tests;
 
 #[cfg(test)]
 pub(crate) mod loaded_cache_tests;
+
+#[cfg(test)]
+mod trap_fuel_refund_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {

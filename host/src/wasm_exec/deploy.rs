@@ -901,8 +901,8 @@ impl WasmtimeExecutor {
             data: None,
             request: None,
         };
-        let (r, store) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
-        // Fuel actually burned (a trap that left none reports the whole budget).
+        let (r, store, _) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
+        // The trusted runner calls constantly, so a trap's stale gap is small and the flat deploy cost absorbs it.
         let consumed = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         (r, consumed)
     }

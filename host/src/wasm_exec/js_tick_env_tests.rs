@@ -51,7 +51,7 @@ fn run_runner_in_mode(wasi: WasiCtx, script: &str, mode: u8) -> Option<std::resu
     state.pool = Arc::new(AtomicU64::new(fuel));
     let payload = frame::frame(mode, script.as_bytes(), b"");
     let deadline = (30_000 / ctx.tick_ms).max(1);
-    let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
+    let (r, store, _) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
     let left = store.get_fuel().unwrap_or(0);
     assert!(left > fuel / 2, "the script must cost a small part of the fuel, so only the runner can trip: {left} left");
     Some(r)

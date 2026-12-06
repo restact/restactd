@@ -65,7 +65,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
   and **lend** the frame's unburned fuel to the shared pool at each compose call (`refund_fuel`) and
   reclaim what is left afterwards (`reserve_fuel`), bounding a call tree to ~one budget instead of
-  ~depth× (C3, ADR-0022)), the gated `object` data
+  ~depth× while its frames return (C3, ADR-0022; a trapped child's stale reading is refunded to the pool, so then the root wall, fan-out and depth bound the tree, and `run_tree` adds the capped forfeit of `CallStack::forfeit` to the quota charge), the gated `object` data
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
