@@ -94,8 +94,10 @@ together rather than as one ADR each.
     fuel per nanosecond above what any call-free loop reaches, and a test alarms when any call-free loop shape
     exceeds half of it. The elapsed time is the frame's own, on the monotonic clock, from just before its guest call to
     its return or trap, taken in the process that runs the frame (the worker, under isolation); it leaves
-    out the time inside the frame's compose calls, which the callees are charged for themselves, so a parent
-    that traps after catching trapped children does not pay their time again. What the frame really burned cannot exceed R times its
+    out the time other trees ran inside the frame (its compose calls and the lifecycle hooks its writes fire),
+    which each is charged for itself, so a parent that traps after catching trapped children, or a writer whose
+    write ran a spinning hook, does not pay their time again. The waits a frame's own host calls make (an LLM
+    call, egress, a lock) stay in its time: they are its own choice, and the forfeit is still bounded by its grant. What the frame really burned cannot exceed R times its
     elapsed time, so the part the pool did not measure is always covered, an instant trap (`unreachable`)
     forfeits almost nothing, and a wall stop is charged at most R times its wall. The guarantee is on CPU
     time: a frame that ran a call-free stretch before trapping is charged R fuel for each nanosecond it ran,

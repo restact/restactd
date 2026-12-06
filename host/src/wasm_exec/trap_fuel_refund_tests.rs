@@ -15,6 +15,10 @@
 //! takes the stale refund, so a parent receives a trapping child's error. A stop by a host function, or a verb's
 //! own error, comes after a call that saved the counter, so it is charged what it burned.
 //!
+//! The elapsed time the cap uses leaves out other trees that ran inside the frame, compose children and the
+//! lifecycle hooks a write fires, since each is billed for its own run; `a_hook_run_inside_a_frame_is_not_part_of_the_frames_forfeit`
+//! pins the hook side.
+//!
 //! The cap rests on a rate no loop can beat; `no_call_free_loop_burns_fuel_faster_than_half_the_ceiling` pins it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -506,5 +510,70 @@ fn a_lifecycle_hook_that_traps_after_a_loop_is_charged_to_its_registrant() {
         rig.exec.object_put(&format!("{root}/o1"), &who("alice"), attrs, None).unwrap_or_else(|e| panic!("{n} the write succeeds, the hook's trap is not its error: {e:?}"));
         let charged = rig.quotas.account_usage(&CostAccount::principal("alice")).0;
         assert!(charged >= MIN_BURNED, "{n} the hook burned at least {MIN_BURNED} fuel but its registrant was charged {charged}");
+    }
+}
+
+// ---- another tree inside a frame ------------------------------------------------------------------------
+
+/// A guest that writes `path` (property `x`, text `1`) through `object.set-at`, then traps with `unreachable`. It
+/// imports nothing else, so it deploys with the data grant alone.
+fn write_then_trap_guest(path: &str) -> Vec<u8> {
+    let len = path.len();
+    let src = format!(
+        r#"(component
+  (import "rest-act:plugin/object@0.1.0" (instance $obj
+    (type $e0 (record (field "code" string) (field "message" string)))
+    (export "invocation-error" (type $e (eq $e0)))
+    (type $pv0 (variant (case "text" string) (case "json" string)))
+    (export "property-value" (type $pv (eq $pv0)))
+    (export "set-at" (func (param "path" string) (param "name" string) (param "value" $pv) (result (result (error $e)))))))
+  (core module $mem
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096))
+  (core instance $mi (instantiate $mem))
+  (alias export $obj "set-at" (func $setat))
+  (core func $setat_l (canon lower (func $setat) (memory (core memory $mi "memory")) (realloc (core func $mi "realloc"))))
+  (core instance $o (export "set-at" (func $setat_l)))
+  (core module $m
+    (import "m" "memory" (memory 1))
+    (import "o" "set-at" (func $setat (param i32 i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 128) "{path}")
+    (data (i32.const 256) "x")
+    (data (i32.const 260) "1")
+    (func (export "invoke") (param i32 i32) (result i32)
+      (call $setat (i32.const 128) (i32.const {len}) (i32.const 256) (i32.const 1) (i32.const 0) (i32.const 260) (i32.const 1) (i32.const 96))
+      (unreachable)))
+  (core instance $i (instantiate $m (with "m" (instance $mi)) (with "o" (instance $o))))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $mi "memory")) (realloc (core func $mi "realloc")))))"#
+    );
+    wat::parse_str(&src).expect("fixture is valid WAT")
+}
+
+/// A write fires another principal's hook inside the writer's frame; the hook runs for a second, then the writer
+/// traps at once. The writer's forfeit is capped by its own run time, which leaves the hook's second out: the hook
+/// is its own tree, billed to its registrant. Counting it would forfeit the writer's whole grant to the quota.
+#[test]
+fn a_hook_run_inside_a_frame_is_not_part_of_the_frames_forfeit() {
+    const GRANT: u64 = 100_000_000_000;
+    for (be, stored) in combos() {
+        let n = format!("[{be:?}/{stored:?}]");
+        let rig = rig(be, stored);
+        let root = format!("tfw{}", NEXT.fetch_add(1, Ordering::SeqCst));
+        let object = format!("{root}/o1");
+        let mut o = opts(VerbKind::Action, false, false);
+        o.limits = Limits { fuel: GRANT, wall_clock_ms: 1_000, ..Limits::default() };
+        o.policy = crate::policy::Policy::default_for("bob");
+        rig.exec.deploy(&format!("{object}:onCreate"), &guest(false, "(loop $l (br $l))"), o).expect("deploys the hook");
+        let writer = format!("{root}/w:run");
+        deploy(&rig, &writer, &write_then_trap_guest(&object), Limits { fuel: GRANT, ..limits() }, None, true);
+        let (result, charged) = run(&rig, &writer);
+        assert!(matches!(&result, Err(InvokeError::Trap(_))) || be != Be::InProc, "{n} the writer traps after its write: {result:?}");
+        let hook_charged = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
+        assert!(hook_charged > GRANT / 2, "{n} the hook ran to its wall and its registrant was charged {hook_charged}: the write did not fire it");
+        assert!(charged < GRANT / 5, "{n} the writer ran for milliseconds but was charged {charged} of its {GRANT} grant");
     }
 }

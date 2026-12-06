@@ -1499,7 +1499,12 @@ pub(crate) fn fire_hook(
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None);
+    // The write that fired this hook runs inside a guest frame; the hook is its own tree, billed to its
+    // registrant, so the frame's own run time leaves it out.
+    let (result, consumed) = {
+        let _other = OtherTree::enter();
+        run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None)
+    };
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
     // worker's response, and the parent debits it, so the charge is the same on both backends.
@@ -5258,10 +5263,59 @@ fn compose_invoke_trampoline(
 
 /// One compose call, timed so the calling frame's own run time leaves it out.
 fn timed_child_call(state: &mut HostState, verb: String, input: Vec<u8>) -> std::result::Result<Vec<u8>, InvocationError> {
-    let started = std::time::Instant::now();
-    let out = state.compose_invoke_inner(verb, input);
-    state.wall.add_children(started.elapsed());
-    out
+    let _other = OtherTree::enter();
+    state.compose_invoke_inner(verb, input)
+}
+
+thread_local! {
+    /// Nanoseconds the guest call running on this thread has spent inside other trees (a compose child, a
+    /// lifecycle hook a write fired). A frame's host calls run on its own thread, so one counter per thread
+    /// suffices, and [`FrameClock`] and [`OtherTree`] swap it so nested frames never share a reading.
+    static OTHER_TREES_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks one guest call, so [`FrameClock::excluded`] reads only what the other trees run inside it took.
+struct FrameClock {
+    outer: u64,
+}
+
+impl FrameClock {
+    fn enter() -> Self {
+        FrameClock { outer: OTHER_TREES_NS.replace(0) }
+    }
+
+    fn excluded(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(OTHER_TREES_NS.get())
+    }
+}
+
+impl Drop for FrameClock {
+    fn drop(&mut self) {
+        OTHER_TREES_NS.set(self.outer);
+    }
+}
+
+/// Times a region that runs another tree on the calling frame's thread and adds it to that frame's excluded
+/// time on drop. Whatever a tree nested in the region counted is discarded, so a region inside another is never
+/// counted twice. The frame is charged for neither: the other tree is billed for its own run, and a frame that
+/// traps afterwards must not forfeit the time again. A wait the frame's own host calls make (an LLM call, egress,
+/// a lock) stays in its run time.
+struct OtherTree {
+    outer: u64,
+    started: std::time::Instant,
+}
+
+impl OtherTree {
+    fn enter() -> Self {
+        OtherTree { outer: OTHER_TREES_NS.replace(0), started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for OtherTree {
+    fn drop(&mut self) {
+        let ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        OTHER_TREES_NS.set(self.outer.saturating_add(ns));
+    }
 }
 
 /// This frame's own refusal for starting past its wall ends the frame as a trap; a child's `timeout` is an
@@ -5295,7 +5349,7 @@ fn settle_at_wall(r: std::result::Result<Vec<u8>, InvokeError>, wall: &WallGuard
 /// component, so the limit wiring and trap classification can't drift between
 /// them. The store is returned alongside the result so the caller can read back
 /// consumed fuel and any buffered object-data writes (only `invoke_core` does). The last element is how long
-/// the guest call ran its own code, on the monotonic clock and without the time inside its compose calls, when it
+/// the guest call ran its own code, on the monotonic clock and without the time other trees ran inside it (compose calls, lifecycle hooks), when it
 /// ended in a `wasmtime::Trap` (whose store fuel reading may be stale) and `None` otherwise.
 fn instantiate_and_call(
     engine: &wasmtime::Engine,
@@ -5321,6 +5375,7 @@ fn instantiate_and_call(
     // so after any `wasmtime::Trap` the reading is stale and every other error comes from a host call, which saved
     // it. An epoch callback or a limiter that returned Err would raise a non-Trap error mid-loop and break that.
     let mut trapped = false;
+    let clock = FrameClock::enter();
     let started = std::time::Instant::now();
     let r = (|| {
         let plugin = pre.instantiate(&mut store).map_err(|e| {
@@ -5336,8 +5391,7 @@ fn instantiate_and_call(
             }
         }
     })();
-    let ran = started.elapsed().saturating_sub(store.data().wall.in_children());
-    let r = settle_at_wall(r, &store.data().wall);
+    let ran = started.elapsed().saturating_sub(clock.excluded());    let r = settle_at_wall(r, &store.data().wall);
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
@@ -5364,22 +5418,9 @@ struct WallGuard {
     /// even if the guest caught the refusal and returned its own error. The compose trampoline reads it
     /// to tell this frame's own refusal, which traps, from a child's `timeout`, which is a value.
     refused: std::sync::atomic::AtomicBool,
-    /// Nanoseconds this frame spent inside its compose calls, which its own run time excludes: the children
-    /// are charged for theirs, and a parent that traps after catching them must not pay it again.
-    in_children_ns: std::sync::atomic::AtomicU64,
 }
 
 impl WallGuard {
-    /// Counts a compose call that took `took` toward the time this frame was not running its own code.
-    fn add_children(&self, took: std::time::Duration) {
-        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
-        let _ = self.in_children_ns.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_add(ns)));
-    }
-
-    fn in_children(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.in_children_ns.load(Ordering::Acquire))
-    }
-
     fn arm(&mut self, ticks: u64, tick_ms: u64) {
         let tick = std::time::Duration::from_millis(tick_ms.max(1));
         let wall = tick.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX));
