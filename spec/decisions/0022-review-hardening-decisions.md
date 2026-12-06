@@ -81,6 +81,15 @@ together rather than as one ADR each.
     rejected rather than silently accepted, in both the HS256 path (`auth.rs`) and the OIDC path
     (`oidc.rs`).
 
+12. **A trap charges the whole grant.** Compiled code saves the fuel counter to the store only at host
+    calls, returns and out-of-fuel, so after any other Wasmtime trap (a guard-page fault, a division by
+    zero, the epoch stop that enforces the wall) the store still reads about the whole grant. A frame whose
+    guest call ends in such a trap is therefore debited its whole grant on the tenant quota, however the
+    reading came out. The shared invocation pool still takes the measured refund, so a caller receives a
+    child's trap as an error and keeps the rest of the shared budget. The per-call fuel, epoch and wall
+    bounds still cap the tree. A verb that returns, even with an error of its own, or that a host call
+    ended, was measured at a call that saved the counter, and is charged what it burned.
+
 ## Operational consequences
 
 - Host knobs this ADR introduced (`RESTACT_WORKER_TIMEOUT_MS`, `RESTACT_BIND`,

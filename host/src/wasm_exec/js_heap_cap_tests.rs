@@ -67,7 +67,7 @@ fn run_frames_flagged(max_memory: usize, payloads: Vec<Vec<u8>>) -> Option<Vec<(
         state.wasi = clocks::verb_wasi_ctx(&crate::wasi_limits::WasiLimits::default());
         state.pool = Arc::new(AtomicU64::new(fuel));
         state.max_memory = max_memory;
-        let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
+        let (r, store, _) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
         let left = store.get_fuel().unwrap_or(0);
         assert!(left > fuel / 2, "the script must cost a small part of the fuel, so only the runner can trip: {left} left");
         out.push((r, store.data().oom));

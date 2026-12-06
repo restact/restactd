@@ -901,7 +901,7 @@ impl WasmtimeExecutor {
             data: None,
             request: None,
         };
-        let (r, store) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
+        let (r, store, _) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
         // Fuel actually burned (a trap that left none reports the whole budget).
         let consumed = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         (r, consumed)

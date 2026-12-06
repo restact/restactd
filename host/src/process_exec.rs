@@ -1739,11 +1739,12 @@ impl ProcessExecutor {
 }
 
 /// What a worker run is charged: what it measured, or the root verb's whole fuel limit when the parent
-/// had to kill it or refused its reply, since neither reports usage.
+/// had to kill it or refused its reply, since neither reports usage. The measure can pass the limit when
+/// trapped frames of a tree forfeited their grants, and is then charged whole.
 fn charged_fuel(result: &Result<Vec<u8>, InvokeError>, measured: u64, limit: Option<u64>) -> u64 {
     match (result, limit) {
-        (Err(InvokeError::Timeout), Some(l)) => l,
-        (Err(InvokeError::Remote { over_limit: true, .. }), Some(l)) => l,
+        (Err(InvokeError::Timeout), Some(l)) => l.max(measured),
+        (Err(InvokeError::Remote { over_limit: true, .. }), Some(l)) => l.max(measured),
         _ => measured,
     }
 }
