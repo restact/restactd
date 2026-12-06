@@ -80,6 +80,8 @@ fn builtin_results_match_the_recorded_goldens() {
         Err(e) => panic!("RESTACT_REQUIRE_JS=1 but js_runner.wasm unavailable: {e}"),
     };
     let mut cfg = Config::new();
+    // nextest runs each test in its own process, so a parallel compile per process oversubscribes the CPUs (#1967).
+    cfg.parallel_compilation(false);
     cfg.consume_fuel(true);
     let engine = Engine::new(&cfg).unwrap();
     let component = Component::new(&engine, &wasm).unwrap();
