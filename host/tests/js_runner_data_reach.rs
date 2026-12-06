@@ -44,6 +44,8 @@ enum Answer {
 
 fn call(wasm: &[u8], script: &str, input: &str) -> Answer {
     let mut cfg = Config::new();
+    // nextest runs each test in its own process, so a parallel compile per process oversubscribes the CPUs (#1967).
+    cfg.parallel_compilation(false);
     cfg.consume_fuel(true);
     let engine = Engine::new(&cfg).unwrap();
     let component = Component::new(&engine, wasm).unwrap();

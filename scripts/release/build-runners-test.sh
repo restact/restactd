@@ -205,6 +205,16 @@ if [ -n "$df_canon" ] && [ "$df_canon" = "$canon_set" ]; then ok "runners-inner.
 else bad "runners-inner.sh must remap /usr/local/cargo to the script's value ('$canon_set'); found '$df_canon'"; fi
 
 chk "release/build.Dockerfile exists" test -f "$DF"
+fx_stage="$(awk '/^FROM runners AS fixtures[[:space:]]*$/{p=1;next} /^FROM /{p=0} p' "$DF")"
+for need in 'COPY sdk/rust ./sdk/rust' 'COPY examples/obj-probe-wscope-sdk ./examples/obj-probe-wscope-sdk' 'COPY examples/obj-probe-sdk ./examples/obj-probe-sdk' 'COPY examples/bytes-sdk ./examples/bytes-sdk'; do
+  chk "the fixtures stage has '$need' (the SDK examples depend on sdk/rust by path)" sh -c 'printf "%s\n" "$1" | grep -qxF "$2"' _ "$fx_stage" "$need"
+done
+for pair in obj-probe-wscope-sdk:obj_probe_wscope_sdk.wasm obj-probe-sdk:obj_probe_sdk.wasm bytes-sdk:bytes_sdk.wasm; do
+  ex="${pair%%:*}"; out="${pair##*:}"
+  # Code lines only: a comment naming the file must not satisfy either check.
+  chk "fixtures-inner.sh builds examples/$ex" grep -qE "^[^#]*cd examples/$ex && cargo build" "$R/scripts/release/fixtures-inner.sh"
+  chk "fixtures-inner.sh copies examples/$ex's $out" grep -qE "^[^#]*examples/$ex/target/wasm32-wasip2/release/$out" "$R/scripts/release/fixtures-inner.sh"
+done
 chk "build.Dockerfile has a runners stage" grep -qiE '^FROM .* AS runners[[:space:]]*$' "$DF"
 chk "runners-inner.sh exists and is executable" test -x "$RI"
 chk "runners-inner.sh is shellcheck-clean" sh -c "! command -v shellcheck >/dev/null || shellcheck '$RI'"

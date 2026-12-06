@@ -173,23 +173,10 @@ fn validate_function_llm_purity(
     Ok(())
 }
 
-/// D4 (ADR-0095), applied to a SOURCE-LANGUAGE verb as an EFFECTIVE-GRANT gate
-/// rather than a deploy-time refusal (`deploy_source`'s own scope note
-/// explains why: the shared runner's imports are the world SUPERSET, not this
-/// verb's own, so a refusal here would — the rebuilt runner DOES import `llm`
-/// today — refuse EVERY function-kind script verb outright). A
-/// `function` is NEVER granted `llm`, full stop, regardless of what the
-/// runner declares or what `grant_llm` says. As of fix round 1 (I-1),
-/// `llm::Host::complete`'s runtime `forbidden-side-effect` check
-/// (`llm_refusal`'s purity arm) is ordered AHEAD of the grant check and so is
-/// the actual D4.1 producer for a source `function`/`view` regardless of
-/// what this function computes — this conjunct is kept anyway (belt-and-
-/// braces, matching the wasm-component side, and matching D4's own "never
-/// granted, full stop" framing) so a `function` is never granted the
-/// capability even in principle, not merely refused at the last moment it
-/// would be spent.
-fn source_granted_llm(kind: VerbKind, runner_imports: &[String], grant_llm: bool) -> bool {
-    declares_llm(runner_imports) && grant_llm && kind != VerbKind::Function
+/// The effective `llm` grant: declared by the deployment, imported by the code (or shared runner), and never
+/// for a `function` (ADR-0095 D4). Applied at deploy and again when a stored record is indexed.
+pub(crate) fn effective_llm_grant(kind: VerbKind, imports: &[String], grant_llm: bool) -> bool {
+    declares_llm(imports) && grant_llm && kind != VerbKind::Function
 }
 
 /// Validate any `*:<verbName>` compose patterns in the declared call list
@@ -710,18 +697,14 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        // A grant can only WITHHOLD a declared capability, never add one.
+        // The record keeps what the deployment declared (`grant_*`); a grant can only WITHHOLD a
+        // capability the component imports, so the effective one is that AND the imports, and a later
+        // code replacement that changes the imports re-derives it from the declaration. The D4 check
+        // above (ADR-0095) already refuses a `function` that imports llm.
         let granted_compose = declares_compose(&imports) && grant_compose;
         let granted_data = declares_data(&imports) && grant_data;
-        // Event publish (ADR-0039): granted iff declared AND not denied at deploy
-        // (`?event=deny`), symmetric with compose/object.
         let granted_event = declares_event(&imports) && grant_event;
-        // `llm` typed connector (ADR-0095): granted iff declared AND not denied
-        // at deploy (`?llm=deny`), symmetric with compose/object/event. The D4
-        // check just above already refuses a `function` that declares it, so a
-        // `Function` kind can never reach this with `declares_llm(&imports)`
-        // true.
-        let granted_llm = declares_llm(&imports) && grant_llm;
+        let granted_llm = effective_llm_grant(kind, &imports, grant_llm);
         crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
             .map_err(DeployError::InvalidInput)?;
 
@@ -772,10 +755,10 @@ impl WasmtimeExecutor {
             read: render_subjects(&policy.read),
             execute: render_subjects(&policy.execute),
             write: render_subjects(&policy.write),
-            granted_compose,
-            granted_data,
-            granted_event,
-            granted_llm,
+            granted_compose: grant_compose,
+            granted_data: grant_data,
+            granted_event: grant_event,
+            granted_llm: grant_llm,
             http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
@@ -840,6 +823,7 @@ impl WasmtimeExecutor {
                 granted_data,
                 granted_event,
                 granted_llm,
+                declared: DeclaredGrants { compose: grant_compose, data: grant_data, event: grant_event, llm: grant_llm },
                 source_media_type: source_media_type.to_string(),
                 source_sha256: None,
                 produces,
@@ -1058,9 +1042,9 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        // Grants are computed against the RUNNER's imports (its world is the
-        // superset); a grant only ever withholds a declared capability, and the
-        // host still enforces allowed_calls + ACLs per verb at runtime.
+        // The record keeps the declared grants; the effective ones are computed against the
+        // RUNNER's imports (its world is the superset). A grant only ever withholds a declared
+        // capability, and the host still enforces allowed_calls + ACLs per verb at runtime.
         let granted_compose = declares_compose(&runtime.imports) && grant_compose;
         let granted_data = declares_data(&runtime.imports) && grant_data;
         // Event publish (ADR-0039): granted iff the shared runner declares the
@@ -1068,15 +1052,11 @@ impl WasmtimeExecutor {
         // verbs are not yet granted publish (host lifecycle auto-publish covers
         // the demo); a rebuilt runner that imports `event` enables it.
         let granted_event = declares_event(&runtime.imports) && grant_event;
-        // `llm` typed connector (ADR-0095): D4's purity rule, enforced here as
-        // an EFFECTIVE-GRANT gate rather than a deploy-time refusal (see the
-        // scope note above) — extracted to `source_granted_llm` (pure) so the
-        // "a function is NEVER granted llm" conjunct is unit-tested directly,
-        // without needing a runner component that actually instantiates. The
-        // connector check is NOT here: it applies where a grant is declared (the
-        // upload handler, bootstrap seeding), so a policy or code re-save carries
-        // the stored grant through.
-        let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
+        // `llm` (ADR-0095): D4's purity rule is an effective-grant gate here, not a deploy-time
+        // refusal (see `effective_llm_grant`). The connector check is NOT here: it applies where a
+        // grant is declared (the upload handler, bootstrap seeding), so a policy or code re-save
+        // carries the stored declaration through.
+        let granted_llm = effective_llm_grant(kind, &runtime.imports, grant_llm);
         crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
             .map_err(DeployError::InvalidInput)?;
 
@@ -1131,10 +1111,10 @@ impl WasmtimeExecutor {
             read: render_subjects(&policy.read),
             execute: render_subjects(&policy.execute),
             write: render_subjects(&policy.write),
-            granted_compose,
-            granted_data,
-            granted_event,
-            granted_llm,
+            granted_compose: grant_compose,
+            granted_data: grant_data,
+            granted_event: grant_event,
+            granted_llm: grant_llm,
             http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
@@ -1186,6 +1166,7 @@ impl WasmtimeExecutor {
                 granted_data,
                 granted_event,
                 granted_llm,
+                declared: DeclaredGrants { compose: grant_compose, data: grant_data, event: grant_event, llm: grant_llm },
                 source_media_type: source_media_type.clone(),
                 produces,
                 description,
@@ -1472,7 +1453,7 @@ mod tests {
 
         // Re-derived: a SECOND executor over the SAME store simulates a process
         // restart (`WasmtimeExecutor::new` calls `load_from_store`, which
-        // re-derives `granted_llm = rec.granted_llm && declares_llm(&imports)`
+        // re-derives `granted_llm` from the stored declaration and the imports
         // exactly where `granted_event`/`granted_compose`/`granted_data` do —
         // `host/src/wasm_exec/lifecycle.rs`'s `index_record`).
         let exec2 = WasmtimeExecutor::new(store).expect("build executor 2");
@@ -1798,28 +1779,28 @@ mod tests {
 
     /// A coordinator ruling's gate item: a `function`-kind script
     /// verb is NEVER granted `llm`, even once a rebuilt runner declares the
-    /// import — exercised directly against the pure `source_granted_llm` gate
+    /// import — exercised directly against the pure `effective_llm_grant` gate
     /// (no wasm instantiation needed, so this holds regardless of whether
     /// a rebuilt runner declares it).
     #[test]
     fn deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it() {
         let imports_with_llm = vec!["rest-act:plugin/llm@0.1.0".to_string()];
         assert!(
-            source_granted_llm(VerbKind::Action, &imports_with_llm, true),
+            effective_llm_grant(VerbKind::Action, &imports_with_llm, true),
             "an action-kind script verb, granted, with a runner that declares llm, must be \
              granted"
         );
         assert!(
-            !source_granted_llm(VerbKind::Function, &imports_with_llm, true),
+            !effective_llm_grant(VerbKind::Function, &imports_with_llm, true),
             "a function-kind script verb must NEVER be granted llm, even with grant_llm=true \
              and a runner that declares it"
         );
         assert!(
-            !source_granted_llm(VerbKind::Action, &imports_with_llm, false),
+            !effective_llm_grant(VerbKind::Action, &imports_with_llm, false),
             "grant_llm=false must still withhold regardless of kind"
         );
         assert!(
-            !source_granted_llm(VerbKind::Function, &[], true),
+            !effective_llm_grant(VerbKind::Function, &[], true),
             "no llm import at all must never grant, regardless of kind"
         );
     }

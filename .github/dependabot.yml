@@ -127,6 +127,7 @@ updates:
       - "/examples/http-probe-gated"
       - "/examples/netizen"
       - "/examples/obj-probe-sdk"
+      - "/examples/obj-probe-wscope-sdk"
       - "/examples/summarize"
       - "/examples/summarize-sdk"
       - "/examples/word-count"

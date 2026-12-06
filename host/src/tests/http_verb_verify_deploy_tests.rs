@@ -245,8 +245,8 @@ async fn a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor() {
         assert!(v.to_string().contains(&reference), "[{}] the reference path is kept: {v}", be.name);
         let req = requires_of(&st, &r);
         assert!(req.iter().any(|t| t == "verb-http-handler") && req.iter().any(|t| t == "webhook-verification"), "[{}] stamped: {req:?}", be.name);
-        // A verify-gated verb holds no llm unless the deployment grants it.
-        assert!(!record_json(&st, &r).expect("record")["granted_llm"].as_bool().unwrap_or(false), "[{}]", be.name);
+        // A verify-gated verb holds no llm unless its code imports it and the deployment grants it.
+        assert!(!st.exec.verb_info(&r).expect("deployed").granted_llm, "[{}]", be.name);
     }
 }
 
@@ -780,6 +780,26 @@ async fn llm_and_verify_refuse_each_other_whatever_the_order() {
         assert_invalid(&grant, &format!("[{}] llm=allow on a verify-gated verb", be.name));
         assert!(grant.detail().contains(LLM_DETAIL), "[{}] {}", be.name, grant.text);
         assert_eq!(record_json(&st, &r3).expect("record"), before, "[{}] unchanged on refusal", be.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_refused() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("llmput");
+        gated_ok(&st, "alice", &r, "").await;
+        assert!(!st.exec.verb_info(&r).expect("deployed").granted_llm, "[{}] control: no llm import, no effective llm", be.name);
+        let before = record_json(&st, &r).expect("record");
+
+        let put = send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", llm_code()).await;
+        assert_invalid(&put, &format!("[{}] code that adds llm to a verify-gated verb", be.name));
+        assert!(put.detail().contains(LLM_DETAIL), "[{}] the detail: {}", be.name, put.text);
+        assert_eq!(record_json(&st, &r).expect("record"), before, "[{}] unchanged on refusal", be.name);
+        assert!(!st.exec.verb_info(&r).expect("deployed").granted_llm, "[{}] still no llm", be.name);
+
+        let ok = send(&st, "PUT", &format!("/v1/{r}/code"), Some(&token("alice")), "application/wasm", code_b()).await;
+        assert!(ok.status.is_success(), "[{}] a replacement without the import is fine: {} {}", be.name, ok.status, ok.text);
     }
 }
 

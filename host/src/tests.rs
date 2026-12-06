@@ -319,6 +319,10 @@ pub(crate) mod http_verb_off_switch_tests;
 #[cfg(test)]
 pub(crate) mod call_edge_kind_tests;
 
+// Declared grants survive a code-only replacement, a policy write and a rollback.
+#[cfg(test)]
+pub(crate) mod declared_grants_1947_tests;
+
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
 pub(crate) mod http_verb_js_tests;

@@ -40,6 +40,7 @@ fn declare(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, read:
 
 fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, inherit: bool, read: Subject, write: Subject) {
     let dv = DeployedVerb {
+        declared: Default::default(),
         owner_authored: false,
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,

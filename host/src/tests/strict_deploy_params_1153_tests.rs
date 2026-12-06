@@ -354,7 +354,7 @@ async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
         for (param, field) in [("object", "granted_data"), ("compose", "granted_compose"), ("event", "granted_event"), ("llm", "granted_llm")] {
             for (ok, want) in [("allow", true), ("deny", false)] {
                 let route = format!("{}:strictok", uniq("s1351"));
-                // A grant is recorded only for a capability the component declares.
+                // The component declares the capability, so the declared grant is also the effective one.
                 let component = crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "rest-act:plugin/{param}@0.1.0" (instance))"#));
                 // `llm` is deployable only on a host configured for mediated egress.
                 let llm_host = (param == "llm").then(|| egress_state(be.store.clone()));

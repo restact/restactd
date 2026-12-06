@@ -14,8 +14,9 @@
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
 //! deploying fixtures (assume they exist), and fixture component paths
-//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_COUNTER`; unset, each falls back to
-//! `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`, `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `counter.js`).
+//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_OBJPROBE` / `RESTACT_FIX_OBJPROBE_EVENT` /
+//! `RESTACT_FIX_BYTES` / `RESTACT_FIX_COUNTER`; unset, each falls back to `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`,
+//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -437,6 +438,9 @@ fn fix_path(var: &str) -> Option<std::path::PathBuf> {
         "RESTACT_FIX_NET" => "netizen.wasm",
         "RESTACT_FIX_COUNTER" => "counter.js",
         "RESTACT_FIX_HTTP" => "http_probe.wasm",
+        "RESTACT_FIX_OBJPROBE" => "obj_probe_wscope_sdk.wasm",
+        "RESTACT_FIX_OBJPROBE_EVENT" => "obj_probe_sdk.wasm",
+        "RESTACT_FIX_BYTES" => "bytes_sdk.wasm",
         _ => return None,
     };
     let exe = std::env::current_exe().ok()?;
@@ -4898,9 +4902,15 @@ fn webhook_headers(scheme: &str, key: &[u8], ts: u64, msg_id: &str, body: &[u8])
     }
 }
 
+/// `&runs_as=owner` where `runs-as-owner` is advertised, else nothing: a server without the token refuses the
+/// parameter, and these deliveries use no owner authority (HTTP Verbs §Cost of a delivery).
+fn webhook_runs_as(owner_run: bool) -> &'static str {
+    if owner_run { "&runs_as=owner" } else { "" }
+}
+
 /// A verify-gated action accepts POST only: any other method is `405` with `Allow` before verification, so the
 /// refusal needs no signature and carries no `signature-invalid` code.
-fn webhook_method_check(c: &Client) -> Result<(), String> {
+fn webhook_method_check(c: &Client, owner_run: bool) -> Result<(), String> {
     let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
         return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
     };
@@ -4919,7 +4929,7 @@ fn webhook_method_check(c: &Client) -> Result<(), String> {
     if !(200..300).contains(&put.status) {
         return Err(format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", put.status, truncate(&put.body)));
     }
-    httpv_deploy(c, route, "action", &format!("&exec=public&runs_as=owner&verify=github&verify_secret={mount}/confwhmethod"))?;
+    httpv_deploy(c, route, "action", &format!("&exec=public{}&verify=github&verify_secret={mount}/confwhmethod", webhook_runs_as(owner_run)))?;
     let anon = c.anonymous();
     for method in ["GET", "PUT", "DELETE"] {
         let r = anon.send(method, &format!("/v1/{route}"), &[], None)?;
@@ -4937,7 +4947,7 @@ fn webhook_method_check(c: &Client) -> Result<(), String> {
 /// One scheme: a correctly signed delivery runs the verb and its redelivery is the replay; a bad signature, a
 /// missing field and (where the scheme has a timestamp) a stale timestamp are `403` `signature-invalid` with
 /// the draft's reason.
-fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>) -> Result<(), String> {
+fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, owner_run: bool) -> Result<(), String> {
     let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
         return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
     };
@@ -4963,7 +4973,7 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>) 
     if !(200..300).contains(&put.status) {
         return Err(format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", put.status, truncate(&put.body)));
     }
-    httpv_deploy(c, &route, "action", &format!("&exec=public&runs_as=owner&verify={scheme}&verify_secret={mount}/{name}"))?;
+    httpv_deploy(c, &route, "action", &format!("&exec=public{}&verify={scheme}&verify_secret={mount}/{name}", webhook_runs_as(owner_run)))?;
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let ops = serde_json::json!([{"op": "body", "value": format!("ran:{nonce}")}]).to_string();
@@ -5797,11 +5807,12 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     {
         let wtok = Level::Optional(WEBHOOK_TOKEN);
         let listed = webhook_schemes(&disc.body);
-        r.run("OPT/WEBHOOK-GITHUB", wtok, |c| webhook_scheme_check(c, "github", &listed));
-        r.run("OPT/WEBHOOK-STRIPE", wtok, |c| webhook_scheme_check(c, "stripe", &listed));
-        r.run("OPT/WEBHOOK-SLACK", wtok, |c| webhook_scheme_check(c, "slack", &listed));
-        r.run("OPT/WEBHOOK-STANDARD", wtok, |c| webhook_scheme_check(c, "standard-webhooks", &listed));
-        r.run("OPT/WEBHOOK-METHOD", wtok, webhook_method_check);
+        let owner_run = r.features.contains("runs-as-owner");
+        r.run("OPT/WEBHOOK-GITHUB", wtok, |c| webhook_scheme_check(c, "github", &listed, owner_run));
+        r.run("OPT/WEBHOOK-STRIPE", wtok, |c| webhook_scheme_check(c, "stripe", &listed, owner_run));
+        r.run("OPT/WEBHOOK-SLACK", wtok, |c| webhook_scheme_check(c, "slack", &listed, owner_run));
+        r.run("OPT/WEBHOOK-STANDARD", wtok, |c| webhook_scheme_check(c, "standard-webhooks", &listed, owner_run));
+        r.run("OPT/WEBHOOK-METHOD", wtok, |c| webhook_method_check(c, owner_run));
     }
 
     // Discovery: an HTTP verb's descriptor carries `httpVerb`, and names the world and interfaces it imports.

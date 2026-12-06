@@ -117,6 +117,8 @@ pub fn shared() -> Option<&'static Shared> {
             "the host's guest stack ceiling moved: update HOST_GUEST_STACK_BYTES"
         );
         let mut cfg = Config::new();
+        // nextest runs each test in its own process, so a parallel compile per process oversubscribes the CPUs (#1967).
+        cfg.parallel_compilation(false);
         cfg.consume_fuel(true);
         cfg.max_wasm_stack(HOST_GUEST_STACK_BYTES);
         let engine = Engine::new(&cfg).unwrap();

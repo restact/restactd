@@ -25,7 +25,8 @@ WALL=wall_ms=30000
 command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init write-scope; LOG="$RUN_DIR/host.log"
 HDR="$RUN_DIR/resp.hdr"; BODYF="$RUN_DIR/resp.body"; CONF_OUT="$RUN_DIR/conformance.out"
-PROBE=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
+PROBE=examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm
+PROBE_EVENT=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm   # the publish cell's probe (imports event)
 BYTES=examples/bytes-sdk/target/wasm32-wasip2/release/bytes_sdk.wasm
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 SECRET="write-scope-test-secret-$$-padding-to-32-bytes"
@@ -101,7 +102,7 @@ act() { local ah="$1" route="$2" input="$3"; shift 3
 
 fixtures_ok() {
   local f miss=
-  for f in "$PROBE" "$BYTES"; do [ -f "$f" ] || miss="$miss $f"; done
+  for f in "$PROBE" "$PROBE_EVENT" "$BYTES"; do [ -f "$f" ] || miss="$miss $f"; done
   [ -z "$miss" ] || { bad "fixtures are not built:$miss (scripts/build-examples.sh)"; return 1; }
 }
 
@@ -224,7 +225,7 @@ conformance_group() {
   local p="$1" rc n
   [ -x ./target/debug/restact-conformance ] || { bad "[$p] ./target/debug/restact-conformance is not built"; return; }
   RESTACT_BASE_URL="http://$B" RESTACT_CONFORMANCE_TOKEN="$A" RESTACT_TOKEN_ALICE="$A" RESTACT_TOKEN_BOB="$BT" \
-    RESTACT_FIX_OBJPROBE="$PROBE" RESTACT_FIX_BYTES="$BYTES" \
+    RESTACT_FIX_OBJPROBE="$PROBE" RESTACT_FIX_OBJPROBE_EVENT="$PROBE_EVENT" RESTACT_FIX_BYTES="$BYTES" \
     RESTACT_CONFORMANCE_ONLY=OPT/WSCOPE RESTACT_CONFORMANCE_NO_SETUP=1 \
     ./target/debug/restact-conformance >"$CONF_OUT" 2>&1; rc=$?
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$CONF_OUT"; rm -f "$CONF_OUT.bak"

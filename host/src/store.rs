@@ -107,30 +107,27 @@ pub struct DeploymentRecord {
     pub execute: Vec<String>,
     #[serde(default = "default_write_acl", deserialize_with = "de_string_or_vec")]
     pub write: Vec<String>,
-    // Capability grant (E-3): whether the host grants compose (⊆ declared).
+    // The DECLARED capability grants (`?compose=`/`?object=`/`?event=`/`?llm=`, allow unless `deny`),
+    // not the effective ones: the effective grant is the declaration AND the code's imports, computed
+    // where the verb is indexed. A code-only replacement keeps these, so one that drops an import and a
+    // later one that restores it end granted.
+    // Whether the host grants compose.
     #[serde(default = "grant_true")]
     pub granted_compose: bool,
-    // Capability grant: whether the host grants object-data access (⊆ declared;
-    // ADR-0023). Default true so pre-existing manifests that later gain an
-    // `object` import are granted; a verb that never imports `object` is
-    // unaffected (granted_data is AND-ed with declares_data at index time).
+    // Whether the host grants object-data access (ADR-0023). Default true so a record whose code later
+    // gains an `object` import is granted; a verb that never imports `object` is unaffected
+    // (AND-ed with declares_data at index time).
     #[serde(default = "grant_true")]
     pub granted_data: bool,
-    // Capability grant: whether the host grants event publish (⊆ declared;
-    // ADR-0030). Default true; AND-ed with declares_event at index time, so a
-    // verb that never imports `event` is unaffected.
+    // Whether the host grants event publish (ADR-0030). Default true; AND-ed with declares_event at
+    // index time.
     #[serde(default = "grant_true")]
     pub granted_event: bool,
-    // Capability grant: whether the host grants the `llm` typed-connector
-    // capability (⊆ declared; ADR-0095). Default FALSE — NOT `grant_true`
-    // like `granted_compose`/`granted_data`/`granted_event` above. `llm` is
-    // credentialed and spend-bearing (D6); a capability that can spend money
-    // is never granted by default, and the AND with `declares_llm` at reload
-    // time is not by itself enough protection — the earlier review's I-2
-    // finding: with `grant_true`, the moment a rebuilt runner
-    // declares `llm`, every PRE-EXISTING source-language manifest on disk —
-    // including a `function`-kind one — reloads granted, because
-    // `declares_llm` reads the RUNNER's imports, not the verb's own. See
+    // Whether the host grants the `llm` typed-connector capability (ADR-0095). Default FALSE, unlike
+    // the three above: `llm` is credentialed and spend-bearing (D6), and the AND with `declares_llm`
+    // alone is not enough, since for a script verb `declares_llm` reads the RUNNER's imports, so
+    // with a true default a rebuilt runner would grant every stored script manifest, a
+    // `function`-kind one included (it is never effective for a function either). See
     // `legacy_record_with_no_granted_llm_field_reloads_as_not_granted`
     // (`wasm_exec/deploy.rs`).
     #[serde(default)]

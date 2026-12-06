@@ -478,6 +478,64 @@ fn t7_fixtures_next_to_the_binary_are_found_when_the_env_is_unset() {
     );
 }
 
+/// The write-scope cells find their three probes beside the binary with no variable set, so a release tarball runs them.
+/// Each variable is looked up under its own installed file name; none may report "fixture path env ... is not set".
+#[test]
+fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset() {
+    let root = tempfile::tempdir().unwrap();
+    let d = root.path().join("share/restact-conformance/fixtures");
+    std::fs::create_dir_all(&d).unwrap();
+    // Distinct contents, so the deploy a cell sends shows which installed file its variable resolved to.
+    for f in ["obj_probe_wscope_sdk.wasm", "obj_probe_sdk.wasm", "bytes_sdk.wasm"] {
+        std::fs::write(d.join(f), format!("\0asm-{f}")).unwrap();
+    }
+    type Deploys = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    let deploys: Deploys = Arc::new(Mutex::new(Vec::new()));
+    let seen = deploys.clone();
+    let mut doc = discovery_doc(json!([]));
+    // The publish cell is gated on eventing as well, so a host that advertises only write scope never reaches its deploy.
+    doc["service"]["features"] = json!(["invocation-write-scope", "event-subscriptions"]);
+    let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+        ("POST", "/v1/modules") => {
+            seen.lock().unwrap().push((req.query("verb").unwrap_or_default(), req.body.clone()));
+            Reply::json(201, json!({}))
+        }
+        _ => Reply::json(404, json!({"title": "not found"})),
+    });
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("restact-conformance");
+    std::fs::copy(env!("CARGO_BIN_EXE_restact-conformance"), &exe).unwrap();
+    let mut cmd = std::process::Command::new(&exe);
+    for k in ["RESTACT_FIX_OBJPROBE", "RESTACT_FIX_OBJPROBE_EVENT", "RESTACT_FIX_BYTES", "RESTACT_FIX_HTTP", "RESTACT_FIX_DEMO", "RESTACT_FIX_WC", "RESTACT_FIX_NET", "RESTACT_FIX_COUNTER", "RESTACT_CONFORMANCE_NO_SETUP"] {
+        cmd.env_remove(k);
+    }
+    cmd.env("RESTACT_BASE_URL", &srv.base)
+        .env("RESTACT_TOKEN_ALICE", "a")
+        .env("RESTACT_TOKEN_BOB", "b")
+        .env("RESTACT_CONFORMANCE_ONLY", "OPT/WSCOPE")
+        .current_dir(root.path());
+    // A parallel test's fork can briefly hold the just-copied file open for writing (ETXTBSY): retry.
+    let mut out = cmd.output();
+    for _ in 0..50 {
+        if !matches!(&out, Err(e) if e.raw_os_error() == Some(26)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        out = cmd.output();
+    }
+    let rep = stub::report_from(out.unwrap());
+    assert!(rep.verdicts.keys().any(|id| id.starts_with("OPT/WSCOPE-")), "the intercept did not fire: no write-scope cell ran\n{}", rep.dump());
+    let body_of = |verb: &str| deploys.lock().unwrap().iter().find(|(v, _)| v == verb).map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+    assert_eq!(body_of("wsrow:act").as_deref(), Some("\0asm-obj_probe_wscope_sdk.wasm"), "the rows cell must deploy the base probe\n{}", rep.dump());
+    assert_eq!(body_of("wspub:act").as_deref(), Some("\0asm-obj_probe_sdk.wasm"), "the publish cell must deploy the event probe\n{}", rep.dump());
+    for var in ["RESTACT_FIX_OBJPROBE_EVENT", "RESTACT_FIX_OBJPROBE", "RESTACT_FIX_BYTES"] {
+        let needle = format!("fixture path env {var} is not set");
+        assert!(!rep.stderr.contains(&needle) && !rep.stdout.contains(&needle), "{var} was not found beside the binary\n{}", rep.dump());
+    }
+}
+
 #[test]
 fn t7_an_explicit_variable_wins_over_the_installed_fixture() {
     let root = tempfile::tempdir().unwrap();
@@ -1162,4 +1220,286 @@ fn ident_pairwise_py_runs_without_the_hop_when_composition_is_not_advertised() {
 #[test]
 fn ident_pairwise_py_runs_the_hop_when_composition_is_advertised() {
     leg_gate_with_composition(&PAIRWISE_PY);
+}
+
+// ---- webhook receivers deploy runs_as only with runs-as-owner (restactd#1937) -------------------
+
+/// Advertises HTTP verbs and webhook verification, with or without `runs-as-owner`. Without it, a
+/// deploy naming `runs_as` is refused `400`, as the draft's unrecognized-parameter rule requires. A
+/// deployed receiver answers a non-POST method `405` and every POST `403` `signature-invalid`
+/// `missing-header`.
+fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub::Stub {
+    let mut features = vec!["verb-http-handler", "webhook-verification"];
+    if runs_as_owner {
+        features.push("runs-as-owner");
+    }
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(features);
+    serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+        ("POST", "/v1/modules") => {
+            deploys.lock().unwrap().push(req.target.clone());
+            if !runs_as_owner && req.target.contains("runs_as") {
+                Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input", "detail": "unrecognized parameter runs_as"}))
+            } else {
+                Reply::json(201, json!({}))
+            }
+        }
+        ("PUT", p) if p.starts_with("/v1/confsecrets/") => Reply::json(201, json!({})),
+        ("POST", p) if p.ends_with(":recv") => Reply::json(
+            403,
+            json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": "this route accepts only signed deliveries: missing-header"}),
+        ),
+        (_, p) if p.ends_with(":recv") => Reply::json(405, json!({"title": "method not allowed"})).with_header("allow", "POST"),
+        _ => Reply::json(404, json!({"title": "not found"})),
+    })
+}
+
+fn webhook_run(srv: &stub::Stub, only: &str) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixtures = with_all_fixtures(dir.path());
+    fixtures.push(("RESTACT_FIX_HTTP", dummy_fixture(dir.path(), "http.wasm")));
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH", "confsecrets"));
+    env.push(("RESTACT_CONFORMANCE_WEBHOOK_OWNER", "alice"));
+    env.push(("RESTACT_CONFORMANCE_ONLY", only));
+    run_conformance(&srv.base, &env)
+}
+
+fn webhook_deploys_runs_as(runs_as_owner: bool) {
+    let deploys: Arc<Mutex<Vec<String>>> = Arc::default();
+    let srv = webhook_server(runs_as_owner, deploys.clone());
+    let r = webhook_run(&srv, "OPT/WEBHOOK-");
+    // METHOD needs no signature, so against this stub it passes once its deploy is accepted.
+    assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "PASS", "{}", r.dump());
+    // Each scheme check gets past its deploy and its first refusal; this stub refuses every POST the same way, so the
+    // second refusal is where it stops.
+    for id in ["OPT/WEBHOOK-GITHUB", "OPT/WEBHOOK-STRIPE", "OPT/WEBHOOK-SLACK", "OPT/WEBHOOK-STANDARD"] {
+        assert!(r.detail(id).contains("a signature made with another key"), "{id} stopped early:\n{}", r.dump());
+    }
+    let seen = deploys.lock().unwrap().clone();
+    assert_eq!(seen.len(), 5, "one deploy per check: {seen:?}");
+    for t in &seen {
+        assert_eq!(t.contains("runs_as=owner"), runs_as_owner, "{t}");
+    }
+}
+
+#[test]
+fn webhook_checks_send_no_runs_as_without_runs_as_owner() {
+    webhook_deploys_runs_as(false);
+}
+
+#[test]
+fn webhook_checks_send_runs_as_owner_when_advertised() {
+    webhook_deploys_runs_as(true);
+}
+
+// ---- OPT/WSCOPE-PATCH accessor deploy ------------------------------------------------------------
+
+/// What the stub saw of the PATCH cell: the paths PATCHed, the verbs deployed, and the stored objects.
+#[derive(Default)]
+struct PatchState {
+    patches: Vec<String>,
+    deploys: Vec<String>,
+    objects: std::collections::HashMap<String, String>,
+}
+
+/// A server that runs JavaScript and advertises write scope; `dispatches_accessors` adds the
+/// `bare-path-accessor-dispatch` token and `accessor_verbs` the `active-properties` token. `accessor_status` is the status of the `:update` accessor deploy (a refusal
+/// is 400 invalid-input as restact-js answers, other deploys always land). The stub reads the scope from the order of
+/// the PATCHes on `wspatch/o1`: the first is outside the scope (403, object untouched), the next is inside it.
+fn patch_server(dispatches_accessors: bool, accessor_verbs: bool, accessor_status: u16) -> (stub::Stub, Arc<Mutex<PatchState>>) {
+    let state = Arc::new(Mutex::new(PatchState::default()));
+    let s = state.clone();
+    let mut doc = discovery_doc(json!([]));
+    let mut features = vec!["source-languages", "invocation-write-scope"];
+    if dispatches_accessors {
+        features.push("bare-path-accessor-dispatch");
+    }
+    if accessor_verbs {
+        features.push("active-properties");
+    }
+    doc["service"]["features"] = json!(features);
+    doc["service"]["acceptedSourceLanguages"] = json!(["text/javascript"]);
+    let srv = serve(move |req: &Req| {
+        let path = stub::percent_decode(req.path());
+        let mut st = s.lock().unwrap();
+        match (req.method.as_str(), path.as_str()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/v1/modules") => {
+                let verb = req.query("verb").unwrap_or_default();
+                st.deploys.push(verb.clone());
+                match (verb.ends_with(":update"), accessor_status) {
+                    (true, 400) => Reply::json(400, json!({"title": "reserved name", "restact_code": "invalid-input"})),
+                    (true, code) => Reply::json(code, json!({})),
+                    (false, _) => Reply::json(201, json!({})),
+                }
+            }
+            ("PUT", p) if p.starts_with("/v1/wspatch/") => {
+                st.objects.insert(p.to_string(), String::from_utf8_lossy(&req.body).into_owned());
+                Reply::json(201, json!({}))
+            }
+            ("GET", p) if p.starts_with("/v1/wspatch/") => match st.objects.get(p) {
+                Some(b) => Reply::json(200, serde_json::from_str(b).unwrap_or(json!({}))),
+                None => Reply::json(404, json!({"title": "not found"})),
+            },
+            ("DELETE", p) if p.starts_with("/v1/wspatch/") => match st.objects.remove(p) {
+                Some(_) => Reply::empty(204),
+                None => Reply::json(404, json!({"title": "not found"})),
+            },
+            ("PATCH", p) if p.starts_with("/v1/wspatch/") => {
+                st.patches.push(p.to_string());
+                let on_o1 = st.patches.iter().filter(|q| q.ends_with("/o1")).count();
+                if p.ends_with("/o1") && on_o1 == 1 {
+                    Reply::json(403, json!({"title": "forbidden", "restact_code": "forbidden"}))
+                } else {
+                    if p.ends_with("/o1") {
+                        st.objects.insert(p.to_string(), r#"{"seed":"1","k":"v1"}"#.to_string());
+                    }
+                    Reply::json(200, json!({}))
+                }
+            }
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    });
+    (srv, state)
+}
+
+fn patch_cell_env(dir: &std::path::Path) -> Vec<(&'static str, String)> {
+    let mut env = with_all_fixtures(dir);
+    env.push(("RESTACT_TOKEN_ALICE", "alice-token".to_string()));
+    env.push(("RESTACT_TOKEN_BOB", "bob-token".to_string()));
+    env.push(("RESTACT_CONFORMANCE_ONLY", "OPT/WSCOPE-PATCH".to_string()));
+    env
+}
+
+fn updates_deployed(state: &Arc<Mutex<PatchState>>) -> usize {
+    state.lock().unwrap().deploys.iter().filter(|v| v.ends_with(":update")).count()
+}
+
+#[test]
+fn wscope_patch_skips_without_the_accessor_dispatch_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = patch_cell_env(dir.path());
+    let (srv, state) = patch_server(false, true, 400);
+    let r = run_conformance(&srv.base, &as_env(&env));
+    assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "SKIP", "{}", r.dump());
+    assert!(r.detail("OPT/WSCOPE-PATCH").contains("bare-path-accessor-dispatch"), "{}", r.dump());
+    assert_eq!(updates_deployed(&state), 0, "no accessor deploy without the token\n{}", r.dump());
+    assert!(state.lock().unwrap().patches.is_empty(), "no PATCH without the token\n{}", r.dump());
+}
+
+#[test]
+fn wscope_patch_skips_without_the_active_properties_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = patch_cell_env(dir.path());
+    let (srv, state) = patch_server(true, false, 200);
+    let r = run_conformance(&srv.base, &as_env(&env));
+    assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "SKIP", "{}", r.dump());
+    assert!(r.detail("OPT/WSCOPE-PATCH").contains("active-properties"), "{}", r.dump());
+    assert_eq!(updates_deployed(&state), 0, "no accessor deploy without the token\n{}", r.dump());
+    assert!(state.lock().unwrap().patches.is_empty(), "no PATCH without the token\n{}", r.dump());
+}
+
+#[test]
+fn wscope_patch_fails_when_an_advertising_server_refuses_the_accessor_deploy() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = patch_cell_env(dir.path());
+    let (srv, state) = patch_server(true, true, 400);
+    let r = run_conformance(&srv.base, &as_env(&env));
+    assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "FAIL", "{}", r.dump());
+    assert_eq!(updates_deployed(&state), 1, "the refused deploy must have been attempted\n{}", r.dump());
+}
+
+#[test]
+fn wscope_patch_passes_when_the_accessor_deploy_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = patch_cell_env(dir.path());
+    let (srv, state) = patch_server(true, true, 200);
+    let r = run_conformance(&srv.base, &as_env(&env));
+    assert_eq!(r.tag("OPT/WSCOPE-PATCH"), "PASS", "{}", r.dump());
+    assert_eq!(updates_deployed(&state), 1, "{}", r.dump());
+    assert_eq!(state.lock().unwrap().patches.len(), 3, "the control and both scoped PATCHes must reach the stub\n{}", r.dump());
+}
+
+// ---- write-scope cells skip without the features they use (restactd#1936) -------------------------
+
+/// Advertises the write scope plus `extra`. Deploys answer `201`, a `/props` read answers `props`, anything else `404`.
+fn wscope_server(extra: &[&str], props: u16) -> stub::Stub {
+    let mut features = vec!["invocation-write-scope"];
+    features.extend_from_slice(extra);
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(features);
+    serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+        ("POST", "/v1/modules") => Reply::json(201, json!({})),
+        ("GET", p) if p.ends_with("/props") => Reply::json(props, json!({})),
+        _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+    })
+}
+
+fn wscope_run(srv: &stub::Stub, only: &str) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixtures = with_all_fixtures(dir.path());
+    fixtures.push(("RESTACT_FIX_OBJPROBE", dummy_fixture(dir.path(), "objprobe.wasm")));
+    fixtures.push(("RESTACT_FIX_BYTES", dummy_fixture(dir.path(), "bytes.wasm")));
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_TOKEN_ALICE", "alice-tok"));
+    env.push(("RESTACT_TOKEN_BOB", "bob-tok"));
+    env.push(("RESTACT_CONFORMANCE_ONLY", only));
+    run_conformance(&srv.base, &env)
+}
+
+#[test]
+fn wscope_set_bytes_cells_skip_without_object_binary_write() {
+    let srv = wscope_server(&[], 404);
+    let r = wscope_run(&srv, "OPT/WSCOPE-SETBYTES");
+    for id in ["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"] {
+        assert_eq!(r.tag(id), "SKIP", "{id}\n{}", r.dump());
+        assert!(r.detail(id).contains("object-binary-write"), "{id}: {}\n{}", r.detail(id), r.dump());
+    }
+}
+
+#[test]
+fn wscope_shared_skips_without_data_properties() {
+    let srv = wscope_server(&[], 404);
+    let r = wscope_run(&srv, "OPT/WSCOPE-SHARED");
+    assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "SKIP", "{}", r.dump());
+    assert!(r.detail("OPT/WSCOPE-SHARED").contains("data-properties"), "{}", r.dump());
+}
+
+/// As `OPT/DATAPLANE-04` does: a server that declares data properties in its own configuration need not expose
+/// `props`, so the cell that declares through it does not apply.
+#[test]
+fn wscope_shared_skips_when_props_is_not_exposed() {
+    let srv = wscope_server(&["data-properties"], 404);
+    let r = wscope_run(&srv, "OPT/WSCOPE-SHARED");
+    assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "SKIP", "{}", r.dump());
+    assert!(r.detail("OPT/WSCOPE-SHARED").contains("props"), "{}", r.dump());
+}
+
+/// The fixture also reads bytes, so the set-bytes cells skip without `object-binary` too.
+#[test]
+fn wscope_set_bytes_cells_skip_without_object_binary() {
+    let srv = wscope_server(&["object-binary-write"], 404);
+    let r = wscope_run(&srv, "OPT/WSCOPE-SETBYTES");
+    for id in ["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"] {
+        assert_eq!(r.tag(id), "SKIP", "{id}\n{}", r.dump());
+        assert!(r.detail(id).contains("object-binary"), "{id}: {}\n{}", r.detail(id), r.dump());
+    }
+}
+
+/// The gates name tokens a server advertises: with them the cells run (and fail here, on the stub's `404` seed).
+#[test]
+fn wscope_gated_cells_run_when_their_features_are_advertised() {
+    let srv = wscope_server(&["object-binary-write", "object-binary", "data-properties"], 200);
+    for (only, ids) in [
+        ("OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"][..]),
+        ("OPT/WSCOPE-SHARED", &["OPT/WSCOPE-SHARED"][..]),
+    ] {
+        let r = wscope_run(&srv, only);
+        for id in ids {
+            assert_eq!(r.tag(id), "FAIL", "{id}\n{}", r.dump());
+        }
+    }
 }
