@@ -13,7 +13,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         conformance = softwareSystem "Conformance suite" "Black-box client that checks a host against the discovery document." "External"
 
         restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." "Focus" {
-            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 50.0.4" "Focus" {
+            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 51.0.1" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" "Component"

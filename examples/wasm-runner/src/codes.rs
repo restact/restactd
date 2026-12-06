@@ -85,9 +85,8 @@ pub fn invalid_with(context: &str, e: impl std::fmt::Display) -> Failure {
     err(INVALID_COMPONENT, format!("{context}{}", clean(&format!("{e:#}"), budget)))
 }
 
-/// restactd's refusal text for a disallowed import. A valid extern name (`url=<...>`) can carry
-/// control and bidi characters, so the name is cleaned and the text, its lead and closing quote
-/// included, kept within the cap; restactd quotes the name as declared.
+/// restactd's refusal text for a disallowed import. The name is cleaned and the text, its lead and
+/// closing quote included, kept within the cap; restactd quotes the name as declared.
 pub fn forbidden(name: &str) -> Failure {
     let budget = DETAIL_CAP.saturating_sub(FORBIDDEN_LEAD.chars().count() + "'".len());
     err(DISALLOWED_IMPORT, format!("{FORBIDDEN_LEAD}{}'", clean(name, budget)))
