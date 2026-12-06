@@ -294,7 +294,7 @@ curl -X POST --data-binary @summarize.wasm \
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
 depth/fan-out limits, cycle detection (`508`), and capability attenuation. Every edge must be declared. A function may declare calls only to other functions; an action may call either kind. Each edge's kind is recorded when the verb is written, so redeploy a caller after a callee changes kind (a call over a stale function edge is `403` `forbidden-side-effect`). See [Architecture → Composition](architecture.md#composition).
 
-A verb that traps, or is stopped by its wall, is charged its whole fuel grant against the tenant's fuel quota, because a trap leaves the fuel it burned unknown. The caller that composed it still receives the error and keeps the rest of the shared budget, so catching a callee's trap does not make it cheaper.
+A verb that traps, or is stopped by its wall, leaves the fuel it burned unknown, so the tenant's fuel quota is charged what was measured plus a ceiling of 10 fuel per nanosecond of its run time, never more than its grant. The caller that composed it still receives the error and keeps the rest of the shared budget, so catching a callee's trap does not make it cheaper, and a tree whose children trap is bounded by its wall, fan-out and depth rather than by one budget.
 
 The verb you call may be native: a privileged primitive the platform exposes (an indexed
 cross-user query, a media transform) that your uploaded verb composes but cannot bypass. This is how

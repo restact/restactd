@@ -5286,8 +5286,9 @@ fn settle_at_wall(r: std::result::Result<Vec<u8>, InvokeError>, wall: &WallGuard
 /// request path (`invoke_core`) and the validate path (`run_runtime`) drive a
 /// component, so the limit wiring and trap classification can't drift between
 /// them. The store is returned alongside the result so the caller can read back
-/// consumed fuel and any buffered object-data writes (only `invoke_core` does). The flag is true when the
-/// guest call ended in a `wasmtime::Trap`, whose store fuel reading may be stale.
+/// consumed fuel and any buffered object-data writes (only `invoke_core` does). The last element is how long
+/// the guest call ran, on the monotonic clock, when it ended in a `wasmtime::Trap` (whose store fuel reading may
+/// be stale) and `None` otherwise.
 fn instantiate_and_call(
     engine: &wasmtime::Engine,
     pre: &VerbPre,
@@ -5296,7 +5297,7 @@ fn instantiate_and_call(
     tick_ms: u64,
     fuel: u64,
     payload: Vec<u8>,
-) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>, bool) {
+) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>, Option<std::time::Duration>) {
     let mut state = state;
     state.wall.arm(deadline, tick_ms);
     let max_handles = state.ctx.wasi_limits.handles;
@@ -5306,12 +5307,13 @@ fn instantiate_and_call(
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
-        return (Err(InvokeError::Trap(e.to_string())), store, false);
+        return (Err(InvokeError::Trap(e.to_string())), store, None);
     }
     // Compiled code saves the fuel counter to the store only at calls, returns, `unreachable` and out-of-gas,
     // so after any `wasmtime::Trap` the reading is stale and every other error comes from a host call, which saved
     // it. An epoch callback or a limiter that returned Err would raise a non-Trap error mid-loop and break that.
     let mut trapped = false;
+    let started = std::time::Instant::now();
     let r = (|| {
         let plugin = pre.instantiate(&mut store).map_err(|e| {
             trapped = e.downcast_ref::<wasmtime::Trap>().is_some();
@@ -5326,6 +5328,7 @@ fn instantiate_and_call(
             }
         }
     })();
+    let ran = started.elapsed();
     let r = settle_at_wall(r, &store.data().wall);
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
@@ -5337,7 +5340,7 @@ fn instantiate_and_call(
         }
         None => r,
     };
-    (r, store, trapped)
+    (r, store, trapped.then_some(ran))
 }
 
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
@@ -6031,7 +6034,7 @@ fn invoke_core_resolved(
             // fire -- is scoped to THIS frame's record, never to whatever the thread
             // was last doing. The scope is set and restored here, per frame, so a
             // frame with no actor (or a different one) cannot inherit its caller's.
-            let (r, store, trapped) = crate::delegation::with_request_actor(frame_actor.clone(), || {
+            let (r, store, trap_ran) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
                 let tree_at = tree_deadline.get();
@@ -6039,7 +6042,7 @@ fn invoke_core_resolved(
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
-                    return (Err(InvokeError::Timeout), store, false);
+                    return (Err(InvokeError::Timeout), store, None);
                 }
                 // No frame runs past the root's wall (fuel is one pool for the tree, wall is one deadline).
                 let tree_ticks = tree_at.map_or(u64::MAX, |at| {
@@ -6047,7 +6050,7 @@ fn invoke_core_resolved(
                     left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
                 });
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
-                let (mut r, mut store, trapped) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                let (mut r, mut store, trap_ran) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
                 if r.is_ok() {
                     if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
@@ -6081,7 +6084,7 @@ fn invoke_core_resolved(
                 if let (true, Some(h), Some(req)) = (r.is_ok(), store.data().http.as_ref(), request.as_ref()) {
                     h.finish_root(req);
                 }
-                (r, store, trapped)
+                (r, store, trap_ran)
             });
             // The script runners mint these themselves and refuse a script's forgery of them, so
             // from a script frame they are the host's.
@@ -6094,10 +6097,11 @@ fn invoke_core_resolved(
             // unwinds `pool == budget - total_consumed`. The tenant quota (run_tree)
             // is therefore debited the TRUE total with no saturation loss (C3).
             // A trapped frame's leftover is a stale reading, not a measure, so the pool still takes it (a parent
-            // receives the child's error) while the quota is charged the whole grant (ADR-0022).
+            // receives the child's error) while the quota is also charged what the frame could have burned
+            // unmeasured: the stale leftover, capped by the most fuel its run time can burn (ADR-0022).
             let leftover = store.get_fuel().unwrap_or(0);
-            if trapped {
-                call_stack.forfeit(leftover);
+            if let Some(ran) = trap_ran {
+                call_stack.forfeit(leftover.min(fuel_burnable_in(ran)));
             }
             refund_fuel(pool, leftover);
             r

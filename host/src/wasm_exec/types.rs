@@ -618,6 +618,19 @@ pub struct Limits {
 /// A verb's default fuel budget; the webhook account's fuel default is a count of these.
 pub const DEFAULT_VERB_FUEL: u64 = 200_000_000;
 
+/// A ceiling on how much fuel one core can burn per microsecond of wall time, far above any measured rate. After
+/// a trap the store's fuel reading is stale, so a trapped frame's quota forfeit is capped at this rate times its
+/// run time: what it really burned cannot exceed that, and an instant trap forfeits almost nothing. Too low
+/// reopens a small quota evasion; too high lets a wall stop overcharge more. The rate-pinning test in
+/// `trap_fuel_refund_tests` fails if hardware outruns half of it.
+pub const FUEL_PER_US_CEILING: u64 = 10_000;
+
+/// The most fuel a frame can burn in `ran` of wall time.
+pub(crate) fn fuel_burnable_in(ran: std::time::Duration) -> u64 {
+    let fuel = ran.as_nanos().saturating_mul(u128::from(FUEL_PER_US_CEILING)) / 1_000;
+    u64::try_from(fuel).unwrap_or(u64::MAX)
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Limits { fuel: DEFAULT_VERB_FUEL, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
@@ -632,7 +645,8 @@ impl Default for Limits {
 /// The fuel ceiling is deliberately high (the per-frame WALL deadline, capped at
 /// `DEFAULT_MAX_VERB_WALL_MS`, is the real CPU-time bound — fuel mainly guards the
 /// metering-game/overflow surface), so an epoch-dominant verb that requests lots of
-/// fuel to let the wall deadline fire first still works.
+/// fuel to let the wall deadline fire first still works. A wall stop is charged on the quota up to
+/// `FUEL_PER_US_CEILING` per microsecond of wall, so a request past what the wall can burn buys nothing.
 pub const DEFAULT_MAX_VERB_FUEL: u64 = 100_000_000_000; // 500× the default 200M
 /// The webhook account's default per-window caps (ADR-0161 D20), for each of calls and fuel the operator leaves
 /// unset: 65536 calls, and 65536 default verbs' worth of fuel, over a day.

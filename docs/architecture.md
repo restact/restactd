@@ -132,7 +132,9 @@ the tree). The host mediates every edge, deny-by-default:
 2. **Authority attenuates, never escalates** — the callee runs with a *subset* of the caller's
    authority (consistent with runs-as-caller).
 3. **One shared budget** — the entire call tree debits a single resource pool (the primary
-   denial-of-wallet defense).
+   denial-of-wallet defense). A callee that traps hands its stale fuel reading back to the pool so the caller
+   can catch the error; the tree is then bounded by its wall, fan-out and depth, and the tenant's quota is
+   charged each trapped frame up to a per-nanosecond ceiling on its run time.
 4. **Bounds** — max depth, max fan-out, and host-side cycle detection (depth over the bound,
    a cycle, and fan-out over the bound each answer `508 composition-cycle`).
 5. **Side-effect rule** — functions chain freely; actions chain only when declared.

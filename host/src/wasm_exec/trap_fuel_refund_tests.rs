@@ -1,18 +1,21 @@
-//! A frame whose guest call ends in a wasm trap is charged its whole grant on the tenant quota (ADR-0022).
+//! A frame whose guest call ends in a wasm trap is charged on the tenant quota what it measured plus what its
+//! stale leftover could hide, capped by the most fuel its run time can burn (ADR-0022).
 //!
 //! Cranelift keeps the fuel counter in a register and writes it back to the store only at calls, returns,
 //! `unreachable` and out-of-gas (the epoch check does not write it back), so after a trap in a call-free loop
 //! the store still reads almost the whole grant. A refund computed from it would hand back fuel the verb burned
-//! and evade the per-tenant fuel quota.
+//! and evade the per-tenant fuel quota. The cap keeps an instant trap from forfeiting its whole grant.
 //!
 //! Each cell runs on three backends: in-process over Mem, in-process over Fs, and process isolation over Fs,
 //! where the worker's measure is what the parent debits. The fixtures are call-free loops over locals only, so
 //! nothing in the guest flushes the counter before the stop; a fixture that stops with `unreachable` would pass
-//! on a broken host and prove nothing.
+//! on a broken host and prove nothing (only the instant-trap cell wants that exact stop).
 //!
-//! The split: the quota charges a trapped frame its whole grant, while the shared invocation pool still takes the
-//! stale refund, so a parent receives a trapping child's error. A stop by a host function, or a verb's own error,
-//! comes after a call that saved the counter, so it is charged what it burned.
+//! The split: the quota also charges a trapped frame its capped forfeit, while the shared invocation pool still
+//! takes the stale refund, so a parent receives a trapping child's error. A stop by a host function, or a verb's
+//! own error, comes after a call that saved the counter, so it is charged what it burned.
+//!
+//! The cap rests on a rate no loop can beat; `no_call_free_loop_burns_fuel_faster_than_half_the_ceiling` pins it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::invoke_http_tests::{guest, PLAIN};
@@ -23,6 +26,7 @@ use crate::http_verb::webhook::account_tests::lookup;
 use crate::quota::Quotas;
 use crate::tests::link_at_deploy_tests::opts;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -185,6 +189,77 @@ fn a_verb_that_runs_out_of_fuel_is_charged_its_whole_grant() {
     }
 }
 
+/// A verb that traps at once on a huge grant is charged for the time it ran, not the grant. `unreachable` saves the
+/// counter, so the reading is exact and nothing is left to forfeit but the cap, which an instant trap barely
+/// earns. Without the cap such a trap forfeits its whole grant, and a tree of them bills a caller far past its call.
+#[test]
+fn an_instant_trap_at_a_huge_grant_is_charged_far_less_than_the_grant() {
+    const GRANT: u64 = 50_000_000_000;
+    for (be, stored) in combos() {
+        let n = format!("[{be:?}/{stored:?}]");
+        let rig = rig(be, stored);
+        let r = route("instant");
+        deploy(&rig, &r, &guest(false, "(unreachable)"), Limits { fuel: GRANT, ..limits() }, None, false);
+        let (result, charged) = run(&rig, &r);
+        assert!(result.is_err(), "{n} the verb traps: {result:?}");
+        if be == Be::InProc {
+            assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} a trap, not a fuel or wall stop: {result:?}");
+        }
+        assert!(charged < 1_000_000_000, "{n} an instant trap ran for microseconds but the caller was charged {charged} of its {GRANT} grant");
+    }
+}
+
+/// The cap's rate: a call-free loop of each shape runs for 50 to 200 ms, and the fuel it burned over the time it
+/// took stays under half the ceiling, at the fastest of three runs. Slow hardware lowers the rate, so this fails
+/// only on a machine far faster than the one the ceiling was measured on, which is the alarm it is for. The rates
+/// print under `--nocapture`.
+#[test]
+fn no_call_free_loop_burns_fuel_faster_than_half_the_ceiling() {
+    let counted = |n: u64, work: &str| {
+        format!("(local.set 0 (i32.const {n})) (loop $l {work} (local.set 0 (i32.sub (local.get 0) (i32.const 1))) (br_if $l (local.get 0)))")
+    };
+    let mut adds = String::from("(local.get 1)");
+    for _ in 0..8 {
+        adds = format!("(i32.add {adds} (i32.const 3))");
+    }
+    let shapes: [(&str, String); 4] = [
+        ("empty countdown", String::new()),
+        ("i32.add chain", format!("(local.set 1 {adds})")),
+        ("local.get/local.set shuffles", "(local.set 1 (local.get 0)) ".repeat(8)),
+        ("i32.load/i32.store", "(i32.store (i32.const 512) (i32.add (i32.load (i32.const 512)) (i32.const 1))) ".repeat(4)),
+    ];
+    let ceiling_per_ns = FUEL_PER_US_CEILING as f64 / 1_000.0;
+    for (what, work) in shapes {
+        let rig = rig(Be::InProc, Stored::Mem);
+        let mut last = 0;
+        // One timed call: the fuel it was charged and the nanoseconds it took.
+        let mut time = |n: u64| {
+            let r = route("rate");
+            deploy(&rig, &r, &guest(false, &counted(n, &work)), Limits { fuel: 50_000_000_000, ..limits() }, None, false);
+            let started = Instant::now();
+            let (result, total) = run(&rig, &r);
+            let took = started.elapsed().as_nanos().max(1) as f64;
+            result.unwrap_or_else(|e| panic!("[{what}] the loop returns: {e:?}"));
+            let burned = total - last;
+            last = total;
+            (burned, took)
+        };
+        // Grow the count until one call runs for at least 50 ms; the loop counter is an i32.
+        let mut n: u64 = 1_000_000;
+        loop {
+            let (_, took) = time(n);
+            if took >= 50e6 || n >= i32::MAX as u64 {
+                break;
+            }
+            n = ((n as f64 * (100e6 / took).clamp(2.0, 16.0)) as u64).min(i32::MAX as u64);
+        }
+        let peak = (0..3).map(|_| time(n)).map(|(burned, took)| burned as f64 / took).fold(0.0, f64::max);
+        eprintln!("rate [{what}]: {peak:.2} fuel/ns over {n} iterations (ceiling {ceiling_per_ns:.2})");
+        assert!(peak > 0.0, "[{what}] the loop burned fuel");
+        assert!(peak < ceiling_per_ns / 2.0, "[{what}] burned {peak:.2} fuel/ns, over half the {ceiling_per_ns:.2} ceiling: raise FUEL_PER_US_CEILING");
+    }
+}
+
 /// Control: a verb that burns the same loop and returns is charged what it burned and gets the rest back, and a
 /// verb that does almost nothing is charged almost nothing.
 #[test]
@@ -227,8 +302,9 @@ fn a_verb_that_returns_its_own_error_is_charged_what_it_burned() {
 }
 
 /// A wall-clock stop in a loop is charged at least what it burned (an epoch interrupt traps mid-loop like any
-/// other, and the check does not save the counter). The grant is far past what 300 ms can burn, so the fuel
-/// limit is not what ends it.
+/// other, and the check does not save the counter) and at most what its run time can burn, not its grant. The
+/// grant is far past what 300 ms can burn, so the fuel limit is not what ends it. Under isolation the bound is on
+/// the worker's own run time, the one the frame measures.
 #[test]
 fn a_verb_stopped_by_its_wall_is_charged_at_least_what_it_burned() {
     for (be, stored) in combos() {
@@ -243,16 +319,18 @@ fn a_verb_stopped_by_its_wall_is_charged_at_least_what_it_burned() {
             assert!(matches!(result, Err(InvokeError::Timeout)), "{n} stopped by the wall, not by fuel: {result:?}");
         }
         assert!(charged >= 5_000_000, "{n} 300 ms of looping burns millions of units, but the caller was charged {charged}");
+        let most = fuel_burnable_in(Duration::from_millis(l.wall_clock_ms + 2_000));
+        assert!(charged <= most, "{n} a wall stop is charged for its run time, not its {} grant: {charged} over {most}", l.fuel);
     }
 }
 
 // ---- a composition tree ---------------------------------------------------------------------------------
 
 /// A parent composes a child that burns the loop and traps, and the child's grant is below the shared budget:
-/// the parent catches the trap, and the tree's quota charge includes the child's whole grant, not the stale
-/// counter's remainder.
+/// the parent catches the trap, and the tree is charged at least what the child burned, not the stale counter's
+/// remainder. The charge is the child's measure plus its capped forfeit, so it is not asserted to reach the grant.
 #[test]
-fn a_composed_child_that_traps_after_a_loop_forfeits_its_whole_grant_to_the_quota() {
+fn a_composed_child_that_traps_after_a_loop_is_charged_at_least_what_it_burned() {
     const CHILD_GRANT: u64 = 100_000_000;
     for (be, stored) in combos() {
         let n = format!("[{be:?}/{stored:?}]");
@@ -263,15 +341,15 @@ fn a_composed_child_that_traps_after_a_loop_forfeits_its_whole_grant_to_the_quot
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
         assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent returns the child's error code: {e:?}")), b"trap", "{n} the child ran and trapped");
-        assert!(charged >= CHILD_GRANT, "{n} the child forfeits its whole {CHILD_GRANT} grant but the tree was charged {charged}");
+        assert!(charged >= MIN_BURNED, "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}");
     }
 }
 
 /// The same at default limits: the parent lends its whole remaining budget, so the child's grant is
 /// `min(200M, pool)`, within a few hundred units of 200M (`reserve_fuel`). The parent still receives the child's
-/// error, because the shared pool is refunded as before; only the quota charge forfeits the grant.
+/// error, because the shared pool is refunded as before, and the tree is charged at least what the child burned.
 #[test]
-fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_its_whole_grant() {
+fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_at_least_what_it_burned() {
     for (be, stored) in combos() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
@@ -281,7 +359,7 @@ fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_its_whole
         deploy(&rig, &parent, &composing_guest(&child), limits(), Some(&child), false);
         let (result, charged) = run(&rig, &parent);
         assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent catches the trap at default limits: {e:?}")), b"trap", "{n} the child ran and trapped");
-        assert!(charged >= 190_000_000, "{n} the child's grant is almost the whole 200M budget but the tree was charged {charged}");
+        assert!(charged >= MIN_BURNED, "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}");
     }
 }
 
