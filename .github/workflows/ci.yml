@@ -788,7 +788,8 @@ jobs:
         # `pg_fr_` is the fenced-record cells and the isolation worker's restore read bound on PostgreSQL (restactd#1769, #1816; each makes its own scratch database).
         # `pg_rt_` is a keyed idempotency claim waiting on a row lock and a `respond-async` operation create waiting on its owner's advisory lock, while one runtime worker serves unrelated requests.
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_rt_ pg_fr_
+        # `wasm_exec::data::tests` runs the order-by placement cells on PostgreSQL too (each makes its own scratch database), static-column guard included.
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_rt_ pg_fr_
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:
@@ -843,6 +844,15 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_REQUIRE_JS: "1"
         run: bash scripts/replay-floor-test.sh
+      # ADR-0071: the verb-tier object query's PostgreSQL leg (row-dependent ordering placed as on Mem and Fs), in-process
+      # and under isolation, each on a fresh database of the service container, with the suite's other legs left to lane C.
+      # The JS runner (built above) is required.
+      - name: object query placement against PostgreSQL (ADR-0071)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_TEST_REQUIRE_PG: "1"
+          RESTACT_QUERY_TEST_ONLY_PG: "1"
+        run: bash scripts/query-test.sh
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true

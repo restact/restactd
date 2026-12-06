@@ -266,8 +266,8 @@ The prefix is empty or ends in `/`, as the `GET /v1` listing prefix does. Any ot
 
 ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what
 the caller could read, with honest keyset pagination (it over-fetches so a page is never silently
-truncated by ACL drops). On the PostgreSQL backend this is a real indexed SQL query with a
-`(order, path)` keyset, not a scan. Uploaded verbs can call `object.query` directly, or compose a
+truncated by ACL drops). On the PostgreSQL backend this is a real SQL query with a
+`(order, path)` keyset, not a scan, except for an ordering by a property whose read access depends on the object, which every store places row by row. Uploaded verbs can call `object.query` directly, or compose a
 native query verb you expose (e.g. `feed:candidates`) when the platform should control exactly what is
 queryable. The same primitive backs `GET /v1` object listing
 (`order_by`-by-path, `filter=`, `pageToken`).
