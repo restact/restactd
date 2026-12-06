@@ -208,7 +208,7 @@ fn a_poll_over_the_list_cap_traps_and_one_under_it_is_served() {
     // Each lent copy counts against the handle cap, which the live handles share, so the list cap
     // itself is refused by the handle cap during the lift. One past it is refused by the list check
     // before the lift, which a pair run cannot tell from the handle cap's refusal; the runner's own
-    // test of `poll_cap` pins that check.
+    // test of `poll_cap` pins the cap and its text.
     assert_eq!(served(&wf::nested_poll(9_000), "poll over 9000 copies of one borrow"), 9_000);
     refused(&wf::nested_poll(10_000), "poll over 10000 copies of one borrow");
     refused(&wf::nested_poll(10_001), "poll over 10001 copies of one borrow");

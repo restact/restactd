@@ -244,7 +244,7 @@ fn poll_list_wasm(n: u32) -> Vec<u8> {
 fn poll_list_of_own_pollables_is_refused_above_the_cap() {
     let exec = in_process();
     // A top-level guest lends its own handles, and those are charged against the store's handle cap, so
-    // this cell does not prove the `poll` shadow; `poll_list_of_one_borrow_is_refused_above_the_cap` does.
+    // this cell does not prove the `poll` shadow; `lowered_poll_cap_is_served_at_the_limit_and_refused_above` does.
     let n = served_len(invoke(&exec, &poll_list_wasm(9_000)), "poll over 9000 pollables");
     assert_eq!(n, 9_000, "every pollable is ready, so the ready list has one entry per element");
     assert_refused(invoke(&exec, &poll_list_wasm(HANDLE_CAP + 1)), "poll over cap+1 pollables");
