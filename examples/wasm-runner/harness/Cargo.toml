@@ -11,8 +11,8 @@ description = "Native test harness for the wasm-runner component pair"
 # same doubles and fixtures drive both sides of every parity test.
 [dependencies]
 # gc, gc-drc, threads and pooling-allocator only so restactd's engine config calls compile; pulley so tests can cross-compile artifacts.
-wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "cranelift", "component-model", "wat", "std", "anyhow", "gc", "gc-drc", "threads", "pulley", "pooling-allocator"] }
-wasmtime-wasi = "=50.0.4"
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "wat", "std", "anyhow", "gc", "gc-drc", "threads", "pulley", "pooling-allocator"] }
+wasmtime-wasi = "=51.0.1"
 # The compiler's stderr capture implements wasmtime-wasi's stream traits.
 bytes = "1"
 async-trait = "0.1"
@@ -22,7 +22,7 @@ wat = "1"
 rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 serde_json = "1"
 # The compiled-unit count restactd shares with the runner, built here by path.
-wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model"] }
+wasmparser = { version = "=0.263.0", default-features = false, features = ["std", "component-model"] }
 
 [lib]
 path = "src/lib.rs"

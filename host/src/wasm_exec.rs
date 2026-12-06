@@ -5596,9 +5596,9 @@ fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
-/// Shadow `poll` so the guest's `list<borrow<pollable>>` is length-checked before it is lifted. Borrow
-/// slots are not charged against the store's handle cap, so the stock lift (`Vec::with_capacity(len)`
-/// plus per-element vectors) is bounded only by fuel; this shadow is the bound. A longer list could only
+/// Shadow `poll` so the guest's `list<borrow<pollable>>` is length-checked before it is lifted. Each
+/// lent borrow counts against the store's handle cap, but only as it is lifted, after the stock lift
+/// has reserved `Vec::with_capacity(len)`; this shadow bounds that reservation. A longer list could only
 /// repeat a pollable. Same literal-version caveat as [`clamp_monotonic_clock`].
 fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
     use wasmtime::component::{Resource, WasmList};

@@ -360,13 +360,12 @@ fn hostile_shapes() -> Vec<Shape> {
 
     // Export fan-out: about 2 KB of upload, k^3 leaves. Refused at full size with k = 70 (the parser caps effective type size at 1,000,000); scaled to k = 16.
     // The twin has the most a kept entry carries: versioned interface names and a leaf annotation.
+    // An `(instance)` ascription keeps one export item, but its type tables still carry every leaf's type.
     let k = if full { 70 } else { 16 };
-    let (kt, kl) = (40, 40);
-    for (label, lifted, asc) in [("type", false, ""), ("lifted", true, ""), ("type-ascribed", false, "(instance)")] {
+    for (label, lifted, asc, kk) in [("type", false, "", 38), ("lifted", true, "", 39), ("type-ascribed", false, "(instance)", 55)] {
         if full {
             let twin = format!("fan-out-{label}-twin");
             v.push(refusal(format!("fan-out-{label}-{k}"), fan_out(k, lifted, asc, false), &twin));
-            let kk = if lifted { kl } else { kt };
             v.push(shape(twin, fan_out(kk, lifted, asc, true)));
         } else {
             v.push(shape(format!("fan-out-{label}-{k}"), fan_out(k, lifted, asc, false)));

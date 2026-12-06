@@ -290,8 +290,8 @@ fn a_wasi_core_module_or_function_import_is_a_disallowed_import() {
 #[test]
 fn the_artifacts_of_two_fixed_components_are_unchanged() {
     for (name, wasm, want) in [
-        ("trivial verb", fixtures::verb_component(""), "68751a6e7fbdd3a995bbdd2dade53e20475b6ea6c57bc60f0a579e4b3ce05d84"),
-        ("oob component", fixtures::oob_component(), "9f5ed2d7ece10247abc544e23626f93f60c9c55e5e8ba159f845e3f3c95a2e52"),
+        ("trivial verb", fixtures::verb_component(""), "5a025c07e7cb2b0f8d957bac959da8880fecafef6439b5d814e982cdde0cbd21"),
+        ("oob component", fixtures::oob_component(), "beab239d4db9766b6619d04d7dcabbf3c51a4fc455f36705f1832ac1a16256dc"),
     ] {
         let env = Pair::get().validate(&wasm).unwrap_or_else(|e| panic!("{name}: {}: {}", e.code, e.message));
         assert_eq!(hex(&env.sha256), want, "{name}: the artifact changed");
@@ -402,21 +402,6 @@ fn an_import_name_with_an_unassigned_format_code_point_is_invalid_component_on_b
     }
 }
 
-/// `url=<...>` is a valid extern name, so both sides reach the allowlist and refuse it; the
-/// runner's text then quotes it without the control and bidi characters. Only the runner's text is
-/// asserted: the oracle quotes the name as it is.
-#[test]
-fn a_valid_extern_name_with_control_characters_is_a_disallowed_import_with_clean_text() {
-    let wasm = fixtures::wat(&format!(r#"(component (import "url=<\1b[31m\u{{202e}}EVIL\0a>" (instance)) {INVOKE_FIELDS})"#));
-    let theirs = restactd(&wasm).expect("restactd refuses the import");
-    assert_eq!(theirs.0, "disallowed-import", "{}", theirs.1);
-    let (code, message) = runner(&wasm).expect("the runner refuses the import");
-    assert_eq!(code, "disallowed-import", "{message:?}");
-    assert!(message.contains("EVIL"), "{message:?}");
-    let bad: Vec<char> = message.chars().filter(|c| dropped_by_restactd(*c)).collect();
-    assert!(bad.is_empty(), "the message carries {bad:?}: {message:?}");
-}
-
 /// The early refusal reads as restactd's own: the same text its compile gives, cleaned.
 #[test]
 fn the_text_for_an_invalid_import_name_is_restactds_cleaned() {
@@ -428,21 +413,21 @@ fn the_text_for_an_invalid_import_name_is_restactds_cleaned() {
     assert_eq!(message, restactd_cleaned(&theirs.1));
 }
 
-/// Every character the cleaner removes, in a valid extern name that reaches the allowlist: the
-/// refusal quotes the name, and the runner's text holds none of them. restactd quotes these names
-/// as they are, so only the runner's text is asserted.
+/// Every character the cleaner removes, in an import name: no extern name form admits one, so both
+/// sides refuse the parse and quote the name, and the runner's text holds none of them. restactd
+/// quotes these names as they are, so only the runner's text is asserted.
 #[test]
 fn no_character_the_cleaner_removes_survives_in_a_quoted_import_name() {
     let set: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| dropped_by_restactd(*c)).collect();
     assert!(set.len() > 200, "the set is too small to be the cleaner's: {}", set.len());
     let mut wrong = Vec::new();
     for c in set {
-        let wasm = fixtures::wat(&format!(r#"(component (import "url=<a\u{{{:x}}}b>" (instance)) {INVOKE_FIELDS})"#, c as u32));
+        let wasm = fixtures::wat(&format!(r#"(component (import "q\u{{{:x}}}z" (instance)) {INVOKE_FIELDS})"#, c as u32));
         match runner(&wasm) {
-            Some((code, message)) if code == "disallowed-import" => {
-                // The fixed text around the name already holds both letters, so only the quoted name is read.
-                let quoted = message.split_once('\'').and_then(|(_, rest)| rest.rsplit_once('\'')).map_or("", |(name, _)| name);
-                if message.chars().any(dropped_by_restactd) || !quoted.contains('a') || !quoted.contains('b') {
+            Some((code, message)) if code == "invalid-component" => {
+                // The fixed text around the name holds neither letter's pair, so the first quoted name is read.
+                let quoted = message.split_once('`').and_then(|(_, rest)| rest.split_once('`')).map_or("", |(name, _)| name);
+                if message.chars().any(dropped_by_restactd) || !quoted.starts_with('q') || !quoted.ends_with('z') {
                     wrong.push(format!("U+{:04X}: {message:?}", c as u32));
                 }
             }

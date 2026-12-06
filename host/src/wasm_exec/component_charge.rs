@@ -2,7 +2,6 @@
 use wasmtime::component::Component;
 use std::ops::Range;
 use wasmtime_environ::collections::{TryIndexMap, TryPrimaryMap, TryString, TryVec};
-use wasmtime_environ::prelude::IndexMap;
 use wasmtime_environ::component::{
     CanonicalOptions, CanonicalOptionsDataModel, ComponentTypes, CompiledComponentInfo, Component as ComponentInfo, ComponentArtifacts,
     ComponentExtern, ComponentExternData, CoreDef, CoreExport, DefinedResourceIndex, Export, ExportIndex, ExportItem,
@@ -16,7 +15,7 @@ use wasmtime_environ::object::Endianness;
 use wasmtime_environ::{
     Atom, CompiledFunctionsTable, CompiledModuleInfo, ModuleTypes, WasmChecksum, WasmFieldType, DefinedGlobalIndex, DefinedTableIndex, EngineOrModuleTypeIndex, EntityIndex, FuncIndex,
     FunctionName, FunctionType, Global, GlobalConstValue, GlobalIndex, Initializer, Memory, MemoryIndex, MemoryInitialization, Metadata,
-    Module, ModuleInternedTypeIndex, ModuleStartup, PassiveElemIndex, PrimaryMap, RuntimeDataIndex, StaticModuleIndex, StringPool, Table,
+    Module, ModuleInternedTypeIndex, ModuleStartup, PassiveElemIndex, RuntimeDataIndex, StaticModuleIndex, StringPool, Table,
     TableIndex, Tag, TagIndex, TypeIndex, WasmCompositeInnerType, WasmCompositeType, WasmRefType, WasmSubType, WasmValType,
 };
 
@@ -309,7 +308,7 @@ fn count(artifacts: &ComponentArtifacts) -> Result<Census, String> {
     }
 
     // Field 9 and everything inside each module.
-    let static_modules: &PrimaryMap<StaticModuleIndex, CompiledModuleInfo> = static_modules;
+    let static_modules: &TryPrimaryMap<StaticModuleIndex, CompiledModuleInfo> = static_modules;
     add(&mut c.modules, n(static_modules.len()))?;
     for (_, m) in static_modules.iter() {
         count_module(&mut c, m)?;
@@ -356,14 +355,14 @@ fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
     leaf(code_section_offset);
     leaf(has_wasm_debuginfo);
     leaf(checksum);
-    let dwarf: &Vec<(u8, Range<u64>)> = dwarf;
+    let dwarf: &TryVec<(u8, Range<u64>)> = dwarf;
     for (kind, Range { start, end }) in dwarf {
         leaf(kind);
         leaf(start);
         leaf(end);
     }
     // At most one name per function, paid by field 1.
-    let func_names: &Vec<FunctionName> = func_names;
+    let func_names: &TryVec<FunctionName> = func_names;
     for FunctionName { idx, offset, len } in func_names {
         leaf(idx);
         leaf(offset);
@@ -514,24 +513,24 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
     leaf(num_error_context_tables);
 
     // Field 16.
-    let import_types: &PrimaryMap<ImportIndex, (String, ComponentExtern)> = import_types;
+    let import_types: &TryPrimaryMap<ImportIndex, (TryString, ComponentExtern)> = import_types;
     add(&mut c.component_imports, n(import_types.len()))?;
     for (_, (name, ext)) in import_types.iter() {
-        let _: &String = name;
+        let _: &TryString = name;
         let ComponentExtern { data, ty } = ext;
         classify_extern_data(data);
         classify_type_def(ty);
     }
-    let imports: &PrimaryMap<RuntimeImportIndex, (ImportIndex, Vec<String>)> = imports;
+    let imports: &TryPrimaryMap<RuntimeImportIndex, (ImportIndex, TryVec<TryString>)> = imports;
     add(&mut c.component_imports, n(imports.len()))?;
     for (_, (import, path)) in imports.iter() {
         leaf(import);
-        let path: &Vec<String> = path;
+        let path: &TryVec<TryString> = path;
         add(&mut c.component_imports, n(path.len()))?;
     }
 
     // Fields 13 and 14.
-    let export_items: &PrimaryMap<ExportIndex, Export> = export_items;
+    let export_items: &TryPrimaryMap<ExportIndex, Export> = export_items;
     add(&mut c.export_items, n(export_items.len()))?;
     let exports: &NameMap<TryString, (ExportIndex, ComponentExternData)> = exports;
     add(&mut c.export_names, n(exports.raw_iter().count()))?;
@@ -568,7 +567,7 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
     }
 
     // Fields 15 and 18.
-    let initializers: &Vec<GlobalInitializer> = initializers;
+    let initializers: &TryVec<GlobalInitializer> = initializers;
     add(&mut c.initializers, n(initializers.len()))?;
     for init in initializers {
         match init {
@@ -577,15 +576,13 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
                 match inst {
                     InstantiateModule::Static(idx, args) => {
                         leaf(idx);
-                        // The exact type is the point: a different container could count differently.
-                        #[allow(clippy::borrowed_box)]
-                        let args: &Box<[CoreDef]> = args;
+                        let args: &TryVec<CoreDef> = args;
                         add(&mut c.instantiation_args, n(args.len()))?;
                         args.iter().for_each(classify_core_def);
                     }
                     InstantiateModule::Import(idx, map) => {
                         leaf(idx);
-                        let map: &IndexMap<String, IndexMap<String, CoreDef>> = map;
+                        let map: &TryIndexMap<TryString, TryIndexMap<TryString, CoreDef>> = map;
                         for inner in map.values() {
                             add(&mut c.instantiation_args, n(inner.len()))?;
                             inner.values().for_each(classify_core_def);
@@ -629,10 +626,10 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
     }
 
     // Field 17.
-    let trampolines: &PrimaryMap<TrampolineIndex, ModuleInternedTypeIndex> = trampolines;
-    let options: &PrimaryMap<OptionsIndex, CanonicalOptions> = options;
-    let imported_resources: &PrimaryMap<ResourceIndex, RuntimeImportIndex> = imported_resources;
-    let defined_resource_instances: &PrimaryMap<DefinedResourceIndex, RuntimeComponentInstanceIndex> =
+    let trampolines: &TryPrimaryMap<TrampolineIndex, ModuleInternedTypeIndex> = trampolines;
+    let options: &TryPrimaryMap<OptionsIndex, CanonicalOptions> = options;
+    let imported_resources: &TryPrimaryMap<ResourceIndex, RuntimeImportIndex> = imported_resources;
+    let defined_resource_instances: &TryPrimaryMap<DefinedResourceIndex, RuntimeComponentInstanceIndex> =
         defined_resource_instances;
     leaf_type::<(ModuleInternedTypeIndex, RuntimeImportIndex, RuntimeComponentInstanceIndex)>();
     add(&mut c.canonical_entries, n(trampolines.len()))?;
@@ -677,14 +674,14 @@ fn classify_core_export<T: Copy>(e: &CoreExport<T>) {
     match item {
         ExportItem::Index(i) => leaf(i),
         ExportItem::Name(s) => {
-            let _: &String = s;
+            let _: &TryString = s;
         }
     }
 }
 
 fn classify_extern_data(d: &ComponentExternData) {
     let ComponentExternData { implements, external_id } = d;
-    let _: (&Option<String>, &Option<String>) = (implements, external_id);
+    let _: (&Option<TryString>, &Option<TryString>) = (implements, external_id);
 }
 
 fn classify_type_def(t: &TypeDef) {
