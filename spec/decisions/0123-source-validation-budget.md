@@ -59,3 +59,7 @@ verdicts on the host's budget, not on the source.
 ## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
 
 The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. The validation window is a capacity bound on unmetered work, not the request's deadline, so a window timeout stays 503 `unavailable` (Chris Byrd, 2026-11-10), the code the draft registers for a server at capacity. Read this record's "408 stays scoped to a terminated verb" as: a verb's wall clock, and any other request the server ends at its own deadline, is 504.
+
+## Amendment (2026-12-05, restactd#1957): built-in examples are outside the window
+
+The wall window bounds untrusted uploads. The built-in JavaScript and Python examples the host seeds at boot and on reset are operator files, so they are validated under a fixed 60 s backstop instead. On a slow node the 5 s window could elapse for a built-in, and the seed, which only logs a validation failure, left the verb undeployed (`404 verb-not-deployed`). A failure that is not a timeout still skips the example with its warning. Uploads, code replacement, policy rewrites and rollback keep the operator's window.

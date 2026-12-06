@@ -324,3 +324,82 @@ async fn source_validation_timeout_is_503_and_changes_nothing_under_process_isol
         run_paths(store, Some(dir.path()), t, "process/fs").await;
     }
 }
+
+/// The built-in examples are trusted operator files, so the upload window does not gate their seed
+/// (a slow node otherwise left `hello-py:greet` undeployed), while an upload still meets the window.
+#[tokio::test]
+async fn built_in_examples_seed_under_a_tight_window_but_uploads_still_time_out() {
+    if !have_runners() {
+        return;
+    }
+    let examples = runner("site/examples");
+    for (t, route) in [(TIERS[0], "hello:greet"), (TIERS[1], "hello-py:greet")] {
+        let w = World::new(Arc::new(crate::store::MemStore::new()), Some(SHORT_WINDOW_MS), None, t);
+        if t.media == JS {
+            crate::bootstrap::bootstrap_js_examples(&w.st, examples.to_str().unwrap());
+        } else {
+            crate::bootstrap::bootstrap_py_examples(&w.st, examples.to_str().unwrap());
+        }
+        let r = w.get(&format!("/v1/{route}?input=Ada")).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}: the seeded example {route} must answer under a {SHORT_WINDOW_MS} ms validation window: {}",
+            t.name,
+            r.text()
+        );
+        // The window keeps guarding uploads: the same executor still refuses a big source.
+        let up = w.deploy(&format!("seedguard:{}", t.name), t, &t.big("x")).await;
+        assert_timeout(&up, &format!("{} upload under the same window", t.name));
+    }
+}
+
+/// A deploy of the ~250 KiB source under the 1 ms window, straight on the executor: the trusted
+/// seed path deploys it (no timing race, unlike the ~400-byte examples), the upload path still
+/// answers the validation timeout. `process_dir` wraps the executor in a `ProcessExecutor`, whose
+/// forward must reach the trusted path or the windowed default brings the seed flake back.
+async fn trusted_seed_beats_the_window(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>, t: Tier, label: &str) {
+    let w = World::new(store, Some(SHORT_WINDOW_MS), process_dir, t);
+    let opts = || crate::wasm_exec::DeployOptions {
+        kind: crate::wasm_exec::VerbKind::Function,
+        limits: crate::wasm_exec::Limits { wall_clock_ms: 30_000, ..Default::default() },
+        source_media_type: t.media.to_string(),
+        ..crate::tests::wasi_wall_tests::wait_opts()
+    };
+    let src = t.big("trusted").into_bytes();
+    let exec = w.st.exec.clone();
+    let (trusted_route, upload_route) = (format!("trusted-seed:{}", t.name), format!("trusted-upload:{}", t.name));
+    let (e1, s1, o1) = (exec.clone(), src.clone(), opts());
+    let trusted = tokio::task::spawn_blocking(move || e1.deploy_source_trusted(&trusted_route, &s1, o1)).await.expect("join");
+    assert!(trusted.is_ok(), "{label}/{}: the trusted seed path must deploy under a {SHORT_WINDOW_MS} ms window: {:?}", t.name, trusted.err());
+    let (e2, o2) = (exec, opts());
+    let upload = tokio::task::spawn_blocking(move || e2.deploy_source(&upload_route, &src, o2)).await.expect("join");
+    assert!(
+        matches!(upload, Err(crate::wasm_exec::DeployError::ValidationTimeout)),
+        "{label}/{}: the upload path must still hit the window, got {:?}",
+        t.name,
+        upload.map(|_| ()).err().map(|e| e.to_string())
+    );
+}
+
+#[tokio::test]
+async fn trusted_seed_path_ignores_the_upload_window_in_process() {
+    if !have_runners() {
+        return;
+    }
+    for t in TIERS {
+        trusted_seed_beats_the_window(Arc::new(crate::store::MemStore::new()), None, t, "in-process").await;
+    }
+}
+
+#[tokio::test]
+async fn trusted_seed_path_ignores_the_upload_window_under_process_isolation() {
+    if !have_runners() {
+        return;
+    }
+    for t in TIERS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+        trusted_seed_beats_the_window(store, Some(dir.path()), t, "process/fs").await;
+    }
+}
