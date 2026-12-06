@@ -5246,14 +5246,22 @@ fn compose_invoke_trampoline(
     // counted in both the pool and the (still-fueled) parent store (double-spend).
     let out = if lent > 0 && caller.set_fuel(0).is_ok() {
         refund_fuel(&pool, lent);
-        let out = caller.data_mut().compose_invoke_inner(verb, input);
+        let out = timed_child_call(caller.data_mut(), verb, input);
         let reclaim = reserve_fuel(&pool, lent);
         let _ = caller.set_fuel(reclaim);
         out
     } else {
-        caller.data_mut().compose_invoke_inner(verb, input)
+        timed_child_call(caller.data_mut(), verb, input)
     };
     trap_on_own_wall_refusal(&caller.data().wall, out).map(|o| (o,))
+}
+
+/// One compose call, timed so the calling frame's own run time leaves it out.
+fn timed_child_call(state: &mut HostState, verb: String, input: Vec<u8>) -> std::result::Result<Vec<u8>, InvocationError> {
+    let started = std::time::Instant::now();
+    let out = state.compose_invoke_inner(verb, input);
+    state.wall.add_children(started.elapsed());
+    out
 }
 
 /// This frame's own refusal for starting past its wall ends the frame as a trap; a child's `timeout` is an
@@ -5287,8 +5295,8 @@ fn settle_at_wall(r: std::result::Result<Vec<u8>, InvokeError>, wall: &WallGuard
 /// component, so the limit wiring and trap classification can't drift between
 /// them. The store is returned alongside the result so the caller can read back
 /// consumed fuel and any buffered object-data writes (only `invoke_core` does). The last element is how long
-/// the guest call ran, on the monotonic clock, when it ended in a `wasmtime::Trap` (whose store fuel reading may
-/// be stale) and `None` otherwise.
+/// the guest call ran its own code, on the monotonic clock and without the time inside its compose calls, when it
+/// ended in a `wasmtime::Trap` (whose store fuel reading may be stale) and `None` otherwise.
 fn instantiate_and_call(
     engine: &wasmtime::Engine,
     pre: &VerbPre,
@@ -5328,7 +5336,7 @@ fn instantiate_and_call(
             }
         }
     })();
-    let ran = started.elapsed();
+    let ran = started.elapsed().saturating_sub(store.data().wall.in_children());
     let r = settle_at_wall(r, &store.data().wall);
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
@@ -5356,9 +5364,22 @@ struct WallGuard {
     /// even if the guest caught the refusal and returned its own error. The compose trampoline reads it
     /// to tell this frame's own refusal, which traps, from a child's `timeout`, which is a value.
     refused: std::sync::atomic::AtomicBool,
+    /// Nanoseconds this frame spent inside its compose calls, which its own run time excludes: the children
+    /// are charged for theirs, and a parent that traps after catching them must not pay it again.
+    in_children_ns: std::sync::atomic::AtomicU64,
 }
 
 impl WallGuard {
+    /// Counts a compose call that took `took` toward the time this frame was not running its own code.
+    fn add_children(&self, took: std::time::Duration) {
+        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self.in_children_ns.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_add(ns)));
+    }
+
+    fn in_children(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.in_children_ns.load(Ordering::Acquire))
+    }
+
     fn arm(&mut self, ticks: u64, tick_ms: u64) {
         let tick = std::time::Duration::from_millis(tick_ms.max(1));
         let wall = tick.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX));

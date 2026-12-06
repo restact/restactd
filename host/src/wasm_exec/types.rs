@@ -623,7 +623,7 @@ pub const DEFAULT_VERB_FUEL: u64 = 200_000_000;
 /// run time: what it really burned cannot exceed that, and an instant trap forfeits almost nothing. Too low
 /// reopens a small quota evasion; too high lets a wall stop overcharge more. The rate-pinning test in
 /// `trap_fuel_refund_tests` fails if hardware outruns half of it.
-pub const FUEL_PER_US_CEILING: u64 = 10_000;
+pub const FUEL_PER_US_CEILING: u64 = 120_000;
 
 /// The most fuel a frame can burn in `ran` of wall time.
 pub(crate) fn fuel_burnable_in(ran: std::time::Duration) -> u64 {

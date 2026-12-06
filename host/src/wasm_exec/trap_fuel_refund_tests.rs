@@ -40,7 +40,10 @@ const WALL_MS: u64 = 10_000;
 
 /// Counts local 0 (a parameter) down in a loop with no call, leaving it zero.
 fn burn() -> String {
-    format!("(local.set 0 (i32.const {LOOP_ITERATIONS})) (loop $l (local.set 0 (i32.sub (local.get 0) (i32.const 1))) (br_if $l (local.get 0)))")
+    burn_n(LOOP_ITERATIONS)
+}
+fn burn_n(n: u64) -> String {
+    format!("(local.set 0 (i32.const {n})) (loop $l (local.set 0 (i32.sub (local.get 0) (i32.const 1))) (br_if $l (local.get 0)))")
 }
 /// A load past the end of memory, from an address the loop's result decides.
 const OUT_OF_BOUNDS: &str = "(drop (i32.load (i32.add (local.get 0) (i32.const -16))))";
@@ -94,7 +97,21 @@ fn rig(be: Be, stored: Stored) -> Rig {
 /// A parent that composes `child` and returns the code of the child's error, or the child's output when it
 /// succeeds. Its allocator never reuses memory, so the code survives the message being written after it.
 fn composing_guest(child: &str) -> Vec<u8> {
+    composing_guest_calls(child, 1, false)
+}
+
+/// The same parent calling `child` `calls` times; with `then_trap` it ends in `unreachable` instead of returning.
+fn composing_guest_calls(child: &str, calls: usize, then_trap: bool) -> Vec<u8> {
     let len = child.len();
+    let invoke = format!("(call $invoke (i32.const 128) (i32.const {len}) (i32.const 0) (i32.const 0) (i32.const 96))").repeat(calls);
+    let tail = if then_trap {
+        "(unreachable)"
+    } else {
+        "(i32.store (i32.const 0) (i32.const 0))
+      (i32.store (i32.const 4) (i32.load (i32.const 100)))
+      (i32.store (i32.const 8) (i32.load (i32.const 104)))
+      (i32.const 0)"
+    };
     let src = format!(
         r#"(component
   (import "rest-act:plugin/compose@0.1.0" (instance $c
@@ -118,11 +135,8 @@ fn composing_guest(child: &str) -> Vec<u8> {
     (import "c" "invoke" (func $invoke (param i32 i32 i32 i32 i32)))
     (data (i32.const 128) "{child}")
     (func (export "invoke") (param i32 i32) (result i32)
-      (call $invoke (i32.const 128) (i32.const {len}) (i32.const 0) (i32.const 0) (i32.const 96))
-      (i32.store (i32.const 0) (i32.const 0))
-      (i32.store (i32.const 4) (i32.load (i32.const 100)))
-      (i32.store (i32.const 8) (i32.load (i32.const 104)))
-      (i32.const 0)))
+      {invoke}
+      {tail}))
   (core instance $i (instantiate $m (with "m" (instance $mi)) (with "c" (instance $ci))))
   (type $err0 (record (field "code" string) (field "message" string)))
   (export $err "invocation-error" (type $err0))
@@ -205,7 +219,7 @@ fn an_instant_trap_at_a_huge_grant_is_charged_far_less_than_the_grant() {
         if be == Be::InProc {
             assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} a trap, not a fuel or wall stop: {result:?}");
         }
-        assert!(charged < 1_000_000_000, "{n} an instant trap ran for microseconds but the caller was charged {charged} of its {GRANT} grant");
+        assert!(charged < GRANT / 5, "{n} an instant trap ran for microseconds but the caller was charged {charged} of its {GRANT} grant");
     }
 }
 
@@ -303,7 +317,8 @@ fn a_verb_that_returns_its_own_error_is_charged_what_it_burned() {
 
 /// A wall-clock stop in a loop is charged at least what it burned (an epoch interrupt traps mid-loop like any
 /// other, and the check does not save the counter) and at most what its run time can burn, not its grant. The
-/// grant is far past what 300 ms can burn, so the fuel limit is not what ends it. Under isolation the bound is on
+/// grant is far past what 100 ms can burn, so the fuel limit is not what ends it, and the bound is under the grant
+/// so it can fail. Under isolation the bound is on
 /// the worker's own run time, the one the frame measures.
 #[test]
 fn a_verb_stopped_by_its_wall_is_charged_at_least_what_it_burned() {
@@ -311,15 +326,15 @@ fn a_verb_stopped_by_its_wall_is_charged_at_least_what_it_burned() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let r = route("wall");
-        let l = Limits { fuel: 50_000_000_000, wall_clock_ms: 300, ..Limits::default() };
+        let l = Limits { fuel: 100_000_000_000, wall_clock_ms: 100, ..Limits::default() };
         deploy(&rig, &r, &guest(false, "(loop $l (br $l))"), l, None, false);
         let (result, charged) = run(&rig, &r);
         assert!(result.is_err(), "{n} the verb is stopped: {result:?}");
         if be == Be::InProc {
             assert!(matches!(result, Err(InvokeError::Timeout)), "{n} stopped by the wall, not by fuel: {result:?}");
         }
-        assert!(charged >= 5_000_000, "{n} 300 ms of looping burns millions of units, but the caller was charged {charged}");
-        let most = fuel_burnable_in(Duration::from_millis(l.wall_clock_ms + 2_000));
+        assert!(charged >= 5_000_000, "{n} 100 ms of looping burns millions of units, but the caller was charged {charged}");
+        let most = fuel_burnable_in(Duration::from_millis(l.wall_clock_ms + 500));
         assert!(charged <= most, "{n} a wall stop is charged for its run time, not its {} grant: {charged} over {most}", l.fuel);
     }
 }
@@ -360,6 +375,33 @@ fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_at_least_
         let (result, charged) = run(&rig, &parent);
         assert_eq!(result.unwrap_or_else(|e| panic!("{n} the parent catches the trap at default limits: {e:?}")), b"trap", "{n} the child ran and trapped");
         assert!(charged >= MIN_BURNED, "{n} the child burned at least {MIN_BURNED} fuel but the tree was charged {charged}");
+    }
+}
+
+/// A parent catches two children that loop and trap, then traps at once itself. Its forfeit is capped by its own
+/// run time, which leaves out the time inside its compose calls, so the tree is charged the two children's grants
+/// (each child's stale leftover is its grant, and its run time is far past what the cap needs) and little more.
+/// If the children's time counted for the parent too, its cap would reach its whole 4G grant and the charge would
+/// be about 8G, so the bound is 1.5 times the children's 4G.
+#[test]
+fn a_parent_that_traps_after_catching_trapping_children_is_not_charged_their_time_again() {
+    const CHILD_GRANT: u64 = 2_000_000_000;
+    // About 900M fuel and 100 ms or more of looping per child.
+    const CHILD_ITERATIONS: u64 = 150_000_000;
+    for (be, stored) in combos() {
+        let n = format!("[{be:?}/{stored:?}]");
+        let rig = rig(be, stored);
+        let child = route("child");
+        let parent = route("parent");
+        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn_n(CHILD_ITERATIONS))), Limits { fuel: CHILD_GRANT, ..limits() }, None, false);
+        deploy(&rig, &parent, &composing_guest_calls(&child, 2, true), Limits { fuel: 2 * CHILD_GRANT, ..limits() }, Some(&child), false);
+        let (result, charged) = run(&rig, &parent);
+        assert!(result.is_err(), "{n} the parent traps after the children: {result:?}");
+        if be == Be::InProc {
+            assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} the parent's own trap, not a fuel or wall stop: {result:?}");
+        }
+        assert!(charged >= 6 * CHILD_ITERATIONS, "{n} the children burned at least {} fuel but the tree was charged {charged}", 6 * CHILD_ITERATIONS);
+        assert!(charged < 3 * CHILD_GRANT, "{n} the parent's instant trap was charged the children's time again: {charged} over {}", 3 * CHILD_GRANT);
     }
 }
 
@@ -447,7 +489,8 @@ fn a_composed_child_stopped_by_a_host_error_after_a_loop_is_charged_what_it_burn
 // ---- a lifecycle hook -----------------------------------------------------------------------------------
 
 /// A hook is its own tree, billed to its registrant through `debit_hook`: one that burns the loop and traps is
-/// charged at least what it burned, however the write that fired it ends.
+/// charged at least what it burned, however the write that fired it ends. The first write of an object fires
+/// `onCreate`, so the hook sits on the object the write creates.
 #[test]
 fn a_lifecycle_hook_that_traps_after_a_loop_is_charged_to_its_registrant() {
     for (be, stored) in combos() {
@@ -457,7 +500,7 @@ fn a_lifecycle_hook_that_traps_after_a_loop_is_charged_to_its_registrant() {
         let mut o = opts(VerbKind::Action, false, false);
         o.limits = limits();
         o.policy = crate::policy::Policy::default_for("alice");
-        rig.exec.deploy(&format!("{root}:onChange"), &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), o).expect("deploys the hook");
+        rig.exec.deploy(&format!("{root}/o1:onCreate"), &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), o).expect("deploys the hook");
         let mut attrs = crate::store::Attrs::new();
         attrs.insert("n".into(), serde_json::json!(1));
         rig.exec.object_put(&format!("{root}/o1"), &who("alice"), attrs, None).unwrap_or_else(|e| panic!("{n} the write succeeds, the hook's trap is not its error: {e:?}"));

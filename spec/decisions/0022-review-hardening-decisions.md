@@ -91,10 +91,11 @@ together rather than as one ADR each.
     grant minus only what was burned before the last save: in a call-free loop, about the whole grant. A frame
     whose guest call ends in a `wasmtime::Trap` is therefore charged on the tenant quota what the pool
     measured plus min(its stale remainder, R times its elapsed time). R is one named constant, a ceiling on
-    fuel per nanosecond above what any call-free loop reaches, and a test pins it at twice the fastest rate
-    measured. The elapsed time is the frame's own, on the monotonic clock, from just before its guest call to
-    its return or trap, taken in the process that runs the frame (the worker, under isolation); a parent's
-    includes its children's, which only overcharges. What the frame really burned cannot exceed R times its
+    fuel per nanosecond above what any call-free loop reaches, and a test alarms when any call-free loop shape
+    exceeds half of it. The elapsed time is the frame's own, on the monotonic clock, from just before its guest call to
+    its return or trap, taken in the process that runs the frame (the worker, under isolation); it leaves
+    out the time inside the frame's compose calls, which the callees are charged for themselves, so a parent
+    that traps after catching trapped children does not pay their time again. What the frame really burned cannot exceed R times its
     elapsed time, so the part the pool did not measure is always covered, an instant trap (`unreachable`)
     forfeits almost nothing, and a wall stop is charged at most R times its wall. The guarantee is on CPU
     time: a frame that ran a call-free stretch before trapping is charged R fuel for each nanosecond it ran,
@@ -107,7 +108,11 @@ together rather than as one ADR each.
     error of its own, or that a host call ended, was measured at a call that saved the counter, and is
     charged what it burned.
 
-    TODO: Measured on odyssey: <rates> fuel/ns; R = <value>.
+    Measured on odyssey (2026-12-05), peak over three runs: empty countdown 9.2, i32.add chain 36.6,
+    local.get/local.set shuffles 33.1, i32.load/i32.store 27.8 fuel/ns. R is 120 fuel/ns, 3.3 times the peak,
+    and the test alarms if any shape exceeds R/2 = 60. R times the 2 s default wall is 240G, past the 100G
+    per-verb fuel ceiling, so in practice a wall stop is charged its whole grant and the cap mainly bounds
+    instant and early traps.
 
 ## Operational consequences
 
