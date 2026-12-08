@@ -12,7 +12,7 @@ joins two runs of the native and Node items into `../results.json`. The memory f
 memories' byte length after the call, which never shrinks, so it is the instance's peak and must equal the native
 harness's figure to the 64 KiB page.
 
-`package.json` overrides jco-std's exact `minimatch` pin to a release with the GHSA-g3hv-75wg-m249 fix. jco-std
+`package.json` overrides jco-std's exact `minimatch` pin to a release with the GHSA-g3hv-75wg-m249 and GHSA-3924-r96c-gp9w fixes. jco-std
 declares minimatch but never imports it. Drop the override once a jco-std release pins a fixed minimatch.
 
 The `tar` override takes tar 7's advisories out of the tree (a security fix, so it skips the dependency cooldown).
