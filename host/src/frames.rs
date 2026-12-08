@@ -43,18 +43,9 @@ const COMMIT_GRANT: u8 = 1;
 const COMMIT_LATE: u8 = 0;
 /// A `forfeit` frame's payload: one big-endian `u64`.
 const FORFEIT_PAYLOAD: usize = 8;
-/// How long after the exchange ends the reader still tallies forfeits, so the ones the killed worker wrote last are
-/// counted. Past it the reader stops even if a process that escaped the worker still holds the pipe.
+/// How long the reader keeps tallying while the kill lands, which also bounds a flood from a process that escaped the
+/// worker and holds the pipe. A 64 KiB pipe holds about 5,000 13-byte frames, which the reader clears in milliseconds.
 const FORFEIT_DRAIN: Duration = Duration::from_millis(250);
-
-/// Marks the exchange over when `serve_exchange` returns, whichever way.
-struct EndOnDrop(ExchangeDeadline);
-
-impl Drop for EndOnDrop {
-    fn drop(&mut self) {
-        self.0.end();
-    }
-}
 /// How long past the grace a kill still counts as cutting a granted commit (the parent polls for the exit).
 const COMMIT_KILL_SLACK: Duration = Duration::from_secs(1);
 
@@ -515,6 +506,15 @@ impl ExchangeDeadline {
     }
 }
 
+/// Marks the exchange over when `serve_exchange` returns, whichever way.
+struct EndOnDrop(ExchangeDeadline);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// A plain deadline: `commit` requests are granted while it has not passed, and move nothing.
 #[cfg(test)]
 impl From<Instant> for ExchangeDeadline {
@@ -684,7 +684,7 @@ where
             let mut out = child_stdout;
             loop {
                 let res = read_frame(&mut out, worker_cap);
-                // Tallied here, never queued, so a kill still finds what the pipe delivered (ADR-0180, 2026-12-08).
+                // Tallied here, never queued, so a kill still finds what the pipe delivered (ADR-0180).
                 if let Ok(f) = &res {
                     if f.ty == FrameType::Forfeit {
                         if tally.drained() {
@@ -833,9 +833,7 @@ impl<R: Read, W: Write> AskChannel<R, W> {
         }
     }
 
-    /// Writes one `forfeit` frame through the handle the queries use, so it never interleaves with another frame.
-    /// A failed write is dropped: the figure only matters if the worker is killed, and the verb's outcome must not
-    /// depend on it.
+    /// Writes one `forfeit` frame under the io lock. A failed write is dropped: the verb's outcome never depends on it.
     pub(crate) fn forfeit(&self, fuel: u64) {
         let _ = write_frame(&mut self.io.lock_safe().writer, FrameType::Forfeit, &fuel.to_be_bytes());
     }
@@ -869,9 +867,7 @@ pub(crate) fn write_reply(payload: &[u8]) -> Result<(), FrameError> {
     }
 }
 
-/// Reports fuel a trapped frame left unmeasured, so the parent can charge it if the worker is killed before it
-/// replies. A no-op outside a worker (the channel is open only there), and a send failure changes nothing: the
-/// verb's outcome never depends on it.
+/// Reports a trapped frame's forfeit to the parent (ADR-0180). A no-op outside a worker, and a send failure changes nothing.
 pub(crate) fn report_forfeit(fuel: u64) {
     if fuel == 0 {
         return;

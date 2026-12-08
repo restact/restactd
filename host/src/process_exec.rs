@@ -1436,8 +1436,7 @@ impl ProcessExecutor {
                     log_commit_overrun(&kill_at);
                 }
                 return match e {
-                    // A killed worker reports no usage; the forfeits it sent before the kill ride in the fuel slot
-                    // and `charged_fuel` adds them to the limit.
+                    // The forfeits read before the kill ride in the fuel slot; `charged_fuel` adds them to the limit.
                     ExchangeError::Deadline => (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None),
                     _ if cut_at_deadline => (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None),
                     // A reply frame over the limit is refused from its header, so the hook usage in it is never
@@ -2373,10 +2372,8 @@ impl ProcessExecutor {
             }
             other => other,
         };
-        // A worker the parent had to kill reports no usage, so the caller is charged the root verb's whole fuel
-        // limit plus the forfeits its trapped frames reported before the kill: a run cut off outside wasm is
-        // never free. The span and the fuel metric record `consumed_fuel`, which on a kill is that forfeit sum
-        // (the in-process figure includes forfeits too); the limit is a charge, not consumption.
+        // A kill reports no usage: charge the root limit plus the forfeits read before it (ADR-0180). The span and
+        // fuel metric record `consumed_fuel`, which on a kill is that forfeit sum, as in-process.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
         self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
@@ -5998,9 +5995,7 @@ mod tests {
     #[cfg(unix)]
     const KILL_LIMIT: u64 = 10_000_000;
 
-    /// A killed worker reports no usage, so the call is charged the root limit plus the forfeits its trapped
-    /// frames sent before the kill (the same sum the in-process tree charges, with the limit standing in for the
-    /// measure). The stub stalls after printing exactly what a real worker writes.
+    /// A killed worker is charged the root limit plus the forfeits it sent before the kill.
     #[test]
     #[cfg(unix)]
     fn a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported() {
