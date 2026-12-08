@@ -16,11 +16,14 @@ import yaml
 NIGHTLY_CRON = '23 6 * * 1'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
 # change to publish updates this digest in the same change.
-PUBLISH_FROZEN_SHA256 = '0dd9611169e6f8dc863610be549e6af6adcd2bf467b8ca751f806cab52218eaa'
+PUBLISH_FROZEN_SHA256 = '9ac2353c776935e358fd830c506c56c295176212b1eb65e31ed2000c39f0c5bf'
 ROUTED = "${{ github.event.repository.private == true && '%s' || 'ubuntu-latest' }}"
 PIN = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
 RETENTION = "${{ github.event.repository.private == true && 1 || 7 }}"
 NOT_PRIVATE = "github.event.repository.private != true"
+# `private == false` is true for a missing field too (null and false both coerce to 0), so publish compares the
+# JSON text, which is 'null' when the field is absent.
+CONFIRMED_PUBLIC = "toJSON(github.event.repository.private) == 'false'"
 IS_PRIVATE = "${{ github.event.repository.private == true }}"
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
@@ -177,8 +180,8 @@ def check_release(t, d):
     if pub.get('environment') != 'release':
         out.append('R08-PUBLISH publish: environment must be release')
     c = str(pub.get('if', ''))
-    if "github.event_name == 'push'" not in c or 'github.event.repository.private == false' not in c:
-        out.append('R08-PUBLISH publish: if must require a push event and a repository confirmed public (private == false)')
+    if "github.event_name == 'push'" not in c or CONFIRMED_PUBLIC not in c:
+        out.append(f'R08-PUBLISH publish: if must require a push event and a repository confirmed public ({CONFIRMED_PUBLIC})')
     priv = {'id-token', 'attestations', 'packages'}
     for n, job in jobs.items():
         p = job.get('permissions') or {}
@@ -350,7 +353,7 @@ def makefile_recipe(target):
 
 def published_if(d):
     return ("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' "
-            "&& github.event.repository.private == false && !cancelled() && !failure()")
+            f"&& {CONFIRMED_PUBLIC} && !cancelled() && !failure()")
 
 
 def packs_runners(text):
@@ -371,7 +374,7 @@ def check_release_r1(t, d):
     if norm(pub.get('if', '')) != want_pub:
         out.append(f'R22-PUBLISH-IF publish: if must be exactly [{want_pub}], got [{norm(pub.get("if", ""))}]')
     if norm(jobs['build-hosted'].get('if', '')) != NOT_PRIVATE:
-        out.append(f'R23-HOSTED-IF build-hosted: if must be exactly [{NOT_PRIVATE}] (the event payload is not guaranteed on every trigger), got [{norm(jobs["build-hosted"].get("if", ""))}]')
+        out.append(f'R23-HOSTED-IF build-hosted: if must be exactly [{NOT_PRIVATE}] (an unknown value counts as public), got [{norm(jobs["build-hosted"].get("if", ""))}]')
     for n, job in jobs.items():
         if n == 'publish':
             continue
@@ -882,13 +885,14 @@ _is_calpair = lambda x: 'check-calibrated-pair.sh' in x.get('run', '')
 # is reported. `mutator` returns False when the mutation could not be applied (the feature is absent).
 REAL_MUTANTS = [
     ('publish: && changed to ||', lambda d: _pub_if(d, lambda c: c.replace(' && ', ' || ', 1)), 'R22-PUBLISH-IF'),
-    ('publish: decided on the private side', lambda d: _pub_if(d, lambda c: c.replace('private == false', 'private == true')), 'R22-PUBLISH-IF'),
-    ('publish: an unknown visibility counts as public', lambda d: _pub_if(d, lambda c: c.replace('private == false', 'private != true')), 'R22-PUBLISH-IF'),
+    ('publish: decided on the private side', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, "toJSON(github.event.repository.private) == 'true'")), 'R22-PUBLISH-IF'),
+    ('publish: an unknown visibility counts as public', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, 'github.event.repository.private != true')), 'R22-PUBLISH-IF'),
+    ('publish: a missing field counts as public (private == false coerces null to false)', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, 'github.event.repository.private == false')), 'R22-PUBLISH-IF'),
     ('publish: always() for !cancelled() && !failure()', lambda d: _pub_if(d, lambda c: c.replace('!cancelled() && !failure()', 'always()')), 'R22-PUBLISH-IF'),
     ('publish: the tag-ref condition dropped', lambda d: _pub_if(d, lambda c: c.replace("startsWith(github.ref, 'refs/tags/v') && ", '')), 'R22-PUBLISH-IF'),
     ('publish: the repository pin dropped', lambda d: _pub_if(d, lambda c: c.replace("github.repository == 'stackumi/restactd' && ", '')), 'R22-PUBLISH-IF'),
-    ('publish: the visibility guard dropped', lambda d: _pub_if(d, lambda c: c.replace('github.event.repository.private == false && ', '')), 'R22-PUBLISH-IF'),
-    ('publish: decided on the repository id', lambda d: _pub_if(d, lambda c: c.replace('github.event.repository.private == false', "github.repository_id != '42'")), 'R22-PUBLISH-IF'),
+    ('publish: the visibility guard dropped', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC + ' && ', '')), 'R22-PUBLISH-IF'),
+    ('publish: decided on the repository id', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, "github.repository_id != '42'")), 'R22-PUBLISH-IF'),
     ('build-hosted: if inverted', lambda d: _sub_if(d['jobs']['build-hosted'], "github.event.repository.private != true", "github.event.repository.private == true"), 'R23-HOSTED-IF'),
     ('--push added to a non-publish job', lambda d: _add_step(d['jobs']['build-linux-x86_64'], {'run': 'docker buildx build --push -t x .'}), 'R24-NOPUSH'),
     ('the checksums attestation step given an if:', _attest_if, 'R25-ATTEST-IF'),
@@ -1711,9 +1715,10 @@ MUTANTS = [
     ('release', 'publish on a self-hosted pool', "    runs-on: ubuntu-latest\n    environment: release", "    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}\n    environment: release", 'R08-PUBLISH'),
     ('release', 'publish without the release environment', "    environment: release\n", "", 'R08-PUBLISH'),
     ('release', 'publish that also runs on dispatch', "github.event_name == 'push' && ", "", 'R08-PUBLISH'),
-    ('release', 'publish that ignores a private repository', " && github.event.repository.private == false && !cancelled()", " && !cancelled()", 'R08-PUBLISH'),
-    ('release', 'publish that runs on a private repository', "github.event.repository.private == false && !cancelled()", "github.event.repository.private == true && !cancelled()", 'R08-PUBLISH'),
-    ('release', 'publish that runs when visibility is unknown', "github.event.repository.private == false && !cancelled()", "github.event.repository.private != true && !cancelled()", 'R08-PUBLISH'),
+    ('release', 'publish that ignores a private repository', " && " + CONFIRMED_PUBLIC + " && !cancelled()", " && !cancelled()", 'R08-PUBLISH'),
+    ('release', 'publish that runs on a private repository', CONFIRMED_PUBLIC + " && !cancelled()", "toJSON(github.event.repository.private) == 'true' && !cancelled()", 'R08-PUBLISH'),
+    ('release', 'publish that runs when visibility is unknown', CONFIRMED_PUBLIC + " && !cancelled()", "github.event.repository.private != true && !cancelled()", 'R08-PUBLISH'),
+    ('release', 'publish that treats a missing field as public', CONFIRMED_PUBLIC + " && !cancelled()", "github.event.repository.private == false && !cancelled()", 'R08-PUBLISH'),
     ('release', 'id-token granted to a build job', "  build-hosted:\n    needs: [preflight, runners]\n", "  build-hosted:\n    permissions:\n      id-token: write\n    needs: [preflight, runners]\n", 'R09-PRIV'),
     ('release', 'a cache in a build', "      - run: scripts/release/build-runners.sh\n", "      - uses: actions/cache@8d9e4a1c5b7f3a2d6e0c9b8a7f6e5d4c3b2a1f0e # v4\n        with:\n          path: target\n          key: k\n      - run: scripts/release/build-runners.sh\n", 'R-BANNED'),
     ('release', 'a QEMU step', "      - uses: docker/setup-buildx-action", "      - uses: docker/setup-qemu-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3\n      - uses: docker/setup-buildx-action", 'R-BANNED'),

@@ -225,8 +225,7 @@ unknown value runs hosted. GitHub puts the repository's details in the payload o
 ([changelog](https://github.blog/changelog/2022-09-27-github-actions-additional-information-available-in-github-event-payload-for-scheduled-workflow-runs)).
 Each self-hosted job opens with a step that asks the API whether the repository is private and fails
 unless the answer is exactly `true` (a guard against our own misconfiguration), and
-`make check-runner-routing` keeps the expression and that step in place and refuses a literal
-repository id anywhere under `.github/`, `scripts/` and `docs/`. The hosted runners are smaller than the self-hosted
+`make check-runner-routing` pins the expression and that step, word for word, in every routed job. The hosted runners are smaller than the self-hosted
 ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
 before treating it as a regression.
 

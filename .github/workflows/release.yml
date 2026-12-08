@@ -16,9 +16,9 @@
 # Where jobs run (restact#470 routing, the cost switch described in ci.yml):
 #   preflight, verify, publish-nightly         routed arc-light
 #   runners, build-linux-x86_64, image         routed arc-restact
-#   build-hosted (aarch64 linux, macOS arm64)  hosted by necessity (no such ARC node); skipped in the private repository
+#   build-hosted (aarch64 linux, macOS arm64)  hosted by necessity (no such ARC node); skipped while the repository is private
 #   docs                                       hosted: Docker for Structurizr and the Playwright image, and public
-#                                              registries; skipped in the private repository
+#                                              registries; skipped while the repository is private
 #   publish-nightly                            only while the repository is private, contents: write and
 #                                              nothing else, no environment
 #   publish                                    the literal ubuntu-latest, never a self-hosted pool; runs only
@@ -28,10 +28,11 @@
 # provenance names a hosted runner (`gh attestation verify --deny-self-hosted-runners` accepts it).
 #
 # No cache of any kind (actions/cache, a rust-cache action, buildx gha): a tag build must not read
-# what a pull request could have written. Every artifact is kept for seven days in the public repository, so a
-# re-run of a failed publish still finds them, and for one day in the private one (a dry run or a nightly).
-# The private-repository gates read `github.event.repository.private`, which every trigger here carries; an
-# unknown value counts as public, except in `publish`, which needs a confirmed-public repository.
+# what a pull request could have written. Every artifact is kept for seven days once the repository is public, so a
+# re-run of a failed publish still finds them, and for one day while it is private (a dry run or a nightly).
+# The visibility gates read `github.event.repository.private`, which every trigger here carries; an unknown
+# value counts as public, except in `publish`, which compares toJSON(...) == 'false' because `== false` is also
+# true for a missing field (null and false both coerce to 0).
 #
 # The asset set is derived in scripts/release/checksums.sh; the release ritual is in plugins/README.md.
 # Verify an asset with
@@ -486,7 +487,7 @@ jobs:
   publish:
     name: publish GitHub Release
     needs: [preflight, verify, image]
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' && github.event.repository.private == false && !cancelled() && !failure() }}
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' && toJSON(github.event.repository.private) == 'false' && !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 30

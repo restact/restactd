@@ -256,7 +256,7 @@ jobs:
 
   publish:
     needs: [preflight, verify, runners, build-linux-x86_64, build-hosted, image]
-    if: ${{ github.event_name == 'push' && github.event.repository.private == false && !cancelled() && !failure() }}
+    if: ${{ github.event_name == 'push' && toJSON(github.event.repository.private) == 'false' && !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 30
