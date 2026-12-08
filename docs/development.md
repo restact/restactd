@@ -215,21 +215,25 @@ change touches its inputs. A pull request that is ready for review also runs the
 and the unit tests first, then restactd's own tests and the black-box suites. Each later push runs
 them again, so a draft is a cheap place for work in progress.
 
-In the public repository every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
-runs, and pull requests, forks included. The self-hosted runners serve only a private repository
-and are not registered to the public one. That registration is the
+Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
+runs, and pull requests, forks included. The self-hosted runners serve the repository only while it is
+private and are not registered to it once it is public. That registration is the
 control; the workflow files enforce nothing, because a pull request runs its own copy of them. The
-`runs-on` expression in [`ci.yml`](../.github/workflows/ci.yml) only picks the runner for cost and
-speed, each self-hosted job opens with a step that fails if it finds itself on a non-hosted runner
-outside that private repository (a guard against our own misconfiguration), and `make check-runner-routing`
-keeps the expression and that step in place. The hosted runners are smaller than the self-hosted
+`runs-on` expression in [`ci.yml`](../.github/workflows/ci.yml) reads `github.event.repository.private`
+and picks the self-hosted runner only when it is `true`, so the flip needs no workflow edit, and an
+unknown value runs hosted. GitHub puts the repository's details in the payload of scheduled runs too
+([changelog](https://github.blog/changelog/2022-09-27-github-actions-additional-information-available-in-github-event-payload-for-scheduled-workflow-runs)).
+Each self-hosted job opens with a step that asks the API whether the repository is private and fails
+unless the answer is exactly `true` (a guard against our own misconfiguration), and
+`make check-runner-routing` keeps the expression and that step in place and refuses a literal
+repository id anywhere under `.github/`, `scripts/` and `docs/`. The hosted runners are smaller than the self-hosted
 ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
 before treating it as a regression.
 
 Once a week, [`weekly-package.yml`](../.github/workflows/weekly-package.yml) checks that every crate
 we publish would still publish: `make package-check-verify` builds each workspace crate from its own
 `.crate` against the live crates.io index, and `make sdk-package-check` dry-runs `restact-sdk`.
-Nothing is uploaded. It runs only in the public repository, on a GitHub-hosted runner, and a red run
+Nothing is uploaded. It runs only once the repository is public, on a GitHub-hosted runner, and a red run
 is the signal. The heavy CI jobs keep the fast offline form, `make package-check`.
 
 A workflow run from a fork waits for a maintainer to approve it, for every outside collaborator.

@@ -1,6 +1,6 @@
 # Weekly, informational: would `cargo publish` succeed for every crate we publish (restact#529)? The heavy CI
 # jobs package offline with --no-verify; this builds each .crate against the live crates.io index. Nothing is
-# uploaded. Skipped in the private archive (matched by repository id, as in ci.yml's runner routing).
+# uploaded. Skipped while the repository is private (visibility routing, as in ci.yml).
 name: weekly-package
 
 on:
@@ -14,7 +14,7 @@ permissions:
 jobs:
   package:
     name: cargo package (verify, online) — every published crate
-    if: ${{ github.repository_id != '1255628624' }}
+    if: ${{ github.event.repository.private != true }}
     runs-on: ubuntu-latest
     # A cold build of every workspace crate from its package, plus restact-sdk.
     timeout-minutes: 60

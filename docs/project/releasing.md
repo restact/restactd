@@ -103,7 +103,7 @@ The smoke boots one host under process isolation, which refuses to start without
 
 ## The release workflow
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. A manual run also takes a `channel` input, `dry-run` by default or `nightly`, and a weekly schedule builds nightlies in the private repository; see [Nightly prereleases](../../plugins/README.md#nightly-prereleases). The jobs:
+Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. A manual run also takes a `channel` input, `dry-run` by default or `nightly`, and a weekly schedule builds nightlies while the repository is private; see [Nightly prereleases](../../plugins/README.md#nightly-prereleases). The jobs:
 
 1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty, that the commit is on `main` and, once another `v*` tag exists, that the bridge pins in `plugins/restact-client/mcp/restact-pins.env` are filled and consistent (the first `v*` tag must carry empty pins).
 2. The runner components and the binaries are built (each build leg runs `make notices-graph-check`, and the `runners` job runs `make notices-verify`): Linux x86_64 and aarch64, macOS, and a tarball of the runners. In parallel the `docs` job builds this documentation with the full `make docs-site-check` gate, under `DOCS_SITE=https://restact.org` and `DOCS_BASE=/docs`, and packs it with `scripts/release/docs-tarball.sh`. The private dry run skips that job.
