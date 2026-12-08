@@ -371,3 +371,7 @@ Tests come first and pin these cases:
 ## Amendment 2026-11-03: U+0000 (restactd#863, ADR-0140)
 
 D2's normalization also refuses a string or member name holding U+0000 (`400 invalid-input` / verb-tier `invalid-input`), because PostgreSQL cannot store it.
+
+## Amendment 2026-12-08: the raw-value member name (restactd#1982)
+
+D2's normalization, and `strict_json`, also refuse the member name `$serde_json::private::RawValue` at any depth, and a property of that name (`400 invalid-input` / verb-tier `invalid-input`). When serde_json deserializes into a `Value`, it parses the string under that member as JSON and the result replaces the enclosing object, so a stored one would read back changed or unreadable, and a repeat or U+0000 inside the string would skip every check here. The validator that refuses repeated member names refuses the name too, so every body that rule covers (`POST /mcp` included) refuses it before authorization. The same refusal covers a verb's declared schema (now strictly parsed) and a property default, the other stored `Value`s, and a restore or checkpoint verification refuses a store holding one wherever it sits in a file.

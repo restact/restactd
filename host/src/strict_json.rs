@@ -7,6 +7,8 @@
 //! [`from_slice`] refuses a string or member name holding U+0000 too (#863: PostgreSQL cannot store it).
 //! [`from_slice_allow_nul`] admits it, for output the host does not store.
 //!
+//! Every parser here also refuses the member name serde_json reserves for raw values (ADR-0136, amendment 2026-12-08).
+//!
 //! Use [`from_slice`] at every site that parses a request body the host acts on. Verb input
 //! is handed to the guest unparsed; a `json` property value a guest hands back does come through here.
 
@@ -17,8 +19,11 @@ use std::fmt;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
+use crate::canonical_json::RAW_VALUE_KEY;
+
 const DUPLICATE: &str = "duplicate member name";
 const NUL: &str = "U+0000 is not allowed in a string or member name";
+const RESERVED: &str = "reserved member name";
 
 struct Strict<const REFUSE_NUL: bool>(Value);
 
@@ -77,6 +82,9 @@ impl<'de, const REFUSE_NUL: bool> Visitor<'de> for StrictVisitor<REFUSE_NUL> {
             if REFUSE_NUL && k.contains('\0') {
                 return Err(de::Error::custom(NUL));
             }
+            if k == RAW_VALUE_KEY {
+                return Err(reserved());
+            }
             if out.contains_key(&k) {
                 return Err(duplicate(&k));
             }
@@ -104,10 +112,10 @@ pub(crate) fn from_slice_allow_nul(body: &[u8]) -> Result<Value, serde_json::Err
 }
 
 /// Validates a body without building a value: a unit-valued visitor that keeps only the
-/// member names of the object it is inside.
-struct Check;
+/// member names of the object it is inside. It refuses [`RAW_VALUE_KEY`], and a repeated name unless `NAME_ONLY`.
+struct Check<const NAME_ONLY: bool>;
 
-struct CheckVisitor;
+struct CheckVisitor<const NAME_ONLY: bool>;
 
 struct KeyVisitor;
 
@@ -135,7 +143,7 @@ impl<'de> Deserialize<'de> for Key<'de> {
     }
 }
 
-impl<'de> Visitor<'de> for CheckVisitor {
+impl<'de, const NAME_ONLY: bool> Visitor<'de> for CheckVisitor<NAME_ONLY> {
     type Value = ();
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("any valid JSON value")
@@ -159,26 +167,35 @@ impl<'de> Visitor<'de> for CheckVisitor {
         Ok(())
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element::<Check>()?.is_some() {}
+        while seq.next_element::<Check<NAME_ONLY>>()?.is_some() {}
         Ok(())
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let mut seen: HashSet<Cow<'de, str>> = HashSet::new();
         while let Some(Key(k)) = map.next_key::<Key>()? {
-            if seen.contains(&k) {
-                return Err(duplicate(&k));
+            if k == RAW_VALUE_KEY {
+                return Err(reserved());
             }
-            map.next_value::<Check>()?;
-            seen.insert(k);
+            if !NAME_ONLY {
+                if seen.contains(&k) {
+                    return Err(duplicate(&k));
+                }
+                seen.insert(k);
+            }
+            map.next_value::<Check<NAME_ONLY>>()?;
         }
         Ok(())
     }
 }
 
-impl<'de> Deserialize<'de> for Check {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Check, D::Error> {
-        d.deserialize_any(CheckVisitor).map(|()| Check)
+impl<'de, const NAME_ONLY: bool> Deserialize<'de> for Check<NAME_ONLY> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Check<NAME_ONLY>, D::Error> {
+        d.deserialize_any(CheckVisitor::<NAME_ONLY>).map(|()| Check)
     }
+}
+
+fn reserved<E: de::Error>() -> E {
+    de::Error::custom(format!("{RESERVED} \"{RAW_VALUE_KEY}\""))
 }
 
 fn duplicate<E: de::Error>(k: &str) -> E {
@@ -202,10 +219,18 @@ pub(crate) fn nul_refusal(body: &[u8], instance: &str) -> Option<axum::response:
     Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), instance))
 }
 
-/// The repeat message (`duplicate member name "x"`) when `body` repeats a member name.
+/// The refusal message when `body` holds the reserved member name [`RAW_VALUE_KEY`], whatever else is in it,
+/// so a reader of already-stored JSON can name that one defect without judging the rest.
+pub(crate) fn reserved_name_detail(body: &[u8]) -> Option<String> {
+    let msg = serde_json::from_slice::<Check<true>>(body).err()?.to_string();
+    msg.starts_with(RESERVED).then_some(msg)
+}
+
+/// The refusal message (`duplicate member name "x"`, or the reserved member name) when `body` repeats a member
+/// name or holds [`RAW_VALUE_KEY`]; the latter would be re-read as raw JSON by anything that builds a `Value`.
 pub(crate) fn repeat_detail(body: &[u8]) -> Option<String> {
-    let msg = serde_json::from_slice::<Check>(body).err()?.to_string();
-    msg.contains(DUPLICATE).then_some(msg)
+    let msg = serde_json::from_slice::<Check<false>>(body).err()?.to_string();
+    (msg.contains(DUPLICATE) || msg.starts_with(RESERVED)).then_some(msg)
 }
 
 /// Parse a request body into `T`, refusing a repeated member name at any depth.
@@ -249,9 +274,20 @@ mod tests {
     }
 
     #[test]
-    fn the_raw_value_key_stays_literal() {
-        let v = from_slice(br#"{"$serde_json::private::RawValue":"x"}"#).unwrap();
-        assert_eq!(v["$serde_json::private::RawValue"], "x");
+    fn the_validator_flags_the_raw_value_key_and_the_name_scan_ignores_repeats() {
+        let e = repeat_detail(br#"{"p":{"$serde_json::private::RawValue":"{\"a\":1,\"a\":2}"}}"#).expect("the name is flagged by the validator");
+        assert!(e.contains("$serde_json::private::RawValue"), "{e}");
+        assert!(repeat_detail(br#"{"p":{"$serde_json::private::RawValue2":"x"}}"#).is_none());
+        // A repeated member before the name must not hide it from a reader of stored JSON.
+        let masked = br#"{"a":1,"a":2,"p":{"$serde_json::private::RawValue":"{\"b\":1}"}}"#;
+        assert!(reserved_name_detail(masked).is_some(), "a repeat before the name must not mask it");
+        assert!(reserved_name_detail(br#"{"a":1,"a":2}"#).is_none(), "a repeat alone is not the name");
+    }
+
+    #[test]
+    fn the_raw_value_key_is_refused() {
+        let e = from_slice(br#"{"$serde_json::private::RawValue":"x"}"#).unwrap_err();
+        assert!(e.to_string().contains("$serde_json::private::RawValue"), "{e}");
     }
 
     #[test]

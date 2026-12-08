@@ -713,7 +713,8 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
   [ "$n" -eq 3 ] && ok "[$p] alice has exactly three operations (control, ak-1 on two routes)" || bad "[$p] expected three operations, got $n: '$g2'"
   # Concurrent repeats: one operation (a loser replays the 202 or is refused 409 while the claim is pending).
-  lr="$(for i in 1 2 3 4 5 6; do curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-race' --data-binary 'sleep:300' "$B/v1/ik:sleep" | tr -d '\r' & done; wait)"
+  # The subshell waits on its own pids: a bare wait there also waits on the parent's $HOST under bash 5.3 (#1992).
+  lr="$(pids=(); for i in 1 2 3 4 5 6; do curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-race' --data-binary 'sleep:300' "$B/v1/ik:sleep" | tr -d '\r' & pids+=($!); done; wait "${pids[@]}")"
   n="$(printf '%s' "$lr" | sed -n 's/^[Ll]ocation: *//p' | sort -u | wc -l)"
   [ "$n" -eq 1 ] && ok "[$p] six concurrent keyed async POSTs name one operation" || bad "[$p] concurrent repeats named $n operations: '$lr'"
   sleep 0.5
