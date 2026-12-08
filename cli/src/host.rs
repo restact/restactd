@@ -1487,13 +1487,18 @@ pub enum BlobFetch {
 /// Whether `url` lies under `base`: the same origin and a path that is the base's path prefix or
 /// inside it, whole segments only. A server-supplied reference outside it belongs to another
 /// application on the origin and must not receive the bearer. Both are parsed, so dot segments
-/// (`%2e%2e` included) are already folded.
+/// (`%2e%2e` included) are already folded. A path holding an encoded slash or backslash is never
+/// under the base: nginx and Caddy decode them before routing, so the request lands elsewhere.
 pub fn is_under_base(url: &reqwest::Url, base: &reqwest::Url) -> bool {
     if url.origin() != base.origin() {
         return false;
     }
     let prefix = base.path().trim_end_matches('/');
     let path = url.path();
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
     prefix.is_empty() || path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 

@@ -94,9 +94,11 @@ reference in a cached response.
   applications, so the origin is not the boundary of what the caller's token was issued for. A request to a
   reference a server returned carries the caller's bearer only when the reference resolves under the base
   URL: the same origin, and a path equal to the prefix or under it segment by segment, after dot segments
-  are resolved (`/restact` does not cover `/restactx`). Anything else is requested without an
+  are resolved (`/restact` does not cover `/restactx`); a path holding an encoded slash or backslash is not
+  under the base, since proxies decode them. Anything else is requested without an
   `authorization` header. The conformance runner's `send_ref`, the CLI's operation follow, the bridge's
-  per-caller `service.openapi` fetch and the `watch-operation.sh` skill script all apply this rule. With an
+  per-caller `service.openapi` fetch and the `watch-operation.sh` skill script all apply this rule; the shell
+  script sends a reference with a dot segment or a backslash without the token, rather than resolving it. With an
   empty prefix it is the same-origin rule.
 
 ## Alternatives considered

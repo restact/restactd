@@ -53,12 +53,14 @@ path_of() {
 }
 # True when the URL is the base or lies under it, by whole path segments. curl squashes dot
 # segments (decoded or percent-encoded) before sending, so a URL holding one is judged unsafe
-# rather than normalised here: it could leave the prefix.
+# rather than normalised here: it could leave the prefix. An encoded slash or backslash (decoded
+# by nginx and Caddy) and a literal backslash (sent raw by curl) can leave it too.
 under_base() {
   local url="$1" prefix path seg lower
   [ "$(origin_of "$url")" = "$BASE_ORIGIN" ] || return 1
   path="$(path_of "$url")"
   lower="$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in *%2f*|*%5c*|*\\*) return 1 ;; esac
   lower="${lower//%2e/.}"
   local -a segs
   IFS=/ read -ra segs <<<"$lower"

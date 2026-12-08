@@ -96,10 +96,15 @@ pub fn location_id(request_url: &str, location: &str) -> Option<String> {
 }
 
 /// Whether `target` lies under `base`: the same origin and a path equal to the base's prefix or
-/// inside it, by whole segments, compared after parsing so dot segments are folded.
+/// inside it, by whole segments, compared after parsing so dot segments are folded. An encoded
+/// slash or backslash is never under the base: common proxies decode them and route elsewhere.
 fn is_under_base(target: &str, base: &str) -> bool {
     let (Ok(t), Ok(b)) = (url::Url::parse(target), url::Url::parse(base)) else { return false };
     if t.origin() != b.origin() {
+        return false;
+    }
+    let lower = t.path().to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
         return false;
     }
     let prefix = b.path().trim_end_matches('/');

@@ -651,12 +651,13 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
 /// The caller's own view of the host's document. Since the host lists a verb only to a caller
 /// who may read or invoke it, its advertised `/openapi.json` differs per caller, and the shared
 /// anonymous copy lacks every verb the caller alone can see. When `bearer` is set and the
-/// advertised URL resolves under the host's base URL (its origin and path prefix), fetch it WITH that bearer, for this request
-/// only: the result is returned to the caller and never stored. A cross-origin or out-of-prefix advertisement,
-/// an unadvertised document and an operator override (which the caller of this function never
-/// asks about) get no bearer: `None`, and the shared document applies. A failed fetch is `None`
-/// too, so it never fails the call; it logs one line per host (`logged` is that host's flag),
-/// not one per call. `timeout` is the bridge's configured request timeout.
+/// advertised URL resolves under the host's base URL (its origin and path prefix), fetch it WITH
+/// that bearer, for this request only: the result is returned to the caller and never stored. A
+/// cross-origin or out-of-prefix advertisement, an unadvertised document and an operator override
+/// (which the caller of this function never asks about) get no bearer: `None`, and the shared
+/// document applies. A failed fetch is `None` too, so it never fails the call; it logs one line
+/// per host (`logged` is that host's flag), not one per call. `timeout` is the bridge's
+/// configured request timeout.
 pub async fn fetch_for_caller(
     host_name: &str,
     host_base_url: &str,
