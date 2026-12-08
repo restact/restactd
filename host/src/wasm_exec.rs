@@ -189,8 +189,9 @@ pub(crate) fn value_in(pv: PropertyValue) -> std::result::Result<serde_json::Val
 }
 
 /// #863: PostgreSQL cannot store U+0000, so the verb tier refuses it in a path, a property name or a
-/// value before anything is buffered. Never echoes the offending text.
-fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> std::result::Result<(), InvocationError> {
+/// value before anything is buffered; a property name may not be serde_json's reserved raw-value member
+/// name either (a value's is refused by `normalize_value`). Never echoes the offending text.
+fn refuse_unstorable(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> std::result::Result<(), InvocationError> {
     if path.is_some_and(|p| p.contains('\0')) {
         return Err(ie("invalid-input", "an object path contains U+0000, which is not allowed".into()));
     }
@@ -199,6 +200,9 @@ fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> 
     }
     if name.contains('\0') {
         return Err(ie("invalid-input", "a property name contains U+0000, which is not allowed".into()));
+    }
+    if name == crate::canonical_json::RAW_VALUE_KEY {
+        return Err(ie("invalid-input", format!("the property name \"{name}\" is reserved")));
     }
     if values.iter().any(|v| crate::canonical_json::contains_nul(v)) {
         return Err(ie("invalid-input", "a value contains U+0000, which is not allowed".into()));
@@ -3337,7 +3341,7 @@ impl HostState {
     fn set_value(&mut self, name: String, value: serde_json::Value, check_only: bool) -> std::result::Result<(), InvocationError> {
         // Refused before any buffering.
         self.write_refusal()?;
-        refuse_nul(None, &name, &[&value])?;
+        refuse_unstorable(None, &name, &[&value])?;
         self.bound_scope_refusal(&name)?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
@@ -3455,7 +3459,7 @@ impl HostState {
         // Attenuation, deny-by-default and purity, as for get/set/get-at; the bound branch below routes through
         // `set`, which repeats them, so this call is what covers the foreign write path.
         self.write_refusal()?;
-        refuse_nul(Some(&path), &name, &[&value])?;
+        refuse_unstorable(Some(&path), &name, &[&value])?;
         self.refuse_past_wall()?;
         // A `set-at` targeting the verb's OWN bound object routes to the buffered
         // `set` (uniform read-your-writes via `get` + success-gated merge), so the
@@ -3515,9 +3519,9 @@ impl HostState {
                 format!("function '{}' may not write object data", self.verb),
             ));
         }
-        refuse_nul(Some(&path), &name, &[&value])?;
+        refuse_unstorable(Some(&path), &name, &[&value])?;
         if let Some(e) = &expected {
-            refuse_nul(None, "", &[e])?;
+            refuse_unstorable(None, "", &[e])?;
         }
         self.refuse_past_wall()?;
         // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
@@ -3593,7 +3597,7 @@ impl HostState {
         if self.data.is_none() {
             return Err(ie("forbidden", "object-data state unavailable".into()));
         }
-        refuse_nul(path.as_deref(), "", &[])?;
+        refuse_unstorable(path.as_deref(), "", &[])?;
         // The bytes are written through to the blob store at the call, bound object or not.
         self.refuse_past_wall()?;
         // A `set-bytes-at` of the verb's OWN bound object is `set-bytes`.
@@ -4165,7 +4169,7 @@ impl rest_act::plugin::object::Host for HostState {
                 format!("function '{}' may not write object data", self.verb),
             ));
         }
-        refuse_nul(None, &name, &[])?;
+        refuse_unstorable(None, &name, &[])?;
         // D1 step 3: the name checks `set` makes, and the reserved `@` namespace.
         if is_reserved_property(&name) {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
@@ -4303,7 +4307,7 @@ impl rest_act::plugin::object::Host for HostState {
                     format!("function '{}' may not write object data", self.verb),
                 ));
             }
-            refuse_nul(Some(&path), &name, &[])?;
+            refuse_unstorable(Some(&path), &name, &[])?;
             self.refuse_past_wall()?;
             // A `remove-at` of the verb's own bound object is `remove`.
             let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);

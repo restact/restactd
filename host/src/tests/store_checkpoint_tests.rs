@@ -146,6 +146,22 @@ fn verify_store_root_rejects_each_corruption() {
             }),
         ),
         ("deployments.json that is not JSON", Box::new(|s| fs::write(s.join("deployments.json"), "nope").unwrap())),
+        (
+            "a state file holding the member name serde_json reserves, under a payload that parses",
+            Box::new(|s| {
+                let f = fs::read_dir(s.join("state")).unwrap().next().unwrap().unwrap().path();
+                fs::write(f, r#"{"p":{"$serde_json::private::RawValue":"{\"a\":1}"}}"#).unwrap();
+            }),
+        ),
+        (
+            "a deployment schema holding the member name serde_json reserves",
+            Box::new(|s| {
+                let p = s.join("deployments.json");
+                let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+                v[0]["input_schema"] = serde_json::json!({"const": {"$serde_json::private::RawValue": "{\"a\":1}"}});
+                fs::write(p, v.to_string()).unwrap();
+            }),
+        ),
         ("objects.json that is not JSON", Box::new(|s| fs::write(s.join("objects.json"), "nope").unwrap())),
         (
             "a state file that is not JSON",

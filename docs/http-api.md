@@ -880,7 +880,8 @@ sub-token mint, grants (create and patch; redeem is unauthenticated and answers 
 schedules, subscriptions, `/admin/reown` and the JSON-RPC body of `POST /mcp` (a `400` with a JSON-RPC
 parse error). A disabled schedule or subscription surface still answers `501`. A string or member name holding U+0000 in those same bodies is refused `400 invalid-input` the same way,
 before any lookup (the detail never echoes the value); a `$policy` matcher or a secrets-mount `value`
-holding it is refused too. Verb input is not parsed by
+holding it is refused too. The member name `$serde_json::private::RawValue` (serde_json's raw-value marker) is refused `400 invalid-input`
+at any depth wherever the host parses a body to store it, as a property name, and in a verb schema or a declared default; the verb tier refuses it the same way. Verb input is not parsed by
 the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
 
 ### Request line and header limits

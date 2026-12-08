@@ -190,3 +190,81 @@ async fn raw_value_key_lookalikes_and_values_are_stored_and_read_back_unchanged(
         assert_eq!(g.json, body, "[{n}] {}", g.text);
     }
 }
+
+// ---- the shared write cores ------------------------------------------------------------------
+
+#[test]
+fn raw_value_key_normalize_value_refuses_the_name_in_a_member_at_any_depth() {
+    for v in [
+        json!({KEY: "x"}),
+        json!({"p": {KEY: "x"}}),
+        json!({"p": [1, {"q": {KEY: "x"}}]}),
+    ] {
+        let e = crate::canonical_json::normalize_value(v.clone()).expect_err(&format!("{v}: must be refused"));
+        assert!(e.to_string().contains(KEY), "the refusal names the member name: {e}");
+    }
+    let ok = json!({"p": {"$serde_json::private::RawValue2": KEY}, "q": [KEY]});
+    assert_eq!(crate::canonical_json::normalize_value(ok.clone()).expect("a lookalike and a value are data"), ok);
+}
+
+/// An embedder's `object_put` reaches no other check: the write core refuses the name as a value member and
+/// as a property name, and stores nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_value_key_the_write_core_refuses_the_name_and_stores_nothing() {
+    use crate::tests::nul_refusal_tests::{principal, Fx};
+    for b in backends() {
+        let n = b.name;
+        let f = Fx::new(b.store.clone(), false);
+        let path = f.path("core");
+        let alice = principal("alice");
+        let cases: Vec<(&str, crate::store::Attrs)> = vec![
+            ("a nested member", [("p".to_string(), json!({"q": {KEY: "x"}}))].into_iter().collect()),
+            ("a property name", [(KEY.to_string(), json!("x"))].into_iter().collect()),
+        ];
+        for (what, attrs) in cases {
+            match f.exec.object_put(&path, &alice, attrs, None) {
+                Err(crate::wasm_exec::InvokeError::Refused { code, detail }) => {
+                    assert_eq!(code, "invalid-input", "[{n}] {what}");
+                    assert!(detail.contains(KEY), "[{n}] {what}: {detail:?}");
+                }
+                other => panic!("[{n}] {what}: expected invalid-input, got {other:?}"),
+            }
+        }
+        assert!(f.store.get_attrs(&path).map(|m| m.is_empty()).unwrap_or(true), "[{n}] a refused object_put stored something");
+    }
+}
+
+/// The verb tier through native verbs, which reach the funnels a Wasm, JS or Python guest reaches, at both
+/// consistency levels (the atomic one buffers a foreign write).
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_value_key_native_verb_writes_refuse_the_name_and_store_nothing() {
+    use crate::tests::nul_refusal_tests::Fx;
+    for b in backends() {
+        for atomic in [false, true] {
+            let n = format!("{}/{}", b.name, if atomic { "atomic" } else { "default" });
+            let f = Fx::new(b.store.clone(), atomic);
+            let (this, other) = (f.path("o1"), f.path("o2"));
+            f.seed("o1").await;
+            f.seed("o2").await;
+            let cases: Vec<(&str, String)> = vec![
+                ("set value", format!("setnest kz {KEY}")),
+                ("set name", format!("set {KEY} 1")),
+                ("set-at value", format!("setatnest {other} kz {KEY}")),
+                ("set-at name", format!("setat {other} {KEY} 1")),
+            ];
+            for (what, script) in &cases {
+                let out = f.run("o1", script);
+                assert_eq!(out.len(), 1, "[{n}] {what}: {out:?}");
+                let rest = out[0].strip_prefix("ERR:invalid-input:").unwrap_or_else(|| panic!("[{n}] {what}: expected invalid-input, got {:?}", out[0]));
+                assert!(rest.contains(KEY), "[{n}] {what}: the refusal names the member name: {rest:?}");
+            }
+            for p in [&this, &other] {
+                let a = f.attrs(p).to_string();
+                assert!(!a.contains("kz") && !a.contains(KEY), "[{n}] {p}: a refused write stored something: {a}");
+            }
+            // Control: a lookalike is data.
+            let out = f.run("o1", "setnest ok $serde_json::private::RawValue2");
+            assert_eq!(out, vec!["ok"], "[{n}] control write");
+        }
+    }
+}

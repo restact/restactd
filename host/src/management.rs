@@ -251,8 +251,7 @@ fn decode_schema_param(raw_query: Option<&str>, name: &str) -> Result<Option<ser
     if text.len() > MAX_VERB_SCHEMA_BYTES {
         return Err(format!("{name} exceeds {MAX_VERB_SCHEMA_BYTES} bytes (got {})", text.len()));
     }
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{name} is not JSON: {e}"))?;
+    let v: serde_json::Value = crate::strict_json::from_slice(text.as_bytes()).map_err(|e| format!("{name} is not JSON: {e}"))?;
     crate::verb_schema::validate_schema(&v).map_err(|e| format!("{name} is not a valid verb schema: {e}"))?;
     Ok(Some(v))
 }
@@ -3466,7 +3465,27 @@ fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
 
 #[cfg(test)]
 mod parse_props_tests {
-    use super::parse_props_body;
+    use super::{decode_schema_param, parse_props_body};
+
+    const KEY: &str = "$serde_json::private::RawValue";
+
+    /// The member name serde_json reserves is refused in a declared default and in a verb schema, both of which
+    /// are stored in the deployment record and read back as a `Value`.
+    #[test]
+    fn the_raw_value_member_name_is_refused_in_a_default_and_in_a_schema() {
+        let body = format!(r#"{{"dataProperties":[{{"name":"p","default":{{"q":{{"{KEY}":"x"}}}}}}]}}"#);
+        let err = parse_props_body(body.as_bytes()).expect_err("a default holding the name");
+        assert!(err.contains(KEY), "{err}");
+        for name in ["input_schema", "output_schema"] {
+            let schema = format!(r#"{{"type":"object","properties":{{"{KEY}":{{"type":"string"}}}}}}"#);
+            let enc: String = schema.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            let err = decode_schema_param(Some(&format!("{name}={enc}")), name).expect_err("a schema holding the name");
+            assert!(err.contains(KEY), "{name}: {err}");
+            let ok = r#"{"type":"object","properties":{"a":{"type":"string"}}}"#;
+            let enc: String = ok.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            assert!(decode_schema_param(Some(&format!("{name}={enc}")), name).expect("control").is_some(), "{name}");
+        }
+    }
 
     /// restact#254 F5: a `$`-prefixed name is reserved, never a declarable property. Declaring a
     /// `final` `$owner` would make the owner's own restatement of it a 409.

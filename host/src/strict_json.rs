@@ -7,6 +7,10 @@
 //! [`from_slice`] refuses a string or member name holding U+0000 too (#863: PostgreSQL cannot store it).
 //! [`from_slice_allow_nul`] admits it, for output the host does not store.
 //!
+//! Both refuse the member name serde_json reserves for its raw-value machinery: with its `raw_value` feature on
+//! (feature unification), deserializing into `Value` re-parses the string under that name, so a stored property
+//! holding it reads back garbled on Fs, fails the whole store scan or skips the checks below.
+//!
 //! Use [`from_slice`] at every site that parses a request body the host acts on. Verb input
 //! is handed to the guest unparsed; a `json` property value a guest hands back does come through here.
 
@@ -17,8 +21,11 @@ use std::fmt;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
+use crate::canonical_json::RAW_VALUE_KEY;
+
 const DUPLICATE: &str = "duplicate member name";
 const NUL: &str = "U+0000 is not allowed in a string or member name";
+const RESERVED: &str = "reserved member name";
 
 struct Strict<const REFUSE_NUL: bool>(Value);
 
@@ -76,6 +83,9 @@ impl<'de, const REFUSE_NUL: bool> Visitor<'de> for StrictVisitor<REFUSE_NUL> {
         while let Some(k) = map.next_key::<String>()? {
             if REFUSE_NUL && k.contains('\0') {
                 return Err(de::Error::custom(NUL));
+            }
+            if k == RAW_VALUE_KEY {
+                return Err(de::Error::custom(format!("{RESERVED} \"{RAW_VALUE_KEY}\"")));
             }
             if out.contains_key(&k) {
                 return Err(duplicate(&k));
@@ -200,6 +210,13 @@ pub(crate) fn repeat_refusal(body: &[u8], instance: &str) -> Option<axum::respon
 pub(crate) fn nul_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
     let e = from_slice(body).err().filter(|e| e.to_string().starts_with(NUL))?;
     Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), instance))
+}
+
+/// The refusal message when `body` holds the reserved member name [`RAW_VALUE_KEY`] and nothing else is wrong with
+/// it, so a reader of already-stored JSON can name that one defect without judging the rest.
+pub(crate) fn reserved_name_detail(body: &[u8]) -> Option<String> {
+    let msg = from_slice_allow_nul(body).err()?.to_string();
+    msg.starts_with(RESERVED).then_some(msg)
 }
 
 /// The repeat message (`duplicate member name "x"`) when `body` repeats a member name.
