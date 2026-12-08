@@ -38,7 +38,7 @@ ignore = [
     # there: the runner uses serde_json only in proc-macros at build time and
     # in tests over committed files, and the harness parses only its own
     # fixtures. 0649 and 0650 need the `raw_value` feature, which neither
-    # enables; 0659 needs a map with `bool` keys, which none of that code
+    # crate enables; 0659 needs a map with `bool` keys, which none of that code
     # deserializes. DROP ALL THREE at the next calibration re-run
     # (restactd#1983).
     "RUSTSEC-2026-0649",
