@@ -486,3 +486,6 @@ impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
         })
     }
 }
+// Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
+#[cfg(test)]
+pub(crate) mod write_rules_char_tests;
