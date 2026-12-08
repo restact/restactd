@@ -1,0 +1,372 @@
+//! A native verb is not shadowed by an upload unless it opts in (ADR-0052 sub-decision 2, as amended).
+//!
+//! Two forms of shadowing are refused by default. A write at the native's own key (same pattern, same name) is
+//! always refused, whatever the opt-in. A definition that resolution would prefer over the native on some path (a
+//! deeper pattern, or one of the same depth with a literal at the first differing segment) is refused unless the
+//! embedder registered the native with NativeVerbSpec::shadow(Shadow::Allow). Both refusals read only the route
+//! and the registry, never the store, and never refuse a removal. A stored definition that already wins when the
+//! host starts keeps winning, can be removed and cannot be replaced.
+//!
+//! The refusal cells need no built artifact; the cells that admit an upload need word_count.wasm and skip (or
+//! fail under RESTACT_REQUIRE_DEMO=1) without it.
+//!
+//! One filter selects the file: cargo test -p restactd --lib native_shadow_tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use serde_json::Value;
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::store::{MemStore, Store};
+use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::token;
+use crate::wasm_exec::{NativeVerbSpec, StoreRole, VerbKind, WasmtimeExecutor};
+use crate::Shadow;
+
+const WC_REL: &str = "../examples/word-count/target/wasm32-wasip1/release/word_count.wasm";
+const NATIVE_KEY: &str = "the verb at this route is provided by the server and cannot be written";
+const NATIVE_SHADOW: &str = "a server-provided verb covers this route";
+/// What every native verb here answers, so a response says which definition ran.
+const NATIVE_BODY: &str = "native";
+
+/// A deny native (the default), an allow native, and a deny native with a literal in the middle.
+const DENY: &str = "feed/{id}:tally";
+const ALLOW: &str = "open/{id}:tally";
+const MIX: &str = "mix/{id}/c:tally";
+
+fn wc() -> Option<Vec<u8>> {
+    let b = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(WC_REL)).ok();
+    if b.is_none() {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "word_count.wasm");
+    }
+    b
+}
+
+fn enc(route: &str) -> String {
+    route.replace('{', "%7B").replace('}', "%7D")
+}
+
+struct R {
+    status: StatusCode,
+    text: String,
+    json: Value,
+}
+
+async fn call(st: &Arc<AppState>, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: Vec<u8>) -> R {
+    let mut b = Request::builder().method(method).uri(path);
+    if let Some(t) = who {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if let Some(c) = ctype {
+        b = b.header(header::CONTENT_TYPE, c);
+    }
+    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    R { status, text, json }
+}
+
+fn register(exec: &WasmtimeExecutor, route: &str, shadow: Option<Shadow>) {
+    let policy = crate::policy::Policy {
+        owner: "host".to_string(),
+        read: vec![crate::policy::Subject::Public],
+        execute: vec![crate::policy::Subject::Public],
+        write: vec![crate::policy::Subject::Owner],
+    };
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, policy);
+    if let Some(s) = shadow {
+        spec = spec.shadow(s);
+    }
+    exec.register_native_verb(route, spec, Arc::new(|_ctx| Ok(NATIVE_BODY.as_bytes().to_vec())));
+}
+
+struct Rig {
+    st: Arc<AppState>,
+    fault: Arc<FaultStore>,
+    mem: Arc<dyn Store>,
+}
+
+/// An auth-on host over mem, read through a FaultStore so a test can prove a refusal made no store read.
+fn rig_over(mem: Arc<dyn Store>, natives: &[(&str, Option<Shadow>)]) -> Rig {
+    let fault = FaultStore::new(mem.clone());
+    let fs: Arc<dyn Store> = fault.clone();
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(fs.clone()).expect("coordinator"));
+    let exec = Arc::new(WasmtimeExecutor::with_backends(fs.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), StoreRole::Server).expect("executor"));
+    for (route, shadow) in natives {
+        register(&exec, route, *shadow);
+    }
+    let st = crate::tests::http_tests::mk_state(exec, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = fs.clone();
+    st.coordinator = coord;
+    Rig { st: Arc::new(st), fault, mem }
+}
+
+fn rig() -> Rig {
+    rig_over(Arc::new(MemStore::new()), &[(DENY, None), (ALLOW, Some(Shadow::Allow)), (MIX, Some(Shadow::Deny))])
+}
+
+fn upload_path(route: &str) -> String {
+    format!("/v1/modules?verb={}&kind=action&exec=public&wall_ms=30000", enc(route))
+}
+
+async fn upload(rig: &Rig, who: &str, route: &str, bytes: Vec<u8>) -> R {
+    call(&rig.st, "POST", &upload_path(route), Some(who), Some("application/wasm"), bytes).await
+}
+
+/// Invoke a concrete "obj/path:verb" as alice and return the body, which says which definition answered.
+async fn who_answers(rig: &Rig, concrete: &str) -> String {
+    let r = call(&rig.st, "POST", &format!("/v1/{concrete}"), Some(&token("alice")), None, b"one two three".to_vec()).await;
+    assert_eq!(r.status, StatusCode::OK, "invoke {concrete}: {}", r.text);
+    r.text
+}
+
+fn assert_forbidden(r: &R, detail: &str, what: &str) {
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{what}: expected 403, got {}: {}", r.status, r.text);
+    assert_eq!(r.json["restact_code"], "forbidden", "{what}: {}", r.text);
+    assert_eq!(r.json["detail"], detail, "{what}: the detail is fixed and names no native route: {}", r.text);
+}
+
+fn stored_routes(rig: &Rig) -> Vec<String> {
+    rig.fault.heal();
+    rig.mem.deployments().expect("deployments").into_iter().map(|d| d.route).collect()
+}
+
+// ---- the opt-in ---------------------------------------------------------------------------
+
+#[test]
+fn native_shadow_defaults_to_deny() {
+    assert_eq!(Shadow::default(), Shadow::Deny);
+}
+
+// ---- a write at the native key ------------------------------------------------------------
+
+/// Every write that names the native key is refused, for the native's owner and a stranger alike, whether the
+/// native allows shadowing or not, before the media type and the body, and without a store read.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in() {
+    for key in [DENY, ALLOW, MIX] {
+        let rg = rig();
+        for who in [token("alice"), token("host")] {
+            // Every deployment read fails, so a handler that consults the store answers 503, not 403.
+            rg.fault.fail_deployments();
+            let reads = (rg.fault.deployment_reads(), rg.fault.route_scans());
+            let e = enc(key);
+            // The body and media type are wrong on purpose: the refusal comes first.
+            for ctype in [None, Some("text/plain"), Some("application/wasm")] {
+                let cases = [
+                    ("POST /v1/modules", call(&rg.st, "POST", &upload_path(key), Some(&who), ctype, b"junk".to_vec()).await),
+                    ("PUT :verb/code", call(&rg.st, "PUT", &format!("/v1/{e}/code"), Some(&who), ctype, b"junk".to_vec()).await),
+                    ("DELETE :verb/code", call(&rg.st, "DELETE", &format!("/v1/{e}/code"), Some(&who), ctype, Vec::new()).await),
+                    ("PUT :verb/policy", call(&rg.st, "PUT", &format!("/v1/{e}/policy"), Some(&who), ctype, br#"{"execute":["public"]}"#.to_vec()).await),
+                ];
+                for (what, r) in &cases {
+                    assert_forbidden(r, NATIVE_KEY, &format!("{key} {what} ctype={ctype:?}"));
+                }
+            }
+            assert_eq!(
+                (rg.fault.deployment_reads(), rg.fault.route_scans()),
+                reads,
+                "{key}: a refused native-key write read the store"
+            );
+        }
+        assert!(stored_routes(&rg).is_empty(), "{key}: a refused write stored a record");
+        let concrete = key.replace("{id}", "1");
+        assert_eq!(who_answers(&rg, &concrete).await, NATIVE_BODY, "{key}: the native stopped answering");
+    }
+}
+
+/// The anonymous refusal keeps its place ahead of the native-key one.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_anonymous_write_at_a_native_key_is_401_not_403() {
+    let rg = rig();
+    let r = call(&rg.st, "POST", &upload_path(DENY), None, Some("application/wasm"), b"junk".to_vec()).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "anonymous POST: {}", r.text);
+    let r = call(&rg.st, "DELETE", &format!("/v1/{}/code", enc(DENY)), None, None, Vec::new()).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "anonymous DELETE: {}", r.text);
+}
+
+// ---- a more specific definition under a deny native ---------------------------------------
+
+/// (native key, shadowing route, what it is). Each would win over the native on some path.
+fn shadowing() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        (DENY, "feed/{id}/sub:tally", "deeper, wildcard prefix"),
+        (DENY, "feed/{id}/sub/{id}:tally", "deeper, two more segments"),
+        (DENY, "feed/7/sub:tally", "deeper, literal where the native has {id}"),
+        (DENY, "feed/7:tally", "same depth, earlier literal"),
+        (MIX, "mix/x/{id}:tally", "same depth, a literal where the native has {id}, {id} where it has a literal"),
+        (MIX, "mix/{id}/c/{id}:tally", "deeper than a native with a literal"),
+        (MIX, "mix/x/c:tally", "same depth, literal where the native has {id}"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_more_specific_definition_under_a_deny_native_is_refused() {
+    for (native, route, what) in shadowing() {
+        let rg = rig();
+        rg.fault.fail_deployments();
+        let reads = (rg.fault.deployment_reads(), rg.fault.route_scans());
+        let e = enc(route);
+        // Junk body and wrong media type: the refusal comes before both and reads only the route and the registry.
+        for ctype in [None, Some("text/plain")] {
+            let post = call(&rg.st, "POST", &upload_path(route), Some(&token("alice")), ctype, b"junk".to_vec()).await;
+            assert_forbidden(&post, NATIVE_SHADOW, &format!("{what} ({route} over {native}) POST /v1/modules"));
+            let put = call(&rg.st, "PUT", &format!("/v1/{e}/code"), Some(&token("alice")), ctype, b"junk".to_vec()).await;
+            assert_forbidden(&put, NATIVE_SHADOW, &format!("{what} ({route} over {native}) PUT :verb/code"));
+        }
+        assert_eq!((rg.fault.deployment_reads(), rg.fault.route_scans()), reads, "{what}: the refusal read the store");
+        assert!(stored_routes(&rg).is_empty(), "{what}: a refused definition was stored");
+    }
+}
+
+/// The refusal does not depend on who asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_the_refusal_does_not_depend_on_who_asks() {
+    let rg = rig();
+    for who in [token("alice"), token("bob"), token("host")] {
+        let r = call(&rg.st, "POST", &upload_path("feed/7:tally"), Some(&who), Some("application/wasm"), b"junk".to_vec()).await;
+        assert_forbidden(&r, NATIVE_SHADOW, "any authenticated caller");
+    }
+}
+
+/// A removal is never refused as a shadowing: whatever a delete at a shadowing route answers (the route holds no
+/// definition here), it is not the shadowing refusal. Removing a stored shadowing definition is pinned below.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_removal_at_a_shadowing_route_is_not_refused_as_shadowing() {
+    let rg = rig();
+    let r = call(&rg.st, "DELETE", &format!("/v1/{}/code", enc("feed/7:tally")), Some(&token("alice")), None, Vec::new()).await;
+    assert_ne!(r.json["detail"], NATIVE_SHADOW, "a removal was refused as a shadowing: {}", r.text);
+    assert_ne!(r.json["detail"], NATIVE_KEY, "a removal was refused as a native-key write: {}", r.text);
+}
+
+// ---- a definition that is not more specific, or not related, is unaffected -----------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_less_specific_or_unrelated_definition_is_admitted_and_the_native_still_wins() {
+    let Some(w) = wc() else { return };
+    // (route, a path that must still reach the native, a path that reaches the upload)
+    let cases: [(&str, &str, &str); 6] = [
+        // Shallower: the native is the more specific one on every path both match.
+        ("feed:tally", "feed/1:tally", "feed:tally"),
+        // Another verb name at a deeper pattern.
+        ("feed/{id}/sub:other", "feed/1:tally", "feed/1/sub:other"),
+        // A different object.
+        ("feeds/7:tally", "feed/1:tally", "feeds/7:tally"),
+        ("elsewhere/{id}/x:tally", "feed/1:tally", "elsewhere/1/x:tally"),
+        // The native holds the literal at the first differing segment, so it still wins.
+        ("mix/{id}/{id}:tally", "mix/1/c:tally", "mix/1/d:tally"),
+        // The same pattern under another name is not a shadow of the native.
+        ("feed/{id}:other", "feed/1:tally", "feed/1:other"),
+    ];
+    for (route, native_path, own_path) in cases {
+        let rg = rig();
+        let up = upload(&rg, &token("alice"), route, w.clone()).await;
+        assert_eq!(up.status, StatusCode::CREATED, "{route}: {}", up.text);
+        assert_eq!(who_answers(&rg, native_path).await, NATIVE_BODY, "{route} displaced the native on {native_path}");
+        assert_ne!(who_answers(&rg, own_path).await, NATIVE_BODY, "{route} does not answer on {own_path}");
+    }
+}
+
+// ---- an allow native admits a more specific definition and it wins ---------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_an_allow_native_admits_a_more_specific_definition_and_it_wins() {
+    let Some(w) = wc() else { return };
+    for (route, wins_on, native_on) in [
+        ("open/7:tally", "open/7:tally", "open/8:tally"),
+        ("open/{id}/sub:tally", "open/1/sub:tally", "open/1:tally"),
+        ("open/{id}/sub/{id}:tally", "open/1/sub/2:tally", "open/1:tally"),
+    ] {
+        let rg = rig();
+        assert_eq!(who_answers(&rg, "open/7:tally").await, NATIVE_BODY, "control: the native answers first");
+        let up = upload(&rg, &token("alice"), route, w.clone()).await;
+        assert_eq!(up.status, StatusCode::CREATED, "{route}: an allow native must admit it: {}", up.text);
+        assert_ne!(who_answers(&rg, wins_on).await, NATIVE_BODY, "{route} must win on {wins_on}");
+        assert_eq!(who_answers(&rg, native_on).await, NATIVE_BODY, "{route} must not displace the native on {native_on}");
+
+        // Admitted under every other rule: the owner replaces it, a stranger may not, and a removal re-exposes the native.
+        let again = upload(&rg, &token("alice"), route, w.clone()).await;
+        assert!(again.status.is_success(), "{route}: its owner replaces it: {} {}", again.status, again.text);
+        let stranger = upload(&rg, &token("bob"), route, w.clone()).await;
+        assert!(!stranger.status.is_success(), "{route}: a stranger replaced it: {}", stranger.text);
+        let del = call(&rg.st, "DELETE", &format!("/v1/{}/code", enc(route)), Some(&token("alice")), None, Vec::new()).await;
+        assert!(del.status.is_success(), "{route}: delete: {} {}", del.status, del.text);
+        assert_eq!(who_answers(&rg, wins_on).await, NATIVE_BODY, "{route}: the native is back after the removal");
+    }
+}
+
+/// The opt-in is per native: an allow native beside a deny one does not open the deny one.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_the_opt_in_is_per_native() {
+    let Some(w) = wc() else { return };
+    let rg = rig();
+    let ok = upload(&rg, &token("alice"), "open/7:tally", w.clone()).await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text);
+    let no = upload(&rg, &token("alice"), "feed/7:tally", w).await;
+    assert_forbidden(&no, NATIVE_SHADOW, "the deny native beside an allow one");
+}
+
+// ---- a stored definition present at startup ---------------------------------------------------
+
+/// A host restarted over a store that holds a definition shadowing a deny native keeps resolving it, lets its
+/// owner remove it and refuses to replace it. The exact-key record is the same story at the native's own key,
+/// where even the removal is a write at a native key and is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_removed_and_cannot_be_replaced() {
+    let Some(w) = wc() else { return };
+    for route in ["feed/7:tally", "feed/{id}/sub:tally"] {
+        let mem: Arc<dyn Store> = Arc::new(MemStore::new());
+        // The first run has no native, so the upload is admitted.
+        let first = rig_over(mem.clone(), &[]);
+        let up = upload(&first, &token("alice"), route, w.clone()).await;
+        assert_eq!(up.status, StatusCode::CREATED, "seed {route}: {}", up.text);
+
+        // The second run registers a deny native and loads the stored record.
+        let rg = rig_over(mem, &[(DENY, None)]);
+        let concrete = route.replace("{id}", "7");
+        assert_ne!(who_answers(&rg, &concrete).await, NATIVE_BODY, "{route}: the stored definition must keep winning");
+
+        let replace = upload(&rg, &token("alice"), route, w.clone()).await;
+        assert_forbidden(&replace, NATIVE_SHADOW, &format!("{route}: replacement by POST"));
+        let put = call(&rg.st, "PUT", &format!("/v1/{}/code", enc(route)), Some(&token("alice")), Some("application/wasm"), w.clone()).await;
+        assert_forbidden(&put, NATIVE_SHADOW, &format!("{route}: replacement by PUT code"));
+        assert_ne!(who_answers(&rg, &concrete).await, NATIVE_BODY, "{route}: a refused replacement displaced the record");
+
+        let del = call(&rg.st, "DELETE", &format!("/v1/{}/code", enc(route)), Some(&token("alice")), None, Vec::new()).await;
+        assert!(del.status.is_success(), "{route}: its owner removes it: {} {}", del.status, del.text);
+        assert_eq!(who_answers(&rg, &concrete).await, NATIVE_BODY, "{route}: the native answers once it is gone");
+        let again = upload(&rg, &token("alice"), route, w.clone()).await;
+        assert_forbidden(&again, NATIVE_SHADOW, &format!("{route}: after the removal the shadow is refused again"));
+    }
+}
+
+/// An exact-key record stored before the native was registered keeps winning and cannot be written by any path.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_stored_exact_key_definition_keeps_winning_and_takes_no_write() {
+    let Some(w) = wc() else { return };
+    let mem: Arc<dyn Store> = Arc::new(MemStore::new());
+    let first = rig_over(mem.clone(), &[]);
+    let up = upload(&first, &token("alice"), DENY, w.clone()).await;
+    assert_eq!(up.status, StatusCode::CREATED, "seed: {}", up.text);
+
+    let rg = rig_over(mem, &[(DENY, None)]);
+    assert_ne!(who_answers(&rg, "feed/1:tally").await, NATIVE_BODY, "the stored record keeps winning at its own key");
+    let e = enc(DENY);
+    let cases = [
+        ("POST", upload_path(DENY), Some("application/wasm"), w.clone()),
+        ("PUT", format!("/v1/{e}/code"), Some("application/wasm"), w.clone()),
+        ("PUT", format!("/v1/{e}/policy"), Some("application/json"), br#"{"execute":["public"]}"#.to_vec()),
+    ];
+    for (m, p, c, b) in cases {
+        let r = call(&rg.st, m, &p, Some(&token("alice")), c, b).await;
+        assert_forbidden(&r, NATIVE_KEY, &format!("{m} {p}"));
+    }
+    assert_ne!(who_answers(&rg, "feed/1:tally").await, NATIVE_BODY, "a refused write displaced the record");
+}

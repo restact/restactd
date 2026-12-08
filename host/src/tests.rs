@@ -196,6 +196,7 @@ pub(crate) mod delegation_client_subject_tests;
 pub(crate) mod fault_store_tests;
 #[cfg(test)]
 pub(crate) mod fenced_record_tests;
+pub(crate) mod native_shadow_tests;
 #[cfg(test)]
 pub(crate) mod registry_restore_work_tests;
 #[cfg(test)]

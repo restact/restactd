@@ -1672,8 +1672,11 @@ mod tests {
         DeployedVerb { native: Some(handler), ..dv(kind) }
     }
 
+    // The registry still resolves an uploaded definition over a native at the same key, because a record stored
+    // before the native was registered (a restart over an old store) must keep winning and stay removable. Management
+    // no longer admits a new one at a native key or, under a deny native, a more specific one (native_shadow_tests).
     #[test]
-    fn uploaded_verb_shadows_native_default_and_removal_re_exposes_it() {
+    fn a_stored_upload_at_a_native_key_keeps_winning_and_its_removal_re_exposes_the_native() {
         for native_first in [true, false] {
             let r = Registry::new();
             // The native default is a Function; the uploaded shadow is an Action — so
