@@ -37,6 +37,8 @@ async fn https_origin() -> (u16, String) {
         .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = params.self_signed(&key).unwrap();
+    // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+    #[allow(deprecated)]
     let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -107,6 +109,8 @@ async fn building_and_using_library_clients_leaves_the_process_default_provider_
         rustls::crypto::CryptoProvider::get_default().is_none(),
         "library code installed a process-wide rustls provider (restact#799)"
     );
+    // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("an embedder's own install_default() must succeed after the library built clients");

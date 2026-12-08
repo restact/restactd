@@ -13,6 +13,8 @@ struct Origin {
 }
 
 async fn untrusted_origin() -> Origin {
+    // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     params
