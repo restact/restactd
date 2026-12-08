@@ -6850,6 +6850,7 @@ mod tests {
         ("registrations.rs", "the serving parent's schedule and subscription timers"),
         ("response_budget.rs", "the serving parent's response-byte budget"),
         ("site.rs", "the serving parent's built-in site"),
+        ("write_rules.rs", "the serving parent's shared write checks: the constructor reads the per-verb ceilings; a worker never judges a write"),
     ];
 
     /// Calls of `env::var`/`var_os` whose argument is not a literal, each with where the name comes from.

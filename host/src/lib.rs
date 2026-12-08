@@ -107,6 +107,7 @@ mod runner_pin;
 // D4/D5/D6/D7 machinery. Called from `wasm_exec.rs`'s `llm::Host::complete`.
 mod llm;
 mod management;
+mod write_rules;
 mod mcp_facet;
 mod object_list;
 mod origin_guard;
@@ -234,7 +235,7 @@ use object_list::list_objects_op;
 #[cfg(test)]
 pub(crate) use invoke::operation_json;
 #[cfg(test)]
-pub(crate) use management::parse_kind;
+pub(crate) use write_rules::parse_kind;
 #[cfg(test)]
 pub(crate) use shared_state::OperationView;
 

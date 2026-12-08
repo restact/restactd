@@ -9,6 +9,10 @@ use super::*;
 
 use crate::discovery::verb_descriptor_json;
 use crate::policy::{render_subjects, Subject};
+use crate::write_rules::{
+    canonical_call_entry, check_canonical_route, check_description_len, check_produces_len, check_produces_media, non_canonical_object_path,
+    parse_exec, parse_kind, WriteRules,
+};
 
 #[derive(Deserialize)]
 pub(crate) struct UploadParams {
@@ -118,12 +122,6 @@ pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -
     problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb)
 }
 
-/// The bound on a declared verb `description` (ADR-0102 D1): a constant, not a
-/// configuration knob — the schema itself carries no `maxLength` (another
-/// server may accept longer text and still validate), so this is purely this
-/// host's own deploy-time policy.
-const MAX_DESCRIPTION_BYTES: usize = 1024;
-
 /// Parse `RESTACT_MAX_ROUTE_BYTES` (#862): unset = 1024; else a plain positive decimal integer.
 pub(crate) fn parse_max_route_bytes(v: Option<&std::ffi::OsStr>) -> Result<usize, String> {
     let Some(v) = v else { return Ok(1024) };
@@ -134,33 +132,6 @@ pub(crate) fn parse_max_route_bytes(v: Option<&std::ffi::OsStr>) -> Result<usize
         _ => Err(bad(&format!("={s} is not a positive integer"))),
     }
 }
-
-/// The route bound (#862), in decoded UTF-8 bytes of the longer of the request route and its stored (`{x}` -> `{id}`) form: every discovery surface repeats the
-/// route. Applied where a route can be created (deploy, `PUT :code`/`:policy`), never to
-/// stored verbs, reads or deletes, so an over-long stored verb still loads and can go.
-fn route_len(route: &str) -> usize {
-    route.len().max(crate::registry::canonical_route(route).len())
-}
-
-fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
-    // The object part is capped whatever the operator's route bound: a longer one could be
-    // deployed but never addressed again.
-    // Counted as the route bound is: the longer of the request spelling and the stored `{id}` form.
-    let stored = crate::registry::canonical_route(route);
-    if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len()) > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
-        return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", crate::wasm_exec::path_cap_detail(), ""));
-    }
-    let max = state.max_route_bytes;
-    let n = route_len(route);
-    (n > max).then(|| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("route exceeds {max} bytes (got {n})"), route))
-}
-
-/// The most `calls` entries one upload may declare, counted as supplied (non-empty after trim,
-/// before de-duplication). Each entry is also bounded by `RESTACT_MAX_ROUTE_BYTES`.
-const MAX_DECLARED_CALLS: usize = 256;
-
-/// The longest `produces` value, in bytes as received (query-decoded).
-pub(crate) const MAX_PRODUCES_BYTES: usize = 256;
 
 /// The declared call entries as supplied: the raw `calls` value split on a literal `,` BEFORE any
 /// decoding, then each piece decoded (strict UTF-8, `+` as a space) and trimmed, empty ones dropped
@@ -185,58 +156,6 @@ fn declared_call_entries(raw_query: Option<&str>) -> Result<Vec<String>, ()> {
         break;
     }
     Ok(out)
-}
-
-/// Whether `s` begins with a URI scheme and `://` (RFC 3986 scheme grammar, any letter case).
-fn has_uri_scheme(s: &str) -> bool {
-    let Some((scheme, _)) = s.split_once("://") else { return false };
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-/// A declared entry in the one spelling a discovery entry writes: the `/a/:x` alias joined as a route's
-/// is, then the object path without empty segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name.
-/// A `*:` pattern (`*/:x` joins to `*:x`) and an entry with no `:` are otherwise left as written; `{x}` is
-/// kept, since on a concrete entry it names an object (ADR-0043).
-pub(crate) fn canonical_call_entry(e: &str) -> String {
-    let e = &*crate::registry::join_verb_alias(e);
-    if e.starts_with('*') || !e.contains(':') {
-        return e.to_string();
-    }
-    let (path, verb) = crate::wasm_exec::split_route(e);
-    let path: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    format!("{}:{verb}", path.join("/"))
-}
-
-/// Bound the deploy-time `calls` entries and `produces` value; never truncates.
-fn declared_bounds_problem(state: &AppState, p: &UploadParams, calls: &[String]) -> Option<Response> {
-    let max = state.max_route_bytes;
-    let mut count = 0usize;
-    for e in calls {
-        count += 1;
-        if e.len() > max {
-            return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", format!("calls entry exceeds {max} bytes (got {})", e.len()), &p.verb));
-        }
-    }
-    if count > MAX_DECLARED_CALLS {
-        return Some(problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"),
-            &p.verb,
-        ));
-    }
-    if let Some(pr) = &p.produces {
-        if pr.len() > MAX_PRODUCES_BYTES {
-            return Some(problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len()),
-                &p.verb,
-            ));
-        }
-    }
-    None
 }
 
 /// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
@@ -393,31 +312,6 @@ fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Resu
         )));
     }
     Ok(toks.into_iter().collect())
-}
-
-/// Parse the `kind` upload param; defaults to `action`.
-pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
-    match s {
-        Some("function") => VerbKind::Function,
-        _ => VerbKind::Action,
-    }
-}
-
-/// The server-side ceiling for uploader-requested per-verb limits (M1), read from
-/// the environment (`RESTACT_MAX_VERB_FUEL` / `RESTACT_MAX_VERB_MEMORY_MB` /
-/// `RESTACT_MAX_VERB_WALL_MS`) with the published defaults. Read at upload time —
-/// uploads are infrequent, so the per-call env read is negligible and avoids
-/// threading another config field through `AppState`.
-fn verb_limit_ceiling() -> Limits {
-    let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
-    Limits {
-        fuel: env_u64("RESTACT_MAX_VERB_FUEL", crate::wasm_exec::DEFAULT_MAX_VERB_FUEL),
-        // The shared ceiling helper — the SAME value sizes the pooling
-        // allocator's per-slot reservation, so a clamp-approved grant is
-        // always one the pool can back.
-        memory_bytes: crate::wasm_exec::max_verb_memory_bytes(),
-        wall_clock_ms: env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
-    }
 }
 
 /// The answer for a request whose preparation was skipped (it was expected to be refused by the
@@ -581,28 +475,6 @@ fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: b
             .subject
             .as_deref()
             .is_some_and(|me| operator.is_some_and(|subs| root_scope_operator_subjects(subs).any(|id| id == me)))
-}
-
-/// restact#279 review C1: a route's object path must be canonical. The registry
-/// ignores empty segments, so `/x`, `x/`, `a//b` and `/` (also after percent
-/// decoding) all alias a different spelling's registration; refuse them on the
-/// verb-defining and verb-property routes, for every caller. The empty object
-/// path (the service root, `:verb`) is canonical.
-fn non_canonical_object_path(route: &str) -> bool {
-    let (object_path, _verb) = crate::wasm_exec::split_route(route);
-    !object_path.is_empty()
-        && object_path
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@'))
-}
-
-fn non_canonical_problem(route: &str) -> Response {
-    problem(
-        StatusCode::BAD_REQUEST,
-        "invalid-input",
-        "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'".into(),
-        route,
-    )
 }
 
 fn root_scope_decision(
@@ -1185,27 +1057,21 @@ async fn upload_module_inner(
         return problem(StatusCode::BAD_REQUEST, "invalid-input", "verb is not valid UTF-8".to_string(), "");
     }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
-    if non_canonical_object_path(&p.verb) {
-        return non_canonical_problem(&p.verb);
+    if let Err(r) = check_canonical_route(&p.verb) {
+        return r.into_response();
     }
-    if let Some(resp) = route_too_long(&state, &p.verb) {
-        return resp;
+    let rules = WriteRules::from_state(&state);
+    if let Err(r) = rules.check_route_len(&p.verb) {
+        return r.into_response();
     }
     let Ok(call_entries) = declared_call_entries(raw_query.as_deref()) else {
         return problem(StatusCode::BAD_REQUEST, "invalid-input", "calls is not valid UTF-8".to_string(), &p.verb);
     };
-    // A scheme-qualified entry names no verb on this host; the grammar reserves the form for calls to other servers.
-    if let Some(e) = call_entries.iter().find(|e| has_uri_scheme(e)) {
-        let shown: String = e.chars().take(64).collect();
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            format!("calls entry '{shown}' begins with a URI scheme; a calls entry names a route on this host"),
-            &p.verb,
-        );
+    if let Err(r) = rules.check_calls(&call_entries, &p.verb) {
+        return r.into_response();
     }
-    if let Some(resp) = declared_bounds_problem(&state, &p, &call_entries) {
-        return resp;
+    if let Err(r) = check_produces_len(p.produces.as_deref(), &p.verb) {
+        return r.into_response();
     }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
@@ -1217,88 +1083,30 @@ async fn upload_module_inner(
     }
     let bytes = body.to_vec();
 
-    let d = Limits::default();
-    // M1.2: `mem_mb` is attacker-controlled — reject an overflowing byte count
-    // rather than wrapping (a wrap would bypass metering or spuriously OOM).
-    let memory_bytes = match p.mem_mb {
-        Some(m) => match m.checked_mul(1024 * 1024) {
-            Some(b) => b,
-            None => {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    format!("mem_mb={m} overflows the byte count"),
-                    &p.verb,
-                )
-            }
-        },
-        None => d.memory_bytes,
+    let limits = match rules.limits(p.fuel, p.mem_mb, p.wall_ms, &p.verb) {
+        Ok(l) => l,
+        Err(r) => return r.into_response(),
     };
-    // M1.1: clamp each uploader-requested limit to the server ceiling so a malicious
-    // upload can't self-grant unbounded fuel/memory/wall (per-verb confinement).
-    let limits = Limits {
-        fuel: p.fuel.unwrap_or(d.fuel),
-        memory_bytes,
-        wall_clock_ms: p.wall_ms.unwrap_or(d.wall_clock_ms),
-    }
-    .clamped_to(&verb_limit_ceiling());
     let allowed_calls: HashSet<String> = call_entries.iter().map(|e| canonical_call_entry(e)).collect();
     let kind = parse_kind(p.kind.as_deref());
-    // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec`
-    // is strict (`public` | `owner`, anything else 400) and sets `execute` only.
-    let exec_override = match p.exec.as_deref() {
-        None => None,
-        Some("public") => Some(Subject::Public),
-        Some("owner") => Some(Subject::Owner),
-        Some(other) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("exec must be 'public' or 'owner' (got '{other}')"),
-                &p.verb,
-            )
-        }
+    // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec` sets `execute` only.
+    let exec_override = match parse_exec(p.exec.as_deref(), &p.verb) {
+        Ok(e) => e,
+        Err(r) => return r.into_response(),
     };
     let mut policy = Policy::owner_only(principal.label());
     if let Some(s) = &exec_override {
         policy.execute = vec![s.clone()];
     }
-    // Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to withhold.
-    for (name, value) in [("compose", &p.compose), ("object", &p.object), ("event", &p.event), ("llm", &p.llm)] {
-        if let Some(other) = value.as_deref().filter(|v| !matches!(*v, "allow" | "deny")) {
-            let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{name} must be 'allow' or 'deny' (got '{shown}')"), &p.verb);
-        }
-    }
-    let grant_compose = p.compose.as_deref() != Some("deny");
-    let grant_data = p.object.as_deref() != Some("deny");
-    let grant_event = p.event.as_deref() != Some("deny");
-    // A script verb is granted `llm` only on a host that offers `llm-connector` (the script
-    // analogue of the wasm upload gate); the check lives here, where the grant is declared, so
-    // a later policy or code write keeps whatever was stored.
-    let grant_llm = p.llm.as_deref() != Some("deny")
-        && (p.lang.as_deref().unwrap_or("application/wasm") == "application/wasm"
-            || crate::egress::llm_connector_available(state.egress.as_ref()));
-    // Validate `produces` at the management plane so a bad value fails visibly
-    // here (201 + silently-dropped header otherwise; review M2).
+    let grants = match rules.grants(p.compose.as_deref(), p.object.as_deref(), p.event.as_deref(), p.llm.as_deref(), p.lang.as_deref(), &p.verb) {
+        Ok(g) => g,
+        Err(r) => return r.into_response(),
+    };
+    let (grant_compose, grant_data, grant_event, grant_llm) = (grants.compose, grants.data, grants.event, grants.llm);
+    // Validate `produces` at the management plane so a bad value fails visibly here.
     if let Some(pr) = &p.produces {
-        if HeaderValue::from_str(pr).is_err() {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "produces is not a valid media type".into(),
-                &p.verb,
-            );
-        }
-        // Exactly one media type (#977): a list or a slash-less value could be read by a
-        // browser as a script-capable type the host's classifier did not see.
-        if !pr.is_ascii() || !crate::http_util::is_single_media_type(pr) {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)".into(),
-                &p.verb,
-            );
+        if let Err(r) = check_produces_media(pr, &p.verb) {
+            return r.into_response();
         }
     }
     let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
@@ -1351,13 +1159,8 @@ async fn upload_module_inner(
         }
         Ok(None) => None,
         Ok(Some(d)) => {
-            if d.len() > MAX_DESCRIPTION_BYTES {
-                return problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-input",
-                    format!("description exceeds {MAX_DESCRIPTION_BYTES} bytes (got {})", d.len()),
-                    &p.verb,
-                );
+            if let Err(r) = check_description_len(&d, &p.verb) {
+                return r.into_response();
             }
             Some(d)
         }
@@ -1375,7 +1178,7 @@ async fn upload_module_inner(
         Err(resp) => return *resp,
     };
     let runs_as_stated = p.runs_as.is_some();
-    let secrets_mount = state.secrets_mount.clone();
+    let secrets_mount = rules.secrets_mount.clone();
     let secrets_backend = state.secrets_backend.clone();
 
     // Declared schemas (ADR-0137): refused before any deploy side effect.
@@ -1463,7 +1266,7 @@ async fn upload_module_inner(
     let exec = state.exec.clone();
     let verb = p.verb.clone();
     let who = principal.clone();
-    let binding = state.object_binding;
+    let binding = rules.binding;
     let coordinator = state.coordinator.clone();
     // restact#279: the root-accessor check needs the operator matcher, which lives
     // on `AppState`; capture the decision inputs before the blocking hop.
@@ -2197,7 +2000,7 @@ fn plan_gates(
     let put_code = prop == "code";
     let policy_write = prop == "policy";
     if non_canonical_object_path(route)
-        || ((put_code || policy_write) && route_too_long(state, route).is_some())
+        || ((put_code || policy_write) && WriteRules::from_state(state).check_route_len(route).is_err())
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || (!policy_write && root_scope_gate(state, principal, delegated, route).is_some())
@@ -2256,7 +2059,7 @@ fn replace_hint(
         return None;
     }
     if non_canonical_object_path(route)
-        || (put_code && route_too_long(state, route).is_some())
+        || (put_code && WriteRules::from_state(state).check_route_len(route).is_err())
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
@@ -2313,13 +2116,13 @@ fn property_op_locked(
 ) -> Response {
     // restact#279 review C1: a non-canonical object path is refused for everyone,
     // before any lookup, so no spelling can alias another's registration.
-    if non_canonical_object_path(route) {
-        return non_canonical_problem(route);
+    if let Err(r) = check_canonical_route(route) {
+        return r.into_response();
     }
     // #862: PUT :code / PUT :policy shadow-create a registration at the concrete route.
     if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {
-        if let Some(resp) = route_too_long(state, route) {
-            return resp;
+        if let Err(r) = WriteRules::from_state(state).check_route_len(route) {
+            return r.into_response();
         }
     }
     // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a

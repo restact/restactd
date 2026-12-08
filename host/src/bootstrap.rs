@@ -797,7 +797,7 @@ mod tests {
         assert!(verbs.iter().any(|v| !v.allowed_calls.is_empty()), "control: some boot verb declares a call");
         for v in &verbs {
             for c in v.allowed_calls {
-                assert_eq!(crate::management::canonical_call_entry(c), *c, "{} declares '{c}' in a non-canonical spelling", v.route);
+                assert_eq!(crate::write_rules::canonical_call_entry(c), *c, "{} declares '{c}' in a non-canonical spelling", v.route);
             }
         }
     }

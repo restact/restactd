@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::management::MAX_PRODUCES_BYTES;
+use crate::write_rules::MAX_PRODUCES_BYTES;
 
 // Consumers: the engine, the edge and the isolation parent (ADR-0161 D11).
 #[allow(dead_code)]
