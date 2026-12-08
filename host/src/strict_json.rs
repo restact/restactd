@@ -249,9 +249,9 @@ mod tests {
     }
 
     #[test]
-    fn the_raw_value_key_stays_literal() {
-        let v = from_slice(br#"{"$serde_json::private::RawValue":"x"}"#).unwrap();
-        assert_eq!(v["$serde_json::private::RawValue"], "x");
+    fn the_raw_value_key_is_refused() {
+        let e = from_slice(br#"{"$serde_json::private::RawValue":"x"}"#).unwrap_err();
+        assert!(e.to_string().contains("$serde_json::private::RawValue"), "{e}");
     }
 
     #[test]
