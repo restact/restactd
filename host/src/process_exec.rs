@@ -5946,6 +5946,61 @@ mod tests {
         );
     }
 
+    /// A killed worker reports nothing, so the forfeits its trapped frames recorded are lost with it. The call
+    /// is charged the root limit plus the most those forfeits could have been: a frame's forfeit is capped by
+    /// the fuel its run time can burn, and no frame ran longer than the worker lived. The stub worker has no
+    /// trapped frame, so this pins the charge a kill carries, not which forfeits were recorded. The control
+    /// answers at once, reports no fuel and is charged nothing, so the extra is the kill's and not a flat fee.
+    #[test]
+    #[cfg(unix)]
+    fn a_killed_workers_call_is_charged_its_limit_plus_the_forfeit_bound() {
+        use crate::http_verb::webhook::account::CostAccount;
+        const LIMIT: u64 = 10_000_000;
+        const TIMEOUT_MS: u64 = 500;
+        let charge = |body: &str, expect_timeout: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let reply = dir.path().join("quiet.bin");
+            write_framed(&reply, br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#);
+            let body = body.replace("REPLY", &reply.display().to_string());
+            let script = dir.path().join("stub-worker.sh");
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let mut inner = WasmtimeExecutor::new(store).unwrap();
+            // A cap no call reaches turns the ledger on, so the tally is kept.
+            inner.set_quotas(Some(u64::MAX / 2), None);
+            let quotas = inner.ctx().quotas().clone();
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            pe.set_exe(script);
+            pe.set_worker_timeout_ms(TIMEOUT_MS);
+            let mut o = opts();
+            o.grant_compose = false;
+            o.grant_data = false;
+            o.grant_event = false;
+            o.grant_llm = false;
+            o.limits = Limits { fuel: LIMIT, ..Limits::default() };
+            pe.deploy("charge:kill", &const_globals_component(0), o).expect("deploy");
+            let r = pe.invoke("charge:kill", Some(VerbKind::Action), &tenant("killed"), Vec::new());
+            assert_eq!(matches!(r, Err(InvokeError::Timeout)), expect_timeout, "the worker's end: {r:?}");
+            quotas.account_usage(&CostAccount::principal("killed")).0
+        };
+
+        assert_eq!(charge("exec cat 'REPLY'", false), 0, "control: an answered call that reports no fuel is charged nothing");
+
+        let charged = charge("exec sleep 30", true);
+        let bound = crate::wasm_exec::fuel_burnable_in(Duration::from_millis(TIMEOUT_MS));
+        assert!(
+            charged >= LIMIT + bound,
+            "a kill is charged its {LIMIT} limit plus the {bound} its trapped frames could have forfeited, got {charged}"
+        );
+        let slack = crate::wasm_exec::fuel_burnable_in(Duration::from_secs(10));
+        assert!(charged <= LIMIT + bound + slack, "the extra is bounded by the worker's life, got {charged}");
+    }
+
     #[test]
     fn an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary() {
         let cut = truncate_to("é".repeat(5000), WORKER_DETAIL_MAX_BYTES);
