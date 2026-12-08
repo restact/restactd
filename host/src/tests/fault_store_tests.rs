@@ -75,6 +75,9 @@ pub(crate) struct FaultStore {
     fail_routes: std::sync::atomic::AtomicBool,
     fail_deployments: std::sync::atomic::AtomicBool,
     fail_wipe: std::sync::atomic::AtomicBool,
+    /// Every armed fault panics (a blocking task that dies) instead of returning `Err`.
+    panic_faults: std::sync::atomic::AtomicBool,
+    fail_delete_registration: std::sync::atomic::AtomicBool,
     on_deployment_read: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
     route_scans: AtomicUsize,
     deployment_reads: AtomicUsize,
@@ -96,7 +99,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_create_registration: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), corrupt_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), fail_deployments: std::sync::atomic::AtomicBool::new(false), fail_wipe: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()), get_log: Mutex::new(Vec::new()), reads: Mutex::new(None), park_children: Mutex::new(None), list_calls: AtomicUsize::new(0), children_calls: AtomicUsize::new(0), query_calls: AtomicUsize::new(0), panic_get: Mutex::new(None), after_get: Mutex::new(None) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_create_registration: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), corrupt_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), fail_deployments: std::sync::atomic::AtomicBool::new(false), fail_wipe: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()), get_log: Mutex::new(Vec::new()), reads: Mutex::new(None), park_children: Mutex::new(None), list_calls: AtomicUsize::new(0), children_calls: AtomicUsize::new(0), query_calls: AtomicUsize::new(0), panic_get: Mutex::new(None), after_get: Mutex::new(None), panic_faults: std::sync::atomic::AtomicBool::new(false), fail_delete_registration: std::sync::atomic::AtomicBool::new(false) })
     }
     /// Arm (restact#1167): the next `deployment(route)` read of exactly `route` signals the receiver
     /// (after the read), proving a code path ran.
@@ -265,6 +268,20 @@ impl FaultStore {
             v.push((op, path.to_string(), std::thread::current().id()));
         }
     }
+    /// Arm: from now on every armed fault panics instead of returning `Err`, so the blocking task that
+    /// hit it dies with a panic message a client must never see. `injected()` still counts it.
+    pub(crate) fn panic_on_faults(&self) {
+        self.panic_faults.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `delete_registration` now fails (counted by `injected()`).
+    pub(crate) fn fail_delete_registration(&self) {
+        self.fail_delete_registration.store(true, Ordering::SeqCst);
+    }
+    fn trip(&self) {
+        if self.panic_faults.load(Ordering::SeqCst) {
+            panic!("INJECTED-PANIC-SECRET store fault");
+        }
+    }
     /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
         self.injected.load(Ordering::SeqCst)
@@ -291,6 +308,7 @@ impl Store for FaultStore {
         }
         if self.fail.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected transient get_attrs failure"));
         }
         {
@@ -301,6 +319,7 @@ impl Store for FaultStore {
                     if *seen == *n {
                         drop(g.take());
                         self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
                         return Err(io::Error::other("injected one-shot get_attrs failure"));
                     }
                 }
@@ -326,14 +345,17 @@ impl Store for FaultStore {
         self.blob_reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_blob.lock().unwrap().contains(a) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected transient get_blob failure"));
         }
         if self.corrupt_blob.lock().unwrap().contains(a) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(crate::store::blob_integrity_error(format!("blob {a} failed content-address verification")));
         }
         if self.hide_blob.lock().unwrap().contains(a) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Ok(crate::store::BlobRead::Missing);
         }
         let r = self.inner.get_blob_bounded(a, max);
@@ -351,6 +373,7 @@ impl Store for FaultStore {
         }
         if self.fail_put_deployment.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected put_deployment failure"));
         }
         self.inner.put_deployment(r)
@@ -358,6 +381,7 @@ impl Store for FaultStore {
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         if self.fail_deployments.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected deployments list failure"));
         }
         let snap = self.inner.deployments()?;
@@ -372,6 +396,7 @@ impl Store for FaultStore {
         self.deployment_reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_deployment_reads.lock().unwrap().contains(route) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected deployment read failure"));
         }
         // Same path as the trait default (filter `deployments()`), so the snapshot hook still fires on a single-route read.
@@ -395,6 +420,7 @@ impl Store for FaultStore {
         }
         if self.fail_routes.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected deployment_routes failure"));
         }
         self.inner.deployment_routes(prefix, verb)
@@ -405,6 +431,7 @@ impl Store for FaultStore {
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
         if self.fail_put_attrs.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected put_attrs failure"));
         }
         self.inner.put_attrs(p, a)
@@ -412,6 +439,7 @@ impl Store for FaultStore {
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
         if w.iter().any(|(p, _)| self.fail_put_attrs.lock().unwrap().contains(p)) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected put_attrs_batch failure"));
         }
         self.inner.put_attrs_batch(w)
@@ -424,6 +452,7 @@ impl Store for FaultStore {
     fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
         if self.fail_put_attrs.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected put_attrs failure"));
         }
         self.inner.put_attrs_owner_move(p, a)
@@ -433,6 +462,7 @@ impl Store for FaultStore {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_list.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected list_objects failure"));
         }
         self.inner.list_objects()
@@ -448,6 +478,7 @@ impl Store for FaultStore {
         }
         if self.fail_list.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected object_children failure"));
         }
         self.inner.object_children(parent, after, limit)
@@ -477,6 +508,7 @@ impl Store for FaultStore {
         if let Some(f) = hook { f(); }
         if self.fail_query.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected query failure"));
         }
         self.inner.query(q)
@@ -485,13 +517,21 @@ impl Store for FaultStore {
     fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> {
         if self.fail_create_registration.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected create_registration failure"));
         }
         self.inner.create_registration(r, cap)
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        if self.fail_delete_registration.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected delete_registration failure"));
+        }
+        self.inner.delete_registration(id)
+    }
     fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
     fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
@@ -511,6 +551,7 @@ impl Store for FaultStore {
         if let Some(f) = hook { f(); }
         if self.fail_wipe.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
             return Err(io::Error::other("injected wipe failure"));
         }
         self.inner.wipe_all()
