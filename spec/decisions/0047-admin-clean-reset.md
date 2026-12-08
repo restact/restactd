@@ -9,6 +9,8 @@ summary: >-
 
 **Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** the reset drops every unpinned loaded component and every ghost; the registered script runners stay loaded and the disk compile cache survives, so the content-addressed `InstancePre`/wasmtime compile caches that survive below are, for uploads, only the disk cache; in process their deploys warm them again, and under process isolation the parent never warmed uploads.
 
+**Amended (2026-12-08):** a reset whose quiesce cannot complete refuses; see the amendment below.
+
 ## Context
 
 A long-lived demo or reference host accumulates tenant state across sessions: uploaded verbs and
@@ -52,9 +54,9 @@ process, delete the durable state, start the process"** — without restarting:
   intentionally-open localhost posture; the M3 rule still applies — once ANY auth is configured,
   an anonymous POST is 401 before the matcher is consulted; a non-matching principal is 403.
 - **Discovery**: advertised as the feature token **`admin-reset`** only when configured.
-- **In-flight work**: the registry clears first (new invocations 404 immediately); a best-effort
-  quiesce then holds the whole `RESTACT_MAX_WASM_INFLIGHT` permit budget (bounded, ~10 s) so
-  running wasm drains before the wipe. Live SSE streams end when their topic senders drop;
+- **In-flight work**: the registry clears first (new invocations 404 immediately); a quiesce
+  then holds the whole `RESTACT_MAX_WASM_INFLIGHT` permit budget (bounded, ~10 s) so
+  running wasm drains before the wipe; a reset that cannot quiesce refuses (amendment below). Live SSE streams end when their topic senders drop;
   `EventSource` clients auto-reconnect with `Last-Event-ID` and replay only post-reset events.
 - **Beside a checkpoint** ([ADR-0125](0125-data-directory-lock-checkpoint-restore.md) D5,
   proposed). A reset and every checkpoint share one admin-operation lock. A reset that finds a
@@ -83,3 +85,14 @@ process, delete the durable state, start the process"** — without restarting:
   `scripts/reset-test.sh` black-box on both executor backends (wired into `make suites` + CI),
   and conformance `OPT/ADMIN-RESET-01` (skips when not advertised; runs late because a `public`
   host really resets).
+
+## Amendment (2026-12-08): a reset that cannot quiesce refuses
+
+Accepted by Christopher Byrd, 2026-11-12; recorded here 2026-12-08.
+
+The quiesce was best-effort: on timeout, and when `RESTACT_MAX_WASM_INFLIGHT` is `0` (no permits to hold), the reset went on with invocations still able to run. A deploy of an already compiled component could then claim a built-in's route before the reseed registered it.
+
+- **Refuse, change nothing.** A reset whose quiesce timed out, or was skipped because the wasm in-flight cap is unbounded (`RESTACT_MAX_WASM_INFLIGHT=0`), answers `503 unavailable` with `Retry-After: 1` before it wipes anything. The detail says the reset changed nothing; a timeout says to run it again, and the unbounded cap says that the reset cannot quiesce.
+- **Same shape as the compile-lease refusal** (ADR-0164 D4): the admin lock and every permit held are released, and nothing is wiped.
+- **An unbounded cap makes the reset unusable.** An operator who needs `POST /admin/reset` sets a bounded `RESTACT_MAX_WASM_INFLIGHT`.
+- The residual race of a data-plane write that is already past the registry check stays as the Consequences record it.

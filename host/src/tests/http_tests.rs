@@ -15342,7 +15342,7 @@ async fn assert_reset_refused_unchanged(st: &Arc<AppState>) -> String {
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("problem body {body}: {e}"));
-    assert_eq!(v["code"], "unavailable", "{body}");
+    assert_eq!(v["restact_code"], "unavailable", "{body}");
     assert!(v["detail"].as_str().unwrap_or("").contains("changed nothing"), "{body}");
     body
 }
@@ -15365,10 +15365,11 @@ async fn admin_reset_whose_quiesce_times_out_refuses_503_and_changes_nothing() {
     // A running wasm invocation: every permit held across the reset.
     let held = st.wasm_limiter.clone().acquire_many_owned(4).await.unwrap();
     assert_reset_refused_unchanged(&st).await;
-    assert_reset_survivors(&st, "quiesce timeout").await;
     assert_eq!(st.wasm_limiter.available_permits(), 0, "the refusal must not release permits it never owned");
-    // The admin lock was released: once the invocation ends, the same reset goes through.
+    // Reads take a wasm permit too, so the invocation ends before the survivors are read.
     drop(held);
+    assert_reset_survivors(&st, "quiesce timeout").await;
+    // The admin lock was released: the same reset now goes through.
     let (s, body) = post(&st, "/admin/reset", b"").await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND, "the retry wipes");
