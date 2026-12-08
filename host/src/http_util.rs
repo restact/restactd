@@ -337,6 +337,20 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
     resp
 }
 
+/// A failed blocking task (a tokio `JoinError`, whose text carries the panic message) goes to the log under
+/// `$target`; the expression is the fixed detail a response may carry, never the failure.
+macro_rules! task_failed {
+    ($target:expr, $what:literal, $join:expr) => {{
+        tracing::error!(target: $target, "{} task failed: {}", $what, $join);
+        concat!("the ", $what, " task failed")
+    }};
+    ($target:expr, $what:literal, $route:expr, $join:expr) => {{
+        tracing::error!(target: $target, route = $route, "{} task failed: {}", $what, $join);
+        concat!("the ", $what, " task failed")
+    }};
+}
+pub(crate) use task_failed;
+
 /// The detail of the host-saturated refusal, shared with the embedder seam.
 pub(crate) const WASM_SATURATED_DETAIL: &str = "too many verbs executing; retry later";
 

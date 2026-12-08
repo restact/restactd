@@ -78,6 +78,7 @@ pub(crate) struct FaultStore {
     /// Every armed fault panics (a blocking task that dies) instead of returning `Err`.
     panic_faults: std::sync::atomic::AtomicBool,
     fail_delete_registration: std::sync::atomic::AtomicBool,
+    fail_grant: std::sync::atomic::AtomicBool,
     on_deployment_read: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
     route_scans: AtomicUsize,
     deployment_reads: AtomicUsize,
@@ -99,7 +100,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_create_registration: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), corrupt_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), fail_deployments: std::sync::atomic::AtomicBool::new(false), fail_wipe: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()), get_log: Mutex::new(Vec::new()), reads: Mutex::new(None), park_children: Mutex::new(None), list_calls: AtomicUsize::new(0), children_calls: AtomicUsize::new(0), query_calls: AtomicUsize::new(0), panic_get: Mutex::new(None), after_get: Mutex::new(None), panic_faults: std::sync::atomic::AtomicBool::new(false), fail_delete_registration: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_create_registration: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), corrupt_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), fail_deployments: std::sync::atomic::AtomicBool::new(false), fail_wipe: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()), get_log: Mutex::new(Vec::new()), reads: Mutex::new(None), park_children: Mutex::new(None), list_calls: AtomicUsize::new(0), children_calls: AtomicUsize::new(0), query_calls: AtomicUsize::new(0), panic_get: Mutex::new(None), after_get: Mutex::new(None), panic_faults: std::sync::atomic::AtomicBool::new(false), fail_delete_registration: std::sync::atomic::AtomicBool::new(false), fail_grant: std::sync::atomic::AtomicBool::new(false) })
     }
     /// Arm (restact#1167): the next `deployment(route)` read of exactly `route` signals the receiver
     /// (after the read), proving a code path ran.
@@ -276,6 +277,10 @@ impl FaultStore {
     /// Arm: `delete_registration` now fails (counted by `injected()`).
     pub(crate) fn fail_delete_registration(&self) {
         self.fail_delete_registration.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `grant` now fails (counted by `injected()`).
+    pub(crate) fn fail_grant(&self) {
+        self.fail_grant.store(true, Ordering::SeqCst);
     }
     fn trip(&self) {
         if self.panic_faults.load(Ordering::SeqCst) {
@@ -543,6 +548,14 @@ impl Store for FaultStore {
     fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
     fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        if self.fail_grant.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected grant failure"));
+        }
+        self.inner.grant(id)
     }
     fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
     fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }

@@ -3,6 +3,8 @@
 //! fixed detail, as `invoke.rs` does for the execution task. A new site that formats the failure into a
 //! response fails here with its file:line.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::path::{Path, PathBuf};
 
 /// Names a task failure is bound to in this crate's handlers.
@@ -101,8 +103,7 @@ fn offending_sites(file: &str, text: &str) -> Vec<String> {
             if !binds {
                 continue;
             }
-            for j in i..lines.len().min(i + 7) {
-                let l = &lines[j];
+            for (j, l) in lines.iter().enumerate().take(i + 7).skip(i) {
                 let uses = l.contains("format!(") && (l.contains(&format!("{{{name}}}")) || l.contains(&format!(", {name})")) || l.contains(&format!(", {name},")));
                 if uses && !is_log(l) {
                     let site = format!("{file}:{}: {}", j + 1, l.trim());

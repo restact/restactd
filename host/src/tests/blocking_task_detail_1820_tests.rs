@@ -250,14 +250,42 @@ async fn sse_subscribe_floor_task_failure_carries_no_failure_text() {
     assert_fixed("subscribe floor", &o, &store);
 }
 
-/// sse.rs hops the event bus's `subscribe_live` and `subscribe_subtree_live`, which no store fault
-/// reaches. The implementer adds a test-only fault on `EventBus` (a one-shot panic in
-/// `subscribe_live` and one in `subscribe_subtree_live`, counted so a test asserts it fired), then
-/// replaces this body with one cell per hop that calls `assert_fixed`.
+/// The bus hops (`subscribe_live`, `subscribe_subtree_live`) no store fault reaches; the bus carries its own one-shot panic.
+fn assert_bus_fixed(what: &str, o: &Out, bus: &crate::events::EventBus) {
+    assert_eq!(bus.injected_subscribe_panics(), 1, "{what}: the injected panic never fired, so this proves nothing");
+    assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "{what}: status changed: {}", o.body);
+    let v: Value = serde_json::from_str(&o.body).unwrap_or(Value::Null);
+    assert_eq!(v["restact_code"], "internal", "{what}: code changed: {}", o.body);
+    for leak in LEAKS {
+        assert!(!o.body.contains(leak), "{what}: the failed task's text ({leak}) reached the client: {}", o.body);
+    }
+    assert!(v["detail"].as_str().is_some_and(|d| !d.is_empty()), "{what}: the problem keeps a detail: {}", o.body);
+}
+
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "no seam: the event bus has no panic injection; see the doc comment"]
-async fn sse_bus_hop_task_failures_carry_no_failure_text() {
-    panic!("needs EventBus::panic_next_subscribe_live / panic_next_subscribe_subtree_live (test-only)");
+async fn sse_subscribe_hop_task_failure_carries_no_failure_text() {
+    let (st, _store) = host(false);
+    st.event_bus.panic_next_subscribe_live();
+    let o = subscribe(&st).await;
+    assert_bus_fixed("subscribe_live", &o, &st.event_bus);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sse_subtree_hop_task_failure_carries_no_failure_text() {
+    let (st, _store) = host(false);
+    st.event_bus.panic_next_subscribe_subtree_live();
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/doc?scope=subtree")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let o = Out { status, body: String::from_utf8_lossy(&bytes).to_string() };
+    assert_bus_fixed("subscribe_subtree_live", &o, &st.event_bus);
 }
 
 // ---- admin -----------------------------------------------------------------------------------
@@ -274,14 +302,19 @@ async fn admin_reset_task_failure_carries_no_failure_text() {
     assert_fixed("admin reset", &o, &store);
 }
 
-/// `admin_reown` catches the worker's panic inside the task, so its hop fails only when the task is
-/// cancelled, which no test can provoke without a seam. The implementer adds a test-only way to abort
-/// the reown task (for example a gate the reown closure parks on, plus a handle to abort it) and
-/// replaces this body with a cell that calls `assert_fixed` on the `/admin/reown` answer.
+/// `admin_reown` audits a panic in the move and resumes it, so the hop's `JoinError` carries the store's panic text.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "no seam: the reown task catches panics itself; see the doc comment"]
 async fn admin_reown_task_failure_carries_no_failure_text() {
-    panic!("needs a test-only abort of the reown blocking task");
+    let (st, store) = host(true);
+    let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    inner.reown_policy = Some(crate::policy::parse_subjects(&["sub:ops".to_string()]));
+    let st = Arc::new(inner);
+    let made = send(&st, "PUT", "/v1/doc", Some("alice"), Some("application/json"), r#"{"k":"v"}"#).await;
+    assert!(made.status.is_success(), "setup: {} {}", made.status, made.body);
+    store.panic_on_faults();
+    store.fail_put_attrs("doc");
+    let o = send(&st, "POST", "/admin/reown", Some("ops"), Some("application/json"), r#"{"from":"alice","to":"bob","path":"doc"}"#).await;
+    assert_fixed("admin reown", &o, &store);
 }
 
 // ---- registrations ---------------------------------------------------------------------------
@@ -317,13 +350,68 @@ async fn registration_delete_task_failure_carries_no_failure_text() {
 
 // ---- edge authentication ---------------------------------------------------------------------
 
-/// edge_auth.rs hops the OIDC verifier (`verify_cached`) and the delegated grant lookup
-/// (`store.grant`). The grant lookup is reachable once `FaultStore` gains a `grant` fault that trips
-/// like the others and a test mints a delegated token over a live grant (see delegation_edge_tests.rs);
-/// the OIDC hop needs a verifier whose key lookup panics. The implementer adds both seams and replaces
-/// this body with a cell per hop that calls `assert_fixed` on the `401`-or-`500` answer.
+/// A key source whose lookup panics: the verifier's blocking hop dies.
+struct PanickingJwks;
+
+impl crate::oidc::JwksProvider for PanickingJwks {
+    fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<jsonwebtoken::jwk::Jwk>, crate::oidc::JwksError> {
+        panic!("INJECTED-PANIC-SECRET jwks lookup");
+    }
+    fn cached_jwk_for_kid(&self, _kid: &str, _now: u64) -> Option<jsonwebtoken::jwk::Jwk> {
+        panic!("INJECTED-PANIC-SECRET jwks lookup");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "no seam: FaultStore wraps no grant fault and no OIDC verifier panics; see the doc comment"]
-async fn edge_auth_task_failure_carries_no_failure_text() {
-    panic!("needs FaultStore::grant fault and an OIDC verifier that panics in verify_cached");
+async fn edge_auth_oidc_task_failure_carries_no_failure_text() {
+    let (st, _store) = host(true);
+    let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    let cfg = crate::oidc::OidcConfig {
+        issuer: "https://issuer.test/".into(),
+        jwks_url: "https://issuer.test/jwks".into(),
+        audience: "restact-test".into(),
+        header: crate::oidc::OidcConfig::default_header(),
+        subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
+        ttl_secs: 300,
+    };
+    inner.oidc = Some(Arc::new(crate::oidc::OidcVerifier::new(&cfg, Arc::new(PanickingJwks))));
+    let st = Arc::new(inner);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/doc")
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {}", crate::oidc::TEST_RS256_TOKEN))
+        .body(Body::empty())
+        .unwrap();
+    let resp = crate::build_router(st, Vec::new()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "the OIDC hop fails closed as 500: {body}");
+    for leak in LEAKS {
+        assert!(!body.contains(leak), "oidc hop: the failed task's text ({leak}) reached the client: {body}");
+    }
+}
+
+/// The delegated path reads the grant on a blocking task; a token with the delegated shape reaches it
+/// before any grant is looked up, so the fault needs no stored grant.
+#[tokio::test(flavor = "current_thread")]
+async fn edge_auth_delegated_grant_task_failure_carries_no_failure_text() {
+    let (st, store) = host(true);
+    store.panic_on_faults();
+    store.fail_grant();
+    let now = crate::store::now_unix();
+    let tok = crate::auth::mint_hs256(
+        &json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "act": {"sub": "bot"}, "grant": "g1", "iat": now, "exp": now + 600}),
+        SECRET,
+    );
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/doc")
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = crate::grants::test_router(&st).oneshot(req).await.unwrap();
+    let o = Out { status: resp.status(), body: String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string() };
+    assert_fixed("delegated grant read", &o, &store);
 }

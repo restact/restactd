@@ -161,7 +161,7 @@ pub(crate) async fn admin_reset(
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("reset task failed: {join}"),
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reset", ROUTE, join).to_string(),
                     ROUTE,
                 ))
             }
@@ -188,7 +188,7 @@ pub(crate) async fn admin_reset(
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("post-reset bootstrap task failed: {join}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "post-reset bootstrap", ROUTE, join).to_string(),
                 ROUTE,
             )
         })
@@ -200,7 +200,7 @@ pub(crate) async fn admin_reset(
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("reset task failed: {join}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reset", ROUTE, join).to_string(),
                 ROUTE,
             )
         }
