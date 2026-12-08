@@ -132,7 +132,8 @@ A set-but-unusable authentication setting stops the host before it serves, and t
 - Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
 - `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number, or `RESTACT_OIDC_JWT_HEADER` is not a valid header name.
 - `RESTACT_JWT_SECRET` or `RESTACT_TRUSTED_IDENTITY_HEADER` is set but empty or blank.
-- `RESTACT_JWT_SECRET` is shorter than 32 bytes. The message reads `RESTACT_JWT_SECRET is too short`. Generate a secret with `openssl rand -base64 32`.
+- `RESTACT_JWT_SECRET` is shorter than 32 bytes. The message reads `RESTACT_JWT_SECRET is too short`. Generate a secret with `openssl rand -base64 48`.
+- `RESTACT_JWT_SECRET` is `replace-with-at-least-32-random-bytes`, the example value from the docs, which anyone can read. The message reads `RESTACT_JWT_SECRET is a published example value`. `restactd token mint` refuses it too. Generate a secret with `openssl rand -base64 48`.
 - `RESTACT_TRUSTED_ROLES_HEADER`, `RESTACT_TRUSTED_SCOPES_HEADER` or `RESTACT_TRUSTED_GROUPS_HEADER` is set without `RESTACT_TRUSTED_IDENTITY_HEADER`.
 - Any of these variables holds a value that is not valid UTF-8.
 
