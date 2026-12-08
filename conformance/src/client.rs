@@ -822,6 +822,80 @@ pub(crate) mod tests {
         assert!(head.contains("x-keep: 1"), "{head}");
     }
 
+    /// A server that answers every request on every connection, recording each request head.
+    fn recording_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = heads.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
+                let sink = sink.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    sink.lock().expect("lock").push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                });
+            }
+        });
+        (format!("http://{addr}"), heads)
+    }
+
+    #[test]
+    fn a_reference_under_the_base_prefix_carries_the_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
+        for reference in ["/restact", "/restact/operations/7", "../operations/7"] {
+            let r = c.send_ref("GET", reference, "/v1/a:act", &[], None).expect("send");
+            assert_eq!(r.status, 200);
+        }
+        let heads = heads.lock().expect("lock");
+        assert_eq!(heads.len(), 3);
+        for h in heads.iter() {
+            assert!(h.contains("authorization: bearer secret-token"), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_same_origin_reference_outside_the_base_prefix_carries_no_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
+        let cases = [
+            "/other-app/collect",
+            "/restactx/operations/7",
+            "/restact/../other-app/collect",
+            "/restact/%2e%2e/other-app/collect",
+            "/",
+        ];
+        for reference in cases {
+            let before = heads.lock().expect("lock").len();
+            let r = c
+                .send_ref("GET", reference, "/v1/a:act", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
+                .expect("send");
+            assert_eq!(r.status, 200);
+            let seen = heads.lock().expect("lock");
+            assert_eq!(seen.len(), before + 1, "{reference:?} was requested, so the test is not vacuous");
+            let head = &seen[before];
+            assert!(
+                !head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"),
+                "{reference:?} is outside /restact but carried a credential: {head}"
+            );
+            assert!(head.contains("x-keep: 1"), "{head}");
+        }
+    }
+
+    #[test]
+    fn with_no_base_prefix_a_same_origin_reference_keeps_the_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(origin, Some("secret-token".into()));
+        c.send_ref("GET", "/anything/at/all", "/v1/a:act", &[], None).expect("send");
+        let heads = heads.lock().expect("lock");
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].contains("authorization: bearer secret-token"), "{}", heads[0]);
+    }
+
     /// A server that reads only the request head, answers `status` with `Connection: close` and closes
     /// while the client is still writing a body it never reads (RFC 9112 allows this early final response).
     /// Closing with unread data makes the kernel reset the connection, the hardest interleaving for a
