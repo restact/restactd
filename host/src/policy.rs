@@ -252,7 +252,7 @@ pub enum Subject {
 
 /// Answers "can THIS principal read the object at `path` right now?" for the
 /// verb-only `readers:<path>` matcher (ADR-0108 D7). Implementations must read
-/// the live store on every call (no cache) and fail closed: an absent object,
+/// the live store on every call (a request-scoped wrapper may remember one request's answers) and fail closed: an absent object,
 /// a store error or a read the principal does not hold all answer `false`.
 /// The principal is passed exactly as being checked (sub-token confinement and
 /// registrant attenuation included), never widened.

@@ -9,6 +9,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Added
 
+- A verb policy's `readers:` matchers are resolved once per distinct path and caller within a request, however many entries or hops name the path. A store that fails those reads now writes at most one warning per path per request, and the request is still refused.
 - A `calls` entry that begins with a URI scheme and `://` is refused `400 invalid-input` at deploy, and nothing is deployed.
 - A URL path that is not valid UTF-8 once decoded answers `400 invalid-input` with a problem body on every `/v1` route, and a deploy whose `verb` is not valid UTF-8 is refused the same way.
 - Discovery advertises `idempotency-key` to every caller.
