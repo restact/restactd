@@ -260,6 +260,9 @@ pub(crate) mod cron_tests;
 pub(crate) mod dot_segment_tests;
 #[cfg(test)]
 pub(crate) mod verb_alias_1482_tests;
+/// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
+#[cfg(test)]
+pub(crate) mod serde_json_nesting_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
