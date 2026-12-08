@@ -32478,3 +32478,150 @@ mod live_floor_tests {
         assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
     }
 }
+
+// =========================================================================
+// restact#206: a verb policy's `readers:` entries cost one inheritance walk per distinct path per
+// request (ADR-0108 D7), however many entries name it and however many places evaluate the policy.
+// A store-counting state (`FaultStore::get_attrs_log`) stands in for "store reads"; run with
+// RESTACT_REQUIRE_DEMO=1 so a missing demo.wasm fails instead of skipping.
+// =========================================================================
+
+fn reads_of(log: &[String], path: &str) -> usize {
+    log.iter().filter(|p| p.as_str() == path).count()
+}
+
+/// Reads `get_attrs` made while `f` ran (the log is append-only, so take the suffix).
+async fn reads_during<F: std::future::Future<Output = T>, T>(
+    fs: &crate::tests::fault_store_tests::FaultStore,
+    f: F,
+) -> (T, Vec<String>) {
+    let before = fs.get_attrs_log().len();
+    let out = f.await;
+    (out, fs.get_attrs_log()[before..].to_vec())
+}
+
+/// One request evaluates the same `readers:` entries at every point that checks execute (the
+/// gate, the target validation, the invoke); each distinct path is still walked once, for an
+/// admitted caller and a denied one, and a walk is deep (the anchor is read once per walk).
+#[tokio::test]
+async fn issue_206_one_readers_walk_per_distinct_path_per_request() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdm/a", &alice, &["owner"]).await;
+    rd_put_object(&st, "rdm/b", &alice, &["owner"]).await;
+    // d carries no own policy: its walk reads the object and then the governing anchor.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/rdm/anc",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    assert_eq!(put_json_as(&st, "/v1/rdm/anc/d", &alice, br#"{"n":"1"}"#).await, StatusCode::CREATED);
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm:run",
+        "rdm:run",
+        &alice,
+        serde_json::json!({
+            "read": ["owner"],
+            "execute": ["readers:rdm/a", "readers:rdm/b", "readers:rdm/a", "readers:rdm/anc/d", "readers:rdm/b", "readers:rdm/anc/d"],
+            "write": ["owner"]
+        }),
+    )
+    .await;
+
+    for (who, tok, want) in [("bob (admitted by the last distinct entry)", &bob, StatusCode::OK), ("carol (denied)", &carol, StatusCode::FORBIDDEN)] {
+        let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm:run", tok)).await;
+        assert_eq!(s, want, "{who}");
+        for p in ["rdm/a", "rdm/b", "rdm/anc/d"] {
+            assert!(reads_of(&log, p) >= 1, "{who}: {p} was never read; the counter is not seeing the walk: {log:?}");
+            assert!(reads_of(&log, p) <= 1, "{who}: {p} walked {} times in one request: {log:?}", reads_of(&log, p));
+        }
+        assert_eq!(reads_of(&log, "rdm/anc"), 1, "{who}: the anchor is read once, by the single walk of rdm/anc/d: {log:?}");
+    }
+}
+
+/// A failing walk memoizes as deny: under a store that fails every readers path, one request
+/// writes at most one warn per distinct path (the warn is written exactly where the injected
+/// error is returned, so reads of a failing path count the warns) and is still refused.
+#[tokio::test]
+async fn issue_206_faulty_store_bounds_the_warns_and_still_denies() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let paths: Vec<String> = (0..10).map(|i| format!("rdm2/p{i}")).collect();
+    for (i, p) in paths.iter().enumerate() {
+        let read: &[&str] = if i == 9 { &["owner", "sub:bob"] } else { &["owner"] };
+        rd_put_object(&st, p, &alice, read).await;
+    }
+    let mut entries = Vec::new();
+    for _ in 0..3 {
+        entries.extend(paths.iter().map(|p| format!("readers:{p}")));
+    }
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm2:run",
+        "rdm2:run",
+        &alice,
+        serde_json::json!({"read": ["owner"], "execute": entries, "write": ["owner"]}),
+    )
+    .await;
+
+    assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "control: healthy, bob is admitted by p9");
+    for p in &paths {
+        fs.fail_get_attrs(p);
+    }
+    let injected0 = fs.injected();
+    let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm2:run", &bob)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a failing walk is a deny, never an allow");
+    assert!(fs.injected() > injected0, "no fault was injected: the readers reads do not reach the store at these paths");
+    for p in &paths {
+        assert!(reads_of(&log, p) <= 1, "{p}: {} failing walks (one warn each) in one request: {log:?}", reads_of(&log, p));
+    }
+
+    // The deny is not remembered past the request.
+    fs.heal();
+    assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "healed store admits bob on the next request");
+}
+
+/// The memo belongs to one request: a second request re-walks (it sees a revoked grant, and the
+/// store is read again), and a second principal is not answered from the first's memo.
+#[tokio::test]
+async fn issue_206_the_memo_is_per_request_and_per_principal() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdm3/ws", &alice, &["owner", "sub:bob"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm3:run",
+        "rdm3:run",
+        &alice,
+        serde_json::json!({"read": ["owner"], "execute": ["readers:rdm3/ws"], "write": ["owner"]}),
+    )
+    .await;
+
+    // bob, carol, bob: each request reads the store for itself and answers for its own caller.
+    for (who, tok, want) in [("bob", &bob, StatusCode::OK), ("carol", &carol, StatusCode::FORBIDDEN), ("bob again", &bob, StatusCode::OK)] {
+        let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm3:run", tok)).await;
+        assert_eq!(s, want, "{who}");
+        assert!(reads_of(&log, "rdm3/ws") >= 1, "{who}: answered without reading the store (a memo outlived its request): {log:?}");
+        assert!(reads_of(&log, "rdm3/ws") <= 1, "{who}: more than one walk in one request: {log:?}");
+    }
+
+    // A grant revoked between two requests applies to the very next one.
+    rd_put_object(&st, "rdm3/ws", &alice, &["owner"]).await;
+    let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm3:run", &bob)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "revoked grant, next request");
+    assert!(reads_of(&log, "rdm3/ws") >= 1, "re-walked: {log:?}");
+}
