@@ -1139,9 +1139,9 @@ POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a 
 ```
 
 The reset first drains running invocations by holding the whole `RESTACT_MAX_WASM_INFLIGHT` budget. If they do not finish
-within 10 s, or the cap is `0` (unbounded, so there is nothing to hold), it releases everything, wipes nothing and answers
-`503` with a detail that says the reset changed nothing; a timeout can be run again, and the unbounded cap needs a bounded
-`RESTACT_MAX_WASM_INFLIGHT` first.
+within 10 s, or the cap is `0` (unbounded) or above `4294967295` (more than it can hold), it releases everything, wipes nothing and answers
+`503` with a detail that says the reset changed nothing; a timeout can be run again, and the unbounded cap needs
+`RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first.
 
 It takes the compile scheduler's priority lease after the drain and before it wipes
 anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it

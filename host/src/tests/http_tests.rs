@@ -15355,6 +15355,19 @@ async fn admin_reset_with_an_unbounded_wasm_cap_refuses_503_and_changes_nothing(
     // The skipped quiesce names its reason so an operator can fix the setting.
     assert!(body.contains("in-flight"), "the detail must say the wasm in-flight cap is unbounded: {body}");
     assert_reset_survivors(&st, "unbounded cap").await;
+    // The admin lock was released: a second attempt is refused the same way, not 409.
+    assert_reset_refused_unchanged(&st).await;
+}
+
+// A cap above u32::MAX cannot be held in one acquire, so the reset must refuse rather than hold a remainder.
+#[tokio::test]
+async fn admin_reset_with_a_cap_above_u32_refuses_503_and_changes_nothing() {
+    let st = reset_state_with_permits(u32::MAX as usize + 1);
+    seed_reset_survivors(&st).await;
+    let body = assert_reset_refused_unchanged(&st).await;
+    assert!(body.contains("4294967295"), "the detail must name the limit: {body}");
+    assert_reset_survivors(&st, "cap above u32").await;
+    assert_reset_refused_unchanged(&st).await;
 }
 
 // Paused time lets the 10 s quiesce timeout elapse at once; no timeout seam is needed.
@@ -15362,10 +15375,10 @@ async fn admin_reset_with_an_unbounded_wasm_cap_refuses_503_and_changes_nothing(
 async fn admin_reset_whose_quiesce_times_out_refuses_503_and_changes_nothing() {
     let st = reset_state_with_permits(4);
     seed_reset_survivors(&st).await;
-    // A running wasm invocation: every permit held across the reset.
-    let held = st.wasm_limiter.clone().acquire_many_owned(4).await.unwrap();
+    // A running wasm invocation holds one permit; the reset takes the other three, then times out.
+    let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
     assert_reset_refused_unchanged(&st).await;
-    assert_eq!(st.wasm_limiter.available_permits(), 0, "the refusal must not release permits it never owned");
+    assert_eq!(st.wasm_limiter.available_permits(), 3, "the refusal must return the permits the reset had taken");
     // Reads take a wasm permit too, so the invocation ends before the survivors are read.
     drop(held);
     assert_reset_survivors(&st, "quiesce timeout").await;

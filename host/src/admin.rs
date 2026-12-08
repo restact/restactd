@@ -107,18 +107,21 @@ pub(crate) async fn admin_reset(
     let st = state.clone();
     let task = tokio::spawn(async move {
         let _guard = guard;
-        // Quiesce: hold the entire wasm in-flight budget so running invocations drain before the wipe
-        // (new ones 404 the moment the registry clears). Without it a deploy of an already compiled
-        // component could claim a built-in's route before the reseed registers it, so a reset that
-        // cannot quiesce changes nothing and refuses; the lock drops with the task.
+        // Hold the whole wasm in-flight budget before the wipe, or a deploy could claim a built-in's
+        // route before the reseed registers it; a reset that cannot quiesce changes nothing (ADR-0047).
         if st.wasm_permits == 0 {
             return Err(unavailable(
                 "the wasm in-flight cap is unbounded (RESTACT_MAX_WASM_INFLIGHT=0), so the reset cannot quiesce running invocations; the reset changed nothing",
             ));
         }
+        let Ok(budget) = u32::try_from(st.wasm_permits) else {
+            return Err(unavailable(
+                "the wasm in-flight cap (RESTACT_MAX_WASM_INFLIGHT) is above 4294967295, more than the reset can hold to quiesce running invocations; the reset changed nothing",
+            ));
+        };
         let _permits = match tokio::time::timeout(
             std::time::Duration::from_secs(QUIESCE_TIMEOUT_SECS),
-            st.wasm_limiter.clone().acquire_many_owned(st.wasm_permits as u32),
+            st.wasm_limiter.clone().acquire_many_owned(budget),
         )
         .await
         {
