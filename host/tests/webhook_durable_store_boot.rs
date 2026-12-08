@@ -7,6 +7,8 @@
 //! off its own boot line, and a refusal exits before binding, so no test shares a port.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
@@ -84,7 +86,8 @@ fn refused(env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::drained(&out, drained::DRAIN_WITHIN);
+            drained::drained(&err, drained::DRAIN_WITHIN);
             return (st.code(), text(&out), text(&err));
         }
         if text(&out).contains("REST:ACT host on") || Instant::now() > deadline {
@@ -102,7 +105,7 @@ fn serving(env: &[(&str, &str)]) -> String {
     bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
     let _ = child.kill();
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(100));
+    drained::drained(&err, drained::DRAIN_WITHIN);
     let e = text(&err);
     assert!(!e.lines().any(|l| l.contains("fatal:")), "no fatal line while serving; stderr: {e}");
     e
@@ -115,7 +118,7 @@ fn serving_with<T>(env: &[(&str, &str)], f: impl FnOnce(u16) -> T) -> (String, T
     let got = f(port);
     let _ = child.kill();
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(100));
+    drained::drained(&err, drained::DRAIN_WITHIN);
     (text(&err), got)
 }
 

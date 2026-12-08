@@ -13,6 +13,8 @@
 //! across the per-test processes nextest runs. Run with `cargo test -p restactd --test boot_refusals_568_555`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
@@ -94,7 +96,8 @@ fn settle(p: &mut Proc) -> Result_ {
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(st) = p.child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::drained(&p.stdout, drained::DRAIN_WITHIN);
+            drained::drained(&p.stderr, drained::DRAIN_WITHIN);
             return Result_::Exited(st.code());
         }
         if text(&p.stdout).contains("REST:ACT host on http://") {

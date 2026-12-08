@@ -5,6 +5,9 @@
 //! `cargo test -p restactd --test jwt_max_ttl_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
+
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -75,7 +78,8 @@ fn settle(p: &mut Proc) -> Outcome {
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(st) = p.child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::drained(&p.stdout, drained::DRAIN_WITHIN);
+            drained::drained(&p.stderr, drained::DRAIN_WITHIN);
             return Outcome::Exited(st.code());
         }
         if text(&p.stdout).contains("REST:ACT host on http://") {
@@ -106,6 +110,11 @@ fn serves(env: &[(&str, OsString)], why: &str) -> String {
         Outcome::Serving => {}
         Outcome::Exited(code) => panic!("{why}: exited {code:?}\nstderr: {}", text(&p.stderr)),
     }
+    // The host writes its boot warnings before the boot line, but the stderr reader is a separate
+    // thread, so read only once it has seen EOF.
+    let _ = p.child.kill();
+    let _ = p.child.wait();
+    drained::drained(&p.stderr, drained::DRAIN_WITHIN);
     text(&p.stderr)
 }
 
