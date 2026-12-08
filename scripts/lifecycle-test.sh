@@ -52,7 +52,7 @@ start_host() {
   stop_host
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-lifecycle.XXXXXX")"
-  env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
+  env RESTACT_DATA_DIR="$DATA" "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -290,7 +290,7 @@ gate_checks "gate-iso-verb" verb
 # restart_keep [KEY=VAL...]: a host over the SAME data dir (start_host wipes it), so the persisted event log survives.
 restart_keep() {
   stop_host
-  env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to restart (see $LOG)"; return 1

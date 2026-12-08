@@ -28,7 +28,7 @@
 #   top-level *.md, LICENSE, LICENSE.*, LICENSE-*   skippable. No include_str!, read_to_string, cat or
 #                       fixture path names a root-level markdown file.
 #   docs/*.md          skippable. Every suite host seeds scripts/fixtures/docs (scripts/lib/test-host.sh
-#                       exports RESTACT_DOCS_DIR; the few suites that do not source it set it themselves)
+#                       exports RESTACT_SEED_DIRS; the few suites that do not source it set it themselves)
 #                       and the site disclosure test serves a fixture tree, so no heavy job reads live
 #                       prose (restact#372). A rename or removal of a page the bootstrap seeds
 #                       (SEEDED_DOCS) is caught by `make check-seeded-docs` in the always-running static

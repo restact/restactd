@@ -21,7 +21,6 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
-export RESTACT_DOCS_DIR="${RESTACT_DOCS_DIR:-$ROOT/scripts/fixtures/docs}"   # fixture docs, never live docs/ (restact#372)
 
 command -v cargo-llvm-cov >/dev/null 2>&1 || {
   echo "cargo-llvm-cov not installed; run: cargo install cargo-llvm-cov" >&2

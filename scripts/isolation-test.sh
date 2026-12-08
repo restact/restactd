@@ -50,7 +50,7 @@ done
 build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
 
 say "Start host with process isolation (data dir $DATA)"
-RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" \
   ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
@@ -94,7 +94,7 @@ say "SEC-H2: per-tenant FUEL quota is enforced across the worker boundary"
 # The worker must report the fuel its tree consumed back to the parent; with the
 # old behavior (debit 0) the cap would never trip and the 2nd call would be 200.
 kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_QUOTA_FUEL=1 \
+RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_QUOTA_FUEL=1 \
   ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
@@ -115,7 +115,7 @@ cc_start() {
   # left its last lines there. The run directory is kept when the suite fails.
   if [ -s "$LOG" ]; then CC_STARTS=$((CC_STARTS + 1)); cp "$LOG" "$RUN_DIR/host.before-cc-start-$CC_STARTS.log"; fi
   HOME="$FAKEHOME" RESTACT_COMPILE_CACHE_DIR="$CC" RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" \
-    RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
+    ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   local t0=$SECONDS st ended=running gone=0
   for _ in $(seq 1 3000); do
@@ -238,7 +238,7 @@ bb_start() { # MODE [CAP [CPU_SECONDS]]
   # The cap boot sets a 5 s CPU limit: a lazy compile's priority slot wait is 2 x CPU + 1 s = 11 s, so the storm's
   # serialised compiles queue inside that wait instead of answering 503. The measuring boot keeps the default
   # limit, so a slow node cannot refuse a runner it compiles there.
-  local -a e=(RESTACT_COMPILE_CACHE_DIR="$BBCC" RESTACT_DATA_DIR="$BBDATA" RESTACT_EXAMPLES=0)
+  local -a e=(RESTACT_COMPILE_CACHE_DIR="$BBCC" RESTACT_DATA_DIR="$BBDATA" RESTACT_SEED_DIRS=)
   [ "$1" = process ] && e+=(RESTACT_ISOLATION=process)
   [ -n "${2:-}" ] && e+=(RESTACT_COMPILE_CACHE_MAX_BYTES="$2")
   [ -n "${3:-}" ] && e+=(RESTACT_COMPILE_CPU_SECONDS="$3")
@@ -341,7 +341,7 @@ XSDATA="$XSBASE/data"; mkdir -p "$XSDATA"
 XSLOG="$RUN_DIR/boot-lazy.log"
 PYRUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 xs_start() { # CACHE_DIR [CPU_SECONDS]
-  local -a e=(RESTACT_COMPILE_CACHE_DIR="$1" RESTACT_DATA_DIR="$XSDATA" RESTACT_ISOLATION=process RESTACT_EXAMPLES=1)
+  local -a e=(RESTACT_COMPILE_CACHE_DIR="$1" RESTACT_DATA_DIR="$XSDATA" RESTACT_ISOLATION=process)
   [ -n "${2:-}" ] && e+=(RESTACT_COMPILE_CPU_SECONDS="$2")
   env "${e[@]}" ./target/debug/restactd >"$XSLOG" 2>&1 &
   HOST=$!
@@ -359,7 +359,7 @@ xs_stop() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 # A raised limit, so a loaded node cannot fail the seeding boot the way the next boot is made to fail.
 xs_start "$XSBASE/cc-seed" 120
 [ "$XS_UP" = 1 ] && ok "seeding boot is healthy at a raised compile limit" || bad "seeding boot is not healthy (log: $XSLOG)"
-grep -q '^bootstrapped Python examples: ' "$XSLOG" && ok "seeding boot: the Python examples are deployed" || bad "seeding boot: no 'bootstrapped Python examples' line"
+grep -q '^seed: .*site/examples: verbs .*hello-py:greet' "$XSLOG" && ok "seeding boot: the Python examples are deployed" || bad "seeding boot: no seed summary line naming the Python examples"
 xs_stop
 cp "$XSLOG" "$RUN_DIR/boot-lazy-seed.log"
 
@@ -372,14 +372,14 @@ xs_start "$XSBASE/cc-empty" 1
 grep -qE 'hit the compile CPU limit|stopped at the compile wall-clock limit' "$XSLOG" && ok "fixture: a runner's registration hit the 1 s compile limit" || bad "fixture: no runner hit a compile limit, so the lazy path was not reached"
 grep -q 'origin=lazy' "$XSLOG" && ok "fixture: a lazy compile was attempted and refused" || bad "fixture: no 'origin=lazy' refusal, so the lazy path was not reached"
 grep -q 'stored runner kept' "$XSLOG" && ok "fixture: a stored runner was kept" || bad "fixture: no 'stored runner kept' line"
-xs_seeded() { # TIER_LABEL WARN_NAME ROUTE: deployed (its line) or named in a warning
-  grep "^bootstrapped $1 examples: " "$XSLOG" | grep -qF "$3" || grep -qF "could not bootstrap $2 example '$3'" "$XSLOG"
+xs_seeded() { # ROUTE: deployed (the site/examples summary line) or named in a seed warning
+  grep '^seed: .*site/examples: verbs ' "$XSLOG" | grep -qF "$1" || grep '^warning: seed: ' "$XSLOG" | grep -qF "($1)"
 }
 for ROUTE in 'hello-py:greet' 'whoami-py:me' 'counters-py/{id}:increment'; do
-  xs_seeded Python Python "$ROUTE" && ok "Python example $ROUTE deployed or is named in a warning" || bad "Python example $ROUTE is neither deployed nor named in a warning"
+  xs_seeded "$ROUTE" && ok "Python example $ROUTE deployed or is named in a warning" || bad "Python example $ROUTE is neither deployed nor named in a warning"
 done
 for ROUTE in 'hello:greet' 'whoami:me' 'counters/{id}:increment'; do
-  xs_seeded JavaScript JS "$ROUTE" && ok "JavaScript example $ROUTE deployed or is named in a warning" || bad "JavaScript example $ROUTE is neither deployed nor named in a warning"
+  xs_seeded "$ROUTE" && ok "JavaScript example $ROUTE deployed or is named in a warning" || bad "JavaScript example $ROUTE is neither deployed nor named in a warning"
 done
 code "the host serves after the degraded boot" 200 -X GET "$B/v1"
 xs_stop

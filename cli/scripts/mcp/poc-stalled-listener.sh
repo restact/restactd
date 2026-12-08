@@ -24,7 +24,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-env RESTACT_BIND="127.0.0.1:$HOST_PORT" RESTACT_DATA_DIR="$DATA" RESTACT_EXAMPLES=1 \
+env RESTACT_BIND="127.0.0.1:$HOST_PORT" RESTACT_DATA_DIR="$DATA" RESTACT_SEED_DIRS= \
   RESTACT_JS_RUNNER_WASM="$WT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm" \
   "$WT/target/debug/restactd" >"$LOGDIR/host.log" 2>&1 &
 HOST=$!

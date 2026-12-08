@@ -78,7 +78,7 @@ rec() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(l
 # other session left on the port would be benchmarked, and our verbs deployed into it.
 launch() {
   local mode="$1" cache="$2"
-  local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_EXAMPLES=0)
+  local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_SEED_DIRS=)
   # Dumpable, so the ownership check below can see the listener (lsof cannot see a non-dumpable parent).
   [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process RESTACT_PARENT_DUMPABLE=1)
   local t0 t1 up='' _ l n=0

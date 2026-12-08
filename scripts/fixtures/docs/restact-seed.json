@@ -1,0 +1,15 @@
+{
+  "restact_seed": 1,
+  "entries": [
+    {
+      "object": "docs/README",
+      "text": {
+        "document": "README.md"
+      },
+      "members": {
+        "title": "Fixture docs — REST:ACT"
+      },
+      "optional": true
+    }
+  ]
+}

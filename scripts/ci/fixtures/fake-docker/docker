@@ -8,7 +8,7 @@
 # Scenario knobs, all environment variables (FAKE_DOCKER_STATE is required):
 #   FAKE_VERSION_LINE   what `restactd --version` prints
 #   FAKE_LAYOUT         installed | checkout          (the `layout:` boot line; default checkout)
-#   FAKE_DOCS           1 | 0                         (the docs bootstrap boot line; default 1)
+#   FAKE_DOCS           1 | 0                         (the three seed summary lines; default 1)
 #   FAKE_TIERS          both | js | py | none         (default both)
 #   FAKE_DB             refuse | refuse-nohint | connect-fail | noise | ignore
 #                       (what RESTACT_DATABASE_URL does; default ignore; refuse-nohint is the refusal
@@ -35,7 +35,11 @@ boot_log() { # boot_log ISOLATION(0|1)
     [ "$1" = 1 ] && echo "isolation: per-request worker process"
     [ "$1" = 1 ] && echo "worker confinement: landlock abi 6, seccomp socket filter (RESTACT_WORKER_CONFINEMENT=required)"
     echo "compile cache: /home/nonroot/.cache/restactd"
-    [ "${FAKE_DOCS:-1}" = 1 ] && echo "bootstrapped docs (docs:renderHTML)"
+    if [ "${FAKE_DOCS:-1}" = 1 ]; then
+      echo "seed: /app/examples: verbs demo:run, demo:other, docs:renderHTML, docs:renderPDF; objects 0; skipped 0; failed 0"
+      echo "seed: /app/site/examples: verbs hello:greet, whoami:me, counters/{id}:increment, hello-py:greet, whoami-py:me, counters-py/{id}:increment; objects 0; skipped 0; failed 0"
+      echo "seed: /app/docs: verbs ; objects 8; skipped 0; failed 0"
+    fi
     echo "listening on 0.0.0.0:8080"
   }
 }

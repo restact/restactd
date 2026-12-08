@@ -38,7 +38,7 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 say "Build + start host (RESTACT_QUOTA_CALLS=3)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
-RESTACT_QUOTA_CALLS=3 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
+RESTACT_QUOTA_CALLS=3 ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 # MIN-15: fail loudly if the host never came up, rather than running every assertion
@@ -65,7 +65,7 @@ code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/m
 # and the cap re-enforces inside the new window.
 say "Windowed quota: RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=2"
 kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=2 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
+RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=2 ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 || { echo "windowed host did not start (see $LOG)"; cat "$LOG" 2>/dev/null; exit 2; }

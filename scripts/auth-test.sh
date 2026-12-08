@@ -56,14 +56,14 @@ mint_claims() { # mint_claims <extra-json> -> HS256 JWT with {sub:"svc",exp,<ext
 
 start_host() {
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
-  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
 start_host_trusted() { # like start_host, plus a trusted forwarded-identity header (ADR-0026)
-  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -72,7 +72,7 @@ start_host_trusted() { # like start_host, plus a trusted forwarded-identity head
 }
 start_host_strict_binding() { # like start_host, plus strict object-binding (ADR-0030) — for the
   # ADR-0089 amendment (2026-08-12): rollback's ancestor-ownership exemption.
-  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_OBJECT_BINDING=strict \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -345,7 +345,7 @@ stop_host
 # everywhere; a bad value of either variable stops the host at boot. Run in-process
 # and under process isolation.
 start_host_rxs() { # start_host_rxs <extra VAR=val ...>
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -433,13 +433,13 @@ disc_wait() { # disc_wait -> 0 once the host answers /healthz, 1 if it exits fir
 }
 start_host_disc() { # start_host_disc [VAR=val ...] -> an HS256 host on a fresh data dir, the base merged
   DISC_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-disc.XXXXXX")"
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DISC_DATA" RESTACT_DEMO_WASM="$DEMO" \
-    RESTACT_EXAMPLES=0 RESTACT_OPENAPI_SPEC="$DISC_BASE" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DISC_DATA" \
+    RESTACT_SEED_DIRS= RESTACT_OPENAPI_SPEC="$DISC_BASE" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!; disc_wait
 }
 start_host_open() { # a host with no authentication configured
   DISC_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-disc.XXXXXX")"
-  env RESTACT_DATA_DIR="$DISC_DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_DATA_DIR="$DISC_DATA" RESTACT_SEED_DIRS= ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!; disc_wait
 }
 
@@ -679,7 +679,7 @@ stop_host; disc_data_rm
 # GET /operations is empty; anonymous GET /operations/{id} is 404; anonymous DELETE is 401
 # before the id is looked up. An authenticated caller's flow and an auth-less host are unchanged.
 start_host_env() { # start_host_env <VAR=val ...> -- HS256 host, implicit binding
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done
@@ -719,7 +719,7 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
 
   say "Anonymous respond-async on a host with NO auth stays accepted ($lbl)"
   local OPEN; OPEN="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-anonops.XXXXXX")"
-  env RESTACT_DATA_DIR="$OPEN" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_DATA_DIR="$OPEN" RESTACT_SEED_DIRS= "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   local up=0
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && { up=1; break; }; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done

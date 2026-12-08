@@ -6,8 +6,8 @@
 #   - persistence: a PUT object survives the container being REMOVED, read back from a NEW container
 #     on the same named volume (so /data is writable by the runtime uid and is where the data goes;
 #     a restart would keep the writable layer and prove nothing);
-#   - docs bootstrap: docs:renderHTML was deployed (RESTACT_EXAMPLES=1; an unreadable wasm
-#     artifact skips it silently);
+#   - seeding: the examples directory deployed docs:renderHTML and every seed line reports no failure (RESTACT_SEED_DIRS names the
+#     bundles under /app; an unreadable wasm artifact would be skipped);
 #   - the compile cache is live under /home/nonroot/.cache/restactd (HOME resolves, is writable);
 #   - a JavaScript verb and a Python verb deploy and invoke in-process AND under
 #     RESTACT_ISOLATION=process (the worker re-exec), whose boot line shows the workers confined;
@@ -17,7 +17,7 @@
 #
 # Release mode (the release image of release/image.Dockerfile, restact#485):
 #   image-boot-smoke.sh --release slim|full --version V --commit C --js-sha H --py-sha H IMAGE
-# The docs bootstrap (and RESTACT_EXAMPLES) are not used; instead it asserts the boot line
+# Seeding (RESTACT_SEED_DIRS) is not used; instead it asserts the boot line
 # `layout: installed`, the `restactd --version` tokens (version V, commit a clean prefix (7 to 12 hex) of C and
 # never -dirty, features=none for slim or openbao,otel,postgres for full, js-runner=H, py-runner=H), and
 # the database url: a slim image refuses RESTACT_DATABASE_URL naming the -full image, a full image gets as
@@ -54,7 +54,7 @@ else
   ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || { echo "port $PORT is held by another process" >&2; exit 2; }
 fi
 
-EX=(-e RESTACT_EXAMPLES=1)
+EX=(-e RESTACT_SEED_DIRS=/app/examples:/app/site/examples:/app/docs)
 [ -z "$RELEASE" ] || EX=()   # the release image carries no example content
 TAG="restactd-smoke-$$"
 SECRET="image-smoke-secret-$$-padding-to-32-bytes"
@@ -147,8 +147,14 @@ printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[in-process] the log
 if [ -n "$RELEASE" ]; then
   if printf '%s' "$L" | grep -q 'layout: installed'; then ok "[in-process] the boot line says layout: installed"
   else bad "[in-process] no 'layout: installed' boot line (the runners were not found by the installed layout): $(printf '%s' "$L" | grep -i 'layout' | head -2 | tr '\n' '|')"; fi
-elif printf '%s' "$L" | grep -q 'bootstrapped docs (docs:renderHTML)'; then ok "[in-process] docs:renderHTML was bootstrapped"
-else bad "[in-process] no 'bootstrapped docs (docs:renderHTML)' line (unreadable render_html.wasm?)"; fi
+else
+  if printf '%s' "$L" | grep '^seed: /app/examples: ' | grep -q 'docs:renderHTML'; then ok "[in-process] docs:renderHTML was seeded"
+  else bad "[in-process] the examples seed line does not name docs:renderHTML (unreadable render_html.wasm?): $(printf '%s' "$L" | grep '^seed: ' | head -3 | tr '\n' '|')"; fi
+  if [ "$(printf '%s' "$L" | grep -c '^seed: ')" = 3 ] && ! printf '%s' "$L" | grep '^seed: ' | grep -qv 'failed 0$'; then ok "[in-process] every seed line reports failed 0"
+  else bad "[in-process] a seed line is missing or reports a failure: $(printf '%s' "$L" | grep '^seed: ' | tr '\n' '|')"; fi
+  if printf '%s' "$L" | grep '^seed: /app/docs: ' | grep -q 'skipped 0;'; then ok "[in-process] the docs seed line skipped nothing"
+  else bad "[in-process] the docs seed line is missing or skipped an entry: $(printf '%s' "$L" | grep '^seed: /app/docs: ' | head -1)"; fi
+fi
 
 exercise in-process "$C1"
 L="$(logs "$C1")"
