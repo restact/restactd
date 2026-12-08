@@ -1319,7 +1319,7 @@ impl HostCall<'_> {
 
     /// Follow the operation a 202 started: `location` (a URI reference, resolved against
     /// `request_url`) wins, else the `name` member joined to the base as text so a path prefix
-    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to the base's origin.
+    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to a URL under the base.
     pub async fn follow_operation(
         &self,
         request_url: &str,
@@ -1343,7 +1343,7 @@ impl HostCall<'_> {
             }
         };
         let home = reqwest::Url::parse(&self.host.base_url)?;
-        let bearer = if url.origin() == home.origin() { self.bearer } else { None };
+        let bearer = if is_under_base(&url, &home) { self.bearer } else { None };
         let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body, write_scope: None };
         self.host.execute(self.host.client.get(url), &ctx).await
     }
@@ -1484,10 +1484,57 @@ pub enum BlobFetch {
     Problem(Problem),
 }
 
+/// Whether `url` lies under `base`: the same origin and a path that is the base's path prefix or
+/// inside it, whole segments only. A server-supplied reference outside it belongs to another
+/// application on the origin and must not receive the bearer. Both are parsed, so dot segments
+/// (`%2e%2e` included) are already folded.
+pub fn is_under_base(url: &reqwest::Url, base: &reqwest::Url) -> bool {
+    if url.origin() != base.origin() {
+        return false;
+    }
+    let prefix = base.path().trim_end_matches('/');
+    let path = url.path();
+    prefix.is_empty() || path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{mock_once, mock_router, problem_reply};
+
+    fn under(url: &str, base: &str) -> bool {
+        is_under_base(&reqwest::Url::parse(url).unwrap(), &reqwest::Url::parse(base).unwrap())
+    }
+
+    #[test]
+    fn under_base_is_the_origin_and_whole_path_segments() {
+        let base = "http://h:1/restact";
+        assert!(under("http://h:1/restact", base), "equal to the prefix");
+        assert!(under("http://h:1/restact/", base));
+        assert!(under("http://h:1/restact/operations/7?x=1", base));
+        assert!(!under("http://h:1/restactx/operations/7", base), "a sibling that starts with the prefix");
+        assert!(!under("http://h:1/other", base));
+        assert!(!under("http://h:1/", base));
+        assert!(!under("http://h:1/restact/../other", base), "dot segments are folded by the parser");
+        assert!(!under("http://h:1/restact/%2e%2e/other", base));
+        assert!(!under("http://h:2/restact/operations/7", base), "another port");
+        assert!(!under("https://h:1/restact/operations/7", base), "another scheme");
+        assert!(!under("http://g:1/restact/operations/7", base), "another host");
+    }
+
+    #[test]
+    fn a_trailing_slash_on_the_base_changes_nothing() {
+        assert!(under("http://h:1/restact", "http://h:1/restact/"));
+        assert!(under("http://h:1/restact/a", "http://h:1/restact/"));
+        assert!(!under("http://h:1/restactx", "http://h:1/restact/"));
+    }
+
+    #[test]
+    fn an_empty_prefix_covers_the_whole_origin() {
+        assert!(under("http://h:1/anything/at/all", "http://h:1"));
+        assert!(under("http://h:1/", "http://h:1/"));
+        assert!(!under("http://g:1/anything", "http://h:1"));
+    }
 
     #[tokio::test]
     async fn bearer_header_present_when_set() {

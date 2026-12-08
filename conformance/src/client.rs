@@ -95,9 +95,15 @@ pub fn location_id(request_url: &str, location: &str) -> Option<String> {
     u.path_segments()?.rfind(|s| !s.is_empty()).map(String::from)
 }
 
-/// `scheme://host:port` of a URL, for the same-origin test before a token is attached.
-fn origin_of(u: &str) -> Option<String> {
-    url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization())
+/// Whether `target` lies under `base`: the same origin and a path equal to the base's prefix or
+/// inside it, by whole segments, compared after parsing so dot segments are folded.
+fn is_under_base(target: &str, base: &str) -> bool {
+    let (Ok(t), Ok(b)) = (url::Url::parse(target), url::Url::parse(base)) else { return false };
+    if t.origin() != b.origin() {
+        return false;
+    }
+    let prefix = b.path().trim_end_matches('/');
+    prefix.is_empty() || t.path() == prefix || t.path().strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub struct Client {
@@ -373,9 +379,10 @@ impl Client {
     ) -> Result<Resp, String> {
         let from = if from_path.starts_with("http") { from_path.to_string() } else { join_base(&self.base, from_path) };
         let target = resolve_ref(&from, reference);
-        // A reference to another origin carries no credentials: neither the client's token nor an
-        // explicit authorization header, or a hostile server could harvest them with a `Location`.
-        if origin_of(&target) != origin_of(&from) {
+        // A reference outside the base URL (another origin, or another application on this one)
+        // carries no credentials: neither the client's token nor an explicit authorization header,
+        // or a hostile server could harvest them with a `Location`.
+        if !is_under_base(&target, &self.base) {
             let kept: Vec<(&str, &str)> =
                 headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("authorization")).copied().collect();
             return self.anonymous().send(method, &target, &kept, body);
