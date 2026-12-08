@@ -4840,7 +4840,8 @@ fn httpv_fresh_key(tag: &str) -> String {
 // A check writes a key under the secrets mount named by `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` (the mount's
 // path to a secret's parent, such as `ws/1/secrets`) listing the verb and `RESTACT_CONFORMANCE_WEBHOOK_OWNER`
 // (the subject of the configured bearer), deploys the probe fixture as a verify-gated action, and sends
-// deliveries signed here with HMAC-SHA256 as a sender would.
+// deliveries signed here with HMAC-SHA256 as a sender would. Whatever the verdict, the check then removes the
+// receiver verb and its secret.
 
 const WEBHOOK_TOKEN: &str = "webhook-verification";
 
@@ -4968,6 +4969,7 @@ fn webhook_receiver(c: &Client, rx: &WebhookReceiver, check: impl FnOnce() -> Re
     match (outcome, webhook_teardown(c, mount, name, route)) {
         (Ok(()), td) => td,
         (Err(e), Ok(())) => Err(e),
+        // The teardown text is appended, so an UNAVAILABLE skip keeps its prefix and stays a skip.
         (Err(e), Err(td)) => Err(format!("{e} ({td})")),
     }
 }

@@ -1294,7 +1294,7 @@ fn webhook_checks_send_runs_as_owner_when_advertised() {
     webhook_deploys_runs_as(true);
 }
 
-// ---- webhook receivers: random key, narrow grants, teardown (restactd#1994) --------------------
+// ---- webhook receivers: random key, narrow grants, teardown --------------------
 
 /// Every request the webhook stub saw, in order: method, target, body.
 type WhLog = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
@@ -1440,12 +1440,13 @@ fn webhook_keys_are_32_random_bytes_and_not_derivable_from_the_deliveries() {
     }
     let (a, b) = (wh_keys(&runs[0]), wh_keys(&runs[1]));
     assert_eq!(a.len(), 5, "one key per check: {a:?}");
+    assert_eq!(b.len(), 5, "one key per check in the second run: {b:?}");
     for ((name, va), (_, vb)) in a.iter().zip(&b) {
         assert_eq!(secret_key_bytes(va).len(), 32, "{name}: not 32 bytes of key: {va}");
         assert_ne!(va, vb, "{name}: the same key in two runs");
         for v in [va, vb] {
             for leak in ["conformance", "padding", "webhook-key", "httpv"] {
-                assert!(!v.contains(leak), "{name}: key text carries the old derivation ({leak}): {v}");
+                assert!(!v.contains(leak), "{name}: key text is a non-random key ({leak}): {v}");
             }
         }
     }
@@ -1468,7 +1469,19 @@ fn webhook_keys_are_32_random_bytes_and_not_derivable_from_the_deliveries() {
                 }
             }
             if let Some(i) = text.find("ran:") {
-                markers.push(text[i..].split('"').next().unwrap().to_string());
+                let marker = text[i..].split('"').next().unwrap().to_string();
+                // ran:httpv-<scheme>-<pid>-<nanos>: neither number may show in the stored key. A needle shorter than
+                // seven characters is skipped, since a random 64-character key could hold it by chance.
+                let mut parts = marker.rsplitn(3, '-');
+                let (nanos, pid) = (parts.next().unwrap(), parts.next().unwrap());
+                for num in [nanos.parse::<u128>().unwrap(), pid.parse::<u128>().unwrap()] {
+                    for needle in [num.to_string(), format!("{num:x}")].into_iter().filter(|n| n.len() >= 7) {
+                        for hay in [key.as_str(), hex_of(&raw).as_str()] {
+                            assert!(!hay.contains(&needle), "{name}: the key carries the marker's pid or timestamp {needle}: {hay}");
+                        }
+                    }
+                }
+                markers.push(marker);
                 seen += 1;
             }
         }
@@ -1515,13 +1528,22 @@ fn webhook_receivers_deploy_with_object_and_compose_denied() {
     }
 }
 
-fn assert_torn_down(log: &[(String, String, Vec<u8>)], route_name: &str, ctx: &str) {
-    let put = wh_pos(log, "PUT", &format!("/v1/confsecrets/{route_name}")).unwrap_or_else(|| panic!("{ctx}: no secret write for {route_name}"));
+/// Asserts the verb and the secret were deleted after the check's last request to its receiver route, and
+/// returns the positions of the verb delete and the secret delete.
+fn assert_torn_down(log: &[(String, String, Vec<u8>)], route_name: &str, ctx: &str) -> (usize, usize) {
+    let recv = format!("/v1/{route_name}:recv");
+    let last_delivery = log
+        .iter()
+        .rposition(|(_, t, _)| t.split('?').next() == Some(recv.as_str()))
+        .unwrap_or_else(|| panic!("{ctx}: the check never sent a request to {recv}"));
     let del_secret = wh_pos(log, "DELETE", &format!("/v1/confsecrets/{route_name}"));
-    let del_verb = wh_pos(log, "DELETE", &format!("/v1/{route_name}:recv/code"));
-    assert!(del_secret.is_some_and(|i| i > put), "{ctx}: the secret {route_name} was never deleted");
-    let deploy = wh_pos(log, "POST", "/v1/modules");
-    assert!(del_verb.is_some_and(|i| deploy.is_some_and(|d| i > d)), "{ctx}: the verb {route_name}:recv was never deleted");
+    let del_verb = wh_pos(log, "DELETE", &format!("{recv}/code"));
+    let (Some(secret), Some(verb)) = (del_secret, del_verb) else {
+        panic!("{ctx}: teardown incomplete for {route_name}: verb delete {del_verb:?}, secret delete {del_secret:?}")
+    };
+    assert!(secret > last_delivery, "{ctx}: the secret {route_name} was deleted before the check finished");
+    assert!(verb > last_delivery, "{ctx}: the verb {route_name}:recv was deleted before the check finished");
+    (verb, secret)
 }
 
 #[test]
@@ -1567,7 +1589,8 @@ fn webhook_checks_delete_the_secret_when_the_deploy_is_refused() {
 fn webhook_check_that_passed_fails_when_its_teardown_fails_and_names_the_teardown() {
     let (srv, log) = webhook_stub(WhMode::VerbDeleteFails);
     let r = webhook_run(&srv, "OPT/WEBHOOK-METHOD");
-    assert!(wh_pos(&wh_entries(&log), "DELETE", "/v1/confwhmethod:recv/code").is_some(), "the verb delete was never attempted");
+    let (verb, secret) = assert_torn_down(&wh_entries(&log), "confwhmethod", "OPT/WEBHOOK-METHOD");
+    assert!(secret > verb, "the secret delete must follow the failed verb delete");
     assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "FAIL", "a leftover public receiver must not pass: {}", r.dump());
     let d = r.detail("OPT/WEBHOOK-METHOD").to_ascii_lowercase();
     assert!(d.contains("teardown") || d.contains("delet") || d.contains("clean"), "the failure does not name the teardown: {d}");
@@ -1577,7 +1600,8 @@ fn webhook_check_that_passed_fails_when_its_teardown_fails_and_names_the_teardow
 fn webhook_teardown_failure_does_not_mask_the_checks_own_failure() {
     let (srv, log) = webhook_stub(WhMode::VerbDeleteFails);
     let r = webhook_run(&srv, "OPT/WEBHOOK-GITHUB");
-    assert!(wh_pos(&wh_entries(&log), "DELETE", "/v1/confwh-github:recv/code").is_some(), "the verb delete was never attempted");
+    let (verb, secret) = assert_torn_down(&wh_entries(&log), "confwh-github", "OPT/WEBHOOK-GITHUB");
+    assert!(secret > verb, "the secret delete must follow the failed verb delete");
     assert_eq!(r.tag("OPT/WEBHOOK-GITHUB"), "FAIL", "{}", r.dump());
     assert!(r.detail("OPT/WEBHOOK-GITHUB").contains("a signature made with another key"), "the check's own verdict was masked: {}", r.dump());
 }
