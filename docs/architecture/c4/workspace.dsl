@@ -427,6 +427,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
         r_store_sync = restactd.host.store -> restactd.host.sync "uses" "" "Minor"
+        r_strict_json_canonical_json = restactd.host.strict_json -> restactd.host.canonical_json "uses" "" "Minor"
         r_sub_tokens_app_state = restactd.host.sub_tokens -> restactd.host.app_state "uses" "" "Minor"
         r_sub_tokens_auth = restactd.host.sub_tokens -> restactd.host.auth "uses" "" "Minor"
         r_sub_tokens_http_util = restactd.host.sub_tokens -> restactd.host.http_util "uses" "" "Minor"

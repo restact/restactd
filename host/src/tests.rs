@@ -263,6 +263,9 @@ pub(crate) mod verb_alias_1482_tests;
 /// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
 #[cfg(test)]
 pub(crate) mod serde_json_nesting_tests;
+/// The serde_json raw-value member name is refused on every write surface and in every strict parse.
+#[cfg(test)]
+pub(crate) mod raw_value_key_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;

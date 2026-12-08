@@ -6045,6 +6045,12 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
             stamp.get("format").map(|f| f.to_string()).unwrap_or_else(|| "<none>".into())
         ));
     }
+    // serde_json reads a value's reserved member name as raw JSON, so a typed read below would not see it.
+    for name in ["deployments.json", "registrations.json", "grants.json"] {
+        if let Some(detail) = fs::read(dir.join(name)).ok().and_then(|b| crate::strict_json::reserved_name_detail(&b)) {
+            return Err(at(name, &detail));
+        }
+    }
     let deployments = read_manifest_or_refuse::<DeploymentRecord>(&dir.join("deployments.json"), "deployments")
         .map_err(|e| e.to_string())?;
     read_manifest_or_refuse::<RegistrationRecord>(&dir.join("registrations.json"), "registrations")
@@ -6078,6 +6084,9 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
                     continue;
                 }
                 let bytes = fs::read(&path).map_err(|e| at("state file", &e))?;
+                if let Some(detail) = crate::strict_json::reserved_name_detail(&bytes) {
+                    return Err(format!("{} is not a stored-object record: {detail}", path.display()));
+                }
                 let attrs: Attrs = serde_json::from_slice(&bytes).map_err(|e| {
                     format!(
                         "{} is not a stored-object record (line {} column {})",

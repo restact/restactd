@@ -474,7 +474,7 @@ input and output as JSON Schema 2020-12, each the percent-encoded JSON text of o
 an invocation against them. A schema must be self-contained: a JSON object or a boolean, `$schema`
 only at the root and only the 2020-12 URI, no `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or
 `$vocabulary`, every `$ref` a `#/...` JSON Pointer that resolves to a subschema inside the document
-(use `$defs`; legacy `definitions` is refused), at most 64 levels deep, no U+0000, and every
+(use `$defs`; legacy `definitions` is refused), at most 64 levels deep, no U+0000, no repeated member name, no member named `$serde_json::private::RawValue`, and every
 standard keyword of the right shape. A violation is `400 invalid-input` naming the parameter and
 the pointer of the node, and nothing is deployed. They are emitted unredacted as `inputSchema` and
 `outputSchema` in discovery, `:verb/meta` and `x-restact-verb`, and re-declared by every POST
@@ -880,7 +880,8 @@ sub-token mint, grants (create and patch; redeem is unauthenticated and answers 
 schedules, subscriptions, `/admin/reown` and the JSON-RPC body of `POST /mcp` (a `400` with a JSON-RPC
 parse error). A disabled schedule or subscription surface still answers `501`. A string or member name holding U+0000 in those same bodies is refused `400 invalid-input` the same way,
 before any lookup (the detail never echoes the value); a `$policy` matcher or a secrets-mount `value`
-holding it is refused too. Verb input is not parsed by
+holding it is refused too. The member name `$serde_json::private::RawValue` (serde_json's raw-value marker) is refused
+the same way at any depth in each of those bodies, including `POST /mcp`, and wherever the host parses JSON it stores: a property name, a verb schema (an upload parameter), a declared default; the verb tier refuses it too. Verb input is not parsed by
 the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
 
 ### Request line and header limits

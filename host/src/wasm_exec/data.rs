@@ -2357,6 +2357,9 @@ impl ExecCtx {
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
             return Err(InvokeError::Refused { code: "invalid-input".into(), detail: "a property name contains U+0000, which is not allowed".into() });
         }
+        if incoming.keys().chain(removals.iter()).any(|k| k == crate::canonical_json::RAW_VALUE_KEY) {
+            return Err(InvokeError::Refused { code: "invalid-input".into(), detail: format!("the property name \"{}\" is reserved", crate::canonical_json::RAW_VALUE_KEY) });
+        }
         // ADR-0136 D2/D6: every writer's values pass the number rule here, and a `$` member stays a string.
         let incoming = incoming
             .into_iter()

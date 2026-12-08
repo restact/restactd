@@ -104,7 +104,7 @@ fn blank(src: &str) -> String {
                 }
             }
             wipe(&mut out, s, i);
-        } else if c == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#') && (i == 0 || !is_ident(b[i - 1])) {
+        } else if c == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#') && raw_prefix_starts(b, i) {
             let mut j = i + 1;
             let mut hashes = 0;
             while j < n && b[j] == b'#' {
@@ -152,6 +152,11 @@ fn blank(src: &str) -> String {
         }
     }
     String::from_utf8(out).expect("blanking keeps utf-8 boundaries for ascii replacements")
+}
+
+/// `r` at `i` opens a raw string when it starts a token, or follows a `b` that does (`br#"…"#`).
+fn raw_prefix_starts(b: &[u8], i: usize) -> bool {
+    i == 0 || !is_ident(b[i - 1]) || (b[i - 1] == b'b' && (i == 1 || !is_ident(b[i - 2])))
 }
 
 fn is_ident(c: u8) -> bool {

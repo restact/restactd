@@ -143,8 +143,9 @@ pub(crate) fn mount(
 const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// A `POST /mcp` JSON-RPC body that repeats a member name in any object (a tool call's
-/// `arguments` included) is refused before rmcp parses it, with HTTP 400 and a JSON-RPC
-/// parse error: rmcp would otherwise keep the last of a repeated name. The validator builds
+/// `arguments` included), or holds the member name serde_json reserves for raw values, is refused before rmcp
+/// parses it, with HTTP 400 and a JSON-RPC parse error: rmcp would otherwise keep the last of a repeated name,
+/// and would re-read the reserved name's string as JSON, which hides a repeat inside it. The validator builds
 /// no value. Every `POST` is scanned whatever its headers say (rmcp matches media types and
 /// `Accept` values more loosely than a header test here could, so a narrower scan would leave
 /// bodies rmcp still parses unchecked); rmcp still answers 406/415 from the headers, and a
@@ -204,7 +205,7 @@ fn refuse_scope_off_a_tool_call() -> axum::response::Response {
 
 /// Is `body` one JSON-RPC `tools/call` request (a string or number `id`, not a notification or batch)? Which tool, and whether the value is well formed, is the tool's to judge.
 fn is_single_tool_call(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
+    crate::strict_json::from_slice_allow_nul(body)
         .is_ok_and(|v| v.get("method").and_then(Value::as_str) == Some("tools/call") && v.get("id").is_some_and(|id| id.is_string() || id.is_number()))
 }
 
@@ -279,8 +280,8 @@ fn cancelled_result() -> CallToolResult {
 /// A success body is returned exactly as the verb produced it. A declared `Content-Type` classifies it;
 /// an undeclared one (the host's octet-stream fallback, marked `UndeclaredMediaType`) is classified by
 /// content: strict JSON, else valid UTF-8 as text, else a blob.
-/// A JSON type (`application/json`, `+json`) whose body parses with no repeated member name
-/// (U+0000 is admitted) and that the negotiated revision admits (an object; any value from
+/// A JSON type (`application/json`, `+json`) whose body parses with no repeated member name and not the reserved
+/// raw-value one (U+0000 is admitted) and that the negotiated revision admits (an object; any value from
 /// `2026-07-28`) is `structuredContent` plus one text block of the body bytes. Any other
 /// valid-UTF-8 body of a textual or absent type is that text block alone. Everything else
 /// (a non-textual type, or bytes that are not UTF-8) is base64 of the exact bytes: an `image` or
@@ -342,7 +343,7 @@ fn http_verb_result(status: StatusCode, location: Option<String>, content_type: 
     let utf8 = std::str::from_utf8(bytes).ok();
     if let (false, Some(text)) = (bytes.is_empty(), utf8) {
         let is_json = content_type.as_deref().map(media_essence).is_some_and(|e| is_json_essence(&e));
-        // A repeated member name leaves `body` as the exact text, so no two readers of one result disagree.
+        // A repeated member name or the reserved raw-value name leaves `body` as the exact text, so no two readers of one result disagree.
         let body = if is_json { crate::strict_json::from_slice_allow_nul(bytes).ok() } else { None };
         envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.to_string())));
     }
@@ -414,7 +415,7 @@ fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, ve
     };
     if textual {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            // Repeated keys only: the NUL refusal protects storage, and output is not stored.
+            // Repeated names and the reserved raw-value name make it text only; U+0000 is admitted (the refusal protects storage, and output is not stored).
             if is_json {
                 if let Ok(v) = crate::strict_json::from_slice_allow_nul(bytes) {
                     if v.is_object() || admits_any_structured(version) {
@@ -1775,6 +1776,18 @@ mod tests {
         }
     }
 
+    /// the reserved member name in an `application/json` object is text only, the body the exact text.
+    #[tokio::test]
+    async fn json_object_with_the_reserved_member_name_is_text_only_by_media_type() {
+        let body = r#"{"p":{"$serde_json::private::RawValue":"{\"a\":1}"}}"#;
+        let state = state_with_typed_body("demo:rv", Some("application/json"), body.as_bytes().to_vec());
+        for v in ["2025-11-25", "2026-07-28"] {
+            let result = invoke_under(&state, Some(v), "demo:rv").await;
+            assert!(result.get("structuredContent").is_none(), "[{v}] {result}");
+            assert_eq!(result["content"][0]["text"], body, "[{v}] {result}");
+        }
+    }
+
     /// no `MCP-Protocol-Version` header records 2025-03-26, so only an object is structured.
     #[tokio::test]
     async fn a_call_without_the_version_header_gets_the_object_only_rule() {
@@ -2572,6 +2585,25 @@ mod tests {
             let (s, v) = send(&state, mcp_post(ct, &accept, Body::from(REPEATED), None)).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{ct} {accept:?}: {v}");
             assert_eq!(v["error"]["code"], -32700, "{ct} {accept:?}: {v}");
+        }
+    }
+
+    /// rmcp reads `arguments` through serde_json's `Value`, which re-parses the string under the reserved member
+    /// name, so `{"a":1,"a":2}` would reach the verb as `{"a":2}`; the body is refused as a repeat is.
+    #[tokio::test]
+    async fn mcp_reserved_member_name_is_refused_before_rmcp_reads_it() {
+        let state = with_mcp_enabled(fresh_state());
+        let key = "$serde_json::private::RawValue";
+        let payload = r#"{\"a\":1,\"a\":2}"#;
+        for body in [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"input":{{"{key}":"{payload}"}}}}}}}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"{key}":"x"}}}}}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"input":[{{"{key}":"x"}}]}}}}}}"#),
+        ] {
+            let (s, v) = send(&state, mcp_post("application/json", &["application/json, text/event-stream"], Body::from(body.clone()), None)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {v}");
+            assert_eq!(v["error"]["code"], -32700, "{body}: {v}");
+            assert!(v["error"]["message"].as_str().unwrap_or("").contains(key), "the refusal names the member name: {v}");
         }
     }
 
