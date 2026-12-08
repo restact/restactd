@@ -64,7 +64,7 @@ A WAF, API gateway or proxy rule that inspects request bodies has to read them t
 - **Per-client connection limits belong at the proxy.** Behind a proxy every connection comes from the proxy's address, so the host's connection cap is shared by all clients.
 - **Request lines up to 64 KiB.** A verb deploy sends its metadata in the query string, so the proxy has to pass request lines up to 64 KiB, or deploys go to the host directly. In nginx that is `large_client_header_buffers 4 72k;` in the `server` block (nginx sets it per server, not per location, and a request line must fit one buffer). An AWS ALB limits the request line to 16 KiB and cannot be raised, so deploy around it.
 - **Names and strings are compared after escape decoding.** A member name written with `\u` escapes is the same name as its plain spelling, so a rule that matches raw bytes sees something different from restactd.
-- **A repeated member name is refused.** A JSON body the host parses that repeats a name in any object, at any depth, gets `400`. Do not depend on which copy a filter or another parser would pick. A member named `$serde_json::private::RawValue` (a name serde_json reserves) is refused `400` the same way where the host stores the value.
+- **A repeated member name is refused.** A JSON body the host parses that repeats a name in any object, at any depth, gets `400`. Do not depend on which copy a filter or another parser would pick. A member named `$serde_json::private::RawValue` (a name serde_json reserves) is refused `400` the same way in every JSON body the host parses, including `POST /mcp`.
 
 Give the filter the same view of the request as the host: forward `Content-Type` unchanged, and do not rewrite or re-encode the body.
 

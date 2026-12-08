@@ -154,6 +154,13 @@ fn verify_store_root_rejects_each_corruption() {
             }),
         ),
         (
+            "a state file holding the reserved member name after a repeated member",
+            Box::new(|s| {
+                let f = fs::read_dir(s.join("state")).unwrap().next().unwrap().unwrap().path();
+                fs::write(f, r#"{"a":1,"a":2,"p":{"$serde_json::private::RawValue":"{\"b\":1}"}}"#).unwrap();
+            }),
+        ),
+        (
             "a deployment schema holding the member name serde_json reserves",
             Box::new(|s| {
                 let p = s.join("deployments.json");

@@ -472,11 +472,11 @@ fn interpreter() -> NativeHandler {
 }
 
 pub(super) struct Fx {
-    pub(super) st: Arc<AppState>,
+    st: Arc<AppState>,
     pub(super) exec: Arc<WasmtimeExecutor>,
     pub(super) store: Arc<dyn Store>,
-    pub(super) root: String,
-    pub(super) alice: String,
+    root: String,
+    alice: String,
 }
 
 impl Fx {
@@ -530,7 +530,7 @@ impl Fx {
     }
 }
 
-pub(super) fn assert_invalid_input_line(line: &str, what: &str) {
+fn assert_invalid_input_line(line: &str, what: &str) {
     let rest = line.strip_prefix("ERR:invalid-input:").unwrap_or_else(|| panic!("{what}: expected an invalid-input refusal, got {line:?}"));
     assert!(!rest.contains('\0'), "{what}: the message never echoes the value: {rest:?}");
 }

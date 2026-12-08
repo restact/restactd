@@ -83,7 +83,8 @@ fn raw_value_key_strict_json_refuses_the_name_at_any_depth_and_position() {
 fn raw_value_key_strict_json_refuses_an_escaped_spelling_of_the_name() {
     // The parser decodes escapes before it sees the name, so an escaped spelling is the same name.
     let body = format!(r#"{{"p":{{"{}u0024serde_json::private::RawValue":"x"}}}}"#, '\\');
-    assert!(crate::strict_json::from_slice(body.as_bytes()).is_err(), "an escaped spelling must be refused");
+    let e = crate::strict_json::from_slice(body.as_bytes()).expect_err("an escaped spelling must be refused");
+    assert!(e.to_string().contains(KEY), "the refusal names the member name: {e}");
 }
 
 #[test]

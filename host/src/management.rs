@@ -3481,6 +3481,10 @@ mod parse_props_tests {
             let enc: String = schema.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
             let err = decode_schema_param(Some(&format!("{name}={enc}")), name).expect_err("a schema holding the name");
             assert!(err.contains(KEY), "{name}: {err}");
+            let dup = r#"{"type":"object","properties":{"a":{"type":"string"},"a":{"type":"number"}}}"#;
+            let enc: String = dup.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            let err = decode_schema_param(Some(&format!("{name}={enc}")), name).expect_err("a schema repeating a member name");
+            assert!(err.contains("duplicate member name"), "{name}: {err}");
             let ok = r#"{"type":"object","properties":{"a":{"type":"string"}}}"#;
             let enc: String = ok.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
             assert!(decode_schema_param(Some(&format!("{name}={enc}")), name).expect("control").is_some(), "{name}");
