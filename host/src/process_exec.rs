@@ -2373,10 +2373,10 @@ impl ProcessExecutor {
             }
             other => other,
         };
-        // A worker the parent had to kill reports nothing, so the caller is charged the root
-        // verb's whole fuel limit: a run cut off outside wasm is never free.
-        // The span and the fuel metric keep reporting what the worker measured (nothing, here):
-        // the limit is a charge, not consumption.
+        // A worker the parent had to kill reports no usage, so the caller is charged the root verb's whole fuel
+        // limit plus the forfeits its trapped frames reported before the kill: a run cut off outside wasm is
+        // never free. The span and the fuel metric record `consumed_fuel`, which on a kill is that forfeit sum
+        // (the in-process figure includes forfeits too); the limit is a charge, not consumption.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
         self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could

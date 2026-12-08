@@ -43,6 +43,18 @@ const COMMIT_GRANT: u8 = 1;
 const COMMIT_LATE: u8 = 0;
 /// A `forfeit` frame's payload: one big-endian `u64`.
 const FORFEIT_PAYLOAD: usize = 8;
+/// How long after the exchange ends the reader still tallies forfeits, so the ones the killed worker wrote last are
+/// counted. Past it the reader stops even if a process that escaped the worker still holds the pipe.
+const FORFEIT_DRAIN: Duration = Duration::from_millis(250);
+
+/// Marks the exchange over when `serve_exchange` returns, whichever way.
+struct EndOnDrop(ExchangeDeadline);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
 /// How long past the grace a kill still counts as cutting a granted commit (the parent polls for the exit).
 const COMMIT_KILL_SLACK: Duration = Duration::from_secs(1);
 
@@ -429,6 +441,8 @@ struct DeadlineState {
     moved: bool,
     /// The sum of the `forfeit` frames the worker has sent, saturating.
     forfeited: u64,
+    /// When `serve_exchange` returned; the reader stops tallying a short while after.
+    ended: Option<Instant>,
 }
 
 impl DeadlineState {
@@ -442,7 +456,7 @@ impl DeadlineState {
 impl ExchangeDeadline {
     /// A deadline a granted `commit` request moves to now plus `grace`, never past `at` plus `max_extra`.
     pub(crate) fn with_commit_grace(at: Instant, grace: Duration, max_extra: Duration) -> Self {
-        ExchangeDeadline { state: Arc::new(Mutex::new(DeadlineState { at, cap: at + max_extra, grace, last_grant: None, moved: false, forfeited: 0 })) }
+        ExchangeDeadline { state: Arc::new(Mutex::new(DeadlineState { at, cap: at + max_extra, grace, last_grant: None, moved: false, forfeited: 0, ended: None })) }
     }
 
     /// Adds one worker-reported forfeit. The figure is untrusted, so it saturates and can only raise the bill.
@@ -451,8 +465,18 @@ impl ExchangeDeadline {
         st.forfeited = st.forfeited.saturating_add(fuel);
     }
 
-    /// The forfeits the worker reported so far. A reply carries its own measure, which already includes them, so
-    /// only a kill reads this.
+    /// Marks the exchange over; the caller kills the worker next.
+    fn end(&self) {
+        self.state.lock_safe().ended.get_or_insert_with(Instant::now);
+    }
+
+    /// Whether the exchange ended long enough ago for the kill to have drained the worker's pipe.
+    fn drained(&self) -> bool {
+        self.state.lock_safe().ended.is_some_and(|t| t.elapsed() >= FORFEIT_DRAIN)
+    }
+
+    /// The forfeits the worker reported, as read before the kill. A reply carries its own measure, which already
+    /// includes them, so only a kill reads this.
     pub(crate) fn forfeited(&self) -> u64 {
         self.state.lock_safe().forfeited
     }
@@ -652,6 +676,7 @@ where
         FrameType::Request | FrameType::Answer | FrameType::Commit => 0,
     };
     let tally = deadline.clone();
+    let _end = EndOnDrop(deadline.clone());
     let (tx, rx) = sync_channel::<Result<Frame, FrameError>>(1);
     thread::Builder::new()
         .name("frames-reader".into())
@@ -659,12 +684,12 @@ where
             let mut out = child_stdout;
             loop {
                 let res = read_frame(&mut out, worker_cap);
-                // A forfeit is tallied here, not queued, so a kill that lands while the main loop is busy still
-                // finds every figure the pipe delivered. Frames that arrive are bounded by the exchange's life
-                // (the kill closes the pipe) and the sum saturates, so a flood costs the host only parse time:
-                // no per-exchange count is kept, since a legal tree may trap many frames.
+                // Tallied here, never queued, so a kill still finds what the pipe delivered (ADR-0180, 2026-12-08).
                 if let Ok(f) = &res {
                     if f.ty == FrameType::Forfeit {
+                        if tally.drained() {
+                            break;
+                        }
                         match <[u8; FORFEIT_PAYLOAD]>::try_from(f.payload.as_slice()) {
                             Ok(b) => {
                                 tally.add_forfeit(u64::from_be_bytes(b));
@@ -851,8 +876,36 @@ pub(crate) fn report_forfeit(fuel: u64) {
     if fuel == 0 {
         return;
     }
+    #[cfg(test)]
+    tests_forfeits::record(fuel);
     if let Some(ch) = STDIO_CHANNEL.get() {
         ch.forfeit(fuel);
+    }
+}
+
+/// Lets a test read the forfeits this thread's trees reported, since no channel is open outside a worker.
+#[cfg(test)]
+pub(crate) mod tests_forfeits {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn start() {
+        LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn take() -> Vec<u64> {
+        LOG.with(|l| l.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(super) fn record(fuel: u64) {
+        LOG.with(|l| {
+            if let Some(v) = l.borrow_mut().as_mut() {
+                v.push(fuel);
+            }
+        });
     }
 }
 

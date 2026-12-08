@@ -1530,3 +1530,26 @@ fn the_worker_writes_a_forfeit_as_one_eight_byte_frame_and_a_closed_pipe_changes
     }
     AskChannel::new(Cursor::new(Vec::new()), Closed, 0).forfeit(1);
 }
+
+/// A process that escaped the worker (a fork the kill did not reach) can hold the pipe and write forfeits for ever.
+/// The reader must stop shortly after the exchange ends, not spin on it for the life of the server.
+#[test]
+fn the_reader_stops_tallying_a_forfeit_flood_shortly_after_the_exchange_ends() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    let d = ExchangeDeadline::from(Instant::now() + Duration::from_millis(200));
+    let seen = d.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let flood = forfeit_bytes(&1u64.to_be_bytes());
+    std::thread::spawn(move || {
+        // A write fails once the reader has dropped its end of the pipe.
+        while w.write_all(&flood).is_ok() {
+            std::thread::yield_now();
+        }
+        let _ = done_tx.send(());
+    });
+    let res = serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent"));
+    assert!(matches!(res, Err(ExchangeError::Deadline)), "{res:?}");
+    assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the reader kept reading a flood long after the exchange ended");
+    assert!(seen.forfeited() > 0, "the figures read before the end are kept");
+}

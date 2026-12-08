@@ -12,6 +12,8 @@ summary: >-
 
 **Amended (2026-12-05):** item 12 records how a trapped frame is charged on the tenant quota, and item 10's one-budget bound holds only while the frames return.
 
+**Amended (2026-12-08):** item 12's forfeit also reaches a killed isolation worker's charge: the worker reports each forfeit to the parent as a frame ([ADR-0180](0180-workers-hold-no-compile-cache-key.md), amendment 2026-12-08).
+
 ## Context
 
 Several security, robustness and performance properties of the host are enforced by structure
