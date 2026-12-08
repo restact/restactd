@@ -74,6 +74,15 @@ run_case "an absolute URL outside the prefix gets no bearer" /restact "$ORIGIN/o
 run_case "a sibling that starts with the prefix gets no bearer" /restact /restactx/operations/7 /restactx/operations/7 none
 run_case "a dot-segment climb out of the prefix gets no bearer" /restact "$ORIGIN/restact/../other-app/collect" /other-app/collect none
 run_case "an encoded dot-segment climb gets no bearer" /restact "$ORIGIN/restact/%2e%2e/other-app/collect" /other-app/collect none
+# An encoded separator is decoded by common proxies, which route it to another application.
+run_case "an encoded slash climb gets no bearer" /restact "$ORIGIN/restact/..%2Fother-app/collect" "/restact/..%2Fother-app/collect" none
+run_case "a lowercase encoded slash climb gets no bearer" /restact "$ORIGIN/restact/..%2fother-app/collect" "/restact/..%2Fother-app/collect" none
+run_case "an encoded dot and slash climb gets no bearer" /restact "$ORIGIN/restact/%2e%2e%2fother-app/collect" "/restact/%2E%2E%2Fother-app/collect" none
+run_case "an encoded slash after the prefix gets no bearer" /restact "$ORIGIN/restact%2F..%2Fother-app/collect" "/restact%2F..%2Fother-app/collect" none
+run_case "an encoded backslash climb gets no bearer" /restact "$ORIGIN/restact/..%5Cother-app/collect" "/restact/..%5Cother-app/collect" none
+run_case "a literal backslash climb gets no bearer" /restact '/restact/x\..\..\other-app/collect' '/restact/x\..\..\other-app/collect' none
+run_case "mixed-case encoded dots get no bearer" /restact "$ORIGIN/restact/%2E%2E/other-app/collect" /other-app/collect none
+run_case "a half-encoded dot climb gets no bearer" /restact "$ORIGIN/restact/.%2E/other-app/collect" /other-app/collect none
 run_case "with no prefix a same-origin path carries the bearer" "" /anything/at/all /anything/at/all bearer
 
 [ "$FAILURES" -eq 0 ] || { echo "test-watch-operation: $FAILURES failure(s)" >&2; exit 1; }

@@ -107,6 +107,16 @@ async fn a_name_that_climbs_out_by_encoded_or_split_dots_is_refused() {
     assert!(paths(&host).is_empty(), "nothing is requested: {:?}", paths(&host));
 }
 
+#[tokio::test]
+async fn a_mixed_case_encoded_dot_name_is_refused() {
+    let host = server().await;
+    for name in ["operations/%2E%2E/%2E%2E/other-app/steal", "operations/.%2E/.%2e/other-app/steal"] {
+        let got = follow(&host, None, &json!({"name": name})).await;
+        assert!(got.is_err(), "{name:?} must be refused");
+    }
+    assert!(paths(&host).is_empty(), "nothing is requested: {:?}", paths(&host));
+}
+
 /// A server that answers any path, so a request the client sends outside the prefix is recorded.
 async fn any_path_server() -> MockHost {
     mock_router(|_| json_reply(200, &json!({"name": "operations/7", "done": true}))).await
@@ -144,6 +154,14 @@ async fn a_same_origin_location_outside_the_prefix_carries_no_bearer() {
         "../../other-app/collect",
         "/",
         absolute.as_str(),
+        // Common proxies decode an encoded separator and route it to another application.
+        "/restact/..%2Fother-app/collect",
+        "/restact/..%2fother-app/collect",
+        "/restact/%2e%2e%2fother-app/collect",
+        "/restact%2F..%2Fother-app/collect",
+        "/restact/..%5Cother-app/collect",
+        "/restact/%2E%2E/other-app/collect",
+        "/restact/.%2E/other-app/collect",
     ];
     for location in cases {
         let before = host.requests().len();
@@ -151,6 +169,20 @@ async fn a_same_origin_location_outside_the_prefix_carries_no_bearer() {
         let sent = host.requests();
         assert_eq!(sent.len(), before + 1, "{location:?} is still requested, so the test is not vacuous");
         assert_eq!(sent[before].header("authorization"), None, "{location:?} resolves to {}, outside /restact", sent[before].path);
+    }
+}
+
+#[tokio::test]
+async fn a_name_with_an_encoded_separator_never_carries_the_bearer_to_another_app() {
+    let host = any_path_server().await;
+    let client = HostClient::new(&format!("{}/restact", host.url), Some("tok".into())).unwrap();
+    let request_url = format!("{}/restact/v1/conf:run", host.url);
+    for name in ["operations/..%2F..%2Fother-app/x", "operations/..%2f..%2fother-app/x", "operations/..%5C..%5Cother-app/x"] {
+        let _ = client.with_bearer(Some("tok")).follow_operation(&request_url, None, &json!({"name": name, "done": false})).await;
+    }
+    // A refused name sends nothing; a sent request must carry no credential. Either way the other app sees no bearer.
+    for r in host.requests() {
+        assert_eq!(r.header("authorization"), None, "{} reached with the bearer", r.path);
     }
 }
 

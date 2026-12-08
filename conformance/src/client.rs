@@ -875,6 +875,11 @@ pub(crate) mod tests {
             "/restact/../other-app/collect",
             "/restact/%2e%2e/other-app/collect",
             "/",
+            "/restact/..%2Fother-app/collect",
+            "/restact/..%2fother-app/collect",
+            "/restact/%2e%2e%2fother-app/collect",
+            "/restact%2F..%2Fother-app/collect",
+            "/restact/..%5Cother-app/collect",
         ];
         for reference in cases {
             let before = heads.lock().expect("lock").len();

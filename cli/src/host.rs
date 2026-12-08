@@ -1523,6 +1523,61 @@ mod tests {
     }
 
     #[test]
+    fn an_encoded_separator_is_never_under_the_base() {
+        // Proxies such as nginx and Caddy decode %2F and %5C before routing, so the path escapes the prefix.
+        for base in ["http://h:1/restact", "http://h:1"] {
+            for path in [
+                "/restact/..%2Fother-app/collect",
+                "/restact/..%2fother-app/collect",
+                "/restact/%2e%2e%2fother-app/collect",
+                "/restact%2F..%2Fother-app/collect",
+                "/restact/..%5Cother-app/collect",
+                "/restact/..%5cother-app/collect",
+                "/restact/operations%2F7",
+            ] {
+                assert!(!under(&format!("http://h:1{path}"), base), "{path} under {base}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_case_encoded_dots_are_folded_before_the_check() {
+        let base = "http://h:1/restact";
+        assert!(!under("http://h:1/restact/%2E%2E/other", base));
+        assert!(!under("http://h:1/restact/.%2E/other", base));
+    }
+
+    #[test]
+    fn under_base_compares_scheme_host_and_effective_port() {
+        // (url, base origin, same origin?); each runs with an empty prefix and a /restact prefix.
+        let origin = "https://host.example";
+        let cases: &[(&str, &str, bool)] = &[
+            ("https://host.example", origin, true),
+            ("https://host.example:443", origin, true),
+            ("https://host.example", "https://host.example:443", true),
+            ("https://host.example:8443", origin, false),
+            ("http://host.example:80", "http://host.example", true),
+            ("https://HOST.Example", origin, true),
+            ("https://user:pw@host.example", origin, true),
+            ("https://host.example@evil.example", origin, false),
+            ("https://host.example.", origin, false),
+            ("http://host.example", origin, false),
+            ("http://host.example:443", origin, false),
+            ("http://[::1]:8080", "http://[::1]:8080", true),
+            ("http://[::1]:9090", "http://[::1]:8080", false),
+            ("http://[::1]:8080", "http://127.0.0.1:8080", false),
+        ];
+        for (url, base, same) in cases {
+            for (prefix, path) in [("", "/x"), ("/restact", "/restact/x")] {
+                assert_eq!(under(&format!("{url}{path}"), &format!("{base}{prefix}")), *same, "{url}{path} vs {base}{prefix}");
+            }
+        }
+        // Not absolute URLs: never under any base.
+        assert!(reqwest::Url::parse("//other/x").is_err());
+        assert!(reqwest::Url::parse("not a url").is_err());
+    }
+
+    #[test]
     fn a_trailing_slash_on_the_base_changes_nothing() {
         assert!(under("http://h:1/restact", "http://h:1/restact/"));
         assert!(under("http://h:1/restact/a", "http://h:1/restact/"));

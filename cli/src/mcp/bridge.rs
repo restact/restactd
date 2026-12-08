@@ -3998,7 +3998,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_same_origin_advertised_document_outside_the_prefix_gets_no_bearer() {
-        for advertised in ["/other-app/openapi.json", "/restactx/openapi.json", "/restact/../other-app/openapi.json"] {
+        for advertised in [
+            "/other-app/openapi.json",
+            "/restactx/openapi.json",
+            "/restact/../other-app/openapi.json",
+            "/restact/..%2Fother-app/openapi.json",
+            "/restact/..%2fother-app/openapi.json",
+            "/restact/%2e%2e%2fother-app/openapi.json",
+            "/restact%2F..%2Fother-app/openapi.json",
+            "/restact/..%5Cother-app/openapi.json",
+        ] {
             let host = prefixed_openapi_host(advertised).await;
             let client = HostClient::new(&format!("{}/restact", host.url), None).unwrap();
             let server = server_without_override(client);
