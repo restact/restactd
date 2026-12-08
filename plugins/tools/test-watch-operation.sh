@@ -58,7 +58,10 @@ run_case() {
   "$SCRIPT" "$ORIGIN$bpath" "$op" --token tok --timeout 5 --interval 1 >/dev/null 2>&1 || true
   line="$(tail -n +"$((before + 1))" "$LOG" | head -n 1)"
   if [ -z "$line" ]; then fail "$name: nothing was requested"; return; fi
-  if [ "${line%% *}" != "$want_path" ]; then fail "$name: requested $line, wanted path $want_path"; return; fi
+  # curl versions differ in the case of the percent-escape hex digits they send, so compare case-folded.
+  if [ "$(printf '%s' "${line%% *}" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$want_path" | tr '[:upper:]' '[:lower:]')" ]; then
+    fail "$name: requested $line, wanted path $want_path"; return
+  fi
   case "$want:${line#* }" in
     bearer:"Bearer tok") pass "$name" ;;
     none:-) pass "$name" ;;
