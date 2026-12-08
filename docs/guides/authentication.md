@@ -27,11 +27,12 @@ A bearer token or identity header that fails verification is refused before any 
 ## 1. Start restactd with HS256
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
-cargo run -p restactd
+SECRET=$(openssl rand -base64 48)
+echo "$SECRET"
+RESTACT_JWT_SECRET="$SECRET" cargo run -p restactd
 ```
 
-The value above is a placeholder. Generate a real secret with `openssl rand -base64 32`; the host refuses to start with an HS256 secret shorter than 32 bytes.
+The host refuses to start with an HS256 secret shorter than 32 bytes, and with the well-known example value `replace-with-at-least-32-random-bytes`. The host runs in the foreground, so keep the printed secret for the second terminal; the token commands below need the same value.
 
 The log confirms the mode:
 
@@ -58,7 +59,7 @@ HTTP/1.1 401 Unauthorized
 An HS256 token is a signed JWT. `restactd token mint` signs one for a subject you name. It reads the secret from `RESTACT_JWT_SECRET` in its own environment, never from an argument, so run it where the secret is set (your shell, or `docker exec` into the container):
 
 ```sh
-export RESTACT_JWT_SECRET=...   # the secret the server runs with
+export RESTACT_JWT_SECRET='<the secret printed in step 1>'   # the secret the server runs with
 ALICE=$(cargo run -q -p restactd -- token mint --sub alice --role editor --scope notes:read --scope notes:write --group eng --claim dept=platform)
 BOB=$(cargo run -q -p restactd -- token mint --sub bob --role viewer)
 ```

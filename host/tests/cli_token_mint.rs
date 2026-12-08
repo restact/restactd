@@ -20,6 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SECRET: &str = "cli-mint-test-secret-0123456789abcdef-xyz";
 const OTHER_SECRET: &str = "a-different-secret-0123456789abcdef-qrs";
+/// The public example value from the docs: long enough for the floor, refused by exact match.
+const PLACEHOLDER_SECRET: &str = "replace-with-at-least-32-random-bytes";
 
 const CAP: &str = "RESTACT_JWT_MAX_TTL_SECS";
 
@@ -418,6 +420,8 @@ fn no_secret_blank_secret_short_secret_and_non_unicode_secret_all_exit_2() {
         ("blank", mint_env(&["--sub", "alice"], Some("   "))),
         ("empty", mint_env(&["--sub", "alice"], Some(""))),
         ("short", mint_env(&["--sub", "alice"], Some("too-short"))),
+        ("placeholder", mint_env(&["--sub", "alice"], Some(PLACEHOLDER_SECRET))),
+        ("padded placeholder", mint_env(&["--sub", "alice"], Some(&format!("  {PLACEHOLDER_SECRET}\n")))),
     ];
     for (what, o) in cases {
         assert_eq!(
