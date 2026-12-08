@@ -306,6 +306,12 @@ features and runs against any compliant server.
   stackumi/infra `arc/README.md`). Iterate on the local tiers, then `gh pr ready` starts the
   authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
   pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
+- **Outside contributors' PRs are never built on a maintainer workstation** (Chris, 2026-11-04,
+  restactd#981). A PR whose commits come from anyone but the maintainers gets the text conflict
+  check only (`git merge-tree --write-tree --name-only origin/main <branch>`). Never check it out,
+  build, test or run its scripts locally: its `build.rs`, proc-macros and Makefile would run beside
+  the maintainer's `gh` token, SSH agent and cluster credentials. GitHub-hosted CI compiles it
+  instead. The maintainers' own PRs keep the local compile gate.
 - **Issues and PRs are kept managed** (Chris, 2026-10-08). Every fix has an issue and every PR
   names the issues it touches (`Closes #N` full fix / `Part of #N` partial or stacked / `Refs #N`
   related). A follow-up found in review becomes an issue. A stacked PR, whose base is a feature
