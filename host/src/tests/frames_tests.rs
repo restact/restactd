@@ -1440,3 +1440,73 @@ fn a_refusal_clears_an_earlier_grant_so_a_kill_after_it_is_not_reported_as_a_cut
     assert!(!d.grant_commit(start + Duration::from_secs(8)), "less than the grace left");
     assert!(!d.commit_in_flight(d.at()), "the refused worker writes nothing");
 }
+
+// ---- forfeit frames (worker to parent: the fuel a trapped frame left unmeasured) ----
+
+/// A forfeit frame as the wire carries it: type 5, one big-endian u64.
+fn forfeit_bytes(payload: &[u8]) -> Vec<u8> {
+    let mut v = ((payload.len() + 1) as u32).to_be_bytes().to_vec();
+    v.push(5);
+    v.extend_from_slice(payload);
+    v
+}
+
+#[test]
+fn a_forfeit_frame_has_its_own_type_byte_and_reads_back_its_figure() {
+    let ty = FrameType::from_byte(5).expect("type byte 5 is the forfeit frame");
+    assert_eq!(ty.byte(), 5);
+    assert!(!ALL_TYPES.contains(&ty), "it is a type of its own");
+    let mut r = Cursor::new(forfeit_bytes(&123_456_789u64.to_be_bytes()));
+    let frame = read_frame(&mut r, cap(8)).unwrap();
+    assert_eq!(frame.ty, ty);
+    assert_eq!(frame.payload, 123_456_789u64.to_be_bytes());
+}
+
+#[test]
+fn forfeit_frames_before_the_reply_do_not_end_the_exchange() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    for fuel in [1u64, u64::MAX] {
+        w.write_all(&forfeit_bytes(&fuel.to_be_bytes())).unwrap();
+    }
+    write_frame(&mut w, FrameType::Reply, b"done").unwrap();
+    let out = bounded(move || {
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!("no query sent"));
+        drop(w);
+        res
+    });
+    assert_eq!(out.expect("the reply still ends the exchange"), b"done");
+}
+
+#[test]
+fn a_forfeit_frame_that_is_not_eight_bytes_is_refused() {
+    for len in [0usize, 7, 9, 64] {
+        let (r, mut w) = pipe();
+        let (_stdin_r, stdin_w) = pipe();
+        // A well-formed one first, so the refusal is of the odd one and not of the type.
+        w.write_all(&forfeit_bytes(&5u64.to_be_bytes())).unwrap();
+        w.write_all(&forfeit_bytes(&vec![0u8; len])).unwrap();
+        write_frame(&mut w, FrameType::Reply, b"done").unwrap();
+        let out = bounded(move || {
+            let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!("no query sent"));
+            drop(w);
+            res
+        });
+        assert!(matches!(out, Err(ExchangeError::Frame(_))), "a {len}-byte forfeit payload: {out:?}");
+    }
+}
+
+#[test]
+fn an_oversized_forfeit_frame_is_refused_from_its_header_alone() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    w.write_all(&forfeit_bytes(&5u64.to_be_bytes())).unwrap();
+    // Claims 1 GiB behind a forfeit type byte and sends nothing more.
+    w.write_all(&header(1 << 30, 5)).unwrap();
+    let out = bounded(move || {
+        let res = serve_exchange(r, stdin_w, ExchangeDeadline::from(Instant::now() + Duration::from_secs(5)), &limits(), |_| panic!("no query sent"));
+        drop(w);
+        res
+    });
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::TooLarge { ty, .. })) if ty.byte() == 5), "{out:?}");
+}

@@ -5946,59 +5946,103 @@ mod tests {
         );
     }
 
-    /// A killed worker reports nothing, so the forfeits its trapped frames recorded are lost with it. The call
-    /// is charged the root limit plus the most those forfeits could have been: a frame's forfeit is capped by
-    /// the fuel its run time can burn, and no frame ran longer than the worker lived. The stub worker has no
-    /// trapped frame, so this pins the charge a kill carries, not which forfeits were recorded. The control
-    /// answers at once, reports no fuel and is charged nothing, so the extra is the kill's and not a flat fee.
+    /// A forfeit frame as a worker writes it: type 5, one big-endian u64 (the fuel a trapped frame left unmeasured).
+    /// Written raw so the stub prints the bytes the wire carries, whatever the encoder is called.
+    #[cfg(unix)]
+    fn forfeit_wire(fuel: u64) -> Vec<u8> {
+        let mut v = 9u32.to_be_bytes().to_vec();
+        v.push(5);
+        v.extend_from_slice(&fuel.to_be_bytes());
+        v
+    }
+
+    /// One call of a stub worker that prints `wire` and then runs `tail`, under a 500 ms worker timeout and a
+    /// 10M root limit. Returns the call's result and the fuel its principal's ledger was charged.
+    #[cfg(unix)]
+    fn stub_call_charge(wire: &[u8], tail: &str) -> (Result<Vec<u8>, InvokeError>, u64) {
+        use crate::http_verb::webhook::account::CostAccount;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = dir.path().join("wire.bin");
+        std::fs::write(&bytes, wire).unwrap();
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n{tail}\n", bytes.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        // A cap no call reaches turns the ledger on, so the tally is kept.
+        inner.set_quotas(Some(u64::MAX / 2), None);
+        let quotas = inner.ctx().quotas().clone();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
+        pe.set_exe(script);
+        pe.set_worker_timeout_ms(500);
+        let mut o = opts();
+        o.grant_compose = false;
+        o.grant_data = false;
+        o.grant_event = false;
+        o.grant_llm = false;
+        o.limits = Limits { fuel: KILL_LIMIT, ..Limits::default() };
+        pe.deploy("charge:kill", &const_globals_component(0), o).expect("deploy");
+        let r = pe.invoke("charge:kill", Some(VerbKind::Action), &tenant("killed"), Vec::new());
+        (r, quotas.account_usage(&CostAccount::principal("killed")).0)
+    }
+
+    #[cfg(unix)]
+    const KILL_LIMIT: u64 = 10_000_000;
+
+    /// A killed worker reports no usage, so the call is charged the root limit plus the forfeits its trapped
+    /// frames sent before the kill (the same sum the in-process tree charges, with the limit standing in for the
+    /// measure). The stub stalls after printing exactly what a real worker writes.
     #[test]
     #[cfg(unix)]
-    fn a_killed_workers_call_is_charged_its_limit_plus_the_forfeit_bound() {
-        use crate::http_verb::webhook::account::CostAccount;
-        const LIMIT: u64 = 10_000_000;
-        const TIMEOUT_MS: u64 = 500;
-        let charge = |body: &str, expect_timeout: bool| {
-            let dir = tempfile::tempdir().unwrap();
-            let reply = dir.path().join("quiet.bin");
-            write_framed(&reply, br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#);
-            let body = body.replace("REPLY", &reply.display().to_string());
-            let script = dir.path().join("stub-worker.sh");
-            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-            let mut inner = WasmtimeExecutor::new(store).unwrap();
-            // A cap no call reaches turns the ledger on, so the tally is kept.
-            inner.set_quotas(Some(u64::MAX / 2), None);
-            let quotas = inner.ctx().quotas().clone();
-            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-            pe.set_confinement(None);
-            pe.set_exe(script);
-            pe.set_worker_timeout_ms(TIMEOUT_MS);
-            let mut o = opts();
-            o.grant_compose = false;
-            o.grant_data = false;
-            o.grant_event = false;
-            o.grant_llm = false;
-            o.limits = Limits { fuel: LIMIT, ..Limits::default() };
-            pe.deploy("charge:kill", &const_globals_component(0), o).expect("deploy");
-            let r = pe.invoke("charge:kill", Some(VerbKind::Action), &tenant("killed"), Vec::new());
-            assert_eq!(matches!(r, Err(InvokeError::Timeout)), expect_timeout, "the worker's end: {r:?}");
-            quotas.account_usage(&CostAccount::principal("killed")).0
-        };
+    fn a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported() {
+        let mut wire = forfeit_wire(1_000_000);
+        wire.extend(forfeit_wire(2_500_000));
+        let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
+        assert!(matches!(r, Err(InvokeError::Timeout)), "the worker is killed at its timeout: {r:?}");
+        assert_eq!(charged, KILL_LIMIT + 3_500_000, "limit plus the two forfeits the worker reported");
+    }
 
-        assert_eq!(charge("exec cat 'REPLY'", false), 0, "control: an answered call that reports no fuel is charged nothing");
+    /// The control and the floor: a kill with no forfeit, or one that reports zero, is charged the limit exactly,
+    /// so a worker cannot lower its bill and a kill is not charged a flat extra.
+    #[test]
+    #[cfg(unix)]
+    fn a_killed_worker_that_reported_no_forfeit_is_charged_exactly_its_limit() {
+        for (what, wire) in [("no frame", Vec::new()), ("a zero forfeit", forfeit_wire(0))] {
+            let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
+            assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: killed at the timeout: {r:?}");
+            assert_eq!(charged, KILL_LIMIT, "{what}");
+        }
+    }
 
-        let charged = charge("exec sleep 30", true);
-        let bound = crate::wasm_exec::fuel_burnable_in(Duration::from_millis(TIMEOUT_MS));
-        assert!(
-            charged >= LIMIT + bound,
-            "a kill is charged its {LIMIT} limit plus the {bound} its trapped frames could have forfeited, got {charged}"
-        );
-        let slack = crate::wasm_exec::fuel_burnable_in(Duration::from_secs(10));
-        assert!(charged <= LIMIT + bound + slack, "the extra is bounded by the worker's life, got {charged}");
+    /// The worker's figures are untrusted: forfeits add with saturation, so no pair of them wraps the charge
+    /// back down to a small number.
+    #[test]
+    #[cfg(unix)]
+    fn forfeits_a_killed_worker_reported_saturate_instead_of_wrapping() {
+        let mut wire = forfeit_wire(u64::MAX);
+        wire.extend(forfeit_wire(u64::MAX - 3));
+        wire.extend(forfeit_wire(7));
+        let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
+        assert!(matches!(r, Err(InvokeError::Timeout)), "killed at the timeout: {r:?}");
+        assert_eq!(charged, u64::MAX, "the sum saturates at the top");
+    }
+
+    /// A worker that reports a forfeit and then answers is charged the figure its reply measured. That figure
+    /// already carries the frame's forfeit (run_tree folds it in), so adding the frame again would charge it twice.
+    #[test]
+    #[cfg(unix)]
+    fn a_forfeit_before_a_normal_reply_is_not_charged_twice() {
+        let reply = |fuel: u64| crate::frames::reply_frame(format!(r#"{{"ok":true,"output_b64":"","consumed_fuel":{fuel}}}"#).as_bytes());
+        let mut with = forfeit_wire(4_000_000);
+        with.extend(reply(9_000_000));
+        let (r, charged) = stub_call_charge(&with, "");
+        assert!(r.is_ok(), "the reply is the answer: {r:?}");
+        assert_eq!(charged, 9_000_000, "the reply's measure, not the measure plus the forfeit");
+        let (r, control) = stub_call_charge(&reply(9_000_000), "");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(control, 9_000_000, "control: the same reply with no forfeit frame");
     }
 
     #[test]
