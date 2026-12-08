@@ -35,12 +35,14 @@ routed_ok() {
   python3 -I - "$1" <<'PY'
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1]))
-want = "${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}"
+want = "${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}"
 assert d['jobs']
 for n, j in d['jobs'].items():
     assert j.get('runs-on') == want, (n, j.get('runs-on'))
     g = j['steps'][0]
-    assert "runner.environment != 'github-hosted'" in str(g.get('if', '')) and 'exit 1' in g.get('run', ''), n
+    assert str(g.get('if', '')).replace(' ', '') == "${{runner.environment!='github-hosted'}}", n
+    assert (g.get('env') or {}).get('GH_TOKEN') == '${{ github.token }}', n
+    assert 'gh api "repos/$GITHUB_REPOSITORY" --jq .private' in g.get('run', '') and 'exit 1' in g.get('run', ''), n
 PY
 }
 
@@ -101,7 +103,11 @@ if mutant docker-push 's/^      - run: scripts\/ci\/image-structure.sh \(.*\)$/ 
   dispatch_only "$tmp/docker-push.yml" 2>/dev/null && bad "a workflow that runs docker push was accepted" \
     || ok "a workflow that runs docker push is rejected"
 fi
-if mutant hosted-literal "s/runs-on: \${{ github.repository_id == '1255628624' \&\& 'arc-restact' || 'ubuntu-latest' }}/runs-on: ubuntu-latest/"; then
+if mutant guard-no-api 's/gh api "repos\/\$GITHUB_REPOSITORY" --jq .private/echo true/'; then
+  routed_ok "$tmp/guard-no-api.yml" 2>/dev/null && bad "a refusal step that never asks the API was accepted" \
+    || ok "a refusal step that never asks the API is rejected"
+fi
+if mutant hosted-literal "s/runs-on: \${{ github.event.repository.private == true \&\& 'arc-restact' || 'ubuntu-latest' }}/runs-on: ubuntu-latest/"; then
   routed_ok "$tmp/hosted-literal.yml" 2>/dev/null && bad "a hosted-literal runner was accepted" \
     || ok "a hosted-literal runner is rejected"
 fi
