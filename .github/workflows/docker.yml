@@ -17,16 +17,21 @@ permissions:
 jobs:
   build:
     name: build and check (no push)
-    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
     timeout-minutes: 90
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: see ci.yml. Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        if: ${{ runner.environment != 'github-hosted' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
-          exit 1
+          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
+          if [ "$visibility" != true ]; then
+            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
