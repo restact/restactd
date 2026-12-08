@@ -828,13 +828,27 @@ gc_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # Binary writes publish the lifecycle event a JSON write does (ADR-0157), to an exact-topic and a
 # `?scope=subtree` subscriber; a verb's set-bytes and set-bytes-at too (the parent republishes a worker's).
-sse_start() {  # sse_start <outfile> <secs> <url> [curl args...]: a background event-stream reader
-  local out="$1" secs="$2" url="$3"; shift 3
-  curl -gsN -m "$secs" -H 'Accept: text/event-stream' "$@" "$url" >"$out" 2>/dev/null &
+# A stream is read until the frame a cell expects arrives or SSE_WAIT seconds pass, never for a fixed window: a
+# host stalled by disk pressure for a few seconds otherwise outlives the reader and the frame is "missing".
+SSE_WAIT="${SSE_WAIT:-60}"
+sse_await() {  # sse_await <file> <pattern>: wait for a line matching <pattern> in <file>, up to SSE_WAIT seconds
+  local i
+  for ((i = 0; i < SSE_WAIT * 20; i++)); do grep -q -- "$2" "$1" 2>/dev/null && return 0; sleep 0.05; done
+  return 1
+}
+sse_start() {  # sse_start <outfile> <url> [curl args...]: a background event-stream reader, returned once the host holds the subscription
+  local out="$1" url="$2"; shift 2
+  : >"$out"; rm -f "$out.hdr"
+  curl -gsN -m $((SSE_WAIT * 2 + 60)) -D "$out.hdr" -H 'Accept: text/event-stream' "$@" "$url" >"$out" 2>/dev/null &
   SSE_PID=$!
+  # The headers go out only once the subscription exists, so a write after this point is never missed.
+  sse_await "$out.hdr" '^HTTP/[0-9.]* 200' || bad "no event-stream response from $url within ${SSE_WAIT}s"
+}
+sse_stop() {  # sse_stop <pid>...: end the readers started above
+  kill "$@" 2>/dev/null; wait "$@" 2>/dev/null
 }
 sse_has() {  # sse_has <desc> <file> <pattern>
-  grep -q -- "$3" "$2" && ok "$1" || bad "$1 — no '$3' in the stream ($(tr '\n' ' ' < "$2" | head -c 400))"
+  sse_await "$2" "$3" && ok "$1" || bad "$1 — no '$3' in the stream ($(tr '\n' ' ' < "$2" | head -c 400))"
 }
 sse_lacks() {  # sse_lacks <desc> <file> <pattern>
   grep -q -- "$3" "$2" && bad "$1 — '$3' in the stream ($(tr '\n' ' ' < "$2" | head -c 400))" || ok "$1"
@@ -846,7 +860,7 @@ sse_order() {  # sse_order <desc> <file>: the first onCreate frame precedes the 
 }
 events_matrix() {  # events_matrix <label> [extra env...]
   local label="$1"; shift
-  local P="[$label]" ATT=(-H "Authorization: Bearer $(mint alice)") S1 S2 S3 S4
+  local P="[$label]" ATT=(-H "Authorization: Bearer $(mint alice)") S1 S2 S3 S4 P1 P2
   local POL='{"read":["public"],"write":["owner"],"delete":["owner"]}'
   say "Binary writes publish lifecycle events (ADR-0157) — $label"
   start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
@@ -855,12 +869,11 @@ events_matrix() {  # events_matrix <label> [extra env...]
 
   # An exact-topic subscriber: the create is replayed from the start of the object's life, the overwrite is live.
   code "$P binary PUT creates evb/one" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evb/one"
-  sse_start "$S1" 4 "$B/v1/evb/one" "${ATT[@]}" -H 'Last-Event-ID: 0'
-  sleep 1
+  sse_start "$S1" "$B/v1/evb/one" "${ATT[@]}" -H 'Last-Event-ID: 0'; P1=$SSE_PID
   code "$P binary PUT overwrites evb/one" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev2.png" "$B/v1/evb/one"
-  wait "$SSE_PID" 2>/dev/null
   sse_has   "$P the binary create published onCreate" "$S1" '^event: onCreate'
   sse_has   "$P the binary overwrite published onChange" "$S1" '^event: onChange'
+  sse_stop "$P1"
   sse_order "$P onCreate precedes onChange" "$S1"
   sse_has   "$P the event names the object" "$S1" '"object":"evb/one"'
   sse_has   "$P the event carries the writer" "$S1" '"subject":"alice"'
@@ -869,36 +882,37 @@ events_matrix() {  # events_matrix <label> [extra env...]
 
   # A subtree subscriber on the parent sees the descendant's binary writes (ADR-0083).
   code "$P PUT parent evs" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evs"
-  sse_start "$S2" 4 "$B/v1/evs?scope=subtree" "${ATT[@]}"
-  sleep 1
+  sse_start "$S2" "$B/v1/evs?scope=subtree" "${ATT[@]}"; P1=$SSE_PID
   code "$P binary PUT creates evs/child" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evs/child"
   code "$P binary PUT overwrites evs/child" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev2.png" "$B/v1/evs/child"
-  wait "$SSE_PID" 2>/dev/null
   sse_has   "$P the subtree subscriber saw the descendant's onCreate" "$S2" '^event: onCreate'
   sse_has   "$P ... and its onChange" "$S2" '^event: onChange'
+  sse_stop "$P1"
   sse_has   "$P ... naming the descendant" "$S2" '"object":"evs/child"'
   sse_lacks "$P the subtree payload has no \$blob member" "$S2" '\$blob'
 
   # A write refused before it commits publishes nothing: the stream stays at the control's frames.
   code "$P PUT evr JSON (control object)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evr"
-  sse_start "$S3" 3 "$B/v1/evr" "${ATT[@]}"
-  sleep 1
+  sse_start "$S3" "$B/v1/evr" "${ATT[@]}"; P1=$SSE_PID
   head -c 2000000 /dev/zero > "$TMP/ev-big.bin"
   code "$P over the blob cap is refused (413)" 413 "${ATT[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/ev-big.bin" "$B/v1/evr"
   code "$P a body with no Content-Type is refused (415)" 415 "${ATT[@]}" -X PUT -H 'Content-Type:' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
   code "$P a failed If-Match is refused (412)" 412 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' -H 'If-Match: "nope"' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
   code "$P control: a binary PUT that is accepted" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
-  wait "$SSE_PID" 2>/dev/null
+  # The delete is a marker: events on one topic arrive in order, so once its onDelete is here every frame the
+  # earlier writes published is too, and the count below is final.
+  code "$P DELETE evr (the marker that ends the stream's expected frames)" 204 "${ATT[@]}" -X DELETE "$B/v1/evr"
+  sse_await "$S3" '^event: onDelete'
+  sse_stop "$P1"
   local nch; nch="$(grep -c '^event: onChange' "$S3")"
   [ "$nch" = 1 ] && ok "$P exactly one onChange: the accepted write's, none from the three refusals" || bad "$P wanted exactly 1 onChange frame, got $nch ($(tr '\n' ' ' < "$S3" | head -c 300))"
 
   # DELETE of a binary object is an ordinary delete.
   code "$P binary PUT creates evd" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evd"
-  sse_start "$S4" 3 "$B/v1/evd" "${ATT[@]}" -H 'Last-Event-ID: 0'
-  sleep 1
+  sse_start "$S4" "$B/v1/evd" "${ATT[@]}" -H 'Last-Event-ID: 0'; P1=$SSE_PID
   code "$P DELETE evd" 204 "${ATT[@]}" -X DELETE "$B/v1/evd"
-  wait "$SSE_PID" 2>/dev/null
   sse_has   "$P pins: the delete of a binary object published onDelete" "$S4" '^event: onDelete'
+  sse_stop "$P1"
 
   # A verb's writes (obj-probe): set-bytes on the bound object, set-bytes-at on another.
   if [ -n "$OP" ]; then
@@ -906,27 +920,33 @@ events_matrix() {  # events_matrix <label> [extra env...]
     code "$P PUT evv/home" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evv/home"
     code "$P PUT evv/foreign" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evv/foreign"
     code "$P deploy evv/home:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=evv/home:probe&kind=action&object=allow&exec=public&$WALL"
-    local P1 P2
-    sse_start "$V1" 4 "$B/v1/evv/home" "${ATT[@]}"; P1=$SSE_PID
-    sse_start "$V2" 4 "$B/v1/evv/foreign" "${ATT[@]}"; P2=$SSE_PID
-    sleep 1
+    sse_start "$V1" "$B/v1/evv/home" "${ATT[@]}"; P1=$SSE_PID
+    sse_start "$V2" "$B/v1/evv/foreign" "${ATT[@]}"; P2=$SSE_PID
     body "$P the verb's set-bytes" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes image/png via-verb' "$B/v1/evv/home:probe"
     body "$P the verb's set-bytes-at" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytesat evv/foreign image/png via-verb-at' "$B/v1/evv/home:probe"
-    wait "$P1" "$P2" 2>/dev/null
     sse_has   "$P set-bytes published onChange on the bound object" "$V1" '^event: onChange'
     sse_has   "$P ... naming it" "$V1" '"object":"evv/home"'
     sse_has   "$P set-bytes-at published onChange on the other object" "$V2" '^event: onChange'
     sse_has   "$P ... naming it" "$V2" '"object":"evv/foreign"'
     sse_has   "$P ... as an event with a stream id (a parent-sequenced frame)" "$V2" '^id: '
+    sse_stop "$P1" "$P2"
     sse_lacks "$P the verb's event payload has no \$blob member" "$V2" '\$blob'
     # A function cannot write bytes, and the refusal publishes nothing: the replay's onChange count does not move.
-    local n0 n1
-    replay_changes() { curl -gsN -m 2 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "${ATT[@]}" "$B/v1/evv/home" 2>/dev/null | grep -c '^event: onChange'; }
+    local n0 n1 REPLAY_N
+    # The replay is the ring's retained frames written back to back once the subscription exists, so a short
+    # settle after its first frame is no race. Sets REPLAY_N (a command substitution would lose the verdicts).
+    replay_changes() {
+      local f="$TMP/ev7.sse"
+      sse_start "$f" "$B/v1/evv/home" "${ATT[@]}" -H 'Last-Event-ID: 0'
+      sse_await "$f" '^event: onCreate'; sleep 1
+      sse_stop "$SSE_PID"
+      REPLAY_N="$(grep -c '^event: onChange' "$f")"
+    }
     code "$P deploy evv/home:fprobe (function)" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=evv/home:fprobe&kind=function&object=allow&exec=public&$WALL"
-    n0="$(replay_changes)"
+    replay_changes; n0=$REPLAY_N
     [ "$n0" -ge 1 ] && ok "$P control: the bound object's replay holds the verb write's onChange ($n0)" || bad "$P control: no onChange in the bound object's replay"
     code "$P a function's set-bytes is refused (403)" 403 "${ATT[@]}" -X GET --data-binary 'setbytes image/png nope' "$B/v1/evv/home:fprobe"
-    n1="$(replay_changes)"
+    replay_changes; n1=$REPLAY_N
     [ "$n1" = "$n0" ] && ok "$P a refused verb write published nothing (onChange count stays $n1)" || bad "$P a refused verb write published ($n0 -> $n1 onChange events)"
   fi
   stop_host
