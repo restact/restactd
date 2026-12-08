@@ -37,9 +37,9 @@ ignore = [
     # 1.0.154 because a lockfile change there voids the recorded calibration
     # (`make check-calibration-inputs`). Not reachable there: the runner uses
     # serde_json only in proc-macros at build time and in tests over committed
-    # files, and the harness parses only its own fixtures. DROP BOTH ENTRIES at
-    # the next calibration re-run, with the wasm-runner lockfiles moved to
-    # 1.0.157 or later.
+    # files, the harness parses only its own fixtures, and neither enables
+    # serde_json's `raw_value` feature. DROP BOTH ENTRIES at the next
+    # calibration re-run (restactd#1983).
     "RUSTSEC-2026-0649",
     "RUSTSEC-2026-0650",
 ]

@@ -260,14 +260,15 @@ pub(crate) mod cron_tests;
 pub(crate) mod dot_segment_tests;
 #[cfg(test)]
 pub(crate) mod verb_alias_1482_tests;
+/// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
+#[cfg(test)]
+pub(crate) mod serde_json_nesting_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 pub(crate) mod nul_refusal_tests;
-#[cfg(test)]
-pub(crate) mod serde_json_nesting_tests;
 /// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
 #[cfg(test)]
 pub(crate) mod nul_937_tests;
