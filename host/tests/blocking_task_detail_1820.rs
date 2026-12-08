@@ -2,6 +2,10 @@
 //! reaches a client's problem detail. The failure goes to a tracing event and the response keeps a
 //! fixed detail, as `invoke.rs` does for the execution task. A new site that formats the failure into a
 //! response fails here with its file:line.
+//!
+//! Limits: the scan is textual. A failure mapped into a wrapper that is formatted later (`map_err` into an
+//! error type whose Display reaches a response) is not followed, and braces inside string literals are
+//! counted by the test-module blanker.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -86,17 +90,24 @@ fn has_word(line: &str, name: &str, after: &str) -> bool {
     line.match_indices(&pat).any(|(at, _)| !line[..at].chars().next_back().is_some_and(is_ident))
 }
 
-/// The names a failed hop is bound to on `line`: `Err(X)` that is not the inner result of an `Ok(Err(X))`.
+/// The names a failed hop is bound to on `line`: `Err(X)` that is not the inner result of an `Ok(Err(X))`,
+/// and `Err(Path::Join(X))`, the wrapper a hop helper puts around the failure.
 fn err_binders(line: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut take = |at: usize, open: usize| {
+        let name: String = line[at + open..].chars().take_while(|c| is_ident(*c)).collect();
+        if !name.is_empty() && name != "_" && line[at + open + name.len()..].starts_with(')') {
+            out.push(name);
+        }
+    };
     for (at, _) in line.match_indices("Err(") {
         if line[..at].ends_with("Ok(") || line[..at].chars().next_back().is_some_and(is_ident) {
             continue;
         }
-        let name: String = line[at + 4..].chars().take_while(|c| is_ident(*c)).collect();
-        if !name.is_empty() && name != "_" && line[at + 4 + name.len()..].starts_with(')') {
-            out.push(name);
-        }
+        take(at, 4);
+    }
+    for (at, _) in line.match_indices("::Join(") {
+        take(at, 7);
     }
     out
 }
@@ -128,17 +139,48 @@ fn closure_span(lines: &[String], at: usize) -> usize {
     lines.len() - at
 }
 
+/// Whether an adapter chained onto the await on line `awaited` already consumed the failure (a
+/// `.unwrap_or_else` or `.map_err` turns it into a value the arms then match). Only the rest of the
+/// awaited line and the following lines that start with `.` are the chain; a blank line (a blanked comment)
+/// is skipped and any other line ends it, so an unrelated adapter in an arm consumes nothing.
+fn chain_tail_consumed(lines: &[String], awaited: usize, at: usize) -> bool {
+    const ADAPTERS: [&str; 4] = [".unwrap_or_else(", ".map_err(", ".or_else(", ".unwrap_or("];
+    let first = &lines[awaited];
+    let tail = first.find(".await").map_or("", |p| &first[p + ".await".len()..]);
+    if ADAPTERS.iter().any(|m| tail.contains(m)) {
+        return true;
+    }
+    for l in &lines[(awaited + 1).min(at)..at] {
+        let t = l.trim_start();
+        if t.is_empty() {
+            continue;
+        }
+        if !t.starts_with('.') {
+            return false;
+        }
+        if ADAPTERS.iter().any(|m| t.contains(m)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the binder on line `at` is the failure of a hop: an `.await` within `back` lines before it
-/// that closes a call to one of [`HOPS`] a few lines earlier, with nothing between that already consumed the
-/// failure (a `.unwrap_or_else` or `.map_err` turns it into a value the arms then match).
-fn after_hop(lines: &[String], at: usize, back: usize) -> bool {
+/// that closes a call to one of [`HOPS`] a few lines earlier. A match arm's binder is not the failure when
+/// the await's own chain consumed it; a closure binder is the chain's adapter, so it skips that check.
+fn after_hop(lines: &[String], at: usize, back: usize, closure: bool) -> bool {
     let from = at.saturating_sub(back);
     let Some(awaited) = (from..=at).rev().find(|k| lines[*k].contains(".await")) else { return false };
-    let consumed = |l: &String| [".unwrap_or_else(", ".map_err(", ".or_else(", ".unwrap_or("].iter().any(|m| l.contains(m));
-    if lines.get(awaited + 1..at).is_some_and(|between| between.iter().any(consumed)) {
+    if !closure && chain_tail_consumed(lines, awaited, at) {
         return false;
     }
     (awaited.saturating_sub(30)..=awaited).any(|k| HOPS.iter().any(|h| lines[k].contains(h)))
+}
+
+/// How far back a closure binder may find its await: over the blank (blanked comment) and chained `.` lines
+/// directly above it.
+fn chain_reach(lines: &[String], at: usize) -> usize {
+    1 + lines[..at].iter().rev().take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('.')).count()
 }
 
 /// The first string literal of a `format!(` starting at `line`, read across up to four lines.
@@ -199,10 +241,10 @@ fn offending_sites(file: &str, text: &str) -> Vec<String> {
     for (i, line) in lines.iter().enumerate() {
         // An arm's name lives a few lines; a closure's ends where its call closes.
         let mut binders: Vec<(String, usize)> = Vec::new();
-        if after_hop(&lines, i, 12) {
+        if after_hop(&lines, i, 12, false) {
             binders.extend(err_binders(line).into_iter().map(|x| (x, 8)));
         }
-        if after_hop(&lines, i, 1) {
+        if after_hop(&lines, i, chain_reach(&lines, i), true) {
             if let Some(x) = closure_binder(line) {
                 binders.push((x, closure_span(&lines, i)));
             }
@@ -275,4 +317,73 @@ fn the_scan_follows_the_hop_whatever_the_name_or_the_shape() {
     assert!(offending_sites("a.rs", inner_result).is_empty(), "the hop's own result is not the failure");
     let no_hop = "async fn f() {\n    match store.get().await {\n        Err(e) => format!(\"read failed: {e}\"),\n    }\n}\n";
     assert!(offending_sites("a.rs", no_hop).is_empty(), "an await that is no hop binds no failure");
+}
+
+#[test]
+fn the_scan_does_not_miss_a_failure_an_unrelated_adapter_sits_beside() {
+    // An adapter in another arm, or on an unrelated line, is not the await's chain.
+    let ok_arm_unwrap_or = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Ok(v) => v.unwrap_or(0),\n        Err(j) => problem(S, \"internal\", format!(\"scan {j}\"), \"\"),\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", ok_arm_unwrap_or).len(), 1, "an unwrap_or in the Ok arm consumes nothing");
+    let ok_arm_map_err = "async fn f() {\n    match tokio::task::spawn_blocking(g).await {\n        Ok(v) => v.map_err(|z| z),\n        Err(j) => problem(S, \"internal\", j.to_string(), \"\"),\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", ok_arm_map_err).len(), 1, "a map_err in the Ok arm consumes nothing");
+    let unrelated = "async fn f() {\n    let r = tokio::task::spawn_blocking(g).await;\n    let c = parse(x).map_err(|q| bad(q))?;\n    match r {\n        Err(e) => format!(\"x {e}\"),\n        Ok(v) => v,\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", unrelated).len(), 1, "a map_err on another statement consumes nothing");
+    // A chained adapter does consume it: the arms then match a value that carries no JoinError.
+    let chained = "async fn f() {\n    let done = tokio::task::spawn_blocking(g)\n        .await\n        .unwrap_or_else(|e| Err(io::Error::other(task_failed!(T, \"x\", e))));\n    if let Err(e) = done {\n        return problem(S, \"internal\", e.to_string(), \"\");\n    }\n}\n";
+    assert!(offending_sites("a.rs", chained).is_empty(), "a chained unwrap_or_else consumes the failure");
+    let same_line = "async fn f() {\n    let done = tokio::task::spawn_blocking(g).await.unwrap_or_else(|e| Err(task_failed!(T, \"x\", e)));\n    if let Err(e) = done {\n        return problem(S, \"internal\", e.to_string(), \"\");\n    }\n}\n";
+    assert!(offending_sites("a.rs", same_line).is_empty(), "an adapter on the awaited line consumes the failure");
+}
+
+#[test]
+fn the_scan_reads_a_closure_through_comments_and_chained_calls() {
+    let comment = "async fn f() {\n    let r = tokio::task::spawn_blocking(g)\n        .await\n        // the failure's text\n        .map_err(|e| e.to_string());\n}\n";
+    assert_eq!(offending_sites("a.rs", comment).len(), 1, "a comment between the await and the closure does not hide it");
+    let mapped = "async fn f() {\n    let r = tokio::task::spawn_blocking(g)\n        .await\n        .map(|x| x)\n        .map_err(|e| e.to_string());\n}\n";
+    assert_eq!(offending_sites("a.rs", mapped).len(), 1, "a chained map between the await and the closure does not hide it");
+    let wrapped = "async fn f() {\n    match run_store_blocking(g).await {\n        Err(StartingHopError::Join(j)) => problem(S, \"internal\", j.to_string(), \"\"),\n        Ok(v) => v,\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", wrapped).len(), 1, "a Join(..) wrapper binds the failure");
+}
+
+/// The targets whose events reach the exporter as bodies (`EXPORT_BODY_TARGETS`), by constant name.
+fn exported_body_targets() -> Vec<String> {
+    let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs")).expect("read facade.rs");
+    let at = text.find("EXPORT_BODY_TARGETS: &[&str] = &[").expect("EXPORT_BODY_TARGETS") + "EXPORT_BODY_TARGETS: &[&str] = &[".len();
+    let list = &text[at..at + text[at..].find("];").expect("end of list")];
+    list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// The last path segment of the target each `task_failed!(` names, with its file.
+fn task_failed_targets(file: &str, text: &str) -> Vec<(String, String)> {
+    let joined = production_lines(text).join("\n");
+    joined
+        .match_indices("task_failed!(")
+        .filter_map(|(at, m)| {
+            let rest = &joined[at + m.len()..];
+            let arg = rest[..rest.find(',')?].trim();
+            Some((file.to_string(), arg.rsplit("::").next().unwrap_or(arg).to_string()))
+        })
+        .collect()
+}
+
+#[test]
+fn task_failed_never_names_an_exported_body_target() {
+    // A target the exporter ships as a body carries only audited path-free literals (ADR-0100 D6); a
+    // failed task's text is neither.
+    let exported = exported_body_targets();
+    assert!(!exported.is_empty(), "the scan found no exported targets");
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rs_files(&src, &mut files);
+    files.sort();
+    let mut sites = Vec::new();
+    for f in &files {
+        let rel = f.strip_prefix(&src).unwrap().display().to_string();
+        sites.extend(task_failed_targets(&format!("host/src/{rel}"), &std::fs::read_to_string(f).expect("read source")));
+    }
+    assert!(sites.len() > 10, "the scan found too few task_failed! sites: {sites:?}");
+    let bad: Vec<String> = sites.iter().filter(|(_, t)| exported.contains(t)).map(|(f, t)| format!("{f}: {t}")).collect();
+    assert!(bad.is_empty(), "task_failed! names an exported body target:\n{}", bad.join("\n"));
+    let one = task_failed_targets("a.rs", "fn f() { let _ = crate::http_util::task_failed!(\n    crate::telemetry::facade::TARGET_SSE, \"x\", j); }\n");
+    assert_eq!(one, vec![("a.rs".to_string(), "TARGET_SSE".to_string())], "the extractor reads a target across lines");
 }

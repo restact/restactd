@@ -150,10 +150,11 @@ pub(crate) async fn admin_reset(
         match wiped {
             // A partial wipe is possible here; the operator retries or restarts.
             Ok(Err(e)) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "reset failed: {e:?}");
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("reset failed: {e:?}"),
+                    "the reset could not be completed".to_string(),
                     ROUTE,
                 ))
             }

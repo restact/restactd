@@ -304,6 +304,19 @@ async fn admin_reset_task_failure_carries_no_failure_text() {
     assert_fixed("admin reset", &o, &store, "the reset task failed");
 }
 
+/// A store error in the wipe (not a panic) names nothing either.
+#[tokio::test(flavor = "current_thread")]
+async fn admin_reset_store_error_carries_no_failure_text() {
+    let (st, store) = host(true);
+    let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    inner.reset_policy = Some(crate::policy::parse_subjects(&["sub:ops".to_string()]));
+    let st = Arc::new(inner);
+    store.fail_wipe();
+    let o = send(&st, "POST", "/admin/reset", Some("ops"), None, "").await;
+    assert_fixed("admin reset store error", &o, &store, "the reset could not be completed");
+    assert!(!o.body.contains("injected wipe failure"), "the store's error text reached the client: {}", o.body);
+}
+
 /// `admin_reown` audits a panic in the move and resumes it, so the hop's `JoinError` carries the store's panic text.
 #[tokio::test(flavor = "current_thread")]
 async fn admin_reown_task_failure_carries_no_failure_text() {
