@@ -369,3 +369,203 @@ async fn write_rules_char_put_secrets_mount() {
         assert_eq!(stored["version"], "2", "[{}] version comes from the backend: {stored}", b.name);
     }
 }
+
+// =========================================================================
+// Exact answers for the moved checks, and which refusal wins
+// =========================================================================
+
+fn field(body: &str, name: &str) -> String {
+    serde_json::from_str::<Value>(body).ok().and_then(|v| v.get(name).and_then(Value::as_str).map(str::to_string)).unwrap_or_default()
+}
+
+/// The whole detail and the restact_verb, so a reworded message or a swapped instance is red.
+fn check_exact(backend: &str, label: &str, got: &(StatusCode, String), want: (u16, &str, &str, &str), misses: &mut Vec<String>) {
+    let (status, code, detail, verb) = want;
+    let ok = got.0.as_u16() == status && field(&got.1, "restact_code") == code && field(&got.1, "detail") == detail && field(&got.1, "restact_verb") == verb;
+    if !ok {
+        let shown: String = got.1.chars().take(300).collect();
+        misses.push(format!("[{backend}] {label}: want {status} {code} {detail:?} verb {verb:?}; got {} {shown}", got.0));
+    }
+}
+
+/// A deploy row: its label, the query, the body, and the answer (status, code, detail, restact_verb).
+type DeployCase = (&'static str, String, Vec<u8>, Want);
+type Want = (u16, &'static str, String, &'static str);
+
+/// Each deploy refusal by its full detail, and, where a request breaks two rules, the one that answers.
+#[tokio::test]
+async fn write_rules_char_deploy_exact_and_precedence() {
+    let canonical = "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'";
+    let long_route = format!("{}:v", "r".repeat(70));
+    let many: String = (0..257).map(|i| format!("c{i}:x")).collect::<Vec<_>>().join(",");
+    let long_entry = format!("{}:x", "e".repeat(70));
+    let long_produces = enc(&format!("text/{}", "p".repeat(260)));
+    let big = vec![0u8; 10 * 1024 * 1024 + 1];
+    let cases: Vec<DeployCase> = vec![
+        ("empty segment", "verb=a//b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
+        ("'@' segment", "verb=a/@b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
+        ("'..' segment", "verb=a/../b:v".into(), component(), (400, "invalid-input", canonical.into(), ":v")),
+        ("canonical before the route bound", format!("verb=a//{long_route}"), component(), (400, "invalid-input", canonical.into(), ":v")),
+        ("route bound", format!("verb={long_route}"), component(), (400, "invalid-input", "route exceeds 64 bytes (got 72)".into(), ":v")),
+        ("route bound before calls", format!("verb={long_route}&calls=https://h/x:y"), component(), (400, "invalid-input", "route exceeds 64 bytes (got 72)".into(), ":v")),
+        (
+            "a URI-scheme calls entry",
+            "verb=ok:v&calls=https://h/x:y".into(),
+            component(),
+            (400, "invalid-input", "calls entry 'https://h/x:y' begins with a URI scheme; a calls entry names a route on this host".into(), ":v"),
+        ),
+        (
+            "the URI scheme before the entry count",
+            format!("verb=ok:v&calls={many},https://h/x:y"),
+            component(),
+            (400, "invalid-input", "calls entry 'https://h/x:y' begins with a URI scheme; a calls entry names a route on this host".into(), ":v"),
+        ),
+        ("an entry over the bound before the count", format!("verb=ok:v&calls={many},{long_entry}"), component(), (400, "invalid-input", "calls entry exceeds 64 bytes (got 72)".into(), ":v")),
+        ("the entry count", format!("verb=ok:v&calls={many}"), component(), (400, "invalid-input", "calls exceeds 256 entries (got 257)".into(), ":v")),
+        ("calls before produces", format!("verb=ok:v&calls={many}&produces={long_produces}"), component(), (400, "invalid-input", "calls exceeds 256 entries (got 257)".into(), ":v")),
+        ("produces length before the module cap", format!("verb=ok:v&produces={long_produces}"), big.clone(), (400, "invalid-input", "produces exceeds 256 bytes (got 265)".into(), ":v")),
+        ("the module cap before mem_mb", "verb=ok:v&mem_mb=20000000000000000".into(), big.clone(), (413, "payload-too-large", "module is 10485761 bytes; limit is 10485760".into(), ":v")),
+        ("mem_mb before exec", "verb=ok:v&mem_mb=20000000000000000&exec=everyone".into(), component(), (400, "invalid-input", "mem_mb=20000000000000000 overflows the byte count".into(), ":v")),
+        ("exec before the grants", "verb=ok:v&exec=everyone&compose=maybe".into(), component(), (400, "invalid-input", "exec must be 'public' or 'owner' (got 'everyone')".into(), ":v")),
+        ("compose before object", "verb=ok:v&object=yes&compose=maybe".into(), component(), (400, "invalid-input", "compose must be 'allow' or 'deny' (got 'maybe')".into(), ":v")),
+        ("event before llm", "verb=ok:v&llm=on&event=1".into(), component(), (400, "invalid-input", "event must be 'allow' or 'deny' (got '1')".into(), ":v")),
+        ("the grants before the produces media type", format!("verb=ok:v&llm=on&produces={}", enc("a,b")), component(), (400, "invalid-input", "llm must be 'allow' or 'deny' (got 'on')".into(), ":v")),
+        ("produces not a header value", "verb=ok:v&produces=a%0Ab".into(), component(), (400, "invalid-input", "produces is not a valid media type".into(), ":v")),
+        (
+            "the produces media type before the description",
+            format!("verb=ok:v&produces={}&description={}", enc("text/html,image/svg+xml"), "d".repeat(1025)),
+            component(),
+            (400, "invalid-input", "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)".into(), ":v"),
+        ),
+        ("the description bound", format!("verb=ok:v&description={}", "d".repeat(1025)), component(), (400, "invalid-input", "description exceeds 1024 bytes (got 1025)".into(), ":v")),
+    ];
+    let mut misses = Vec::new();
+    for b in backends() {
+        let st = with_max_route_bytes(state(b.store.clone(), Cfg::INHERIT, None), 64);
+        for (label, q, body, (s, c, d, v)) in &cases {
+            let got = upload(&st, q, WASM, body.clone()).await;
+            check_exact(b.name, label, &got, (*s, c, d, v), &mut misses);
+            assert!(st.exec.verb_info("ok:v").is_none(), "[{}] {label}: a refused deploy registers nothing", b.name);
+        }
+        // The object part is capped whatever the route bound, and that refusal names no route.
+        let wide = with_max_route_bytes(state(b.store.clone(), Cfg::INHERIT, None), 4096);
+        let got = upload(&wide, &format!("verb={}:v", "o".repeat(1025)), WASM, component()).await;
+        check_exact(b.name, "object part over 1024 bytes", &got, (400, "invalid-input", "object path is longer than 1024 bytes", ""), &mut misses);
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// Each member refusal by its full detail. The '$policy' rows send an object, so each reaches its own branch
+/// (a string-valued '$policy' is a bad shape, whatever it holds).
+#[tokio::test]
+async fn write_rules_char_put_members_exact() {
+    let shape = "'$policy' must be an object with read/write/delete arrays of subject tokens: ";
+    let deep = format!("{}1{}", "[".repeat(65), "]".repeat(65));
+    let cases: Vec<(&str, String, &str, bool)> = vec![
+        ("$policy unknown member", r#"{"$policy":{"read":["public"],"bogus":1}}"#.into(), "'$policy' has an unknown member 'bogus'; the members are read, write, delete and inherit", false),
+        ("$policy unknown member, escaped", r#"{"$policy":{"b\u0001x":1}}"#.into(), "'$policy' has an unknown member 'b\\u{1}x'; the members are read, write, delete and inherit", false),
+        ("$policy member of the wrong type", r#"{"$policy":{"read":"public"}}"#.into(), shape, true),
+        ("$policy a string", r#"{"$policy":"{\"read\":[\"zzz:x\"]}"}"#.into(), shape, true),
+        ("$policy unknown matcher", r#"{"$policy":{"read":["zzz:x"]}}"#.into(), "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)", false),
+        ("$owner empty", r#"{"$owner":""}"#.into(), "'$owner' must be a non-empty subject string", false),
+        ("$owner blank", r#"{"$owner":"  "}"#.into(), "'$owner' must be a non-empty subject string", false),
+        ("$owner not a string", r#"{"$owner":5}"#.into(), "'$owner' must be a non-empty subject string", false),
+        ("a reserved $ member", r#"{"$foo":1}"#.into(), "'$foo' is in a reserved namespace and cannot be set", false),
+        ("a reserved @ member", r#"{"@x":1}"#.into(), "'@x' is in a reserved namespace and cannot be set", false),
+        ("integer past 2^53", r#"{"n":9007199254740993}"#.into(), "property 'n': integer outside +-(2^53-1)", false),
+        ("depth 65", format!(r#"{{"a":{deep}}}"#), "property 'a': a property value nests deeper than 64 levels", false),
+        // Members are judged in name order, so the reserved name answers.
+        ("two bad members", r#"{"n":9007199254740993,"$foo":1}"#.into(), "'$foo' is in a reserved namespace and cannot be set", false),
+        ("$owner before a later bad value", r#"{"$owner":"","n":9007199254740993}"#.into(), "'$owner' must be a non-empty subject string", false),
+    ];
+    let mut misses = Vec::new();
+    for b in backends() {
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let t = tag();
+        for (i, (label, body, detail, prefix)) in cases.iter().enumerate() {
+            let uri = format!("/v1/{t}/m{i}");
+            let got = put(&st, &uri, body.as_bytes()).await;
+            let d = field(&got.1, "detail");
+            let ok = got.0 == StatusCode::BAD_REQUEST
+                && field(&got.1, "restact_code") == "invalid-input"
+                && field(&got.1, "restact_verb").is_empty()
+                && if *prefix { d.starts_with(detail) } else { d == *detail };
+            if !ok {
+                misses.push(format!("[{}] {label}: want 400 invalid-input {detail:?}; got {} {}", b.name, got.0, got.1));
+            }
+            assert!(absent(&st, &uri).await, "[{}] {label}: nothing stored", b.name);
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// The strict-JSON refusals that run before the member checks, by their detail.
+#[tokio::test]
+async fn write_rules_char_put_strict_json_details() {
+    let cases: [(&str, &str, &str); 5] = [
+        ("duplicate key", r#"{"a":1,"a":2}"#, "duplicate member name \"a\""),
+        ("duplicate key, nested", r#"{"p":{"b":1,"b":2}}"#, "duplicate member name \"b\""),
+        ("RawValue key", r#"{"$serde_json::private::RawValue":1}"#, "reserved member name \"$serde_json::private::RawValue\""),
+        ("NUL in a value", r#"{"a":"x\u0000y"}"#, "U+0000 is not allowed in a string or member name"),
+        ("NUL in a key", r#"{"a\u0000":1}"#, "U+0000 is not allowed in a string or member name"),
+    ];
+    let mut misses = Vec::new();
+    for b in backends() {
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let t = tag();
+        for (i, (label, body, frag)) in cases.iter().enumerate() {
+            let uri = format!("/v1/{t}/j{i}");
+            let got = put(&st, &uri, body.as_bytes()).await;
+            let d = field(&got.1, "detail");
+            if !(got.0 == StatusCode::BAD_REQUEST && field(&got.1, "restact_code") == "invalid-input" && d.contains(frag)) {
+                misses.push(format!("[{}] {label}: want 400 invalid-input ~{frag:?}; got {} {}", b.name, got.0, got.1));
+            }
+            assert!(absent(&st, &uri).await, "[{}] {label}: nothing stored", b.name);
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// A valid '$policy' is stored and read back, and a null '$policy' removes it.
+#[tokio::test]
+async fn write_rules_char_put_policy_set_and_null() {
+    for b in backends() {
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let t = tag();
+        let u = format!("/v1/{t}/pol");
+        let (s, out) = put(&st, &u, br#"{"a":1,"$policy":{"read":["public","sub:bob"]}}"#).await;
+        assert_eq!(s, StatusCode::CREATED, "[{}] {out}", b.name);
+        let meta = get_json(&st, &format!("{u}?meta=policy")).await;
+        assert!(meta.to_string().contains("sub:bob"), "[{}] the stored policy reads back: {meta}", b.name);
+        let (s, out) = put(&st, &u, br#"{"a":1,"$policy":null}"#).await;
+        assert_eq!((s, out.as_str()), (StatusCode::NO_CONTENT, ""), "[{}] a null $policy is accepted", b.name);
+        let meta = get_json(&st, &format!("{u}?meta=policy")).await;
+        assert!(!meta.to_string().contains("sub:bob"), "[{}] a null $policy removes it: {meta}", b.name);
+    }
+}
+
+/// Every data-plane method refuses an unaddressable path alike, and so does ?meta; the detail names no path.
+#[tokio::test]
+async fn write_rules_char_path_refusals_on_every_method() {
+    let reserved = "object path is empty or uses the reserved '@' namespace";
+    let cap = "object path is longer than 1024 bytes";
+    for b in backends() {
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let t = tag();
+        let over = format!("/v1/{t}/{}", "z".repeat(1025));
+        let at = format!("/v1/{t}/@x");
+        for (uri, detail) in [(over.as_str(), cap), (at.as_str(), reserved)] {
+            for (method, suffix) in [("GET", ""), ("DELETE", ""), ("GET", "?meta=policy")] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(format!("{uri}{suffix}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+                    .body(Body::empty())
+                    .expect("request");
+                let got = send(&st, req).await;
+                let ok = got.0 == StatusCode::BAD_REQUEST && field(&got.1, "restact_code") == "invalid-input" && field(&got.1, "detail") == detail;
+                assert!(ok, "[{}] {method} {suffix} on {}...: {} {}", b.name, &uri[..uri.len().min(40)], got.0, got.1);
+            }
+        }
+    }
+}
