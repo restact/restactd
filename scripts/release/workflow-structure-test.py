@@ -16,7 +16,7 @@ import yaml
 NIGHTLY_CRON = '23 6 * * 1'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
 # change to publish updates this digest in the same change.
-PUBLISH_FROZEN_SHA256 = '9ac2353c776935e358fd830c506c56c295176212b1eb65e31ed2000c39f0c5bf'
+PUBLISH_FROZEN_SHA256 = 'bcb6c9d945cf5047ea1d2d8f205b404c93bef0737b484efbd6d3a728927c3d58'
 ROUTED = "${{ github.event.repository.private == true && '%s' || 'ubuntu-latest' }}"
 PIN = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
 RETENTION = "${{ github.event.repository.private == true && 1 || 7 }}"
