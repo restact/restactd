@@ -21,13 +21,13 @@ all-features = true
 # wit-bindgen is needed here. `default-features = false` drops `macros`, `async`, `std`,
 # `bitflags` and `macro-string`, none of which the generated code uses (the WIT has no
 # `flags` types). `cabi_realloc` is linked by wit-bindgen's build script from the target.
-wit-bindgen = { version = "0.63", default-features = false }
+wit-bindgen = { version = "0.64", default-features = false }
 # Only for the `json` feature (PropertyValue <-> serde_json::Value, ADR-0136 D7).
 serde_json = { version = "1", optional = true }
 ryu = { version = "1", optional = true }
 
 [build-dependencies]
-wit-bindgen-rust = "0.63"
+wit-bindgen-rust = "0.64"
 
 [features]
 default = []
