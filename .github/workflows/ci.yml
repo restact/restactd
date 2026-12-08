@@ -692,16 +692,15 @@ jobs:
   postgres:
     name: postgres backend — active-active (ADR-0050)
     # Self-hosted while the repository is private (public: hosted, whose image has Docker). The ARC
-    # runner pods carry a
-    # per-pod Docker-in-Docker sidecar (stackumi/infra `arc/README.md`,
-    # "Docker in the runner pod"); the service container below is started by the
-    # runner against that sidecar's daemon, and its published port lands in the pod's
-    # own network namespace, which the runner container shares — so
-    # 127.0.0.1:5432 below still means the same thing it meant on a hosted runner.
+    # runner pods carry a per-pod Docker-in-Docker sidecar (stackumi/infra `arc/README.md`, "Docker
+    # in the runner pod"); the service container below is started against that sidecar's daemon, and
+    # its published port lands in the pod's own network namespace, which the runner container shares,
+    # so 127.0.0.1:5432 below means the same thing it means on a hosted runner.
     runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
-    timeout-minutes: 25
+    # Passing runs take 22-25 minutes on arc-restact; hosted runners are slower.
+    timeout-minutes: 40
     services:
       postgres:
         image: postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
