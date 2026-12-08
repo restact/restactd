@@ -4908,62 +4908,52 @@ fn webhook_runs_as(owner_run: bool) -> &'static str {
     if owner_run { "&runs_as=owner" } else { "" }
 }
 
-/// A verify-gated action accepts POST only: any other method is `405` with `Allow` before verification, so the
-/// refusal needs no signature and carries no `signature-invalid` code.
-fn webhook_method_check(c: &Client, owner_run: bool) -> Result<(), String> {
-    let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
-        return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
-    };
-    let owner = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_OWNER").ok().filter(|p| !p.is_empty()).ok_or_else(|| {
-        format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_OWNER names no subject for the secret's verifiers member")
-    })?;
-    let key = format!("conformance-webhook-key-{}-padding", httpv_fresh_key("method"));
-    let route = "confwhmethod:recv";
-    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
-    let put = c.send(
-        "PUT",
-        &format!("/v1/{mount}/confwhmethod"),
-        &[("content-type", "application/json")],
-        Some(serde_json::json!({"value": key, "verifiers": verifiers}).to_string().as_bytes()),
-    )?;
-    if !(200..300).contains(&put.status) {
-        return Err(format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", put.status, truncate(&put.body)));
-    }
-    httpv_deploy(c, route, "action", &format!("&exec=public{}&verify=github&verify_secret={mount}/confwhmethod", webhook_runs_as(owner_run)))?;
-    let anon = c.anonymous();
-    for method in ["GET", "PUT", "DELETE"] {
-        let r = anon.send(method, &format!("/v1/{route}"), &[], None)?;
-        status(&r, 405).map_err(|e| format!("{method} with no signature: {e}"))?;
-        if r.body.contains("signature-invalid") {
-            return Err(format!("{method}: the refusal came from verification, not method routing: {}", truncate(&r.body)));
-        }
-        if !r.allow.clone().unwrap_or_default().contains("POST") {
-            return Err(format!("{method}: the 405 carries no Allow naming POST"));
-        }
-    }
-    Ok(())
+/// 32 bytes from the OS RNG: a webhook key that nothing a delivery carries can rebuild.
+fn webhook_random_key() -> Result<[u8; 32], String> {
+    let mut k = [0u8; 32];
+    getrandom::fill(&mut k).map_err(|e| format!("the OS random source failed: {e}"))?;
+    Ok(k)
 }
 
-/// One scheme: a correctly signed delivery runs the verb and its redelivery is the replay; a bad signature, a
-/// missing field, (where the scheme has a timestamp) a stale timestamp and (for `standard-webhooks`) an empty
-/// `webhook-id` are `403` `signature-invalid` with the draft's reason.
-fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, owner_run: bool) -> Result<(), String> {
+/// The secrets mount path and the verifier owner the webhook checks need, or the `UNAVAILABLE` skip naming the missing variable.
+fn webhook_env() -> Result<(String, String), String> {
     let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
         return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
     };
     let owner = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_OWNER").ok().filter(|p| !p.is_empty()).ok_or_else(|| {
         format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_OWNER names no subject for the secret's verifiers member")
     })?;
-    if listed.as_ref().is_some_and(|l| !l.iter().any(|s| s == scheme)) {
-        return Err(format!("{UNAVAILABLE}webhookSchemes does not list '{scheme}'"));
+    Ok((mount, owner))
+}
+
+/// Removes the receiver verb and its secret. A 404 is success (already gone); both deletes are attempted.
+fn webhook_teardown(c: &Client, mount: &str, name: &str, route: &str) -> Result<(), String> {
+    let mut failed = Vec::new();
+    for (what, path) in [("verb", format!("/v1/{route}/code")), ("secret", format!("/v1/{mount}/{name}"))] {
+        match c.send("DELETE", &path, &[], None) {
+            Ok(r) if (200..300).contains(&r.status) || r.status == 404 => {}
+            Ok(r) => failed.push(format!("deleting the {what} {path} answered {}", r.status)),
+            Err(e) => failed.push(format!("deleting the {what} {path}: {e}")),
+        }
     }
-    let nonce = httpv_fresh_key(scheme);
-    let key = format!("conformance-webhook-key-{nonce}-padding").into_bytes();
-    let value = if scheme == "standard-webhooks" { format!("whsec_{}", to_base64(&key)) } else { String::from_utf8_lossy(&key).into_owned() };
-    // The key is under a name per scheme and the verb under a route per scheme, both stable across runs.
-    let name = format!("confwh-{}", scheme.replace('-', ""));
-    let route = format!("{name}:recv");
-    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
+    if failed.is_empty() { Ok(()) } else { Err(format!("teardown failed, the receiver may still be deployed: {}", failed.join("; "))) }
+}
+
+/// Where a receiver's secret lives, which verb deploys, what the secret holds and the deploy parameters it adds.
+struct WebhookReceiver<'a> {
+    mount: &'a str,
+    name: &'a str,
+    route: &'a str,
+    value: &'a str,
+    verifiers: &'a str,
+    deploy_params: &'a str,
+}
+
+/// Writes the key, deploys the receiver, runs `check`, then always removes the verb and the secret. A failed check
+/// keeps its own verdict (a teardown error is appended to it); a passed check whose teardown failed fails naming
+/// the teardown, since a public receiver left behind is not a clean run.
+fn webhook_receiver(c: &Client, rx: &WebhookReceiver, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let WebhookReceiver { mount, name, route, value, verifiers, deploy_params } = rx;
     let put = c.send(
         "PUT",
         &format!("/v1/{mount}/{name}"),
@@ -4973,53 +4963,111 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
     if !(200..300).contains(&put.status) {
         return Err(format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", put.status, truncate(&put.body)));
     }
-    httpv_deploy(c, &route, "action", &format!("&exec=public{}&verify={scheme}&verify_secret={mount}/{name}", webhook_runs_as(owner_run)))?;
+    // The receiver needs only its own body output, so object data and composition are withheld.
+    let outcome = httpv_deploy(c, route, "action", &format!("&object=deny&compose=deny{deploy_params}")).and_then(|()| check());
+    match (outcome, webhook_teardown(c, mount, name, route)) {
+        (Ok(()), td) => td,
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(td)) => Err(format!("{e} ({td})")),
+    }
+}
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let ops = serde_json::json!([{"op": "body", "value": format!("ran:{nonce}")}]).to_string();
-    let body = ops.as_bytes();
-    let anon = c.anonymous();
-    let send = |headers: &[(String, String)], body: &[u8]| -> Result<Resp, String> {
-        let mut h: Vec<(&str, &str)> = vec![("content-type", "application/json")];
-        h.extend(headers.iter().map(|(n, v)| (n.as_str(), v.as_str())));
-        anon.send("POST", &format!("/v1/{route}"), &h, Some(body))
-    };
-    let refused = |r: &Resp, reason: &str, what: &str| -> Result<(), String> {
-        status(r, 403).map_err(|e| format!("{what}: {e}"))?;
-        if !r.body.contains("signature-invalid") || !r.body.contains(reason) {
-            return Err(format!("{what}: want a 403 signature-invalid naming '{reason}', got {}", truncate(&r.body)));
-        }
-        if !r.header_values("www-authenticate").is_empty() {
-            return Err(format!("{what}: a WWW-Authenticate field was sent"));
+/// A verify-gated action accepts POST only: any other method is `405` with `Allow` before verification, so the
+/// refusal needs no signature and carries no `signature-invalid` code.
+fn webhook_method_check(c: &Client, owner_run: bool) -> Result<(), String> {
+    let (mount, owner) = webhook_env()?;
+    let key = to_hex(&webhook_random_key()?);
+    let route = "confwhmethod:recv";
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
+    let params = format!("&exec=public{}&verify=github&verify_secret={mount}/confwhmethod", webhook_runs_as(owner_run));
+    let rx = WebhookReceiver { mount: &mount, name: "confwhmethod", route, value: &key, verifiers: &verifiers, deploy_params: &params };
+    webhook_receiver(c, &rx, || {
+        let anon = c.anonymous();
+        for method in ["GET", "PUT", "DELETE"] {
+            let r = anon.send(method, &format!("/v1/{route}"), &[], None)?;
+            status(&r, 405).map_err(|e| format!("{method} with no signature: {e}"))?;
+            if r.body.contains("signature-invalid") {
+                return Err(format!("{method}: the refusal came from verification, not method routing: {}", truncate(&r.body)));
+            }
+            if !r.allow.clone().unwrap_or_default().contains("POST") {
+                return Err(format!("{method}: the 405 carries no Allow naming POST"));
+            }
         }
         Ok(())
+    })
+}
+
+/// One scheme: a correctly signed delivery runs the verb and its redelivery is the replay; a bad signature, a
+/// missing field, (where the scheme has a timestamp) a stale timestamp and (for `standard-webhooks`) an empty
+/// `webhook-id` are `403` `signature-invalid` with the draft's reason.
+fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, owner_run: bool) -> Result<(), String> {
+    let (mount, owner) = webhook_env()?;
+    if listed.as_ref().is_some_and(|l| !l.iter().any(|s| s == scheme)) {
+        return Err(format!("{UNAVAILABLE}webhookSchemes does not list '{scheme}'"));
+    }
+    // The marker and message id only need to be unique per run; they are independent of the key.
+    let nonce = httpv_fresh_key(scheme);
+    let raw = webhook_random_key()?;
+    // The sender signs exactly what the mount stores: the text of a hex secret, or the decoded `whsec_` bytes.
+    let (value, key) = if scheme == "standard-webhooks" {
+        (format!("whsec_{}", to_base64(&raw)), raw.to_vec())
+    } else {
+        let text = to_hex(&raw);
+        (text.clone(), text.into_bytes())
     };
+    // The key is under a name per scheme and the verb under a route per scheme, both stable across runs.
+    let name = format!("confwh-{}", scheme.replace('-', ""));
+    let route = format!("{name}:recv");
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
+    let params = format!("&exec=public{}&verify={scheme}&verify_secret={mount}/{name}", webhook_runs_as(owner_run));
+    let rx = WebhookReceiver { mount: &mount, name: &name, route: &route, value: &value, verifiers: &verifiers, deploy_params: &params };
+    webhook_receiver(c, &rx, || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let ops = serde_json::json!([{"op": "body", "value": format!("ran:{nonce}")}]).to_string();
+        let body = ops.as_bytes();
+        let anon = c.anonymous();
+        let send = |headers: &[(String, String)], body: &[u8]| -> Result<Resp, String> {
+            let mut h: Vec<(&str, &str)> = vec![("content-type", "application/json")];
+            h.extend(headers.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+            anon.send("POST", &format!("/v1/{route}"), &h, Some(body))
+        };
+        let refused = |r: &Resp, reason: &str, what: &str| -> Result<(), String> {
+            status(r, 403).map_err(|e| format!("{what}: {e}"))?;
+            if !r.body.contains("signature-invalid") || !r.body.contains(reason) {
+                return Err(format!("{what}: want a 403 signature-invalid naming '{reason}', got {}", truncate(&r.body)));
+            }
+            if !r.header_values("www-authenticate").is_empty() {
+                return Err(format!("{what}: a WWW-Authenticate field was sent"));
+            }
+            Ok(())
+        };
 
-    // Refusals first: none claims the delivery, so the signed one below is still the first.
-    let good = webhook_headers(scheme, &key, now, &nonce, body);
-    refused(&send(&[], body)?, "missing-header", "no signature field")?;
-    let other = webhook_headers(scheme, b"conformance-webhook-another-key-padding", now, &nonce, body);
-    refused(&send(&other, body)?, "does not match", "a signature made with another key")?;
-    if scheme != "github" {
-        let stale = webhook_headers(scheme, &key, now - 1000, &nonce, body);
-        refused(&send(&stale, body)?, "stale-timestamp", "a timestamp 1000 s in the past, correctly signed")?;
-    }
-    if scheme == "standard-webhooks" {
-        let empty = webhook_headers(scheme, &key, now, "", body);
-        refused(&send(&empty, body)?, "malformed-header", "an empty webhook-id, correctly signed")?;
-    }
+        // Refusals first: none claims the delivery, so the signed one below is still the first.
+        let good = webhook_headers(scheme, &key, now, &nonce, body);
+        refused(&send(&[], body)?, "missing-header", "no signature field")?;
+        let other = webhook_headers(scheme, &webhook_random_key()?, now, &nonce, body);
+        refused(&send(&other, body)?, "does not match", "a signature made with another key")?;
+        if scheme != "github" {
+            let stale = webhook_headers(scheme, &key, now - 1000, &nonce, body);
+            refused(&send(&stale, body)?, "stale-timestamp", "a timestamp 1000 s in the past, correctly signed")?;
+        }
+        if scheme == "standard-webhooks" {
+            let empty = webhook_headers(scheme, &key, now, "", body);
+            refused(&send(&empty, body)?, "malformed-header", "an empty webhook-id, correctly signed")?;
+        }
 
-    let first = send(&good, body)?;
-    httpv_status(&first, 200, "a correctly signed delivery")?;
-    if !first.body.contains(&format!("ran:{nonce}")) || !first.header_values("restact-webhook-replay").is_empty() {
-        return Err(format!("the verb did not run for a correctly signed delivery: {}", truncate(&first.body)));
-    }
-    let again = send(&good, body)?;
-    httpv_status(&again, 200, "the same delivery again")?;
-    if !again.body.is_empty() || again.header_values("restact-webhook-replay") != ["1"] {
-        return Err(format!("a redelivery must be an empty 200 with Restact-Webhook-Replay: 1, got {:?} {}", again.header_values("restact-webhook-replay"), truncate(&again.body)));
-    }
-    Ok(())
+        let first = send(&good, body)?;
+        httpv_status(&first, 200, "a correctly signed delivery")?;
+        if !first.body.contains(&format!("ran:{nonce}")) || !first.header_values("restact-webhook-replay").is_empty() {
+            return Err(format!("the verb did not run for a correctly signed delivery: {}", truncate(&first.body)));
+        }
+        let again = send(&good, body)?;
+        httpv_status(&again, 200, "the same delivery again")?;
+        if !again.body.is_empty() || again.header_values("restact-webhook-replay") != ["1"] {
+            return Err(format!("a redelivery must be an empty 200 with Restact-Webhook-Replay: 1, got {:?} {}", again.header_values("restact-webhook-replay"), truncate(&again.body)));
+        }
+        Ok(())
+    })
 }
 
 fn http_verb_checks(r: &mut Runner, disc: &Resp) {

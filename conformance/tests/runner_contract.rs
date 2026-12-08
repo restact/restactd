@@ -1455,7 +1455,7 @@ fn webhook_keys_are_32_random_bytes_and_not_derivable_from_the_deliveries() {
         let keys = wh_keys(log);
         let mut seen = 0;
         for (m, t, body) in log {
-            if m != "POST" || !t.contains(":recv") || body.is_empty() {
+            if m != "POST" || !t.split('?').next().unwrap_or("").ends_with(":recv") || body.is_empty() {
                 continue;
             }
             let text = String::from_utf8_lossy(body).into_owned();
