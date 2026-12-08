@@ -542,7 +542,7 @@ async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)
 }
 
 /// `fetch_and_parse`, optionally with a bearer. Only the caller-specific fetch of the host's own
-/// same-origin document passes one (`fetch_for_caller`); every other fetch is bearer-free.
+/// document under the host's base URL passes one (`fetch_for_caller`); every other fetch is bearer-free.
 async fn fetch_and_parse_as(
     url: &str,
     bearer: Option<&str>,
@@ -648,19 +648,11 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
     }
 }
 
-/// Whether `url` has the same origin (scheme, host and port) as `base`.
-fn same_origin(url: &str, base: &str) -> bool {
-    match (reqwest::Url::parse(url), reqwest::Url::parse(base)) {
-        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
-        _ => false,
-    }
-}
-
 /// The caller's own view of the host's document. Since the host lists a verb only to a caller
 /// who may read or invoke it, its advertised `/openapi.json` differs per caller, and the shared
 /// anonymous copy lacks every verb the caller alone can see. When `bearer` is set and the
-/// advertised URL is on the host's own origin, fetch it WITH that bearer, for this request
-/// only: the result is returned to the caller and never stored. A cross-origin advertisement,
+/// advertised URL resolves under the host's base URL (its origin and path prefix), fetch it WITH that bearer, for this request
+/// only: the result is returned to the caller and never stored. A cross-origin or out-of-prefix advertisement,
 /// an unadvertised document and an operator override (which the caller of this function never
 /// asks about) get no bearer: `None`, and the shared document applies. A failed fetch is `None`
 /// too, so it never fails the call; it logs one line per host (`logged` is that host's flag),
@@ -675,7 +667,11 @@ pub async fn fetch_for_caller(
 ) -> Option<SchemaIndex> {
     let reference = discovery_doc.service.openapi.as_deref()?;
     let url = join_against_discovery_url(host_base_url, reference)?;
-    if !same_origin(&url, host_base_url) {
+    let under_base = match (reqwest::Url::parse(&url), reqwest::Url::parse(host_base_url)) {
+        (Ok(u), Ok(b)) => restact::host::is_under_base(&u, &b),
+        _ => false,
+    };
+    if !under_base {
         return None;
     }
     match fetch_and_parse_as(&url, Some(bearer), timeout).await {
@@ -780,42 +776,6 @@ mod tests {
 
     const YAML_FIXTURE: &str = include_str!("../../tests/fixtures/m5.openapi.yaml");
     const JSON_FIXTURE: &str = include_str!("../../tests/fixtures/m5.openapi.json");
-
-    #[test]
-    fn same_origin_compares_scheme_host_and_effective_port() {
-        let base = "https://host.example";
-        let cases: &[(&str, &str, bool)] = &[
-            ("https://host.example/openapi.json", base, true),
-            // The default port, spelled or not.
-            ("https://host.example:443/openapi.json", base, true),
-            ("https://host.example/openapi.json", "https://host.example:443", true),
-            ("https://host.example:8443/openapi.json", base, false),
-            ("http://host.example:80/x", "http://host.example", true),
-            // Host case does not matter.
-            ("https://HOST.Example/openapi.json", base, true),
-            // Userinfo is not part of the origin, and is never a different host.
-            ("https://user:pw@host.example/openapi.json", base, true),
-            ("https://host.example@evil.example/openapi.json", base, false),
-            // A trailing dot is a different host name.
-            ("https://host.example./openapi.json", base, false),
-            // The scheme is part of the origin.
-            ("http://host.example/openapi.json", base, false),
-            ("http://host.example:443/openapi.json", "https://host.example", false),
-            // An IPv6 literal.
-            ("http://[::1]:8080/openapi.json", "http://[::1]:8080", true),
-            ("http://[::1]:9090/openapi.json", "http://[::1]:8080", false),
-            ("http://[::1]:8080/openapi.json", "http://127.0.0.1:8080", false),
-            // A scheme-relative reference is not an absolute URL: never the same origin.
-            ("//other/x", base, false),
-            ("//host.example/x", base, false),
-            // An unparseable base or URL.
-            ("https://host.example/x", "not a url", false),
-            ("not a url", base, false),
-        ];
-        for (url, base, want) in cases {
-            assert_eq!(same_origin(url, base), *want, "same_origin({url:?}, {base:?})");
-        }
-    }
 
     fn parsed_fixture() -> Value {
         parse_document(YAML_FIXTURE).unwrap()
