@@ -192,10 +192,11 @@ The updater itself is covered by a network-free fixture test
 
 ## Nightly prereleases
 
-The private repository also builds a nightly prerelease of the conformance runner and its fixtures. It runs
+While the repository is private it also builds a nightly prerelease of the conformance runner and its fixtures. It runs
 weekly (Monday, 06:23 UTC) and on demand (run the release workflow with channel `nightly`), always from `main`.
-A scheduled run that finds `main` unchanged since the newest published nightly builds nothing. Nothing in the public
-repository does any of this, and a nightly is not a release: it has no attestations and no images.
+A scheduled run that finds `main` unchanged since the newest published nightly builds nothing. Once the repository is public
+none of this runs.
+A nightly is not a release: it has no attestations and no images.
 
 Each nightly gets a tag, `nightly-YYYYMMDD`, and a second build on the same day gets `nightly-YYYYMMDD.2`, then `.3`.
 The version in the file names is the workspace version plus the same suffix, for example
