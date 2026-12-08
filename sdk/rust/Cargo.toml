@@ -27,7 +27,7 @@ serde_json = { version = "1", optional = true }
 ryu = { version = "1", optional = true }
 
 [build-dependencies]
-wit-bindgen-rust = "0.63"
+wit-bindgen-rust = "0.64"
 
 [features]
 default = []
