@@ -4,7 +4,7 @@ restactd runs untrusted code in a sandbox, so security reports are welcome and t
 
 ## Report a vulnerability
 
-Report privately through GitHub. Open the repository's **Security** tab and choose **Report a vulnerability**, or go straight to <https://github.com/stackumi/restactd/security/advisories/new>.
+Report privately through GitHub. Open the repository's **Security** tab and choose **Report a vulnerability**, or go straight to <https://github.com/restact/restactd/security/advisories/new>.
 
 If you cannot use GitHub private reporting, email <security@restact.org> instead. GitHub is preferred because the report, the discussion and the fix stay in one private advisory.
 
@@ -37,7 +37,7 @@ In scope:
 - The restactd host (`host/`): the HTTP surface, authentication and authorization, the sandbox and capability confinement, resource metering, the stores and process isolation.
 - The trusted runner components for the JavaScript and Python tiers (`examples/js-runner/`, `examples/py-runner/`).
 - The `restact` client and its `restact mcp` bridge (`cli/`).
-- The confinement claims of the WIT contract (`wit/`) and the security claims in the REST:ACT specification ([stackumi/restact](https://github.com/stackumi/restact)).
+- The confinement claims of the WIT contract (`wit/`) and the security claims in the REST:ACT specification ([restact/restact](https://github.com/restact/restact)).
 - The Rust SDK (`sdk/`) and the agent plugins (`plugins/`).
 
 Out of scope:

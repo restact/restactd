@@ -591,7 +591,7 @@ impl ServerHandler for RestactMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "This server IS a REST:ACT host (https://github.com/stackumi/restactd) \
+                "This server IS a REST:ACT host (https://github.com/restact/restactd) \
                  speaking MCP directly over its own HTTP listener — there is no \
                  bridge process and no separate credential: the bearer token on THIS request \
                  authenticates exactly as it would against GET/POST /v1/... on the same host, \

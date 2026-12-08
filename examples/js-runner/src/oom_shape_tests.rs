@@ -1,5 +1,5 @@
 //! A refused allocation while the heap is full is a catchable out-of-memory error, never a fault in the collector
-//! and never a thrown nothing (stackumi/restactd#1878). Three engine paths are covered: the shape's own realloc
+//! and never a thrown nothing (restact/restactd#1878). Three engine paths are covered: the shape's own realloc
 //! (its error object can run the GC, which must find the half-grown shape on the GC list), the atom table's
 //! growth, and the atom read from built-in bytecode when a lazy builtin such as `Iterator.zip` loads.
 //!

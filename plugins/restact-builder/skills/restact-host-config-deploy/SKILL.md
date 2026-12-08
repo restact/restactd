@@ -1,6 +1,6 @@
 ---
 name: restact-host-config-deploy
-description: Configure and deploy a REST:ACT host. Use when setting RESTACT_ environment variables, choosing a security posture, deploying restact via Docker, running the PostgreSQL active-active cluster, or working through the production checklist. Covers the config decision tree (local demo → durable+auth → hardened exposed → behind a reverse proxy → OIDC/JWKS → Postgres cluster), the critical anonymous-open default warning (no RESTACT_JWT_SECRET means anyone can upload/replace/delete any verb), storage and isolation and quota knobs, CORS, the ghcr.io/stackumi/restactd image, docker-compose.postgres.yml, and /readyz vs /healthz probes.
+description: Configure and deploy a REST:ACT host. Use when setting RESTACT_ environment variables, choosing a security posture, deploying restact via Docker, running the PostgreSQL active-active cluster, or working through the production checklist. Covers the config decision tree (local demo → durable+auth → hardened exposed → behind a reverse proxy → OIDC/JWKS → Postgres cluster), the critical anonymous-open default warning (no RESTACT_JWT_SECRET means anyone can upload/replace/delete any verb), storage and isolation and quota knobs, CORS, the ghcr.io/restact/restactd image, docker-compose.postgres.yml, and /readyz vs /healthz probes.
 ---
 
 # Configuring and deploying a REST:ACT host

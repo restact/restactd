@@ -6,7 +6,7 @@ A host lists the optional features it supports as strings in `service.features` 
 curl -s localhost:8080/.well-known/restact | jq '.service.features'
 ```
 
-A host with no configuration advertises 52 tokens, and 53 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
+A host with no configuration advertises 52 tokens, and 53 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/restact/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
 
 Related discovery fields that are not feature tokens: `consistency`, `objectBinding`, `accessorDispatch`, `lifecycleHooks`, `acceptedSourceLanguages` and `openapi`.
 

@@ -352,7 +352,7 @@ def makefile_recipe(target):
 
 
 def published_if(d):
-    return ("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' "
+    return ("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'restact/restactd' "
             f"&& {CONFIRMED_PUBLIC} && !cancelled() && !failure()")
 
 
@@ -890,7 +890,7 @@ REAL_MUTANTS = [
     ('publish: a missing field counts as public (private == false coerces null to false)', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, 'github.event.repository.private == false')), 'R22-PUBLISH-IF'),
     ('publish: always() for !cancelled() && !failure()', lambda d: _pub_if(d, lambda c: c.replace('!cancelled() && !failure()', 'always()')), 'R22-PUBLISH-IF'),
     ('publish: the tag-ref condition dropped', lambda d: _pub_if(d, lambda c: c.replace("startsWith(github.ref, 'refs/tags/v') && ", '')), 'R22-PUBLISH-IF'),
-    ('publish: the repository pin dropped', lambda d: _pub_if(d, lambda c: c.replace("github.repository == 'stackumi/restactd' && ", '')), 'R22-PUBLISH-IF'),
+    ('publish: the repository pin dropped', lambda d: _pub_if(d, lambda c: c.replace("github.repository == 'restact/restactd' && ", '')), 'R22-PUBLISH-IF'),
     ('publish: the visibility guard dropped', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC + ' && ', '')), 'R22-PUBLISH-IF'),
     ('publish: decided on the repository id', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, "github.repository_id != '42'")), 'R22-PUBLISH-IF'),
     ('build-hosted: if inverted', lambda d: _sub_if(d['jobs']['build-hosted'], "github.event.repository.private != true", "github.event.repository.private == true"), 'R23-HOSTED-IF'),

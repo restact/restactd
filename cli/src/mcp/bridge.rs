@@ -1686,7 +1686,7 @@ impl ServerHandler for BridgeServer {
         };
         let mut instructions = format!(
             "This server bridges a REST:ACT host (see \
-             https://github.com/stackumi/restactd): each MCP tool is a REST:ACT \
+             https://github.com/restact/restactd): each MCP tool is a REST:ACT \
              verb discovered from the host's /.well-known/restact manifest, invoked \
              with the caller's own authority (restact-mcp holds no credentials of its \
              own — it forwards the bearer token it was given, end to end). Workflow: \
@@ -9314,7 +9314,7 @@ mod m10_provenance_tests {
     }
 }
 
-/// stackumi/restactd#460: an HTTP ANSWER from discovery inside a tool call (any status the
+/// restact/restactd#460: an HTTP ANSWER from discovery inside a tool call (any status the
 /// host sent) is a TOOL error, never a JSON-RPC -32603; a failure with no HTTP answer (a
 /// refused connection) keeps the protocol error. Written BEFORE the fix (TDD).
 #[cfg(test)]

@@ -231,7 +231,7 @@ feature list rather than assuming either capability exists.
 
 - `object-listing` absent → `resources/list` degrades to an empty list, not an error. A host that
   only implements the small core (function-as-a-service, no object data plane at all — the draft
-  explicitly allows a server to omit it, see [the draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
+  explicitly allows a server to omit it, see [the draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)
   around the object-collection-listing section) is still a valid bridge target; it just exposes no
   resources.
 - `data-plane` absent → `resources/read` fails with a clear error naming the missing feature,
@@ -2010,5 +2010,5 @@ from the discovery fetched for that call with the call's own bearer.
   target path and the paths under it (a data request names no verb); without it they are refused only when a listed foreign
   accessor resolves, and under `refuse` a listed foreign accessor is refused even then. Registrations of a foreign target are refused.
 - The write-scope echo is checked: a missing echo adds a warning, a 403 under a scope adds a note.
-- The marker names are the draft's (stackumi/restact#241) and are two constants. The shadow race and an inherited
+- The marker names are the draft's (restact/restact#241) and are two constants. The shadow race and an inherited
   verb's false positive wait for the host's pin (#390); an inherited accessor with no token is not refused.

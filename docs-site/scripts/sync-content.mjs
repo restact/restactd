@@ -436,7 +436,7 @@ function main(argv) {
       c4Dir: path.resolve(opt['c4-dir'] ?? path.join(root, 'docs-site/build/c4')),
       c4Missing: mode,
       allowMissing: !!opt.allowMissing,
-      repoUrl: opt['repo-url'] ?? 'https://github.com/stackumi/restactd',
+      repoUrl: opt['repo-url'] ?? 'https://github.com/restact/restactd',
       base: (opt.base ?? process.env.DOCS_BASE ?? '').replace(/\/+$/, ''),
     });
     if (r.errors.length) {

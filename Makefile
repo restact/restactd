@@ -12,7 +12,7 @@
 
 # PORT is the docker publish address; PORT=0.0.0.0:8080 exposes the container on every interface.
 # ---- Overridable variables (e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`) -----
-IMAGE      ?= ghcr.io/stackumi/restactd
+IMAGE      ?= ghcr.io/restact/restactd
 TAG        ?= dev
 PORT       ?= 127.0.0.1:8080
 DATA_VOL   ?= restact-data
@@ -858,7 +858,7 @@ C4_EXPORT ?= run
 C4_LOCAL_PORT ?= 9190
 DOCS_SITE_PORT ?= 9191
 # The deployed shape; the Pages workflow overrides both from actions/configure-pages.
-DOCS_SITE ?= https://stackumi.github.io
+DOCS_SITE ?= https://restact.github.io
 DOCS_BASE ?= /restactd
 export DOCS_SITE DOCS_BASE
 

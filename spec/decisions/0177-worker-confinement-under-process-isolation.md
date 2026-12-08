@@ -103,7 +103,7 @@ seccompiler's architecture-validation prologue. That is stricter than the `EACCE
 and the runners never make such a call. On any other architecture, or where the filter cannot install, `required` refuses to
 start, `best-effort` warns and runs with Landlock only, and `off` skips it. Landlock still limits a PostgreSQL worker's TCP to the database port on ABI 4 and newer.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* no rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so a worker can still run code through `memfd_create` and `execveat`, but it keeps the same domain, seccomp filter and `no_new_privs` and gains no reach. The denial of exec, fork and ptrace stays possible and is tracked in [#1720](https://github.com/stackumi/restactd/issues/1720).
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* no rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so a worker can still run code through `memfd_create` and `execveat`, but it keeps the same domain, seccomp filter and `no_new_privs` and gains no reach. The denial of exec, fork and ptrace stays possible and is tracked in [#1720](https://github.com/restact/restactd/issues/1720).
 
 **D7. The worker's sequence.** A worker runs these steps while it is single-threaded, in this order:
 

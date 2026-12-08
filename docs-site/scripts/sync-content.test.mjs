@@ -12,7 +12,7 @@ const SYNC = path.join(HERE, 'sync-content.mjs');
 const FIX = path.join(HERE, 'fixtures/sync');
 const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, dropSystemBoundary, orderViews, viewLabel, rewriteImages, stripRefs } = await import(pathToFileURL(SYNC).href);
 
-const REPO = 'https://github.com/stackumi/restactd';
+const REPO = 'https://github.com/restact/restactd';
 const PAGES = [
   { src: 'docs/http-api.md', slug: 'reference/http-api' },
   { src: 'docs/start/quickstart.md', slug: 'start/quickstart' },
