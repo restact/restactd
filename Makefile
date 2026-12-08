@@ -646,6 +646,10 @@ remove-test: build ## Removing an object property: a null PUT member and the ver
 path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on the data plane, bound verb routes and the verb tier; exactly 1024 lives a full life, both backends
 	./scripts/path-cap-test.sh
 
+.PHONY: seed-test
+seed-test: build ## Startup seeding (RESTACT_SEED_DIRS): records, restart, tenant protection, plan errors, optional skips, reset, the repository bundles, both backends (ADR-0193)
+	./scripts/seed-test.sh
+
 .PHONY: attested-codes-test
 attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
 	./scripts/attested-codes-test.sh
