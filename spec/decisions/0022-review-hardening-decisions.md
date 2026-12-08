@@ -103,6 +103,10 @@ together rather than as one ADR each.
     time: a frame that ran a call-free stretch before trapping is charged R fuel for each nanosecond it ran,
     even if a body dense in operators the compiler removes counted more.
 
+    Under process isolation the worker also sends each forfeit to the parent as it happens (ADR-0180, amendment
+    2026-12-08), so a worker the parent kills before its reply is charged its root fuel limit plus the forfeits
+    it reported; a normal reply carries the sum in its own measure and is not charged twice.
+
     The shared invocation pool still takes the stale refund, so a caller receives a child's trap as an
     error and keeps the rest of the shared budget. The cost is that the shared budget no longer bounds a
     tree after a trapped child: the root wall, the fan-out (16) and the depth (8) do, and one call's quota

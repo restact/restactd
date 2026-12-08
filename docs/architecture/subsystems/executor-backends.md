@@ -47,7 +47,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   re-opens the parent's durable store, runs the whole composition tree, and ends with ONE reply frame on
   stdout. The host gives the executor the feature set the server advertises (it refuses a verb that
   requires another token until it has one), and the parent sends that set to the worker in
-  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries and its reply), and every diagnostic is `eprintln!`. An
+  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits and its reply), and every diagnostic is `eprintln!`. An
   HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
   paragraph of [http-verbs](http-verbs.md).
   A worker marks itself non-dumpable (ADR-0178) first, before it reads stdin or any secret, and

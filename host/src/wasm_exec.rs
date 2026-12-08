@@ -1507,7 +1507,7 @@ pub(crate) fn fire_hook(
     // registrant, so the frame's own run time leaves it out.
     let (result, consumed) = {
         let _other = OtherTree::enter();
-        run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None)
+        run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None, false)
     };
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
@@ -7218,6 +7218,7 @@ impl WasmtimeExecutor {
             crate::write_scope::invoke_write_scope(),
             resolved,
             entry,
+            true,
         );
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit_account(&tenant, consumed);
@@ -7318,6 +7319,7 @@ impl WasmtimeExecutor {
             crate::write_scope::invoke_write_scope(),
             resolved,
             entry,
+            true,
         );
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
@@ -7344,6 +7346,9 @@ fn run_tree(
     // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
     resolved: (Arc<DeployedVerb>, String, String),
     entry: Option<&crate::http_verb::frame::HttpEntry>,
+    // Whether a trapped frame's forfeit is also sent to the isolation parent: only the request's own tree, since a
+    // hook tree is billed to its registrant and its forfeit is not the caller's.
+    report_forfeits: bool,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
     // Every load of this tree, composed callees and the hooks its writes fire included, is the root caller's.
@@ -7360,7 +7365,7 @@ fn run_tree(
     let _deadline_scope = DeadlineScope::enter(&tree_deadline);
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
-    let call_stack = Arc::new(CallStack::new().billed_to(entry.and_then(|e| e.account().cloned())));
+    let call_stack = Arc::new(CallStack::new().billed_to(entry.and_then(|e| e.account().cloned())).reporting_forfeits(report_forfeits));
     // Every blob this tree wrote through and did not commit is reclaimed when the tree ends, however it ends.
     let _pins = PinRelease { store: ctx.store.clone(), stack: call_stack.clone() };
     // The request root has no calling frame — `None` caller kind, full capability
@@ -7409,6 +7414,9 @@ pub(crate) struct CallStack {
     account: Option<CostAccount>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
     forfeited: std::sync::atomic::AtomicU64,
+    /// Whether each forfeit is also sent to the isolation parent, which charges them if it kills the worker
+    /// before the reply that carries the sum. Outside a worker the send is a no-op.
+    report_forfeits: bool,
 }
 
 /// Per tree, never touching the store. `through` is every byte the tree pinned that is not the committed
@@ -7447,12 +7455,21 @@ impl CallStack {
             inflight: Mutex::new(InflightBytes::default()),
             account: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
+            report_forfeits: false,
         }
     }
 
     /// A trapped frame's stale leftover, which the quota is charged on top of what the pool measured.
     fn forfeit(&self, fuel: u64) {
         let _ = self.forfeited.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_add(fuel)));
+        if self.report_forfeits {
+            crate::frames::report_forfeit(fuel);
+        }
+    }
+
+    fn reporting_forfeits(mut self, on: bool) -> Self {
+        self.report_forfeits = on;
+        self
     }
 
     fn billed_to(mut self, account: Option<CostAccount>) -> Self {

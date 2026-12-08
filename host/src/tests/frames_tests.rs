@@ -143,7 +143,7 @@ fn type_bytes_are_the_agreed_wire_values() {
         [0, 1, 2, 3, 4],
         "request 0, query 1, answer 2, reply 3, commit 4"
     );
-    assert_eq!(FrameType::from_byte(5), None);
+    assert_eq!(FrameType::from_byte(6), None);
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn the_cap_is_chosen_per_frame_type() {
 
 #[test]
 fn unknown_type_byte_is_an_error() {
-    for b in [5u8, 6, 0x7f, 0xff] {
+    for b in [6u8, 7, 0x7f, 0xff] {
         let mut wire = header(1, b);
         wire.truncate(5);
         let err = read_frame(&mut Cursor::new(wire), cap(1024)).unwrap_err();
@@ -1509,4 +1509,24 @@ fn an_oversized_forfeit_frame_is_refused_from_its_header_alone() {
         res
     });
     assert!(matches!(out, Err(ExchangeError::Frame(FrameError::TooLarge { ty, .. })) if ty.byte() == 5), "{out:?}");
+}
+
+#[test]
+fn the_worker_writes_a_forfeit_as_one_eight_byte_frame_and_a_closed_pipe_changes_nothing() {
+    let wire = Wire::default();
+    let ch = AskChannel::new(Cursor::new(Vec::new()), wire.clone(), 0);
+    ch.forfeit(0x0102_0304_0506_0708);
+    let bytes = wire.0.lock().unwrap().clone();
+    assert_eq!(bytes, forfeit_bytes(&0x0102_0304_0506_0708u64.to_be_bytes()));
+
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    AskChannel::new(Cursor::new(Vec::new()), Closed, 0).forfeit(1);
 }

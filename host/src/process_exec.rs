@@ -1436,8 +1436,10 @@ impl ProcessExecutor {
                     log_commit_overrun(&kill_at);
                 }
                 return match e {
-                    ExchangeError::Deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
-                    _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
+                    // A killed worker reports no usage; the forfeits it sent before the kill ride in the fuel slot
+                    // and `charged_fuel` adds them to the limit.
+                    ExchangeError::Deadline => (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None),
+                    _ if cut_at_deadline => (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None),
                     // A reply frame over the limit is refused from its header, so the hook usage in it is never
                     // read: the registrants of hooks it ran are not charged for them. The root verb is charged
                     // its whole fuel limit (see `charged_fuel`).
@@ -1472,7 +1474,7 @@ impl ProcessExecutor {
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
             crate::request::mark_unknown_outcome();
-            return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
+            return (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
             Ok(r) => r,
@@ -1739,10 +1741,11 @@ impl ProcessExecutor {
 }
 
 /// What a worker run is charged: what it measured, or the root verb's whole fuel limit when the parent
-/// had to kill it or refused its reply, since neither reports usage.
+/// had to kill it or refused its reply, since neither reports usage. A kill adds the forfeits its trapped frames
+/// reported (`measured` then holds only that sum); a normal reply's measure already includes them.
 fn charged_fuel(result: &Result<Vec<u8>, InvokeError>, measured: u64, limit: Option<u64>) -> u64 {
     match (result, limit) {
-        (Err(InvokeError::Timeout), Some(l)) => l,
+        (Err(InvokeError::Timeout), Some(l)) => l.saturating_add(measured),
         (Err(InvokeError::Remote { over_limit: true, .. }), Some(l)) => l,
         _ => measured,
     }
@@ -5888,6 +5891,10 @@ mod tests {
         assert!(matches!(&over, Err(InvokeError::Remote { code, .. }) if code == "internal"));
         assert_eq!(charged_fuel(&over, 0, Some(777)), 777);
         assert_eq!(charged_fuel(&Err(InvokeError::Timeout), 0, Some(777)), 777);
+        assert_eq!(charged_fuel(&Err(InvokeError::Timeout), 5, Some(777)), 782, "a kill adds the forfeits it reported");
+        assert_eq!(charged_fuel(&Err(InvokeError::Timeout), u64::MAX, Some(777)), u64::MAX, "and the sum saturates");
+        assert_eq!(charged_fuel(&Err(InvokeError::Timeout), 5, None), 5, "no deployed verb, no limit: only what was reported");
+        assert_eq!(charged_fuel(&over, 5, Some(777)), 777, "an over-limit reply is charged the limit alone");
         assert_eq!(charged_fuel(&Err(host_err("worker wait: x".into())), 5, Some(777)), 5, "other failures keep what was measured");
         assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
     }
