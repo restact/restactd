@@ -31,6 +31,17 @@ ignore = [
     # removes it. DROP THIS ENTRY once neither `rmcp` nor `monty` depends on
     # `chrono`; re-check at every `rmcp` and `monty` bump.
     "RUSTSEC-2026-0543",
+    # serde_json RawValue nesting overflow and RawValue-from-Map validation
+    # skip. Patched in 1.0.157, which every lockfile uses except the
+    # wasm-runner crates (runner, calibration harness, its fixtures), held at
+    # 1.0.154 because a lockfile change there voids the recorded calibration
+    # (`make check-calibration-inputs`). Not reachable there: the runner uses
+    # serde_json only in proc-macros at build time and in tests over committed
+    # files, and the harness parses only its own fixtures. DROP BOTH ENTRIES at
+    # the next calibration re-run, with the wasm-runner lockfiles moved to
+    # 1.0.157 or later.
+    "RUSTSEC-2026-0649",
+    "RUSTSEC-2026-0650",
 ]
 
 [licenses]
