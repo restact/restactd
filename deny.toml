@@ -32,15 +32,14 @@ ignore = [
     # `chrono`; re-check at every `rmcp` and `monty` bump.
     "RUSTSEC-2026-0543",
     # serde_json advisories, all patched by 1.0.157, which every lockfile uses
-    # except the wasm-runner crates (runner, calibration harness, its
-    # fixtures), held at 1.0.154 because a lockfile change there voids the
-    # recorded calibration (`make check-calibration-inputs`). Not reachable
-    # there: the runner uses serde_json only in proc-macros at build time and
-    # in tests over committed files, and the harness parses only its own
-    # fixtures. 0649 and 0650 need the `raw_value` feature, which neither
-    # crate enables; 0659 needs a map with `bool` keys, which none of that code
-    # deserializes. DROP ALL THREE at the next calibration re-run
-    # (restactd#1983).
+    # except the wasm-runner crate's own, held at 1.0.154: moving it changes
+    # both pair sha256s, so it waits for a full calibration re-run
+    # (examples/wasm-runner/calibration/README.md). Not reachable there:
+    # serde_json is in the runner's graph only under proc-macros (wit-bindgen,
+    # wasmtime's component macro), and neither enables the `raw_value`
+    # feature 0649 and 0650 need; 0659 needs a map with `bool` keys, which
+    # those macros never deserialize. DROP ALL THREE at the next calibration
+    # re-run (restactd#1983).
     "RUSTSEC-2026-0649",
     "RUSTSEC-2026-0650",
     "RUSTSEC-2026-0659",
