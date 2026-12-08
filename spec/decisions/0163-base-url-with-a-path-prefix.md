@@ -99,7 +99,7 @@ reference in a cached response.
   `authorization` header. The conformance runner's `send_ref`, the CLI's operation follow, the bridge's
   per-caller `service.openapi` fetch and the `watch-operation.sh` skill script all apply this rule; the shell
   script sends a reference with a dot segment or a backslash without the token, rather than resolving it. With an
-  empty prefix it is the same-origin rule.
+  empty prefix it is the same-origin rule, still without the encoded separators.
 
 ## Alternatives considered
 
