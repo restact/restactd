@@ -19,31 +19,35 @@ JS_HasHeapRefused, defined in quickjs.c and declared in no header, as it reads J
 the runtime: the embedder's next call on it starts with JS_ResetStopping, which the restactd runner (one call per
 runtime) never calls and its tests do.
 
-Once heap_refused is set, no script runs. Each site below stops the call with the uncatchable "interrupted" error, or
+Once heap_refused is set, the engine ends the call. Each site below stops it with the uncatchable "interrupted" error, or
 skips the handler:
 - __js_poll_interrupts (every call, every backward branch, every charge) calls the embedder's handler as before and
   then ends the call whether or not the handler asked to, so the stop does not depend on an embedder installing one.
   js_regexp_charge and lre_check_timeout do the same for a running match.
 - JS_CallInternal and JS_CallConstructorInternal drop what a native call returned and throw instead
   (js_stopped_result): a builtin that took the exception of a script callback has nothing to hand back. Every native
-  call of every caller returns through these two places, so no opcode needs its own check.
+  call of every caller returns through these two places, so no call opcode needs its own check.
 - The exception label of JS_CallInternal enters no catch or finally handler, and closes no further enumerator, once
   the flag is set, whatever the error is, so an error that a native swallowed and then re-raised, or one a script's
   own catch would take, reaches no clause. The flag is read at each step of the unwind, because closing an enumerator
   on the way calls the script's return method, which is where the refusal can happen.
+- OP_gosub, which enters a finally clause on a normal completion, throws the interrupt error instead, so no finally body
+  runs after a refusal an opcode ignored.
 - build_backtrace treats every error as uncatchable, so building one runs no Error.prepareStackTrace and no
   Error.stackTraceLimit coercion.
 
-Where an opcode itself ignores a refused allocation, the straight-line bytecode up to the next poll can still run, but it
-can make no call, run no loop and enter no handler, because every one of those polls or checks the flag, and the answer
-is 507 whatever the script returns. The opcode-level sites are js_function_set_properties (the length and name of a new
-function), js_closure (its prototype), js_op_define_class (the length of a class constructor), build_for_in_iterator
-(the keys of a for-in enumerator) and js_dynamic_import (the job enqueue of import()). The other sites that ignore a
-refusal run inside a native call, which returns through js_stopped_result: the job enqueues of fulfill_or_reject_promise,
-js_promise_resolve_function_call and perform_promise_then, map_hash_resize in map_add_record, the shrink in
-string_buffer_end, add_property in convert_fast_array_to_array, and the property defines of an error object in
-JS_MakeError2, build_backtrace and js_error_constructor. The two hash tables an opcode grows, the atom table and the
-shape table, grow before the atom or shape exists, so a refused growth fails the opcode that asked for it.
+Where an opcode itself ignores a refused allocation, the straight-line bytecode up to the next of those points can still
+run, but it can make no call, run no loop and enter no handler, and the answer is 507. The opcode-level sites are
+js_function_set_properties (the length and name of a new function), js_closure (its prototype), js_op_define_class (the
+length of a class constructor), build_for_in_iterator (the keys of a for-in enumerator), js_dynamic_import (the job
+enqueue of import()) and reset_weak_ref, which drops the FinalizationRegistry cleanup job when js_enqueue_job fails,
+on purpose, since freeing a registered target (tg[i] = null) must not throw. A refused growth of the atom hash or the
+shape hash fails the opcode that asked, before the atom or shape exists, and so does a refused compaction in
+delete_property, which the delete operator and the truncation of a non-fast array in set_array_length reach. Every
+site inside a native call ends at the native's return: js_stopped_result drops any native's result at JS_CallInternal
+and JS_CallConstructorInternal once heap_refused is set. Examples are the job enqueues of fulfill_or_reject_promise and
+perform_promise_then, map_hash_resize in map_add_record, js_function_bind, js_create_desc, the Number, Boolean, String
+and Date constructors, JS_JSONStringify and js_proxy_revocable.
 
 A stack overflow alone keeps the behaviour of 0033: its error is uncatchable and its poll reaches the handler, and
 no other site reads the overflow, so an embedder that reads the error after an overflow sees the RangeError.
@@ -51,17 +55,18 @@ no other site reads the overflow, so an embedder that reads the error after an o
 The flags only add stops: they never clear or replace another error. No deadline becomes catchable: the interrupt
 error is uncatchable as before, and every site above throws it or skips a handler.
 
-The cost is one load of heap_refused where a native call returns and where an exception unwinds; the poll reads it
+The cost is one load of heap_refused where a native call returns, where an exception unwinds and where a finally is
+entered; the poll reads it
 only when the counter has run out.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 135 +++++++++++++++++++++++++++++++++++++++++++-----------
- 1 file changed, 108 insertions(+), 27 deletions(-)
+ quickjs.c | 149 +++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 120 insertions(+), 29 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 71a6212..cc68be4 100644
+index 71a6212..9cf750c 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -385,6 +385,8 @@ struct JSRuntime {
@@ -276,7 +281,37 @@ index 71a6212..cc68be4 100644
  static inline __exception int js_poll_interrupts(JSContext *ctx)
  {
      if (unlikely(--ctx->interrupt_counter <= 0)) {
-@@ -19628,8 +19702,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -11528,7 +11602,9 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
+             /* compact the properties if too many deleted properties */
+             if (sh->deleted_prop_count >= 8 &&
+                 sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2)) {
+-                compact_properties(ctx, p);
++                /* a refused compaction fails the delete (ADR-0179 D9) */
++                if (compact_properties(ctx, p))
++                    return -1;
+             }
+             return true;
+         }
+@@ -11633,6 +11709,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
+                         return -1;
+                     ret = delete_property(ctx, p, atom);
+                     JS_FreeAtom(ctx, atom);
++                    if (unlikely(ret < 0))
++                        return -1;
+                     if (unlikely(!ret)) {
+                         /* unlikely case: property is not
+                            configurable */
+@@ -11662,7 +11740,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
+                         JS_AtomIsArrayIndex(ctx, &idx, pr->atom)) {
+                         if (idx >= cur_len) {
+                             /* remove the property */
+-                            delete_property(ctx, p, pr->atom);
++                            if (delete_property(ctx, p, pr->atom) < 0)
++                                return -1;
+                             /* WARNING: the shape may have been modified */
+                             sh = p->shape;
+                             pr = &get_shape_prop(sh)[i];
+@@ -19628,8 +19707,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(caller_ctx);
          }
@@ -289,7 +324,19 @@ index 71a6212..cc68be4 100644
      }
      b = p->u.func.function_bytecode;
  
-@@ -22459,8 +22535,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -20776,6 +20857,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+         CASE(OP_gosub):
+             {
+                 int32_t diff;
++                /* a finally entered on a normal completion has no exception to skip it (ADR-0179 D9) */
++                if (unlikely(rt->heap_refused)) {
++                    JS_ThrowInterrupted(ctx);
++                    goto exception;
++                }
+                 diff = get_u32(pc);
+                 /* XXX: should have a different tag to avoid security flaw */
+                 sp[0] = js_int32(pc + 4 - b->byte_code_buf);
+@@ -22459,8 +22545,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
          build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                          NULL, 0, 0, 0);
      }
@@ -302,7 +349,7 @@ index 71a6212..cc68be4 100644
              JSValue val = *--sp;
              JS_FreeValue(ctx, val);
              if (JS_VALUE_GET_TAG(val) == JS_TAG_CATCH_OFFSET) {
-@@ -22617,8 +22696,10 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
+@@ -22617,8 +22706,10 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(ctx);
          }
@@ -315,7 +362,7 @@ index 71a6212..cc68be4 100644
      }
  
      b = p->u.func.function_bytecode;
-@@ -52883,7 +52964,7 @@ int lre_check_timeout(void *opaque)
+@@ -52883,7 +52974,7 @@ int lre_check_timeout(void *opaque)
      JSContext *ctx = opaque;
      JSRuntime *rt = ctx->rt;
      return (rt->interrupt_handler &&
@@ -324,7 +371,7 @@ index 71a6212..cc68be4 100644
  }
  
  /* A regexp match's steps (a loop iteration or backtrack, 100 to 400 fuel) are 2 to the unit on the context counter, so
-@@ -52896,9 +52977,9 @@ static int js_regexp_charge(void *opaque, int steps)
+@@ -52896,9 +52987,9 @@ static int js_regexp_charge(void *opaque, int steps)
      ctx->interrupt_counter -= steps >> 1;
      if (ctx->interrupt_counter > 0)
          return 0;

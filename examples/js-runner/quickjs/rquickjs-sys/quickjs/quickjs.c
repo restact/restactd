@@ -11615,7 +11615,9 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
             /* compact the properties if too many deleted properties */
             if (sh->deleted_prop_count >= 8 &&
                 sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2)) {
-                compact_properties(ctx, p);
+                /* a refused compaction fails the delete (ADR-0179 D9) */
+                if (compact_properties(ctx, p))
+                    return -1;
             }
             return true;
         }
@@ -11720,6 +11722,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                         return -1;
                     ret = delete_property(ctx, p, atom);
                     JS_FreeAtom(ctx, atom);
+                    if (unlikely(ret < 0))
+                        return -1;
                     if (unlikely(!ret)) {
                         /* unlikely case: property is not
                            configurable */
@@ -11749,7 +11753,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                         JS_AtomIsArrayIndex(ctx, &idx, pr->atom)) {
                         if (idx >= cur_len) {
                             /* remove the property */
-                            delete_property(ctx, p, pr->atom);
+                            if (delete_property(ctx, p, pr->atom) < 0)
+                                return -1;
                             /* WARNING: the shape may have been modified */
                             sh = p->shape;
                             pr = &get_shape_prop(sh)[i];
@@ -20865,6 +20870,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_gosub):
             {
                 int32_t diff;
+                /* a finally entered on a normal completion has no exception to skip it (ADR-0179 D9) */
+                if (unlikely(rt->heap_refused)) {
+                    JS_ThrowInterrupted(ctx);
+                    goto exception;
+                }
                 diff = get_u32(pc);
                 /* XXX: should have a different tag to avoid security flaw */
                 sp[0] = js_int32(pc + 4 - b->byte_code_buf);

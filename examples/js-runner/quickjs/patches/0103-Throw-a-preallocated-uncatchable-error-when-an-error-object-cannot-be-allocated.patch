@@ -20,7 +20,7 @@ License: MIT
  1 file changed, 43 insertions(+), 14 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index cc68be4..c7ec9ee 100644
+index 9cf750c..b17531a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -610,6 +610,7 @@ struct JSContext {
@@ -128,7 +128,7 @@ index cc68be4..c7ec9ee 100644
          return;
      }
      JS_SetUncatchableError(ctx, obj);
-@@ -62745,6 +62758,22 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
+@@ -62755,6 +62768,22 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
          return -1;
      }
  
