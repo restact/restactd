@@ -199,7 +199,7 @@ where
         tracing::dispatcher::with_default(&dispatch, || {
             let _entered = span.enter();
             let _guard = guard; // held until the closure completes
-            f()
+            crate::wasm_exec::on_blocking_pool(f)
         })
     })
     .await

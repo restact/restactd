@@ -1691,12 +1691,13 @@ pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
 /// compile-time string literal, no interpolation, INFO level. Listed in
 /// [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
-/// `server/listen.rs`'s connection events: the throttled "connection cap reached" warning and the
-/// debug line for a connection that ended on an error. Both messages carry host-computed numbers
-/// and hyper's own error text only; no peer address, path or caller value.
+/// `server/listen.rs`'s connection events: the throttled warnings (connection cap reached, per-source
+/// share reached, send buffer not set) and the debug line for a connection that ended on an error.
+/// Each message carries variable names, host-computed numbers and an io or hyper error text only; no
+/// peer address, path or caller value.
 ///
-/// **body exported: path-free** (two production sites in `host/src/server/listen.rs`, each a
-/// literal with inline-captured numbers or a hyper error, no field and no argument). Listed in
+/// **body exported: path-free** (the production sites in `host/src/server/listen.rs` are each a
+/// literal with inline-captured numbers or an io/hyper error, no field and no argument). Listed in
 /// [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_CONNECTIONS: &str = "restact.connections";
 /// ADR-0100 B.6 cluster 6: `edge_auth.rs`'s per-request auth diagnostic — today,

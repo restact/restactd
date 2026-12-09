@@ -14,7 +14,7 @@ curl -is -X OPTIONS "$BASE/v1/docs:summarize/code"   # the Allow set for a prope
 |---|---|---|
 | Read | `GET …/code` (`Accept: text/javascript` etc. negotiates source vs wasm) | the stored source / component; `ETag` = its sha256 |
 | Replace | `PUT …/code` with `Content-Type` = the language (optional `If-Match`) | `204` + new `ETag`; wrong type → `415`, oversized → `413`, parse failure → `422`, stale `If-Match` → `412` |
-| Remove | `DELETE …/code` (optional `If-Match`†) | `204` — un-deploys; on a shadowed native verb this re-exposes the native default |
+| Remove | `DELETE …/code` (optional `If-Match`†) | `204` — un-deploys; on a shadowed native verb this re-exposes the native default. A native verb's own route takes no write (`403`), and a route that would override a native is `403` unless the host opted it in |
 
 Read-back before replace is the safe iteration loop: `GET` the current source,
 edit, `PUT` it back with `If-Match: <the ETag you read>` — and keep a local copy

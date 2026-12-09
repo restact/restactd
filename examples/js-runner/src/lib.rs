@@ -3273,6 +3273,107 @@ mod builtin_abort_tests {
         );
     }
 
+    /// What a sweep of caps over a JSON.stringify scenario found: the cuts the script took, those whose stack names stringify (a
+    /// poll of the call itself, not of the loop around it), and the caps after which memory stayed in use.
+    struct StringifySweep {
+        cuts: usize,
+        inside: usize,
+        leaks: Vec<(u32, usize)>,
+    }
+
+    /// The caps from the least that lets `setup` finish, `span` of them, one tick apart: the abort lands at a different point of
+    /// the call at each, and the memory in use after each is compared with what it was before.
+    fn sweep_stringify(setup: &str, script: &str, span: u32) -> StringifySweep {
+        let ready = |cap: u32| {
+            let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
+            let ctx = rquickjs::Context::full(&rt).unwrap();
+            let ok = ctx.with(|c| {
+                let ok = c.eval::<(), _>(setup).is_ok();
+                let _ = c.catch();
+                ok
+            });
+            (ok, rt, ctx)
+        };
+        let first = (1u32..).find(|cap| ready(*cap).0).unwrap();
+        let mut found = StringifySweep { cuts: 0, inside: 0, leaks: Vec::new() };
+        for cap in first..first + span {
+            let (ok, rt, ctx) = ready(cap);
+            assert!(ok, "the setup is cut off at {cap} ticks but not at {first}");
+            rt.run_gc();
+            let before = rt.memory_usage().malloc_size;
+            ctx.with(|c| {
+                if c.eval::<(), _>(script).is_err() {
+                    found.cuts += 1;
+                    let e = c.catch();
+                    let stack = rquickjs::Exception::from_value(e).map(|x| x.stack().unwrap_or_default()).unwrap_or_default();
+                    if stack.contains("stringify") {
+                        found.inside += 1;
+                    }
+                } else {
+                    let _ = c.catch();
+                }
+            });
+            rt.run_gc();
+            let after = rt.memory_usage().malloc_size;
+            if after >= before + (1 << 12) {
+                found.leaks.push((cap, (after - before) as usize));
+            }
+        }
+        found
+    }
+
+    /// JSON.stringify cut off at each tick leaves nothing behind. A pad loop of varying length shifts where the tick falls in the
+    /// call, so across the scenarios every poll of it is cut (a leak planted at each was found); each scenario is cut inside it.
+    #[test]
+    fn an_aborted_json_stringify_frees_what_it_holds() {
+        const SMALL: &str = "var vals = [undefined, 1, 'ab', null, true, [], {}, { a: 'x', b: [1, 'y'] }, { c: { d: 'z' } }, ['p', 'q']], ks = ['a', 'c'], n = vals.length; n;";
+        let small = |call: &str| format!("for (var j = 0; j < 60000; j++) {{ for (var q = 0; q < j % 7; q++) {{}} {call}; }}");
+        let pad = |n: u32| format!("for (var q = 0; q < {n}; q++) {{}}");
+        let mut scenarios: Vec<(String, String, String, u32)> = vec![
+            (SMALL.into(), small("JSON.stringify(vals[j % n])"), "calls of small values".into(), 40),
+            (SMALL.into(), small("JSON.stringify(vals[j % n], [])"), "calls with an empty replacer array".into(), 40),
+            (SMALL.into(), small("JSON.stringify(vals[j % n], ks)"), "calls with a replacer array".into(), 40),
+            ("var s = 'a'.repeat(1 << 21); s.charCodeAt(0);".into(), "JSON.stringify(s)".into(), "a long string".into(), 80),
+            ("var s = '\"'.repeat(1 << 20); s.charCodeAt(0);".into(), "JSON.stringify(s)".into(), "a long string of escapes".into(), 60),
+        ];
+        for n in [100, 300] {
+            scenarios.push((
+                format!("var r = Array.from({{ length: {n} }}, (_, i) => 'k' + i); r.length;"),
+                small("JSON.stringify(1, r)"),
+                format!("calls with a replacer array of {n}"),
+                40,
+            ));
+        }
+        for (k, len) in [4194304, 3600000, 4000000, 3800000].into_iter().enumerate() {
+            scenarios.push((
+                format!("var s = 'a'.repeat({len}), a = [s, s]; s.charCodeAt(0);"),
+                format!("{} JSON.stringify(a)", pad(k as u32 * 1500)),
+                format!("two strings of {len} characters"),
+                170,
+            ));
+        }
+        for k in 0..12u32 {
+            scenarios.push((
+                "var s = 'a'.repeat(1500000), a = [s, String.fromCharCode(256)]; s.charCodeAt(0);".into(),
+                format!("{} JSON.stringify(a)", pad(k * 700)),
+                format!("1500000 narrow characters, then a wide one, padded by {}", k * 700),
+                45,
+            ));
+        }
+        let mut failures = Vec::new();
+        for (setup, script, what, span) in &scenarios {
+            let found = sweep_stringify(setup, script, *span);
+            eprintln!("SWEEP {what}: {} cuts, {} inside JSON.stringify, leaks {:?}", found.cuts, found.inside, found.leaks);
+            if !found.leaks.is_empty() {
+                failures.push(format!("{what} left memory behind after {:?}", found.leaks));
+            }
+            if found.inside == 0 {
+                failures.push(format!("{what} was never cut inside JSON.stringify ({} cuts)", found.cuts));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent and must round correctly.
     /// The random cases compare with `Number`, which rounds them right; an exact halfway point and a lone digit far beyond the
     /// kept ones decide a rounding `Number` gets wrong, so those name the correctly rounded value.

@@ -15,21 +15,21 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 |---|---|---|---|
 | Static guards | `make ci-static` (toolchain pin, old-name, bin-name, sdk-wit, bindings, openapi-validate, js-test, classify self-test, workflow lint (actionlint + zizmor), check-c4 (the C4 model against the source tree), adr-check; compiles no crate) | `static` (arc-light; runs on every PR, docs-only included) | yes |
 | Unit + lint | `make clippy` + `cargo test -p <pkg> [filter]` | part of `lint-test` (workspace minus restactd) | yes |
-| restactd's whole suite | `make host-tests` (builds both runners + examples; JS/PY/DEMO/SDK required; ~10 min) | the `host-tests.sh` step of `suites` | yes |
-| Full gate | `make ci` (`ci-static`, `check-unsafe`, clippy + clippy-otel/-postgres/-openbao + clippy-guests, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + the `host-tests.sh` step of `suites` + `supply-chain` + `plugins-static` | yes |
-| One black-box suite | `make <suite>` (`smoke`, `conformance`, `auth-test`, `egress-test`, …) | one step of `suites` | see the port caveat below |
-| All black-box suites | `make suites` (`host-tests.sh`, then `scripts/ci/lanes.sh` over `scripts/ci/lanes.txt`: warmup builds + spike-smoke, then lanes A/B/C; serial by default, `RESTACT_LANES=3` runs the three lanes in parallel) | `suites` | see the port caveat below |
-| One lane entry, or the plan | `RESTACT_LANES_ONLY=<label> scripts/ci/lanes.sh` runs just that entry (labels are in `scripts/ci/lanes.txt`); `RESTACT_LANES_DRY_RUN=1 scripts/ci/lanes.sh` prints the plan and runs nothing | one entry of the `suites` lanes step | see the port caveat below |
+| restactd's whole suite | `make host-tests` (builds both runners + examples; JS/PY/DEMO/SDK required; ~10 min) | the `suites-host` job (`host-tests.sh`) | yes |
+| Full gate | `make ci` (`ci-static`, `check-unsafe`, clippy + clippy-otel/-postgres/-openbao + clippy-guests, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + the `suites-host` job + `supply-chain` + `plugins-static` | yes |
+| One black-box suite | `make <suite>` (`smoke`, `conformance`, `auth-test`, `egress-test`, …) | one step of `suites-lanes` | see the port caveat below |
+| All black-box suites | `make suites` (`host-tests.sh`, then `scripts/ci/lanes.sh` over `scripts/ci/lanes.txt`: warmup builds + spike-smoke, then lanes A/B/C; serial by default, `RESTACT_LANES=3` runs the three lanes in parallel) | `suites-host` + `suites-lanes` | see the port caveat below |
+| One lane entry, or the plan | `RESTACT_LANES_ONLY=<label> scripts/ci/lanes.sh` runs just that entry (labels are in `scripts/ci/lanes.txt`); `RESTACT_LANES_DRY_RUN=1 scripts/ci/lanes.sh` prints the plan and runs nothing | one entry of the `suites-lanes` lanes step | see the port caveat below |
 | otel leg | `make ci-otel` | `otel` (path-gated on a ready PR) | yes |
 | PostgreSQL leg | `make postgres-test` (needs docker; builds `--features postgres`) | `postgres` (path-gated on a ready PR) | yes |
 | wasm-runner leg | `make test-wasm-runner` (builds the pair and three example verbs; needs cargo-component) | `wasm-runner` (path-gated on a ready PR) | yes |
 
 Run the **smallest tier that covers the change** while iterating, then the tiers CI will run on the
 PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs (`classify`,
-`static`, `plugins-static`, `supply-chain`), so the local tiers carry the iteration. The heavy jobs
-(`lint-test`, `suites`, `postgres`, `otel`, `wasm-runner`) start at `gh pr ready` unless every
-changed path is on `classify-changes.sh`'s docs skip-list; on a ready PR `otel`, `postgres`, `wasm-runner`,
-and the suites job's `plugins-e2e` and `mcp` entries run only when the changed paths need them
+`static`, `plugins-static`, `supply-chain`, and the final `suites` check, which passes at once there), so the local tiers carry the iteration. The heavy jobs
+(`gate`, `lint-test`, `suites-host`, `suites-lanes`, `postgres`, `otel`, `wasm-runner`; the final `suites` check follows them) start at `gh pr ready` unless every
+changed path is on `classify-changes.sh`'s docs skip-list; a ready PR whose base is not `main` (a stacked PR) runs everything; on a ready PR into `main`, `otel`, `postgres`, `wasm-runner`,
+and the `suites-lanes` job's `plugins-e2e` and `mcp` entries run only when the changed paths need them
 (`scripts/ci/classify-jobs.sh`), and manual runs run everything. A push to main runs everything unless every path changed since the last successful main run is on the docs skip-list (a docs-only push is light; no successful run to diff against means heavy). A host change
 that alters observable behaviour needs its black-box suite on **both backends** (the suites run
 in-process and `RESTACT_ISOLATION=process` themselves) and, if storage is touched,
@@ -38,8 +38,9 @@ in-process and `RESTACT_ISOLATION=process` themselves) and, if storage is touche
 ## Merge check
 
 Merge only when every check is green on the PR's CURRENT head SHA, from a run made while the PR was
-ready: `lint-test` (job "clippy + unit tests") is `success`, or `classify` gave `heavy=false`
-(docs-only). Read the job itself (`gh run view <id> --json jobs`), not the run's conclusion: right
+ready: `lint-test` (job "clippy + unit tests") and `suites` (job "spike-smoke + conformance (JS + Python
+required)", the verdict over `gate`, `suites-host` and `suites-lanes`) are `success`, or `classify` gave
+`heavy=false` (docs-only). Read the job itself (`gh run view <id> --json jobs`), not the run's conclusion: right
 after `gh pr ready` the draft run on the same SHA still shows success with `lint-test` skipped, and
 `gh pr checks` can exit 0 on it before the new run registers. Never re-run an old run to pick up a
 CI change: a re-run reuses that commit's `ci.yml`, so push or merge main instead.
@@ -59,7 +60,7 @@ default port fails its preflight (exit 2, naming the process that holds the port
    second host, spike-smoke's delegation host) or fixed ports (m4's HTTP bridge on 18080), so
    check those are free too.
    `scripts/ci/lanes.sh` sets ports itself: warmup on 9171 and lanes A/B/C on 9181/9191/9201 (each plus the +1 neighbour), overridable with `RESTACT_LANES_PORTS="warmup=… A=… B=… C=…"` (every lane needs a numeric port, or it exits 2). Don't run it while a suite or `run-host` holds one of those ports.
-2. Mark the draft ready (`gh pr ready`) and let CI run `suites` on the GitHub-hosted runner — that is the
+2. Mark the draft ready (`gh pr ready`) and let CI run `suites-host` and `suites-lanes` on the GitHub-hosted runner — that is the
    authoritative run.
 3. Only with a maintainer's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
    targets, so leaving it up is the default).

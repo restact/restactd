@@ -47,6 +47,10 @@ its matches, `find` and its three siblings releasing an element twice when an in
 0093, so a rebase onto it keeps them; 0093 does not apply there as written and is ported by hand at that rebase. A
 quickjs-ng master that holds 0094 and 0096 to 0098 makes a rebase drop them.
 
+Patch 0099 charges what `JSON.stringify` spends: the call itself (7,200 fuel), and the quoting of every string and key it writes,
+which it now writes straight into the output buffer in chunks of 256 characters; the buffer's growth for a long output is a realloc
+whose copy is charged after it, and a growth that widens it converts it in place in charged pieces. Patch 0100 is quickjs-ng's fix (#1929) for appending in place to a string that is still an atom.
+
 ## The check
 
 `make check-quickjs-vendor` (in CI's static job) runs `scripts/quickjs-vendor.sh --check`: it fetches the pristine

@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Transient registry and index fetch failures retry before a job fails.
+  CARGO_NET_RETRY: 10
+
 jobs:
   watch:
     name: vendored quickjs-ng vs upstream advisories

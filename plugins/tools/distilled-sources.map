@@ -1,0 +1,12 @@
+# Canonical docs behind the hand-distilled plugin cheat-sheets.
+# One line per source: <source path> -> <cheat-sheet path> [<cheat-sheet path>...]
+# plugins/tools/check-sources-reviewed.sh requires a change to a source to come with a change to one of
+# its sheets, or a Plugins-Reviewed: trailer on a commit. Adding a source here is a reviewed edit.
+
+docs/http-api.md -> plugins/restact-client/skills/restact-http-basics/references/http-cheatsheet.md plugins/restact-client/skills/restact-http-basics/references/discovery.md plugins/restact-client/skills/restact-http-basics/references/error-codes.md plugins/restact-client/skills/restact-data-plane/references/objects.md plugins/restact-client/skills/restact-data-plane/references/listing-and-sse.md plugins/restact-client/skills/restact-schedules-events/references/async-operations.md plugins/restact-client/skills/restact-schedules-events/references/schedules-subscriptions.md plugins/restact-client/skills/restact-publish-verbs/references/management-plane.md plugins/restact-client/skills/restact-publish-verbs/references/publish-options.md plugins/restact-client/skills/restact-publish-verbs/references/verifiers.md
+docs/authoring-verbs.md -> plugins/restact-client/skills/restact-publish-verbs/references/script-verb-contract.md plugins/restact-client/skills/restact-publish-verbs/references/publish-options.md plugins/restact-builder/skills/restact-rust-verb-sdk/references/sdk-cheatsheet.md
+docs/configuration.md -> plugins/restact-client/skills/restact-auth-tokens/references/auth-modes.md plugins/restact-client/skills/restact-auth-tokens/references/policy-matchers.md plugins/restact-builder/skills/restact-host-config-deploy/references/config-cheatsheet.md
+docs/building-applications.md -> plugins/restact-builder/skills/restact-embed-host/references/hostbuilder.md
+conformance/README.md -> plugins/restact-builder/skills/restact-conformance-validation/references/running-conformance.md
+sdk/README.md -> plugins/restact-builder/skills/restact-rust-verb-sdk/references/sdk-cheatsheet.md
+docker-compose.postgres.yml -> plugins/restact-builder/skills/restact-host-config-deploy/references/docker-postgres.md

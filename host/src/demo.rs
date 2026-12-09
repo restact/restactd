@@ -6,17 +6,22 @@ use crate::*;
 /// byte-identical to a host without ADR-0052). Independently, setting
 /// `RESTACT_BUILTIN_SITE=1` mounts the built-in static site + the `repo_doc`
 /// in-repo-docs fallback (ADR-0106; off by default, see below). Setting
-/// `RESTACT_DEMO_NATIVE=1` adds THREE demo surfaces, none of which exist on a
-/// default host (I8, fix round 2 — this comment used to name only the first):
+/// `RESTACT_DEMO_NATIVE=1` adds these demo surfaces, none of which exist on a
+/// default host:
 /// - the native verb `sys:objects` — a function that lists the caller's readable
 ///   object paths via the native `query` capability (run-as-caller ACL) — so the
 ///   native-verb path can be exercised end-to-end (and under process isolation, since
 ///   the worker re-runs this and `RESTACT_DEMO_NATIVE` is on its environment allowlist).
+/// - `sys:query`, a function over the ordered `query` primitive (order, predicate, limit, cursor).
+/// - `notes/{id}:get`, a native accessor (a bare `GET /v1/notes/<id>` dispatches to it).
+/// - `ctr/{id}:bump`, an action that increments a counter on its bound object.
+/// - `late/{id}:act` and `late/{id}:mark`, actions that sleep and then perform one effect under a
+///   500 ms wall, so a black-box test can drive a native handler past its limit.
 /// - `GET /.well-known/demo-webfinger`, a custom route (ADR-0052 Phase 2).
 /// - `POST /demo/egress` (ADR-0094), a custom route that performs a CREDENTIALED
 ///   outbound call through [`crate::RouteContext::mediated_call`] on the caller's own
 ///   principal — this one is new surface with real consequences if exposed
-///   off-box, not an inert read like the other two.
+///   off-box, not an inert read like the others.
 pub(crate) fn configure_host() -> HostBuilder {
     let mut b = HostBuilder::new();
     // ADR-0106 D2: independent of RESTACT_DEMO_NATIVE — an operator sets either,
@@ -146,7 +151,61 @@ pub(crate) fn configure_host() -> HostBuilder {
             policy::Policy::default_for("anonymous"),
         );
         cspec.granted_data = true;
+        // Black-box suites deploy their own verbs at `ctr/1:bump` to run over this native.
+        cspec.shadow = wasm_exec::Shadow::Allow;
         b = b.register_native_verb("ctr/{id}:bump", cspec, bump);
+
+        // A native ACTION pair for the wall tests (restactd#1407): `late/{id}:act` sleeps, then performs one effect
+        // (bound set, foreign set-at / remove-at, publish, or a compose of `late/{id}:mark`) under a 500 ms wall, so
+        // a black-box test can drive a native handler past its limit. Input: `{sleep_ms (cap 2000), op, when:
+        // "before"|"after" (the sleep; default after), swallow, err}`. The foreign object is `latef/1`.
+        let late: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
+            let a: serde_json::Value = serde_json::from_slice(ctx.input()).unwrap_or_default();
+            let sleep = std::time::Duration::from_millis(a["sleep_ms"].as_u64().unwrap_or(0).min(2000));
+            let before = a["when"].as_str() == Some("before");
+            let op = a["op"].as_str().unwrap_or("none").to_string();
+            let run = |ctx: &mut wasm_exec::NativeCtx| -> Result<(), InvocationError> {
+                match op.as_str() {
+                    "set" => ctx.set("title", "v"),
+                    "set_at" => ctx.set_at("latef/1", "title", "v"),
+                    "remove_at" => ctx.remove_at("latef/1", "gone"),
+                    "publish" => ctx.publish("latef/1", "ping", ""),
+                    "compose" => ctx.compose("late/m:mark", Vec::new()).map(|_| ()),
+                    _ => Ok(()),
+                }
+            };
+            let mut effect = Ok(());
+            if before {
+                effect = run(ctx);
+            }
+            std::thread::sleep(sleep);
+            if !before {
+                effect = run(ctx);
+            }
+            if let Err(e) = effect {
+                if a["swallow"].as_bool() != Some(true) {
+                    return Err(e);
+                }
+            }
+            if a["err"].as_bool() == Some(true) {
+                return Err(InvocationError { code: "invalid-input".to_string(), message: "late handler error".to_string() });
+            }
+            Ok(b"{\"done\":true}".to_vec())
+        });
+        let mut lspec = wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Action, policy::Policy::default_for("anonymous"));
+        lspec.granted_data = true;
+        lspec.granted_event = true;
+        lspec.granted_compose = true;
+        lspec.allowed_calls.insert("*:mark".to_string());
+        lspec.limits.wall_clock_ms = 500;
+        b = b.register_native_verb("late/{id}:act", lspec, late);
+        let mark: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
+            ctx.set("marker", "child")?;
+            Ok(b"{}".to_vec())
+        });
+        let mut mspec = wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Action, policy::Policy::default_for("anonymous"));
+        mspec.granted_data = true;
+        b = b.register_native_verb("late/{id}:mark", mspec, mark);
 
         // A demo CUSTOM ROUTE `GET /.well-known/demo-webfinger` (ADR-0052 Phase 2),
         // modeling a federation surface (WebFinger) an embedder mounts beside `/v1`.

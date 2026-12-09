@@ -7,6 +7,7 @@
 set -u
 POC=$(cd "$(dirname "$0")" && pwd)
 WT=$(cd "$POC/../../.." && pwd)
+. "$WT/scripts/lib/mono.sh"
 HOST_PORT="${HOST_PORT:-9348}"
 BR_PORT="${BR_PORT:-9349}"
 PER="${PER:-1100}"
@@ -14,12 +15,12 @@ LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/poc-stalled-listener.XXXXXX")
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/poc-stalled-listener.XXXXXX")
 PIDS=()
 cleanup() {
+  local p all=("${PIDS[@]}")
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
-  [ -n "${STUCK:-}" ] && kill "$STUCK" 2>/dev/null
-  [ -n "${GOOD:-}" ] && kill "$GOOD" 2>/dev/null
-  [ -n "${BR:-}" ] && kill "$BR" 2>/dev/null
-  [ -n "${HOST:-}" ] && kill "$HOST" 2>/dev/null
-  wait 2>/dev/null
+  for p in "${STUCK:-}" "${GOOD:-}" "${BR:-}" "${HOST:-}"; do
+    [ -z "$p" ] || { kill "$p" 2>/dev/null; all+=("$p"); }
+  done
+  [ "${#all[@]}" -eq 0 ] || wait "${all[@]}" 2>/dev/null
   rm -rf "$DATA" "$LOGDIR"
 }
 trap cleanup EXIT
@@ -63,19 +64,19 @@ for w in 1 2 3 4 5 6 7 8; do
   PIDS+=($!)
 done
 
-START=$SECONDS
+START=$(mono_s)
 while :; do
   sleep 5
   q=$(ss -Htn "sport = :$BR_PORT" | awk '$3 > 0 {print $3}' | head -1)
   hung=$(cat "$LOGDIR"/worker-*.out 2>/dev/null | grep -c HUNG)
   done_n=$(cat "$LOGDIR"/worker-*.out 2>/dev/null | grep -c DONE)
-  echo "t=$((SECONDS-START))s stuck Send-Q=${q:-0} hung_workers=$hung done_workers=$done_n"
-  if [ "$hung" -gt 0 ] || [ "$done_n" -eq 8 ] || [ $((SECONDS-START)) -gt 600 ]; then break; fi
+  echo "t=$(( $(mono_s) - START ))s stuck Send-Q=${q:-0} hung_workers=$hung done_workers=$done_n"
+  if [ "$hung" -gt 0 ] || [ "$done_n" -eq 8 ] || [ $(( $(mono_s) - START )) -gt 600 ]; then break; fi
 done
 cat "$LOGDIR"/worker-*.out 2>/dev/null
 # An unrelated caller (no stuck stream of its own) now deploys a fresh verb.
-t0=$SECONDS
+t0=$(mono_s)
 rc=$(deploy fresh 1); ec=$?
-t1=$SECONDS
+t1=$(mono_s)
 echo "unrelated deploy: curl exit $ec http=$rc in $((t1 - t0))s"
 curl -s "http://127.0.0.1:$HOST_PORT/.well-known/restact" | jq -r '[.verbs[].route] | map(select(. == "demo:fresh")) | "host has demo:fresh: \(length == 1)"'

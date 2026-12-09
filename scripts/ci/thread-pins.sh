@@ -10,6 +10,3 @@ FOUR=(adr0100_b6_c7b_final_sites adr0100_b6_c7a_secrets_bootstrap adr0100_b6_sec
       adr0100_b6_c1_registrations_events adr0100_b6_c2_store_pg adr0100_b6_c5_wasm_guest
       adr0100_b6_c6_lib_boot adr0100_b6_c34_mgmt_invoke_egress_llm adr0100_span_stderr_unchanged
       adr0100_telemetry_boot)
-# FIXED_PORT (nextest group `fixed-port`, max 1): binaries whose tests bind fixed ports and used an in-process
-# mutex; nextest runs each test in its own process, so the group keeps them apart. host-tests.sh only.
-FIXED_PORT=(boot_refusals_568_555)

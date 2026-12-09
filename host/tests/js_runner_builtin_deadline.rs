@@ -259,6 +259,11 @@ fn hot_checked(name: &str, body: &str, floor: u64, ceiling: bool) {
 /// `hot`, for a victim whose build is interpreted code of its own: the build's gaps are the interpreter's, not the
 /// builtin's, so the ceiling and the floor are read from the reads after the `log('hot')` marker, with the build before it.
 fn hot_after_setup(name: &str, setup: &str, body: &str) {
+    hot_after_setup_under(name, setup, body, MAX_GAP_FUEL);
+}
+
+/// `hot_after_setup` with the ceiling given, for a cell that holds one stretch the engine copies in a single realloc (restactd#1578).
+fn hot_after_setup_under(name: &str, setup: &str, body: &str, ceiling: u64) {
     let Some(sh) = shared() else { return };
     let r = run(sh, &format!("function invoke(i){{ {WARMUP}{setup} log('hot'); {body} }}"), None);
     assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
@@ -274,14 +279,25 @@ fn hot_after_setup(name: &str, setup: &str, body: &str) {
     let gap = gaps.iter().max().copied().unwrap_or(0);
     eprintln!("gaps {name}: min {} max {gap} over {} reads", gaps.iter().min().copied().unwrap_or(0), r.reads.len());
     assert!(
-        gap <= MAX_GAP_FUEL,
-        "{name}: max gap {gap} fuel between clock reads exceeds {MAX_GAP_FUEL} ({} reads, {})",
+        gap <= ceiling,
+        "{name}: max gap {gap} fuel between clock reads exceeds {ceiling} ({} reads, {})",
         r.reads.len(),
         r.outcome
     );
     assert!(gaps.len() >= MIN_STEADY_GAPS, "{name}: only {} steady-state gaps, too few to check the floor", gaps.len());
     let low = gaps[..gaps.len() - 1].iter().min().copied().unwrap_or(0);
     assert!(low >= MIN_FUEL_PER_TICK, "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor");
+}
+
+/// The ceiling of a cell that holds one realloc's copy of a buffer of megabytes (restactd#1578; ADR-0182, Approval 2026-12-09): the copy
+/// is charged after it, not split.
+const REALLOC_RESIDUAL_GAP_FUEL: u64 = 20_000_000;
+
+macro_rules! hot_setup_residual_cases {
+    ($($name:ident => $setup:expr, $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_after_setup_under(stringify!($name), $setup, $body, REALLOC_RESIDUAL_GAP_FUEL); }
+    )*};
 }
 
 macro_rules! hot_setup_cases {
@@ -1268,7 +1284,6 @@ floor_only_cases! {
     substitution_unterminated_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<'); }";
     substitution_per_match_tiny_in_a_loop => "for (;;) { 'aa'.replace(/a(b)?/g, '$1$&'); }";
     json_stringify_replacer_array_tiny_in_a_loop => "var o = { a: 1 }, k = ['a']; for (;;) { JSON.stringify(o, k); }";
-    json_stringify_empty_replacer_array_in_a_loop => "for (;;) { JSON.stringify({ a: 1 }, []); }";
     proxy_own_keys_tiny_in_a_loop => "var p = new Proxy({}, { ownKeys: () => ['a', 'b'] }); for (;;) { Reflect.ownKeys(p); }";
     proxy_own_keys_invariant_tiny_in_a_loop => "var p = new Proxy(Object.preventExtensions({ a: 1 }), { ownKeys: () => ['a'] }); for (;;) { Reflect.ownKeys(p); }";
     typedarray_slice_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.slice(); }";
@@ -2225,4 +2240,188 @@ hot_setup_cases! {
 reentrancy_cases! {
     reentrancy_json_parse_reviver_over_array => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; return '[' + '1,'.repeat(1499) + '1]'; })()"#, "h.length = 0", "JSON.parse(v, rv)";
     reentrancy_json_parse_reviver_over_object => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; var p = []; for (var i = 0; i < 1000; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#, "for (var q in h) delete h[q]", "JSON.parse(v, rv)";
+}
+
+// JSON.stringify's quoting is charged by the character, and a long output is made room for once. The strings are built before the
+// marker so the gaps measured are the call's.
+hot_setup_cases! {
+    json_stringify_1mi_string_in_a_loop =>
+        "var s = 'a'.repeat(1 << 20); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_256ki_quotes_needing_escapes_in_a_loop =>
+        "var s = '\"'.repeat(1 << 18); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_object_with_a_1mi_key_in_a_loop =>
+        "var o = {}; o['k'.repeat(1 << 20)] = 1;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_string_object_of_1mi_in_a_loop =>
+        "var s = new String('a'.repeat(1 << 20));", "for (;;) { JSON.stringify(s); }";
+    json_stringify_wide_512ki_string_in_a_loop =>
+        "var s = String.fromCharCode(256).repeat(1 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_object_of_64_values_of_16ki_in_a_loop =>
+        "var o = {}, v = 'a'.repeat(1 << 14); for (var k = 0; k < 64; k++) o['k' + k] = v;", "for (;;) { JSON.stringify(o); }";
+    // A character written as \uXXXX goes through snprintf, about 1,900 fuel each.
+    json_stringify_64ki_control_characters_in_a_loop =>
+        "var s = String.fromCharCode(1).repeat(1 << 16); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_64ki_lone_surrogates_in_a_loop =>
+        "var s = String.fromCharCode(0xd800).repeat(1 << 16); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_256ki_wide_quotes_in_a_loop =>
+        "var s = (String.fromCharCode(256) + String.fromCharCode(34)).repeat(1 << 17); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_256ki_narrow_then_one_wide_character_in_a_loop =>
+        "var s = 'a'.repeat(1 << 18) + String.fromCharCode(256); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_array_of_four_256ki_strings_and_a_wide_one_in_a_loop =>
+        "var s = 'a'.repeat(1 << 18), a = [s, s, s, s, String.fromCharCode(256)]; s.charCodeAt(0);", "for (;;) { JSON.stringify(a); }";
+    // Escapes make the output longer than the string: the buffer is made room for by its quoted length, counted and charged first.
+    json_stringify_4mi_quotes_in_a_loop =>
+        "var s = '\"'.repeat(1 << 22); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_3mi_text_then_1mi_quotes_in_a_loop =>
+        "var s = 'a'.repeat(3 << 20) + '\"'.repeat(1 << 20); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_1_5mi_control_characters_in_a_loop =>
+        "var s = String.fromCharCode(1).repeat(3 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_1_5mi_lone_surrogates_in_a_loop =>
+        "var s = String.fromCharCode(0xd800).repeat(3 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_1_5mi_newlines_in_a_loop =>
+        "var s = '\\n'.repeat(3 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_1_5mi_wide_quotes_in_a_loop =>
+        "var s = (String.fromCharCode(256) + '\"').repeat(3 << 18); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    // A member's key and value are charged together: its fixed cost is covered once, not once for each.
+    json_stringify_5000_members_of_36_character_keys_and_37_character_values_in_a_loop =>
+        "var o = {}, v = 'v'.repeat(37); for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(35, '0')] = v;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_5000_members_of_36_character_keys_and_37_character_values_with_indent_in_a_loop =>
+        "var o = {}, v = 'v'.repeat(37); for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(35, '0')] = v;", "for (;;) { JSON.stringify(o, null, 2); }";
+    json_stringify_5000_members_of_16_character_keys_and_37_character_values_in_a_loop =>
+        "var o = {}, v = 'v'.repeat(37); for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(15, '0')] = v;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_5000_members_of_20_character_keys_and_3_character_values_in_a_loop =>
+        "var o = {}; for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(19, '0')] = 'abc';", "for (;;) { JSON.stringify(o); }";
+    json_stringify_array_of_5000_strings_of_37_characters_in_a_loop =>
+        "var a = []; for (var k = 0; k < 5000; k++) a.push('v'.repeat(37));", "for (;;) { JSON.stringify(a); }";
+    json_stringify_37_character_string_in_a_loop =>
+        "var s = 'v'.repeat(37);", "for (;;) { JSON.stringify(s); }";
+}
+
+// A growing buffer of a few MiB is copied by one realloc, as before the patch (a block held beside it would count against the
+// memory limit, ADR-0182 D9): the stretch of restactd#1578, so this cell holds under twice the ceiling.
+hot_setup_residual_cases! {
+    json_stringify_array_of_four_1mi_strings_in_a_loop =>
+        "var s = 'a'.repeat(1 << 20), a = [s, s, s, s]; s.charCodeAt(0);", "for (;;) { JSON.stringify(a); }";
+}
+
+// A call on a tiny input is charged for the work it does, never more (ADR-0182 D4), so a loop of them reaches the ceiling
+// and does not fall under the D3 floor.
+floor_cases! {
+    json_stringify_tiny_string_in_a_loop => "for (;;) { JSON.stringify('abc'); }";
+    json_stringify_number_in_a_loop => "for (;;) { JSON.stringify(1); }";
+    json_stringify_one_member_object_in_a_loop => "var o = { a: 1 }; for (;;) { JSON.stringify(o); }";
+    json_stringify_empty_object_in_a_loop => "var o = {}; for (;;) { JSON.stringify(o); }";
+    json_stringify_empty_array_in_a_loop => "var o = []; for (;;) { JSON.stringify(o); }";
+    json_stringify_undefined_in_a_loop => "for (;;) { JSON.stringify(undefined); }";
+    json_stringify_empty_replacer_array_in_a_loop => "for (;;) { JSON.stringify({ a: 1 }, []); }";
+}
+
+// The charge must not change what is written: each answer is the exact text the engine wrote before it. Answers are
+// ASCII-only (vis) because script_answer reads the returned bytes one by one.
+const VIS: &str = r#"function vis(t) { return t.replace(/[^ -~]/g, function (c) { return '<' + c.charCodeAt(0).toString(16) + '>'; }); } "#;
+
+fn json_answer(name: &str, body: &str) -> String {
+    script_answer(name, &format!("{VIS}{body}"))
+}
+
+// ADR-0182 D9: the output buffer is counted by its growth, so an output that fits the 24 MiB heap without the patch (16,000
+// strings of 1 KiB, 16.4M characters) still does, and no later change moves that boundary down unseen.
+#[test]
+fn json_stringify_array_of_16000_strings_of_1ki_fits_the_heap() {
+    let Some(sh) = shared() else { return };
+    let body = r#"function invoke(i){ try { var a = Array(16000).fill('x'.repeat(1024)); return 'ok:' + JSON.stringify(a).length; } catch (e) { return 'threw:' + e.name + ':' + e.message; } }"#;
+    // About 2G fuel of quoting: more than the harness's safety net.
+    let r = run_with_fuel(sh, body, None, None, 8 * FUEL);
+    assert!(matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")), "the call did not return a value: {}", r.answer);
+    let answer: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
+    assert_eq!(answer, "ok:16432001", "16000 strings of 1 KiB");
+}
+
+// The same boundary for the output of a wide string after a narrow one, and of escapes that double it: each completes at a size
+// the unpatched engine's one growth fits (it fits 6.24M characters before a wide one, and 11,218 strings of 1,024 quotes).
+fn json_stringify_fits_the_heap(name: &str, script: &str, want: &str) {
+    let Some(sh) = shared() else { return };
+    let r = run_with_fuel(sh, &format!("function invoke(i){{ try {{ {script} }} catch (e) {{ return 'threw:' + e.name + ':' + e.message; }} }}"), None, None, 12 * FUEL);
+    assert!(matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")), "{name}: the call did not return a value: {}", r.answer);
+    let answer: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
+    assert_eq!(answer, want, "{name}");
+}
+
+#[test]
+fn json_stringify_of_6_24m_narrow_characters_then_a_wide_one_fits_the_heap() {
+    json_stringify_fits_the_heap(
+        "narrow then wide",
+        "var s = 'a'.repeat(6240000), a = [s, String.fromCharCode(256)]; return 'ok:' + JSON.stringify(a).length;",
+        "ok:6240008",
+    );
+}
+
+#[test]
+fn json_stringify_of_11218_strings_of_1ki_quotes_fits_the_heap() {
+    json_stringify_fits_the_heap(
+        "11218 strings of 1 Ki quotes",
+        "var a = Array(11218).fill('\"'.repeat(1024)); return 'ok:' + JSON.stringify(a).length;",
+        "ok:23008119",
+    );
+}
+
+// A string that is wide only through a lone surrogate quotes to ASCII (the surrogate is written as \uXXXX), so its output stays 8-bit,
+// as the unpatched engine's does: widening it would double the bytes. 4,760,000 characters twice fits the unpatched engine's heap, which a wide output would not.
+#[test]
+fn json_stringify_of_a_string_wide_through_a_lone_surrogate_twice_fits_the_heap() {
+    json_stringify_fits_the_heap(
+        "array of two",
+        "var s = 'a'.repeat(4760000) + String.fromCharCode(0xd800); return 'ok:' + JSON.stringify([s, s]).length;",
+        "ok:9520019",
+    );
+}
+
+#[test]
+fn json_stringify_of_two_members_wide_through_a_lone_surrogate_fits_the_heap() {
+    json_stringify_fits_the_heap(
+        "object of two",
+        "var s = 'a'.repeat(4760000) + String.fromCharCode(0xd800); return 'ok:' + JSON.stringify({ k: s, j: s }).length;",
+        "ok:9520027",
+    );
+}
+
+#[test]
+fn json_stringify_output_of_strings_that_need_escapes() {
+    let body = r#"return 'ok:' + vis(JSON.stringify('a"b\\c\n\t\u0001\u001f/')) + vis(JSON.stringify('\u2028\u2029\ud800x\udfff')) + vis(JSON.stringify('\u0100\u00e9\ud83d\ude00'));"#;
+    let a = json_answer("escapes", body);
+    assert_one_of("escapes", &a, &[r#"ok:"a\"b\\c\n\t\u0001\u001f/""<2028><2029>\ud800x\udfff""<100><e9><d83d><de00>""#]);
+}
+
+#[test]
+fn json_stringify_output_of_a_large_string_keeps_every_character() {
+    let body = r#"var s = 'ab'.repeat(1 << 19), r = JSON.stringify(s); return 'ok:' + r.length + ',' + (r === '"' + s + '"') + ',' + JSON.parse(r).length;"#;
+    let a = json_answer("large string", body);
+    assert_one_of("large string", &a, &["ok:1048578,true,1048576"]);
+}
+
+#[test]
+fn json_stringify_output_of_a_large_escaped_string_keeps_every_character() {
+    let body = r#"var s = '"\\'.repeat(1 << 17), r = JSON.stringify(s), want = '"' + '\\"\\\\'.repeat(1 << 17) + '"'; return 'ok:' + r.length + ',' + (r === want) + ',' + (JSON.parse(r) === s);"#;
+    let a = json_answer("large escaped string", body);
+    assert_one_of("large escaped string", &a, &["ok:524290,true,true"]);
+}
+
+#[test]
+fn json_stringify_output_of_a_wide_string_keeps_every_character() {
+    let body = r#"var s = '\u0100\u2603'.repeat(1 << 18), r = JSON.stringify(s); return 'ok:' + r.length + ',' + (r === '"' + s + '"') + ',' + (JSON.parse(r) === s);"#;
+    let a = json_answer("wide string", body);
+    assert_one_of("wide string", &a, &["ok:524290,true,true"]);
+}
+
+#[test]
+fn json_stringify_output_of_keys_values_and_string_objects() {
+    let body = r#"var o = {}; o['k"' + 'x'.repeat(1 << 16)] = new String('v\n'); o.b = ['a', new String('b'), 1, null, undefined, true]; var r = JSON.stringify(o); return 'ok:' + r.length + ',' + vis(r.slice(0, 6)) + ',' + vis(r.slice(-45)) + ',' + JSON.parse(r).b.length;"#;
+    let a = json_answer("keys and string objects", body);
+    assert_one_of("keys and string objects", &a, &[r#"ok:65580,{"k\"x,xxxxxx":"v\n","b":["a","b",1,null,null,true]},6"#]);
+}
+
+#[test]
+fn json_stringify_output_with_indent_and_replacer_is_unchanged() {
+    let body = r#"return 'ok:' + JSON.stringify({ a: 'x"y', b: ['z'] }, null, 2).replace(/\n/g, '|') + JSON.stringify({ a: 'p', b: 'q' }, ['b']) + JSON.stringify({ a: 'p' }, function (k, v) { return typeof v === 'string' ? v + '"' : v; });"#;
+    let a = json_answer("indent and replacer", body);
+    assert_one_of("indent and replacer", &a, &[r#"ok:{|  "a": "x\"y",|  "b": [|    "z"|  ]|}{"b":"q"}{"a":"p\""}"#]);
 }

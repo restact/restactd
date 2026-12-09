@@ -25,7 +25,9 @@ get it. A tool counts as present only when it is on `PATH`, because `make` runs 
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
 `eval "$(mise activate bash)"` to your shell rc (or put mise's shims directory on `PATH`) and open a new shell.
 The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
-script installs with `pip` when they are absent.
+script installs with `pip` when they are absent. `plugins-check` also compares your commits with
+`origin/main`, so a fresh clone or fork needs `git fetch origin main` first (it exits 2 without it, or
+takes `PLUGINS_RANGE=<revision range>`).
 
 ### Formatting
 
@@ -84,7 +86,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
 | `make host-doc` | `cargo doc` for the restactd library with `postgres`, `otel` and `openbao`: a missing doc comment on a public item or a broken doc link fails, as in CI's lint-test job |
 | `make smoke` / `make conformance` | the headline black-box suites |
-| `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
+| `make suites` | the CI `suites-host` and `suites-lanes` jobs: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
 
 Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
@@ -209,11 +211,20 @@ curl localhost:8080/healthz          # -> ok
 ## Pull requests
 
 Before you open a pull request, run `make ci` and the suites that cover your change. A draft pull
-request runs only the light CI jobs: the static guards, the plugin lint and the supply-chain scans.
+request runs only the light CI jobs: the static guards, the plugin lint, the supply-chain scans and the
+final `suites` check (which passes at once when the classifier skipped the heavy jobs).
 The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the
-change touches its inputs. A pull request that is ready for review also runs the heavy jobs: clippy
-and the unit tests first, then restactd's own tests and the black-box suites. Each later push runs
-them again, so a draft is a cheap place for work in progress.
+change touches its inputs. A pull request that is ready for review also runs the heavy jobs. A compile
+gate (`make check-unsafe` and the workspace clippy) runs first, and `lint-test` (the full clippy and the
+unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-host`), the black-box
+suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
+on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final
+`suites` job. It passes when the gate and both suites jobs succeeded, or when the classifier skipped them
+on purpose (a docs-only change). A part that was skipped behind a red gate fails it, and so does a
+cancelled run: the job runs even then, because GitHub counts a skipped required check as passing. Each later push runs
+the heavy jobs again and cancels the earlier run, so a draft is a cheap place for work in progress. On
+`main` a run that has started always finishes: it is the integration check, and only `main` saves the rust
+caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
 
 Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
 runs, and pull requests, forks included. The self-hosted runners serve the repository only while it is
@@ -239,14 +250,16 @@ A workflow run from a fork waits for a maintainer to approve it, for every outsi
 Read the diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run
 executes that code on a GitHub-hosted runner with a read-only token and no secrets.
 
-A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
+A ready pull request into `main` skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
 subdirectory (except `docs/guides/rust.md`, which `make check-rust-snippets` compiles) or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
 top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
-embeds) and non-Markdown files directly in `docs/` are not on the list.
+embeds) and non-Markdown files directly in `docs/` are not on the list. A ready pull request whose base
+is any other branch runs every job, because retargeting it to `main` starts no new run and a skipped job
+would carry over.
 
-The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites` job, and the
+The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
 QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make quickjs-memlimit-asan`)
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
@@ -270,7 +283,7 @@ Every other test already runs without the feature in `host-tests.sh`, and `clipp
 
 ### Suite lanes
 
-The `suites` job runs every black-box suite through one script,
+The `suites-lanes` job runs every black-box suite through one script,
 [`scripts/ci/lanes.sh`](../scripts/ci/lanes.sh), from one manifest,
 [`scripts/ci/lanes.txt`](../scripts/ci/lanes.txt); `make suites` runs the same pair, so local and CI
 runs cover the same list. `make check-lanes` (a static gate) fails when a `scripts/*-test.sh` suite is
@@ -280,23 +293,31 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 
 | Setting | Meaning |
 |---|---|
-| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. |
+| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. In CI the `suites-lanes` job and its lanes step get 130 and 120 minutes, against 75 and 65 for three lanes. |
 | `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `<base>/<lane>/tmp`; `<base>` is `$RUNNER_TEMP/lanes` in CI and a fresh `mktemp -d "$TMPDIR/lanes.XXXXXX"` (printed) locally. |
-| repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
+| repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1); the workflow's timeouts follow it. |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
 | `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry; both run unless `false`, so `make suites` runs them, and CI passes the classifier's `mcp` and `plugins_e2e` results. |
 | `RESTACT_GUESTS_PREBUILT=1` | exported by `lanes.sh` to every suite: they skip their example (`cargo component build` and SDK) and runner builds and exit 2 if a `.wasm` is missing, so no lane rewrites a file another lane reads. Unset (a standalone run), suites build their own guests. |
 | `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
-suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
-lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408 or 504
-adds a warning (a likely sign that the host was starved of CPU). A failed or timed-out suite's line also carries
+suite's log is replayed in a collapsible group, cut to its first 200 and last 2,000 lines with a marker naming the
+elided count. The whole log stays in the lane directory, and goes in the `suite-lanes` artifact when the step fails.
+A failure adds an error annotation with its last `FAIL` lines. The step summary lists wall time per suite, with CPU
+throttling where the cgroup sets a CPU quota in `cpu.max`, and steal time from `/proc/stat` where it doesn't, as on
+a hosted VM. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
 the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
 the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and
-end CPU probes print the same counters. The lane logs (`*.log`, `*.rc`, `*.secs`, `*.mem`, and the logs in a
+end CPU probes (`scripts/ci/cpu-probe.sh`) print the same counters, and on a VM also the CPU model, `nproc`, load,
+steal and iowait since boot and over the bracket, `free -m`, `df -h`, the runner image and the shell and
+coreutils versions. The lane logs (`*.log`, `*.rc`, `*.secs`, `*.mem`, and the logs in a
 failed suite's kept run directory; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile. `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
+
+`make check-bare-wait` (with `make check-bare-wait-selftest`) refuses a `wait` with no pid and a background job in
+`$(...)` that nothing waits on, in the tracked shell scripts: a bare `wait` joins a leaked job too. An empty
+`"${pids[@]}"` is a bare wait at run time, so guard an array that can be empty.
 
 To try lanes on CI without changing the variable, run `ci.yml` by hand with its `lanes` input
 (`gh workflow run ci.yml -f lanes=3`); the input wins over the variable for that run only.
@@ -334,6 +355,12 @@ No workflow step may install packages with apt or `playwright install-deps`; the
 (`check-no-apt-test`). The one exception is the clang install of the ASan leg, which the guard allows only as one exact
 line directly under its marker comment in `ci.yml` or `nightly.yml`, until the runner image ships clang. The Dockerfile
 builds still run `apt-get` inside `docker build`, so an image build can still depend on a Debian mirror.
+The hosted image sets apt's own `Acquire::Retries`, so no step overrides it (`check-ci-jobs` refuses one).
+
+CI retries transient network failures: every workflow that runs cargo sets `CARGO_NET_RETRY: 10` at workflow level and no
+job, step or script lowers it, and every `curl` download in a workflow or composite action carries `--retry <n>`, `--retry-all-errors`
+and `--retry-delay` and writes with `-o`/`-O` (`check-ci-jobs` checks it). The Dockerfile builds do not
+inherit the variable.
 
 ## Conventions & constraints
 

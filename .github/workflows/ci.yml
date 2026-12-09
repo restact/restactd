@@ -1,8 +1,8 @@
 # CI for the REST:ACT reference implementation (review 4B-F1/F2/F3, 4B-F7; restructured in
 # restact#365).
 #
-# Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites' host-tests
-# step + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
+# Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites-host job's
+# tests + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
 # `make plugins-e2e` cover the rest; the SDK world builds are lint-test-only):
 #   classify       arc-light   decides `heavy`: manual runs and pushes to other refs are always heavy, a push to main is
 #                              heavy unless last-green..HEAD is docs-only, where last-green is the head_sha
@@ -13,40 +13,50 @@
 #                              (docs/<subdir>/**, docs/*.md, docs-site/**, spec/decisions/ files no
 #                              test reads, .claude/**, top-level *.md and LICENSE*; ADR-0100 stays
 #                              heavy because a test reads it). A
-#                              classify failure runs everything heavy. Docs-only PRs skip the heavy jobs.
+#                              classify failure runs everything heavy. A ready PR whose base is not `main` is heavy with every
+#                              gate on (retargeting starts no new run, so a skip would follow it to main; restactd#2045).
+#                              Docs-only PRs into main skip the heavy jobs.
 #                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
 #                              `otel`, `postgres`, `plugins_e2e`, `mcp`, `wasm_runner` and `quickjs_asan` (`plugins_e2e` and `mcp` gate suite entries, `quickjs_asan` a
-#                              step of lint-test, not jobs). On a ready PR each runs only when the change touches its trigger paths (the evidence is
+#                              step of lint-test, not jobs). On a ready PR into `main` each runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
 #                              use of shared_state); a heavy push, manual runs and any classify failure run all
 #                              of them, because the jobs and scripts/ci/lanes.sh test `!= 'false'`, so an unset output runs.
-#   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
+#   static         arc-light   always runs, docs-only PRs included, and waits on nothing: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-calibration-inputs` (the wasm-runner calibration's recorded input fingerprint), `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree) and `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs). Builds no crate.
-#   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
-#   supply-chain   arc-light   always runs: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
-#   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-calibration-inputs` (the wasm-runner calibration's recorded input fingerprint), `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree), `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs), `make ci-result-test` (the verdict script of `suites`) and `make check-ci-jobs` (this graph). Builds no crate.
+#   plugins-static arc-light   always runs, waits on nothing: skill lint + vendored-copy drift (reads docs/) + the distilled-sources review gate (plugins/tools/check-sources-reviewed.sh).
+#   supply-chain   arc-light   always runs, waits on nothing: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
+#   gate           arc-restact heavy: the compile gate, `make check-unsafe` and `cargo clippy --workspace --all-targets`, alone and
+#                              on lint-test's rust-cache entry (restore only). Every heavy job below waits on it.
+#   lint-test      arc-restact heavy, runs alongside gate: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, its docs build and its package check, `cargo test --workspace --exclude restactd`
 #                              (conformance, mcp), both runners' native tests, the wasm-runner pair's clippy (its tests run in the `wasm-runner` job) and, gated on `quickjs_asan`, the
 #                              vendored QuickJS memory-limit cells under ASan and UBSan (`make quickjs-memlimit-asan`).
-#   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
-#                              examples as REQUIRED steps, runs restactd's whole suite once
-#                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, runs the
-#                              integration binaries concurrently under cargo-nextest; `make host-tests` locally), then every black-box suite listed in
+#   suites-host    arc-restact heavy, needs gate: builds the JS and Python runner TCBs and the examples as REQUIRED steps,
+#                              then runs restactd's whole suite once (scripts/ci/host-tests.sh,
+#                              RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, runs the integration binaries concurrently
+#                              under cargo-nextest; `make host-tests` locally).
+#   suites-lanes   arc-restact heavy, needs gate: the same three required builds, then every black-box suite listed in
 #                              scripts/ci/lanes.txt, run by scripts/ci/lanes.sh (`make suites` locally) with RESTACT_REQUIRE_JS/PY=1
 #                              (a missing runner FAILS instead of skipping) on both executor backends, plus the
 #                              `restact mcp` bridge suites (only when `mcp` is true) and plugins-e2e, the `restact` CLI
 #                              and the remaining plugin scripts against a local host (only when `plugins_e2e` is true).
 #                              RESTACT_LANES (repo variable RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in
-#                              three concurrent lanes.
-#   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
-#   wasm-runner    arc-restact heavy, needs lint-test: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
-#   otel           arc-restact heavy, needs lint-test: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
+#                              three concurrent lanes; the job and step timeouts follow it (serial 130/120 min, 3 lanes 75/65).
+#                              Each suites job restores and, on main, saves its own rust-cache entry.
+#   suites         arc-light   the required check ("spike-smoke + conformance (JS + Python required)"): a verdict over classify,
+#                              gate, suites-host and suites-lanes (scripts/ci/ci-result.sh on toJSON(needs)). It passes when classify
+#                              said `heavy` is false or every part succeeded, so a part skipped behind a red gate fails it. It runs
+#                              `always()`, so a cancelled run fails it as well: GitHub treats a skipped required check as passing.
+#   postgres       arc-restact heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
+#   wasm-runner    arc-restact heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
+#   otel           arc-restact heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
-# The heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
-# lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
-# anyway, so a clippy or unit-test failure now stops the ~70 minutes behind it for free.
+# The heavy jobs start only when `gate` SUCCEEDED (a red or skipped gate starts nothing). The gate is a
+# few minutes against lint-test's 13 to 31, and catches most clippy failures before the 36 to 54 minutes of heavy jobs
+# start; lint-test runs alongside it and nothing waits on lint-test.
 #
 # Runner routing (restact#470): ARC only while the repository is private; once it is public, or when the payload
 # does not say, every job runs hosted on `ubuntu-latest`, with no edit on the day it flips. Scheduled runs carry
@@ -81,7 +91,7 @@ on:
     inputs:
       lanes:
         # A soak of RESTACT_LANES=3 without flipping the repository variable for every PR (restact#872).
-        description: "RESTACT_LANES for the suites step: 1 or 3 (empty = the RESTACT_CI_LANES variable, else 1)"
+        description: "RESTACT_LANES for the suites-lanes step: 1 or 3 (empty = the RESTACT_CI_LANES variable, else 1)"
         type: string
         default: ''
 
@@ -90,18 +100,21 @@ on:
 permissions:
   contents: read
 
-# A new push cancels the same ref's in-flight run, on main as on a PR branch. Every PR is fully
-# tested before it merges, so a main run only re-checks merged code. In a burst of merges the
-# newest main run replaces the older ones and frees the heavy runners for the PRs waiting behind
-# them. The docs-only skip for main classifies diffs against the last SUCCESSFUL main run, so a
-# cancelled run's code is still covered by the next run that completes (restact#675).
+# A new push to a PR branch cancels that branch's in-flight run. A main run that has started
+# always finishes: it is the integration run, and main alone saves the rust caches every other run
+# restores. A burst of merges still costs one run at a time, because the group holds one running
+# and one pending run, and the newest push replaces the pending one. The docs-only skip for main
+# classifies diffs against the last SUCCESSFUL main run, so a replaced run's code is covered by
+# the next run that completes (restact#675).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Transient registry and index fetch failures retry before a job fails.
+  CARGO_NET_RETRY: 10
   # Line tables only for CI's dev/test builds (restact#412): backtraces keep file:line and
   # function names, but target/ and each rust-cache entry shrink by about half, and linking
   # the ~60 test binaries gets faster. Local builds keep full debuginfo.
@@ -154,11 +167,12 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_AFTER: ${{ github.sha }}
           REF: ${{ github.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        # The decision (manual / other-ref push / no usable last-green base / failed diff => heavy; docs-only push to
-        # main or draft PR => nothing heavy) lives in the
+        # The decision (manual / other-ref push / no usable last-green base / failed diff / ready PR whose base is not
+        # main => heavy; docs-only push to main or draft PR => nothing heavy) lives in the
         # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
         # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
         # The draft flag is the PR's LIVE state (pr-draft.sh), never the payload's: a stale synchronize
@@ -169,16 +183,15 @@ jobs:
           # A push diffs the last SUCCESSFUL main run's head..HEAD, never `before` (restact#675): a docs-only
           # merge replacing a queued code merge must not hide that code from every heavy run. No base => heavy.
           if [ "$EVENT" = push ]; then BASE_SHA="$(scripts/ci/last-green-main.sh)"; HEAD_SHA="$PUSH_AFTER"; fi
-          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" | tee -a "$GITHUB_OUTPUT"
+          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
   static:
     name: static guards + openapi + playground + adr-check
     runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
-    needs: classify
     if: ${{ !cancelled() }}
-    timeout-minutes: 20  # about 8 min on the light runner, plus headroom
+    timeout-minutes: 15  # about 8 min on the light runner, plus headroom
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -212,11 +225,11 @@ jobs:
         run: make check-actions-pinned-test
       # shellcheck is what actionlint calls over each run: block; pinned like mise.toml.
       - name: Install shellcheck (pinned like mise.toml)
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: shellcheck@0.11.0
       - name: Install zizmor (pinned like mise.toml)
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: zizmor@1.31.1
       - name: Install actionlint (pinned, checksum-verified)
@@ -227,7 +240,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d "${TMPDIR:-/tmp}/actionlint.XXXXXX")"
           tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL -o "$tmp/$tarball" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/$tarball" \
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$tarball"
           echo "$ACTIONLINT_SHA256  $tmp/$tarball" | sha256sum -c -
           mkdir -p "$HOME/.local/bin"
@@ -292,7 +305,7 @@ jobs:
       # to turn it red. A deliberate cargo-component bump moves every pin and regenerates the
       # bindings in the same change.
       - name: Install cargo-component (pinned — this step's output is diffed)
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-component@0.21.1
       - name: committed examples/*/bindings.rs match canonical wit/
@@ -307,6 +320,10 @@ jobs:
         run: make ci-classify-test
       - name: suite lanes manifest check
         run: make check-lanes
+      - name: the suites verdict script (offline self-test)
+        run: make ci-result-test
+      - name: ci.yml job graph (gate, suites split, nothing waits on lint-test)
+        run: make check-ci-jobs
       - name: otel job selection self-test
         run: make otel-tests-test
       - name: QuickJS advisory watch self-test
@@ -330,10 +347,14 @@ jobs:
         run: make check-internal-refs check-internal-refs-selftest
       - name: no bare mktemp, and the temp-dir tests leave TMPDIR empty (+ self-test)
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
+      - name: no bare wait in shell scripts, and the CPU probe (+ self-tests)
+        run: make check-bare-wait check-bare-wait-selftest cpu-probe-test
       - name: the demos publish an open host on loopback only (+ self-test)
         run: make check-loopback-publish check-loopback-publish-selftest
       - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
         run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+      - name: suites bound elapsed time with a monotonic clock (+ self-test)
+        run: make check-wallclock-elapsed check-wallclock-elapsed-selftest
       - name: process-isolation scripts take the worker-confinement rule (+ self-test)
         run: make check-confinement-default check-confinement-default-selftest
       - name: the release gate holds (no release profile sets debug-assertions)
@@ -472,7 +493,7 @@ jobs:
         run: make package-check
       - name: package-check fixture tests (restact#485; needs the warm CARGO_HOME of this job)
         run: make package-check-test
-      # restactd's own suite runs in `suites` (scripts/ci/host-tests.sh), once, with every artifact built; here it would
+      # restactd's own suite runs in `suites-host` (scripts/ci/host-tests.sh), once, with every artifact built; here it would
       # run with none (the JS/py/demo/SDK-gated tests skip), so only the other members run.
       - name: unit tests (workspace except restactd)
         run: cargo test --workspace --exclude restactd
@@ -492,7 +513,7 @@ jobs:
             exit 0
           fi
           # installed here until the runner image ships clang
-          sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang libclang-rt-dev
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev
       - name: QuickJS memory-limit cells under ASan and UBSan (ADR-0182)
         if: ${{ needs.classify.outputs.quickjs_asan != 'false' }}
         run: make quickjs-memlimit-asan
@@ -501,15 +522,16 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
-  suites:
-    name: spike-smoke + conformance (JS + Python required)
+  # The compile gate: the two steps of lint-test that fail most often (check-unsafe, workspace clippy), run
+  # alone so a clippy or unsafe-call failure stops the heavy jobs behind it before they start. lint-test runs
+  # alongside and keeps its own copy of both. The rust-cache entry is lint-test's (same shared key, same
+  # workspaces) and is restore-only: a job that saves a second entry would only crowd the repository's cache budget.
+  gate:
+    name: compile gate (check-unsafe + workspace clippy)
     runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
-    needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # About 45 min of black-box suites at 3 lanes and 26 min of restactd tests on a warm cache; a lockfile change
-    # makes the builds cold and adds about 7 min. A node without the persistent workdir runs this job in up to
-    # about 103 min (p95 measured), so the cap is that plus 25%.
-    timeout-minutes: 130
+    needs: [classify]
+    if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 15  # about 3 min warm, 6 cold
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -541,11 +563,70 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      # main-only save: see lint-test's rust-cache step
-      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
+          shared-key: lint-test
+          save-if: false
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
+            examples/py-runner -> target
+      - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
+        run: make check-unsafe
+      - name: clippy (workspace, warnings are errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
+
+  # restactd's own suite (lib, bins, doctests, then every integration binary under cargo-nextest). Runs beside suites-lanes;
+  # `suites` below reads both results.
+  suites-host:
+    name: restactd tests (JS + Python required)
+    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    # About 26 to 30 min of tests on a fast VM, 41 on the slowest hosted one, plus setup and the guest builds.
+    timeout-minutes: 70
+    steps:
+      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
+      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
+      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
+      # public repository (docs/development.md, Pull requests). Fails closed.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
+          if [ "$visibility" != true ]; then
+            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && runner.environment == 'self-hosted'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
+      - uses: ./.github/actions/rust-toolchain
+      # Each suites job has its own entry, since suites-lanes also builds the CLI and the conformance runner. Main alone
+      # saves (see lint-test's rust-cache step); at 1.3-1.5 GB an entry, a generation still fits the 10 GB cap.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          shared-key: suites-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
@@ -575,13 +656,13 @@ jobs:
       - uses: ./.github/actions/node-toolchain
       # cargo-component builds the wasm example guests and the JS runner.
       - name: Install cargo-component
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-component@0.21.1
       # cargo-nextest runs restactd's integration binaries concurrently (scripts/ci/host-tests.sh, #874);
       # the pin is mise.toml's (scripts/ci/test-bootstrap.sh fails on a mismatch).
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-nextest@0.9.148
       - name: Python deps (live discovery schema check)
@@ -601,23 +682,119 @@ jobs:
         run: bash scripts/build-py-runner.sh
       # restactd's whole suite, once, with every artifact above built and required (restact#366).
       # The lib/bin/doc tests run under cargo test and every integration binary under cargo-nextest (one
-      # process per test, binaries overlapping; .config/nextest.toml, whose serial/four/fixed-port groups
-      # host-tests.sh checks against scripts/ci/thread-pins.sh). A unit failure stops the suites
-      # behind it. `make host-tests` runs the same script.
+      # process per test, binaries overlapping; .config/nextest.toml, whose serial/four groups
+      # host-tests.sh checks against scripts/ci/thread-pins.sh). `make host-tests` runs the same script.
       - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
+        env:
+          RESTACT_REQUIRE_JS: '1'
+          RESTACT_REQUIRE_PY: '1'
         run: scripts/ci/host-tests.sh
-      # Every black-box suite, from the one manifest scripts/ci/lanes.txt (`make suites` runs the same
-      # script). RESTACT_LANES=1 (the default) runs them serially in MANIFEST order (warmup, then lanes
-      # A, B, C: not the old per-suite step order), streaming each suite's output live; 3 runs three
-      # concurrent lanes after a serial warm-up, logs replayed at the end (restact#872). The repository
-      # variable RESTACT_CI_LANES is the switch and the kill switch (docs/development.md, CI). The
-      # step has its own timeout, shorter than the job's, so the log upload below still runs; the
-      # logs (not the data dirs) are uploaded on a failure, a cancel or that timeout.
-      # The mcp bridge suites are gated by classify's `mcp` and plugins-e2e by its `plugins_e2e` (restact#876: it
-      # was a job of its own with the same gate; it now uses the JS runner built above and the binaries the warmup
-      # builds).
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
+
+  # Every black-box suite, from the one manifest scripts/ci/lanes.txt (`make suites` runs the same script). Runs beside suites-host.
+  suites-lanes:
+    name: black-box suites (JS + Python required)
+    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    # Three lanes take about 31 min on a fast VM and 43 on the slowest hosted one; one serial lane takes about 74 and
+    # 111. Both timeouts follow the lane count, and the step's stays shorter than the job's so the log upload runs.
+    timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 75 }}
+    steps:
+      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
+      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
+      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
+      # public repository (docs/development.md, Pull requests). Fails closed.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
+          if [ "$visibility" != true ]; then
+            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && runner.environment == 'self-hosted'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
+      - uses: ./.github/actions/rust-toolchain
+      # Its own entry, saved from main only; see suites-host's rust-cache step.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          shared-key: suites-lanes
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
+            examples/py-runner -> target
+            examples/demo -> target
+            examples/render-html -> target
+            examples/render-pdf -> target
+            examples/obj-probe -> target
+            examples/obj-remove-probe -> target
+            examples/identity-probe -> target
+            examples/word-count -> target
+            examples/summarize -> target
+            examples/lifecycle-hook -> target
+            examples/netizen -> target
+            examples/word-count-sdk -> target
+            examples/summarize-sdk -> target
+            examples/clock-probe-sdk -> target
+            examples/obj-probe-wscope-sdk -> target
+            examples/obj-probe-sdk -> target
+            examples/bytes-sdk -> target
+            examples/http-sdk -> target
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.2'
+      # scripts/oidc-test.sh serves a JWKS from a local node process; the version is mise.toml's.
+      - uses: ./.github/actions/node-toolchain
+      # cargo-component builds the wasm example guests and the JS runner.
+      - name: Install cargo-component
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-component@0.21.1
+      - name: Python deps (live discovery schema check)
+        run: python -m pip install --quiet -r scripts/ci/requirements.txt
+      # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
+      # with a clear message (lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so the suites never build it).
+      - name: Build JS runner (TCB) — required
+        run: bash scripts/build-js-runner.sh
+      # The black-box suites below deploy the Rust example verbs (demo, obj-probe, word-count, ...),
+      # and a host started with bootstrap_demo reads examples/demo. build-examples.sh builds all of
+      # them, netizen included; lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so no suite rebuilds one.
+      - name: Build example verbs (for demo bootstrap) — required
+        run: bash scripts/build-examples.sh
+      # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
+      # monty git dep), so a broken pin fails here with a clear message.
+      - name: Build Python runner (TCB) — required
+        run: bash scripts/build-py-runner.sh
+      # RESTACT_LANES=1 (the default) runs the suites serially in MANIFEST order (warmup, then lanes
+      # A, B, C), streaming each suite's output live; 3 runs three concurrent lanes after a serial warm-up,
+      # logs replayed at the end (restact#872). The repository variable RESTACT_CI_LANES is the switch
+      # (docs/development.md, CI); the job and step timeouts follow it. The step has its own timeout, shorter than the job's,
+      # so the log upload below still runs; the logs (not the data dirs) are uploaded on a failure, a cancel
+      # or that timeout. The mcp bridge suites are gated by classify's `mcp` and plugins-e2e by its
+      # `plugins_e2e`; plugins-e2e uses the JS runner built above and the binaries the warmup builds.
       - name: black-box suites (scripts/ci/lanes.sh)
-        timeout-minutes: 70  # p95 about 53 min on the slower node, plus 30%
+        timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 120 || 65 }}
         env:
           RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
@@ -643,21 +820,16 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
-  # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
-  # Two gates: this fast static lint (frontmatter, path references, shellcheck,
-  # vendored-copy + sources.lock drift sentinels), and plugins-e2e, a lane C entry of the
-  # suites job (scripts/ci/lanes.txt) that drives the `restact` CLI and the remaining plugin
-  # scripts (verify-discovery.sh, preflight, the installer's lock semantics and the MCP
-  # bootstrap) against a locally built host — so a wire-surface change breaks CI before it
-  # breaks a user's agent.
-  plugins-static:
-    name: agent plugins — skill lint + vendored drift
-    # The org's shared light scale set (restact#344): no restactd, no verb, no Docker, so no wall-clock
-    # deadline to protect. It fits beside any heavy job, so this no longer queues behind one.
+  # The required check. It reads classify and the parts of a heavy run and passes only when they all succeeded, or
+  # when classify said the run needs none of them. GitHub counts a skipped job as passing, so a part skipped behind
+  # a red gate would let the check through, and so would this job if a cancelled run skipped it: hence `always()`,
+  # with the script failing a cancelled part. It builds nothing, so it takes the light runner.
+  suites:
+    name: spike-smoke + conformance (JS + Python required)
     runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
-    needs: classify
-    if: ${{ !cancelled() }}
-    timeout-minutes: 10
+    needs: [classify, gate, suites-host, suites-lanes]
+    if: ${{ always() }}
+    timeout-minutes: 5
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -676,8 +848,47 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: every part of the heavy run succeeded, or classify skipped them
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: scripts/ci/ci-result.sh "$NEEDS"
+
+  # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
+  # Two gates: this fast static lint (frontmatter, path references, shellcheck,
+  # vendored-copy drift and the distilled-sources review gate), and plugins-e2e, a lane C entry of the
+  # suites-lanes job (scripts/ci/lanes.txt) that drives the `restact` CLI and the remaining plugin
+  # scripts (verify-discovery.sh, preflight, the installer's lock semantics and the MCP
+  # bootstrap) against a locally built host — so a wire-surface change breaks CI before it
+  # breaks a user's agent.
+  plugins-static:
+    name: agent plugins — skill lint + vendored drift
+    # The org's shared light scale set (restact#344): no restactd, no verb, no Docker, so no wall-clock
+    # deadline to protect. It fits beside any heavy job, so this no longer queues behind one.
+    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    if: ${{ !cancelled() }}
+    timeout-minutes: 5
+    steps:
+      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
+      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
+      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
+      # public repository (docs/development.md, Pull requests). Fails closed.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
+          if [ "$visibility" != true ]; then
+            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Install shellcheck (pinned like mise.toml)
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: shellcheck@0.11.0
       # The pinned PyYAML from PyPI (not a distro package), the way the static job gets it.
@@ -686,8 +897,18 @@ jobs:
           python-version: '3.15.2'
       - name: Install PyYAML
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
-      - name: plugins-check
-        run: make plugins-check
+      - name: plugins-lint
+        run: make plugins-lint
+      # The range comes from the checkout's merge parents, never the event's base sha, which goes
+      # stale; ci-sources-range.sh exits 2 when it cannot decide, so the gate never runs on a guess.
+      - name: distilled-sources review gate
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          range="$(./plugins/tools/ci-sources-range.sh)"
+          if [ -z "$range" ]; then echo "ci-sources-range.sh printed no range" >&2; exit 1; fi
+          make plugins-sources-check PLUGINS_RANGE="$range"
 
   postgres:
     name: postgres backend — active-active (ADR-0050)
@@ -697,10 +918,10 @@ jobs:
     # its published port lands in the pod's own network namespace, which the runner container shares,
     # so 127.0.0.1:5432 below means the same thing it means on a hosted runner.
     runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
-    needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
-    # Passing runs take 22-25 minutes on arc-restact; hosted runners are slower.
-    timeout-minutes: 40
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
+    # Passing runs take 22-25 minutes on arc-restact and up to 21 on a hosted runner.
+    timeout-minutes: 35
     services:
       postgres:
         image: postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
@@ -766,7 +987,7 @@ jobs:
             examples/demo -> target
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
-      # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites already
+      # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites-host already
       # runs the whole suite without the feature. This step keeps the DB-free tests that exist only
       # under the feature: pg::store::tests (11), pg::tests (4), events::tests::publish_local_fans_out_*
       # spans_tests::export_filter_admits_the_cluster_2_store_pg_target and
@@ -780,7 +1001,7 @@ jobs:
       # process-isolation workers, which would then open the (empty) database instead of the
       # test's in-memory store. The tests use unique subjects/ids, so no truncation is needed.
       - name: Install cargo-component
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-component@0.21.1
       # The HTTP-frame cells of `pg::events::tests::pg_` in the next step install the http-probe-gated verb.
@@ -897,9 +1118,9 @@ jobs:
     # D2 residual) and deploy JS verbs, so the JS runner is built first and
     # RESTACT_REQUIRE_JS=1 turns a missing runner into a failure, not a skip.
     runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
-    needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.otel != 'false' }}
-    timeout-minutes: 35
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.otel != 'false' }}
+    timeout-minutes: 25
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -941,7 +1162,7 @@ jobs:
             . -> target
             examples/js-runner -> target
       - name: Install cargo-component
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-component@0.21.1
       - name: Build JS runner (TCB) — required
@@ -960,9 +1181,9 @@ jobs:
     # The pair's native tests under both feature sets, then the harness against the built pair. Its own job, because a cold
     # run (two LTO wasm32 Wasmtime builds, then a native Wasmtime + Cranelift harness) does not fit beside lint-test's 30 minutes.
     runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
-    needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.wasm_runner != 'false' }}
-    timeout-minutes: 40
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.wasm_runner != 'false' }}
+    timeout-minutes: 30
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -1005,7 +1226,7 @@ jobs:
             examples/wasm-runner/harness -> target
       # The harness builds its four fixture verbs, so it needs cargo-component.
       - name: Install cargo-component
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-component@0.21.1
       - uses: ./.github/actions/node-toolchain
@@ -1021,9 +1242,8 @@ jobs:
     # The shared light scale set, like plugins-static (restact#344): dependency-graph and history
     # scans only, nothing deadline-sensitive.
     runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
-    needs: classify
     if: ${{ !cancelled() }}
-    timeout-minutes: 10
+    timeout-minutes: 10  # gitleaks scans the full history over the network
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -1044,7 +1264,7 @@ jobs:
           fetch-depth: 0   # the gitleaks step scans the whole history, not just the tip
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-deny@0.20.2
       # Full hard gate — advisories/licenses/bans/sources all pass clean against
@@ -1106,7 +1326,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d "${TMPDIR:-/tmp}/gitleaks.XXXXXX")"
           tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -fsSL -o "$tmp/$tarball" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/$tarball" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
           echo "$GITLEAKS_SHA256  $tmp/$tarball" | sha256sum -c -
           tar -xzf "$tmp/$tarball" -C "$tmp" gitleaks

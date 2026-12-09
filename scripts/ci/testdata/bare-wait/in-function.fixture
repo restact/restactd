@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+f() {
+  sleep 1 &
+  wait # OFFENSE
+}
+f

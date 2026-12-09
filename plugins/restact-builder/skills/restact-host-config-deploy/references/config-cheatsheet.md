@@ -92,6 +92,7 @@ tokens `401`).
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables (buffered body bytes stay bounded by the budget row below). A non-numeric value refuses boot. |
 | `RESTACT_MAX_INFLIGHT_ANONYMOUS` | half of `RESTACT_MAX_INFLIGHT`, at least `1` | Under authentication only: the requests without a verified identity (a bad token, a sub-token and a pre-verification webhook delivery included) that may be in flight. A full share → `429` `quota` + `Retry-After: 1` at once, nothing done; `/healthz` and `/readyz` are exempt. `off`/`0` removes it. Anything else refuses boot. |
 | `RESTACT_MAX_CONNECTIONS` | `1024` | Cap on open connections to the main listener (idle, streaming and queued all count). A connection over it is reset at accept, before any byte. `off`/`0` removes it. The host raises the soft open-file limit to fit, or clamps the cap with a boot warning. Junk refuses boot. |
+| `RESTACT_MAX_CONNECTIONS_PER_SOURCE` | unset (off) | The most open connections one source (an IPv4 address, or an IPv6 /64) may hold on the main listener; checked at accept before the global cap, and a connection over it is reset like one over the cap. A whole number up to `RESTACT_MAX_CONNECTIONS`; `off`/`0` is off. Set it well below the cap, only on a host clients reach directly: behind a proxy every connection has the proxy's address, so leave it off. Junk or a value above the cap refuses boot. ADR-0166. |
 | `RESTACT_HEADER_READ_TIMEOUT_MS` | `75000` | Time allowed to send a request head; also closes idle keep-alive connections, so keep it above any fronting proxy's idle timeout, and above about 60 s so the `restact` CLI and bridge (50 s idle pool) never reuse a connection as it closes. `off`/`0` removes it. `1000` to `86400000` ms; anything else refuses boot. |
 | `RESTACT_SEND_TIMEOUT_MS` | `60000` | A response write with no progress for this long (a client that stopped reading) resets the connection. `off`/`0` removes it. Same range as the header timeout. |
 | `RESTACT_SEND_BUFFER_BYTES` | `65536` | `SO_SNDBUF` on every accepted socket, bounding the kernel send queue for a client that stopped reading. `off`/`0` leaves it to autotune (warns); `4096`..`1073741824`, anything else refuses boot. |
@@ -178,7 +179,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_DEMO_NATIVE` | off | `1` → register the demo native verbs `sys:objects`, `sys:query`, `notes/{id}:get` and `ctr/{id}:bump` (exercise the native path). |
+| `RESTACT_DEMO_NATIVE` | off | `1` → register the demo native verbs `sys:objects`, `sys:query`, `notes/{id}:get`, `ctr/{id}:bump` and the `late/{id}:act` pair (exercise the native path and its wall). |
 | `RESTACT_BUILTIN_SITE` | off | `1`/`true` → mount the built-in static site + `repo_doc` fallback (ADR-0106; see Core/storage above). |
 | `RESTACT_EXAMPLES` | off | `1`/`true` → seed the example content at startup and on reset: demo verbs, JS/Python example verbs, `docs/<page>` objects, renderers. Runners register regardless (ADR-0132). |
 | `RESTACT_DEMO_WASM` | `examples/demo/target/wasm32-wasip1/release/demo.wasm` | Demo component seeded with `RESTACT_EXAMPLES=1`; skipped if absent. |

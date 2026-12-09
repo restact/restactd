@@ -68,11 +68,12 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; a native root's limits.wall_clock_ms bounds its composed subtree
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it answers 504 and commits nothing
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
-//   produces, data_properties, runs_as_owner
+//   produces, data_properties, runs_as_owner,
+// or chain .shadow(Shadow::Allow) (default Shadow::Deny; `restactd::Shadow`)
 
 VerbKind::Function   // GET, pure/cacheable
 VerbKind::Action     // POST, side-effecting
@@ -108,9 +109,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 means "call again from here" even when fewer than `limit` rows came back (the query caps the
 candidates it scans per call); only `next == None` means the collection is exhausted.
 
-**Default-vs-override:** a native verb is a *default* an uploaded verb at the same
-`(object, verb)` key shadows; a more-specific upload also outranks a native at a less
-specific pattern. Un-deploy the upload and the native re-appears. At the native's exact key a replacement must also pass the native's own `write` policy; an anonymous-owned native (`Policy::default_for("anonymous")`) admits no signed-in user on an authenticated host, so users override it at a more specific route on an object they own.
+**Default-vs-override:** no upload can write a native's own `(object, verb)` key: `POST /v1/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` there are `403`, whatever the native's policy. A record stored at a native's own key before the native was registered is dormant: never resolved, listed or served, and live again if the host stops registering the native. An upload at a more specific pattern (deeper, or the same depth with a literal where the native has `{id}`, same verb name) outranks the native on the paths it matches, but is refused `403` unless the native is registered with `.shadow(Shadow::Allow)`. Un-deploy an admitted upload and the native re-appears. A stored definition at a more specific route that already wins when the host starts keeps winning and can be removed, not replaced. List the verb names an application relies on before registering a native verb under one with the default.
 
 ## Custom routes
 

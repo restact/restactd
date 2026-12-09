@@ -14,7 +14,7 @@ curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
 - `GET` returns the properties the caller may read; an object with no stored
   data is `404`.
 - Per-property write ACLs and `final` (write-once) are honored per field.
-- Caps: ~1024 properties / ~1 MiB per object (`413` beyond); writes are metered
+- Caps: ~1024 properties / ~1 MiB per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
   against the per-tenant quota.
 
 ## Ownership: first-writer-owns

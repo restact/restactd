@@ -12,12 +12,11 @@
 # under plugins/, plugin.json / marketplace.json parse and their versions agree, a
 # single canonical marketplace.json (the repo-root .claude-plugin/ one — a
 # second marketplace.json anywhere under plugins/ would shadow it), the
-# vendored sources.lock is current, (if shellcheck is installed) every
-# plugins/**/*.sh passes shellcheck, and the mcp/restact-pins.env updater's
-# fixture test (tools/test-update-restact-pins.sh) and the MCP bootstrap's
-# decision-logic fixture test (tools/test-restact-bootstrap.sh) pass, and
-# sources.lock's merge behaviour (tools/test-lock-merge.sh): different docs
-# merge cleanly, the same doc conflicts, a malformed lock fails --check-lock.
+# distilled-sources review gate's fixture tests (tools/test-check-sources-reviewed.sh and
+# tools/test-ci-sources-range.sh), (if shellcheck is installed) every plugins/**/*.sh
+# passes shellcheck, and the mcp/restact-pins.env updater's fixture test
+# (tools/test-update-restact-pins.sh) and the MCP bootstrap's decision-logic fixture
+# test (tools/test-restact-bootstrap.sh) pass.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -182,14 +181,12 @@ else
   echo "warn: python3 not found — skipping marketplace/plugin JSON checks" >&2
 fi
 
-# --- vendored drift sentinels -------------------------------------------------
-"$REPO_ROOT/plugins/tools/sync-vendored.sh" --check-lock || FAILURES=$((FAILURES + 1))
-
 # --- mcp/restact-pins.env updater fixture test (M4) -------------------------
 "$REPO_ROOT/plugins/tools/test-update-restact-pins.sh" || FAILURES=$((FAILURES + 1))
 
-# --- sources.lock merge behaviour (restact#590) --------------------------------
-"$REPO_ROOT/plugins/tools/test-lock-merge.sh" || FAILURES=$((FAILURES + 1))
+# --- the distilled-sources review gate (check-sources-reviewed.sh) -------------
+"$REPO_ROOT/plugins/tools/test-check-sources-reviewed.sh" || FAILURES=$((FAILURES + 1))
+"$REPO_ROOT/plugins/tools/test-ci-sources-range.sh" || FAILURES=$((FAILURES + 1))
 
 # --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
 "$REPO_ROOT/plugins/tools/test-restact-bootstrap.sh" || FAILURES=$((FAILURES + 1))
