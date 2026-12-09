@@ -351,6 +351,10 @@ No workflow step may install packages with apt or `playwright install-deps`; the
 (`check-no-apt-test`). The one exception is the clang install of the ASan leg, which the guard allows only as one exact
 line directly under its marker comment in `ci.yml` or `nightly.yml`, until the runner image ships clang. The Dockerfile
 builds still run `apt-get` inside `docker build`, so an image build can still depend on a Debian mirror.
+The hosted image sets apt's own `Acquire::Retries`, so no step overrides it (`check-ci-jobs` refuses one).
+
+CI retries transient network failures where a job would otherwise go red on one: the workflow sets `CARGO_NET_RETRY: 10`,
+and every `curl` download in a workflow carries `--retry 5 --retry-all-errors --retry-delay 2` (`check-ci-jobs` checks both).
 
 ## Conventions & constraints
 
