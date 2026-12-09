@@ -215,6 +215,12 @@ def check(wf):
     for n in UNGATED:
         if "classify" in needs_of(job(n)):
             errs.append(f"{n}: reads nothing from classify, so it must not wait on it")
+
+    # A main run that starts must finish: it is the integration run, and main alone saves the caches. Newer main
+    # pushes still wait in the group, where the newest pending run replaces older pending ones.
+    conc = wf.get("concurrency") or {}
+    if re.sub(r"\s+", "", str(conc.get("cancel-in-progress", ""))) != "${{github.ref!='refs/heads/main'}}":
+        errs.append("concurrency: cancel-in-progress must be ${{ github.ref != 'refs/heads/main' }} (never cancel a running main run)")
     return errs
 
 
@@ -306,6 +312,7 @@ def mutations():
     def m_serial_parallel_swapped(w):
         for t in (w["jobs"]["suites-lanes"], lanes_step(w)):
             t["timeout-minutes"] = re.sub(r"&& (\d+) \|\| (\d+)", r"&& \2 || \1", t["timeout-minutes"])
+    def m_main_cancelled(w): w["concurrency"]["cancel-in-progress"] = True
     def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
     return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
 

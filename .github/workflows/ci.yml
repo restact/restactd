@@ -98,14 +98,15 @@ on:
 permissions:
   contents: read
 
-# A new push cancels the same ref's in-flight run, on main as on a PR branch. Every PR is fully
-# tested before it merges, so a main run only re-checks merged code. In a burst of merges the
-# newest main run replaces the older ones and frees the heavy runners for the PRs waiting behind
-# them. The docs-only skip for main classifies diffs against the last SUCCESSFUL main run, so a
-# cancelled run's code is still covered by the next run that completes (restact#675).
+# A new push to a PR branch cancels that branch's in-flight run. A main run that has started
+# always finishes: it is the integration run, and main alone saves the rust caches every other run
+# restores. A burst of merges still costs one run at a time, because the group holds one running
+# and one pending run, and the newest push replaces the pending one. The docs-only skip for main
+# classifies diffs against the last SUCCESSFUL main run, so a replaced run's code is covered by
+# the next run that completes (restact#675).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
