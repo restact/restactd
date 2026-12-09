@@ -9,7 +9,7 @@ summary: >-
 
 ## Context
 
-The registry's two grammar rules ([`../registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md)
+The registry's two grammar rules ([`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md)
 §"Registry-wide client obligations") were asymmetric about traversal. The **path rule** states,
 beyond its character-class grammar, that a valid path has **no segment which is `.` or `..`** —
 and its by-construction reasoning ("no traversal … this closes exfiltration and tracking-pixel

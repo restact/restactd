@@ -8,7 +8,7 @@ summary: >-
 # ADR-0187 — A caller-set write scope for one invocation (feature `invocation-write-scope`)
 
 **Status.** Accepted 2026-11-29 by Nathan Byrd (maintainer), who also chose R1 to R6; see "Rulings". Amended
-2026-11-29 to match the normative text (stackumi/restact#227): D1, D2, D4a, D9 and R1. Implemented
+2026-11-29 to match the normative text (restact/restact#227): D1, D2, D4a, D9 and R1. Implemented
 in restactd#1847 (see "Decided in the implementation"); the registry row flip is pending · **Feature token:**
 `invocation-write-scope` (new) · **Relates to:** ADR-0008, ADR-0033, ADR-0044, ADR-0084, ADR-0092, ADR-0109,
 ADR-0118, restactd#312, restactd#390. No `wit/` change.
@@ -114,7 +114,7 @@ fresh principal, so the delegation record rides on the frame instead.
 - **R1. Syntax.** A Structured Fields list of strings (RFC 9651) is the candidate. The alternative is a
   comma-separated list of percent-encoded paths, as a URL carries them. Also the bound on members (candidate: 16).
   **Chosen 2026-11-29 (Nathan Byrd):** the Structured Fields list, at most 16 members. The normative text
-  (stackumi/restact#227) adds the token `none` for "no writes" and makes 16 a fixed limit (D1).
+  (restact/restact#227) adds the token `none` for "no writes" and makes 16 a fixed limit (D1).
 - **R2. Frames under another owner's authority.** A scoped tree that enters a `runs_as=owner` verb owned by
   someone other than the caller hands that owner's code the caller's input, and that code writes wherever its
   owner may. That is how readable data would leave: the caller's reads are unscoped (D12). Two options.

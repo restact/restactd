@@ -229,7 +229,7 @@ REV_B="fedcba9876543210fedcba9876543210fedcba98"
 # to one that does not.
 norm() { sed -E 's/ --(rev|tag) [^ ]+//g; s#cargo-install/[0-9a-f]{40}#cargo-install/head#g' "$@"; }
 mk_tree() { # <name> [real] -> $TMP/<name>/: the updater, docs and the pins file; real=1 copies the plugin docs (pins stripped)
-  local t="$TMP/$1" f u=https://github.com/stackumi/restactd
+  local t="$TMP/$1" f u=https://github.com/restact/restactd
   mkdir -p "$t/plugins/tools" "$t/plugins/restact-client/mcp" "$t/plugins/restact-client/skills/a" "$t/plugins/zz-fixture"
   cp "$UPDATER" "$REPO_ROOT"/plugins/tools/lib-*.sh "$t/plugins/tools/"
   cp "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env" "$t/plugins/restact-client/mcp/"
@@ -344,7 +344,7 @@ fi
 # --check refuses the tree for that line alone (it passes once the line is gone). Each case is
 # a command a parser could be talked into pinning while cargo installs a moving ref.
 N=0
-UR=https://github.com/stackumi/restactd
+UR=https://github.com/restact/restactd
 leave_alone() { # <label> <line>...
   local label="$1" f name; shift
   N=$((N + 1)); name="la$N"

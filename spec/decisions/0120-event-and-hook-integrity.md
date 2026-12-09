@@ -341,7 +341,7 @@ updated to describe the new contract, and this ADR records the departure (Ruling
 ## Rulings
 
 The acceptance on 2026-10-18 settled the five points the draft left open (recorded on PR #410 and
-stackumi/restact-specs#13):
+restact/restact#13):
 
 1. `gap` is reserved along with the three lifecycle names (D1).
 2. `invalidate` is the anchor idiom's name, and the catalog registry's `page.subscribe` row is
@@ -450,7 +450,7 @@ the `plugins/` skills. Edits:
 
 ## Draft and registry text
 
-stackumi/restact-specs#13 carries the exact text. In summary:
+restact/restact#13 carries the exact text. In summary:
 
 - §Events, the lifecycle-hooks bullet: "invoke that object's matching hook if one resolves" gains
   "and its registrant may read the object", and new sentences in the same bullet state D8's gate,

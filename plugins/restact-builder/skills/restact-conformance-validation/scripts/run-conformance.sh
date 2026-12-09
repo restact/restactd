@@ -24,7 +24,7 @@
 #   RESTACT_FIX_DEMO / _WC / _NET / _HTTP / _OBJPROBE / _OBJPROBE_EVENT / _BYTES   fixture component paths (optional)
 set -euo pipefail
 
-CLONE_URL="https://github.com/stackumi/restactd"
+CLONE_URL="https://github.com/restact/restactd"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/restact-conformance/restactd"
 
 has_conformance() { [ -f "$1/conformance/Cargo.toml" ]; }

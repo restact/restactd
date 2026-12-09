@@ -17,8 +17,7 @@ realistic effort per phase (and whether a phase is secretly three phases); wheth
 has a deterministic, credential-free test story across the layers this repo actually gates on —
 unit tests, the black-box `scripts/*-test.sh` suites on BOTH executor backends, the conformance
 suite gated on discovery tokens, the PostgreSQL leg; what it costs to operate and debug at 2 a.m.
-(env knobs, boot interlocks, `warning:` lines, fail-closed paths); CI cost on the shared
-`arc-restact` runners (an interlocking CPU budget with the other scale sets on one host); migration
+(env knobs, boot interlocks, `warning:` lines, fail-closed paths); CI cost on the GitHub-hosted runners; migration
 paths from what exists today and backward compatibility for deployed verbs and stored data (read
 the current code before believing a claim about it); failure modes, rollback, and what breaks first
 under load; and YAGNI. You verify claims by reading source. Estimate in comparative terms (bigger/

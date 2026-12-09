@@ -6,7 +6,7 @@ A host with no authentication configured is intentionally open: every caller is 
 
 ## Version
 
-- [ ] Pin what you run. Deploy an exact release (`VERSION` from a release archive, or a container image by digest such as `ghcr.io/stackumi/restactd@sha256:<digest>`), not `latest`. Verify the download against `checksums.txt` first. See [Install](../start/install.md) and [Released images](docker.md#released-images).
+- [ ] Pin what you run. Deploy an exact release (`VERSION` from a release archive, or a container image by digest such as `ghcr.io/restact/restactd@sha256:<digest>`), not `latest`. Verify the download against `checksums.txt` first. See [Install](../start/install.md) and [Released images](docker.md#released-images).
 - [ ] Confirm it. `restactd --version` prints the build line (version and commit, and the runner hashes a release build pins) without starting the server; the same line is the first thing a running host prints.
 
 ## Network and identity
