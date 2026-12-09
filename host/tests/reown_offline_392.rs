@@ -466,18 +466,10 @@ fn scrub_floor(s: &str) -> String {
     format!("{}{}", &s[..start], &s[end..])
 }
 
-/// Hold the data directory's lock from this process, with `text` as the holder text.
-/// The test's hold on the data directory lock. An `flock` belongs to the open file description, so a
-/// child forked by another test thread before its exec keeps a copy of it; dropping releases with
-/// `LOCK_UN`, which frees the description whatever copies exist, not just this descriptor.
+/// The test's hold on the data directory lock. An `flock` belongs to the open file description, and
+/// a child forked by another test thread keeps a copy until its exec, so dropping unlocks with
+/// `LOCK_UN`, which releases the lock however many copies of the description exist.
 struct Held(std::fs::File);
-
-impl std::ops::Deref for Held {
-    type Target = std::fs::File;
-    fn deref(&self) -> &std::fs::File {
-        &self.0
-    }
-}
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -485,6 +477,7 @@ impl Drop for Held {
     }
 }
 
+/// Hold the data directory's lock from this process, with `text` as the holder text.
 fn hold(dir: &Path, text: &[u8]) -> Held {
     std::fs::create_dir_all(dir.join("locks")).unwrap();
     let mut f = std::fs::OpenOptions::new()
@@ -1094,12 +1087,9 @@ fn d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint() {
     assert!(o.stderr.contains("restact admin reown"), "{}", o.dump());
 }
 
-/// restact#2049: the lock the test's `hold` takes is an `flock`, which belongs to the open file
-/// description, not to the descriptor. Any process holding a copy of that description (a thread of
-/// this test binary forks a child between the guard's `open` and the child's `exec`, and the copy
-/// lives until then) keeps the directory locked after the guard drops, so the next command exits 6.
-/// The child here keeps its copy for the whole test, which widens that window deterministically.
-/// Dropping the guard must release the lock whatever copies exist.
+/// restactd#2049: a child that still holds a copy of the guard's open file description (one forked by
+/// another test thread before its exec) must not keep the directory locked once the guard drops. This
+/// child keeps its copy for the whole test, so the window is always open.
 #[test]
 fn a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it() {
     let d = tempfile::tempdir().unwrap();
@@ -1108,27 +1098,33 @@ fn a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_i
     // True when another open file description of the lock file cannot take the lock.
     let busy = || {
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
-        let held = matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock));
-        if !held {
-            f.unlock().unwrap();
+        match f.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(e)) => panic!("probing the lock failed: {e}"),
         }
-        held
     };
     assert!(busy(), "control: a held guard locks the directory");
+    // Kills and reaps the child even when an assertion below panics.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     // A stdio descriptor is not close-on-exec, so this child keeps its copy across the exec.
-    let mut child = Command::new("sleep")
+    let child = Command::new("sleep")
         .arg("60")
-        .stdin(Stdio::from(guard.try_clone().unwrap()))
+        .stdin(Stdio::from(guard.0.try_clone().unwrap()))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn sleep");
-    assert!(child.try_wait().unwrap().is_none(), "the child that holds the copy is running");
+    let mut child = Reap(child);
+    assert!(child.0.try_wait().unwrap().is_none(), "the child that holds the copy is running");
     drop(guard);
-    let still_busy = busy();
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(!still_busy, "the dropped guard left the directory locked: a child holds a copy of its descriptor");
+    assert!(!busy(), "the dropped guard left the directory locked: a child holds a copy of its descriptor");
 }
 
 /// ADR-0131 D3: the lock is "held for the whole run, a terminal prompt included, with the holder

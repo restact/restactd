@@ -1258,18 +1258,10 @@ fn not_found() -> Reply {
     Reply::Status(404, "{}".into())
 }
 
-/// Hold the data directory's lock from this process, with `text` as the holder text.
-/// The test's hold on the data directory lock. An `flock` belongs to the open file description, so a
-/// child forked by another test thread before its exec keeps a copy of it; dropping releases with
-/// `LOCK_UN`, which frees the description whatever copies exist, not just this descriptor.
+/// The test's hold on the data directory lock. An `flock` belongs to the open file description, and
+/// a child forked by another test thread keeps a copy until its exec, so dropping unlocks with
+/// `LOCK_UN`, which releases the lock however many copies of the description exist.
 struct Held(std::fs::File);
-
-impl std::ops::Deref for Held {
-    type Target = std::fs::File;
-    fn deref(&self) -> &std::fs::File {
-        &self.0
-    }
-}
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -1277,6 +1269,7 @@ impl Drop for Held {
     }
 }
 
+/// Hold the data directory's lock from this process, with `text` as the holder text.
 fn hold(dir: &Path, text: &[u8]) -> Held {
     std::fs::create_dir_all(dir.join("locks")).unwrap();
     let mut f = std::fs::OpenOptions::new()
