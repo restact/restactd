@@ -5,13 +5,16 @@
 # (`demo:run` etc.), the JS/Python playground examples (when the runners are
 # built), the rendered `docs:*` pages — plus the small book-library dataset from
 # scripts/seed-demo.sh (the DEMO.md corpus: library/book/<n> + derived
-# author/series objects). Then it opens a web browser on the site's demos page
-# and stays in the foreground; Ctrl-C stops the host.
+# author/series objects). It also serves the playground (examples/playground/, a
+# static page) on its own loopback port, admits that origin by CORS, then opens a
+# web browser on the playground pointed at the host and stays in the foreground;
+# Ctrl-C stops both.
 #
 # Env knobs:
 #   DEMO_NO_BROWSER=1   don't open a browser (CI / headless)
-#   DEMO_URL=<url>      page to open (default $BASE/demos.html)
+#   DEMO_URL=<url>      page to open (default the playground, with ?host=$BASE)
 #   BASE=<url>          host base URL (default http://127.0.0.1:$RESTACT_TEST_PORT, port default 8080)
+#   PLAYGROUND_PORT=<n> the playground's loopback port (default 9160, the one make run admits)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
@@ -19,6 +22,9 @@ cd "$(dirname "$0")/.."
 BASE="${BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 HOST_BIN="target/debug/restactd"
 LOG="${TMPDIR:-/tmp}/restact-demo.log"
+PLAYGROUND_PORT="${PLAYGROUND_PORT:-9160}"
+PLAYGROUND="http://127.0.0.1:$PLAYGROUND_PORT"
+PG_PID=""
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -50,9 +56,11 @@ for _ in $(seq 1 50); do
 done
 
 say "starting the host (in-memory store, seeded examples; log: $LOG)"
-RESTACT_SEED_DIRS="$PWD/examples:$PWD/docs" RESTACT_DEMO_NATIVE=1 "$HOST_BIN" >"$LOG" 2>&1 &
+RESTACT_SEED_DIRS="$PWD/examples:$PWD/docs" RESTACT_DEMO_NATIVE=1 \
+  RESTACT_CORS_ALLOW_ORIGIN="$PLAYGROUND,http://localhost:$PLAYGROUND_PORT" "$HOST_BIN" >"$LOG" 2>&1 &
 HOST_PID=$!
 cleanup() {
+  [ -z "$PG_PID" ] || kill "$PG_PID" 2>/dev/null || true
   kill "$HOST_PID" 2>/dev/null || true
   test_host_kill_port
 }
@@ -72,6 +80,24 @@ if [ "$up" != 1 ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Serve the playground: the pid started here is the one stopped, so another
+# process on the port is never touched.
+# ---------------------------------------------------------------------------
+say "serving the playground at $PLAYGROUND"
+python3 -m http.server "$PLAYGROUND_PORT" --bind 127.0.0.1 --directory examples/playground >"${LOG%.log}-playground.log" 2>&1 &
+PG_PID=$!
+pg_up=0
+for _ in $(seq 1 50); do
+  kill -0 "$PG_PID" 2>/dev/null || break
+  if curl -fsS -o /dev/null --max-time 1 "$PLAYGROUND/" 2>/dev/null; then pg_up=1; break; fi
+  sleep 0.1
+done
+if [ "$pg_up" != 1 ]; then
+  echo "error: the playground did not start on :$PLAYGROUND_PORT (is the port in use? set PLAYGROUND_PORT, and list its origin in RESTACT_CORS_ALLOW_ORIGIN)" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
 # Seed the small library demo (idempotent; DEMO.md's corpus).
 # ---------------------------------------------------------------------------
 say "seeding the library demo (scripts/seed-demo.sh)"
@@ -80,7 +106,7 @@ BASE="$BASE" ./scripts/seed-demo.sh
 # ---------------------------------------------------------------------------
 # Open the browser and hold the host in the foreground.
 # ---------------------------------------------------------------------------
-URL="${DEMO_URL:-$BASE/demos.html}"
+URL="${DEMO_URL:-$PLAYGROUND/?host=$BASE}"
 if [ "${DEMO_NO_BROWSER:-0}" != 1 ]; then
   say "opening $URL"
   if command -v open >/dev/null 2>&1; then open "$URL"        # macOS
@@ -89,8 +115,7 @@ if [ "${DEMO_NO_BROWSER:-0}" != 1 ]; then
 fi
 
 say "demo host running (pid $HOST_PID) — Ctrl-C to stop"
-echo "    site:       $BASE/          playground: $BASE/playground.html"
-echo "    demos:      $URL"
+echo "    playground: $URL"
 echo "    discovery:  $BASE/.well-known/restact"
 echo "    library:    $BASE/v1/library/book/1"
 wait "$HOST_PID"

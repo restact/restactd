@@ -1,4 +1,4 @@
-// Regression tests for the playground's output encoding (review T-F5 / SEC-F1).
+// Regression tests for the playground's output encoding.
 //
 // The playground reflects server-controlled object paths and verb routes into the
 // DOM. The defenses are (1) `esc()` escapes all five HTML break-out chars, and
@@ -45,7 +45,7 @@ test("clickable rows use data-* attributes + delegated listeners, not inline onc
   // The row renderers must carry the value in data- attributes …
   assert.ok(src.includes("data-route="), "verb rows must render data-route");
   assert.ok(src.includes("data-path="), "object rows must render data-path");
-  // … and must NOT interpolate values into inline onclick handlers (the SEC-F1 sink).
+  // … and must NOT interpolate values into inline onclick handlers (the stored-XSS sink).
   assert.ok(!/onclick="loadVerb\(/.test(src), "no inline onclick=loadVerb(");
   assert.ok(!/onclick="loadObject\(/.test(src), "no inline onclick=loadObject(");
 });

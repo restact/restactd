@@ -285,7 +285,7 @@ table.verbs-table { width: 100%; border-collapse: collapse; font-size: 13.5px; m
 .chip.function { color: var(--fn); background: rgba(79,209,197,0.08); border: 1px solid var(--fn-dim); }
 .chip.action { color: var(--act); background: rgba(245,158,66,0.08); border: 1px solid var(--act-dim); }
 /* Clickable table rows (load a verb / object into the editor below). Rows carry
-   a data- attribute and use a delegated listener — no inline onclick (SEC-F1). */
+   a data- attribute and use a delegated listener — no inline onclick. */
 .verbs-table tr[data-route], .verbs-table tr[data-path] { cursor: pointer; }
 .verbs-table tr[data-route]:hover td,
 .verbs-table tr[data-path]:hover td { background: rgba(79,209,197,0.07); color: var(--ink); }
@@ -348,3 +348,8 @@ table.prop-table { table-layout: fixed; min-width: 760px; margin-top: 0; }
   .duo, .grid { gap: 12px; }
   .pg-head h1 { font-size: clamp(26px, 7vw, 36px); }
 }
+
+/* discovery declarations and the self-check */
+.verbs-table td.decl .tag { display: inline-block; margin: 2px 4px 2px 0; }
+.subhead { font-family: var(--mono); font-size: 14px; margin: 22px 0 4px; }
+.pills + .hint, .hint + .pills { margin-top: 8px; }

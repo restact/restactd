@@ -95,6 +95,13 @@ run: ## Run the host (debug) on :8080 with the example content (RESTACT_SEED_DIR
 run-release: ## Run the host (release) on :8080 with the example content (RESTACT_SEED_DIRS) and the playground's origin admitted
 	RESTACT_SEED_DIRS=examples:docs RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160 cargo run -p restactd --release
 
+# Outside the suites' ports (9171-9174, 9180-9184, 9190-9194, 9201-9204); 9190 is C4_LOCAL_PORT.
+PLAYGROUND_PORT ?= 9160
+
+.PHONY: playground
+playground: ## Serve examples/playground/ (a static page, no build) on 127.0.0.1:$(PLAYGROUND_PORT) (default 9160); it calls the host that make run starts
+	python3 -m http.server $(PLAYGROUND_PORT) --bind 127.0.0.1 --directory examples/playground
+
 .PHONY: kill
 kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
 	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"; test_host_kill_locked "$$p"

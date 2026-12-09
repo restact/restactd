@@ -13,19 +13,12 @@
 <body>
   <nav>
     <div class="wrap">
-      <a class="brand" href="/" aria-label="REST:ACT"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="26" height="26" aria-hidden="true" focusable="false"><rect width="64" height="64" rx="14" fill="#0d1418"/><g transform="translate(-6.347 -1.554) scale(1.198)"><defs><clipPath id="rh" clipPathUnits="userSpaceOnUse"><rect x="32" y="0" width="40" height="64"/></clipPath></defs><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 18 33)" fill="#2a3740"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 46 33)" fill="#2a3740"/><rect x="21.757" y="17" width="20.485" height="4" fill="#2a9e93"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 15)" fill="#2a9e93"/><g clip-path="url(#rh)"><rect x="21.757" y="17" width="20.485" height="4" fill="#1f7a72"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 15)" fill="#1f7a72"/></g><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 11)" fill="#56d5c9"/><rect x="21.757" y="35" width="20.485" height="4" fill="#2a9e93"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 33)" fill="#2a9e93"/><g clip-path="url(#rh)"><rect x="21.757" y="35" width="20.485" height="4" fill="#1f7a72"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 33)" fill="#1f7a72"/></g><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 29)" fill="#56d5c9"/></g></svg>REST<b>:</b>ACT</a>
+      <a class="brand" href="./" aria-label="REST:ACT"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="26" height="26" aria-hidden="true" focusable="false"><rect width="64" height="64" rx="14" fill="#0d1418"/><g transform="translate(-6.347 -1.554) scale(1.198)"><defs><clipPath id="rh" clipPathUnits="userSpaceOnUse"><rect x="32" y="0" width="40" height="64"/></clipPath></defs><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 18 33)" fill="#2a3740"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 46 33)" fill="#2a3740"/><rect x="21.757" y="17" width="20.485" height="4" fill="#2a9e93"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 15)" fill="#2a9e93"/><g clip-path="url(#rh)"><rect x="21.757" y="17" width="20.485" height="4" fill="#1f7a72"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 15)" fill="#1f7a72"/></g><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 11)" fill="#56d5c9"/><rect x="21.757" y="35" width="20.485" height="4" fill="#2a9e93"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 33)" fill="#2a9e93"/><g clip-path="url(#rh)"><rect x="21.757" y="35" width="20.485" height="4" fill="#1f7a72"/><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 33)" fill="#1f7a72"/></g><rect width="12" height="12" rx="3" transform="matrix(1 .5 -1 .5 32 29)" fill="#56d5c9"/></g></svg>REST<b>:</b>ACT</a>
       <span class="spacer"></span>
       <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-label="Toggle navigation menu">
       <label for="nav-toggle" class="nav-burger" aria-hidden="true"><span></span><span></span><span></span></label>
       <div class="nav-links">
-        <a href="/why.html">why</a>
-        <a href="/concepts.html">concepts</a>
-        <a href="/use-cases.html">use cases</a>
-        <a href="/history.html">history</a>
-        <a href="/demos.html">demos</a>
-        <a href="/docs.html">docs</a>
-        <a href="/reference.html">reference</a>
-        <a href="/playground.html">playground →</a>
+        <a href="./">playground</a>
       </div>
     </div>
   </nav>
@@ -38,25 +31,34 @@
         and invoke it, watching the sandbox enforce its limits in real time. Edit its <em>policy</em>, declare
         <em>data properties</em>, read and write the object's stored values, and delete any of it &mdash; full
         CRUD over plain HTTP. The host interprets your script in a WebAssembly sandbox &mdash; no build step.
-        Served same-origin, so it talks to the API with no CORS.</p>
+        This page is a static bundle: it calls a host on another origin, which must list this page's origin in
+        <code>RESTACT_CORS_ALLOW_ORIGIN</code> (<code>make run</code> does for <code>make playground</code>).</p>
     </div>
 
     <div class="panel reveal d1" data-n="01 · server">
       <h2><span id="conn-dot" class="dot dead"></span>Server</h2>
-      <p class="hint">Leave blank to use this origin. <span id="conn"></span></p>
+      <p class="hint">Calling <code id="base-active"></code>. Set it with <code>?host=http://host:port</code>
+        (http or https only; the default is <code>http://127.0.0.1:8080</code>). <span id="conn"></span></p>
       <div class="row">
-        <input type="text" id="base" placeholder="(this origin)" aria-label="base URL">
+        <input type="text" id="base" placeholder="http://127.0.0.1:8080" aria-label="base URL">
         <button class="btn ghost narrow" onclick="refresh()">Refresh</button>
       </div>
     </div>
 
     <div class="panel reveal d2" data-n="02 · discovery">
       <h2>Discovery</h2>
-      <p class="hint"><code>GET /.well-known/restact</code>, advertised features and deployed verbs.
-        <b>Click a verb</b> to load it into the editor below.</p>
+      <p class="hint"><code>GET /.well-known/restact</code>, advertised features and deployed verbs with
+        their declarations. <b>Click a verb</b> to load it into the editor below.</p>
       <div id="service" class="hint"></div>
-      <table class="verbs-table"><thead><tr><th>route</th><th>kind</th><th>binding</th><th>source</th></tr></thead>
+      <table class="verbs-table"><thead><tr><th>route</th><th>kind</th><th>binding</th><th>source</th><th>declares</th></tr></thead>
         <tbody id="verbs"></tbody></table>
+      <h3 class="subhead">Conformance self-check</h3>
+      <p class="hint">What <code>restact-conformance</code> would exercise against this host, derived from the
+        advertised features. The mandatory core always runs; optional checks run only when advertised.</p>
+      <div class="pills"><span class="pill done">core (mandatory)</span></div>
+      <div class="pills" id="conf-optional"></div>
+      <p class="hint">Not advertised, so skipped:</p>
+      <div class="pills" id="conf-skipped"></div>
     </div>
 
     <div class="panel reveal d3" data-n="03 · author">
