@@ -445,7 +445,12 @@ fn line_of(r: Result<(), InvocationError>) -> String {
     }
 }
 
-/// One command per line, one result line per command: `set n v`, `setat p n v`, `setnest n k` (the value `{"q":{k:"x"}}`), `setatnest p n k`, `rm n`, `rmat p n`,
+/// `setbig n count` / `setatbig p n count`: a value that is an array of `count` objects `{"a":0}`.
+fn objects_value(count: &str) -> Value {
+    Value::Array((0..count.parse::<usize>().unwrap_or(0)).map(|_| json!({"a": 0})).collect())
+}
+
+/// One command per line, one result line per command: `set n v`, `setat p n v`, `setnest n k` (the value `{"q":{k:"x"}}`), `setatnest p n k`, `setbig n count`, `setatbig p n count`, `rm n`, `rmat p n`,
 /// `pub topic name data`, `fail message` (the invocation returns `probe-failed`).
 fn interpreter() -> NativeHandler {
     Arc::new(|ctx: &mut NativeCtx| {
@@ -459,6 +464,8 @@ fn interpreter() -> NativeHandler {
                 "setat" => line_of(ctx.set_at(a(1), a(2), a(3))),
                 "setnest" => line_of(ctx.set_value(a(1), &json!({"q": {a(2): "x"}}))),
                 "setatnest" => line_of(ctx.set_value_at(a(1), a(2), &json!({"q": {a(3): "x"}}))),
+                "setbig" => line_of(ctx.set_value(a(1), &objects_value(a(2)))),
+                "setatbig" => line_of(ctx.set_value_at(a(1), a(2), &objects_value(a(3)))),
                 "rm" => line_of(ctx.remove(a(1))),
                 "rmat" => line_of(ctx.remove_at(a(1), a(2))),
                 "pub" => line_of(ctx.publish(a(1), a(2), a(3))),

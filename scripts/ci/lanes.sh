@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # lanes.sh: run the black-box suites listed in scripts/ci/lanes.txt, serially or in concurrent lanes
-# (restact#872). CI's `suites` job and `make suites` both call it.
+# (restact#872). CI's `suites-lanes` job and `make suites` both call it.
 #
 #   RESTACT_LANES=1   (default, and the kill switch) every entry serially, in manifest order (warmup, A, B, C), on the
 #                     warmup port; each entry's output streams live
@@ -86,6 +86,7 @@ throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
 HAVE_CG=0; [ -r /sys/fs/cgroup/cpu.stat ] && HAVE_CG=1
 # shellcheck source=scripts/ci/memory-counters.sh
 . ./scripts/ci/memory-counters.sh
+. ./scripts/lib/mono.sh
 
 # --wait is util-linux's; a setsid without it (or none) leaves the entry in the runner's group and only the port is reaped.
 SETSID=""; if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then SETSID="setsid --wait"; fi
@@ -116,7 +117,7 @@ reap_entry_group() {
 run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}, and .mem when it failed
   local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q tp mem=""
   p="$(eff_port "$lane")"; mkdir -p "$d/tmp"
-  read -r a0 b0 <<<"$(throttle)"; t0=$SECONDS
+  read -r a0 b0 <<<"$(throttle)"; t0=$(mono_s)
   if [ "$STREAM" = 1 ]; then
     if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::group::[$lane] $lab"; else echo "=== [$lane] $lab"; fi
     # The entry writes the log file; a background tail follows it to the console. Not a pipe to tee: the shell
@@ -129,7 +130,7 @@ run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}, and .mem w
   else
     exec_entry "$i" "$p" "$d" >"$d/$lab.log" 2>&1; rc=$?
   fi
-  t1=$((SECONDS - t0))
+  t1=$(($(mono_s) - t0))
   # 124 = timeout's own, 137 = killed after --kill-after
   if [ -n "$TO" ] && { [ "$rc" = 124 ] || [ "$rc" = 137 ]; }; then
     if [ "$t1" -ge "$TMO" ]; then echo "FAIL lanes.sh: $lab timed out after ${TMO}s (rc=$rc)" | tee -a "$d/$lab.log"

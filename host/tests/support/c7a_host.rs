@@ -49,6 +49,8 @@ pub fn http() -> ureq::Agent {
 
 #[path = "bound_port.rs"]
 mod bound_port;
+#[path = "../common/drained.rs"]
+mod drained;
 #[path = "worker_parent.rs"]
 pub mod worker_parent;
 #[allow(unused_imports)]
@@ -292,9 +294,7 @@ impl HostProc {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(st) = self.child.try_wait().expect("try_wait") {
-                if let Some(r) = self.reader.take() {
-                    let _ = r.join();
-                }
+                drained::finish(&mut self.reader, &self.log, "stderr");
                 return Some(st);
             }
             if Instant::now() > deadline {

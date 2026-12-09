@@ -83,7 +83,7 @@ used_pct() {
   df --output=pcent "$VOL" | tail -1 | tr -dc '0-9'
 }
 wiped=none
-now="$(date +%s)"
+now="$(date +%s)"  # wallclock-ok: compared with the EPOCH timestamp stored on the volume across runs
 epoch=""
 if [ -e "$VOL/EPOCH" ]; then epoch="$(cat "$VOL/EPOCH")"; fi
 case "$epoch" in ''|*[!0-9]*) epoch="" ;; esac
