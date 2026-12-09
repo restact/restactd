@@ -581,3 +581,48 @@ fn a_hook_run_inside_a_frame_is_not_part_of_the_frames_forfeit() {
         assert!(charged < GRANT / 2, "{n} the writer ran for milliseconds but was charged {charged} of its {GRANT} grant");
     }
 }
+
+/// A worker sends each trapped frame's forfeit to its parent so a kill can charge it. Two children loop and trap
+/// under a parent that catches them: the figures reported are the two forfeits the tree was charged, one each, and
+/// what remains of the charge is the pool's measure of a few instructions.
+#[test]
+fn a_tree_of_trapping_children_reports_exactly_the_forfeits_it_charged() {
+    const CHILD_GRANT: u64 = 100_000_000;
+    let rig = rig(Be::InProc, Stored::Mem);
+    let child = route("child");
+    let parent = route("parent");
+    deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), Limits { fuel: CHILD_GRANT, ..limits() }, None, false);
+    deploy(&rig, &parent, &composing_guest_calls(&child, 2, false), limits(), Some(&child), false);
+    crate::frames::tests_forfeits::start();
+    let (result, charged) = run(&rig, &parent);
+    let reported = crate::frames::tests_forfeits::take();
+    assert!(result.is_ok(), "the parent catches both traps: {result:?}");
+    assert_eq!(reported.len(), 2, "one forfeit per trapped child: {reported:?}");
+    assert!(reported.iter().all(|f| *f >= MIN_BURNED), "each child burned the loop before it trapped: {reported:?}");
+    let sum: u64 = reported.iter().sum();
+    assert!(charged >= sum, "the charge includes every reported forfeit: {charged} under {sum}");
+    assert!(charged - sum < MIN_BURNED, "what the charge holds beyond the forfeits is only the pool's small measure: {charged} against {sum}");
+}
+
+/// A hook a write fires is its own tree, billed to its registrant, so its trap's forfeit is not the caller's and is
+/// never reported to the parent. The writer traps at once, so what it reports is far below the hook's.
+#[test]
+fn a_hook_that_traps_inside_a_request_reports_nothing() {
+    const GRANT: u64 = 100_000_000_000;
+    let rig = rig(Be::InProc, Stored::Mem);
+    let root = format!("tfr{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let object = format!("{root}/o1");
+    let mut o = opts(VerbKind::Action, false, false);
+    o.limits = Limits { fuel: GRANT, wall_clock_ms: 1_000, ..Limits::default() };
+    o.policy = crate::policy::Policy::default_for("bob");
+    rig.exec.deploy(&format!("{object}:onCreate"), &guest(false, "(loop $l (br $l))"), o).expect("deploys the hook");
+    let writer = format!("{root}/w:run");
+    deploy(&rig, &writer, &write_then_trap_guest(&object), Limits { fuel: GRANT, ..limits() }, None, true);
+    crate::frames::tests_forfeits::start();
+    let (result, _charged) = run(&rig, &writer);
+    let reported = crate::frames::tests_forfeits::take();
+    assert!(matches!(&result, Err(InvokeError::Trap(_))), "the writer traps after its write: {result:?}");
+    let hook_charged = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
+    assert!(hook_charged > GRANT / 2, "the hook ran to its wall and trapped, so it had a forfeit to report: {hook_charged}");
+    assert!(reported.iter().sum::<u64>() < GRANT / 2, "the hook's forfeit was reported as the request's: {reported:?}");
+}
