@@ -439,7 +439,7 @@ wf = yaml.safe_load((repo / ".github/workflows/ci.yml").read_text())
 errs = []
 def norm(s): return re.sub(r"\s+", " ", str(s).replace("${{", "").replace("}}", "")).strip()
 heavy = {n: j for n, j in wf["jobs"].items() if "arc-restact" in str(j.get("runs-on"))}
-want = {"lint-test", "suites", "postgres", "otel", "wasm-runner"}
+want = {"lint-test", "gate", "suites-host", "suites-lanes", "postgres", "otel", "wasm-runner"}
 if set(heavy) != want:
     errs.append(f"arc-restact jobs are {sorted(heavy)}, expected {sorted(want)}")
 for n, j in wf["jobs"].items():
@@ -486,7 +486,7 @@ for f in tracked:
         txt = "\n".join(re.sub(r"(^|\s)#.*", "", l) for l in txt.splitlines())
     if "/restact-ci" in txt: errs.append(f"{f}: /restact-ci may appear only in workdir.sh and its test")
 for e in errs: print("FAIL static guard:", e)
-if not errs: print("ok   static guard: five arc-restact jobs gated, rust-cache conditioned, /restact-ci confined")
+if not errs: print("ok   static guard: seven arc-restact jobs gated, rust-cache conditioned, /restact-ci confined")
 sys.exit(1 if errs else 0)
 PY
 

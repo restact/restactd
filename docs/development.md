@@ -84,7 +84,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
 | `make host-doc` | `cargo doc` for the restactd library with `postgres`, `otel` and `openbao`: a missing doc comment on a public item or a broken doc link fails, as in CI's lint-test job |
 | `make smoke` / `make conformance` | the headline black-box suites |
-| `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
+| `make suites` | the CI `suites-host` and `suites-lanes` jobs: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
 
 Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
@@ -209,11 +209,20 @@ curl localhost:8080/healthz          # -> ok
 ## Pull requests
 
 Before you open a pull request, run `make ci` and the suites that cover your change. A draft pull
-request runs only the light CI jobs: the static guards, the plugin lint and the supply-chain scans.
+request runs only the light CI jobs: the static guards, the plugin lint, the supply-chain scans and the
+final `suites` check (which passes at once when the classifier skipped the heavy jobs).
 The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the
-change touches its inputs. A pull request that is ready for review also runs the heavy jobs: clippy
-and the unit tests first, then restactd's own tests and the black-box suites. Each later push runs
-them again, so a draft is a cheap place for work in progress.
+change touches its inputs. A pull request that is ready for review also runs the heavy jobs. A compile
+gate (`make check-unsafe` and the workspace clippy) runs first, and `lint-test` (the full clippy and the
+unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-host`), the black-box
+suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
+on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final
+`suites` job. It passes when the gate and both suites jobs succeeded, or when the classifier skipped them
+on purpose (a docs-only change). A part that was skipped behind a red gate fails it, and so does a
+cancelled run: the job runs even then, because GitHub counts a skipped required check as passing. Each later push runs
+the heavy jobs again and cancels the earlier run, so a draft is a cheap place for work in progress. On
+`main` a run that has started always finishes: it is the integration check, and only `main` saves the rust
+caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
 
 Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
 runs, and pull requests, forks included. The self-hosted runners serve the repository only while it is
@@ -246,7 +255,7 @@ top-level Markdown and licence files. Test hosts seed fixture pages rather than 
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list.
 
-The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites` job, and the
+The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
 QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make quickjs-memlimit-asan`)
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
@@ -270,7 +279,7 @@ Every other test already runs without the feature in `host-tests.sh`, and `clipp
 
 ### Suite lanes
 
-The `suites` job runs every black-box suite through one script,
+The `suites-lanes` job runs every black-box suite through one script,
 [`scripts/ci/lanes.sh`](../scripts/ci/lanes.sh), from one manifest,
 [`scripts/ci/lanes.txt`](../scripts/ci/lanes.txt); `make suites` runs the same pair, so local and CI
 runs cover the same list. `make check-lanes` (a static gate) fails when a `scripts/*-test.sh` suite is
@@ -280,9 +289,9 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 
 | Setting | Meaning |
 |---|---|
-| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. |
+| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. In CI the `suites-lanes` job and its lanes step get 130 and 120 minutes, against 75 and 65 for three lanes. |
 | `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `<base>/<lane>/tmp`; `<base>` is `$RUNNER_TEMP/lanes` in CI and a fresh `mktemp -d "$TMPDIR/lanes.XXXXXX"` (printed) locally. |
-| repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
+| repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1); the workflow's timeouts follow it. |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
 | `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry; both run unless `false`, so `make suites` runs them, and CI passes the classifier's `mcp` and `plugins_e2e` results. |
 | `RESTACT_GUESTS_PREBUILT=1` | exported by `lanes.sh` to every suite: they skip their example (`cargo component build` and SDK) and runner builds and exit 2 if a `.wasm` is missing, so no lane rewrites a file another lane reads. Unset (a standalone run), suites build their own guests. |
