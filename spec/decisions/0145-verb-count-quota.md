@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0145 - Per-owner deployed-verb quota (restactd#988)
 
-Amended by [ADR-0193](0193-startup-seeding.md) (D5): seeded verbs are the boot verbs; they are never refused and count toward `anonymous`.
+Amended by [ADR-0193](0193-startup-seeding.md) (D4): seeded verbs are the boot verbs; they are never refused and count toward `anonymous`.
 
 Accepted 2026-11-04 by Chris Byrd (approved for the first release). Follows ADR-0129 (the object
 count cap) and applies the same shape to deployed verbs; it changes nothing in that ADR. No feature token. **No `wit/` change**, no draft, registry or

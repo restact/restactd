@@ -11,7 +11,7 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
 
-Amended by [ADR-0193](0193-startup-seeding.md): the example Python verbs are seed content from `site/examples/`, applied through `RESTACT_SEED_DIRS`; the host builds none of them.
+Amended by [ADR-0193](0193-startup-seeding.md) (D1): the example Python verbs are seed content from `site/examples/`, applied through `RESTACT_SEED_DIRS`; the host builds none of them.
 
 
 ## Context

@@ -1784,14 +1784,10 @@ pub(crate) const TARGET_WEBHOOK_AUDIT: &str = "restact.webhook.audit";
 /// with `…,restact.guest=off,restact.guest.audit=info` (the documented
 /// residual cluster 4's own audit lines already use).
 pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets";
-/// ADR-0100 B.6 cluster 7a, rule 8: the seed apply's prepare-phase failures. A seeded script's compile-time
-/// syntax check can return `InvokeError::Guest`'s own interpreter-produced parse-error text, the same
-/// `Guest`-tagged variant a genuine untrusted verb-deploy failure produces, and the interpreter echoes the
-/// seed source's identifiers and string literals verbatim, raw newlines included. That is guest-authored text in
-/// the rule-8 sense even though the route is operator-configured, so it rides this `restact.guest.`-prefixed
-/// target. Every other seed and runner-registration line stays on the plain [`TARGET_BOOT`] above: those paths
-/// call `compile_code` only, whose `DisallowedImport` name `DeployError`'s `Display` cleans, so no line can be
-/// forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict table).
+/// The seed apply's prepare-phase failures (ADR-0100 rule 8). A seeded script's syntax-check error is the
+/// interpreter's own text, which echoes the source's identifiers and raw newlines, so it is guest-authored even
+/// though the route is operator-configured. Every other seed and runner-registration line stays on [`TARGET_BOOT`]
+/// above: its error text is host-made, so no line can be forged.
 pub(crate) const TARGET_GUEST_BOOT: &str = "restact.guest.boot";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own

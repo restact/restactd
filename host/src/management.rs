@@ -1736,18 +1736,22 @@ fn resolve_verify(
     Ok(warnings)
 }
 
-pub(crate) const NATIVE_KEY_DETAIL: &str = "the verb at this route is provided by the server and cannot be written";
-pub(crate) const NATIVE_SHADOW_DETAIL: &str = "a server-provided verb covers this route";
+const NATIVE_KEY_DETAIL: &str = "the verb at this route is provided by the server and cannot be written";
+const NATIVE_SHADOW_DETAIL: &str = "a server-provided verb covers this route";
+
+/// The fixed refusal text for a native-verb conflict, shared by the HTTP plane and the seeder. It names no route.
+pub(crate) fn native_conflict_detail(conflict: NativeConflict) -> &'static str {
+    match conflict {
+        NativeConflict::Key => NATIVE_KEY_DETAIL,
+        NativeConflict::Shadow => NATIVE_SHADOW_DETAIL,
+    }
+}
 
 /// ADR-0052 sub-decision 2: a write at a native verb's own route is refused 403 whatever the native's `shadow`,
 /// as is a definition that would win over a `Shadow::Deny` native. The fixed details name no native route. The
 /// callers have already refused an anonymous caller on an auth host.
 fn native_write_refusal(conflict: NativeConflict, route: &str) -> Response {
-    let detail = match conflict {
-        NativeConflict::Key => NATIVE_KEY_DETAIL,
-        NativeConflict::Shadow => NATIVE_SHADOW_DETAIL,
-    };
-    problem(StatusCode::FORBIDDEN, "forbidden", detail.into(), route)
+    problem(StatusCode::FORBIDDEN, "forbidden", native_conflict_detail(conflict).into(), route)
 }
 
 /// The kind of native-verb conflict a verb-property write can have, or `None` for a method and property that

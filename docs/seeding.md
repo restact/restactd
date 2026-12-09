@@ -10,7 +10,7 @@ RESTACT_SEED_DIRS=/srv/seed/verbs:/srv/seed/pages restactd
 
 The variable is a `PATH`-style list (`:`). Directories are applied in the order listed, and each is its own root: a manifest
 names files relative to its own directory and cannot reach outside it. A relative directory resolves against the working
-directory once, at boot. Only the serving process reads the variable.
+directory each time the list is read: at boot, at every `POST /admin/reset` and in `restactd audit`. The serving process and `restactd audit` read the variable; isolation workers never do.
 
 The repository carries three bundles you can point it at: `examples/` (the demo verbs and the two document renderers),
 `site/examples/` (the JavaScript and Python sample verbs) and `docs/` (these pages as `docs/<name>` objects). `make run` and

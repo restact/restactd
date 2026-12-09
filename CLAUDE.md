@@ -172,6 +172,7 @@ below are the ones a session can break by not knowing them:
   downgradeable modes (`disable`/`allow`/`prefer`) are refused unless
   `RESTACT_PG_ALLOW_PLAINTEXT=1`, a loopback/dev opt-out. `RESTACT_DATABASE_URL` on a binary built
   without the `postgres` feature refuses to start.
+- **Seeding is operator-only and strict (ADR-0193).** A bad seed entry, or an `optional` entry whose file exists but is unreadable, refuses boot (exit 1); only a missing file is skipped. `scripts/lib/test-host.sh` exports a default `RESTACT_SEED_DIRS` for suite hosts, so a test of the unseeded host sets it empty.
 - **Identity key and mode boot refusals (ADR-0173).** A store that holds data but has no identity key refuses to boot until `restactd identity-key create` is run or `RESTACT_IDENTITY_DISCLOSE_REAL=1` is set; data written under an identity mode that differs from the one `RESTACT_IDENTITY_DISCLOSE_REAL` asks for refuses until the setting matches or `restactd identity-key mode <pairwise|real>` runs; stored real subjects compared against `subject()` no longer match.
 - **The bridge scopes other principals' actions (ADR-0190).** With a bearer, `restact mcp`'s default `RESTACT_MCP_FOREIGN_ACTIONS=read-only` sends another principal's actions with `Restact-Write-Scope: none`, and refuses them on a host that lacks `invocation-write-scope` or the ownership marker. A fixture that tests the host's own answers through the bridge sets `allow`.
 - **Egress boot interlock (ADR-0094).** `RESTACT_EGRESS_ALLOW` without the ADR-0087 secrets

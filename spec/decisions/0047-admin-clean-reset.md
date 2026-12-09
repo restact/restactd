@@ -11,7 +11,7 @@ summary: >-
 
 **Amended (2026-12-08, restactd#1405):** a reset whose quiesce cannot complete refuses with `503` and changes nothing; see the amendment at the end.
 
-**Amended by [ADR-0193](0193-startup-seeding.md) (2026-12-09):** a reset plans the `RESTACT_SEED_DIRS` manifests before it wipes and re-applies them after; a plan error refuses the reset with `500` and wipes nothing.
+**Amended by [ADR-0193](0193-startup-seeding.md) (D6, 2026-12-09):** a reset plans the `RESTACT_SEED_DIRS` manifests before it wipes and re-applies them after; a plan error refuses the reset with `500` and wipes nothing.
 
 ## Context
 

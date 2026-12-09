@@ -54,7 +54,7 @@ start_host_same() {
   run_host RESTACT_DATA_DIR="$DATA" "${sd[@]}" "$@"
   wait_up || { bad "host failed to start (see $LOG)"; return 1; }
 }
-# refuses DESC DIRS [KEY=VAL...] - the host exits 1 by itself and the store holds nothing named sdprobe.
+# refuses DESC DIRS [KEY=VAL...] - the host exits 1 by itself and the store holds nothing named $REFUSE_PROBE (default sdprobe).
 refuses() {
   local d="$1" dirs="$2"; shift 2; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-seed.XXXXXX")"
@@ -62,7 +62,7 @@ refuses() {
   if test_host_wait_exit "$HOST" 60 curl -sf "$B/healthz" && [ "$TEST_HOST_EXIT" = 1 ]; then ok "$d (exit 1)"
   else bad "$d - wanted exit 1, got: $(test_host_not_refused "$LOG")"; fi
   HOST=
-  grep -rqa sdprobe "$DATA/store" 2>/dev/null && bad "$d - the store holds the earlier valid entry" || ok "$d - nothing written"
+  grep -rqa "${REFUSE_PROBE:-sdprobe}" "$DATA/store" 2>/dev/null && bad "$d - the store holds what the bundle would write" || ok "$d - nothing written"
 }
 mint() { RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$1" --ttl 10m; }
 # mkbundle DIR MANIFEST - a seed directory with the manifest and the stock files.
@@ -199,10 +199,14 @@ cells() {
     inlog "[$p] the summary counts the two failures" 'seed: .*failed 2'
     code "[$p] a native that allows shadowing leaves the route to the seed" 200 "$B/v1/ctr/7:bump/meta"
     code "[$p] control: another route of the bundle was seeded" 200 "$B/v1/sdnat/{id}:go/meta"
-    code "[$p] no record was stored at the native's key" 404 "$B/v1/ctr/{id}:bump/history"
-    mkbundle "$W/$p-nat2" '{"restact_seed":1,"entries":[{"verb":"ctr/{id}:bump","module":"ok.js"}]}'
-    refuses "[$p] a required entry at a native's key refuses the boot" "$W/$p-nat2" RESTACT_DEMO_NATIVE=1 "$@"
-    inlog "[$p] ... naming the route" 'ctr/{id}:bump'
+    # A native's history is always 404, so look again on the same data without the native or the seed.
+    start_host_same "" "$@" || return 0
+    code "[$p] nothing was stored at the native's key" 404 "$B/v1/ctr/{id}:bump/history"
+    code "[$p] nothing was stored under the shadow-denying native" 404 "$B/v1/notes/7:get/history"
+    code "[$p] control: the allowed route's record is there" 200 "$B/v1/ctr/7:bump/history"
+    mkbundle "$W/$p-nat2" '{"restact_seed":1,"entries":[{"verb":"notes/7:get","module":"ok.js","kind":"function"}]}'
+    REFUSE_PROBE='notes/7' refuses "[$p] a required entry under a shadow-denying native refuses the boot" "$W/$p-nat2" RESTACT_DEMO_NATIVE=1 "$@"
+    inlog "[$p] ... naming the route" 'notes/7:get'
   fi
   # The repository bundles hold no native's route.
   start_host "$PWD/examples:$PWD/site/examples:$PWD/scripts/fixtures/docs" RESTACT_DEMO_NATIVE=1 "$@" || return 0

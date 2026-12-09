@@ -57,7 +57,8 @@ hash. A verb's owner is checked and its code compiled outside every lock; then, 
 owner is checked again, the object-binding gate runs as the anonymous principal, and the deploy commits. The deploy proceeds only
 when the route is absent or owned by `anonymous` and the gate admits the anchor. An object write goes through `object_put` as the
 anonymous principal: the ACL, the creation gate, the ancestor guard, hooks and events, as any write. No deployer is recorded
-(ADR-0089).
+(ADR-0089). A verb entry at a native verb's route, or under a native that denies shadowing, fails as the HTTP deploy is
+refused (ADR-0052).
 
 ### D5 — Failure
 A plan error refuses boot (exit 1) and writes nothing. An entry marked `optional` is skipped when its file or language tier is

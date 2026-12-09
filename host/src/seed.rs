@@ -883,10 +883,7 @@ fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Res
     // The same refusal an HTTP deploy gets (ADR-0052): a record stored at a native's key would never be served, and one
     // that wins over a shadow-denying native would hide it. The registry is fixed at boot, so once is enough.
     if let Some(conflict) = state.exec.native_write_conflict(&v.route, crate::registry::NativeWrite::Define) {
-        return Err(Failure::new(match conflict {
-            crate::registry::NativeConflict::Key => crate::management::NATIVE_KEY_DETAIL,
-            crate::registry::NativeConflict::Shadow => crate::management::NATIVE_SHADOW_DETAIL,
-        }));
+        return Err(Failure::new(crate::management::native_conflict_detail(conflict)));
     }
     // Before any compile is paid for, and again under the section's lock.
     check_owner(state, &v.route)?;

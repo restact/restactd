@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0135 — Install layout and script-runner lookup (restact#485, restact#516)
 
-Amended by [ADR-0193](0193-startup-seeding.md) (D2): seeding has no layout defaults; with `RESTACT_SEED_DIRS` unset the host seeds nothing in every layout.
+Amended by [ADR-0193](0193-startup-seeding.md) (D1): seeding has no layout defaults; with `RESTACT_SEED_DIRS` unset the host seeds nothing in every layout.
 
 Accepted 2026-10-29. The release design rulings of 2026-10-20 (decisions 4 and 5: runner
 hashes baked into release binaries, and no seeding from the working directory in an installed

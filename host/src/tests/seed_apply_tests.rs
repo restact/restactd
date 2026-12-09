@@ -431,7 +431,8 @@ fn native_at(exec: &WasmtimeExecutor, route: &str, allow: bool) {
 
 #[test]
 fn a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_one_under_an_allowing_one_is_not() {
-    let r = rig_with(ObjectBinding::Implicit, |e| {
+    // A coupled binding, which is where a deploy creates its anchor object.
+    let r = rig_with(ObjectBinding::Strict, |e| {
         native_at(e, "nk/{id}:t", false);
         native_at(e, "na/{id}:t", true);
     });
@@ -446,6 +447,8 @@ fn a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_on
     assert!(boot.iter().any(|l| l.contains("nk/{id}:t") && l.contains("cannot be written")), "the native's own key: {boot:?}");
     assert!(boot.iter().any(|l| l.contains("nk/7:t") && l.contains("covers this route")), "below a shadow-denying native: {boot:?}");
     assert!(!registered(&r, "nk/7:t") && r.st.exec.verb_code("nk/7:t").is_none());
+    assert!(!r.store.get_attrs("na/7").expect("read").is_empty(), "control: a seeded verb leaves its anchor object, so the next check can fail");
+    assert!(r.store.get_attrs("nk/7").expect("read").is_empty(), "a refused verb leaves no anchor object behind");
     assert!(registered(&r, "na/7:t"), "a native that allows shadowing leaves the route to the seed");
     assert!(registered(&r, "nk/{id}:other"), "another verb name on the same object is no conflict");
     assert!(!r.probe.prepared_routes().iter().any(|p| p.starts_with("nk/") && p.ends_with(":t")), "nothing compiled for a refused route");

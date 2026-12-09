@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0085 — Governed creation: every new object is under a governing anchor or self-anchoring (`RESTACT_GOVERNED_CREATION`)
 
-Amended by [ADR-0193](0193-startup-seeding.md): the startup seeder writes as the anonymous principal through the creation gate and the object-binding gate, as any write does.
+Amended by [ADR-0193](0193-startup-seeding.md) (D4): the startup seeder writes as the anonymous principal through the creation gate and the object-binding gate, as any write does.
 
 ## Context
 
