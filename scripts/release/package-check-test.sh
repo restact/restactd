@@ -44,11 +44,9 @@ recipe="$(sed -n '/^package-check:/,/^$/p' "$R/Makefile")"
 body="$recipe"
 for sc in $(printf '%s' "$recipe" | grep -oE 'scripts/[A-Za-z0-9_./-]+\.sh'); do [ -f "$R/$sc" ] && body="$body
 $(cat "$R/$sc")"; done
-if printf '%s' "$body" | grep -qE '(sed|grep -v|awk|tomllib|toml).*publish'; then ok "package-check strips publish = false in the scratch copy"
-else bad "make package-check must strip 'publish = false' in the scratch copy (sed/grep -v/awk over Cargo.toml)"; fi
 for tok in 'git archive' '--workspace' '--no-verify' '--offline' '--locked'; do
   if printf '%s' "$body" | grep -qF -e "$tok"; then ok "package-check builds on a scratch copy: uses '$tok'"
-  else bad "make package-check / package-check.sh must use '$tok' (git archive -> strip publish = false -> cargo package --workspace --no-verify --offline --locked)"; fi
+  else bad "make package-check / package-check.sh must use '$tok' (git archive -> cargo package --workspace --no-verify --offline --locked)"; fi
 done
 if python3 -I - "$R/.github/workflows/ci.yml" <<'PY'
 # A text scan, not PyYAML: this test runs in the heavy job, whose runner has no PyYAML.

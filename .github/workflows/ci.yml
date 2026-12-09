@@ -478,8 +478,8 @@ jobs:
       # The verb templates and the marked whole-crate blocks of docs/guides/rust.md built against the in-tree SDK (restactd#925).
       - name: Rust guide snippets and verb templates compile
         run: make check-rust-snippets
-      # The four publishable crates packaged for real on a scratch copy of the checkout (publish = false stripped
-      # there): file lists, .crate sizes and the wit/migrations/README rules of scripts/release/package-check.sh. Uploads nothing.
+      # The four publishable crates packaged for real on a scratch copy of the checkout: file lists, .crate sizes
+      # and the wit/migrations/README rules of scripts/release/package-check.sh. Uploads nothing.
       - name: crates package cleanly (restact#485)
         run: make package-check
       - name: package-check fixture tests (restact#485; needs the warm CARGO_HOME of this job)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # T4: the publish metadata every crates.io crate needs (release.md 6.2), read with `cargo metadata
-# --no-deps --offline` (no compile). `publish = false` STAYS until the flip-day change, so it is asserted.
+# --no-deps --offline` (no compile). Each crate is publishable, so `publish` must not restrict it.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; R="$(cd "$here/../.." && pwd)"
 cd "$R" || exit 2
@@ -27,7 +27,7 @@ for n in sorted(want):
     d = os.path.dirname(p["manifest_path"])
     if not rd: errs.append("readme not declared")
     elif not os.path.isfile(os.path.join(d, rd)): errs.append("readme %s does not exist in the crate dir" % rd)
-    if p.get("publish") != []: errs.append("publish = false must stay until the flip-day change, got %r" % p.get("publish"))
+    if p.get("publish") is not None: errs.append("publish must not be restricted (publishable crate), got %r" % p.get("publish"))
     # include: declared in the manifest text (cargo metadata does not expose it)
     txt = open(p["manifest_path"]).read()
     if not any(l.strip().startswith("include") for l in txt.splitlines()): errs.append("no include list in Cargo.toml")

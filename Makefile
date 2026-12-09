@@ -429,7 +429,7 @@ check-host-wit: ## host/wit is a byte-identical copy of wit/ in both directions 
 check-host-wit-selftest: ## Self-test of check-host-wit.sh (edited, missing and extra files), plus the real-tree vendoring
 	bash scripts/check-host-wit-selftest.sh
 
-package-check: ## Package the four publishable crates on a scratch copy (publish = false stripped) and check file lists + .crate sizes (offline)
+package-check: ## Package the four publishable crates on a scratch copy and check file lists + .crate sizes (offline)
 	bash scripts/release/package-check.sh
 
 package-check-verify: ## package-check, but cargo also builds each .crate and resolves against crates.io (network; the weekly workflow runs it)

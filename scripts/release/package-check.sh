@@ -3,7 +3,7 @@
 #   package-check.sh --listing-dir DIR   check DIR/<crate>.list (the .crate's file list) and
 #                                        DIR/<crate>.bytes (the .crate size in bytes)
 #   package-check.sh                     build the real .crate files on a scratch copy (release.md 6.4), then check them:
-#                                        git archive of the checkout -> strip `publish = false` ->
+#                                        git archive of the checkout ->
 #                                        cargo package --workspace --no-verify --offline --locked
 #   package-check.sh --verify            the same, but cargo also builds each .crate from its unpacked contents and
 #                                        resolves against the live crates.io index (no --no-verify, no --offline): the
@@ -32,9 +32,7 @@ if [ -z "$dir" ]; then
   git rev-parse --git-dir >/dev/null 2>&1 || { echo "package-check: not a git checkout ($ROOT)" >&2; exit 2; }
   tree="$(git stash create 2>/dev/null)"; [ -n "$tree" ] || tree=HEAD
   git archive "$tree" | tar -x -C "$work/src" || { echo "package-check: git archive failed" >&2; exit 1; }
-  # The manifests say publish = false until the flip-day change; the scratch copy drops it so cargo packages them.
   rm -f "$work/src/mise.toml"   # an untrusted mise config would stop the cargo shim
-  find "$work/src" -name Cargo.toml -not -path '*/examples/*' -not -path '*/sdk/*' -exec sed -i '/^publish = false[[:space:]]*$/d' {} +
   ( cd "$work/src" && CARGO_TARGET_DIR="$work/target" cargo package --workspace ${pkgflags[@]+"${pkgflags[@]}"} --locked --allow-dirty >&2 ) \
     || { echo "package-check: cargo package --workspace failed" >&2; exit 1; }
   for c in $CRATES; do
