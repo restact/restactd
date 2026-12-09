@@ -17,7 +17,7 @@
 # release" attack window. Security updates for KNOWN advisories are still raised
 # promptly (the cooldown governs routine version bumps).
 #
-# PR volume: every heavy CI run costs ~70 minutes on the one arc-restact runner, so the
+# PR volume: every heavy CI run costs ~70 minutes of runner time, so the
 # low-risk ecosystems (example verbs, docs-site npm, GitHub Actions, Docker, Compose, pip)
 # share ONE weekly multi-ecosystem PR (`weekly-tooling`). The host workspace and the
 # runner TCBs keep their own PRs: a bump there is reviewed on its own. A member entry

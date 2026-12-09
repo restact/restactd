@@ -180,4 +180,4 @@ arguments by keyword as well as by position; every other call is positional only
   [docs/authoring-verbs.md](../docs/authoring-verbs.md#python-server-side-no-toolchain)).
 - **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and Rust-as-source — any source the host can
   compile to a `rest-act:plugin@0.1.0` component via a sandboxed build step (deferred;
-  [source-languages registry](https://github.com/stackumi/restact/blob/main/registries/source-languages.md)).
+  [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md)).

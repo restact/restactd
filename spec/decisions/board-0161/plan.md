@@ -18,7 +18,7 @@ decided, and ADR-0161 states each as current design:
   survive a restart) are approved.
 
 Written 2026-11-10 by the architect for the release coordinator. Design: ADR-0161 (accepted, on
-`feat/975-http-verbs` in `.claude/worktrees/fix-975`). Normative text: stackumi/restact PR #90,
+`feat/975-http-verbs` in `.claude/worktrees/fix-975`). Normative text: restact/restact PR #90,
 `draft-byrd-restact-http-verbs-00` (every decision item approved: 3, 4 and 6 to 10 earlier, 1, 2
 and 5 on 2026-11-10; the approved sentences still have to be written into the PR, and section 7
 item 7 says which one changes under S-2 A). The 2026-11-05 maintainer decisions on the security review (restactd#975
@@ -1281,7 +1281,7 @@ items 2, 13 and 14 riding along; each token's set gates its flip once PR #90 car
 ## 8. Issues to file after the release
 
 The board's follow-ups (`spec/decisions/board-0161/board-report.md`, "Post-release issues"). None is filed yet;
-each becomes a `gh issue create` in stackumi/restactd with the post-release Program:
+each becomes a `gh issue create` in restact/restactd with the post-release Program:
 - An owner-facing verification status for a verify-gated verb.
 - `restact webhook sign`, to sign a test delivery from the CLI.
 - An owner-only `forget` for a replay identity.

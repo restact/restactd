@@ -12,20 +12,20 @@ Numbered 0114 so it no longer shares a number with [ADR-0057](0057-windowed-quot
 
 [ADR-0056](0056-presentation-verbs.md) introduced presentation verbs and the
 `application/vnd.restact.ui+json` media type, with the node catalog described by a draft
-[`spec/presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) and defined in practice by the reference
+[`spec/presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) and defined in practice by the reference
 client. Two parallel renderer implementations existed and had quietly diverged: the per-node field
 contracts (what a conforming client consumes, and how it degrades absent or malformed input) lived
 only in code.
 
 ## Decision
 
-1. **Promote [`spec/presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) to normative.** It carries
+1. **Promote [`spec/presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) to normative.** It carries
    RFC-2119/8174 key words and an explicit client **conformance requirements** section: text-node-only
    rendering, route validation before any fetch (including resolvability: a client MUST NOT fetch an
    unresolvable route), inert unknown-node placeholders, unknown-field tolerance, safe-scheme URL
    restriction, a `page` root, and `kind=function` for UI-producing verbs.
 2. **Split the node vocabulary into a registry:**
-   [`spec/registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md), the **REST:ACT UI
+   [`spec/registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md), the **REST:ACT UI
    Catalog Node Types registry**: all entries **provisional**, registration policy **Specification
    Required**, and **additive-only** (a registered node type is never removed or redefined; inert
    unknown-type degradation is the versioning mechanism). Each entry states the fields a conforming
@@ -36,7 +36,7 @@ only in code.
 3. **The stackumi client is the conformance reference implementation**
    (`spec/presentation-verbs.md` names it). The contract is the spec plus the registry, not any one
    implementation.
-4. **IANA additions** in [`spec/draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md):
+4. **IANA additions** in [`spec/draft-byrd-restact-protocol-00.md`](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md):
    the UI Catalog Node Types registry, the `application/vnd.restact.ui+json` media type, and the
    `presentation-verbs` feature token in the feature-tokens registry request.
 

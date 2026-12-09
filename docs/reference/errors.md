@@ -1,6 +1,6 @@
 # Errors and status codes
 
-restactd reports errors as RFC 9457 problem documents with two extension members, `restact_code` and `restact_verb`. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/stackumi/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
+restactd reports errors as RFC 9457 problem documents with two extension members, `restact_code` and `restact_verb`. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/restact/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
 
 ## Response shape
 
@@ -135,4 +135,4 @@ One code belongs to restactd alone. A client should act on its status and not re
 
 - [HTTP API](../http-api.md) for the routes that return these errors.
 - [Troubleshooting](../operate/troubleshooting.md) for fixing the common ones.
-- The [REST:ACT specification](https://github.com/stackumi/restact) for the normative error rules.
+- The [REST:ACT specification](https://github.com/restact/restact) for the normative error rules.

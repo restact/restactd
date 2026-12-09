@@ -14,7 +14,7 @@ ADR-0128 (D3: a third credential source, the grant context; the client still doe
 mints at the exchange) · **Feature token:** none of its own; it reads `delegated-tokens` and
 `delegated-client-actors` · **Driven by:** restactd#1845 · **Relates to:** ADR-0109 (D3, D7, D8, D12, honest
 limit 8), ADR-0188 (the facet admits delegated tokens), ADR-0190 (the bridge's foreign-action gate),
-stackumi/restact#245 (a sign-in page contract), restactd#510, restactd#527. No draft, `wit/`, x-restact schema or
+restact/restact#245 (a sign-in page contract), restactd#510, restactd#527. No draft, `wit/`, x-restact schema or
 registry change.
 
 ## Context
@@ -40,7 +40,7 @@ does not mint. Both variables `RESTACT_TOKEN` and `RESTACT_MCP_BEARER` override 
 Facts that shape the design:
 
 - The D8 sign-in flow needs a page that creates the grant in the user's browser. No restactd route serves one,
-  and the Delegation draft does not say where the page lives or what it takes (stackumi/restact#245).
+  and the Delegation draft does not say where the page lives or what it takes (restact/restact#245).
 - A delegated token is refused `403` `delegation-bound` on the grants API, so only the user's own credential
   can create, renew or revoke a grant. Actor-side relinquishing is undecided (ADR-0109, "Not decided here").
 - The host limits failed exchanges (20 per actor and 60 per source per minute), never successful ones.
@@ -61,7 +61,7 @@ send, and every host rule applies. The user's bearer comes from the selected con
 `RESTACT_TOKEN` or `--token-stdin`.
 
 Why: it works on any server that advertises `delegated-client-actors`, with no host, draft or conformance
-change. The browser flow waits for stackumi/restact#245.
+change. The browser flow waits for restact/restact#245.
 
 ### D2. Commands
 
@@ -254,7 +254,7 @@ grant, and the grant by the user. No invariant in `CLAUDE.md` is weakened.
 
 - **Browser sign-in now (D1).** About 300 lines in the CLI plus a page on each server, and the page's address and
   parameters would need a Delegation draft change. It serves the user who can sign in only through a browser.
-  Deferred to stackumi/restact#245, not rejected. Doing both now costs both and still waits on the draft.
+  Deferred to restact/restact#245, not rejected. Doing both now costs both and still waits on the draft.
 - **`restact login` and `logout` (D2).** Shorter, but "login" reads as the user signing in, which `context add`
   already does. **Only `context add --grant`:** smaller help, but listing, renewing and revoking would still need
   `curl`.
@@ -330,7 +330,7 @@ Four PRs, each opened with test-engineer's failing tests, then the implementer, 
 - **Off Unix** the owner and mode checks assume a safe file. That matters only if Windows becomes a release
   target.
 - **A user who can sign in only through a browser** (behind an authenticating proxy) cannot use the direct flow
-  until stackumi/restact#245 lands.
+  until restact/restact#245 lands.
 
 ## References
 
@@ -338,7 +338,7 @@ Four PRs, each opened with test-engineer's failing tests, then the implementer, 
   D5), ADR-0188, ADR-0190, stackumi ADR-0052.
 - The Delegation draft: the grants API, the token exchange, §Client actors.
 - RFC 8693 (token exchange), RFC 7636 (PKCE), RFC 8252 (native apps), RFC 9700 (refresh-token rotation).
-- restactd#1845, stackumi/restact#245, restactd#510, restactd#527.
+- restactd#1845, restact/restact#245, restactd#510, restactd#527.
 - Code: `host/src/grants.rs` (TTLs, failure limits, exchange, redeem), `cli/src/config.rs` (checked open, token
   precedence), `cli/src/context.rs` (context names), `cli/src/mcp/target.rs` (bridge bearer and listening rule),
   `cli/src/client.rs` (no redirects), `cli/docs/mcp/DESIGN.md`, `docs/cli.md`.
