@@ -90,16 +90,21 @@ not an option: the script writes it.
   its own catch, finally and disposal are skipped, and the call ends `script-error`.
 
   What remains. After a refusal the engine stops at the next poll, on return from the native call, and at the entry of
-  any handler. When an opcode itself ignores a refused allocation, the straight-line bytecode up to the next of those
-  points can still run, but it can make no call, run no loop and enter no handler, and the answer is `507`. The
-  opcode-level sites are `js_function_set_properties` (the length and name of a new function), `js_closure` (its
-  prototype), `js_op_define_class` (the length of a class constructor), `build_for_in_iterator` (the keys of a for-in
-  enumerator) and `js_dynamic_import` (the job enqueue of `import()`). The sites inside a native call end at the
-  native's return: the job enqueues of `fulfill_or_reject_promise`, `js_promise_resolve_function_call` and
-  `perform_promise_then`, `map_hash_resize` in `map_add_record`, the shrink in `string_buffer_end`, `add_property` in
-  `convert_fast_array_to_array`, and the property defines of an error object in `JS_MakeError2`, `build_backtrace` and
-  `js_error_constructor`. The atom hash and the shape hash grow before the atom or shape exists, so a refused growth
-  fails the opcode that asked for it (cells in `refusal_backstop_tests.rs` and `memlimit-asan.c`).
+  any handler, a finally entered on a normal completion included (`OP_gosub`). When an opcode itself ignores a refused
+  allocation, the straight-line bytecode up to the next of those points can still run, but it can make no call, run no
+  loop and enter no handler, and the answer is `507`. The opcode-level sites are `js_function_set_properties` (the
+  length and name of a new function), `js_closure` (its prototype), `js_op_define_class` (the length of a class
+  constructor), `build_for_in_iterator` (the keys of a for-in enumerator), `js_dynamic_import` (the job enqueue of
+  `import()`) and `reset_weak_ref`, which drops the `FinalizationRegistry` cleanup job when `js_enqueue_job` fails,
+  on purpose, since freeing a registered target (`tg[i] = null`) must not throw. The atom hash and the shape hash grow
+  before the atom or shape exists, and `delete_property` fails when its compaction is refused (reached by `delete` and
+  by `set_array_length` truncating a non-fast array), so each of those fails the opcode that asked for it (cells in
+  `refusal_backstop_tests.rs` and `memlimit-asan.c`). Every site inside a native call ends at the native's return,
+  by one mechanism: `js_stopped_result` drops any native's result at `JS_CallInternal` and
+  `JS_CallConstructorInternal` once the flag is set. Examples are the job enqueues of `fulfill_or_reject_promise` and
+  `perform_promise_then`, `map_hash_resize` in `map_add_record`, the shrink in `string_buffer_end`,
+  `js_function_bind`, `js_create_desc`, the `Number`, `Boolean`, `String` and `Date` constructors,
+  `JS_JSONStringify` and `js_proxy_revocable`; the list is not closed.
 
 ## Alternatives considered
 

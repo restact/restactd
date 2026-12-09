@@ -196,6 +196,7 @@ A sweep on 2026-12-08 ran each builtin family on tiny inputs in a loop and read 
 - Other heap-sized single copies not split: the leaf copies of a rope flatten (`string_buffer_concat_value`), and the widening in `string_buffer_widen`.
   `JS_ToCStringLen` and `string_buffer_realloc` have no debit or poll of their own.
 - Single-limb `BigInt` division and `BigInt(string)` over about 400k characters; `Number(text)` of a long text.
+- **Property and atom table growth** ([#2088](https://github.com/restact/restactd/issues/2088)), uninventoried: `resize_properties` rebuilds an object's property table as it grows, and the atom and shape hash tables grow beside it, with no charge or poll of their own. The gap table's `JSON.parse` row for one object of 100k string-named properties is this growth, not a collection (`resize_properties` is 2.52M of its 3.64M instructions in a native profile), and it sits near the 10M ceiling.
 
 ## Not audited
 

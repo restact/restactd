@@ -157,7 +157,8 @@ troubleshooting `507` row and the publish-options cheat-sheet.
 - A script that catches or absorbs a real exhaustion gets `memory-limit` whatever it does next, including returning
   normally, and the engine ends the call at the next poll, native return or handler entry (ADR-0179 D5 and D9). An
   allocation the engine ignores near the cap ends the call the same way: the straight-line bytecode of an opcode that
-  ignored it can run, but it makes no call, runs no loop and enters no handler, and the answer is `507`. A script's own `out of memory` message stays `script-error`, and no host code is
+  ignored it can run, but it makes no call, runs no loop and enters no handler, and the answer is `507` (the sites are
+  named in ADR-0179 D9). A script's own `out of memory` message stays `script-error`, and no host code is
   forged (ADR-0147).
 
 ## References

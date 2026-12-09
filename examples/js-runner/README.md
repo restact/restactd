@@ -87,7 +87,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `ffd0faae07922df0653bb593331ddeb0ef41b590b29df4416ab979400062c41c`, measured 2026-12-09. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `4b1473cea0f9e89328a6db8e875e5096ef06d3922e097d735c4f28c28ec67c3d`, measured 2026-12-09. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -126,7 +126,7 @@ Runner sha256 `ffd0faae07922df0653bb593331ddeb0ef41b590b29df4416ab979400062c41c`
 | long flat compare | #1489 | two equal 8 Mi narrow strings | 18.9M | 3.4 ms |
 | huge free | #1489 | drop an array of 256k split pieces | 59.2M | 10.7 ms |
 | huge free at teardown | #1489 | return with an array of 256k split pieces live, from the last read to the return | 59.4M | 10.7 ms |
-| script compile | #1648 | new Function of 200k statements (1.6 MB) | 1991.4M | 358.5 ms |
+| script compile | #1648 | new Function of 200k statements (1.6 MB) | 1992.8M | 358.7 ms |
 | regexp compile | #1648 | 16,000 forward named back-references | 18.9M | 3.4 ms |
 | hash chain | #1674 | 2,988 crafted 4-char keys of one hash: add them, then look up an absent one | 7.6M | 1.4 ms |
 | prototype chain | #1676 | read a missing property through a chain of 100k objects | 6.2M | 1.1 ms |
@@ -140,14 +140,14 @@ Runner sha256 `ffd0faae07922df0653bb593331ddeb0ef41b590b29df4416ab979400062c41c`
 | JSON.parse string literal | #1874 | one ASCII string literal of 1 Mi characters | 8.0M | 1.4 ms |
 | JSON.parse string literal | #1874 | one Latin-1 string literal of 1 Mi characters, two bytes each in UTF-8 | 8.0M | 1.4 ms |
 | JSON.parse string literal | #1874 | one wide string literal of 1 Mi characters | 8.7M | 1.6 ms |
-| GC over a large live source | #1473 | one object of 100k string-named properties (1.1 Mi chars), the result kept | 10.0M | 1.8 ms |
+| Property and atom table growth | #2088 | one object of 100k string-named properties (1.1 Mi chars), the result kept | 10.1M | 1.8 ms |
 | huge free | #1489 | drop the object JSON.parse returned for 100k string-named properties | 33.6M | 6.0 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 5,000 elements | 5.9M | 1.1 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 50,000 elements | 6.0M | 1.1 ms |
-| JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 5.2M | 938 us |
+| JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 5.2M | 935 us |
 | JSON.parse reviver | #1874 | reviver over an object of 5,000 integer-named properties | 7.0M | 1.3 ms |
-| Proxy own keys | #1874 | Object.keys of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.2M | 1.5 ms |
-| Proxy own keys | #1874 | JSON.stringify of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.2M | 1.5 ms |
+| Proxy own keys | #1874 | Object.keys of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.1M | 1.5 ms |
+| Proxy own keys | #1874 | JSON.stringify of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.1M | 1.5 ms |
 | Proxy own keys | #1874 | Reflect.ownKeys of a Proxy of 5,000 keys (no descriptor reads) | 4.8M | 872 us |
 | JSON.parse text | #1874 | 4 Mi spaces inside an array | 8.0M | 1.4 ms |
 | JSON.parse text | #1874 | a number of 1 Mi digits | 8.0M | 1.4 ms |
