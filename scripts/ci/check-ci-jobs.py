@@ -480,8 +480,8 @@ def tree_selftest():
     import tempfile
     fail = 0
     gates = "STATIC_GATES := " + " ".join(RETRY_GATES) + "\n"
-    bare = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl -fsSL -o x https://example.invalid/x\n"
-    cargo = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo build\n"
+    bare = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n      - run: curl -fsSL -o x https://example.invalid/x\n"
+    cargo = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n      - run: cargo build\n"
     action = "name: a\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: curl -fsSL -o x https://example.invalid/x\n"
     cells = (
         ("a clean tree passes", {}, True),

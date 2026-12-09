@@ -19,7 +19,7 @@ jobs:
   package:
     name: cargo package (verify, online) — every published crate
     if: ${{ github.event.repository.private != true }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # A cold build of every workspace crate from its package, plus restact-sdk.
     timeout-minutes: 60
     env:

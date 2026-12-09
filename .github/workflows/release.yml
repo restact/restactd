@@ -13,19 +13,16 @@
 # Thin workflow, fat scripts: every step calls scripts/release/*.sh (or scripts/ci/*.sh), so a local
 # run (make release-local) executes the same code.
 #
-# Where jobs run (restact#470 routing, the cost switch described in ci.yml):
-#   preflight, verify, publish-nightly         routed arc-light
-#   runners, build-linux-x86_64, image         routed arc-restact
-#   build-hosted (aarch64 linux, macOS arm64)  hosted by necessity (no such ARC node); skipped while the repository is private
-#   docs                                       hosted: Docker for Structurizr and the Playwright image, and public
+# Where jobs run: every job is on a GitHub-hosted runner with a pinned label (ubuntu-26.04; build-hosted's
+# matrix adds ubuntu-24.04-arm and macos-15).
+#   build-hosted (aarch64 linux, macOS arm64)  skipped while the repository is private
+#   docs                                       Docker for Structurizr and the Playwright image, and public
 #                                              registries; skipped while the repository is private
 #   publish-nightly                            only while the repository is private, contents: write and
 #                                              nothing else, no environment
-#   publish                                    the literal ubuntu-latest, never a self-hosted pool; runs only
-#                                              for a v* tag push in restact/restactd, never while it is private
-# Routed jobs resolve to ubuntu-latest unless the repository is private, and each starts with the
-# fail-closed guard. publish holds every privileged permission and runs on a hosted runner, so the
-# provenance names a hosted runner (`gh attestation verify --deny-self-hosted-runners` accepts it).
+#   publish                                    runs only for a v* tag push in restact/restactd, never while it is private
+# publish holds every privileged permission, so the provenance names a hosted runner
+# (`gh attestation verify --deny-self-hosted-runners` accepts it).
 #
 # No cache of any kind (actions/cache, a rust-cache action, buildx gha): a tag build must not read
 # what a pull request could have written. Every artifact is kept for seven days once the repository is public, so a
@@ -75,7 +72,7 @@ jobs:
     name: version guard
     # A public repository's schedule does nothing: this job and every job behind it skip.
     if: ${{ github.event_name != 'schedule' || github.event.repository.private == true }}
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.p.outputs.version }}
@@ -84,18 +81,6 @@ jobs:
       tag: ${{ steps.p.outputs.tag }}
       skip: ${{ steps.p.outputs.skip }}
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: see ci.yml. Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # the guard checks that the commit is an ancestor of origin/main
@@ -132,19 +117,9 @@ jobs:
     name: runner components
     needs: preflight
     if: ${{ needs.preflight.outputs.skip != 'true' }}
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -175,19 +150,9 @@ jobs:
   build-linux-x86_64:
     name: build (x86_64-unknown-linux-gnu)
     needs: [preflight, runners]
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -212,7 +177,7 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ github.event.repository.private == true && 1 || 7 }}
 
-  # No ARC node is aarch64 or macOS, so these two legs are hosted (free in a public repository). In the
+  # The aarch64 Linux and macOS legs run only once the repository is public (hosted minutes are free there). In the
   # private repository they are skipped and the dry run covers the x86_64 legs only.
   build-hosted:
     name: build (${{ matrix.target }})
@@ -262,7 +227,7 @@ jobs:
     name: docs site
     needs: preflight
     if: ${{ github.event.repository.private != true }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     # The Makefile runs the Astro build in its pinned Playwright image, so no step fetches from the distro mirrors.
     env: { DOCS_SITE_IN_IMAGE: "1" }
@@ -305,22 +270,12 @@ jobs:
     name: release images
     needs: [preflight, runners, build-linux-x86_64, build-hosted]
     if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     outputs:
       slim: ${{ steps.build.outputs.slim }}
       full: ${{ steps.build.outputs.full }}
     steps:
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -359,19 +314,9 @@ jobs:
     name: assemble checksums and notes
     needs: [preflight, runners, build-linux-x86_64, build-hosted, docs, image]
     if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.skip != 'true' }}
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -447,27 +392,16 @@ jobs:
           retention-days: ${{ github.event.repository.private == true && 1 || 7 }}
 
   # The nightly prerelease: a tag on the built commit and a prerelease holding the x86_64 assets, nothing else. Every
-  # condition is an explicit result, because image, build-hosted and docs are skipped needs behind verify. The
-  # private-visibility test in `if` keeps the routed runs-on on arc-light; the guard stays as defence in depth.
+  # condition is an explicit result, because image, build-hosted and docs are skipped needs behind verify.
   publish-nightly:
     name: publish nightly prerelease
     needs: [preflight, verify]
     if: ${{ !cancelled() && github.event.repository.private == true && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.verify.result == 'success' && needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.skip != 'true' }}
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -485,14 +419,14 @@ jobs:
         run: scripts/release/publish-nightly.sh --tag "$TAG" --version "$VERSION" --sha "$SHA" --assets assets
 
   # The only job that writes a public release: it creates the release as a draft, uploads, attests, pushes the images
-  # when a maintainer has approved publishing, and only then makes the release public. A hosted
-  # literal (never a routed expression), gated by the `release` environment's required reviewers,
+  # when a maintainer has approved publishing, and only then makes the release public. A pinned
+  # hosted label, gated by the `release` environment's required reviewers,
   # and it never runs on a dispatch or in a private repository.
   publish:
     name: publish GitHub Release
     needs: [preflight, verify, image]
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'restact/restactd' && toJSON(github.event.repository.private) == 'false' && !cancelled() && !failure() }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     environment: release
     timeout-minutes: 30
     permissions:

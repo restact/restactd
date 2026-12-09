@@ -17,8 +17,7 @@ runs:
         EXTRA_TARGET: ${{ inputs.extra-target }}
       run: |
         set -eu
-        # rustup must come from the runner image (the arc-restact image bakes it in; GitHub's
-        # hosted images ship it). There is deliberately no install-script fallback: it would
+        # rustup must come from the runner image (GitHub's hosted images ship it). There is deliberately no install-script fallback: it would
         # execute an unverified live script with this job's token and checkout, and only ever
         # on a runner that changed under us (restact#303).
         if ! command -v rustup >/dev/null 2>&1; then
