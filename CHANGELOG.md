@@ -9,6 +9,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Added
 
+- A JSON document holds at most 1,048,576 values and 65,536 non-empty objects, in a request body, a verb's `json` property value or a stored object; one over either is `400 invalid-input`, and a merged object over either is `413`. `POST /mcp` also charges an estimate of its parsed body to the request-body budget.
 - A `calls` entry that begins with a URI scheme and `://` is refused `400 invalid-input` at deploy, and nothing is deployed.
 - A URL path that is not valid UTF-8 once decoded answers `400 invalid-input` with a problem body on every `/v1` route, and a deploy whose `verb` is not valid UTF-8 is refused the same way.
 - Discovery advertises `idempotency-key` to every caller.

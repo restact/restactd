@@ -272,6 +272,12 @@ pub(crate) mod path_cap_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 pub(crate) mod nul_refusal_tests;
+/// A document's value and non-empty-object counts are bounded.
+#[cfg(test)]
+pub(crate) mod json_ceiling_tests;
+/// The parsed size of an /mcp body is charged to the request's body budget.
+#[cfg(test)]
+pub(crate) mod json_parse_charge_tests;
 /// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
 #[cfg(test)]
 pub(crate) mod nul_937_tests;

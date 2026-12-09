@@ -5399,7 +5399,9 @@ pub(crate) fn check_object_size_stamped(
             "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
         )));
     }
-    Ok(())
+    // The bytes cap does not bound the value count, so bound it here too (ADR-0136).
+    let held = base.iter().filter(|(k, _)| !host_owned(k) && !replaced(k)).map(|(_, v)| v).chain(extra.map(|(_, v)| v));
+    crate::strict_json::check_held(held).map_err(InvokeError::TooLarge)
 }
 
 // The whole-object read gate now lives on `ExecCtx` as
