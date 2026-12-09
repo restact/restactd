@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of check-runner-routing.py. The mutations run against a self-contained good tree, so a
 # refusal firing proves the guard saw the mutation, not that the real tree happens to be broken.
+# The rule: every runs-on is a pinned hosted label from the script's allowlist, and every job has a timeout.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 G=scripts/ci/check-runner-routing.py
@@ -13,7 +14,10 @@ ID="12556""28624"
 # expect LABEL DIR RC [SCAN_DIR]: SCAN_DIR defaults to an empty directory so only the workflows are judged.
 mkdir "$t/empty"
 expect() { python3 -I "$G" "$2" "${4:-$t/empty}" >"$t/out" 2>&1; rc=$?; [ "$rc" = "$3" ] && ok "$1 (rc $rc)" || { bad "$1: rc $rc, want $3"; sed 's/^/     /' "$t/out" | head -5; }; }
-edit() { python3 -I - "$1" "$2" <<'PY'
+# expect_names LABEL DIR PATTERN: the guard refuses (rc 1) and its report matches PATTERN, so a refusal for another reason does not count.
+expect_names() { python3 -I "$G" "$2" "$t/empty" >"$t/out" 2>&1; rc=$?
+  if [ "$rc" = 1 ] && grep -qiE -- "$3" "$t/out"; then ok "$1 (rc 1, names it)"; else bad "$1: rc $rc, report does not match /$3/"; sed 's/^/     /' "$t/out" | head -5; fi; }
+edit() { python3 -I - "$1" "$2" <<'PY' || { echo "FAIL the mutation did not apply: $2"; exit 2; }
 import sys
 p, code = sys.argv[1], sys.argv[2]
 s = open(p).read(); ns = {"s": s}
@@ -22,9 +26,11 @@ assert ns["s"] != s, "edit changed nothing"
 open(p, "w").write(ns["s"])
 PY
 }
+# swap OLD NEW: replace the first job's runs-on line in hosted.yml (the 'heavy' job, which carries timeout-minutes: 30).
+swap() { good; edit "$t/w/hosted.yml" "s = s.replace('    runs-on: ubuntu-26.04\n    timeout-minutes: 30', '''$1\n    timeout-minutes: 30''', 1)"; }
 
-good() { rm -rf "$t/w"; mkdir -p "$t/w"; cat >"$t/w/routed.yml" <<'YML'
-name: routed
+good() { rm -rf "$t/w"; mkdir -p "$t/w"; cat >"$t/w/hosted.yml" <<'YML'
+name: hosted
 on:
   schedule:
     - cron: '41 4 * * *'
@@ -32,31 +38,23 @@ on:
   pull_request:
 jobs:
   heavy:
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
-      # Defence in depth against our own misconfiguration; the control is runner registration.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - run: echo work
-  hosted:
-    runs-on: ubuntu-latest
+  expr-timeout:
+    runs-on: ubuntu-26.04
+    timeout-minutes: ${{ inputs.lanes == '1' && 130 || 65 }}
     steps:
-      - run: echo hosted
+      - run: echo work
   matrix:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       matrix:
         include:
           - os: macos-15
-          - os: ubuntu-24.04
+          - os: ubuntu-24.04-arm
     steps:
       - run: echo m
 YML
@@ -64,137 +62,102 @@ YML
 
 good;  expect "good tree" "$t/w" 0
 python3 -I "$G" >"$t/out" 2>&1; rc=$?; [ "$rc" = 0 ] && ok "the real tree, default scan (rc 0)" || { bad "the real tree: rc $rc, want 0"; head -5 "$t/out" | sed 's/^/     /'; }
+# The real workflows carry no routed or floating label at all, so the files meet the rule, not a lenient script.
+if grep -rnE 'runs-on:.*(arc-|self-hosted|-latest|repository\.private)' .github/workflows >"$t/out" 2>&1; then bad "a real workflow still routes or floats its runner"; head -5 "$t/out" | sed 's/^/     /'; else ok "no real workflow routes or floats its runner"; fi
+if grep -rn "runner.environment" .github/workflows >"$t/out" 2>&1; then bad "a real workflow still carries a runner-refusal step"; head -3 "$t/out" | sed 's/^/     /'; else ok "no real workflow carries a runner-refusal step"; fi
 
-# The routed form is exactly the visibility test.
-good; edit "$t/w/routed.yml" "s = s.replace('private == true', 'private != true')"
-expect "inverted visibility test" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('private == true', 'private')"
-expect "truthy visibility test (not == true)" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('github.event.repository.private == true', \"github.repository_id == '$ID'\")"
-expect "old repository-id routing" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('github.event.repository.private == true', \"github.repository_id == '1'\")"
-expect "any repository_id routing" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace(\"|| 'ubuntu-latest' }}\", \"|| 'self-hosted' }}\", 1)"
-expect "fallback label is not hosted" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace(\"'arc-light'\", \"'self-hosted'\")"
-expect "routed to self-hosted" "$t/w" 1
-good; edit "$t/w/routed.yml" "import re; s = re.sub(r'runs-on: \\$\\{\\{ github.event.repository.private.*?\\}\\}', 'runs-on: arc-light', s, count=1)"
-expect "bare arc label" "$t/w" 1
-good; edit "$t/w/routed.yml" "import re; s = re.sub(r'runs-on: \\$\\{\\{ github.event.repository.private.*?\\}\\}', 'runs-on: self-hosted', s, count=1)"
-expect "self-hosted" "$t/w" 1
-good; edit "$t/w/routed.yml" "import re; s = re.sub(r'runs-on: \\$\\{\\{ github.event.repository.private.*?\\}\\}', 'runs-on: \${{ vars.RUNNER }}', s, count=1)"
-expect "vars label" "$t/w" 1
-good; cp "$t/w/routed.yml" "$t/w/extra.yaml"; edit "$t/w/extra.yaml" "import re; s = re.sub(r'runs-on: \\$\\{\\{ github.event.repository.private.*?\\}\\}', 'runs-on: arc-light', s, count=1)"
-expect "bare arc label in a .yaml file" "$t/w" 1
+# Every runs-on is a pinned hosted label from the allowlist.
+swap '    runs-on: ubuntu-latest'
+expect_names "ubuntu-latest" "$t/w" 'ubuntu-latest|hosted label|allow'
+swap '    runs-on: ubuntu-24.04';       expect "a pinned label that is not on the allowlist (ubuntu-24.04)" "$t/w" 1
+swap '    runs-on: ubuntu-22.04';       expect "an older pinned label (ubuntu-22.04)" "$t/w" 1
+swap '    runs-on: macos-latest';       expect "macos-latest" "$t/w" 1
+swap '    runs-on: windows-latest';     expect "windows-latest" "$t/w" 1
+swap '    runs-on: windows-2025';       expect "a pinned windows label that is not on the allowlist" "$t/w" 1
+swap '    runs-on: self-hosted';        expect "self-hosted" "$t/w" 1
+swap '    runs-on: [self-hosted, linux]'; expect "a self-hosted label list" "$t/w" 1
+swap '    runs-on: [ubuntu-26.04]';     expect "a label list, even of an allowed label" "$t/w" 1
+swap '    runs-on:\n      group: pool'; expect "a runner group" "$t/w" 1
+swap '    runs-on: arc-light';          expect "a bare arc-light label" "$t/w" 1
+swap '    runs-on: arc-restact';        expect "a bare arc-restact label" "$t/w" 1
+swap "    runs-on: \${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}"
+expect_names "a visibility-routed expression" "$t/w" 'ubuntu-latest|routed|hosted label|allow|expression'
+swap "    runs-on: \${{ github.event.repository.private == true && 'ubuntu-26.04' || 'ubuntu-26.04' }}"
+expect "a visibility expression even when both sides are allowed" "$t/w" 1
+swap '    runs-on: ${{ vars.RUNNER }}';    expect "a vars label" "$t/w" 1
+swap '    runs-on: ${{ inputs.runner }}';  expect "an inputs label" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('    runs-on: ubuntu-26.04\n    timeout-minutes: 30', '    timeout-minutes: 30', 1)"
+expect "a job with no runs-on" "$t/w" 1
+good; cp "$t/w/hosted.yml" "$t/w/extra.yaml"; edit "$t/w/extra.yaml" "s = s.replace('    runs-on: ubuntu-26.04\n    timeout-minutes: 30', '    runs-on: ubuntu-latest\n    timeout-minutes: 30', 1)"
+expect "ubuntu-latest in a .yaml file" "$t/w" 1
 
-# The refusal step stays first and fails closed.
-good; edit "$t/w/routed.yml" "s = s.replace(\"runner.environment != 'github-hosted'\", \"runner.environment == 'self-hosted'\")"
-expect "refusal step condition weakened" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace(\"runner.environment != 'github-hosted' }}\", \"runner.environment != 'github-hosted' && github.event_name != 'schedule' }}\")"
-expect "refusal step skipped on schedule" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('exit 1', 'exit 0', 1)"
-expect "refusal step exits 0" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('gh api \"repos/\$GITHUB_REPOSITORY\" --jq .private', 'echo true')"
-expect "refusal step does not ask the API" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('        env:\n          GH_TOKEN: \${{ github.token }}\n', '')"
-expect "refusal step has no token" "$t/w" 1
-good; edit "$t/w/routed.yml" "import re; s = re.sub(r'      # Defence.*?      - run: echo work', '      - run: echo work', s, flags=re.S)"
-expect "refusal step missing" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('    steps:\n      # Defence', '    steps:\n      - run: echo first\n      # Defence', 1)"
-expect "refusal step reordered" "$t/w" 1
+# matrix.os is allowed only when every value is on the allowlist.
+good; edit "$t/w/hosted.yml" "s = s.replace('os: macos-15', 'os: self-hosted', 1)";     expect "matrix.os with a self-hosted value" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('os: macos-15', 'os: macos-latest', 1)";    expect "matrix.os with a floating value" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('os: macos-15', 'os: ubuntu-latest', 1)";   expect "matrix.os with ubuntu-latest" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('os: macos-15', 'os: arc-restact', 1)";     expect "matrix.os with an arc label" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('os: macos-15', 'os: \${{ vars.MAC }}', 1)"; expect "matrix.os with an expression value" "$t/w" 1
+INC='        include:\n          - os: macos-15\n          - os: ubuntu-24.04-arm\n'
+good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '        os: [macos-15, ubuntu-latest]\n')"
+expect "matrix.os list form with a floating value" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '        os: [macos-15, ubuntu-24.04-arm]\n')"
+expect "matrix.os list form of allowed values" "$t/w" 0
+good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '        os: \${{ fromJSON(vars.OSES) }}\n')"
+expect "matrix.os from an expression" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '        os: []\n')"
+expect "an empty matrix.os list" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '$INC          - target: x\n')"
+expect "an include row with no os" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('    strategy:\n      matrix:\n$INC', '')"
+expect "matrix.os with no matrix" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('\${{ matrix.os }}', '\${{ matrix.runner }}', 1)"
+expect "another matrix key" "$t/w" 1
 
-# Entry points the allowlist has always refused.
-good; edit "$t/w/routed.yml" "s = s.replace('  pull_request:', '  pull_request_target:', 1)"
+# Every job has a timeout (an integer or an expression), in every workflow file.
+good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '', 1)"
+expect_names "a job without timeout-minutes" "$t/w" 'timeout'
+good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 90\n', '', 1)";  expect "a matrix job without timeout-minutes" "$t/w" 1
+good; edit "$t/w/hosted.yml" "import re; s = re.sub(r'    timeout-minutes: [$][{][{].*\n', '', s, count=1)"
+expect "an expression-timeout job without timeout-minutes" "$t/w" 1
+good; cp "$t/w/hosted.yml" "$t/w/second.yml"; edit "$t/w/second.yml" "s = s.replace('    timeout-minutes: 30\n', '', 1)"
+expect "a job without timeout-minutes in a second workflow file" "$t/w" 1
+good; cp "$t/w/hosted.yml" "$t/w/second.yaml"; edit "$t/w/second.yaml" "s = s.replace('    timeout-minutes: 30\n', '', 1)"
+expect "a job without timeout-minutes in a .yaml file" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '    timeout-minutes: 0\n', 1)";    expect "a zero timeout" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '    timeout-minutes: null\n', 1)"; expect "a null timeout" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '    timeout-minutes: \"30\"\n', 1)"; expect "a quoted-string timeout" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '    timeout-minutes: abc\n', 1)"; expect "a non-numeric string timeout" "$t/w" 1
+
+# Entry points the allowlist refuses.
+good; edit "$t/w/hosted.yml" "s = s.replace('  pull_request:', '  pull_request_target:', 1)"
 expect "pull_request_target" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('  hosted:\n    runs-on: ubuntu-latest\n', '  hosted:\n    uses: ./.github/workflows/x.yml\n', 1)"
+good; edit "$t/w/hosted.yml" "s = s.replace('  heavy:\n    runs-on: ubuntu-26.04\n    timeout-minutes: 30\n    steps:\n      - run: echo work\n', '  heavy:\n    uses: ./.github/workflows/x.yml\n', 1)"
 expect "reusable-workflow job" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('os: macos-15', 'os: self-hosted', 1)"
-expect "matrix.os with a self-hosted value" "$t/w" 1
 
-# No literal repository id survives anywhere scanned.
+# No repository id is a routing key, and no literal id survives anywhere scanned.
+good; edit "$t/w/hosted.yml" "s = s.replace('echo m', 'echo \${{ github.Repository_Id }}')"
+expect "mixed-case repository_id in a workflow" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('echo m', 'test \"\$GITHUB_REPOSITORY_ID\" = 1')"
+expect "GITHUB_REPOSITORY_ID in a workflow" "$t/w" 1
 good; mkdir "$t/docs"; echo "routes on repository id $ID" >"$t/docs/note.md"
 expect "repository id literal in a scanned doc" "$t/w" 1 "$t/docs"
 good; mkdir -p "$t/scr"; echo "[ \"\$REPO_ID\" != $ID ]" >"$t/scr/x.sh"
 expect "repository id literal in a scanned script" "$t/w" 1 "$t/scr"
-good; edit "$t/w/routed.yml" "s = s.replace('echo hosted', 'echo $ID')"
+good; edit "$t/w/hosted.yml" "s = s.replace('echo m', 'echo $ID')"
 expect "repository id literal in a workflow" "$t/w" 1
 
-# Behaviour of the refusal step: run EVERY routed job's first step, in every workflow given, with a stub gh.
-# Only a confirmed private repository passes; the answer is 0 (all pass), 1 (all refuse) or mixed.
-step_rc() { # stub-body workflow...
-  python3 -I - "$@" <<'PY'
-import sys, yaml, os, subprocess, tempfile
-body, wfs = sys.argv[1], sys.argv[2:]
-bin_ = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/tmp"))
-gh = os.path.join(bin_, "gh"); open(gh, "w").write("#!/bin/sh\n" + body + "\n"); os.chmod(gh, 0o755)
-env = {"PATH": bin_ + ":/usr/bin:/bin", "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "t"}
-codes = []
-for wf in wfs:
-    for j in yaml.safe_load(open(wf))["jobs"].values():
-        if "arc-" in str(j.get("runs-on", "")):
-            codes.append(subprocess.run(["bash", "-e", "-o", "pipefail", "-c", j["steps"][0]["run"]], env=env, capture_output=True).returncode)
-assert codes, "no routed job"
-print(0 if all(c == 0 for c in codes) else 1 if all(c != 0 for c in codes) else "mixed")
-PY
-}
-step_check() { # label want stub workflow...
-  label=$1; want=$2; stub=$3; shift 3
-  got=$(step_rc "$stub" "$@" 2>&1 | tail -1); [ "$got" = "$want" ] && ok "refusal step: $label -> $got" || bad "refusal step: $label -> $got, want $want"
-}
-step_cases() { # name workflow...
-  n=$1; shift
-  step_check "$n private repository passes" 0 'echo true' "$@"
-  step_check "$n public repository refuses" 1 'echo false' "$@"
-  step_check "$n empty answer refuses" 1 'echo ""' "$@"
-  step_check "$n null answer refuses" 1 'echo null' "$@"
-  step_check "$n API error refuses" 1 'echo "HTTP 403" >&2; exit 1' "$@"
-  step_check "$n API error printing true refuses" 1 'echo true; exit 1' "$@"
-}
-good
-step_cases "the fixture" "$t/w/routed.yml"
-step_cases "every real job in every workflow" .github/workflows/*.yml
-
-# The real workflows, copied: each fail-open edit of one job's refusal step is caught by the guard, and
-# the behaviour test sees the job that no longer refuses.
+# The real workflows, copied: a regression of one real job is caught.
 real() { rm -rf "$t/real"; cp -r .github/workflows "$t/real"; }
-nth() { # file old new n: replace the n-th occurrence only
-  edit "$1" "p = s.split('''$2'''); assert len(p) > $4; s = '''$2'''.join(p[:$4]) + '''$3''' + '''$2'''.join(p[$4:])"
-}
 real; expect "the real workflows" "$t/real" 0
-FAILOPEN='|| visibility=error'
-real; nth "$t/real/ci.yml" "$FAILOPEN" '|| visibility=true' 2
-expect "ci.yml lint-test refusal passes on an API error" "$t/real" 1
-step_check "ci.yml lint-test mutant is seen" mixed 'echo "HTTP 403" >&2; exit 1' "$t/real"/*.yml
-real; nth "$t/real/ci.yml" 'if [ "$visibility" != true ]; then' 'if [ "$visibility" = false ]; then' 4
-expect "ci.yml suites refusal passes on a null answer" "$t/real" 1
-step_check "ci.yml suites mutant is seen" mixed 'echo null' "$t/real"/*.yml
-real; nth "$t/real/quickjs-watch.yml" "$FAILOPEN" '|| visibility=true' 1
-expect "quickjs-watch.yml refusal passes on an API error" "$t/real" 1
-step_check "quickjs-watch.yml mutant is seen" mixed 'echo "HTTP 403" >&2; exit 1' "$t/real"/*.yml
-real; nth "$t/real/nightly.yml" "$FAILOPEN" '|| visibility=true' 2
-expect "nightly.yml image-pins refusal passes on an API error" "$t/real" 1
-step_check "nightly.yml image-pins mutant is seen" mixed 'echo "HTTP 403" >&2; exit 1' "$t/real"/*.yml
-real; nth "$t/real/ci.yml" "        if: \${{ runner.environment != 'github-hosted' }}
-" "        if: \${{ runner.environment != 'github-hosted' }}
-        continue-on-error: true
-" 5
-expect "ci.yml refusal step with continue-on-error" "$t/real" 1
-real; nth "$t/real/ci.yml" "          GH_TOKEN: \${{ github.token }}
-        run: |
-          visibility" "          GH_TOKEN: \${{ github.token }}
-        shell: sh
-        run: |
-          visibility" 3
-expect "ci.yml refusal step with another shell" "$t/real" 1
-
-# The ids are matched in any case, and as the environment variable.
-good; edit "$t/w/routed.yml" "s = s.replace('echo hosted', 'echo \${{ github.Repository_Id }}')"
-expect "mixed-case repository_id in a workflow" "$t/w" 1
-good; edit "$t/w/routed.yml" "s = s.replace('echo hosted', 'test \"\$GITHUB_REPOSITORY_ID\" = 1')"
-expect "GITHUB_REPOSITORY_ID in a workflow" "$t/w" 1
+for f in ci nightly release docker quickjs-watch weekly-package docs-site; do
+  real; edit "$t/real/$f.yml" "import re; s = re.sub(r'runs-on: [^\n]*', 'runs-on: macos-latest', s, count=1)"
+  expect "$f.yml with a job on a floating label" "$t/real" 1
+  real; edit "$t/real/$f.yml" "import re; s = re.sub(r'\n    timeout-minutes: [^\n]*', '', s, count=1)"
+  expect "$f.yml with a job that lost its timeout" "$t/real" 1
+done
 
 # weekly-package runs only once the repository is public.
-good; cp "$t/real/weekly-package.yml" "$t/w/weekly-package.yml"
+real; good; cp "$t/real/weekly-package.yml" "$t/w/weekly-package.yml"
 expect "weekly-package with its public-only gate" "$t/w" 0
 edit "$t/w/weekly-package.yml" "s = s.replace('private != true', 'private == true')"
 expect "weekly-package gate inverted" "$t/w" 1

@@ -1,5 +1,4 @@
-# Labels of the self-hosted runner scale sets the workflows target; actionlint rejects unknown labels.
+# actionlint 1.7.12 does not know the ubuntu-26.04 hosted label yet; this lists it so the pinned label lints clean.
 self-hosted-runner:
   labels:
-    - arc-light
-    - arc-restact
+    - ubuntu-26.04

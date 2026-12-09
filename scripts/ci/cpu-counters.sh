@@ -1,17 +1,7 @@
 #!/usr/bin/env bash
 # cpu-counters.sh: CPU time counters from /proc/stat, for the probe and the lanes summary. Source it.
-# A hosted VM has no cgroup CPU quota (its cgroup root has cpu.stat but no cpu.max), so steal (the hypervisor ran
-# something else) and iowait are the evidence that tells a slow VM from a real bug. CPU_PROBE_PROC points at another /proc (tests).
-
-# cg_has_quota DIR: true when DIR/cpu.max names a CPU limit. The cgroup v2 root has cpu.stat but no cpu.max, so a
-# hosted VM (steps run in the root) has no quota and a pod with `max` has none either.
-cg_has_quota() {
-  local first
-  [ -r "$1/cpu.max" ] || return 1
-  read -r first _ <"$1/cpu.max" 2>/dev/null || return 1
-  case "$first" in ''|max) return 1 ;; esac
-  return 0
-}
+# A hosted VM has no cgroup CPU quota, so steal (the hypervisor ran something else) and iowait are the evidence
+# that tells a slow VM from a real bug. CPU_PROBE_PROC points at another /proc (tests).
 
 # cpu_jiffies: "total steal iowait" from the first cpu line, or n/a. Total is user..steal: the guest columns are
 # already inside user and nice.
