@@ -77,4 +77,4 @@ An accessor's `execute` policy governs only the method it serves. Every other pa
 
 ## Native verbs
 
-A verb can also be a function in the host's own Rust code, registered by a program that embeds restactd. A native verb is addressed, composed and authorised exactly like an uploaded one, and it is trusted code, so it consumes no fuel. An uploaded verb at the same route replaces the native default, and removing the upload brings the native one back. See [Embed restactd in a Rust app](../building-applications.md).
+A verb can also be a function in the host's own Rust code, registered by a program that embeds restactd. A native verb is addressed, composed and authorised exactly like an uploaded one, and it is trusted code, so it consumes no fuel. A native verb's own route cannot be written, and an uploaded verb at a more specific route overrides it only when the embedder opted that native in with `Shadow::Allow`; removing the upload brings the native one back. See [Embed restactd in a Rust app](../building-applications.md).
