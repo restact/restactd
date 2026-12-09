@@ -32596,7 +32596,7 @@ async fn issue_206_faulty_store_bounds_the_warns_and_still_denies() {
 /// own caller, and sees a grant revoked since the last. Two principals inside one request are pinned by
 /// `request::tests::readers_memo_answers_each_principal_and_path_once_per_request`.
 #[tokio::test]
-async fn issue_206_the_memo_is_per_request_and_per_principal() {
+async fn issue_206_the_memo_is_per_request() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let (st, fs) = auth_state_inherit_faulty();
     let (alice, bob) = alice_bob();

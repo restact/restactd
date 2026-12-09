@@ -7120,9 +7120,10 @@ impl WasmtimeExecutor {
         // EVERY hop (composed sub-invocations included), so this duplicates
         // that one check ONLY at the root — a side-effect-free
         // re-evaluation of the same `dv`/`principal` that shares the request's
-        // `readers:` answers with the real check. Entered only long enough for `invoke_span` below to pick
-        // it up as parent; the actual `Err` (if denied) still comes from
-        // `invoke_core`, so `restact.invoke.outcome` is unaffected.
+        // `readers:` answers with the real check. Entered only long enough for
+        // `invoke_span` below to pick it up as parent; the actual `Err` (if
+        // denied) still comes from `invoke_core`, so `restact.invoke.outcome`
+        // is unaffected.
         let policy_span = crate::telemetry::facade::policy_span();
         // One label for the span AND the duration metric, so a test of the span
         // pins the metric's value too.

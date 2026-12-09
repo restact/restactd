@@ -1230,10 +1230,8 @@ async fn webhook_pipeline(
     // The reads before the signature check share one read permit, inside the anonymous share, so junk-signature
     // posts cannot starve authenticated readers; a full limiter refuses here, before either read (ADR-0175).
     let read_permit = state.acquire_read(principal, route).await.map_err(Box::new)?;
-    // Step 3: the real caller's execute check; the verb itself then runs as anonymous. `ExecutorReaders` is the
-    // ReadersResolver, so a `readers:` matcher resolves here as at every other execute gate, memoized per path
-    // for this delivery so repeated entries cost one walk before any signature is checked.
-    // `readers:` matchers read the store and this runs before the signature check, so it stays off the reactor.
+    // Step 3: the real caller's execute check; the verb then runs as anonymous. It reads the store before the
+    // signature check, so it runs off the reactor, with each `readers:` path walked once per delivery (ADR-0108 D7).
     let allowed = {
         let (state, route, principal) = (state.clone(), route.to_string(), principal.clone());
         run_blocking_read_keeping(read_permit, move || {
