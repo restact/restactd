@@ -1076,6 +1076,43 @@ fn d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint() {
     assert!(o.stderr.contains("restact admin reown"), "{}", o.dump());
 }
 
+/// restact#2049: the lock the test's `hold` takes is an `flock`, which belongs to the open file
+/// description, not to the descriptor. Any process holding a copy of that description (a thread of
+/// this test binary forks a child between the guard's `open` and the child's `exec`, and the copy
+/// lives until then) keeps the directory locked after the guard drops, so the next command exits 6.
+/// The child here keeps its copy for the whole test, which widens that window deterministically.
+/// Dropping the guard must release the lock whatever copies exist.
+#[test]
+fn a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it() {
+    let d = tempfile::tempdir().unwrap();
+    let guard = hold(d.path(), OTHER_TEXT);
+    let lock_path = d.path().join("locks/data-dir.lock");
+    // True when another open file description of the lock file cannot take the lock.
+    let busy = || {
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        let held = matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        if !held {
+            f.unlock().unwrap();
+        }
+        held
+    };
+    assert!(busy(), "control: a held guard locks the directory");
+    // A stdio descriptor is not close-on-exec, so this child keeps its copy across the exec.
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::from(guard.try_clone().unwrap()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    assert!(child.try_wait().unwrap().is_none(), "the child that holds the copy is running");
+    drop(guard);
+    let still_busy = busy();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!still_busy, "the dropped guard left the directory locked: a child holds a copy of its descriptor");
+}
+
 /// ADR-0131 D3: the lock is "held for the whole run, a terminal prompt included, with the holder
 /// text `reown`. A server started meanwhile exits 1 naming `restactd reown`."
 #[test]
