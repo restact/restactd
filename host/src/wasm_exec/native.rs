@@ -3,7 +3,7 @@
 //!
 //! It wraps a [`HostState`] and exposes the SAME object / compose / event / identity
 //! behavior the wasm capability host impls provide — by delegating to them, or for the writes to the same
-//! inner write they call (a native frame has no wall to trap at) — so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
+//! inner write they call (past its wall a native handler is refused with a `timeout` value, never trapped) — so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
 //! like a wasm verb (there is ONE implementation of each behavior). It additionally
 //! exposes the ordered `query` primitive (the platform's queryable surface for
 //! composing verbs, e.g. `feed:candidates`).
@@ -41,6 +41,35 @@ pub struct NativeCtx {
 impl NativeCtx {
     pub(super) fn new(inner: HostState, input: Vec<u8>) -> Self {
         Self { inner, input, keyless_fault: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// The frame's wall, for the at-return verdict.
+    pub(super) fn wall(&self) -> &WallGuard {
+        &self.inner.wall
+    }
+
+    /// Run one write-shaped host call the way a guest import does: the ancestor-creation probe is bounded by the
+    /// frame's wall, and a timeout the probe raises counts as a refusal so the frame ends as a timeout. The
+    /// thread's probe flag never outlives the call, so it cannot trap an unrelated import later.
+    fn probed<T>(&mut self, f: impl FnOnce(&mut HostState) -> Result<T, InvocationError>) -> Result<T, InvocationError> {
+        let _probe = write_probe_scope(self.inner.wall.deadline);
+        let r = f(&mut self.inner);
+        if PROBE_TIMED_OUT.with(|c| c.replace(false)) && matches!(&r, Err(e) if e.code == "timeout") {
+            self.inner.wall.refused.store(true, Ordering::Release);
+        }
+        r
+    }
+
+    /// The handler-facing error for a trap an import wrapper raised: a refusal for starting past the wall is a
+    /// `timeout` (and latches the frame's refusal), anything else is `internal`.
+    fn trap_ie(&self, e: wasmtime::Error) -> InvocationError {
+        if matches!(e.downcast_ref::<StoreFaultTrap>(), Some(StoreFaultTrap(InvokeError::Timeout))) {
+            self.inner.wall.refused.store(true, Ordering::Release);
+        }
+        if self.inner.wall.refused() {
+            return ie("timeout", "the verb's wall-clock limit passed before this call started".into());
+        }
+        ie("internal", e.to_string())
     }
 
     pub(super) fn keyless_fault(&self) -> bool {
@@ -102,7 +131,7 @@ impl NativeCtx {
     /// Write a string to a declared property of the bound object `this` (`object.set`).
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()), false)
+        self.probed(|s| s.set_value(name.to_string(), serde_json::Value::String(value.to_string()), false))
     }
     /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
     /// A store fault is `unavailable`, never `None` (which is absent or not readable).
@@ -122,7 +151,7 @@ impl NativeCtx {
     pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;
         let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.inner.set_value(name.to_string(), v, false)
+        self.probed(|s| s.set_value(name.to_string(), v, false))
     }
     /// [`Self::get_at`] with the stored JSON type.
     pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
@@ -134,19 +163,18 @@ impl NativeCtx {
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;
         let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.inner.set_at_value(path.to_string(), name.to_string(), v, false)
+        self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, false))
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
     pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        _ObjectHost::remove(&mut self.inner, name.to_string())
+        self.probed(|s| _ObjectHost::remove(s, name.to_string()))
     }
     /// Remove a property of ANOTHER object by path (`object.remove-at`), ACL-gated.
     pub fn remove_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        // A native frame has no wall, so the import never traps; the arm is for the signature.
-        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string()).map_err(|e| ie("internal", e.to_string()))?
+        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string()).map_err(|e| self.trap_ie(e))?
     }
 
     // ---- compose (ADR-0009/0022) -----------------------------------------------
@@ -155,7 +183,10 @@ impl NativeCtx {
     /// attenuated, budgeted, cycle/fan-out-bounded — through the same `invoke_core`.
     pub fn compose(&mut self, verb: &str, input: Vec<u8>) -> Result<Vec<u8>, InvocationError> {
         self.effects_open()?;
-        self.inner.compose_invoke_inner(verb.to_string(), input)
+        // The child runs its own probe scopes; only this frame's own refusal can leave the flag set.
+        let r = self.inner.compose_invoke_inner(verb.to_string(), input);
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        r
     }
 
     // ---- event publish (ADR-0039) ----------------------------------------------
@@ -164,8 +195,7 @@ impl NativeCtx {
     pub fn publish(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
         // ADR-0120 D2 (also enforced inside `_EventHost::publish`).
-        // A native frame has no wall, so the import never traps; the arm is for the signature.
-        _EventHost::publish(&mut self.inner, topic.to_string(), name.to_string(), data.to_string()).map_err(|e| ie("internal", e.to_string()))?
+        _EventHost::publish(&mut self.inner, topic.to_string(), name.to_string(), data.to_string()).map_err(|e| self.trap_ie(e))?
     }
 
     // ---- identity (ADR-0027, ADR-0173 D9), ambient ------------------------------
@@ -229,14 +259,14 @@ impl NativeCtx {
         // The same consent rule as the Wasm import (ADR-0181), decided before any store access.
         self.inner.subject_consent()?;
         let (v, check_only) = self.inner.subject_write();
-        self.inner.set_value(name.to_string(), v, check_only)
+        self.probed(|s| s.set_value(name.to_string(), v, check_only))
     }
     /// [`Self::set_subject`] on ANOTHER object by path (`object.set-subject-at`), ACL-gated.
     pub fn set_subject_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
         self.inner.subject_consent()?;
         let (v, check_only) = self.inner.subject_write();
-        self.inner.set_at_value(path.to_string(), name.to_string(), v, check_only)
+        self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, check_only))
     }
 
     // ---- the real identity (ADR-0173 D9) -----------------------------------------
@@ -360,10 +390,12 @@ impl NativeCtx {
     /// runtime (the verb is on the blocking pool); in an isolation worker, a plain thread
     /// with no runtime, on a temporary current-thread one. `None` if a runtime cannot be
     /// created (resource exhaustion), if called from an async context (see [`run_off_reactor`]),
-    /// or once the frame has met a keyless fault. The call BLOCKS the
-    /// thread for the future's duration — bounded by the request/wall-clock budget; for large fan-outs use the
-    /// schedule/async-operation path rather than blocking one request. (Untrusted
-    /// *uploaded* verbs reach the outside through ADR-0051's broker, not this.)
+    /// once the frame has met a keyless fault, or once the frame's wall has passed (the future is
+    /// then dropped unpolled and the refusal latches, so the frame ends as a timeout). The call BLOCKS the
+    /// thread for the future's duration and is cut at the frame's wall: a future still running then is dropped,
+    /// `None` is returned and the frame ends as a timeout. For large fan-outs use the schedule/async-operation
+    /// path rather than blocking one request. (Untrusted *uploaded* verbs reach the outside through ADR-0051's
+    /// broker, not this.)
     ///
     /// In-process, tasks the future spawns run on the host runtime and are not cancelled when `block_on` returns.
     ///
@@ -375,7 +407,19 @@ impl NativeCtx {
         if self.keyless_fault() {
             return None;
         }
-        run_off_reactor(fut)
+        // A call started after the wall takes no effect, as for the writers; one still running at the wall is cut.
+        let wall = &self.inner.wall;
+        if wall.expired() {
+            wall.refused.store(true, Ordering::Release);
+            return None;
+        }
+        let Some(deadline) = wall.deadline else { return run_off_reactor(fut) };
+        // The timer needs the runtime `run_off_reactor` drives the future on, so the bound goes inside the future.
+        let out = run_off_reactor(async move { tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await.ok() })?;
+        if out.is_none() {
+            wall.refused.store(true, Ordering::Release);
+        }
+        out
     }
 }
 
