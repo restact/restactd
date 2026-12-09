@@ -9,6 +9,8 @@
 //! Run with `cargo test -p restactd --test public_text_425`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
@@ -16,7 +18,6 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "public-text-425-secret-0123456789abcdef-xyz";
@@ -58,22 +59,7 @@ fn base_cmd() -> Command {
     c
 }
 
-type Log = Arc<Mutex<Vec<u8>>>;
-
-fn drain(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
+type Log = drained::Log;
 
 fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
@@ -83,6 +69,8 @@ struct Proc {
     child: Child,
     stdout: Log,
     stderr: Log,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Proc {
@@ -99,9 +87,9 @@ impl Proc {
             c.env(k, v);
         }
         let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
-        let stdout = drain(child.stdout.take().unwrap());
-        let stderr = drain(child.stderr.take().unwrap());
-        Proc { child, stdout, stderr }
+        let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+        let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
+        Proc { child, stdout, stderr, stdout_reader, stderr_reader }
     }
 
     fn both(&self) -> String {
@@ -114,8 +102,6 @@ impl Proc {
         loop {
             if let Some(line) = text(&self.stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
                 let port = line.rsplit(':').next().and_then(|t| t.parse::<u16>().ok()).expect("port in boot line");
-                // Lines logged through tracing and the loops started after the bind land a moment later.
-                std::thread::sleep(Duration::from_millis(400));
                 return port;
             }
             if let Some(st) = self.child.try_wait().unwrap() {
@@ -126,12 +112,30 @@ impl Proc {
         }
     }
 
+    /// Serve until the output carries every line in `wants` (bounded: a missing one is left for the
+    /// caller's assertion to name), then stop the host and read both pipes to EOF. EOF follows every
+    /// line the host wrote, so a check that something is absent sees all of it, not what a reader
+    /// thread had picked up by some fixed delay after the boot line.
+    fn stopped_output(&mut self, wants: &[&str]) -> String {
+        let _ = self.serving_port();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !wants.iter().all(|w| self.both().contains(w)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        drained::finish(&mut self.stdout_reader, &self.stdout, "stdout");
+        drained::finish(&mut self.stderr_reader, &self.stderr, "stderr");
+        self.both()
+    }
+
     /// Wait for the process to exit on its own; its exit code and both streams.
     fn exit(&mut self, what: &str) -> (Option<i32>, String) {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(st) = self.child.try_wait().unwrap() {
-                std::thread::sleep(Duration::from_millis(150));
+                drained::finish(&mut self.stdout_reader, &self.stdout, "stdout");
+                drained::finish(&mut self.stderr_reader, &self.stderr, "stderr");
                 return (st.code(), self.both());
             }
             assert!(Instant::now() < end, "{what}: restactd did not refuse in 20s (the trigger no longer fires):\n{}", self.both());
@@ -257,8 +261,7 @@ fn no_boot_mode_prints_a_design_record_id() {
         let mut env: Vec<(&str, &str)> = vec![("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
         env.extend(c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let mut p = Proc::spawn(&env);
-        let _ = p.serving_port();
-        let out = p.both();
+        let out = p.stopped_output(c.expect);
         for want in c.expect {
             assert!(out.contains(want), "{}: the mode did not print {want:?}; output:\n{out}", c.name);
         }
@@ -279,8 +282,7 @@ fn isolation_process_boot_prints_no_design_record_id() {
         ("RESTACT_DATA_DIR", data.path().to_str().unwrap()),
         ("RESTACT_ISOLATION", "process"),
     ]);
-    let _ = p.serving_port();
-    let out = p.both();
+    let out = p.stopped_output(&["isolation: per-request worker process", "coordinator:"]);
     assert!(out.contains("isolation: per-request worker process"), "the mode did not print its isolation line:\n{out}");
     assert!(out.contains("coordinator:"), "the mode did not print its coordinator line:\n{out}");
     assert_no_adr("isolation=process boot", &out);

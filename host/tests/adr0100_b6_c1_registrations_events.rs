@@ -97,6 +97,8 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
@@ -214,6 +216,7 @@ struct HostProc {
     child: Child,
     base: String,
     log: Arc<Mutex<Vec<u8>>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
     data: tempfile::TempDir,
 }
 
@@ -247,18 +250,7 @@ impl HostProc {
                 }
             }
         });
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let log2 = log.clone();
-        std::thread::spawn(move || {
-            let mut stderr = stderr;
-            let mut buf = [0u8; 8192];
-            loop {
-                match stderr.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
-                }
-            }
-        });
+        let (log, stderr_reader) = drained::spawn_reader(stderr);
         // I-4: read the OS-chosen port off the boot line instead of
         // reserve-and-dropping one before spawn.
         let port = wait_for_bound_port(&mut child, &stdout_log, &log, Duration::from_secs(30));
@@ -282,8 +274,18 @@ impl HostProc {
             child,
             base,
             log,
+            stderr_reader,
             data,
         }
+    }
+
+    /// Stop the host and read its stderr to EOF. EOF follows every line the host wrote, which is
+    /// the marker a check that a line is absent needs: the reader thread cannot be behind it.
+    fn stopped_stderr(&mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        drained::finish(&mut self.stderr_reader, &self.log, "stderr");
+        self.stderr_text()
     }
 
     fn stderr_text(&self) -> String {
@@ -989,7 +991,7 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
         return;
     }
     let runner = require_js_runner!();
-    let host = HostProc::start(
+    let mut host = HostProc::start(
         &runner,
         &[("RESTACT_DURABLE_EVENTS", "1"), ("RESTACT_LOG", "error")],
     );
@@ -1005,10 +1007,10 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
     host.settle();
     let state_dir = host.data.path().join("store").join("state");
     let _guard = ChmodRestoreGuard::lock_down(&state_dir);
+    // The persist runs inside the publish, before the response, so a line it logged is in the pipe by now.
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
-    std::thread::sleep(Duration::from_millis(500));
     drop(_guard);
-    let stderr = host.stderr_text();
+    let stderr = host.stopped_stderr();
     assert!(
         !stderr.contains("durable event log persist failed"),
         "RESTACT_LOG=error must hide the WARN-level durable-persist line too; full stderr:\n{stderr}"

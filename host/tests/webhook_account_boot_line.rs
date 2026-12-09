@@ -4,13 +4,13 @@
 //! `127.0.0.1:0` over a filesystem store (the webhook feature needs a durable one) and a secrets mount.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[path = "support/bound_port.rs"]
@@ -38,22 +38,7 @@ const SCRUB: &[&str] = &[
     SWITCH,
 ];
 
-type Log = Arc<Mutex<Vec<u8>>>;
-
-fn drain(mut s: impl Read + Send + 'static) -> Log {
-    let buf: Log = Arc::new(Mutex::new(Vec::new()));
-    let b2 = buf.clone();
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 4096];
-        while let Ok(n) = s.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            b2.lock().unwrap().extend_from_slice(&chunk[..n]);
-        }
-    });
-    buf
-}
+type Log = drained::Log;
 
 fn text(b: &Log) -> String {
     String::from_utf8_lossy(&b.lock().unwrap()).into_owned()
@@ -88,12 +73,13 @@ fn boot(switch: &str, extra: &[(&str, &str)]) -> String {
         c.env(k, v);
     }
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
-    let out = drain(child.stdout.take().unwrap());
-    let err = drain(child.stderr.take().unwrap());
+    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
-    std::thread::sleep(Duration::from_millis(300));
+    // EOF after the kill follows every line the host wrote, so "no webhook part" is checked against all of them.
     let _ = child.kill();
     let _ = child.wait();
+    drained::finish(&mut err_reader, &err, "stderr");
     text(&err)
 }
 

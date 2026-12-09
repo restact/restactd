@@ -54,6 +54,23 @@ fn is_access_for(line: &serde_json::Value, frag: &str) -> bool {
     jstr(line, "target") == "restact.access" && jstr(line, "message").contains(frag)
 }
 
+/// Wait (bounded) until the host's stderr, from byte `from`, carries a JSON access line for `frag`;
+/// returns the end of the last complete line then. The access line is a request's last line (written
+/// at response time, after the auth decision), so a window cut here holds all of the request's lines
+/// and none of the next one's, whatever the stderr reader thread had picked up when the reply arrived.
+fn wait_for_access_line(host: &c7a_host::HostProc, from: usize, frag: &str) -> usize {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let text = host.stderr_text();
+        let window = &text[from..];
+        if json_lines(window).iter().any(|l| is_access_for(l, frag)) {
+            return from + window.rfind('\n').map_or(0, |i| i + 1);
+        }
+        assert!(std::time::Instant::now() < end, "no access line for {frag:?} within 30 s; stderr window:\n{window}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event() {
     let stub = OtlpStub::start();
@@ -78,8 +95,7 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
         Some(r#"{"k":"v"}"#),
     );
     assert!((200..300).contains(&r.status), "bearer PUT: {} {}", r.status, r.body);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let mark_a = host.stderr_text().len();
+    let mark_a = wait_for_access_line(&host, mark_g, "c8pineleven/g");
     let r = send(
         "GET",
         &format!("{}/v1/c8pineleven/g", host.base),
@@ -87,9 +103,10 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
         None,
     );
     assert_eq!(r.status, 200, "anonymous GET: {}", r.body);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let stderr = host.stderr_text();
+    // SIGTERM, then the exit joins the stderr reader at EOF: the text read after it holds every line,
+    // including the GET's access line, which the negative control below needs to be there.
     let reqs = collect(&stub, &mut host);
+    let stderr = host.stderr_text();
 
     let g_lines = json_lines(&stderr[mark_g..mark_a]);
     let a_lines = json_lines(&stderr[mark_a..]);
@@ -268,7 +285,8 @@ fn c8_correlation_text_always_off_says_not_grafted() {
         Some(r#"{"k":"v"}"#),
     );
     assert!((200..300).contains(&r.status), "bearer PUT: {} {}", r.status, r.body);
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // The exit joins the stderr reader at EOF, so the correlation line is in the text if it was written.
+    let _ = collect(&stub, &mut host);
     let stderr = host.stderr_text();
     let lines = json_lines(&stderr[mark..]);
 
@@ -292,6 +310,4 @@ fn c8_correlation_text_always_off_says_not_grafted() {
         !msg.contains("adopted") && !msg.to_ascii_lowercase().contains("granted"),
         "must never claim any adoption happened; got {msg:?}"
     );
-
-    let _ = collect(&stub, &mut host);
 }

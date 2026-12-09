@@ -356,9 +356,9 @@ fn c8_mcp_unknown_tool_name_is_not_logged() {
         Some(&body.to_string()),
     );
     assert_eq!(r.status, 200, "harness: a JSON-RPC error rides a 200: {}", &r.body[..r.body.len().min(300)]);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let stderr = host.stderr_text();
+    // The exit after SIGTERM joins the stderr reader at EOF, so "exactly one" counts every line written.
     let _ = collect(&stub, &mut host);
+    let stderr = host.stderr_text();
     let lines: Vec<String> = json_lines(&stderr)
         .iter()
         .filter(|l| jstr(l, "target") == "restact.access" && jstr(l, "message").contains("access method=MCP"))
