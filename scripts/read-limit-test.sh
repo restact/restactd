@@ -42,7 +42,7 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
-now_ms() { date +%s%3N; }
+now_ms() { mono_ms; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 stop_bg() { local p; for p in "${BG[@]:-}"; do [ -n "$p" ] && { kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; }; done; BG=(); }

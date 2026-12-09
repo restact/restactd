@@ -119,18 +119,18 @@ if mode == "hold":
     except OSError:
         pass  # refused before the upload finished; the reply is read below
     open(flag, "w").write("sent")
-    t0 = time.time(); buf = b""
-    while time.time() - t0 < secs:
+    t0 = time.monotonic(); buf = b""
+    while time.monotonic() - t0 < secs:
         if o["close"] and os.path.exists(o["close"]):
-            s.close(); print(f"CLOSED-BY-US {time.time()-t0:.1f}"); sys.exit(0)
+            s.close(); print(f"CLOSED-BY-US {time.monotonic()-t0:.1f}"); sys.exit(0)
         if readable(s, 0.25):
             d = recv(s)
             if not d:
-                print(f"CLOSED {time.time()-t0:.1f}"); sys.exit(0)
+                print(f"CLOSED {time.monotonic()-t0:.1f}"); sys.exit(0)
             buf += d
             if b"\r\n" in buf:
-                print(f"RESPONDED {time.time()-t0:.1f}"); report(buf); sys.exit(0)
-    print(f"HELD {time.time()-t0:.1f}")
+                print(f"RESPONDED {time.monotonic()-t0:.1f}"); report(buf); sys.exit(0)
+    print(f"HELD {time.monotonic()-t0:.1f}")
 
 elif mode == "post":
     # post PORT PATH SIZE PREFIX [expect] [early] [async] : (early: wait for a refusal before sending the body) a complete request of SIZE bytes (PREFIX then 'x').
@@ -158,8 +158,8 @@ elif mode == "post":
                 d = recv(s)
                 if not d: break
                 buf += d
-    t0 = time.time()
-    while b"\r\n\r\n" not in buf and time.time() - t0 < 20:
+    t0 = time.monotonic()
+    while b"\r\n\r\n" not in buf and time.monotonic() - t0 < 20:
         if readable(s, 0.25):
             d = recv(s)
             if not d: break
@@ -190,8 +190,8 @@ elif mode == "chunked":
             s.sendall(b"0\r\n\r\n")
         except OSError:
             pass
-    t0 = time.time()
-    while b"\r\n\r\n" not in buf and time.time() - t0 < 20:
+    t0 = time.monotonic()
+    while b"\r\n\r\n" not in buf and time.monotonic() - t0 < 20:
         if readable(s, 0.25):
             d = recv(s)
             if not d: break
@@ -204,8 +204,8 @@ elif mode == "sse":
     # sse PORT PATH : a bodyless subscribe; print the status line and stay open one second.
     s = conn(port)
     s.sendall(head("GET", sys.argv[3], port, "Accept: text/event-stream\r\n"))
-    buf = b""; t0 = time.time()
-    while b"\r\n\r\n" not in buf and time.time() - t0 < 5:
+    buf = b""; t0 = time.monotonic()
+    while b"\r\n\r\n" not in buf and time.monotonic() - t0 < 5:
         if readable(s, 0.25):
             d = recv(s)
             if not d: break

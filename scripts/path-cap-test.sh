@@ -37,8 +37,8 @@ refused() {
 want() { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2*, got '$3'";; esac; }
 # poll_file FILE PATTERN: wait up to 15 s for a capture file to contain PATTERN.
 poll_file() {
-  local end=$((SECONDS + 15))
-  until grep -aq "$2" "$1" 2>/dev/null; do [ "$SECONDS" -ge "$end" ] && return 1; sleep 0.1; done
+  local end=$(($(mono_now) + 15))
+  until grep -aq "$2" "$1" 2>/dev/null; do [ "$(mono_now)" -ge "$end" ] && return 1; sleep 0.1; done
 }
 
 # path_of PREFIX LEN: an ASCII path of exactly LEN bytes under PREFIX, 64-byte segments after a first

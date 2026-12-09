@@ -344,20 +344,20 @@ s = socket.create_connection(("127.0.0.1", port))
 h = (f"POST {path} HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n"
      "x-hub-signature-256: sha256=" + "0" * 64 + "\r\nx-github-event: push\r\n\r\n")
 s.sendall(h.encode())
-t0 = time.time(); seen = b""
-while time.time() - t0 < 20:
+t0 = time.monotonic(); seen = b""
+while time.monotonic() - t0 < 20:
     r, _, _ = select.select([s], [], [], 0.25)
     if r:
         d = s.recv(4096)
         if not d:
-            print(f"CUT {time.time()-t0:.1f} EOF"); sys.exit(0)
+            print(f"CUT {time.monotonic()-t0:.1f} EOF"); sys.exit(0)
         seen += d
-        print(f"CUT {time.time()-t0:.1f} {seen.split(chr(13).encode())[0].decode()}"); sys.exit(0)
+        print(f"CUT {time.monotonic()-t0:.1f} {seen.split(chr(13).encode())[0].decode()}"); sys.exit(0)
     try:
         s.sendall(b"x")
     except OSError:
-        print(f"CUT {time.time()-t0:.1f} EPIPE"); sys.exit(0)
-print(f"OPEN {time.time()-t0:.1f}")
+        print(f"CUT {time.monotonic()-t0:.1f} EPIPE"); sys.exit(0)
+print(f"OPEN {time.monotonic()-t0:.1f}")
 PY
 
 limit_cells() { # limit_cells <label> <iso>

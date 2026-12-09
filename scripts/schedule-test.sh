@@ -547,12 +547,12 @@ fairness_check() {
   done
   code "[$p] bob registers a fast schedule" 201 -X POST -H "$JA" -H "$BH" -d '{"target":"bnpc:tick","intervalSeconds":1}' "$B/v1/schedules"
   # Wait for two alice completions (the control: her targets ran to their end), then read bob's count.
-  t0=$(date +%s)
+  t0=$(mono_now)
   while :; do
     a="$(curl -gs -m 20 -H "$AH" "$B/v1/slow" | sed -n 's/.*"n":"\([0-9]*\)".*/\1/p')"; a="${a:-0}"
     b="$(curl -gs -m 20 -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; b="${b:-0}"
     [ "$a" -ge 2 ] && break
-    [ $(( $(date +%s) - t0 )) -ge 60 ] && break
+    [ $(( $(mono_now) - t0 )) -ge 60 ] && break
     sleep 0.25
   done
   # A failed read counts as 0; bob's count only grows, so a re-read cannot rescue a starved host.
