@@ -57,8 +57,9 @@ together rather than as one ADR each.
 
 7. **`repo_doc` serves a documentation allowlist only (SEC-H4).** The in-repo doc server is an axum
    fallback that serves only doc/markup/example-source extensions; lockfiles and build scripts
-   (`.lock`, `.sh`, `.py`) and anything else return 404 even inside a safelisted directory. It is
-   mounted only when the built-in site is on ([ADR-0106](0106-builtin-site-off-by-default.md)).
+   (`.lock`, `.sh`, `.py`) and anything else return 404 even inside a safelisted directory. It was
+   mounted only when the built-in site was on ([ADR-0106](0106-builtin-site-off-by-default.md)); the
+   site and `repo_doc` are gone ([ADR-0194](0194-no-builtin-site.md)).
    The safelisted directories are `docs`, `openapi`, `examples`, `conformance` and `wit`; `spec`
    was dropped before the first public release, since the site links nothing there. A request
    must resolve inside the safelisted directory it names, and that directory strictly inside the root.

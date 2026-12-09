@@ -138,7 +138,6 @@ const SCRUBBED: &[&str] = &[
     "RESTACT_EXAMPLES",
     "RESTACT_DEMO_WASM",
     "RESTACT_DOCS_DIR",
-    "RESTACT_SITE_DIR",
     "RESTACT_RENDER_WASM",
     "RESTACT_RENDER_PDF_WASM",
     "RESTACT_SEED_DIRS",
@@ -421,10 +420,9 @@ fn unset_or_empty_variable_seeds_nothing_and_the_tiers_still_register() {
 #[test]
 fn examples_switch_alone_seeds_nothing() {
     let docs = manifest_dir().join("../scripts/fixtures/docs");
-    let site = manifest_dir().join("../site");
     for (name, backend) in BACKENDS {
         let d = scratch();
-        let mut env: Vec<(&str, String)> = vec![("RESTACT_EXAMPLES", "1".into()), ("RESTACT_DOCS_DIR", docs.to_str().unwrap().into()), ("RESTACT_SITE_DIR", site.to_str().unwrap().into())];
+        let mut env: Vec<(&str, String)> = vec![("RESTACT_EXAMPLES", "1".into()), ("RESTACT_DOCS_DIR", docs.to_str().unwrap().into())];
         if let Some(p) = demo_wasm() {
             env.push(("RESTACT_DEMO_WASM", p.to_str().unwrap().into()));
         }

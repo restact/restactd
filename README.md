@@ -91,8 +91,8 @@ The examples below call the client as `restact`; put `target/debug` on your `PAT
 
 The first build compiles Wasmtime and takes a few minutes. A plain start seeds no example
 content. `make build-all` adds the Python runner and the example verbs, and `make run` starts the
-host with `RESTACT_SEED_DIRS` naming the three seed bundles (the demo verbs, the example verbs and the main docs pages as objects) and a
-browser playground at `http://127.0.0.1:8080/playground.html`.
+host with `RESTACT_SEED_DIRS` naming the two seed bundles (the demo and example verbs, and the main docs pages as objects) and the
+playground's origin admitted. `make playground` serves the playground, a static page that calls that host, at `http://127.0.0.1:9160`.
 
 ### Run with Docker
 
@@ -258,7 +258,6 @@ The defaults:
 | Storage | in memory, lost on exit | `RESTACT_DATA_DIR`, or `RESTACT_DATABASE_URL` with `--features postgres` |
 | Authentication | none | `RESTACT_JWT_SECRET`, or `RESTACT_OIDC_ISSUER` + `RESTACT_OIDC_JWKS_URL` + `RESTACT_OIDC_AUDIENCE` |
 | Process isolation | off | `RESTACT_ISOLATION=process` (needs a data directory or database) |
-| Built-in site | off | `RESTACT_BUILTIN_SITE=1` |
 | MCP endpoint | off | `RESTACT_MCP=1` |
 | JavaScript and Python tiers | on when the runner file exists | `RESTACT_JS_RUNNER_WASM`, `RESTACT_PY_RUNNER_WASM` |
 
@@ -311,14 +310,13 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
   users who read different records.
 - [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
   library.
-- The built-in site has a demo page at `/demos.html` when the server runs with
-  `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it. Its playground panels and the docs page call the example verbs and `docs/` objects, so they need the seed bundles too (`RESTACT_SEED_DIRS`, also set by `make docker-run`) and return 404 without them.
+- The [playground](examples/playground/README.md) is a static page for trying a host from a browser: `make run` (or `make docker-run`) starts a host with the example content, and `make playground` serves the page.
 
 ## Embedding restactd
 
 restactd is also a Rust library. Your own server adds native verbs and routes with
 `HostBuilder::register_native_verb` and `register_route`, calls `restactd::run(builder)`, and keeps
-the stock host's environment variables except `RESTACT_BUILTIN_SITE` and `RESTACT_DEMO_NATIVE`. The crate is not on crates.io (`publish = false`), so depend on it by
+the stock host's environment variables except `RESTACT_DEMO_NATIVE`. The crate is not on crates.io (`publish = false`), so depend on it by
 git or path. See [Building applications](docs/building-applications.md).
 
 ## Conformance

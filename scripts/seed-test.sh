@@ -39,7 +39,7 @@ cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm 
 trap cleanup EXIT
 
 # The legacy example variables never reach these hosts: only RESTACT_SEED_DIRS may seed.
-run_host() { env -u RESTACT_SEED_DIRS -u RESTACT_EXAMPLES -u RESTACT_DOCS_DIR -u RESTACT_DEMO_WASM -u RESTACT_SITE_DIR "$@" ./target/debug/restactd >"$LOG" 2>&1 & HOST=$!; test_host_adopt "$HOST"; }
+run_host() { env -u RESTACT_SEED_DIRS -u RESTACT_EXAMPLES -u RESTACT_DOCS_DIR -u RESTACT_DEMO_WASM "$@" ./target/debug/restactd >"$LOG" 2>&1 & HOST=$!; test_host_adopt "$HOST"; }
 wait_up() { for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done; return 1; }
 
 # start_host DIRS [KEY=VAL...] - a fresh data dir. DIRS may be empty (the variable is then set empty); "-" leaves it unset.
@@ -209,7 +209,7 @@ cells() {
     inlog "[$p] ... naming the route" 'notes/7:get'
   fi
   # The repository bundles hold no native's route.
-  start_host "$PWD/examples:$PWD/site/examples:$PWD/scripts/fixtures/docs" RESTACT_DEMO_NATIVE=1 "$@" || return 0
+  start_host "$PWD/examples:$PWD/scripts/fixtures/docs" RESTACT_DEMO_NATIVE=1 "$@" || return 0
   if grep '^seed: ' "$LOG" | grep -qv 'failed 0$'; then bad "[$p] a repository bundle failed under RESTACT_DEMO_NATIVE=1: $(grep '^seed: ' "$LOG" | tr '\n' '|')"; else ok "[$p] the repository bundles seed with no failure beside the demo natives"; fi
 }
 
@@ -300,13 +300,13 @@ PY
 repo_bundles() {
   local p="$1"; shift
   say "[$p] the repository's bundles seed what today's bootstrap seeds"
-  local all="$ROOT/examples:$ROOT/site/examples:$ROOT/docs" d missing=0
-  for d in examples site/examples docs scripts/fixtures/docs; do
+  local all="$ROOT/examples:$ROOT/docs" d missing=0
+  for d in examples docs scripts/fixtures/docs; do
     [ -f "$ROOT/$d/restact-seed.json" ] && ok "[$p] $d/restact-seed.json exists" || { bad "[$p] $d/restact-seed.json is missing"; missing=1; }
   done
   [ "$missing" = 0 ] || return 0
   start_host "$all" "$@" || return 0
-  local out; out="$(python3 -I "$CHECK" "http://$B" "$ROOT" "$ROOT/examples" "$ROOT/site/examples" "$ROOT/docs" 2>&1)" && ok "[$p] examples, site/examples and docs match their records" || bad "[$p] bundle mismatch: ${out:0:600}"
+  local out; out="$(python3 -I "$CHECK" "http://$B" "$ROOT" "$ROOT/examples" "$ROOT/docs" 2>&1)" && ok "[$p] examples and docs match their records" || bad "[$p] bundle mismatch: ${out:0:600}"
   inlog "[$p] every seed line reports no failure" 'failed 0'
   start_host "$ROOT/scripts/fixtures/docs" "$@" || return 0
   out="$(python3 -I "$CHECK" "http://$B" "$ROOT" "$ROOT/scripts/fixtures/docs" 2>&1)" && ok "[$p] the fixture docs bundle matches its record" || bad "[$p] fixture bundle mismatch: ${out:0:600}"

@@ -423,10 +423,6 @@ pub(crate) async fn serve(
     // into the `Executor` arc — the same builder the worker uses. The custom HTTP
     // routes are taken out here for the parent's router (the worker serves no HTTP).
     let custom_routes = builder.take_routes();
-    // ADR-0106 D7: read before `builder` is otherwise consumed; the only site of
-    // this call in the whole binary (D6 — the field never travels through
-    // `AppState`, and `run_worker` never reaches this function at all).
-    let builtin_site = builder.builtin_site();
     builder.apply(&wexec);
     // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
     let precedence_registry = wexec.registry().clone();
@@ -1015,13 +1011,13 @@ pub(crate) async fn serve(
     log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
     log_read_limit(state_auth_configured, read_limit, read_share, wasm_permits);
     let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
-    let app = build_router_with(state, custom_routes, builtin_site);
+    let app = build_router_with(state, custom_routes);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
     // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
-    // same-origin-only posture (the bundled site + playground call the API
-    // same-origin, so they never need it). Enable it ONLY when a browser client
-    // served from another origin must call the API directly. Safe to enable
+    // same-origin-only posture. Enable it ONLY when a browser client served from
+    // another origin must call the API directly: the playground (examples/playground)
+    // is one, so `make run` sets RESTACT_CORS_ALLOW_ORIGIN to its origins. Safe to enable
     // because the host authenticates with bearer tokens, not ambient cookies: we
     // never set `allow_credentials`, so no credentials are reflected and CORS
     // grants no new authority (an attacker page could already make these requests

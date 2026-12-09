@@ -17,10 +17,10 @@ openapi/x-restact-extension.schema.json -> plugins/restact-client/skills/restact
 openapi/scripts/check_discovery.py -> plugins/restact-client/skills/restact-http-basics/references/check_discovery.py !fix-schema-path
 openapi/x-restact-extension.schema.json -> plugins/restact-builder/skills/restact-conformance-validation/references/x-restact-extension.schema.json
 openapi/scripts/check_discovery.py -> plugins/restact-builder/skills/restact-conformance-validation/references/check_discovery.py !fix-schema-path
-site/examples/hello.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js
-site/examples/hello.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.py
-site/examples/counter.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/counter.js
-site/examples/counter.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/counter.py
-site/examples/whoami.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/whoami.js
-site/examples/whoami.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/whoami.py
+examples/playground/examples/hello.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js
+examples/playground/examples/hello.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.py
+examples/playground/examples/counter.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/counter.js
+examples/playground/examples/counter.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/counter.py
+examples/playground/examples/whoami.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/whoami.js
+examples/playground/examples/whoami.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/whoami.py
 plugins/restact-client/skills/restact-http-basics/scripts/verify-discovery.sh -> plugins/restact-builder/skills/restact-conformance-validation/scripts/verify-discovery.sh

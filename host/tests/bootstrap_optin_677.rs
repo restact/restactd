@@ -2,7 +2,7 @@
 //! nothing. The JS and Python RUNNERS are not seeded content: they are the scripting tiers and register whenever their
 //! files exist.
 //!
-//! Black-box: every case runs the real `restactd` binary, with the repository bundles (examples, site/examples, the
+//! Black-box: every case runs the real `restactd` binary, with the repository bundles (examples, the
 //! fixture docs tree) as the seed directories, on both executor backends.
 //!
 //! Needs the JS runner, the demo and render-html example verbs (`RESTACT_REQUIRE_JS=1` /
@@ -116,10 +116,10 @@ impl Drop for Host {
     }
 }
 
-/// The repository's three bundles as a `RESTACT_SEED_DIRS` value.
+/// The repository's two bundles as a `RESTACT_SEED_DIRS` value.
 fn all_bundles() -> String {
     let root = manifest().join("..");
-    std::env::join_paths(["examples", "site/examples", "scripts/fixtures/docs"].map(|r| root.join(r))).unwrap().to_string_lossy().into_owned()
+    std::env::join_paths(["examples", "scripts/fixtures/docs"].map(|r| root.join(r))).unwrap().to_string_lossy().into_owned()
 }
 
 /// Boot a host over `dir` with `RESTACT_SEED_DIRS` set to `seed` (`None` leaves it unset). `extra` is appended last.

@@ -28,7 +28,6 @@ sources:
   - path: host/src/response_budget.rs
   - path: host/src/unread_body.rs
   - path: host/src/write_scope.rs
-  - path: host/src/site.rs
   - path: docs/http-api.md
   - path: spec/decisions/0001-url-verb-convention.md
   - path: spec/decisions/0094-mediated-outbound-call.md

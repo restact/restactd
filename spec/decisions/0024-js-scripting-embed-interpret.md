@@ -16,7 +16,7 @@ Amended by [ADR-0171](0171-js-runner-per-call-heap-cap.md): the runner frame gai
 
 Amended by [ADR-0179](0179-js-heap-exhaustion-is-memory-limit.md): a script that exhausts the heap answers `memory-limit` (`507`) instead of `script-error`.
 
-Amended by [ADR-0193](0193-startup-seeding.md) (D1): the example JavaScript verbs are seed content from `site/examples/`, applied through `RESTACT_SEED_DIRS`; the host builds none of them.
+Amended by [ADR-0193](0193-startup-seeding.md) (D1): the example JavaScript verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
 
 ## Context
 

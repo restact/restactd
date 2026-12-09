@@ -154,7 +154,6 @@ mod secrets;
 #[allow(dead_code)]
 mod secrets_openbao;
 mod shared_state;
-mod site;
 mod store;
 mod sub_tokens;
 mod sync;
@@ -214,10 +213,9 @@ use wasm_exec::{
 
 use bootstrap::bootstrap_all;
 use http_util::{
-    empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
-    not_allowed, octet_response, options_response, problem, problem_value,
+    empty_response, etag_response, healthz, invoke_error_parts, invoke_error_to_problem, json_response,
+    not_allowed, not_found, octet_response, options_response, problem, problem_value,
 };
-use site::healthz;
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
 // and the `handle_v1` dispatcher reference them by name.
@@ -278,12 +276,6 @@ pub struct HostBuilder {
     routes: Vec<RouteSpec>,
     /// Paths `register_route` refused (at or under `/v1`); `serve()` stops on any.
     rejected_routes: Vec<String>,
-    // ADR-0106 D1: `#[derive(Default)]` gives `false` — no built-in site — which is
-    // the correct default under the ruling. `with_builtin_site()` below flips it;
-    // `build_router_with` (`server/router.rs`) merges the site block + `repo_doc` fallback only
-    // when it's set, and `serve()` reads it via `builtin_site()` before building the
-    // router.
-    builtin_site: bool,
     // Subject prefixes the embedder reserves against external identity sources
     // (restact#325); validated and merged with the environment's in `serve()`.
     reserved_prefixes: Vec<String>,
@@ -295,15 +287,6 @@ impl HostBuilder {
     /// An empty builder: no native verbs, no custom routes, no reserved subject prefixes.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Mount the reference host's built-in static site AND its repo-doc fallback
-    /// (ADR-0106 D1). Chainable, consuming and idempotent, like
-    /// [`HostBuilder::register_route`]. There is no disabling counterpart: off is
-    /// the default, so nothing needs to turn the site off again.
-    pub fn with_builtin_site(mut self) -> Self {
-        self.builtin_site = true;
-        self
     }
 
     /// Reserve a subject prefix: a subject from OIDC or the trusted identity
@@ -326,12 +309,6 @@ impl HostBuilder {
     pub fn compile_child_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.compile_child_exe = Some(path.into());
         self
-    }
-
-    /// Read the switch (ADR-0106 D7) — used by `serve()` to choose the router it
-    /// builds, and by tests to assert the default builder's state.
-    pub(crate) fn builtin_site(&self) -> bool {
-        self.builtin_site
     }
 
     /// Register a native verb (ADR-0052) at `route`.
@@ -422,9 +399,7 @@ impl HostBuilder {
 }
 
 /// Run the host with the stock extension set (`configure_host` — the native demo
-/// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing; the built-in static
-/// site + repo-doc fallback gated by `RESTACT_BUILTIN_SITE`, ADR-0106, otherwise
-/// off). The `restactd` binary's entry point.
+/// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing). The `restactd` binary's entry point.
 ///
 /// A boot refusal or a failure comes back as a [`BootError`]; this never ends the process. Map it
 /// with `fn main() -> ExitCode` (see [`BootError`]), not by returning the `Result` from `main`,

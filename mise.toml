@@ -11,7 +11,7 @@
 #
 # Node is used by three things, so a checkout without it has a red `make ci`:
 #   * `make js-test` / CI's "Playground JS tests" step — `node --test
-#     site/play.test.mjs site/reference.test.mjs` (the esc() output-encoding / XSS regressions).
+#     examples/playground/play.test.mjs` (the esc() output-encoding / XSS regressions).
 #   * `scripts/oidc-test.sh` — serves a JWKS and mints RS256 tokens over a local
 #     node process; it hard-exits 2 when node is absent.
 #   * `make test-wasm-runner` — `node --test` on the wasm-runner calibration tooling.

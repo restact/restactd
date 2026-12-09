@@ -586,8 +586,8 @@ case "$cancel_body" in *cancel*) ok "DELETE operation -> cancellation (got: $can
 say "Declared data properties (ADR-0020: shared / instance / final)"
 RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PYRUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
-if [ -f "$RUNNER" ] && [ -f site/examples/counter.js ]; then
-  CJS="$(cat site/examples/counter.js)"
+if [ -f "$RUNNER" ] && [ -f examples/playground/examples/counter.js ]; then
+  CJS="$(cat examples/playground/examples/counter.js)"
   JS='Content-Type: text/javascript'; JA='Content-Type: application/json'
   Q='&kind=action&lang=text/javascript'
   # shared: one `count` across all {id} instances.

@@ -26,7 +26,7 @@ HTTP=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm  # the HTT
 OBJPROBE=examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm  # the write-scope checks' stranger's action (invocation-write-scope)
 OBJPROBE_EVENT=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm  # the publish check's probe (imports event)
 BYTES=examples/bytes-sdk/target/wasm32-wasip2/release/bytes_sdk.wasm
-COUNTER=site/examples/counter.js  # JavaScript counter fixture (source) for data-properties
+COUNTER=examples/playground/examples/counter.js  # JavaScript counter fixture (source) for data-properties
 LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 # The port the host under test binds (loopback). Default 8080 keeps CI unchanged; on a shared
 # box where 8080 belongs to something else, set RESTACT_TEST_PORT (alias RESTACT_CONFORMANCE_PORT) to a free port.

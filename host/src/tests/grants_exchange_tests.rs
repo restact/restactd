@@ -1503,7 +1503,7 @@ async fn off_state_exchange_and_redeem_are_404_on_the_ordinary_router() {
     let st = crate::tests::grants_tests::state_off(b.store.clone());
     for (uri, body) in [(EXCHANGE, "grant_type=x"), (REDEEM, "{}")] {
         let req = Request::builder().method("POST").uri(uri).body(Body::from(body)).unwrap();
-        let r = resp_of(crate::build_router_with(st.clone(), vec![], false).oneshot(req).await.unwrap()).await;
+        let r = resp_of(crate::build_router_with(st.clone(), vec![]).oneshot(req).await.unwrap()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text);
     }
 }

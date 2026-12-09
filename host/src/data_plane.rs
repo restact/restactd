@@ -162,7 +162,7 @@ pub(crate) fn data_plane_op(
                         .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
                     // SECURITY (stored-XSS, review): a blob's bytes + Content-Type are
                     // CALLER-controlled and served on the host's own origin (default
-                    // object policy is public-read; the site + API are same-origin).
+                    // object policy is public-read; an embedder's UI may share that origin).
                     // Same CSP const and classifier as the verb output path (invoke.rs), but
                     // stricter on HTML: every script-capable type, text/html included, is an
                     // attachment here (a verb's text/html stays inline under the CSP for the

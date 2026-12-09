@@ -15,7 +15,7 @@ native host + example verbs + both scripting runners, in a slim distroless non-r
 | `RESTACT_BIND` | `0.0.0.0:8080` | The host defaults to `127.0.0.1` (unreachable from outside the container), so the image overrides it. With no auth set the host then refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` is passed; the image does not set it. |
 | `RESTACT_ALLOWED_HOSTS` | `localhost` | The image answers to `localhost`/`127.0.0.1`/`[::1]` only; any other `Host` gets `403`. Set the names clients use (`-e RESTACT_ALLOWED_HOSTS=restact.example.com`) when you reach it by another name (ADR-0117). This stops DNS rebinding, not other machines (a caller can send `Host: localhost`): publish an unauthenticated container on `127.0.0.1` (`-p 127.0.0.1:8080:8080`). |
 | `RESTACT_DATA_DIR` | `/data` | A `VOLUME`; persist it. |
-| workdir | `/app` | So the relative default `RESTACT_*_WASM` paths resolve, and repo docs resolve when `RESTACT_BUILTIN_SITE=1` is set (ADR-0106; off by default — the image does NOT bake it in). |
+| workdir | `/app` | So the relative default `RESTACT_*_WASM` paths resolve, and the seed bundles under `/app/examples` and `/app/docs` resolve when `RESTACT_SEED_DIRS` names them. The host serves no website (ADR-0194). |
 | healthcheck | `restactd healthcheck` (exec form) | Liveness: one GET of `/healthz` on `RESTACT_BIND`. The image has no `curl`. |
 
 The scripting tiers (JS/Python) are **on by default**; `--build-arg WITH_JS=false` /

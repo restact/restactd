@@ -1083,7 +1083,7 @@ fn host_authored_text_is_not_escaped_and_stored_route_values_are() {
 /// The env a stock host's startup seeding reads: the repository bundles, with `docs` as the docs bundle. The audit is
 /// given the SAME value so it can recompute what the seed writes (ADR-0193 D9).
 fn bootstrap_env(docs: &Path) -> Vec<(String, String)> {
-    let dirs = std::env::join_paths([manifest().join("../examples"), manifest().join("../site/examples"), docs.to_path_buf()]).unwrap();
+    let dirs = std::env::join_paths([manifest().join("../examples"), docs.to_path_buf()]).unwrap();
     vec![("RESTACT_SEED_DIRS".to_string(), dirs.to_string_lossy().into_owned())]
 }
 
@@ -1281,7 +1281,7 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
 
     let be = bootstrap_env(&fixture_docs());
     let h = boot(d.path(), &refs(&be));
-    let src = std::fs::read(manifest().join("../site/examples/counter.js")).unwrap();
+    let src = std::fs::read(manifest().join("../examples/playground/examples/counter.js")).unwrap();
     let q = "/v1/modules?verb=counters/%7Bid%7D:increment&kind=action&lang=text/javascript&calls=demo:run&runs_as=owner";
     assert_eq!(h.call(None, "POST", q, "text/javascript", &src), 201);
     h.stop();

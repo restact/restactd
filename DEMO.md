@@ -26,7 +26,7 @@ Start the host on a scratch data dir, pointed at the sample OpenAPI base documen
 (`openapi/examples/library.openapi.yaml`, ADR-0055 — see below):
 
 ```sh
-RESTACT_SEED_DIRS=examples:site/examples \
+RESTACT_SEED_DIRS=examples \
 RESTACT_DATA_DIR=$(mktemp -d) \
 RESTACT_JS_RUNNER_WASM=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \
 RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \

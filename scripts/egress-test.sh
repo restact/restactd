@@ -213,7 +213,7 @@ for ISO in "" "process"; do
   has   "$LABEL: ... while the mount itself is advertised" "$disc" '"secrets-management"'
   # With the egress feature off the demo route is one the server does not serve, so it answers the
   # core's 404 `not-found`; `mediated-egress-unavailable` is not a code any host mints.
-  # The handler's own 404 equals the site fallback's, so the positive control is a request the
+  # The handler's own 404 equals the unrouted-path 404, so the positive control is a request the
   # handler answers differently: no `connector=` is its own 400 `route-error`, which proves the
   # route is mounted (RESTACT_DEMO_NATIVE=1) and reached.
   ctl_body=$(curl -s -X POST "http://$B/demo/egress")

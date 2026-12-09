@@ -10,12 +10,27 @@ use axum::{
     body::Body,
     http::{
         header::{ALLOW, CONTENT_TYPE, ETAG},
-        HeaderValue, StatusCode,
+        HeaderValue, StatusCode, Uri,
     },
     response::Response,
 };
 
 use crate::wasm_exec::InvokeError;
+
+pub(crate) async fn healthz() -> &'static str {
+    "ok\n"
+}
+
+/// The 404 for a path nothing routes (ADR-0194 D2): `problem+json` naming the request path. The router's fallback,
+/// the dark admin and delegation routes and the reserved paths all answer it, so a client cannot tell them apart.
+pub(crate) fn not_found_response(req_path: &str) -> Response {
+    problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at {req_path}"), req_path)
+}
+
+/// Axum-handler form of [`not_found_response`], mountable as a fallback.
+pub(crate) async fn not_found(uri: Uri) -> Response {
+    not_found_response(uri.path())
+}
 
 pub(crate) fn options_response(methods: &[&str]) -> Response {
     let mut resp = Response::new(Body::empty());
@@ -504,8 +519,8 @@ pub(crate) fn media_base(ct: &str) -> String {
 /// The strict Content-Security-Policy on every served verb output, stored blob and stored verb source: no script,
 /// no plugins, no frames loaded, no form submission, inline style and remote images only.
 /// `frame-ancestors` does not fall back to `default-src`, so it is spelled out: only a page on
-/// the host's own origin may frame the response (the built-in site's docs page frames
-/// `docs:renderHTML` output in a sandboxed iframe), and every other origin is refused.
+/// the host's own origin may frame the response, so an embedder serving its UI from that origin can show a
+/// verb's HTML in a sandboxed iframe, and every other origin is refused (ADR-0194 D6).
 /// The bare `sandbox` gives the response an opaque origin (no same-origin storage or cookies)
 /// and blocks `<meta http-equiv=refresh>` navigation, which no other directive covers (ADR-0023).
 pub(crate) const STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; \
@@ -734,7 +749,7 @@ mod tests {
         assert_eq!(colon_verb(":bulkImport"), ":bulkImport");
         // Splits on the LAST colon, like the route grammar.
         assert_eq!(colon_verb("a:b:c"), ":c");
-        // MIN-9: no colon (a bare-object data-plane path, or a site-asset name) → no
+        // No colon (a bare-object data-plane path, or any unrouted path) → no
         // verb, so restact_verb is empty rather than echoing a non-verb path.
         assert_eq!(colon_verb("index.html"), "");
         assert_eq!(colon_verb("room/1"), "");

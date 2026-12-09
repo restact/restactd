@@ -5,8 +5,7 @@ are in the [REST:ACT specification](https://github.com/restact/restact), which a
 
 The data and verb API is under `/v1`. The host also serves `/healthz`, `/readyz`, the discovery
 document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MCP=1`, and the
-operator routes under `/admin` when their variables are set, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
-curated in-repo documentation.
+operator routes under `/admin` when their variables are set. It serves no website; every other path answers the one `404` shape.
 
 > **Base URL.** Every path in this reference is relative to the server's base URL, which may carry a path prefix (restactd's is empty). Append a path to the base as text, and resolve `Location` (the one on a `202` too) and `service.openapi` against the URL of the request that returned them.
 
@@ -1058,8 +1057,6 @@ On a host with authentication configured an anonymous caller has no operations: 
 | `POST /admin/reset` | Operator clean-reset (opt-in) — see below. |
 | `POST /admin/checkpoint` | Durable checkpoint (opt-in) — see below. |
 | `POST /admin/reown` | Operator ownership recovery (opt-in) — see below. |
-| `GET /` and the site pages | The static website + in-browser playground — opt-in, `RESTACT_BUILTIN_SITE=1`; off by default. |
-| In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types — the same opt-in switch as the site above; off by default. |
 
 ### Schedules, subscriptions and tokens
 

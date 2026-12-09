@@ -80,7 +80,8 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make build` | `cargo build -p restactd`, then `cargo build -p restact` (the client), debug |
 | `make build-release` | `cargo build -p restactd --release` |
 | `make build-all` | host + the example verbs + both scripting-tier runners |
-| `make run` | `RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd`, the host with the example content and the built-in site (`make kill` stops a running instance) |
+| `make run` | `RESTACT_SEED_DIRS=examples:docs cargo run -p restactd` with the playground's origin admitted through `RESTACT_CORS_ALLOW_ORIGIN`: the host with the example content (`make kill` stops a running instance) |
+| `make playground` | serves `examples/playground/`, a static page with no build step, on `127.0.0.1:9160` (`PLAYGROUND_PORT` overrides it, and `make run` admits only port 9160, so an override needs `RESTACT_CORS_ALLOW_ORIGIN` set to match); it calls the host `make run` starts |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
@@ -95,8 +96,8 @@ Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
 
 ```sh
 cargo build -p restactd          # or: make build
-cargo run   -p restactd          # serves the API on :8080; `make run` adds the site
-                                      # and the example content (RESTACT_BUILTIN_SITE=1, RESTACT_SEED_DIRS=examples:site/examples:docs)
+cargo run   -p restactd          # serves the API on :8080; `make run` adds the example
+                                      # content (RESTACT_SEED_DIRS=examples:docs) and admits the playground's origin
 ```
 
 Build `restactd` and `restact` with separate commands. A single `cargo build -p restactd -p restact`
@@ -192,7 +193,7 @@ make docker-build                    # docker build -t ghcr.io/restact/restactd:
 make docker-run                      # -p 127.0.0.1:8080:8080 (loopback only; with no authentication a wider PORT is refused at boot), persisting to the `restact-data` volume
 # raw equivalents:
 docker build -t restactd:dev .
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 restactd:dev
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 restactd:dev
 curl localhost:8080/healthz          # -> ok
 ```
 
@@ -408,7 +409,7 @@ inherit the variable.
 | `wit/` | the WIT worlds verbs are written against |
 | `sdk/` | `restact-sdk`, the Rust SDK for verbs |
 | `examples/` | example verbs and the JavaScript and Python runner components |
-| `site/` | the built-in static site and playground |
+| `examples/playground/` | the static playground page |
 | `conformance/` | the black-box conformance suite |
 | `cli/` | the `restact` client, including the `restact mcp` bridge |
 | `plugins/` | agent skills for Claude Code, Codex and Cursor |

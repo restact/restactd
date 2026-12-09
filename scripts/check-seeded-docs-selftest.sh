@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Self-test of check-seeded-docs.py: a clean fixture and the real tree pass; a listed page with no
-# docs/<stem>.md, an extra row in site/docs.html, a manifest page missing from site/docs.html and a
-# manifest title that drifted from the page's first heading, an entry that reads another file than its page, a page
+# docs/<stem>.md, a manifest title that drifted from the page's first heading, an entry that reads another file than its page, a page
 # with no heading and a page listed twice each fail and name the page; a manifest that is not JSON exits 2.
 #
 # Interface the gate must keep: `python3 scripts/check-seeded-docs.py [REPO_ROOT]` reads the `docs/<stem>`
-# object entries of REPO_ROOT/docs/restact-seed.json (ADR-0193) and the DOCS rows of REPO_ROOT/site/docs.html.
+# object entries of REPO_ROOT/docs/restact-seed.json (ADR-0193).
 # Each listed page must exist as REPO_ROOT/docs/<stem>.md and carry the title "<first '# ' heading> — REST:ACT".
-# Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error (a file or list that cannot be found,
-# an empty list, or a usage error).
+# Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error (a file that cannot be found,
+# a manifest with no page entry, or a usage error).
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 g="$here/check-seeded-docs.py"
@@ -26,8 +25,8 @@ expect_fail() {
 }
 
 fixture() {
-  rm -rf "${t:?}/docs" "$t/site"
-  mkdir -p "$t/docs" "$t/site"
+  rm -rf "${t:?}/docs"
+  mkdir -p "$t/docs"
   for s in README cli http-api; do printf '# Page %s\n' "$s" > "$t/docs/$s.md"; done
   cat > "$t/docs/restact-seed.json" <<'M'
 {"restact_seed": 1, "entries": [
@@ -36,14 +35,6 @@ fixture() {
   {"object": "docs/http-api", "text": {"document": "http-api.md"}, "members": {"title": "Page http-api — REST:ACT"}, "optional": true}
 ]}
 M
-  cat > "$t/site/docs.html" <<'H'
-    const DOCS = [
-      ["README", "Overview", "d"],
-      ["cli",
-       "CLI", "d"],
-      ["http-api", "HTTP API", "d"],
-    ];
-H
 }
 
 fixture
@@ -51,12 +42,6 @@ rc=$(run); [ "$rc" = 0 ] || bad "clean fixture must pass, got $rc: $(cat "$t/err
 
 fixture; rm "$t/docs/cli.md"
 expect_fail "a listed page with no file" cli
-
-fixture; sed -i 's|\["http-api", "HTTP API", "d"\],|["http-api", "HTTP API", "d"], ["extra-page", "X", "d"],|' "$t/site/docs.html"
-expect_fail "an extra row in site/docs.html" extra-page
-
-fixture; sed -i '/"http-api", "HTTP API"/d' "$t/site/docs.html"
-expect_fail "a manifest page missing from site/docs.html" http-api
 
 fixture; printf '# Renamed heading\n' > "$t/docs/cli.md"
 expect_fail "a title that drifted from the page's heading" cli
@@ -78,10 +63,6 @@ rc=$(run); [ "$rc" = 2 ] || bad "a manifest with no docs/<stem> entry must exit 
 
 fixture; rm "$t/docs/restact-seed.json"
 rc=$(run); [ "$rc" = 2 ] || bad "no manifest must exit 2, got $rc"
-
-fixture
-printf '    const DOCS = [\n    ];\n' > "$t/site/docs.html"
-rc=$(run); [ "$rc" = 2 ] || bad "an empty DOCS list must exit 2, not pass vacuously; got $rc"
 
 rc=$(python3 "$g" "$t" extra >/dev/null 2>&1; echo $?); [ "$rc" = 2 ] || bad "an extra argument must exit 2, got $rc"
 
