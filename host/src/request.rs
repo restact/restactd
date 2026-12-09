@@ -46,8 +46,8 @@ use crate::sync::LockExt;
 /// (see `read_set_headers` in `invoke.rs`).
 const MAX_TRACKED_READS: usize = 4096;
 
-/// Safety valve on the `readers:` memo: the distinct (principal, path) answers one request remembers. A
-/// request past it stops recording and walks again, as it did before the memo.
+/// Safety valve on the `readers:` memo: the distinct (principal, path) answers one request remembers. Past it
+/// a new pair is asked every time; stored pairs keep answering.
 const MAX_MEMOIZED_READERS: usize = 4096;
 
 /// The `readers:<path>` answers one request has already decided, per principal.
@@ -100,7 +100,7 @@ pub struct RequestContext {
     /// Set only by the host's fence check (ADR-0016), never from a guest, so an isolation worker can report it
     /// as a typed field.
     store_fault: Mutex<Option<(String, crate::registry::CodeFault)>>,
-    /// `readers:<path>` answers, keyed by the whole principal asked about and the path (restact#206).
+    /// `readers:<path>` answers, keyed by the whole principal asked about and the path (restactd#206).
     /// Lives and dies with this context, so no request sees another's answers.
     readers_memo: Mutex<ReadersMemo>,
 }
@@ -258,14 +258,8 @@ pub(crate) fn mark_store_fault(route: &str, fault: crate::registry::CodeFault) {
     }
 }
 
-/// The `readers:<path>` resolver for the invocation gates of one request (ADR-0108 D7): asks the wrapped
-/// resolver once per distinct (principal, path) and answers the rest of the request from that. A failed
-/// walk is a deny and is remembered as one, so a faulty store warns once per path, not once per
-/// evaluation. With no live request it asks every time.
-///
-/// An evaluation later in the request may reuse the first one's answer, so a grant changed by a write in
-/// the same call tree is seen by the next request, not by a later hop of this one. That is a window of
-/// one request, the same one a hop already has between its own check and its run.
+/// The `readers:<path>` resolver for one request's invocation gates: one ask per (principal, path), a failed
+/// walk remembered as a deny, and no memo without a live request (ADR-0108 D7, "Cost").
 pub(crate) struct RequestScopedReaders<'a>(pub &'a dyn ReadersResolver);
 
 impl ReadersResolver for RequestScopedReaders<'_> {
@@ -356,6 +350,26 @@ mod tests {
         });
         let asked = inner.0.lock_safe().clone();
         assert_eq!(asked, ["a/x", "a/x", "a/x", "a/y"], "one ask per distinct (principal, path)");
+    }
+
+    #[test]
+    fn readers_memo_caps_at_max_memoized_readers_and_stored_pairs_keep_answering() {
+        let inner = CountingReaders(Mutex::new(Vec::new()));
+        let memo = RequestScopedReaders(&inner);
+        with_request(Arc::new(RequestContext::new("GET", Vec::new())), || {
+            for i in 0..MAX_MEMOIZED_READERS {
+                assert!(memo.principal_can_read(&format!("a/{i}"), &who("alice")));
+            }
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS);
+            // A stored pair answers from the memo.
+            assert!(memo.principal_can_read("a/0", &who("alice")));
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS, "a stored pair is not asked again");
+            // A pair past the cap is asked every time, and still answered.
+            assert!(memo.principal_can_read("a/over", &who("alice")));
+            assert!(memo.principal_can_read("a/over", &who("alice")));
+            assert!(!memo.principal_can_read("a/over", &who("bob")));
+            assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS + 3, "past the cap each ask walks");
+        });
     }
 
     #[test]

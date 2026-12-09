@@ -184,7 +184,7 @@ impl Policy {
     /// matcher — never stored, never parsed from a policy body.
     ///
     /// `readers` resolves the verb-only `readers:<path>` matcher (ADR-0108 D7)
-    /// against the live object store, fresh on every call (no cache).
+    /// against the live object store; a request-scoped resolver may answer a repeat from the same request.
     pub(crate) fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
         match action {
             Action::Manage => Subject::Owner.matches(p, &self.owner),
@@ -252,7 +252,7 @@ pub enum Subject {
 
 /// Answers "can THIS principal read the object at `path` right now?" for the
 /// verb-only `readers:<path>` matcher (ADR-0108 D7). Implementations must read
-/// the live store on every call (a request-scoped wrapper may remember one request's answers) and fail closed: an absent object,
+/// the live store per request, or per call where no request is live, and fail closed: an absent object,
 /// a store error or a read the principal does not hold all answer `false`.
 /// The principal is passed exactly as being checked (sub-token confinement and
 /// registrant attenuation included), never widened.

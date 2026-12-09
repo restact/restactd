@@ -32480,7 +32480,7 @@ mod live_floor_tests {
 }
 
 // =========================================================================
-// restact#206: a verb policy's `readers:` entries cost one inheritance walk per distinct path per
+// restactd#206: a verb policy's `readers:` entries cost one inheritance walk per distinct path per
 // request (ADR-0108 D7), however many entries name it and however many places evaluate the policy.
 // A store-counting state (`FaultStore::get_attrs_log`) stands in for "store reads"; run with
 // RESTACT_REQUIRE_DEMO=1 so a missing demo.wasm fails instead of skipping.
@@ -32592,8 +32592,9 @@ async fn issue_206_faulty_store_bounds_the_warns_and_still_denies() {
     assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "healed store admits bob on the next request");
 }
 
-/// The memo belongs to one request: a second request re-walks (it sees a revoked grant, and the
-/// store is read again), and a second principal is not answered from the first's memo.
+/// The memo belongs to one request: each of several requests reads the store for itself, answers for its
+/// own caller, and sees a grant revoked since the last. Two principals inside one request are pinned by
+/// `request::tests::readers_memo_answers_each_principal_and_path_once_per_request`.
 #[tokio::test]
 async fn issue_206_the_memo_is_per_request_and_per_principal() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
