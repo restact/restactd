@@ -1309,7 +1309,6 @@ floor_only_cases! {
     iterator_includes_tiny_in_a_loop => "for (;;) { [1].values().includes(2); }";
     iterator_drop_tiny_in_a_loop => "for (;;) { [1, 2, 3].values().drop(1).next(); }";
     iterator_sum_precise_tiny_in_a_loop => "for (;;) { Math.sumPrecise([1, 2]); }";
-    set_is_disjoint_from_setlike_tiny_in_a_loop => "var o = { size: 0, has() {}, keys: () => [1].values() }; for (;;) { new Set([1]).isDisjointFrom(o); }";
     regexp_replace_delete_tiny_in_a_loop => "for (;;) { 'ab'.replace(/a/g, ''); }";
     regexp_back_reference_tiny_in_a_loop => "for (;;) { /(a)\\1/.test('aa'); }";
     regexp_named_back_reference_tiny_in_a_loop => "for (;;) { /(?<x>a)\\k<x>/.test('aa'); }";
@@ -1320,9 +1319,6 @@ floor_only_cases! {
     substitution_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<a>'); }";
     substitution_unterminated_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<'); }";
     substitution_per_match_tiny_in_a_loop => "for (;;) { 'aa'.replace(/a(b)?/g, '$1$&'); }";
-    proxy_own_keys_tiny_in_a_loop => "var p = new Proxy({}, { ownKeys: () => ['a', 'b'] }); for (;;) { Reflect.ownKeys(p); }";
-    proxy_own_keys_invariant_tiny_in_a_loop => "var p = new Proxy(Object.preventExtensions({ a: 1 }), { ownKeys: () => ['a'] }); for (;;) { Reflect.ownKeys(p); }";
-    arraybuffer_transfer_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b = b.transfer(); }";
     decode_uri_tiny_in_a_loop => "for (;;) { decodeURI('%41'); }";
 }
 
@@ -2525,11 +2521,19 @@ floor_cases! {
     integer_to_string_in_a_loop => "var k = 7; for (;;) { k.toString(); }";
 }
 
+// Guards that held the floor only and hold the ceiling too now that their sites charge fixed work (restactd#2046).
+floor_cases! {
+    set_is_disjoint_from_setlike_tiny_in_a_loop => "var o = { size: 0, has() {}, keys: () => [1].values() }; for (;;) { new Set([1]).isDisjointFrom(o); }";
+    proxy_own_keys_tiny_in_a_loop => "var p = new Proxy({}, { ownKeys: () => ['a', 'b'] }); for (;;) { Reflect.ownKeys(p); }";
+    proxy_own_keys_invariant_tiny_in_a_loop => "var p = new Proxy(Object.preventExtensions({ a: 1 }), { ownKeys: () => ['a'] }); for (;;) { Reflect.ownKeys(p); }";
+    arraybuffer_transfer_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b = b.transfer(); }";
+    error_with_no_stack_trace_in_a_loop => "Error.stackTraceLimit = 0; for (;;) { new Error('x'); }";
+    object_keys_of_an_empty_object_in_a_loop => "var o = {}; for (;;) { Object.keys(o); }";
+}
+
 // The cheapest forms whose loop is over the ceiling until their site charges its fixed work: the floor is what an
 // over-charge breaks, and the family cells above hold the ceiling.
 floor_only_cases! {
-    error_with_no_stack_trace_in_a_loop => "Error.stackTraceLimit = 0; for (;;) { new Error('x'); }";
-    object_keys_of_an_empty_object_in_a_loop => "var o = {}; for (;;) { Object.keys(o); }";
     string_add_short_in_a_loop => "var a = 'a', b = 'b'; for (;;) { a + b; }";
 }
 
