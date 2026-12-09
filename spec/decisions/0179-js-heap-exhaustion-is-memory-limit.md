@@ -47,7 +47,7 @@ not an option: the script writes it.
   `malloc_limit` stays at QuickJS's unset 0, which a native test pins. The call's first refusal goes into a
   record shared with `run_mode`: `Cap` when the count reached the heap, `Backing` when the allocator under it
   returned null. The record lasts the runtime's life and JavaScript cannot reach it.
-- **D3 — The cap is armed after the runtime exists.** rquickjs 0.14.0 dereferences the new runtime's pointer
+- **D3 — The cap is armed after the runtime exists.** rquickjs (0.14.0 and 0.15.0 alike) dereferences the new runtime's pointer
   before it checks it for null, so a refusal of the runtime's own first block at a tiny cap is a segfault, not an
   error. The allocator starts unarmed and `new_runtime` arms the cap once `Runtime::new_with_alloc` returns.
   The ADR-0171 floor of 1 MiB keeps the case from arising in a well-formed frame; the deferral keeps a
@@ -66,7 +66,7 @@ not an option: the script writes it.
   answer `507` once its heap sits within a few allocations of the cap. A call that met no refused allocation never gets
   it. The answer is true of the call, not of the line that threw.
 - **D6 — `s += s` is not a refusal.** Ropes let a doubling string pass QuickJS's maximum string length before
-  anything is allocated, so it throws `InternalError: string too long` and stays `422`. A string bomb that
+  anything is allocated, so it throws `InternalError: string too long`, which a script cannot catch (D9), and stays `422`. A string bomb that
   exhausts the heap keeps distinct strings.
 - **D7 — Python stays `422`.** monty's soft cap raises `MemoryError`, uncatchable by the script, but the public
   error gives it the same type as a raised `MemoryError(...)`, and the tracker keeps no record. Mapping the type

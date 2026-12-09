@@ -2,7 +2,7 @@
 status: accepted
 amends: [24, 167]
 summary: >-
-  The JS runner builds against a committed copy of rquickjs-sys 0.14.0 whose QuickJS carries a reviewed patch
+  The JS runner builds against a committed copy of rquickjs-sys (0.15.0 since 2026-12-09) whose QuickJS carries a reviewed patch
   series: native builtins charge the interrupt counter by the work they do and poll, and an uncatchable error
   runs no script. A static check proves the copy is the pinned crate plus the series. No wit/, standard,
   discovery or restactd behaviour change.
@@ -12,7 +12,8 @@ summary: >-
 **Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. The approval covers every decision listed under "Approval" below, with one condition on D8. **Amends:** ADR-0024 sub-decision 4
 (the sentence that builtins looping natively never reach the handler, so a fuel-less host keeps its own
 wall-clock bound) and ADR-0167 (the residual risk "builtins that loop natively without polling still escape", and
-D1's unit: a tick now also counts native work, still deterministic for a script, an input and a runner build).
+D1's unit: a tick now also counts native work, still deterministic for a script, an input, a runner build and, since the
+2026-12-09 amendment, a hash seed).
 **Feature token:** none (D9). **Driven by:** restactd#1349 and #906. **Relates to:** #207 (the weekly QuickJS
 watch), quickjs-ng PRs #1756, #1791, #1857 and #1871, and quickjs-ng issue #1856.
 
@@ -64,7 +65,7 @@ Facts the decision rests on:
     procedure), `LICENSE-rquickjs` (the crate ships no licence file; `quickjs/LICENSE` stays in the tree) and
     `POLL-INVENTORY.md` (D7).
   - `examples/js-runner/Cargo.toml` gains `[patch.crates-io] rquickjs-sys = { path = "quickjs/rquickjs-sys" }`
-    and `[workspace] exclude = ["quickjs/rquickjs-sys"]`. `rquickjs` stays `=0.14.0` from crates.io.
+    and `[workspace] exclude = ["quickjs/rquickjs-sys"]`. `rquickjs` stays pinned with `=` (0.15.0 since the 2026-12-09 amendment) from crates.io.
   - Every cargo entry point works unchanged: the build script, the release runners stage (which already copies
     `examples/js-runner`), the dev Dockerfile, CI's clippy, unit-test and cargo-deny legs, `js-runner-repro` and
     Dependabot. The Rust side of the runner build gains a remap of the checkout root, since an excluded path crate
@@ -196,6 +197,31 @@ The runner's README states the contract a fuel-less embedder relies on:
 alters the runner's sha256, which the first consequence below already covers: it reaches embedders through the next
 release's runners tarball.
 
+## Amendment, 2026-12-09: a seeded engine (restactd#2035, #1674)
+
+The runner moved to rquickjs 0.15.0, which vendors quickjs-ng d06a85c (48 commits past v0.18.0). The new base brings:
+
+- **A keyed hash.** The engine draws a per-runtime key from `wasi:random/random` and hashes atoms, Map and Set keys, shapes,
+  property tables and `JSON.parse` records with it (wyhash), so keys that share one hash chain can no longer be computed
+  ahead of time. On wasm32 the keyed hash is a 32-bit wyhash variant over 96 bits of key, and `prop_hash_seed` is 31 bits.
+  Discovering collisions adaptively inside one call through the 1 ms clock is impractical but not proven impossible.
+- **The import.** The runner now imports `wasi:random/random`. A runtime draws 56 bytes, and each context 8 more for
+  `Math.random`, drawn separately so an output reveals nothing about the key. An instance serves one call, so each call
+  has its own seed. A host that caps `get-random-bytes` must allow 56 bytes; restactd's `RESTACT_WASI_MAX_RANDOM_BYTES`
+  has a floor of 256.
+- **Fuel with a seed.** Which keys share a bucket changes from run to run, so a script's fuel can vary by a few steps between
+  runs. It stays deterministic for a script, an input, a runner build and a seed. The cost gate and every fuel-exact test
+  supply a fixed seed through the WASI random source, for the pristine and the patched runner alike, so their controls stay
+  exact.
+- **The drop list.** Upstream now carries patches 0022 and 0026 (the keyed hash mixes every bit of a numeric key), 0040, 0044,
+  0048, 0049, 0054 and 0094, and restactd#2036's 0096 to 0098; they are dropped. Patches 0041, 0042, 0045, 0046 and 0047 are
+  reduced to what upstream does not cover, 0002, 0007, 0008, 0024 and 0033 are re-derived on the new code, and 0013 passes the
+  context to the interrupt handler (`quickjs/README.md` has the table). Patches 0101 to 0103 are new (0102 and 0103: ADR-0179 D9).
+
+The D7 follow-up "hash flooding of the atom table and Map/Set" is closed for verbs deployed or redeployed on the new runner.
+A verb keeps the runner its record names (ADR-0172 D5), so a verb deployed earlier keeps the unkeyed hash until it is
+redeployed, and the release notes tell operators to redeploy their JavaScript verbs. `SOURCE` and `quickjs/README.md` record the new base.
+
 ## Approval
 
 Approved 2026-11-14 by Nathan Byrd, before task B:
@@ -320,11 +346,9 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
   `ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, `ab_transfer/2047` and `/2049`) sit within the default
   budget.
-- A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves, rounded timestamps,
-  consecutive IPv4 addresses and two small integers packed into one number spread over the buckets (0022, 0026); hash
-  values change, results do not, and the seed stays out of the mix so fuel is the same on every run. Keys crafted
-  against the mix still share a chain, as does an arithmetic progression whose stride resonates with its one
-  multiply (a mean walk of up to about 24 at 1,000 to 2,047 keys in simulation); both are #1674.
+- Atoms, Map and Set keys, shapes, property tables and `JSON.parse` records hash with a per-runtime key (Amendment,
+  2026-12-09), so hash values and, by a few steps, fuel change from run to run while results do not. A verb deployed
+  before the amendment keeps the unkeyed hash until it is redeployed.
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
@@ -344,7 +368,7 @@ README.
 
 - **Follow-up paths still escape on a fuel-less host until their own fixes land:** compiling a large or crafted
   source (`eval`, `new Function`, `new RegExp`), a compare or hash over a shared rope (up to about a second per
-  operation), colliding hash keys (seconds per `JSON.parse`), and property access through a long prototype chain.
+  operation), property access through a long prototype chain.
 - **Unaudited areas.** `Date.parse`, the bytecode emitter and optimizer, modules, WeakRef and
   FinalizationRegistry, GC internals and libunicode case conversion were not swept. One collection pass measured
   about 7M fuel over 1,000 live results of 254 captures, 11.0M between clock reads (#1473). The inventory and the
@@ -357,6 +381,9 @@ README.
   allocator first. Measured in the wasm cells, that leaves a gap of about 13.6M fuel for a ping-pong of 12 MiB
   blocks, and about 15.7M when the grow is zeroed in 1 MiB pieces, against `MAX_GAP_FUEL` of 10M. The gap is one
   copy and does not grow with the loop.
+- **The keyed hash is not proven against an adaptive attacker.** The key is 96 bits on wasm32 and `prop_hash_seed` is 31
+  bits. Discovering collisions inside one call through the 1 ms clock is impractical, not shown impossible, and a verb
+  that has not been redeployed is not covered at all (Amendment, 2026-12-09).
 - **A new abort path is attacker-timed.** A bug on an exit path is memory corruption inside the runner's wasm
   instance. It grants no authority (every capability is checked host-side against the caller), and each
   invocation gets a fresh instance under both real hosts. An embedder that pools one instance across principals
@@ -375,4 +402,4 @@ README.
 
 ADR-0024 (the runner, sub-decision 4), ADR-0147 (attested codes), ADR-0167 (the tick cap from the embedder),
 ADR-0171 (the per-call heap cap), ADR-0172 D5 (a script verb runs on its record's runner). restactd#1349, #906,
-#207, #818, #1308. quickjs-ng #1674, #1756, #1791, #1856, #1857, #1871.
+#207, #818, #1308, #1674, #2035, #2036. quickjs-ng #1674, #1756, #1791, #1856, #1857, #1871.

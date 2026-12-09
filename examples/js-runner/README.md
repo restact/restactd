@@ -30,6 +30,18 @@ A tick is one call of the QuickJS interrupt handler, about every 10,000 poll poi
 - restactd gives every guest an empty environment, so the value has no effect there; tune
   `RESTACT_MAX_VERB_FUEL` instead.
 
+### Random bytes
+
+The runner imports `wasi:random/random`. QuickJS draws a per-runtime key for its hash tables (ADR-0182, Amendment
+2026-12-09) and a seed for `Math.random` from it, so the source must be unpredictable.
+
+- A runtime draws 56 bytes in one `get-random-bytes` call and each context 8 more; an instance serves one call, so every
+  call gets fresh values. The draws are not shared, and a `Math.random` output reveals nothing of the key.
+- A host that caps the size of a `get-random-bytes` request must allow at least 56 bytes. wasmtime traps on a request
+  over its cap, which ends the call. restactd's `RESTACT_WASI_MAX_RANDOM_BYTES` has a floor of 256 for this reason.
+- Fix the source only to compare fuel exactly between two builds. A fixed source makes the keyed hash predictable.
+- The hash layout depends on the key, so a script's fuel can differ by a few steps between instances of the same build.
+
 ### Native builtins and the interrupt
 
 The runner's QuickJS is a vendored, patched copy ([ADR-0182](../../spec/decisions/0182-patched-quickjs-builtins-honour-the-interrupt.md),
@@ -179,7 +191,15 @@ unchanged `[0x52 0x41] [mode] [u32 LE script length] [script] [input]`.
   answers `internal`. Refuse a deploy limit below 1 MiB.
 - The cap applies to that call alone. Validate mode applies it to its compile too.
 - A script that exhausts the heap fails with `memory-limit` and the message `script heap limit exceeded`, the
-  same as at the default heap. A script that catches the failure and returns still succeeds.
+  same as at the default heap.
+- Out of memory and every `InternalError` (`string too long`, for one) cannot be caught: no `catch` or `finally` runs. After
+  the first refused allocation the engine ends the call at the next poll, when a native call returns and at the entry of a
+  catch or finally handler, and the answer is `507` whatever the script returned. A script that catches or absorbs the
+  failure and returns normally gets `507`, not its result (ADR-0179 D5 and D9).
+- A refusal the engine ignores, such as an optional table resize near the cap, ends the call the same way, so a call whose
+  script never failed can answer `507` once its heap is within a few allocations of the cap.
+- A script's own `throw new InternalError()` is uncatchable too and ends the call `422`; its `catch`, `finally` and disposal
+  are skipped.
 - Any other option bit, or an unknown mode, is a malformed frame. Pin the runner build you encode against.
 - restactd sends no cap. Its memory limiter binds a verb below 160 MiB, and the runner's declared maximum (next
   section) binds above it.
