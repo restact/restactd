@@ -81,7 +81,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make build-release` | `cargo build -p restactd --release` |
 | `make build-all` | host + the example verbs + both scripting-tier runners |
 | `make run` | `RESTACT_SEED_DIRS=examples:docs cargo run -p restactd` with the playground's origin admitted through `RESTACT_CORS_ALLOW_ORIGIN`: the host with the example content (`make kill` stops a running instance) |
-| `make playground` | serves `examples/playground/`, a static page with no build step, on `127.0.0.1:9160` (`PLAYGROUND_PORT` overrides it); it calls the host `make run` starts |
+| `make playground` | serves `examples/playground/`, a static page with no build step, on `127.0.0.1:9160` (`PLAYGROUND_PORT` overrides it, and `make run` admits only port 9160, so an override needs `RESTACT_CORS_ALLOW_ORIGIN` set to match); it calls the host `make run` starts |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
@@ -409,7 +409,7 @@ inherit the variable.
 | `wit/` | the WIT worlds verbs are written against |
 | `sdk/` | `restact-sdk`, the Rust SDK for verbs |
 | `examples/` | example verbs and the JavaScript and Python runner components |
-| `site/` | the built-in static site and playground |
+| `examples/playground/` | the static playground page |
 | `conformance/` | the black-box conformance suite |
 | `cli/` | the `restact` client, including the `restact mcp` bridge |
 | `plugins/` | agent skills for Claude Code, Codex and Cursor |

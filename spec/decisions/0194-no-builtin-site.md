@@ -10,7 +10,7 @@ summary: >-
 ---
 # ADR-0194 — The reference host serves no website; the playground is a static example (restactd#2001)
 
-**Status.** Accepted 2026-12-09 (proposed 2026-12-08); scope ruled by Chris on 2026-12-08 (full extraction now, the marketing and use-case pages deleted, the playground moved, `docs.html` and `reference.html` dropped, the loopback CORS preset, `frame-ancestors 'self'` kept, no `Allow` via CORS). **Date:** 2026-12-09 · **Supersedes:** ADR-0106 · **Amends:** ADR-0022 D7 (the `repo_doc`
+**Status.** Accepted 2026-12-09 (proposed 2026-12-08); scope ruled by Chris on 2026-12-08 (full extraction now, the marketing and use-case pages deleted, the playground moved, `docs.html` and `reference.html` dropped, the loopback CORS preset, `frame-ancestors 'self'` kept, no `Allow` via CORS). **Date:** 2026-12-08 · **Supersedes:** ADR-0106 · **Amends:** ADR-0022 D7 (the `repo_doc`
 allowlist goes), ADR-0052 (the `with_builtin_site` builder method goes), ADR-0054 (the `repo_doc` contrast goes) ·
 **Feature token:** none · **Driven by:** restactd#2001, restactd#2002, restactd#1996.
 
@@ -28,9 +28,9 @@ allowlist goes), ADR-0052 (the `with_builtin_site` builder method goes), ADR-005
 variable is ignored, which fails closed. `healthz` and `not_found*` move to `http_util.rs`.
 
 ### D2 — One 404
-Every unmatched path answers ADR-0106 D4's body, serialised with its members sorted:
+Every unmatched path answers one body, serialised with its members sorted:
 `{"detail":"no resource at /x","restact_code":"not-found","restact_verb":"","status":404,"title":"Not Found","type":"about:blank"}`
-(ADR-0106 D4 spells the same members in a different order; the bytes on the wire are the sorted ones and do not change). `restact_verb` is `""` for a path with no colon and the text from the last colon onward for one that has it, so `/a:b` answers `":b"`. An embedder may register `GET /` and any path outside the protocol's prefixes.
+`restact_verb` is `""` for a path with no colon and the text from the last colon onward for one that has it, so `/a:b` answers `":b"`. An embedder may register `GET /` and any path outside the protocol's prefixes.
 
 ### D3 — Content
 The content pages, `docs.html` and `reference.html` are deleted. Discovery and the self-check move into the playground; the WIT
@@ -70,7 +70,7 @@ whatever serves on port 9160 locally, which could already reach an open loopback
 
 ## Consequences
 - Breaking for embedders calling `with_builtin_site()`, before the first release.
-- A first run is two processes; `make run` and `scripts/demo.sh` bring it back to one command.
+- A first run is two processes; `scripts/demo.sh` starts both and brings it back to one command.
 - Rendered docs stay reachable by URL; there is no framed reader.
 - Closes restactd#2002 and restactd#1996.
 

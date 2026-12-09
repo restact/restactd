@@ -98,7 +98,7 @@ commands still work:
 
 ```sh
 cargo build -p restactd && cargo build -p restact   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
-RESTACT_SEED_DIRS=examples:docs cargo run -p restactd   # serves :8080 (API + example content; no website, `make playground` serves the static playground, ADR-0194) — make run
+RESTACT_SEED_DIRS=examples:docs RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160 cargo run -p restactd   # serves :8080 (API + example content; no website, `make playground` serves the static playground, ADR-0194) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
 ./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host

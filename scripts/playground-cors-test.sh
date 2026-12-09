@@ -14,8 +14,7 @@
 #       Access-Control-Allow-Origin on a preflight;
 #   (4) Allow is not in Access-Control-Expose-Headers, so a cross-origin page cannot read a
 #       resource's method set.
-# The CORS code is unchanged by the site extraction, so this suite guards the preset and the
-# exposed-header list rather than new behaviour.
+# This suite guards the preset and the exposed-header list.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

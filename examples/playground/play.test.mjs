@@ -229,8 +229,9 @@ test("?host= with another scheme or a relative value is refused and the default 
 test("the page shows the active base", async () => {
   const env = makeEnv({ search: "?host=" + encodeURIComponent("https://h.example:9443") });
   await env.boot();
-  const shown = [...env.els.values()].some((e) => [e.value, e.textContent, e.innerHTML].some((s) => String(s || "").includes("https://h.example:9443")))
-    || env.log.html.some((h) => h.includes("https://h.example:9443"));
+  const isBase = (t) => t === "https://h.example:9443" || t.startsWith("https://h.example:9443/");
+  const shown = [...env.els.values()].some((e) => [e.value, e.textContent, e.innerHTML].some((s) => String(s || "").split(/\s+/).some(isBase)))
+    || env.log.html.some((h) => h.split(/[\s"'<>]+/).some(isBase));
   assert.ok(shown, "some element must display the active base URL");
 });
 

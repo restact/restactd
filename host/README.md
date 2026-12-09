@@ -6,6 +6,7 @@ a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resourc
 composition and runs-as-caller), and the bare-object **data plane** (`GET`/`PUT /v1/<obj>` — the
 noun). Verbs can read and write that object data through the gated `object` capability
 ([ADR-0023]).
+
 ## Run
 
 ```sh
