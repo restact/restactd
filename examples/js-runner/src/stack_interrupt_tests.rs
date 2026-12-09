@@ -19,7 +19,7 @@ const BACKSTOP: &str = "exit:97";
 /// A red cell dies by SIGABRT or SIGSEGV; `ulimit -c 0` stops the core file but systemd-coredump still logs the crash, so the
 /// child makes itself non-dumpable.
 #[cfg(target_os = "linux")]
-fn no_core_record() {
+pub(crate) fn no_core_record() {
     extern "C" {
         fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
     }
@@ -31,7 +31,7 @@ fn no_core_record() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn no_core_record() {}
+pub(crate) fn no_core_record() {}
 
 /// Child half: runs `SI_SCRIPT` under the heap and tick cap in the environment and prints the answer on a marked line.
 #[test]

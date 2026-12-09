@@ -758,10 +758,7 @@ if [ -f "$RUNNER" ]; then
   check_code "js forged OOM text stays script-error -> 422" 422 --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "js forged OOM text is script-error"    "script-error" --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
-  # The engine's out-of-memory error is uncatchable (ADR-0179), so a catching bomb is the memory limit too. Whether its
-  # catch clause ran cannot be seen from outside (the answer is the 507 either way): the runner's probe cells hold that. The cap
-  # it pins is the engine's own (the host's wasm limiter alone would let it reach about 30 chunks at the default memory and
-  # all 64 at mem_mb=128), with a lower bound: 16 chunks fit.
+  # A catching bomb is the memory limit too (ADR-0179); whether its catch ran is the runner's probe cells' to show. 16 chunks fit.
   FITJS='function invoke(i){ var a=[]; for(var n=0;n<16;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "FIT-"+a.length+"-"; }'
   check_code "deploy jm:fit (16 chunks)"             201 -X POST -H "$JS" --data-binary "$FITJS" "$M?verb=jm:fit&kind=function&lang=text/javascript&$WALL"
   check_code "deploy jm:fit128 (16 chunks, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$FITJS" "$M?verb=jm:fit128&kind=function&lang=text/javascript&$WALL&mem_mb=128"

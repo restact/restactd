@@ -507,8 +507,9 @@ static void cec27050_for_in_out_of_memory(void)
         JS_SetMemoryLimit(rt, 0);
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            /* an out-of-memory failure is an Error object, or null once it is uncatchable */
-            assert(JS_IsError(e) || JS_IsNull(e));
+            /* an out-of-memory failure is an Error object: a thrown null is catchable, so it is not accepted (red until the
+               engine stops throwing null when the error object cannot be allocated) */
+            assert(JS_IsError(e));
             JS_FreeValue(ctx, e);
             oom_seen = 1;
         }
@@ -546,8 +547,9 @@ static void c90aae9a_bind_out_of_memory(void)
         JS_SetMemoryLimit(rt, 0);
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            /* an out-of-memory failure is an Error object, or null once it is uncatchable */
-            assert(JS_IsError(e) || JS_IsNull(e));
+            /* an out-of-memory failure is an Error object: a thrown null is catchable, so it is not accepted (red until the
+               engine stops throwing null when the error object cannot be allocated) */
+            assert(JS_IsError(e));
             JS_FreeValue(ctx, e);
             oom_seen = 1;
         } else {
@@ -759,8 +761,8 @@ static void cae8e980_atom_allocation_failure(void)
 }
 
 /* 0039 and 0053: Iterator.zip, Iterator.zipKeyed and Array.fromAsync are bytecode loaded on first use, and the load reads
-   atoms and releases its arguments on failure. A refusal at every allocation of the first use of each must end in an
-   error object (never a thrown null, never the marker) and leak nothing. */
+   atoms and releases its arguments on failure. A single refusal at every allocation of the first use of each must end in
+   an error object (never the marker) and leak nothing. The sustained-refusal null case is the cae8e980 cell's. */
 static void lazy_builtin_load_allocation_failure(void)
 {
     static const char *const scripts[] = {

@@ -1,12 +1,8 @@
-//! Out-of-memory handling in the engine, driven through the runner's heap cap (ADR-0171): the cap is the allocator
-//! refusing a request, which is what a script that fills the heap chooses. Each cell names the Telegram quickjs fork
-//! commit whose fix it checks. A refusal is uncatchable (ADR-0179): no catch clause runs on it, and the script never sees
-//! the engine's internal "no exception" marker. The catch clauses here write a global with a store, read back through
-//! `probe`, because the call's own answer is the memory limit whatever the clause did.
-//! The cells that fault instead of returning a wrong value run natively under AddressSanitizer in
-//! `quickjs/tests/memlimit/run.sh`.
+//! Out-of-memory handling in the engine under the runner's heap cap (ADR-0171), one cell per Telegram quickjs fork commit. A
+//! refusal is uncatchable (ADR-0179): the catch clauses store to a global, read back through `probe`.
 
-use super::refusal_backstop_tests::probe;
+use super::refusal_backstop_tests::{probe, HEAP_ANSWER};
+use super::stack_interrupt_tests::answer;
 use super::{run_with_heap, MIN_SCRIPT_HEAP_BYTES};
 
 const KIB: usize = 1024;
@@ -23,6 +19,11 @@ fn sweep(script: &str, from: usize, to: usize, step: usize) {
     }
     let bad: Vec<String> = seen.iter().filter(|(_, a)| !a.starts_with("refused=") || !a.ends_with("trace=")).map(|(h, a)| format!("  heap {h}: {a}")).collect();
     assert!(bad.is_empty(), "the catch clause ran on a refusal, or the engine faulted:\n{}", bad.join("\n"));
+    for (heap, a) in &seen {
+        let got = answer(script, *heap, None);
+        let want = if a.starts_with("refused=true") { HEAP_ANSWER } else { "ok:none" };
+        assert_eq!(got, want, "heap {heap}: the call's answer");
+    }
     let hit = seen.iter().filter(|(_, a)| a.starts_with("refused=true")).count();
     let finished = seen.iter().filter(|(_, a)| a.starts_with("refused=false")).count();
     assert!(hit > 0 && finished > 0, "the sweep never reached the heap limit mid-call ({hit} hit it, {finished} finished)");

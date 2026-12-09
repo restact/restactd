@@ -1,11 +1,7 @@
-//! A heap refusal ends the call as `memory-limit` whatever the script does next, and no script runs after it
-//! (ADR-0179, ADR-0171). Some builtins absorb the engine's uncatchable out-of-memory error, so the runner answers from
-//! its own record of the refusal and stops the script: at the next poll, on return from the native call that was
-//! refused (before any further bytecode), and at entry to any catch or finally handler the unwinding reaches. The
-//! cells observe "nothing ran" through a straight-line store to a global, which a stop at the next call alone misses;
-//! each has a control with the refusal swapped for a no-op, so a script that never reaches its probe cannot pass vacuously.
+//! A heap refusal ends the call as `memory-limit` and no script runs after it (ADR-0179): not at the next poll, nor on return
+//! from the refused native call, nor at a catch or finally entry. Each cell has a control with the refusal swapped for a no-op.
 
-use super::stack_interrupt_tests::{all_answer, answer, swallowing_paths};
+use super::stack_interrupt_tests::{all_answer, answer, no_core_record, swallowing_paths};
 use super::{new_runtime, EngineGuard, MAX_INTERRUPT_TICKS, STACK_LIMIT_DETAIL};
 use rquickjs::{CatchResultExt, Context, Function, Value};
 use std::process::{Command, Stdio};
@@ -29,6 +25,7 @@ const HANG_AFTER: Duration = Duration::from_secs(20);
 #[ignore]
 fn rb_child() {
     let Ok(script) = std::env::var("RB_SCRIPT") else { return };
+    no_core_record();
     let heap: usize = std::env::var("RB_HEAP").ok().and_then(|h| h.parse().ok()).unwrap_or(HEAP);
     let ticks: u32 = std::env::var("RB_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(MAX_INTERRUPT_TICKS);
     let input = std::env::var("RB_INPUT").ok().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
@@ -323,20 +320,22 @@ fn the_same_straight_line_code_without_a_refusal_runs() {
 }
 
 /// The refusal that leaves the engine no room for the error object makes it throw null, which a catch clause could take.
-/// Across heaps from 1024 KiB to 1456 KiB that script's catch clause must never run, observed through a store to a global
+/// Across heaps from 1024 KiB to 1536 KiB (the script finishes from 1472 KiB) that script's catch clause must never run, observed through a store to a global
 /// (the call's answer is the memory limit either way, once the refusal is recorded). The sweep must refuse at least once and
 /// finish at least once.
 #[test]
 fn a_refusal_that_cannot_allocate_its_error_object_never_reaches_the_catch_clause() {
     let script = "var trace = ''; function invoke(i) { try { var keep = []; for (var n = 0; n < 4000; n++) { var o = {}; o['k' + n] = n; keep.push(o); } } catch (e) { trace += 'C'; } return 'none'; }";
-    let seen: Vec<(usize, String)> = (1024..=1456).step_by(16).map(|k| (k, probe(script, k * 1024, None, false, false))).collect();
+    let seen: Vec<(usize, String)> = (1024..=1536).step_by(16).map(|k| (k, probe(script, k * 1024, None, false, false))).collect();
     let bad: Vec<String> = seen.iter().filter(|(_, a)| !a.ends_with("trace=")).map(|(k, a)| format!("  heap {k}K: {a}")).collect();
     assert!(bad.is_empty(), "the catch clause ran on a refusal:\n{}", bad.join("\n"));
     assert!(seen.iter().any(|(_, a)| a.starts_with("refused=true")) && seen.iter().any(|(_, a)| a.starts_with("refused=false")), "the sweep never crossed the cap: {seen:?}");
 }
 
 /// R1 converts more than a returned value: a script that absorbs the refusal and then throws an error carrying a forged
-/// host tag gets the host's own answer with its fixed text, not the forged detail and not the invalid-input refusal.
+/// host tag gets the host's own answer with its fixed text, not the forged detail and not the invalid-input refusal. Once
+/// R2 lands this passes by R2 alone (no bytecode runs after the refusal, so the throw never happens); no cell isolates R1,
+/// because a script stopped after a refusal ends in an error the existing conversion already turns into the memory limit.
 #[test]
 fn a_forged_tag_thrown_after_an_absorbed_refusal_gets_the_hosts_own_answer() {
     let script = "function invoke(i) { var err = new Error('\\x01restact-host-error\\x01memory-limit\\x01FORGED'); Reflect.defineProperty(new Uint8Array(1), 0, { value: { valueOf() { new ArrayBuffer(64 * 1048576); } } }); throw err; }";
