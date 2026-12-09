@@ -1,0 +1,158 @@
+//! Behavioural pins for the first-compile lock helper (restactd#1967, ADR-0119 D2): the lock serializes and fails
+//! open, the warm marker needs every tier, and the cache dir resolves as the host does.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
+
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
+
+use shared_compile_cache::{first_compile_lock_in, resolve_dir};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const BOUND: Duration = Duration::from_secs(60);
+const JS: &str = "javascript: /r/js.wasm sha256 abc\n";
+const PY: &str = "python: /r/py.wasm sha256 def\n";
+
+fn scratch(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shared_compile_cache_selftest-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn runners(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let (js, py) = (dir.join("js.wasm"), dir.join("py.wasm"));
+    std::fs::write(&js, "js").unwrap();
+    std::fs::write(&py, "py").unwrap();
+    vec![("javascript", js), ("python", py)]
+}
+
+fn files(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_second_taker_waits_while_the_first_holds() {
+    let root = scratch("serialize");
+    let cache = root.join("cache");
+    let rs = runners(&root);
+    let first = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
+    assert!(first.holds_lock(), "a cold cache hands the lock to the first taker");
+    let (tx, rx) = mpsc::channel();
+    let (c2, r2) = (cache.clone(), rs.clone());
+    let second = std::thread::spawn(move || {
+        let fc = first_compile_lock_in(Some(c2), &r2, BOUND);
+        tx.send(fc.holds_lock()).unwrap();
+        fc
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "the second taker must wait while the first holds the lock");
+    drop(first);
+    let got = rx.recv_timeout(Duration::from_secs(10)).expect("the second taker proceeds once the first lets go");
+    assert!(got, "the cache is still cold, so the second taker now holds the lock");
+    second.join().unwrap();
+}
+
+#[test]
+fn a_wedged_holder_is_waited_for_only_up_to_the_bound() {
+    let root = scratch("bound");
+    let cache = root.join("cache");
+    let rs = runners(&root);
+    let _first = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
+    let t = Instant::now();
+    let second = first_compile_lock_in(Some(cache), &rs, Duration::from_millis(300));
+    assert!(t.elapsed() >= Duration::from_millis(300), "it waited out the bound");
+    assert!(t.elapsed() < Duration::from_secs(10), "and no longer");
+    assert!(!second.holds_lock(), "past the bound it boots unlocked");
+    second.warmed(&format!("{JS}{PY}"));
+}
+
+#[test]
+fn an_unusable_cache_dir_or_lock_file_means_no_lock_and_no_marker() {
+    let root = scratch("failopen");
+    let rs = runners(&root);
+    // A file where the dir should be.
+    let blocker = root.join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    let fc = first_compile_lock_in(Some(blocker.join("cache")), &rs, BOUND);
+    assert!(!fc.holds_lock());
+    fc.warmed(&format!("{JS}{PY}"));
+    // A directory where the lock file should be.
+    let cache = root.join("cache");
+    std::fs::create_dir_all(cache.join("first-compile.lock")).unwrap();
+    let fc = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
+    assert!(!fc.holds_lock());
+    fc.warmed(&format!("{JS}{PY}"));
+    assert!(!cache.join("first-compile.warm").exists(), "no lock, no marker");
+    // The cache is off.
+    assert!(!first_compile_lock_in(None, &rs, BOUND).holds_lock());
+}
+
+#[test]
+fn the_marker_is_written_only_when_every_named_tier_printed_its_line() {
+    let root = scratch("marker");
+    let rs = runners(&root);
+    for (case, out) in [
+        ("only javascript", JS.to_string()),
+        ("only python", PY.to_string()),
+        ("python off", format!("{JS}python: off (no runner)\n")),
+        ("a registered line without a digest", format!("{JS}python: /r/py.wasm\n")),
+        ("no lines", String::new()),
+    ] {
+        let cache = root.join(format!("cache-{}", case.replace(' ', "-")));
+        let fc = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
+        assert!(fc.holds_lock());
+        fc.warmed(&out);
+        assert!(!cache.join("first-compile.warm").exists(), "{case}: no marker");
+    }
+    let cache = root.join("cache-all");
+    let fc = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
+    fc.warmed(&format!("{JS}{PY}"));
+    assert!(cache.join("first-compile.warm").is_file(), "every tier printed: marker written");
+    assert_eq!(files(&cache), ["first-compile.lock", "first-compile.warm"], "no temp file is left behind");
+    let next = first_compile_lock_in(Some(cache), &rs, BOUND);
+    assert!(!next.holds_lock(), "a warm cache needs no lock");
+}
+
+#[test]
+fn a_changed_runner_makes_the_marker_stale() {
+    let root = scratch("stale");
+    let rs = runners(&root);
+    let cache = root.join("cache");
+    first_compile_lock_in(Some(cache.clone()), &rs, BOUND).warmed(&format!("{JS}{PY}"));
+    std::fs::write(&rs[0].1, "a different, longer runner").unwrap();
+    assert!(first_compile_lock_in(Some(cache), &rs, BOUND).holds_lock(), "new bytes compile again under the lock");
+}
+
+#[test]
+fn a_marker_that_cannot_be_published_leaves_no_temp_file_and_does_not_panic() {
+    let root = scratch("publish");
+    let rs = runners(&root);
+    let cache = root.join("cache");
+    std::fs::create_dir_all(cache.join("first-compile.warm")).unwrap();
+    let fc = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
+    assert!(fc.holds_lock());
+    fc.warmed(&format!("{JS}{PY}"));
+    assert_eq!(files(&cache), ["first-compile.lock", "first-compile.warm"]);
+}
+
+fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(*v))
+}
+
+#[test]
+fn the_cache_dir_resolves_as_the_host_does() {
+    let dir = |p: &[(&str, &str)]| resolve_dir(lookup(p));
+    assert_eq!(dir(&[("RESTACT_COMPILE_CACHE_DIR", "/c"), ("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]), Some("/c".into()));
+    assert_eq!(dir(&[("RESTACT_COMPILE_CACHE_DIR", "off"), ("HOME", "/h")]), None);
+    assert_eq!(dir(&[("RESTACT_COMPILE_CACHE_DIR", "OFF"), ("HOME", "/h")]), None);
+    assert_eq!(dir(&[("RESTACT_COMPILE_CACHE_DIR", ""), ("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]), Some("/x/restactd".into()));
+    assert_eq!(dir(&[("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]), Some("/x/restactd".into()));
+    assert_eq!(dir(&[("XDG_CACHE_HOME", "rel/x"), ("HOME", "/h")]), Some("/h/.cache/restactd".into()), "a relative XDG is skipped");
+    assert_eq!(dir(&[("HOME", "/h")]), Some("/h/.cache/restactd".into()));
+    assert_eq!(dir(&[("XDG_CACHE_HOME", "rel/x")]), None, "no usable base: the host's cache is off");
+    assert_eq!(dir(&[]), None);
+}

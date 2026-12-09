@@ -20,6 +20,8 @@
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -169,6 +171,12 @@ fn boot(dir: &Path, examples: Option<&str>, extra: &[(&str, &str)]) -> Host {
     for (k, v) in extra {
         cmd.env(k, v);
     }
+    // Held until the host is healthy, so a cold runner compile is not repeated by every host booted at once.
+    let runners: Vec<_> = [("javascript", "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"), ("python", "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm")]
+        .into_iter()
+        .filter_map(|(tier, rel)| example(rel).map(|p| (tier, p)))
+        .collect();
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &runners);
     let mut child = cmd.spawn().expect("spawn restactd");
     let stdout = reader(child.stdout.take().unwrap());
     let stderr = reader(child.stderr.take().unwrap());
@@ -178,10 +186,11 @@ fn boot(dir: &Path, examples: Option<&str>, extra: &[(&str, &str)]) -> Host {
             let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
             let base = format!("http://127.0.0.1:{port}");
             let h = Instant::now() + Duration::from_secs(30);
-            while ureq::get(&format!("{base}/healthz")).call().is_err() {
+            while ureq::get(&format!("{base}/healthz")).config().timeout_global(Some(Duration::from_secs(2))).build().call().is_err() {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             return Host { child, base, stdout, stderr };
         }
         if let Some(st) = child.try_wait().unwrap() {

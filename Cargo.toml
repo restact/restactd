@@ -73,6 +73,11 @@ debug = "line-tables-only"
 [profile.dev.package.object]
 opt-level = 3
 debug = "line-tables-only"
+# sha2 hashes each blob and the compile child's whole component: opt-level 0 costs about 0.3 s of CPU per 10 MiB
+# against 0.06 s optimized, and a slower CI core pushes it toward the rigs' 2 s limit (restactd#1967).
+[profile.dev.package.sha2]
+opt-level = 3
+debug = "line-tables-only"
 [profile.dev.package.wasmtime]
 opt-level = 1
 debug = "line-tables-only"
