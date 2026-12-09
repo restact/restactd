@@ -93,7 +93,9 @@ pub struct ExactRegistration {
 /// ```
 pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from its component bytes under `route`: validate, enforce
-    /// the import allow-list, persist (content-addressed), and index it.
+    /// the import allow-list, persist (content-addressed), and index it. The server deploys through
+    /// `prepare_deploy` and `commit_deploy`; this one-call form is for tests.
+    #[cfg(test)]
     fn deploy(
         &self,
         route: &str,
@@ -104,25 +106,14 @@ pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from SOURCE authored in a language interpreted by a shared
     /// runtime (ADR-0024): store the source and bind it to the runtime — no
     /// per-upload compilation. `opts.source_media_type` selects the runtime;
-    /// `UnsupportedLanguage` if none is registered.
+    /// `UnsupportedLanguage` if none is registered. Tests only, like [`Self::deploy`].
+    #[cfg(test)]
     fn deploy_source(
         &self,
         route: &str,
         source: &[u8],
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
-
-    /// [`Self::deploy_source`] for a host-shipped example (boot and reset seeding): the source check
-    /// is not bound by the operator's upload window, which bounds untrusted uploads (ADR-0123).
-    /// Default: the ordinary deploy.
-    fn deploy_source_trusted(
-        &self,
-        route: &str,
-        source: &[u8],
-        opts: DeployOptions,
-    ) -> Result<DeployInfo, DeployError> {
-        self.deploy_source(route, source, opts)
-    }
 
     /// The slow, lock-free half of a deploy: compile and validate `bytes` (a wasm
     /// component when `want_wasm`, else source), touching neither the store nor the

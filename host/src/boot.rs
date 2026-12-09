@@ -1207,7 +1207,7 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
 /// The auth switches the audit computes from its own environment, through the server's own
 /// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
 /// server would refuse to boot on.
-pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
+pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard, policy::ObjectBinding), String> {
     let secret = check_auth_env()?;
     let oidc = build_oidc_config()?;
     let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
@@ -1218,7 +1218,7 @@ pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard),
     }
     let (binding, _) = policy::resolve_object_binding(raw_binding.as_deref(), auth);
     let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
-    Ok((auth, guard))
+    Ok((auth, guard, binding))
 }
 
 /// `RESTACT_BIND`, or its loopback default. The server binds it and `restactd healthcheck` probes

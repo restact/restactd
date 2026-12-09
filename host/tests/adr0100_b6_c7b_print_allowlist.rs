@@ -197,8 +197,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
 const STDOUT_RESIDUAL_D3: &[Entry] = &[
     // -- confine.rs (1): the boot probe child's own pipe, not the worker's response path --
     ("src/confine.rs", "let mut out = std::io::stdout();", "the confinement boot probe child's one report line, on its own pipe (ADR-0177)"),
-    // -- bootstrap.rs (7): bootstrap success summaries, serve() only --
-    ("src/bootstrap.rs", r#"println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other")"#, "D3 residual: demo bootstrap success summary"),
+    // -- bootstrap.rs (4): script runner boot lines, serve() only --
     // Install layout and runner lookup (restact#485, release design 5.5). The `registered … runtime`
     // sites are gone; one site per boot-line shape replaces them. The fragments below are the
     // T1 expectation: T2 may adapt the exact call text to its code (keeping one site per shape and
@@ -209,9 +208,6 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/bootstrap.rs", r#"println!("{}: {} sha256 {}…", tier.label(), path, &actual[..12])"#, "D3 residual: script runner registered, no pin"),
     ("src/bootstrap.rs", r#"println!("{}: off ({})", tier.label(), reason)"#, "D3 residual: script runner off, with the reason"),
     ("src/bootstrap.rs", r#"println!("{}: stored runner kept ({})", tier.label(), reason)"#, "D3 residual: script runner not registered from a file, the stored runner still serves the tier"),
-    ("src/bootstrap.rs", r#"println!("bootstrapped JavaScript examples: {}", done.join(", "))"#, "D3 residual: JS examples bootstrap summary"),
-    ("src/bootstrap.rs", r#"println!("bootstrapped Python examples: {}", done.join(", "))"#, "D3 residual: Python examples bootstrap summary"),
-    ("src/bootstrap.rs", r#"println!("bootstrapped docs (docs:renderHTML): {}", loaded.join(", "))"#, "D3 residual: docs seed summary"),
     // The one summary line per seed directory: routes and counts, never a reason (ADR-0193 D12).
     ("src/seed.rs", r#"println!("seed: {}: verbs {}; objects {}; skipped {}; failed {}", field(&dir_text), verbs, summary.objects, summary.skipped, summary.failed)"#, "D3 residual: seed summary, one per directory"),
     // -- checkpoint.rs (1) --
@@ -928,7 +924,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 56, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 52, "the D3 residual is 35 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

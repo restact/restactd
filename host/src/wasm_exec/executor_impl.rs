@@ -13,6 +13,7 @@ impl Executor for WasmtimeExecutor {
     fn identity_disclosed(&self) -> bool {
         self.ctx.identity.disclose_real
     }
+    #[cfg(test)]
     fn deploy(
         &self,
         route: &str,
@@ -21,6 +22,7 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy(self, route, wasm, opts)
     }
+    #[cfg(test)]
     fn deploy_source(
         &self,
         route: &str,
@@ -28,14 +30,6 @@ impl Executor for WasmtimeExecutor {
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy_source(self, route, source, opts)
-    }
-    fn deploy_source_trusted(
-        &self,
-        route: &str,
-        source: &[u8],
-        opts: DeployOptions,
-    ) -> std::result::Result<DeployInfo, DeployError> {
-        WasmtimeExecutor::deploy_source_trusted(self, route, source, opts)
     }
     fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> std::result::Result<PreparedDeploy, DeployError> {
         WasmtimeExecutor::prepare_source_trusted(self, route, source, opts)

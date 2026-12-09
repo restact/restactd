@@ -294,6 +294,18 @@ impl WriteRules {
         }
     }
 
+    /// Rules for an offline command, from the server's own environment (ADR-0193 D7). `llm-connector` cannot be known
+    /// offline, so a script verb keeps the `llm` grant it asks for; the audit tolerates a narrower stored one.
+    pub(crate) fn from_env(binding: ObjectBinding) -> Result<Self, String> {
+        Ok(WriteRules {
+            max_route_bytes: crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref())?,
+            ceiling: verb_limit_ceiling(),
+            llm_connector: true,
+            secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
+            binding,
+        })
+    }
+
     /// Rules for a unit test: no connector, the default ceilings and a 512-byte route bound.
     #[cfg(test)]
     pub(crate) fn for_tests(binding: ObjectBinding, secrets_mount: Option<&str>) -> Self {

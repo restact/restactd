@@ -307,6 +307,16 @@ impl SeedPlan {
     }
 }
 
+/// The plan for this process's `RESTACT_SEED_DIRS` under the running server's write rules; `None` when no directory is
+/// named. Nothing is written.
+pub(crate) fn plan_from_env(state: &AppState) -> Result<Option<SeedPlan>, SeedError> {
+    let dirs = dirs_from_env()?;
+    if dirs.is_empty() {
+        return Ok(None);
+    }
+    plan(&WriteRules::from_state(state), &dirs).map(Some)
+}
+
 /// Plan every directory in order. Nothing is written; the first problem refuses the whole list.
 pub(crate) fn plan(rules: &WriteRules, dirs: &[PathBuf]) -> Result<SeedPlan, SeedError> {
     let mut seen = Seen::default();
@@ -591,9 +601,7 @@ fn check_size(attrs: &Attrs, owner: &str) -> Result<(), String> {
 
 // ---- the audit's view --------------------------------------------------------------------------
 
-/// What the plan would write, in the shape the ancestry audit compares a store with (ADR-0193 D9).
-// The audit reads the plan through this once it takes its expectations from it.
-#[allow(dead_code)]
+/// What the plan would write, in the shape the ancestry audit compares a store with (ADR-0193 D7).
 pub(crate) struct Seeds {
     /// Object path to the members it is written with, text members resolved; in a coupled binding mode also the
     /// anchors a verb's backing object is created at, with no members.
@@ -605,19 +613,122 @@ pub(crate) struct Seeds {
     pub(crate) instances: BTreeMap<String, Vec<String>>,
 }
 
-#[allow(dead_code)]
 pub(crate) struct SeedVerb {
     pub(crate) opts: DeployOptions,
     pub(crate) media: &'static str,
     pub(crate) sha256: String,
 }
 
+impl Seeds {
+    /// The expectations of a host that seeds nothing.
+    pub(crate) fn empty() -> Self {
+        Seeds { objects: BTreeMap::new(), verbs: BTreeMap::new(), instances: BTreeMap::new() }
+    }
+}
+
+/// The audit's expectations from this process's `RESTACT_SEED_DIRS`: the server's own plan under rules read from the
+/// same environment, never applied. A refused plan is the refusal the server would boot with.
+pub(crate) fn seeds_from_env(binding: crate::ObjectBinding) -> Result<Seeds, String> {
+    let dirs = dirs_from_env().map_err(|e| e.to_string())?;
+    if dirs.is_empty() {
+        return Ok(Seeds::empty());
+    }
+    let rules = WriteRules::from_env(binding)?;
+    Ok(plan(&rules, &dirs).map_err(|e| e.to_string())?.seeds(binding))
+}
+
+impl SeedVerb {
+    /// Is `rec` exactly the record this seed's deploy writes? Everything the options and the file decide is compared:
+    /// kind, limits, code hash and media type, allowed calls, the policy (owner and the three ACLs), the effective grants
+    /// (the record keeps the declared grants, so each is the option itself), produces, no HTTP declaration, description,
+    /// the declared schemas, runs-as-owner, invoker, paused, deployer and delegation state, and no declared data property.
+    /// The times, the provenance of the version and the history ring are not compared.
+    pub(crate) fn matches_record(&self, rec: &store::DeploymentRecord) -> bool {
+        use crate::policy::render_subjects;
+        // Exhaustive on purpose: a new record field must be classed compared or excluded here.
+        // Excluded: `imports` and `component` (derived from the component or runner), the runner `sha256` of a source
+        // verb (shared by every script verb, derived by the host), `action_calls`, the three times and the history ring.
+        let store::DeploymentRecord {
+            route: _,
+            kind,
+            sha256,
+            fuel,
+            memory_bytes,
+            wall_clock_ms,
+            allowed_calls,
+            action_calls: _,
+            imports: _,
+            source_media_type,
+            created_at_unix: _,
+            owner,
+            read,
+            execute,
+            write,
+            granted_compose,
+            granted_data,
+            granted_event,
+            granted_llm,
+            http,
+            produces,
+            description,
+            requires,
+            input_schema,
+            output_schema,
+            source_sha256,
+            component: _,
+            data_properties,
+            runs_as_owner,
+            invoker_grant,
+            paused,
+            deployed_by,
+            first_deployed_at_unix: _,
+            code_deployed_at_unix: _,
+            history: _,
+            delegation,
+            code_written_by,
+            declarations_written_by,
+            props_written_by,
+        } = rec;
+        let o = &self.opts;
+        let source = self.media != "application/wasm";
+        let code = if source { source_sha256.as_deref() == Some(self.sha256.as_str()) } else { *sha256 == self.sha256 && source_sha256.is_none() };
+        let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
+        calls.sort();
+        code && http.is_none()
+            && *kind == o.kind.as_str()
+            && (*fuel, *memory_bytes, *wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
+            && *allowed_calls == calls
+            && *source_media_type == o.source_media_type
+            && *owner == o.policy.owner
+            && *read == render_subjects(&o.policy.read)
+            && *execute == render_subjects(&o.policy.execute)
+            && *write == render_subjects(&o.policy.write)
+            && *granted_compose == o.grant_compose
+            && *granted_data == o.grant_data
+            && *granted_event == o.grant_event
+            // A script verb's stored `llm` reflects the connector at the last boot, not this (possibly offline) audit's
+            // environment, and a narrower grant can do less.
+            && (*granted_llm == o.grant_llm || (source && !*granted_llm))
+            && *produces == o.produces
+            && *description == o.description
+            && *requires == o.requires
+            && input_schema.as_ref() == o.schemas.input.as_deref()
+            && output_schema.as_ref() == o.schemas.output.as_deref()
+            && *runs_as_owner == o.runs_as_owner
+            && *invoker_grant == o.invoker_grant
+            && *paused == o.paused
+            && *deployed_by == o.deployed_by
+            && [code_written_by, declarations_written_by, props_written_by].into_iter().all(|w| *w == o.deployed_by)
+            && data_properties.is_empty()
+            && delegation.is_empty()
+    }
+}
+
 impl SeedPlan {
     /// The audit's expectations. A text file that has changed or cannot be read since the plan leaves its object out, so
     /// the object stays unmatched.
-    #[allow(dead_code)]
     pub(crate) fn seeds(&self, binding: crate::ObjectBinding) -> Seeds {
-        let mut seeds = Seeds { objects: BTreeMap::new(), verbs: BTreeMap::new(), instances: BTreeMap::new() };
+        let mut seeds = Seeds::empty();
         for dir in &self.dirs {
             let Ok(root) = Root::open(&dir.root) else { continue };
             for e in &dir.entries {
@@ -930,6 +1041,96 @@ mod tests {
         assert!(seeds.verbs.contains_key("plan:a"));
         assert!(!seeds.objects.contains_key("plan"), "no backing anchor outside a coupled mode");
         assert!(p.seeds(ObjectBinding::Strict).objects.contains_key("plan"));
+    }
+
+    // ---- SeedVerb::matches_record ---------------------------------------------------------------
+
+    /// The seed of a script verb with an id-bound route, and the record its deploy writes.
+    fn seed_verb(entry: Value) -> SeedVerb {
+        let d = dir_with(&manifest(vec![entry]), &[("ok.js", b"function invoke(i){ return 1; }")]);
+        plan_of(&d).unwrap().seeds(ObjectBinding::Implicit).verbs.into_values().next().expect("one verb")
+    }
+
+    fn stored_like(v: &SeedVerb) -> store::DeploymentRecord {
+        let o = &v.opts;
+        let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
+        calls.sort();
+        let (sha, source_sha) = if v.media == "application/wasm" { (v.sha256.as_str(), None) } else { ("runner", Some(v.sha256.as_str())) };
+        serde_json::from_value(json!({
+            "route": "x:y", "kind": o.kind.as_str(), "sha256": sha, "source_sha256": source_sha,
+            "fuel": o.limits.fuel, "memory_bytes": o.limits.memory_bytes, "wall_clock_ms": o.limits.wall_clock_ms,
+            "allowed_calls": calls, "source_media_type": v.media, "owner": "anonymous",
+            "granted_compose": o.grant_compose, "granted_data": o.grant_data, "granted_event": o.grant_event, "granted_llm": o.grant_llm,
+            "produces": o.produces, "description": o.description,
+        }))
+        .unwrap()
+    }
+
+    fn mutated(rec: &store::DeploymentRecord, f: impl FnOnce(&mut Value)) -> store::DeploymentRecord {
+        let mut j = serde_json::to_value(rec).unwrap();
+        f(&mut j);
+        serde_json::from_value(j).unwrap()
+    }
+
+    #[test]
+    fn matches_record_is_exact_on_what_the_deploy_writes() {
+        let v = seed_verb(json!({ "verb": "mr/{id}:go", "module": "ok.js", "object": "allow", "calls": ["mr:other"], "produces": "text/plain", "description": "d" }));
+        let rec = stored_like(&v);
+        assert!(v.matches_record(&rec), "control: the record the seed deploy writes");
+        let mut other = v.sha256.clone();
+        other.replace_range(0..1, if other.starts_with('0') { "1" } else { "0" });
+        assert!(!v.matches_record(&mutated(&rec, |j| j["source_sha256"] = json!(other))), "other source bytes");
+        for (what, key, val) in [
+            ("allowed calls", "allowed_calls", json!(["mr:other", "mr:more"])),
+            ("runs as owner", "runs_as_owner", json!(true)),
+            ("invoker grant", "invoker_grant", json!(true)),
+            ("paused", "paused", json!(true)),
+            ("owner", "owner", json!("alice")),
+            ("read ACL", "read", json!(["alice"])),
+            ("execute ACL", "execute", json!(["alice"])),
+            ("write ACL", "write", json!(["alice"])),
+            ("produces", "produces", json!("text/html")),
+            ("description", "description", json!("other")),
+            ("input schema", "input_schema", json!(true)),
+            ("output schema", "output_schema", json!(true)),
+            ("deployer", "deployed_by", json!("alice")),
+            ("limits", "fuel", json!(1)),
+            ("kind", "kind", json!("function")),
+            ("compose grant", "granted_compose", json!(true)),
+            ("data grant", "granted_data", json!(false)),
+            ("event grant", "granted_event", json!(true)),
+            ("a declared data property", "data_properties", json!([{"name": "x"}])),
+            ("an elevated-code stamp", "delegation", json!({"stamp": {"grant": "g", "actor": "a", "subject": "s"}})),
+            ("a principal's code write", "code_written_by", json!("alice")),
+            ("a principal's declarations write", "declarations_written_by", json!("alice")),
+            ("a principal's props write", "props_written_by", json!("alice")),
+        ] {
+            assert!(!v.matches_record(&mutated(&rec, |j| j[key] = val)), "{what}");
+        }
+        let mut r = rec.clone();
+        r.http = Some(crate::http_verb::HttpDecl::default());
+        assert!(!v.matches_record(&r), "a route someone redeclared as an HTTP verb is not the seed's");
+        let mut r = rec;
+        r.created_at_unix = 7;
+        r.first_deployed_at_unix = Some(7);
+        assert!(v.matches_record(&r), "times are not compared");
+    }
+
+    /// A script verb's stored `llm` may be narrower than the declared grant (the connector was absent at that boot);
+    /// a wasm verb's must match exactly.
+    #[test]
+    fn matches_record_tolerates_a_withheld_llm_only_for_a_script_verb() {
+        // The unit-test rules offer no connector, so the declared grant is set as an offline audit's rules would.
+        let mut v = seed_verb(json!({ "verb": "ml:go", "module": "ok.js", "llm": "allow" }));
+        v.opts.grant_llm = true;
+        let with_llm = |granted: bool| mutated(&stored_like(&v), |j| j["granted_llm"] = json!(granted));
+        assert!(v.matches_record(&with_llm(true)), "script, granted");
+        assert!(v.matches_record(&with_llm(false)), "script, withheld");
+        let mut w = v;
+        w.media = "application/wasm";
+        w.opts.source_media_type = "application/wasm".into();
+        let rec = mutated(&stored_like(&w), |j| j["granted_llm"] = json!(false));
+        assert!(!w.matches_record(&rec), "a wasm verb stored without the llm it should hold");
     }
 
     #[test]

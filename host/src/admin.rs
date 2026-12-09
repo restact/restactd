@@ -135,6 +135,28 @@ pub(crate) async fn admin_reset(
             },
             None => None,
         };
+        // The seed plan is made before anything is wiped (ADR-0193 D6): a manifest that no longer plans refuses the
+        // reset with the store untouched. The reads are synchronous, so off the reactor too.
+        let st_plan = st.clone();
+        let plan = match tokio::task::spawn_blocking(move || crate::seed::plan_from_env(&st_plan)).await {
+            Ok(Ok(plan)) => plan,
+            Ok(Err(e)) => {
+                return Err(problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    format!("the reset changed nothing; the seed plan was refused: {e}"),
+                    ROUTE,
+                ))
+            }
+            Err(join) => {
+                return Err(problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    format!("the reset changed nothing; the seed plan task failed: {join}"),
+                    ROUTE,
+                ))
+            }
+        };
         // The wipe + reseed do synchronous store I/O — run them off the reactor.
         let st2 = st.clone();
         let wiped = tokio::task::spawn_blocking(move || {
@@ -171,7 +193,8 @@ pub(crate) async fn admin_reset(
         // attacker-influenced; entries vanishing mid-flight is already tolerated by
         // their consumers). The op COUNTER survives so async op ids stay unique.
         st.shared.reset();
-        // Reseed: the exact startup sequence (idempotent, best-effort).
+        // Reseed: the startup sequence on the plan made above. The runners register before the seeds apply, so a
+        // required seed that fails answers 500 with the host serving its tiers (ADR-0193 D6).
         // The lease and the quiesce permits stay held until the reseed returns: the builtins compile
         // outside the scheduler's queue, so the lease is what keeps a request's compile from sharing the
         // box with them, and the permits keep a verb from running against a half-seeded registry.
@@ -181,7 +204,7 @@ pub(crate) async fn admin_reset(
                 Some(l) => crate::bootstrap::CompileTurn::Reseed(l),
                 None => crate::bootstrap::CompileTurn::Boot,
             };
-            crate::bootstrap::bootstrap_all(&st3, turn)
+            crate::bootstrap::bootstrap_with(&st3, turn, plan)
         })
         .await
         .map_err(|join| {

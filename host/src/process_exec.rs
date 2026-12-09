@@ -1788,6 +1788,7 @@ impl Executor for ProcessExecutor {
         self.inner.restore_refusal()
     }
     // State + management plane stay in the parent process.
+    #[cfg(test)]
     fn deploy(
         &self,
         route: &str,
@@ -1796,6 +1797,7 @@ impl Executor for ProcessExecutor {
     ) -> Result<DeployInfo, DeployError> {
         self.inner.deploy(route, wasm, opts)
     }
+    #[cfg(test)]
     fn deploy_source(
         &self,
         route: &str,
@@ -1803,14 +1805,6 @@ impl Executor for ProcessExecutor {
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError> {
         self.inner.deploy_source(route, source, opts)
-    }
-    fn deploy_source_trusted(
-        &self,
-        route: &str,
-        source: &[u8],
-        opts: DeployOptions,
-    ) -> Result<DeployInfo, DeployError> {
-        self.inner.deploy_source_trusted(route, source, opts)
     }
     fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
         self.inner.prepare_source_trusted(route, source, opts)
@@ -6629,9 +6623,7 @@ mod tests {
         "RESTACT_CHECKPOINT_INTERVAL_SECS",
         "RESTACT_CHECKPOINT_KEEP",
         "RESTACT_CORS_ALLOW_ORIGIN",
-        "RESTACT_DEMO_WASM",
         "RESTACT_DISABLE_SCHEDULES",
-        "RESTACT_DOCS_DIR",
         // Only a serving parent opens the durable event log.
         "RESTACT_DURABLE_EVENTS",
         "RESTACT_EGRESS_ALLOW",
@@ -6643,7 +6635,6 @@ mod tests {
         "RESTACT_EGRESS_MAX_REQUEST_HEADERS",
         "RESTACT_EGRESS_MAX_RESPONSE_BYTES",
         "RESTACT_EGRESS_MAX_WALL_MS",
-        "RESTACT_EXAMPLES",
         "RESTACT_EXTERNAL_SUBJECT_ALLOW",
         "RESTACT_HEADER_READ_TIMEOUT_MS",
         "RESTACT_IDENTITY_CLAIMS",
@@ -6688,8 +6679,6 @@ mod tests {
         "RESTACT_QUOTA_EGRESS_WALL_MS",
         "RESTACT_QUOTA_VERBS",
         "RESTACT_QUOTA_WINDOW_SECS",
-        "RESTACT_RENDER_PDF_WASM",
-        "RESTACT_RENDER_WASM",
         "RESTACT_REQUEST_TIMEOUT_MS",
         "RESTACT_RESERVED_SUBJECT_PREFIXES",
         "RESTACT_SCHEDULE_MIN_INTERVAL_SECS",
