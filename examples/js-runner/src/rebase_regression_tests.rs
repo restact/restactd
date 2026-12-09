@@ -101,8 +101,9 @@ mod in_place_append {
     use super::*;
 
     /// Strings built by the paths that write into a fresh block (repeat, pad, join, concat, slice) hash like the
-    /// same characters written as a literal, before and after they are appended to. Guard. The in-place append itself is
-    /// not reachable here (the runner allocator leaves no room after a string); memlimit-asan.c has those cells.
+    /// same characters written as a literal, before and after they are appended to. Guard. The in-place append is
+    /// not reached from here (the runner's allocator reports the exact block size, so no string has room to grow);
+    /// memlimit-asan.c runs those cells on an allocator that rounds blocks up.
     #[test]
     fn strings_built_by_the_copying_builtins_hash_like_their_characters() {
         let script = "function invoke(i){ var bad = [];

@@ -906,9 +906,9 @@ static void cfad2647_uncatchable_error_runs_no_handler(void)
     }
 }
 
-/* an allocation that fails while compiling an eval'd source ends in a catchable out of memory error, never in the
- * uncatchable "exception without a value" (the compile returned nothing thrown) or the bare marker */
-static void c4d92d1a_eval_failure_is_catchable_out_of_memory(void)
+/* an allocation that fails while compiling an eval'd source ends in the out of memory error (uncatchable since
+ * quickjs-ng 90aa2c4), never in "exception without a value" (the compile returned nothing thrown) or the bare marker */
+static void c4d92d1a_eval_failure_is_out_of_memory(void)
 {
     static const char *const sources[] = {
         "function f(a) { class K { m() { return a; } } return new K().m(); } f(1);",
@@ -936,7 +936,7 @@ static void c4d92d1a_eval_failure_is_catchable_out_of_memory(void)
                 if (JS_IsError(e)) {
                     msg = JS_GetPropertyStr(ctx, e, "message");
                     str = JS_ToCString(ctx, msg);
-                    if (!str || !strcmp(str, "exception without a value") || JS_IsUncatchableError(e)) {
+                    if (!str || strcmp(str, "out of memory")) {
                         fprintf(stderr, "source %zu, failure %ld: %s\n", s, n, str ? str : "(no message)");
                         exit(1);
                     }
@@ -1473,16 +1473,63 @@ static void async_generator_return_state(void)
         async_generator_run(queue, n);
 }
 
-/* A string reaches the in-place branch of concatenation only as a temporary with one reference and room after its
- * last character, which malloc's usable size gives it here (the runner's counting allocator reports the exact size, so
- * the Rust cells cannot reach the branch). Each script appends to the value a function returns after using it as a key. */
+/* A string reaches the in-place branch of concatenation only as a temporary with one reference and room after its last
+ * character. The ASan build's malloc reports exactly the requested size, so these cells run on an allocator that rounds
+ * every block up to 64 bytes and reports the rounded size, and each script appends to the value a function returns after
+ * using it as a key. (The runner's own counting allocator reports the exact size too, so the Rust cells cannot reach it.) */
+typedef struct { size_t size; size_t reserved; } SlackHeader;
+
+static void *slack_malloc(void *opaque, size_t size)
+{
+    size_t rounded = (size + 63) & ~(size_t)63;
+    SlackHeader *h = malloc(sizeof(*h) + rounded);
+
+    if (!h) return NULL;
+    h->size = rounded;
+    return h + 1;
+}
+static void *slack_calloc(void *opaque, size_t count, size_t size)
+{
+    void *p = slack_malloc(opaque, count * size);
+    if (p) memset(p, 0, count * size);
+    return p;
+}
+static void slack_free(void *opaque, void *ptr)
+{
+    if (ptr) free((SlackHeader *)ptr - 1);
+}
+static void *slack_realloc(void *opaque, void *ptr, size_t size)
+{
+    SlackHeader *h = ptr ? (SlackHeader *)ptr - 1 : NULL;
+    void *p;
+
+    if (h && size <= h->size) return ptr;
+    p = slack_malloc(opaque, size);
+    if (p && h) {
+        memcpy(p, ptr, h->size);
+        free(h);
+    }
+    return p;
+}
+static size_t slack_usable_size(const void *ptr)
+{
+    return ptr ? ((const SlackHeader *)ptr - 1)->size : 0;
+}
+static const JSMallocFunctions slack_mf = {
+    slack_calloc, slack_malloc, slack_free, slack_realloc, slack_usable_size,
+};
+
 static void script_answers_ok(const char *what, const char *script)
 {
-    JSRuntime *rt = new_runtime();
-    JSContext *ctx = JS_NewContext(rt);
-    JSValue ret = eval(ctx, script);
+    JSRuntime *rt = JS_NewRuntime2(&slack_mf, NULL);
+    JSContext *ctx;
+    JSValue ret;
     const char *s;
 
+    assert(rt);
+    JS_SetDumpFlags(rt, JS_ABORT_ON_LEAKS);
+    ctx = JS_NewContext(rt);
+    ret = eval(ctx, script);
     assert(!JS_IsException(ret));
     s = JS_ToCString(ctx, ret);
     if (!s || strcmp(s, "ok")) {
@@ -1496,8 +1543,8 @@ static void script_answers_ok(const char *what, const char *script)
 }
 
 /* A string that became a property name (an atom) is never appended to in place: the atom table finds it by its
- * characters, so the key and its old characters would name different properties. A guard: none of seven forms of the append
- * tried reaches an atom on the current engine, and the pristine one refuses it by its atom type. */
+ * characters, so the key and its old characters would name different properties. A guard: the engine refuses the append
+ * to an atom by its atom type, and no other form of it was found to break. */
 static void atom_string_is_not_appended_in_place(void)
 {
     script_answers_ok("append to an atom",
@@ -1517,7 +1564,7 @@ static void atom_string_is_not_appended_in_place(void)
 }
 
 /* A key hashed while its string is the only reference, then appended to in place, is looked up by its new characters.
- * Green until the engine caches a string's hash; then it fails if the cache is not cleared before an in-place append. */
+ * Fails if the cached hash is not cleared before an in-place append. */
 static void hashed_key_appended_in_place_answers_for_old_and_new_contents(void)
 {
     script_answers_ok("append to a hashed key",
@@ -1555,7 +1602,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cfad2647_exception_without_value),
     CELL(cfad2647_marker_never_reaches_a_handler),
     CELL(cfad2647_uncatchable_error_runs_no_handler),
-    CELL(c4d92d1a_eval_failure_is_catchable_out_of_memory),
+    CELL(c4d92d1a_eval_failure_is_out_of_memory),
     CELL(cfad2647_building_an_error_leaves_nothing_pending),
     CELL(cfad2647_script_runs_after_an_error_is_built),
     CELL(c81226e0_finalizer_allocation_runs_no_gc),

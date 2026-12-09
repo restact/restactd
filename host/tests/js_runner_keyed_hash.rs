@@ -2,7 +2,9 @@
 //! script's string keys (atoms, Map and Set keys) and number keys of a Map; with a fixed hash an attacker who knows
 //! the function crafts keys that share one chain, and each insert walks the whole chain. A keyed hash makes the cost
 //! linear again. Every cell runs the real runner with a pinned WASI seed (js_runner_support::pinned_wasi), so a
-//! figure is exact. A number used as a property name is hashed as its string, so the string cells cover it. Needs a built runner (scripts/build-js-runner.sh); RESTACT_REQUIRE_JS=1 makes a missing one a panic.
+//! figure is exact. The cells cover string keys (atoms, Map and Set) and number keys of a Map; integer property names
+//! up to 2**31-1 are tagged-int atoms hashed separately and are not covered here.
+//! Needs a built runner (scripts/build-js-runner.sh); RESTACT_REQUIRE_JS=1 makes a missing one a panic.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::disallowed_methods)] // test code compiles the runner directly (ADR-0119 D1 pins production code)
 
