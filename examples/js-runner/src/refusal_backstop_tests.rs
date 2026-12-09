@@ -114,8 +114,8 @@ fn probe_at(script: &str, input: &std::path::Path, heap: usize, ticks: Option<u3
 }
 
 /// The refusal as one statement, absorbed by the test absorber (a native call that drops what its callee threw and returns
-/// normally, which the engine's own builtins no longer do for an uncatchable error), so the script is resumed by the engine
-/// until the stop at the native return.
+/// normally, which no engine builtin does for an uncatchable error), so the script is resumed by the engine until the stop at
+/// the native return.
 const ABSORB: &str = "__absorb(function () { new ArrayBuffer(64 * 1048576); });";
 
 /// Every swallowing path with a refusal as its body, raised in the callee or absorbed inside it: the builtin returns normally
@@ -312,7 +312,7 @@ fn strong_cells() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         ("an absorbed refusal, then a store", "{R} trace += 'S';", "S"),
         ("the same, then two stores and an expression", "{R} trace += 'S'; var q = 1 + 2; trace += 'T';", "ST"),
-        ("a prepareStackTrace hook that absorbs a refusal, then a store", "Error.prepareStackTrace = function () { {R} }; new Error('x').stack; trace += 'S';", "S"),
+        ("a prepareStackTrace hook that absorbs a refusal, then a store", "Error.prepareStackTrace = function () { {R} }; new Error('x'); trace += 'S';", "S"),
         (
             "an iterator close that absorbs a refusal under a throw, then the catch clause",
             "try { for (var x of { [Symbol.iterator]() { return { next() { return { done: false }; }, return() { {R} } }; } }) { throw 1; } } catch (e) { trace += 'C'; }",
@@ -353,6 +353,19 @@ fn the_same_straight_line_code_without_a_refusal_runs() {
         })
         .collect();
     assert!(bad.is_empty(), "the store was never reached, so the cell above proves nothing:\n{}", bad.join("\n"));
+}
+
+/// A refusal absorbed by a native constructor (`new` on a native function, a path of its own from the call of a native function)
+/// stops the script on its return too, so the store right after it never runs.
+const ABSORB_CTOR: &str = "new __AbsorbCtor(function () { new ArrayBuffer(64 * 1048576); });";
+
+#[test]
+fn no_straight_line_code_runs_after_a_native_constructor_absorbed_a_refusal() {
+    let script = |absorb: &str| format!("var trace = ''; function invoke(i) {{ {absorb} trace += 'S'; return 'escaped'; }}");
+    let control = probe(&script("new __AbsorbCtor(function () {});"), HEAP, None, false, false);
+    assert_eq!(control, "refused=false tripped=false trace=S", "control: the store after the constructor is reachable");
+    let got = probe(&script(ABSORB_CTOR), HEAP, None, false, false);
+    assert_eq!(got, "refused=true tripped=false trace=", "the script ran on after the refusal");
 }
 
 /// The refusal that leaves the engine no room for the error object makes it throw null, which a catch clause could take.
@@ -414,8 +427,8 @@ fn straight_line_sweep(script: &str, heaps: impl Iterator<Item = usize>) -> (Vec
     (bad, refusing)
 }
 
-/// A new atom grows the atom hash table first; a refused growth used to be ignored, so the property store after the
-/// refusal completed and the statements after it ran.
+/// A new atom grows the atom hash table first; a refused growth that is ignored lets the property store after the
+/// refusal complete and the statements after it run.
 #[test]
 fn a_refused_atom_hash_growth_runs_no_straight_line_code() {
     let script = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 60000; n++) { phase = 1; var o = {}; phase = 2; keep[n] = o; phase = 3; var key = 'k' + n; phase = 4; o[key] = n; phase = 5; } return 'none'; }";
@@ -469,7 +482,7 @@ fn a_finally_after_an_ignored_refusal_in_a_closure_does_not_run() {
     assert!(bad.is_empty(), "{} caps ran a finally after a refusal:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
 }
 
-/// `a.length = 0` on an array with sparse elements deletes them one by one and used to ignore a refused compaction.
+/// `a.length = 0` on an array with sparse elements deletes them one by one, and an ignored refused compaction lets the script run on.
 #[test]
 fn a_refused_shape_compaction_in_an_array_truncation_runs_no_straight_line_code() {
     let script = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 100000; n++) { phase = 0; var a = []; for (var k = 0; k < 40; k++) a[k * 1000003] = k; keep[n] = a; phase = 1; a.length = 0; phase = 5; } return 'none'; }";
@@ -487,6 +500,8 @@ fn the_test_absorber_resumes_the_script_after_a_harmless_body() {
         ("a body that throws an ordinary error", "__absorb(function () { throw new Error('x'); }); trace += 'A';", "A"),
         ("a body that throws a primitive", "__absorb(function () { throw 1; }); trace += 'A';", "A"),
         ("a body that throws an InternalError the script built", "__absorb(function () { throw new InternalError('x'); }); trace += 'A';", "A"),
+        ("a constructor body that throws an ordinary error", "new __AbsorbCtor(function () { throw new Error('x'); }); trace += 'A';", "A"),
+        ("a constructor body that throws a primitive", "new __AbsorbCtor(function () { throw 1; }); trace += 'A';", "A"),
         ("a body that overflows nothing and is absorbed twice", "__absorb(function () { __absorb(function () { throw 1; }); trace += 'B'; }); trace += 'A';", "BA"),
     ];
     let bad: Vec<String> = cells

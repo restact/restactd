@@ -206,10 +206,9 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// The interrupt handler bounds CPU for hosts with no fuel: after `max_ticks` calls it aborts the
 /// script and keeps doing so. Script code cannot catch the abort, and the returned flag lets the
 /// caller report `cpu-budget` whatever error the abort surfaced as. The builtins that catch an
-/// error pass it on, but a few engine helpers (the async generator's resolve helpers) leave it pending and let the
-/// script resume;
-/// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
-/// `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0182) charges its native
+/// error pass it on, but a few engine helpers (the async generator's resolve helpers) leave it pending and
+/// let the script resume; the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once
+/// it is called `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0182) charges its native
 /// builtins by the work they do, so they reach the handler about every 10M fuel; what it does not
 /// charge (a realloc's copy of a heap-sized block, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
@@ -991,9 +990,10 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     Ok(())
 }
 
-/// Test-only global `__absorb(f)`: calls `f` and drops whatever it threw, as a builtin that catches an exception does. The cells
-/// that show a script is stopped after a refusal or an overflow use it, so they do not depend on which engine builtins still
-/// catch errors. It is compiled only into test builds, and `js_runner_absorber_guard` checks the shipped runner has no such global.
+/// Test-only globals `__absorb(f)` and `new __AbsorbCtor(f)`: each calls `f` and drops whatever it threw, as a builtin that
+/// catches an exception does, the second through the native-constructor path. The cells that show a script is stopped after a
+/// refusal or an overflow use them, so they do not depend on which engine builtins still catch errors. They are compiled only
+/// into test builds, and `js_runner_absorber_guard` checks the shipped runner has neither global.
 #[cfg(test)]
 fn install_test_absorber<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     ctx.globals().set(
@@ -1003,6 +1003,16 @@ fn install_test_absorber<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
                 let _ = ctx.catch();
             }
         })?,
+    )?;
+    ctx.globals().set(
+        "__AbsorbCtor",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, f: Function<'js>| -> rquickjs::Result<Object<'js>> {
+            if f.call::<_, Value>(()).is_err() {
+                let _ = ctx.catch();
+            }
+            Object::new(ctx)
+        })?
+        .with_constructor(true),
     )
 }
 
@@ -1770,10 +1780,12 @@ mod tests {
         )
         .expect("the probe script runs");
         let got: Vec<String> = serde_json_lite(&String::from_utf8(out).unwrap());
-        // The test absorber is the one global a test build adds; the shipped runner's list is PINNED_GLOBALS alone.
-        assert!(!PINNED_GLOBALS.contains(&"__absorb"), "the pinned list is the shipped runner's: the test absorber does not belong in it");
+        // The test absorbers are the globals a test build adds; the shipped runner's list is PINNED_GLOBALS alone.
+        for name in ["__absorb", "__AbsorbCtor"] {
+            assert!(!PINNED_GLOBALS.contains(&name), "the pinned list is the shipped runner's: the test absorber {name} does not belong in it");
+        }
         let mut want: Vec<&str> = PINNED_GLOBALS.to_vec();
-        want.push("__absorb");
+        want.extend(["__absorb", "__AbsorbCtor"]);
         let extra: Vec<&String> = got.iter().filter(|g| !want.contains(&g.as_str())).collect();
         let missing: Vec<&&str> = want.iter().filter(|w| !got.iter().any(|g| g == **w)).collect();
         assert!(

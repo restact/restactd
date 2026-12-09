@@ -1,18 +1,18 @@
 //! A heap refusal ends the call as `memory-limit` whatever the script does next, and no script runs after it, on the
 //! real runner under wasmtime (ADR-0179; the native twin is `refusal_backstop_tests` in the runner crate). The engine's
-//! out-of-memory error is uncatchable, and the builtins that catch an exception pass it on, but a helper that discards the result of
-//! a call (the async generator's resolve helper) can still absorb it, so the runner answers from its own record of the refusal and stops the script at its next
-//! poll. A `log` call after the refusal is the probe: it must never be made (a call, so it sees a stop at the next
-//! poll only; the native cells' stores see the stronger stop). Each cell has a control that swaps the
-//! refusal for a no-op, so a script that never reaches its probe cannot pass vacuously. Skipped when the runner is not
-//! built; a panic under `RESTACT_REQUIRE_JS=1`.
+//! out-of-memory error is uncatchable, and the builtins that catch an exception pass it on, but a helper that discards the
+//! result of a call (the async generator's resolve helper) can still absorb it, so the runner answers from its own record of
+//! the refusal and stops the script at its next poll. A `log` call after the refusal is the probe: it must never be made (a
+//! call, so it sees a stop at the next poll only; the native cells' stores see the stronger stop). Each cell has a control
+//! that swaps the refusal for a no-op, so a script that never reaches its probe cannot pass vacuously. Skipped when the
+//! runner is not built; a panic under `RESTACT_REQUIRE_JS=1`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod js_runner_support;
 use js_runner_support::{run, shared, Opts, Outcome};
 
-/// A native call that takes the error of its callee and returns normally, the way the engine's builtins did before they passed an
-/// uncatchable error on: the async generator's resolve helper discards the result of resolving with a value whose `then` getter
-/// threw, so the callee runs as that getter. (The native cells use the test-only `__absorb`; the shipped runner has none.)
+/// A call that drops the error of its callee and returns normally, which no builtin does for an uncatchable error: the async
+/// generator's resolve helper discards the result of resolving with a value whose `then` getter threw, so the callee runs as
+/// that getter. (The native cells use the test-only `__absorb`; the shipped runner has none.)
 const ABSORB_DEF: &str = "function absorb(f) { Object.defineProperty(Object.prototype, 'then', { get() { f(); }, configurable: true }); (async function* () {})().next(); delete Object.prototype.then; }";
 
 /// One request the script heap can never serve.
@@ -29,10 +29,27 @@ fn is_memory_limit(o: &Outcome) -> bool {
     matches!(o, Outcome::Returned(s) if s.contains("memory-limit") && s.contains("script heap limit exceeded"))
 }
 
+/// Guard for the absorber: it drops the error of its callee and the script runs on, whatever the callee threw. A later engine change
+/// that makes the helper pass an uncatchable error on would end every cell below early, so each would pass for the wrong reason;
+/// this one goes red then instead.
+#[test]
+fn the_absorber_lets_the_script_run_on_after_each_kind_of_error() {
+    let Some(sh) = shared() else { return };
+    for (what, body) in [
+        ("an ordinary error", "throw new Error('x');"),
+        ("a primitive", "throw 1;"),
+        ("an InternalError the script built", "throw new InternalError('x');"),
+    ] {
+        let src = format!("{ABSORB_DEF} function invoke(i){{ absorb(function(){{ {body} }}); log('after-absorb'); return 'survived'; }}");
+        let r = run(sh, &src, &Opts::default());
+        assert!(r.logged("after-absorb"), "the absorber did not let the script run on after {what} ({:?})", r.outcome);
+    }
+}
+
 /// A script that absorbs the refusal in a helper that discards its callee's error and returns a value of its own still ends `memory-limit`, and
 /// the statements after the refusal never run.
 #[test]
-fn a_refusal_absorbed_by_a_promise_executor_ends_memory_limit_and_the_script_stops() {
+fn a_refusal_absorbed_by_a_helper_ends_memory_limit_and_the_script_stops() {
     let Some(sh) = shared() else { return };
     let src = |refuse: &str| format!("{ABSORB_DEF} function invoke(i){{ log('start'); absorb(function(){{ {refuse} }}); log('after-refusal'); return 'survived'; }}");
     let c = run(sh, &src("0;"), &Opts::default());

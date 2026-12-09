@@ -15,8 +15,6 @@ use std::time::{Duration, Instant};
 pub(crate) const BIG_HEAP: usize = 1 << 30;
 /// A child that has not answered by now never polled the interrupt handler.
 const HANG_AFTER: Duration = Duration::from_secs(8);
-/// The runner's own backstop exit code (`BACKSTOP_EXIT`): a script that swallows the tick cap's trip ends this way.
-const BACKSTOP: &str = "exit:97";
 
 /// A red cell dies by SIGABRT or SIGSEGV; `ulimit -c 0` stops the core file but systemd-coredump still logs the crash, so the
 /// child makes itself non-dumpable.
@@ -405,10 +403,10 @@ fn all_paths_answer(body: &str, wrap: &dyn Fn(&str) -> String, want: &dyn Fn(&st
 }
 
 /// A path entered again and again, each entry spinning until the interrupt: wherever the builtin swallows it the loop goes
-/// on, and the call must still end as `cpu-budget` or through the backstop.
+/// on, and the call must still end as `cpu-budget`, not through the backstop.
 #[test]
 fn builtins_that_swallow_the_interrupt_still_end_the_call() {
-    all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ for (;;) {{ {s} }} }}"), &|a| cpu_budget(a) || a == BACKSTOP, "cpu-budget or the backstop exit");
+    all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ for (;;) {{ {s} }} }}"), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
 }
 
 /// One swallowed trip, then the script answers: a tripped call is `cpu-budget` whatever it returns. A path whose body never
@@ -895,6 +893,25 @@ fn a_wrong_receiver_in_a_loop_under_a_spinning_hook_ends_as_cpu_budget() {
             "an AsyncDisposableStack's disposeAsync",
             "var trace = ''; function invoke(i) { Error.prepareStackTrace = function (e) { if (e instanceof TypeError) for (;;) {} return 'x'; }; for (;;) { AsyncDisposableStack.prototype.disposeAsync.call({}); trace = 'after'; } }".to_string(),
         ),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// The reject call of a wrong receiver or of an import() that fails before it queues anything is itself a call, so the tick cap
+/// can trip there with no hook installed; a loop of them must end `cpu-budget`, not at the backstop.
+#[test]
+fn a_reject_call_in_a_loop_with_no_hook_ends_as_cpu_budget() {
+    let agp = "var AGP = Object.getPrototypeOf((async function* () {}).prototype);";
+    let cells = [
+        ("an async generator's next", format!("{agp} function invoke(i) {{ for (;;) {{ AGP.next.call({{}}); }} }}")),
+        ("an async generator's return", format!("{agp} function invoke(i) {{ for (;;) {{ AGP.return.call({{}}); }} }}")),
+        ("an async generator's throw", format!("{agp} function invoke(i) {{ for (;;) {{ AGP.throw.call({{}}); }} }}")),
+        (
+            "an AsyncDisposableStack's disposeAsync",
+            "function invoke(i) { for (;;) { AsyncDisposableStack.prototype.disposeAsync.call({}); } }".to_string(),
+        ),
+        ("import() of a symbol", "function invoke(i) { for (;;) { import(Symbol()); } }".to_string()),
+        ("import() with options that are not an object", "function invoke(i) { for (;;) { import('x', 5); } }".to_string()),
     ];
     all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
 }
