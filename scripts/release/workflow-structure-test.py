@@ -15,8 +15,11 @@ import yaml
 
 NIGHTLY_CRON = '23 6 * * 1'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
-# change to publish updates this digest in the same change.
-PUBLISH_FROZEN_SHA256 = 'bcb6c9d945cf5047ea1d2d8f205b404c93bef0737b484efbd6d3a728927c3d58'
+# change to publish updates this digest in the same change (the pinned runner label is the one such change).
+PUBLISH_FROZEN_SHA256 = '26684f24aa319a27ccfa0274333d88eda19122cf2f23f027d4834a662726d71d'
+# Every job runs on this pinned hosted label; ROUTED is the retired visibility routing the mutants put back.
+HOSTED_LABEL = 'ubuntu-26.04'
+REFUSAL_STEP = {'name': 'refuse a non-hosted runner unless the repository is private', 'if': "${{ runner.environment != 'github-hosted' }}", 'run': 'exit 1'}
 ROUTED = "${{ github.event.repository.private == true && '%s' || 'ubuntu-latest' }}"
 PIN = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
 RETENTION = "${{ github.event.repository.private == true && 1 || 7 }}"
@@ -60,41 +63,16 @@ def needs_closure(jobs, name, seen=None):
     return seen
 
 
-def guard_first(job):
-    ss = steps(job)
-    if not ss:
-        return False
-    g = ss[0]
-    c = str(g.get('if', ''))
-    run = g.get('run', '')
-    return (norm(c) == "runner.environment != 'github-hosted'"
-            and (g.get('env') or {}).get('GH_TOKEN') == '${{ github.token }}'
-            and 'gh api "repos/$GITHUB_REPOSITORY" --jq .private' in run
-            and re.search(r'\bexit 1\b', run) is not None)
+def runner_guard_steps(job):
+    """Steps that refuse a non-hosted runner: with every job on a hosted label there is nothing for them to refuse."""
+    return [x for x in steps(job) if 'runner.environment' in str(x.get('if', '')) or 'non-hosted runner' in str(x.get('name', ''))]
 
 
-_GUARD_CACHE = {}
-
-
-def guard_exec_failures(job):
-    """Run the refusal step's script with a stub gh: only an answer of exactly `true` may pass (exit 0)."""
-    import subprocess
-    run = steps(job)[0].get('run', '')
-    if run in _GUARD_CACHE:
-        return _GUARD_CACHE[run]
-    bad = _GUARD_CACHE[run] = []
-    for label, body, want in (('private', 'echo true', 0), ('public', 'echo false', 1), ('empty', 'echo ""', 1),
-                              ('null', 'echo null', 1), ('API error', 'echo err >&2; exit 1', 1),
-                              ('true then error', 'echo true; exit 1', 1)):
-        with tempfile.TemporaryDirectory(prefix='wst-guard-') as tmp:
-            gh = os.path.join(tmp, 'gh')
-            open(gh, 'w').write('#!/bin/sh\n' + body + '\n')
-            os.chmod(gh, 0o755)
-            env = {'PATH': tmp + ':/usr/bin:/bin', 'GITHUB_REPOSITORY': 'o/r', 'GH_TOKEN': 't'}
-            rc = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], env=env, capture_output=True).returncode
-            if (rc == 0) != (want == 0):
-                bad.append(f'{label} answer gave exit {rc}')
-    return bad
+def check_runner(out, prefix, name, job, label=HOSTED_LABEL):
+    if job.get('runs-on') != label:
+        out.append(f'{prefix}05-RUNNER {name}: runs-on must be the literal {label}, got {job.get("runs-on")!r}')
+    if runner_guard_steps(job):
+        out.append(f'{prefix}06-NOGUARD {name}: no runner-refusal step (every job runs hosted)')
 
 
 def retention(v):
@@ -157,17 +135,9 @@ def check_release(t, d):
     for n in jobs:
         if n != 'preflight' and 'preflight' not in needs_closure(jobs, n):
             out.append(f'R04-PREFLIGHT {n}: does not depend on preflight')
-    place = {'preflight': 'arc-light', 'verify': 'arc-light', 'runners': 'arc-restact',
-             'build-linux-x86_64': 'arc-restact', 'image': 'arc-restact', 'publish-nightly': 'arc-light'}
-    for n, pool in place.items():
-        if n not in jobs:
-            continue
-        if jobs[n].get('runs-on') != ROUTED % pool:
-            out.append(f'R05-RUNNER {n}: runs-on must be the routed {pool} expression, got {jobs[n].get("runs-on")!r}')
-        if not guard_first(jobs[n]):
-            out.append(f'R06-GUARD {n}: first step must be the fail-closed runner guard')
-        elif guard_exec_failures(jobs[n]):
-            out.append(f'R06-GUARD-EXEC {n}: the refusal step must pass only on a confirmed private repository: ' + '; '.join(guard_exec_failures(jobs[n])))
+    for n in ('preflight', 'verify', 'runners', 'build-linux-x86_64', 'image', 'publish-nightly'):
+        if n in jobs:
+            check_runner(out, 'R', n, jobs[n])
     bh = jobs['build-hosted']
     inc = (bh.get('strategy', {}).get('matrix', {}) or {}).get('include', [])
     if {i.get('os') for i in inc} != {'ubuntu-24.04-arm', 'macos-15'} or bh.get('runs-on') != '${{ matrix.os }}':
@@ -175,8 +145,8 @@ def check_release(t, d):
     if 'github.event.repository.private' not in str(bh.get('if', '')):
         out.append('R07-HOSTED build-hosted: must be skipped on a private repository, decided on github.event.repository.private')
     pub = jobs['publish']
-    if pub.get('runs-on') != 'ubuntu-latest':
-        out.append('R08-PUBLISH publish: runs-on must be the literal ubuntu-latest')
+    if pub.get('runs-on') != HOSTED_LABEL:
+        out.append(f'R08-PUBLISH publish: runs-on must be the literal {HOSTED_LABEL}')
     if pub.get('environment') != 'release':
         out.append('R08-PUBLISH publish: environment must be release')
     c = str(pub.get('if', ''))
@@ -247,10 +217,7 @@ def check_docker(t, d):
             out.append(f'D03-NOPUSH docker.yml mentions {pat}: the dev validation builds and checks, it never publishes')
     jobs = d['jobs']
     for n, job in jobs.items():
-        if job.get('runs-on') != ROUTED % 'arc-restact' or not guard_first(job):
-            out.append(f'D05-RUNNER {n}: must be the routed arc-restact job with the guard first')
-        elif guard_exec_failures(job):
-            out.append(f'D05-GUARD-EXEC {n}: the refusal step must pass only on a confirmed private repository: ' + '; '.join(guard_exec_failures(job)))
+        check_runner(out, 'D', n, job)
     body = '\n'.join('\n'.join(runs(j)) for j in jobs.values())
     for s in ('scripts/ci/image-structure.sh', 'scripts/ci/image-boot-smoke.sh'):
         if s not in body:
@@ -270,7 +237,7 @@ def check_action(t, d):
         out.append(f'A05-SCRIPTS release-build runs {m}, which does not exist or is not executable')
     envs = [s.get('env', {}) for s in r.get('steps', []) if 'build-target.sh' in s.get('run', '')]
     if not any(str(e.get('RESTACT_RELEASE_WORK', '')).startswith('${{ runner.temp }}') for e in envs):
-        out.append('A07-WORKDIR release-build must set RESTACT_RELEASE_WORK under ${{ runner.temp }} (ARC dind shares only the work tree and /tmp)')
+        out.append('A07-WORKDIR release-build must set RESTACT_RELEASE_WORK under ${{ runner.temp }} (scratch stays off the checkout)')
     if '${{' in body:
         out.append('A02-INJECTION release-build: a ${{ }} expression inside run: (pass it through env:)')
     for s in r.get('steps', []):
@@ -533,8 +500,8 @@ def check_release_docs(t, d):
     needs = [needs] if isinstance(needs, str) else list(needs or [])
     if 'preflight' not in needs:
         out.append(f'R50-DOCS-NEEDS docs: must need preflight, got {needs}')
-    if j.get('runs-on') != 'ubuntu-latest':
-        out.append(f'R50-DOCS-HOSTED docs: runs-on must be the literal ubuntu-latest (Docker, the Playwright image and public registries), got {j.get("runs-on")!r}')
+    if j.get('runs-on') != HOSTED_LABEL:
+        out.append(f'R50-DOCS-HOSTED docs: runs-on must be the literal {HOSTED_LABEL} (Docker, the Playwright image and public registries), got {j.get("runs-on")!r}')
     if norm(j.get('if', '')) != NOT_PRIVATE:
         out.append(f'R50-DOCS-IF docs: if must be exactly [{NOT_PRIVATE}] like build-hosted, got [{norm(j.get("if", ""))}]')
     # The only cache-named input allowed is setup-node's `package-manager-cache: false`, and it is required
@@ -1508,8 +1475,8 @@ def check_release_nightly(t, d):
     ck = [s for s in ss if str(s.get('uses', '')).startswith('actions/checkout@')]
     dl = [s for s in ss if str(s.get('uses', '')).startswith('actions/download-artifact@')]
     rn_ = [s for s in ss if 'publish-nightly.sh' in s.get('run', '')]
-    if len(ss) != 4 or len(ck) != 1 or len(dl) != 1 or len(rn_) != 1:
-        out.append(f'N16-STEPS publish-nightly: steps must be exactly the guard, checkout, download release-assets and the publish-nightly.sh call, got {len(ss)}')
+    if len(ss) != 3 or len(ck) != 1 or len(dl) != 1 or len(rn_) != 1:
+        out.append(f'N16-STEPS publish-nightly: steps must be exactly checkout, download release-assets and the publish-nightly.sh call, got {len(ss)}')
     else:
         if not (ss.index(ck[0]) < ss.index(dl[0]) < ss.index(rn_[0])):
             out.append('N16-STEPS publish-nightly: order must be checkout, download, publish')
@@ -1649,9 +1616,10 @@ NIGHTLY_MUTANTS = [
     ('publish-nightly: the tag from the ref name', lambda d: _pn_step(d, _is_pn_run)['env'].__setitem__('TAG', '${{ github.ref_name }}'), 'N16-ENV-VARS'),
     ('publish-nightly: the --sha argument dropped', lambda d: _step_sub(_pn(d), _is_pn_run, ' --sha "$SHA"', ''), 'N16-CALL'),
     ('publish-nightly: the assets from elsewhere', lambda d: _step_sub(_pn(d), _is_pn_run, '--assets assets', '--assets .'), 'N16-CALL'),
-    ('publish-nightly: a hosted literal runner', lambda d: _pn(d).__setitem__('runs-on', 'ubuntu-latest'), 'R05-RUNNER'),
-    ('publish-nightly: the heavy pool', lambda d: _pn(d).__setitem__('runs-on', ROUTED % 'arc-restact'), 'R05-RUNNER'),
-    ('publish-nightly: the guard step removed', lambda d: _pn(d)['steps'].pop(0), 'R06-GUARD'),
+    ('publish-nightly: a floating label', lambda d: _pn(d).__setitem__('runs-on', 'ubuntu-latest'), 'R05-RUNNER'),
+    ('publish-nightly: the retired routed expression', lambda d: _pn(d).__setitem__('runs-on', ROUTED % 'arc-restact'), 'R05-RUNNER'),
+    ('publish-nightly: a self-hosted label', lambda d: _pn(d).__setitem__('runs-on', 'self-hosted'), 'R05-RUNNER'),
+    ('publish-nightly: a runner-refusal step added', lambda d: _pn(d)['steps'].insert(0, copy.deepcopy(REFUSAL_STEP)), 'R06-NOGUARD'),
     ('publish-nightly: id-token', lambda d: _pn(d)['permissions'].__setitem__('id-token', 'write'), 'R09-PRIV'),
     ('publish-nightly: contents read only', lambda d: _pn(d)['permissions'].__setitem__('contents', 'read'), 'R09-PRIV'),
     ('publish-nightly: no permissions block', lambda d: _pn(d).pop('permissions'), 'R09-PRIV'),
@@ -1705,14 +1673,14 @@ MUTANTS = [
     ('release', 'verify granted contents write', "  verify:\n    needs: preflight\n", "  verify:\n    permissions:\n      contents: write\n    needs: preflight\n", 'R09-PRIV'),
     ('release', 'write-all top-level permissions', "permissions:\n  contents: read\n\njobs:", "permissions: write-all\n\njobs:", 'R-PERMS'),
     ('release', 'verify drops its preflight dependency', "  verify:\n    needs: preflight\n", "  verify:\n", 'R04-PREFLIGHT'),
-    ('release', 'the image job on a hosted literal', "  image:\n    needs: [preflight, runners]\n    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}\n    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}", "  image:\n    needs: [preflight, runners]\n    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}\n    runs-on: ubuntu-latest", 'R05-RUNNER'),
-    ('release', 'a heavy job on the light pool', "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.event.repository.private == true && 'arc-restact'", "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.event.repository.private == true && 'arc-light'", 'R05-RUNNER'),
-    ('release', 'the guard step removed from runners', "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}\n    timeout-minutes: 60\n    steps:\n      - name: refuse a non-hosted runner unless the repository is private\n        if: ${{ runner.environment != 'github-hosted' }}\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: |\n          visibility=$(gh api \"repos/$GITHUB_REPOSITORY\" --jq .private) || visibility=error\n          if [ \"$visibility\" != true ]; then\n            echo \"::error::wrong runner\" >&2\n            exit 1\n          fi\n", "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}\n    timeout-minutes: 60\n    steps:\n", 'R06-GUARD'),
-    ('docker', 'the refusal step passing when the API fails', "visibility=$(gh api \"repos/$GITHUB_REPOSITORY\" --jq .private) || visibility=error\n          if [ \"$visibility\" != true ]; then\n            echo \"::error::wrong runner\" >&2\n            exit 1\n          fi\n", "visibility=$(gh api \"repos/$GITHUB_REPOSITORY\" --jq .private) || visibility=true\n          if [ \"$visibility\" != true ]; then\n            echo \"::error::wrong runner\" >&2\n            exit 1\n          fi\n", 'D05-GUARD-EXEC'),
-    ('docker', 'the refusal step failing a private repository', "if [ \"$visibility\" != true ]; then", "if [ \"$visibility\" = true ]; then", 'D05-GUARD-EXEC'),
+    ('release', 'the image job on a floating label', "  image:\n    needs: [preflight, runners]\n    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}\n    runs-on: ubuntu-26.04", "  image:\n    needs: [preflight, runners]\n    if: ${{ !cancelled() && !failure() && needs.preflight.result == 'success' && needs.preflight.outputs.channel != 'nightly' }}\n    runs-on: ubuntu-latest", 'R05-RUNNER'),
+    ('release', 'runners back on the routed expression', "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ubuntu-26.04", "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}", 'R05-RUNNER'),
+    ('release', 'a runner-refusal step added to runners', "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ubuntu-26.04\n    timeout-minutes: 60\n    steps:\n", "  runners:\n    needs: preflight\n    if: ${{ needs.preflight.outputs.skip != 'true' }}\n    runs-on: ubuntu-26.04\n    timeout-minutes: 60\n    steps:\n      - name: refuse a non-hosted runner unless the repository is private\n        if: ${{ runner.environment != 'github-hosted' }}\n        run: exit 1\n", 'R06-NOGUARD'),
     ('release', 'a self-hosted label in the hosted matrix', "- os: macos-15", "- os: arc-restact", 'R07-HOSTED'),
     ('release', 'build-hosted without the private skip', "    if: ${{ github.event.repository.private != true }}\n", "", 'R07-HOSTED'),
-    ('release', 'publish on a self-hosted pool', "    runs-on: ubuntu-latest\n    environment: release", "    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}\n    environment: release", 'R08-PUBLISH'),
+    ('release', 'publish on the routed pool', "    runs-on: ubuntu-26.04\n    environment: release", "    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}\n    environment: release", 'R08-PUBLISH'),
+    ('release', 'publish on a floating label', "    runs-on: ubuntu-26.04\n    environment: release", "    runs-on: ubuntu-latest\n    environment: release", 'R08-PUBLISH'),
+    ('release', 'a floating label in the hosted matrix', "- os: macos-15", "- os: macos-latest", 'R07-HOSTED'),
     ('release', 'publish without the release environment', "    environment: release\n", "", 'R08-PUBLISH'),
     ('release', 'publish that also runs on dispatch', "github.event_name == 'push' && ", "", 'R08-PUBLISH'),
     ('release', 'publish that ignores a private repository', " && " + CONFIRMED_PUBLIC + " && !cancelled()", " && !cancelled()", 'R08-PUBLISH'),
@@ -1739,7 +1707,9 @@ MUTANTS = [
     ('docker', 'a tag trigger', "on:\n  workflow_dispatch:", "on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:", 'D01-TRIGGER'),
     ('docker', 'a registry login and push', "      - run: docker build", "      - uses: docker/login-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3\n      - run: docker build", 'D03-NOPUSH'),
     ('docker', 'the -pg variant', "restactd-check:default .", "restactd-check:default . && docker build -t restactd-check:pg --build-arg WITH_PG=1 -pg .", 'D03-NOPUSH'),
-    ('docker', 'a hosted literal runner', "runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}", "runs-on: ubuntu-latest", 'D05-RUNNER'),
+    ('docker', 'a floating label', "runs-on: ubuntu-26.04", "runs-on: ubuntu-latest", 'D05-RUNNER'),
+    ('docker', 'the retired routed expression', "runs-on: ubuntu-26.04", "runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}", 'D05-RUNNER'),
+    ('docker', 'a runner-refusal step added', "    steps:\n", "    steps:\n      - name: refuse a non-hosted runner unless the repository is private\n        if: ${{ runner.environment != 'github-hosted' }}\n        run: exit 1\n", 'D06-NOGUARD'),
     ('docker', 'a missing boot smoke', "      - run: scripts/ci/image-boot-smoke.sh restactd-check:default\n", "", 'D06-CHECKS'),
     ('action', 'a non-composite action', "using: composite", "using: node20", 'A01-COMPOSITE'),
     ('action', 'an input interpolated into a shell', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh ${{ inputs.target }} \"$VERSION\"", 'A02-INJECTION'),
