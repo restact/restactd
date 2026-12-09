@@ -3,8 +3,10 @@
 name: ci
 on:
   pull_request:
+  schedule:
+    - cron: '17 6 * * *'
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   classify:
@@ -50,6 +52,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: Swatinem/rust-cache@v2
+        if: ${{ github.event_name != 'schedule' }}
         with:
           shared-key: lint
           save-if: false
@@ -66,6 +69,7 @@ jobs:
       RESTACT_REQUIRE_PY: '1'
     steps:
       - uses: Swatinem/rust-cache@v2
+        if: ${{ github.event_name != 'schedule' }}
         with:
           shared-key: suites-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -81,6 +85,7 @@ jobs:
     timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 75 }}
     steps:
       - uses: Swatinem/rust-cache@v2
+        if: ${{ github.event_name != 'schedule' }}
         with:
           shared-key: suites-lanes
           save-if: ${{ github.ref == 'refs/heads/main' }}

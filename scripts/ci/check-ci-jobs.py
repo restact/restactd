@@ -16,6 +16,10 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
     suites-lanes keeps its classify gates, RESTACT_LANES and its log upload;
   * suites-lanes' job and lanes-step timeouts follow the lane count (a serial run is the slow branch) and the
     step stays at least 5 minutes under the job in both branches;
+  * a `schedule` trigger runs a clean nightly (the cache ruling: regular CI reuses caches, the nightly starts
+    clean): its concurrency group is its own, so it neither cancels nor is cancelled by a main push, and every
+    cache restore (rust-cache, actions/cache, a setup-* `cache:` input) is skipped on it with an `if` that
+    names `github.event_name != 'schedule'`;
   * static, plugins-static and supply-chain do not wait on classify;
   * every job has a timeout, and every needs entry names a job.
 """
@@ -61,6 +65,24 @@ def saves(step):
     return v is not False and str(v).strip().lower() != "false"
 
 
+NOT_SCHEDULED = "github.event_name!='schedule'"
+
+
+def triggers(wf):
+    # PyYAML reads the bare key `on` as the boolean True.
+    t = wf.get("on", wf.get(True))
+    return t if isinstance(t, dict) else {k: None for k in ([t] if isinstance(t, str) else (t or []))}
+
+
+def cache_restores(job):
+    out = []
+    for s in steps_of(job):
+        u = str(s.get("uses", ""))
+        if "rust-cache" in u or re.search(r"actions/cache(?:/restore)?@", u) or (s.get("with") or {}).get("cache"):
+            out.append(s)
+    return out
+
+
 def coe_on(x):
     v = x.get("continue-on-error")
     return v is not None and v is not False and str(v).strip().lower() != "false"
@@ -104,6 +126,10 @@ def check(wf):
         for c in cache_steps(j):
             if saves(c) and "refs/heads/main" not in str((c.get("with") or {}).get("save-if")):
                 errs.append(f"{n}: a saving rust-cache must be limited to refs/heads/main (no save from a pull request)")
+
+        for c in cache_restores(j):
+            if NOT_SCHEDULED not in re.sub(r"\s+", "", str(c.get("if", ""))):
+                errs.append(f"{n}: a cache restore needs an if that skips it on schedule ({NOT_SCHEDULED}): the nightly runs clean")
 
     for n in ("suites", "gate") + HEAVY:
         if coe_on(jobs.get(n) or {}):
@@ -221,6 +247,10 @@ def check(wf):
     conc = wf.get("concurrency") or {}
     if re.sub(r"\s+", "", str(conc.get("cancel-in-progress", ""))) != "${{github.ref!='refs/heads/main'}}":
         errs.append("concurrency: cancel-in-progress must be ${{ github.ref != 'refs/heads/main' }} (never cancel a running main run)")
+    if "schedule" not in triggers(wf):
+        errs.append("on: a schedule trigger (the clean nightly run) is missing")
+    if "schedule" not in str(conc.get("group", "")):
+        errs.append("concurrency: the group must name the schedule event so a nightly run never shares a group with a main push")
     return errs
 
 
@@ -313,6 +343,13 @@ def mutations():
         for t in (w["jobs"]["suites-lanes"], lanes_step(w)):
             t["timeout-minutes"] = re.sub(r"&& (\d+) \|\| (\d+)", r"&& \2 || \1", t["timeout-minutes"])
     def m_main_cancelled(w): w["concurrency"]["cancel-in-progress"] = True
+    def m_no_schedule(w): triggers(w).pop("schedule")
+    def m_sched_shares_group(w): w["concurrency"]["group"] = "${{ github.workflow }}-${{ github.ref }}"
+    def m_cache_if_dropped(w): cache_of(w, "suites-host").pop("if")
+    def m_cache_if_other(w): cache_of(w, "suites-lanes")["if"] = "${{ github.event_name == 'push' }}"
+    def m_gate_cache_if_dropped(w): cache_of(w, "gate").pop("if")
+    def m_actions_cache(w): w["jobs"]["otel"]["steps"].append({"uses": "actions/cache@v4", "with": {"path": "x", "key": "k"}})
+    def m_setup_cache(w): w["jobs"]["static"]["steps"].append({"uses": "actions/setup-python@v6", "with": {"cache": "pip"}})
     def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
     return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
 
