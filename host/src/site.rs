@@ -508,6 +508,55 @@ mod tests {
         assert_eq!(body_string(resp).await, "INSIDE");
     }
 
+    /// Build output and dot-files under a safelisted dir are refused like any absent path, and
+    /// a listing omits them, so a source checkout does not publish fingerprints, local paths or artifacts.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_build_output_and_dot_files() {
+        let root = tempfile::tempdir().unwrap();
+        let x = root.path().join("examples/x");
+        for (rel, body) in [
+            ("target/debug/.fingerprint/a.json", "FINGERPRINT"),
+            ("target/.rustc_info.json", "RUSTC-INFO"),
+            ("target/wasm32-wasip2/release/x.wasm", "WASM-ARTIFACT"),
+            (".hidden.json", "HIDDEN"),
+            ("src/lib.rs", "CONTROL-SOURCE"),
+        ] {
+            let p = x.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        let r = Some(root.path().to_path_buf());
+        let empty = tempfile::tempdir().unwrap();
+        let e = Some(empty.path().to_path_buf());
+        for path in [
+            "/examples/x/target/debug/.fingerprint/a.json",
+            "/examples/x/target/.rustc_info.json",
+            "/examples/x/target/wasm32-wasip2/release/x.wasm",
+            "/examples/x/target/debug",
+            "/examples/x/target",
+            "/examples/x/target/",
+            "/examples/x/.hidden.json",
+        ] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} must be refused");
+            let body = body_string(resp).await;
+            for leak in ["FINGERPRINT", "RUSTC-INFO", "WASM-ARTIFACT", "HIDDEN"] {
+                assert!(!body.contains(leak), "{path} leaked {leak}");
+            }
+            let absent = body_string(repo_doc_in(e.clone(), path.parse().unwrap()).await).await;
+            assert_eq!(body, absent, "{path}: the refusal must not differ from an absent path");
+        }
+        let listing = repo_doc_in(r.clone(), "/examples/x".parse().unwrap()).await;
+        assert_eq!(listing.status(), StatusCode::OK);
+        let listing = body_string(listing).await;
+        assert!(listing.contains("src"), "listing shows src: {listing}");
+        assert!(!listing.contains("target"), "listing omits target: {listing}");
+        assert!(!listing.contains(".hidden.json"), "listing omits dot-files: {listing}");
+        let resp = repo_doc_in(r, "/examples/x/src/lib.rs".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_string(resp).await, "CONTROL-SOURCE");
+    }
+
     /// `spec/` is not a safelisted directory: the ADRs and board transcripts are not served
     /// same-origin, whether or not the file exists, and its listing is refused too.
     #[tokio::test]
