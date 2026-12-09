@@ -68,7 +68,7 @@ pub(crate) fn parse_max_connections_per_source(raw: Option<&str>, global: Option
         0 => Ok(None),
         n => match global {
             Some(g) if n > g => Err(format!(
-                "{MAX_PER_SOURCE_VAR}={n} is above {MAX_CONNECTIONS_VAR}={g}, so the share could never bind; refusing to start"
+                "{MAX_PER_SOURCE_VAR}={n} is above the connection cap of {g} ({MAX_CONNECTIONS_VAR}, {DEFAULT_MAX_CONNECTIONS} by default), so the share could never bind; refusing to start"
             )),
             _ => Ok(Some(n)),
         },
@@ -467,24 +467,29 @@ pub(crate) fn source_key(ip: std::net::IpAddr) -> SourceKey {
 
 /// Open connections per source; an entry is removed when its count reaches 0, so the map is bounded by the
 /// open connections. The lock is never held across an await.
-type ShareMap = Arc<std::sync::Mutex<std::collections::HashMap<SourceKey, usize>>>;
+pub(crate) type ShareMap = Arc<std::sync::Mutex<std::collections::HashMap<SourceKey, usize>>>;
 
 /// One counted connection of a source, released on every exit path.
-struct ShareGuard {
+pub(crate) struct ShareGuard {
     map: ShareMap,
     key: SourceKey,
 }
 
 impl ShareGuard {
     /// `None` when the source already holds `max` connections.
-    fn try_take(map: &ShareMap, key: SourceKey, max: usize) -> Option<Self> {
+    pub(crate) fn try_take(map: &ShareMap, key: SourceKey, max: usize) -> Option<Self> {
         let mut m = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = m.entry(key).or_insert(0);
-        if *n >= max {
+        // Checked before the insert, so a refused source leaves no entry behind.
+        if m.get(&key).copied().unwrap_or(0) >= max {
             return None;
         }
-        *n += 1;
+        *m.entry(key).or_insert(0) += 1;
         Some(Self { map: map.clone(), key })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(map: &ShareMap) -> usize {
+        map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 }
 

@@ -894,7 +894,7 @@ Query strings are what reach the target limit: `?input=` on a function call and 
 own, so a bare `414` or `431` does not say which hop refused.
 
 A node holding `RESTACT_MAX_CONNECTIONS` open connections resets new ones before any byte is exchanged, so a
-client sees a connection error, not a status; retrying later, or on another node, is safe. Connections that
+client sees a connection error, not a status; retrying later, or on another node, is safe. A host with `RESTACT_MAX_CONNECTIONS_PER_SOURCE` set also resets a new connection, the same way, when its source already holds that many. Connections that
 do not send a complete request head within `RESTACT_HEADER_READ_TIMEOUT_MS` are closed without a response,
 which also closes an idle keep-alive connection. A response sent before the request body was read to the end, a `405` or `408` for example, carries `Connection: close` on HTTP/1.x, so the client knows the connection ends and does not reuse it. See [Configuration](configuration.md).
 

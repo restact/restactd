@@ -8,8 +8,9 @@
 //! in time run in real time with deadlines of at least 2 s.
 use crate::server::listen::{
     cap_below_limits_warning, headroom, nofile_plan, parse_deadline_ms, parse_max_connections,
-    parse_max_connections_per_source, parse_probe_bind, serve_listeners, source_key, serve_with_limits, ConnLimits, ConnStats, Ended, RefusalLog, SendStallGuard,
-    DEFAULT_HEADER_READ_TIMEOUT_MS, MAX_REQUEST_HEAD_BYTES,
+    parse_max_connections_per_source, parse_probe_bind, serve_listeners, serve_with_limits, source_key, ConnLimits,
+    ConnStats, Ended, RefusalLog, SendStallGuard, ShareGuard, ShareMap, DEFAULT_HEADER_READ_TIMEOUT_MS,
+    MAX_REQUEST_HEAD_BYTES,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path, State};
@@ -1066,6 +1067,30 @@ fn s2_source_key_groups_addresses() {
     assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"), "different /64s differ");
     assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:2:2::1"));
     assert_ne!(k("::1"), k("127.0.0.1"));
+}
+
+#[test]
+fn s9_share_entries_are_removed_when_the_last_connection_drops() {
+    let map = ShareMap::default();
+    let (a, b) = (source_key("10.0.0.1".parse().unwrap()), source_key("10.0.0.2".parse().unwrap()));
+    let a1 = ShareGuard::try_take(&map, a, 2).expect("first of A");
+    let a2 = ShareGuard::try_take(&map, a, 2).expect("second of A");
+    assert!(ShareGuard::try_take(&map, a, 2).is_none(), "a third of A is over the share");
+    let b1 = ShareGuard::try_take(&map, b, 2).expect("first of B");
+    assert_eq!(ShareGuard::entries(&map), 2);
+    drop(a1);
+    assert_eq!(ShareGuard::entries(&map), 2, "A still holds one");
+    drop(a2);
+    assert_eq!(ShareGuard::entries(&map), 1, "A's entry goes with its last connection");
+    drop(b1);
+    assert_eq!(ShareGuard::entries(&map), 0, "the map holds no more entries than open connections");
+}
+
+#[test]
+fn s9_a_zero_share_leaves_no_entry() {
+    let map = ShareMap::default();
+    assert!(ShareGuard::try_take(&map, source_key("10.0.0.1".parse().unwrap()), 0).is_none());
+    assert_eq!(ShareGuard::entries(&map), 0);
 }
 
 /// A client socket bound to `from` before it connects, or None when the address cannot be bound here.
