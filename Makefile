@@ -165,7 +165,7 @@ openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pi
 	python3 openapi/scripts/validate.py
 
 .PHONY: js-test
-js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; needs node)
+js-test: ## Site JS unit tests (esc() output-encoding / XSS regressions; needs node)
 	node --test site/play.test.mjs site/reference.test.mjs
 
 .PHONY: deny
