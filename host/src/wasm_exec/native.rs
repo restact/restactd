@@ -389,7 +389,7 @@ impl NativeCtx {
     /// fetch of a remote actor's key. In-process the future runs on the host's own
     /// runtime (the verb is on the blocking pool); in an isolation worker, a plain thread
     /// with no runtime, on a temporary current-thread one. `None` if a runtime cannot be
-    /// created (resource exhaustion), if called from an async context (see [`run_off_reactor`]),
+    /// created (resource exhaustion), if called from an async context,
     /// once the frame has met a keyless fault, or once the frame's wall has passed (the future is
     /// then dropped unpolled and the refusal latches, so the frame ends as a timeout). The call BLOCKS the
     /// thread for the future's duration and is cut at the frame's wall: a future still running then is dropped,
