@@ -212,6 +212,8 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/bootstrap.rs", r#"println!("bootstrapped JavaScript examples: {}", done.join(", "))"#, "D3 residual: JS examples bootstrap summary"),
     ("src/bootstrap.rs", r#"println!("bootstrapped Python examples: {}", done.join(", "))"#, "D3 residual: Python examples bootstrap summary"),
     ("src/bootstrap.rs", r#"println!("bootstrapped docs (docs:renderHTML): {}", loaded.join(", "))"#, "D3 residual: docs seed summary"),
+    // The one summary line per seed directory: routes and counts, never a reason (ADR-0193 D12).
+    ("src/seed.rs", r#"println!("seed: {}: verbs {}; objects {}; skipped {}; failed {}""#, "D3 residual: seed summary, one per directory"),
     // -- checkpoint.rs (1) --
     ("src/checkpoint.rs", r#"println!("interval checkpoints: every {secs}s")"#, "D3 residual: interval-checkpoint posture"),
     // -- egress.rs (1) --
@@ -926,7 +928,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 55, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 56, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

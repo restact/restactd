@@ -332,14 +332,11 @@ async fn built_in_examples_seed_under_a_tight_window_but_uploads_still_time_out(
     if !have_runners() {
         return;
     }
-    let examples = runner("site/examples");
+    let examples = runner("site/examples").canonicalize().expect("site/examples exists");
     for (t, route) in [(TIERS[0], "hello:greet"), (TIERS[1], "hello-py:greet")] {
         let w = World::new(Arc::new(crate::store::MemStore::new()), Some(SHORT_WINDOW_MS), None, t);
-        if t.media == JS {
-            crate::bootstrap::bootstrap_js_examples(&w.st, examples.to_str().unwrap());
-        } else {
-            crate::bootstrap::bootstrap_py_examples(&w.st, examples.to_str().unwrap());
-        }
+        let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), std::slice::from_ref(&examples)).expect("the bundle plans");
+        crate::seed::apply(&w.st, &plan).expect("the bundle applies");
         let r = w.get(&format!("/v1/{route}?input=Ada")).await;
         assert_eq!(
             r.status,
@@ -367,11 +364,29 @@ async fn trusted_seed_beats_the_window(store: Arc<dyn Store>, process_dir: Optio
         ..crate::tests::wasi_wall_tests::wait_opts()
     };
     let src = t.big("trusted").into_bytes();
+    let ext = if t.media == JS { "js" } else { "py" };
+    let bundle = tempfile::tempdir().expect("tempdir");
+    std::fs::write(bundle.path().join(format!("big.{ext}")), &src).expect("write the script");
+    let manifest = json!({"restact_seed": 1, "entries": [
+        {"verb": format!("trusted-seed-{}:big", t.name), "kind": "function", "module": format!("big.{ext}"), "wall_ms": 30_000}
+    ]});
+    std::fs::write(bundle.path().join("restact-seed.json"), manifest.to_string()).expect("write the manifest");
     let exec = w.st.exec.clone();
-    let (trusted_route, upload_route) = (format!("trusted-seed:{}", t.name), format!("trusted-upload:{}", t.name));
-    let (e1, s1, o1) = (exec.clone(), src.clone(), opts());
-    let trusted = tokio::task::spawn_blocking(move || e1.deploy_source_trusted(&trusted_route, &s1, o1)).await.expect("join");
-    assert!(trusted.is_ok(), "{label}/{}: the trusted seed path must deploy under a {SHORT_WINDOW_MS} ms window: {:?}", t.name, trusted.err());
+    let upload_route = format!("trusted-upload:{}", t.name);
+    // The seed prepares through the executor's trusted path (ADR-0123 as amended by ADR-0193), so the upload window does not bound it.
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), &[bundle.path().to_path_buf()]).expect("the bundle plans");
+    let seeded = tokio::task::spawn_blocking({
+        let st = w.st.clone();
+        move || crate::seed::apply(&st, &plan)
+    })
+    .await
+    .expect("join");
+    assert!(seeded.is_ok(), "{label}/{}: the seed must deploy under a {SHORT_WINDOW_MS} ms window: {:?}", t.name, seeded.err().map(|e| e.to_string()));
+    assert!(
+        w.st.exec.verb_registration_at(&format!("trusted-seed-{}:big", t.name)).is_some(),
+        "{label}/{}: the seeded verb is registered",
+        t.name
+    );
     let (e2, o2) = (exec, opts());
     let upload = tokio::task::spawn_blocking(move || e2.deploy_source(&upload_route, &src, o2)).await.expect("join");
     assert!(

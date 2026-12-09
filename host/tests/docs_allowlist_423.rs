@@ -1,13 +1,11 @@
-//! restact#423: the docs bootstrap seeds an explicit allowlist of pages, not every `.md` file of
-//! `RESTACT_DOCS_DIR`.
+//! restact#423 under ADR-0193: the seeded docs are the pages `docs/restact-seed.json` lists, not every `.md` file of a
+//! directory.
 //!
-//! * HTTP cells (black-box, both executor backends): a host booted with `RESTACT_EXAMPLES=1` over a
-//!   docs directory holding an allowlisted page and pages that are not on the list serves the first
-//!   and answers 404 for the others. Needs the render-html example verb (`RESTACT_REQUIRE_DEMO=1`
-//!   turns a missing one into a failure).
-//! * Drift cells: the `SEEDED_DOCS` const in `host/src/bootstrap.rs`, the `DOCS` array of
-//!   `site/docs.html` and the stems `scripts/seed-docs.sh` loops over name the same pages, and each
-//!   page exists as `docs/<stem>.md`.
+//! * HTTP cells (black-box, both executor backends): a host seeded from a docs bundle that lists one page and sits
+//!   beside pages it does not list serves the first and answers 404 for the others. Needs the render-html example
+//!   verb (`RESTACT_REQUIRE_DEMO=1` turns a missing one into a failure).
+//! * Drift cells: the manifest's pages, the `DOCS` array of `site/docs.html` name the same pages, each page exists as
+//!   `docs/<stem>.md`, and each literal title is the page's first heading plus the site suffix.
 //!
 //! Run: `cargo test -p restactd --test docs_allowlist_423`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
@@ -59,30 +57,29 @@ fn quoted(s: &str) -> Vec<String> {
     out
 }
 
+/// The stems of the `docs/<stem>` object entries of `docs/restact-seed.json`.
 fn the_const() -> BTreeSet<String> {
-    let src = read_repo("host/src/bootstrap.rs");
-    let at = src.find("const SEEDED_DOCS").unwrap_or_else(|| {
-        panic!("host/src/bootstrap.rs has no `const SEEDED_DOCS`: the docs allowlist is not defined (restact#423)")
-    });
-    let tail = &src[at..];
-    let eq = tail.find('=').expect("SEEDED_DOCS has no initializer");
-    let open = tail[eq..].find('[').map(|i| eq + i).expect("SEEDED_DOCS initializer is not an array");
-    let close = tail[open..].find(']').map(|i| open + i).expect("SEEDED_DOCS array is not closed");
-    let set: BTreeSet<String> = quoted(&tail[open..close]).into_iter().collect();
-    assert!(!set.is_empty(), "SEEDED_DOCS is empty");
+    let manifest: serde_json::Value = serde_json::from_str(&read_repo("docs/restact-seed.json")).expect("docs/restact-seed.json is JSON");
+    let set: BTreeSet<String> = manifest["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["object"].as_str().expect("an object entry").strip_prefix("docs/").expect("a docs/<stem> path").to_string())
+        .collect();
+    assert!(!set.is_empty(), "docs/restact-seed.json lists no pages");
     set
 }
 
 fn diff(what: &str, want: &BTreeSet<String>, got: &BTreeSet<String>) -> String {
     format!(
-        "{what} disagrees with SEEDED_DOCS: missing from {what}: {:?}; in {what} but not on the list: {:?}",
+        "{what} disagrees with docs/restact-seed.json: missing from {what}: {:?}; in {what} but not on the list: {:?}",
         want.difference(got).collect::<Vec<_>>(),
         got.difference(want).collect::<Vec<_>>()
     )
 }
 
 #[test]
-fn the_allowlist_const_is_the_expected_set_of_pages() {
+fn the_manifest_lists_the_expected_set_of_pages() {
     let want: BTreeSet<String> =
         ["README", "architecture", "authoring-verbs", "building-applications", "cli", "configuration", "development", "http-api"]
             .into_iter()
@@ -98,7 +95,7 @@ fn every_allowlisted_page_exists_under_docs() {
 }
 
 #[test]
-fn the_site_docs_viewer_names_exactly_the_allowlisted_pages() {
+fn the_site_docs_viewer_names_exactly_the_listed_pages() {
     let want = the_const();
     let html = read_repo("site/docs.html");
     let at = html.find("const DOCS = [").expect("site/docs.html has no `const DOCS = [`");
@@ -120,45 +117,16 @@ fn the_site_docs_viewer_names_exactly_the_allowlisted_pages() {
     assert_eq!(names, want, "{}", diff("site/docs.html DOCS", &want, &names));
 }
 
+/// A literal title in the manifest is the page's first `# ` heading plus the site suffix; editing a heading edits the manifest.
 #[test]
-fn the_seed_script_loops_over_exactly_the_allowlisted_pages() {
-    let want = the_const();
-    let sh = read_repo("scripts/seed-docs.sh");
-    let mut stems = BTreeSet::new();
-    let mut found = false;
-    let mut in_loop = false;
-    for line in sh.lines() {
-        let t = line.trim();
-        if !in_loop {
-            if t.starts_with("for ") && t.contains(" in ") {
-                in_loop = true;
-                found = true;
-                let after = t.split(" in ").nth(1).unwrap();
-                collect_words(after, &mut stems, &mut in_loop);
-            }
-        } else {
-            collect_words(t, &mut stems, &mut in_loop);
-        }
-        if found && !in_loop {
-            break;
-        }
-    }
-    assert!(found, "scripts/seed-docs.sh has no `for <var> in <stems>; do` loop");
-    assert_eq!(stems, want, "{}", diff("scripts/seed-docs.sh", &want, &stems));
-}
-
-/// Words of a `for ... in` list, up to the `do` that ends it (`; do`, or a line that is just `do`).
-fn collect_words(s: &str, out: &mut BTreeSet<String>, in_loop: &mut bool) {
-    for w in s.split_whitespace() {
-        let w = w.trim_end_matches(';');
-        if w == "\\" {
-            continue;
-        }
-        if w == "do" {
-            *in_loop = false;
-            return;
-        }
-        out.insert(w.trim_end_matches('\\').trim_matches(|c| c == '"' || c == '\'').to_string());
+fn each_manifest_title_is_the_pages_first_heading_plus_the_suffix() {
+    let manifest: serde_json::Value = serde_json::from_str(&read_repo("docs/restact-seed.json")).unwrap();
+    for e in manifest["entries"].as_array().unwrap() {
+        let stem = e["object"].as_str().unwrap().strip_prefix("docs/").unwrap();
+        let md = read_repo(&format!("docs/{stem}.md"));
+        let h1 = md.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or(stem).trim();
+        let want = format!("{h1} — REST:ACT");
+        assert_eq!(e["members"]["title"].as_str(), Some(want.as_str()), "docs/{stem}: the manifest title drifted from the page's heading");
     }
 }
 
@@ -217,18 +185,15 @@ impl Drop for Host {
     }
 }
 
-fn boot(data: &Path, docs: &Path, render: &Path, extra: &[(&str, &str)]) -> Host {
+fn boot(data: &Path, seed_dirs: &str, extra: &[(&str, &str)]) -> Host {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
     cmd.env("RESTACT_BIND", "127.0.0.1:0")
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_ISOLATION")
         .env_remove("RESTACT_JWT_SECRET")
         .env_remove("RESTACT_OBJECT_BINDING")
-        .env("RESTACT_EXAMPLES", "1")
+        .env("RESTACT_SEED_DIRS", seed_dirs)
         .env("RESTACT_DATA_DIR", data)
-        .env("RESTACT_DOCS_DIR", docs)
-        .env("RESTACT_RENDER_WASM", render)
-        .env("RESTACT_SITE_DIR", repo("site"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -260,34 +225,39 @@ fn boot(data: &Path, docs: &Path, render: &Path, extra: &[(&str, &str)]) -> Host
 }
 
 #[test]
-fn a_host_serves_only_the_allowlisted_pages_of_its_docs_directory() {
-    let Some(render) = example("examples/render-html/target/wasm32-wasip1/release/render_html.wasm") else {
+fn a_host_serves_only_the_pages_its_docs_manifest_lists() {
+    if example("examples/render-html/target/wasm32-wasip1/release/render_html.wasm").is_none() {
         require_artifact::missing(require_artifact::Artifact::Demo, "render_html.wasm");
         return;
-    };
+    }
     for (name, backend) in BACKENDS {
         let tmp = private_tempdir::private_tempdir();
         let docs = tmp.path().join("docs");
         std::fs::create_dir(&docs).unwrap();
-        std::fs::write(docs.join("architecture.md"), "# Architecture\n\nallowlisted\n").unwrap();
+        std::fs::write(docs.join("architecture.md"), "# Architecture\n\nlisted\n").unwrap();
         for stray in ["deferred-issue-map", "getting-started", "internal-notes"] {
             std::fs::write(docs.join(format!("{stray}.md")), format!("# {stray}\n\nnot on the list\n")).unwrap();
         }
+        let manifest = serde_json::json!({"restact_seed": 1, "entries": [
+            {"object": "docs/architecture", "text": {"document": "architecture.md"}, "members": {"title": "Architecture"}, "optional": true}
+        ]});
+        std::fs::write(docs.join("restact-seed.json"), manifest.to_string()).unwrap();
         let data = tmp.path().join("data");
         std::fs::create_dir(&data).unwrap();
         std::fs::set_permissions(&data, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 
-        let h = boot(&data, &docs, &render, backend);
-        // Controls: the docs bootstrap ran, and the allowlisted page renders, so a 404 below is the
-        // allowlist and not a bootstrap that never happened.
-        assert!(h.output().contains("bootstrapped docs"), "[{name}] the docs bootstrap ran:\n{}", h.output());
-        assert_eq!(h.get("/v1/docs/architecture"), 200, "[{name}] the allowlisted page is served");
-        assert_eq!(h.get("/v1/docs/architecture:renderHTML"), 200, "[{name}] the allowlisted page renders");
+        // The examples bundle supplies docs:renderHTML; the docs bundle supplies the page.
+        let dirs = std::env::join_paths([repo("examples"), docs.clone()]).unwrap();
+        let h = boot(&data, dirs.to_str().unwrap(), backend);
+        // Controls: the seed ran, and the listed page renders, so a 404 below is the manifest and not a seed that never happened.
+        assert!(text(&h.stdout).lines().any(|l| l.starts_with("seed: ")), "[{name}] the seed ran:\n{}", h.output());
+        assert_eq!(h.get("/v1/docs/architecture"), 200, "[{name}] the listed page is served");
+        assert_eq!(h.get("/v1/docs/architecture:renderHTML"), 200, "[{name}] the listed page renders");
         for stray in ["deferred-issue-map", "getting-started", "internal-notes"] {
-            assert_eq!(h.get(&format!("/v1/docs/{stray}")), 404, "[{name}] docs/{stray} is not on the allowlist");
+            assert_eq!(h.get(&format!("/v1/docs/{stray}")), 404, "[{name}] docs/{stray} is not in the manifest");
             assert_eq!(h.get(&format!("/v1/docs/{stray}:renderHTML")), 404, "[{name}] docs/{stray} must not render");
         }
         let out = h.output();
-        assert!(!out.contains("internal-notes"), "[{name}] the boot line must not list a stray page:\n{out}");
+        assert!(!out.contains("internal-notes"), "[{name}] the boot output must not list a stray page:\n{out}");
     }
 }

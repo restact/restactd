@@ -45,8 +45,8 @@
 //! ADR-0028 L6; F-2 is about their `{e}`).
 //!
 //! Host-only values (operator env, fixed text, counts, server ids -- no
-//! caller byte reaches them): `bootstrap.rs` (routes and `docs/{stem}` from
-//! the operator's own `RESTACT_SITE_DIR`/`RESTACT_DOCS_DIR`), `lib.rs`'s boot
+//! caller byte reaches them): `seed.rs` (routes and object paths from
+//! the operator's own `RESTACT_SEED_DIRS` manifests), `lib.rs`'s boot
 //! lines, `store.rs:1289`/`:1298`/`:1348` (the data dir), `quota.rs`,
 //! `policy.rs`, `pg/mod.rs`, `pg/events.rs`, `invoke.rs` (counts),
 //! `registrations.rs:618`/`:683`/`:724` (server-minted ids),
@@ -189,9 +189,7 @@ fn strip_env(cmd: &mut Command) {
         "RESTACT_JS_RUNNER_SHA",
         "RESTACT_PY_RUNNER_WASM",
         "RESTACT_SITE_DIR",
-        "RESTACT_DEMO_WASM",
-        "RESTACT_RENDER_WASM",
-        "RESTACT_DOCS_DIR",
+        "RESTACT_SEED_DIRS",
         "RESTACT_DEMO_NATIVE",
     ] {
         cmd.env_remove(k);

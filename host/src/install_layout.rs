@@ -418,6 +418,7 @@ mod tests {
     }
 
     // ---- case 4: bootstrap_default --------------------------------------------------------
+    // Deleted with `bootstrap_default` (ADR-0193: no layout picks seed paths).
 
     const DEMO_DEFAULT: &str = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
 

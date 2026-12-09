@@ -607,17 +607,17 @@ async fn w8_a_schedules_call_charges_its_registrant() {
     charged_to(&exec, &sha, "principal:carol", "a schedule carol registered");
 }
 
-/// The bootstrap's examples are host-initiated work: the host key, which is not a subject.
+/// Seeded content is host-initiated work: the host key, which is not a subject.
 #[test]
-fn w8_the_bootstraps_examples_charge_the_host_key() {
+fn w8_seeded_examples_charge_the_host_key() {
     let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
     let Ok(bytes) = std::fs::read(&demo) else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
         return;
     };
     let (st, exec) = world(Arc::new(MemStore::new()), false);
-    crate::bootstrap::bootstrap_demo(&st, demo.to_str().unwrap()).expect("the demo verbs deploy");
-    charged_to(&exec, &sha256_hex(&bytes), "host", "the bootstrap's demo verbs");
+    crate::tests::test_support::seed_bundles(&st, &["examples"]);
+    charged_to(&exec, &sha256_hex(&bytes), "host", "the seeded demo verbs");
 }
 
 // ------------------------------------------------------------------------------------------ one compile shared by several keys

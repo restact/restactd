@@ -153,7 +153,7 @@ fn audit_cmd(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Command
         .env_remove("RESTACT_OBJECT_BINDING")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ADMIN_REOWN")
-        .env_remove("RESTACT_EXAMPLES")
+        .env_remove("RESTACT_SEED_DIRS")
         .env_remove("RESTACT_BIND")
         .env_remove("RESTACT_PG_ALLOW_PLAINTEXT")
         .stdin(Stdio::null())
@@ -285,7 +285,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
         .env_remove("RESTACT_OBJECT_BINDING")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ADMIN_REOWN")
-        .env_remove("RESTACT_EXAMPLES")
+        .env_remove("RESTACT_SEED_DIRS")
         .env("RESTACT_DATA_DIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1081,25 +1081,11 @@ fn host_authored_text_is_not_escaped_and_stored_route_values_are() {
 
 // ==== R9: exact-match bootstrap classification (Chris, 2026-10-27) ====================================
 
-/// The env a stock host's startup bootstrap reads, pointed at the checkout's built artifacts and the
-/// fixture docs tree. The audit is given the SAME values so it can recompute what bootstrap writes.
+/// The env a stock host's startup seeding reads: the repository bundles, with `docs` as the docs bundle. The audit is
+/// given the SAME value so it can recompute what the seed writes (ADR-0193 D9).
 fn bootstrap_env(docs: &Path) -> Vec<(String, String)> {
-    // Example content is off by default (restact#677, R1); a stock host with bootstrap opts in.
-    let mut v = vec![
-        ("RESTACT_EXAMPLES".to_string(), "1".to_string()),
-        ("RESTACT_DOCS_DIR".to_string(), docs.to_string_lossy().into_owned()),
-        ("RESTACT_SITE_DIR".to_string(), manifest().join("../site").to_string_lossy().into_owned()),
-    ];
-    for (k, rel) in [
-        ("RESTACT_DEMO_WASM", "examples/demo/target/wasm32-wasip1/release/demo.wasm"),
-        ("RESTACT_RENDER_WASM", "examples/render-html/target/wasm32-wasip1/release/render_html.wasm"),
-        ("RESTACT_RENDER_PDF_WASM", "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm"),
-    ] {
-        if let Some(p) = example(rel) {
-            v.push((k.to_string(), p.to_string_lossy().into_owned()));
-        }
-    }
-    v
+    let dirs = std::env::join_paths([manifest().join("../examples"), manifest().join("../site/examples"), docs.to_path_buf()]).unwrap();
+    vec![("RESTACT_SEED_DIRS".to_string(), dirs.to_string_lossy().into_owned())]
 }
 
 fn fixture_docs() -> PathBuf {
@@ -1117,7 +1103,7 @@ fn seed_stock(dir: &Path, extra: &[(&str, &str)]) {
     env.extend_from_slice(extra);
     let h = boot(dir, &env);
     assert!(h.healthy());
-    assert!(h.output().contains("bootstrapped docs"), "control: the docs bootstrap ran:\n{}", h.output());
+    assert!(h.output().lines().any(|l| l.starts_with("seed: ")), "control: the seed ran:\n{}", h.output());
     h.stop();
 }
 
@@ -1194,10 +1180,12 @@ fn an_unreadable_docs_dir_is_the_fail_safe_case() {
     seed_stock(d.path(), HS);
     // Control: with the real docs dir the same store audits clean.
     assert_eq!(audit_stock(d.path(), &fixture_docs(), HS).code, 0, "control");
+    // A docs bundle that lists nothing: the store's docs objects match no seed.
     let empty = private_tempdir::private_tempdir();
+    std::fs::write(empty.path().join("restact-seed.json"), r#"{"restact_seed":1,"entries":[]}"#).unwrap();
     let o = audit_stock(d.path(), empty.path(), HS);
     assert_eq!(o.code, 3, "nothing to match against, so the bootstrap objects are reported: {}", o.dump());
-    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap without the files:\n{}", o.dump());
+    assert!(!o.stdout.contains("host-bootstrap"), "no docs object is classed host-bootstrap without a seed for it:\n{}", o.dump());
 }
 
 // ==== round 2 ===========================================================================================
@@ -1303,7 +1291,7 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
     assert!(o.stdout.lines().any(|l| l.contains("hello:greet") && l.contains("class host-bootstrap")), "{}", o.dump());
 }
 
-// ==== restact#677 R1/R2: the examples switch and the `counters` claim =====================================
+// ==== restact#677 R1/R2: the seed variable and the `counters` claim =====================================
 
 /// A stock HS256 store (examples on) in which alice has written `counters/alice1` beneath the
 /// anonymous `counters` backing object that bootstrap created. With `tamper`, an open host restarted
@@ -1335,9 +1323,9 @@ fn seed_counters_claim_with(dir: &Path, deeper: &[&str], open: impl Fn(&Host)) {
     h.stop();
 }
 
-/// The audit with the stock bootstrap env but the switch removed (the host would seed nothing).
+/// The audit with the stock seed env but `RESTACT_SEED_DIRS` removed (the audit then recognises no seed, ADR-0193 D9).
 fn audit_switch_off(dir: &Path) -> Out {
-    let be: Vec<(String, String)> = bootstrap_env(&fixture_docs()).into_iter().filter(|(k, _)| k != "RESTACT_EXAMPLES").collect();
+    let be: Vec<(String, String)> = bootstrap_env(&fixture_docs()).into_iter().filter(|(k, _)| k != "RESTACT_SEED_DIRS").collect();
     let mut env = refs(&be);
     env.extend_from_slice(HS);
     audit(dir, &env)
@@ -1352,24 +1340,24 @@ fn counters_claim_lines(o: &Out) -> Vec<&str> {
 }
 
 #[test]
-fn with_examples_off_an_anonymous_counters_with_a_descendant_is_a_counted_claim() {
+fn with_no_seed_dirs_an_anonymous_counters_with_a_descendant_is_a_counted_claim() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim(d.path(), false);
-    // Control: with the switch on, the same store is clean (R2), so the exit below is the switch.
-    assert_eq!(audit_stock(d.path(), &fixture_docs(), HS).code, 0, "control: switch on, the claim is bootstrap's");
+    // Control: with the seed dirs set, the same store is clean (R2), so the exit below is the variable.
+    assert_eq!(audit_stock(d.path(), &fixture_docs(), HS).code, 0, "control: seed dirs set, the claim is bootstrap's");
     let o = audit_switch_off(d.path());
-    assert_eq!(o.code, 3, "bootstrap would not have written counters: {}", o.dump());
+    assert_eq!(o.code, 3, "the seed would not have written counters: {}", o.dump());
     assert_ne!(o.last(), DONE_CLEAN, "{}", o.dump());
     let claim = counters_claim_lines(&o);
     assert!(!claim.is_empty(), "a finding names counters\n{}", o.dump());
-    assert!(claim.iter().all(|l| !l.contains("host-bootstrap")), "no class host-bootstrap with the switch off\n{}", o.dump());
-    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap with the switch off\n{}", o.dump());
+    assert!(claim.iter().all(|l| !l.contains("host-bootstrap")), "no class host-bootstrap with the no seed dirs\n{}", o.dump());
+    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap with the no seed dirs\n{}", o.dump());
 }
 
 #[test]
-fn with_examples_on_an_exact_counters_claim_is_listed_host_bootstrap_not_counted() {
+fn with_seed_dirs_an_exact_counters_claim_is_listed_host_bootstrap_not_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
@@ -1391,7 +1379,7 @@ fn with_examples_on_an_exact_counters_claim_is_listed_host_bootstrap_not_counted
 }
 
 #[test]
-fn with_examples_on_a_tampered_counters_claim_is_counted() {
+fn with_seed_dirs_a_tampered_counters_claim_is_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
@@ -1405,7 +1393,7 @@ fn with_examples_on_a_tampered_counters_claim_is_counted() {
 }
 
 #[test]
-fn with_examples_on_a_deeper_descendant_under_counters_is_counted_and_named() {
+fn with_seed_dirs_a_deeper_descendant_under_counters_is_counted_and_named() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
@@ -1418,7 +1406,7 @@ fn with_examples_on_a_deeper_descendant_under_counters_is_counted_and_named() {
 }
 
 #[test]
-fn with_examples_on_a_policy_on_counters_makes_the_claim_counted() {
+fn with_seed_dirs_a_policy_on_counters_makes_the_claim_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
@@ -1431,7 +1419,7 @@ fn with_examples_on_a_policy_on_counters_makes_the_claim_counted() {
 }
 
 #[test]
-fn with_examples_on_a_redeployed_counters_verb_makes_the_claim_counted() {
+fn with_seed_dirs_a_redeployed_counters_verb_makes_the_claim_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();

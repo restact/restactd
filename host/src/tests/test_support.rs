@@ -20,14 +20,21 @@ const FORWARD: &[&str] = &[
     "RESTACT_TEST_REQUIRE_PG",
     "RESTACT_JS_RUNNER_WASM",
     "RESTACT_PY_RUNNER_WASM",
-    "RESTACT_DEMO_WASM",
-    "RESTACT_RENDER_WASM",
-    "RESTACT_RENDER_PDF_WASM",
     "RESTACT_REQUIRE_JS",
     "RESTACT_REQUIRE_PY",
     "RESTACT_REQUIRE_DEMO",
     "RESTACT_REQUIRE_SDK",
 ];
+
+/// Seed the repository bundles `rels` (paths under the repository root) the way boot does: plan every manifest, then
+/// apply (ADR-0193). A refused plan or a failed required entry panics; an optional entry that does not apply only warns,
+/// so a caller asserts the state it needs afterwards.
+pub(crate) fn seed_bundles(st: &crate::AppState, rels: &[&str]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let dirs: Vec<std::path::PathBuf> = rels.iter().map(|r| root.join(r)).collect();
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &dirs).expect("the seed plan is accepted");
+    crate::seed::apply(st, &plan).expect("the seed applies");
+}
 
 /// A port that refuses connections and stays reserved while the guard lives: one socket that is
 /// bound but never `listen()`ed, so on Linux the kernel answers a connect with RST and no bind (std or

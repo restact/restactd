@@ -4072,8 +4072,8 @@ fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant(
     );
 }
 
-/// Rule 8: `bootstrap.rs`'s two example-verb bootstrap-failure sites carry
-/// `InvokeError::Guest`'s own interpreter-produced text (the pin file's
+/// Rule 8: the seed apply's prepare-phase failure site (ADR-0193 D12) carries
+/// a guest's own interpreter- or validator-produced text (the pin file's
 /// header table traces and live-drives this for the JS example) and so
 /// must ride `restact.guest.boot`, excluded wholesale by the `restact.guest.`
 /// prefix -- re-confirmed here with the real `TARGET_BOOT` host sibling as

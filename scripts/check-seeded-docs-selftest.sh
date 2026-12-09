@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Self-test of check-seeded-docs.py: a clean fixture and the real tree pass; a listed page with no
-# docs/<stem>.md, an extra row in site/docs.html and a seed-docs.sh loop that differs each fail and
-# name the page.
+# docs/<stem>.md, an extra row in site/docs.html, a manifest page missing from site/docs.html and a
+# manifest title that drifted from the page's first heading each fail and name the page.
 #
-# Interface the gate must keep: `python3 scripts/check-seeded-docs.py [REPO_ROOT]` reads SEEDED_DOCS
-# from REPO_ROOT/host/src/bootstrap.rs, the DOCS rows of REPO_ROOT/site/docs.html and the `for ... in`
-# list of REPO_ROOT/scripts/seed-docs.sh. Exit 0 clean, 1 on a defect (named on stderr), 2 on a
-# layout error (a file or list that cannot be found, an empty list, or a usage error).
+# Interface the gate must keep: `python3 scripts/check-seeded-docs.py [REPO_ROOT]` reads the `docs/<stem>`
+# object entries of REPO_ROOT/docs/restact-seed.json (ADR-0193) and the DOCS rows of REPO_ROOT/site/docs.html.
+# Each listed page must exist as REPO_ROOT/docs/<stem>.md and carry the title "<first '# ' heading> — REST:ACT".
+# Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error (a file or list that cannot be found,
+# an empty list, or a usage error).
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 g="$here/check-seeded-docs.py"
@@ -24,10 +25,16 @@ expect_fail() {
 }
 
 fixture() {
-  rm -rf "${t:?}/host" "$t/docs" "$t/site" "$t/scripts"
-  mkdir -p "$t/host/src" "$t/docs" "$t/site" "$t/scripts"
-  printf '%s\n' 'pub(crate) const SEEDED_DOCS: &[&str] = &["README", "cli", "http-api"];' > "$t/host/src/bootstrap.rs"
-  for s in README cli http-api; do echo "# $s" > "$t/docs/$s.md"; done
+  rm -rf "${t:?}/docs" "$t/site"
+  mkdir -p "$t/docs" "$t/site"
+  for s in README cli http-api; do printf '# Page %s\n' "$s" > "$t/docs/$s.md"; done
+  cat > "$t/docs/restact-seed.json" <<'M'
+{"restact_seed": 1, "entries": [
+  {"object": "docs/README", "text": {"document": "README.md"}, "members": {"title": "Page README — REST:ACT"}, "optional": true},
+  {"object": "docs/cli", "text": {"document": "cli.md"}, "members": {"title": "Page cli — REST:ACT"}, "optional": true},
+  {"object": "docs/http-api", "text": {"document": "http-api.md"}, "members": {"title": "Page http-api — REST:ACT"}, "optional": true}
+]}
+M
   cat > "$t/site/docs.html" <<'H'
     const DOCS = [
       ["README", "Overview", "d"],
@@ -36,11 +43,6 @@ fixture() {
       ["http-api", "HTTP API", "d"],
     ];
 H
-  cat > "$t/scripts/seed-docs.sh" <<'S'
-for name in README cli http-api; do
-  :
-done
-S
 }
 
 fixture
@@ -52,20 +54,21 @@ expect_fail "a listed page with no file" cli
 fixture; sed -i 's|\["http-api", "HTTP API", "d"\],|["http-api", "HTTP API", "d"], ["extra-page", "X", "d"],|' "$t/site/docs.html"
 expect_fail "an extra row in site/docs.html" extra-page
 
-fixture; sed -i 's|^for name in .*; do|for name in README cli http-api stray; do|' "$t/scripts/seed-docs.sh"
-expect_fail "a seed-docs.sh loop that differs" stray
+fixture; sed -i '/"http-api", "HTTP API"/d' "$t/site/docs.html"
+expect_fail "a manifest page missing from site/docs.html" http-api
 
-fixture; sed -i 's|^for name in .*; do|for name in README cli; do|' "$t/scripts/seed-docs.sh"
-expect_fail "a seed-docs.sh loop missing a page" http-api
+fixture; printf '# Renamed heading\n' > "$t/docs/cli.md"
+expect_fail "a title that drifted from the page's heading" cli
 
-fixture; echo 'fn main() {}' > "$t/host/src/bootstrap.rs"
-rc=$(run); [ "$rc" = 2 ] || bad "no SEEDED_DOCS must exit 2, got $rc"
+fixture; echo '{"restact_seed": 1, "entries": [{"verb": "x:y", "module": "x.js"}]}' > "$t/docs/restact-seed.json"
+rc=$(run); [ "$rc" = 2 ] || bad "a manifest with no docs/<stem> entry must exit 2, got $rc"
+
+fixture; rm "$t/docs/restact-seed.json"
+rc=$(run); [ "$rc" = 2 ] || bad "no manifest must exit 2, got $rc"
 
 fixture
-printf '%s\n' 'pub(crate) const SEEDED_DOCS: &[&str] = &[];' > "$t/host/src/bootstrap.rs"
 printf '    const DOCS = [\n    ];\n' > "$t/site/docs.html"
-sed -i 's|^for name in .*; do|for name in ; do|' "$t/scripts/seed-docs.sh"
-rc=$(run); [ "$rc" = 2 ] || bad "an empty SEEDED_DOCS must exit 2, not pass vacuously; got $rc"
+rc=$(run); [ "$rc" = 2 ] || bad "an empty DOCS list must exit 2, not pass vacuously; got $rc"
 
 rc=$(python3 "$g" "$t" extra >/dev/null 2>&1; echo $?); [ "$rc" = 2 ] || bad "an extra argument must exit 2, got $rc"
 
