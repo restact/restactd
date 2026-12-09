@@ -248,9 +248,9 @@ impl HttpRun {
     ) -> Result<Self, InvokeError> {
         let pinned = deployment_pin(exec, route)?;
         // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
-        let may_execute = pinned
-            .as_ref()
-            .is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &crate::executors::ExecutorReaders(exec)));
+        let exec_readers = crate::executors::ExecutorReaders(exec);
+        let readers = crate::request::RequestScopedReaders(&exec_readers);
+        let may_execute = pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
             Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => entry.extracted(decl),
             _ => entry.extracted(&crate::http_verb::HttpDecl::default()),
@@ -1436,8 +1436,9 @@ impl ProcessExecutor {
                     log_commit_overrun(&kill_at);
                 }
                 return match e {
-                    ExchangeError::Deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
-                    _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
+                    // The forfeits read before the kill ride in the fuel slot; `charged_fuel` adds them to the limit.
+                    ExchangeError::Deadline => (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None),
+                    _ if cut_at_deadline => (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None),
                     // A reply frame over the limit is refused from its header, so the hook usage in it is never
                     // read: the registrants of hooks it ran are not charged for them. The root verb is charged
                     // its whole fuel limit (see `charged_fuel`).
@@ -1472,7 +1473,7 @@ impl ProcessExecutor {
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
             crate::request::mark_unknown_outcome();
-            return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
+            return (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
             Ok(r) => r,
@@ -1739,10 +1740,11 @@ impl ProcessExecutor {
 }
 
 /// What a worker run is charged: what it measured, or the root verb's whole fuel limit when the parent
-/// had to kill it or refused its reply, since neither reports usage.
+/// had to kill it or refused its reply, since neither reports usage. A kill adds the forfeits its trapped frames
+/// reported (`measured` then holds only that sum); a normal reply's measure already includes them.
 fn charged_fuel(result: &Result<Vec<u8>, InvokeError>, measured: u64, limit: Option<u64>) -> u64 {
     match (result, limit) {
-        (Err(InvokeError::Timeout), Some(l)) => l,
+        (Err(InvokeError::Timeout), Some(l)) => l.saturating_add(measured),
         (Err(InvokeError::Remote { over_limit: true, .. }), Some(l)) => l,
         _ => measured,
     }
@@ -2278,7 +2280,8 @@ impl ProcessExecutor {
             .map(|_| crate::telemetry::facade::policy_span());
         let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
         if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
-            let readers_resolver = crate::executors::ExecutorReaders(&self.inner);
+            let exec_readers = crate::executors::ExecutorReaders(&self.inner);
+            let readers_resolver = crate::request::RequestScopedReaders(&exec_readers);
             if policy.allows(Action::Execute, principal, &readers_resolver) {
                 crate::telemetry::facade::record_policy_allow(policy_span);
             } else {
@@ -2370,10 +2373,8 @@ impl ProcessExecutor {
             }
             other => other,
         };
-        // A worker the parent had to kill reports nothing, so the caller is charged the root
-        // verb's whole fuel limit: a run cut off outside wasm is never free.
-        // The span and the fuel metric keep reporting what the worker measured (nothing, here):
-        // the limit is a charge, not consumption.
+        // A kill reports no usage: charge the root limit plus the forfeits read before it (ADR-0180). The span and
+        // fuel metric record `consumed_fuel`, which on a kill is that forfeit sum, as in-process.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
         self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
@@ -5888,6 +5889,10 @@ mod tests {
         assert!(matches!(&over, Err(InvokeError::Remote { code, .. }) if code == "internal"));
         assert_eq!(charged_fuel(&over, 0, Some(777)), 777);
         assert_eq!(charged_fuel(&Err(InvokeError::Timeout), 0, Some(777)), 777);
+        assert_eq!(charged_fuel(&Err(InvokeError::Timeout), 5, Some(777)), 782, "a kill adds the forfeits it reported");
+        assert_eq!(charged_fuel(&Err(InvokeError::Timeout), u64::MAX, Some(777)), u64::MAX, "and the sum saturates");
+        assert_eq!(charged_fuel(&Err(InvokeError::Timeout), 5, None), 5, "no deployed verb, no limit: only what was reported");
+        assert_eq!(charged_fuel(&over, 5, Some(777)), 777, "an over-limit reply is charged the limit alone");
         assert_eq!(charged_fuel(&Err(host_err("worker wait: x".into())), 5, Some(777)), 5, "other failures keep what was measured");
         assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
     }
@@ -5944,6 +5949,103 @@ mod tests {
             pe.quota_exceeded("flooder").is_some(),
             "an over-limit worker reply must debit the verb's whole fuel limit, or flooding is free"
         );
+    }
+
+    /// A forfeit frame as a worker writes it: type 5, one big-endian u64 (the fuel a trapped frame left unmeasured).
+    /// Written raw so the stub prints the bytes the wire carries, whatever the encoder is called.
+    #[cfg(unix)]
+    fn forfeit_wire(fuel: u64) -> Vec<u8> {
+        let mut v = 9u32.to_be_bytes().to_vec();
+        v.push(5);
+        v.extend_from_slice(&fuel.to_be_bytes());
+        v
+    }
+
+    /// One call of a stub worker that prints `wire` and then runs `tail`, under a 500 ms worker timeout and a
+    /// 10M root limit. Returns the call's result and the fuel its principal's ledger was charged.
+    #[cfg(unix)]
+    fn stub_call_charge(wire: &[u8], tail: &str) -> (Result<Vec<u8>, InvokeError>, u64) {
+        use crate::http_verb::webhook::account::CostAccount;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = dir.path().join("wire.bin");
+        std::fs::write(&bytes, wire).unwrap();
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n{tail}\n", bytes.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        // A cap no call reaches turns the ledger on, so the tally is kept.
+        inner.set_quotas(Some(u64::MAX / 2), None);
+        let quotas = inner.ctx().quotas().clone();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
+        pe.set_exe(script);
+        pe.set_worker_timeout_ms(500);
+        let mut o = opts();
+        o.grant_compose = false;
+        o.grant_data = false;
+        o.grant_event = false;
+        o.grant_llm = false;
+        o.limits = Limits { fuel: KILL_LIMIT, ..Limits::default() };
+        pe.deploy("charge:kill", &const_globals_component(0), o).expect("deploy");
+        let r = pe.invoke("charge:kill", Some(VerbKind::Action), &tenant("killed"), Vec::new());
+        (r, quotas.account_usage(&CostAccount::principal("killed")).0)
+    }
+
+    #[cfg(unix)]
+    const KILL_LIMIT: u64 = 10_000_000;
+
+    /// A killed worker is charged the root limit plus the forfeits it sent before the kill.
+    #[test]
+    #[cfg(unix)]
+    fn a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported() {
+        let mut wire = forfeit_wire(1_000_000);
+        wire.extend(forfeit_wire(2_500_000));
+        let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
+        assert!(matches!(r, Err(InvokeError::Timeout)), "the worker is killed at its timeout: {r:?}");
+        assert_eq!(charged, KILL_LIMIT + 3_500_000, "limit plus the two forfeits the worker reported");
+    }
+
+    /// The control and the floor: a kill with no forfeit, or one that reports zero, is charged the limit exactly,
+    /// so a worker cannot lower its bill and a kill is not charged a flat extra.
+    #[test]
+    #[cfg(unix)]
+    fn a_killed_worker_that_reported_no_forfeit_is_charged_exactly_its_limit() {
+        for (what, wire) in [("no frame", Vec::new()), ("a zero forfeit", forfeit_wire(0))] {
+            let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
+            assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: killed at the timeout: {r:?}");
+            assert_eq!(charged, KILL_LIMIT, "{what}");
+        }
+    }
+
+    /// The worker's figures are untrusted: forfeits add with saturation, so no pair of them wraps the charge
+    /// back down to a small number.
+    #[test]
+    #[cfg(unix)]
+    fn forfeits_a_killed_worker_reported_saturate_instead_of_wrapping() {
+        let mut wire = forfeit_wire(u64::MAX);
+        wire.extend(forfeit_wire(u64::MAX - 3));
+        wire.extend(forfeit_wire(7));
+        let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
+        assert!(matches!(r, Err(InvokeError::Timeout)), "killed at the timeout: {r:?}");
+        assert_eq!(charged, u64::MAX, "the sum saturates at the top");
+    }
+
+    /// A worker that reports a forfeit and then answers is charged the figure its reply measured. That figure
+    /// already carries the frame's forfeit (run_tree folds it in), so adding the frame again would charge it twice.
+    #[test]
+    #[cfg(unix)]
+    fn a_forfeit_before_a_normal_reply_is_not_charged_twice() {
+        let reply = |fuel: u64| crate::frames::reply_frame(format!(r#"{{"ok":true,"output_b64":"","consumed_fuel":{fuel}}}"#).as_bytes());
+        let mut with = forfeit_wire(4_000_000);
+        with.extend(reply(9_000_000));
+        let (r, charged) = stub_call_charge(&with, "");
+        assert!(r.is_ok(), "the reply is the answer: {r:?}");
+        assert_eq!(charged, 9_000_000, "the reply's measure, not the measure plus the forfeit");
+        let (r, control) = stub_call_charge(&reply(9_000_000), "");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(control, 9_000_000, "control: the same reply with no forfeit frame");
     }
 
     #[test]

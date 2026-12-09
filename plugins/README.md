@@ -27,7 +27,7 @@ is an explicit `./plugins/<name>` path, the form shipping Claude Code
 releases install — bare names via `metadata.pluginRoot` are refused):
 
 ```
-/plugin marketplace add stackumi/restactd      # or a local path to a checkout
+/plugin marketplace add restact/restactd      # or a local path to a checkout
 /plugin install restact-client@restact
 /plugin install restact-builder@restact
 ```
@@ -41,7 +41,7 @@ automatically):
 # or for every project (installs to ~/.agents/skills):
 ./plugins/install-skills.sh --global
 # no permanent checkout? one-liner:
-git clone --depth 1 https://github.com/stackumi/restactd /tmp/restact \
+git clone --depth 1 https://github.com/restact/restactd /tmp/restact \
   && /tmp/restact/plugins/install-skills.sh --plugin restact-client --project .
 ```
 
@@ -89,14 +89,14 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    github.com downloads, or in a copy whose `REPO` points at a private
    repository; with none of those working, it goes to step 3.
    `RESTACT_MCP_RELEASE_BASE_URL` (default
-   `https://github.com/stackumi/restactd/releases/download`) overrides the base
+   `https://github.com/restact/restactd/releases/download`) overrides the base
    the first attempt fetches `<base>/<tag>/<asset>` from; curl accepts
    `file://`, which `scripts/plugins-e2e.sh` uses for a local fixture. The
    pinned sha256 gates whatever any path fetched, so the override cannot
    run an unverified binary.
 3. A no-release-yet tag, an unsupported platform, or a failed download
    falls back to
-   `cargo install --locked --git https://github.com/stackumi/restactd restact`, so the build
+   `cargo install --locked --git https://github.com/restact/restactd restact`, so the build
    uses the committed `Cargo.lock` rather than resolving dependencies afresh. It builds the
    commit the release tag points at (`RESTACT_MCP_RELEASE_REV`), else the
    tag, else `HEAD` before the first release, into
@@ -121,7 +121,7 @@ connect:
 
 ```sh
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
-cargo install --locked --git https://github.com/stackumi/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/head restact
+cargo install --locked --git https://github.com/restact/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/head restact
 ```
 
 Before the first release this builds HEAD into the `head` cache dir; the release
@@ -206,7 +206,7 @@ To use one, download the Linux x86_64 conformance runner and check it against `c
 `GH_TOKEN` must be a fine-grained token with `Contents: read` on the repository:
 
 ```sh
-gh release download nightly-20261112 -R stackumi/restactd \
+gh release download nightly-20261112 -R restact/restactd \
   -p 'restact-conformance-v*-x86_64-unknown-linux-gnu.tar.gz' -p checksums.txt
 sha256sum -c --ignore-missing checksums.txt
 ```

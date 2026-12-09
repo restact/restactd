@@ -1,9 +1,9 @@
 # CLAUDE.md
 
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
-[`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) for the conceptual model.
+[`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) for the conceptual model.
 The specification (the core draft, four extension drafts (Objects, Events, Delegation, Connectors), the
-Presentation draft, concepts, registries) is the separate repo stackumi/restact. Its checkout sits beside the
+Presentation draft, concepts, registries) is the separate repo restact/restact. Its checkout sits beside the
 main checkout, so from any worktree it is
 `$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact`; the
 agent files write it as `restact/<file>`.
@@ -93,7 +93,7 @@ one.
 
 A top-level **`Makefile`** wraps everything below — `make help` prints the grouped target list.
 Handy aggregates: `make build-all` (host + example verbs + both runners), `make ci` (the full CI
-gate set), `make suites` (the CI `suites` job), `make docker-build` / `make docker-run`. The raw
+gate set), `make suites` (the CI `suites-host` and `suites-lanes` jobs), `make docker-build` / `make docker-run`. The raw
 commands still work:
 
 ```sh
@@ -141,8 +141,8 @@ make mcp-black-box              # the `restact mcp` bridge's twenty milestone bl
 runners into a slim non-root image that binds `0.0.0.0:8080` and persists to a `/data` volume
 (`make docker-build && make docker-run`). The scripting tiers are on by default
 (`make docker-build-core` omits them). `.github/workflows/docker.yml` is a `workflow_dispatch`-only build and
-structure/boot check on ARC; it never pushes. `.github/workflows/release.yml` builds and publishes the
-release images to `ghcr.io/stackumi/restactd` on `v*` tags.
+structure/boot check on a GitHub-hosted runner; it never pushes. `.github/workflows/release.yml` builds and publishes the
+release images to `ghcr.io/restact/restactd` on `v*` tags.
 
 Every host `RESTACT_*` environment variable (defaults, units, refusal behavior, ADR links) is
 tabulated in [`docs/configuration.md`](docs/configuration.md); read it by heading. The bridge's
@@ -230,7 +230,7 @@ features and runs against any compliant server.
   (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
   SDK and its vendored copy, `host/wit` (the packaged copy, kept identical to `wit/` by
   `make check-host-wit`), both runners, the examples, conformance, docs and cheat-sheets, plus a
-  stackumi/restact PR; main never holds a half-migrated state. Additions stay additive (a new function,
+  restact/restact PR; main never holds a half-migrated state. Additions stay additive (a new function,
   interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
   breaking change needs a new package version and `wit/world.wit` is not edited at all. The host
   binds the superset world.
@@ -242,7 +242,7 @@ features and runs against any compliant server.
   stage/round/finding labels, one line per manifest dependency; a security rationale is shortened, never dropped.
   Full rules: `docs/project/contributing.md#comments`.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, stdout carries only frames (the worker's
-  artifact queries and its final reply, `frames.rs`); all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
+  artifact queries, commit requests, forfeit reports and its final reply, `frames.rs`); all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
 - **Optional features are discovery-gated** and advertised in `service.features`; a verb may require a
   feature and the host returns `501` if unsupported. Keep new features optional + advertised.
 - Tests are the source of truth: extend `scripts/spike-smoke.sh` (fast, local) and the conformance
@@ -300,9 +300,7 @@ features and runs against any compliant server.
   read big docs (this file, the draft, `docs/configuration.md`) by heading. Each agent file
   carries the full block.
 - **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs only the
-  light CI jobs (heavy jobs run one per node on discovery and pathfinder, so at most two at once
-  across `arc-restact` and `arc-stackumi`, first come, first served; since 2026-10-26,
-  stackumi/infra `arc/README.md`). Iterate on the local tiers, then `gh pr ready` starts the
+  light CI jobs (CI runs on GitHub-hosted runners). Iterate on the local tiers, then `gh pr ready` starts the
   authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
   pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
 - **Outside contributors' PRs are never built on a maintainer workstation** (Chris, 2026-11-04,
@@ -319,7 +317,7 @@ features and runs against any compliant server.
   assistant) on behalf of <name>", where `<name>` is the maintainer driving the session
   (`git config user.name`).
 - **Standard changes escalate.** A change to the draft or a registry (a PR to
-  stackumi/restact), to `wit/`, or to the x-restact schema needs a maintainer's approval, and so
+  restact/restact), to `wit/`, or to the x-restact schema needs a maintainer's approval, and so
   does contradicting an accepted ADR. An agent that needs one stops and escalates to the orchestrator; it never works around the standard. Send a major
   proposal through the `expert-board` skill when a maintainer asks for a board review.
 - **Docs move with the code.** A change that alters behaviour, a configuration surface, or an architectural seam

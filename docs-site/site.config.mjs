@@ -10,8 +10,8 @@ export const SITE_TITLE = 'restactd';
 export const SITE_DESCRIPTION =
   'Documentation for restactd, the reference host for REST:ACT: run sandboxed WebAssembly verbs over plain HTTP, with budgets, capabilities and run-as-caller identity.';
 
-export const REPO_URL = 'https://github.com/stackumi/restactd';
-export const SPEC_URL = 'https://github.com/stackumi/restact';
+export const REPO_URL = 'https://github.com/restact/restactd';
+export const SPEC_URL = 'https://github.com/restact/restact';
 /* The project site; the header's REST:ACT wordmark and its "restact.org" link go to it. */
 export const SITE_HOME_URL = 'https://restact.org';
 

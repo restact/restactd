@@ -1,8 +1,8 @@
 # REST:ACT documentation
 
 These pages document restactd, the reference implementation of REST:ACT. The conceptual model is in
-[`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) and the normative wire format is in the
-[core protocol draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md),
+[`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) and the normative wire format is in the
+[core protocol draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md),
 its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft. They are
 written as Internet-Drafts and not yet submitted to the IETF.
 
@@ -60,7 +60,7 @@ and C4 views ([context](architecture/c4-context.md), [containers](architecture/c
 ## Project
 
 [Status](project/status.md), [stability and versioning](project/stability.md), [limits](project/limits.md), the [glossary](reference/glossary.md), the [FAQ](project/faq.md), [contributing](project/contributing.md) and [releasing](project/releasing.md).
-Deferred work is tracked in [GitHub issues](https://github.com/stackumi/restactd/issues).
+Deferred work is tracked in [GitHub issues](https://github.com/restact/restactd/issues).
 
 ## Visual identity
 

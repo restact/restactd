@@ -6,8 +6,12 @@
 
 const $ = (id) => document.getElementById(id);
 
+// Escapes quotes too, so a value placed in an attribute cannot break out of it.
 function esc(s) {
-  return String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  return String(s).replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]),
+  );
 }
 
 // Optional features the conformance suite gates on, paired with a human label.

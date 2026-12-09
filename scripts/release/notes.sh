@@ -3,7 +3,7 @@
 # The GitHub Release body writer (restact#485 T10; design release.md 7.4).
 #
 #   notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE --wasm-runner-sums FILE [--image-slim sha256:HEX --image-full sha256:HEX]
-#            [--repo OWNER/REPO]                                   (default stackumi/restactd)
+#            [--repo OWNER/REPO]                                   (default restact/restactd)
 #            [--no-images]           nothing was pushed: omit the image section and the image verify lines
 #            [--dispatch]            a workflow_dispatch rehearsal: `## [X.Y.Z]` when non-empty, else `## [Unreleased]`
 #
@@ -25,7 +25,7 @@ usage() {
   exit 2
 }
 
-TAG="" SUMS="" WSUMS="" SLIM="" FULL="" REPO="stackumi/restactd" HAVE_SLIM=0 HAVE_FULL=0 DISPATCH=0 NO_IMAGES=0
+TAG="" SUMS="" WSUMS="" SLIM="" FULL="" REPO="restact/restactd" HAVE_SLIM=0 HAVE_FULL=0 DISPATCH=0 NO_IMAGES=0
 while [ $# -gt 0 ]; do
   if [ "$1" = --dispatch ]; then DISPATCH=1; shift; continue; fi
   if [ "$1" = --no-images ]; then NO_IMAGES=1; shift; continue; fi
@@ -143,7 +143,7 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
     printf 'Only the `restactd-full` archives carry PostgreSQL support.\n\n'
   fi
   printf '## Compatibility baseline\n\n'
-  printf -- '- Protocol revision: stackumi/restact@%s\n' "$PROTO_REV"
+  printf -- '- Protocol revision: restact/restact@%s\n' "$PROTO_REV"
   printf -- '- WIT package: %s\n' "$WIT_PKG"
   printf -- '- WIT digest: sha256:%s\n' "$WIT_DIGEST"
   printf -- '- Conformance: restact-conformance %s\n' "$VERSION"
@@ -151,16 +151,16 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
   printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners\n' "$REPO"
   if [ "$HAVE_SLIM" = 1 ]; then
-    printf 'gh attestation verify oci://ghcr.io/stackumi/restactd:%s --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
-    printf 'gh attestation verify oci://ghcr.io/stackumi/restactd:%s-full --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
+    printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
+    printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s-full --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
   fi
   printf '```\n\n'
   printf '## Runner hashes\n\n```\n%s  js_runner.wasm\n%s  py_runner.wasm\n%s  wasm_compiler.wasm\n%s  wasm_runner.wasm\n```\n\n' "$JS" "$PY" "$WC" "$WR"
   printf 'The WebAssembly runner pair is pinned by the sha256 of its `SHA256SUMS`:\n\n```\n%s\n```\n\n' "$WPIN"
   if [ "$HAVE_SLIM" = 1 ]; then
     printf '## Images\n\n'
-    printf -- '- `ghcr.io/stackumi/restactd:%s` (%s)\n' "$VERSION" "$SLIM"
-    printf -- '- `ghcr.io/stackumi/restactd:%s-full` (%s)\n\n' "$VERSION" "$FULL"
+    printf -- '- `ghcr.io/restact/restactd:%s` (%s)\n' "$VERSION" "$SLIM"
+    printf -- '- `ghcr.io/restact/restactd:%s-full` (%s)\n\n' "$VERSION" "$FULL"
     if [ "$PRE" = 0 ]; then
       MM="${VERSION%.*}"
       printf 'A final release is also published as `:%s`, `:latest`, `:%s-full` and `:full`.\n\n' "$MM" "$MM"
