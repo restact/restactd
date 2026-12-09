@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
-. "$(dirname "${BASH_SOURCE[0]}")/lib/mono.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # The deploy path compiles an uploaded component in a child process under a memory ceiling and a CPU limit,
 # through a scheduler: slots are leases that outlive the request, each principal queues on its own, a refusal

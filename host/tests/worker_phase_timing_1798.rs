@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/drained.rs"]
+mod drained;
 
 const VAR: &str = "RESTACT_WORKER_PHASE_TIMING";
 
@@ -24,6 +26,7 @@ struct Host {
     port: u16,
     dir: tempfile::TempDir,
     stdout: Arc<Mutex<Vec<u8>>>,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Host {
@@ -38,7 +41,11 @@ impl Host {
         std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
     }
 
-    fn stdout(&self) -> String {
+    /// Stops the host, then reads stdout to EOF, so a line wrongly written there cannot still be in the pipe.
+    fn stopped_stdout(&mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        drained::finish(&mut self.stdout_reader, &self.stdout, "stdout");
         String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned()
     }
 }
@@ -89,9 +96,9 @@ fn start_with(timing: Option<&str>, extra: &[(&str, &str)]) -> Host {
     }
     let mut child = cmd.spawn().expect("spawn restactd");
     // The port is the one the OS bound, read off the boot line; the drain also keeps stdout for the tests that assert on it.
-    let (stdout, _reader) = bound_port::spawn_reader(child.stdout.take().unwrap());
+    let (stdout, reader) = bound_port::spawn_reader(child.stdout.take().unwrap());
     let port = bound_port::wait_for_bound_port_logged(&mut child, &stdout, &dir.path().join("host.err"), Duration::from_secs(60));
-    let mut host = Host { child, port, dir, stdout };
+    let mut host = Host { child, port, dir, stdout, stdout_reader: Some(reader) };
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(st) = host.child.try_wait().unwrap() {
@@ -105,13 +112,11 @@ fn start_with(timing: Option<&str>, extra: &[(&str, &str)]) -> Host {
     }
 }
 
-/// One isolated call, then the host's stderr and stdout.
-fn call(host: &Host) -> (Vec<u8>, String, String) {
+/// One isolated call, then the host's stderr. Both sides' lines are written before the answer, and stderr is a file.
+fn call(host: &Host) -> (Vec<u8>, String) {
     let (status, body) = get(host.port, "/v1/sys:objects").expect("the call answers");
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    // The worker's last lines are written before the parent returns; the parent's `settle` line goes at its return.
-    std::thread::sleep(Duration::from_millis(300));
-    (body, host.log("host.err"), host.stdout())
+    (body, host.log("host.err"))
 }
 
 struct Line {
@@ -169,8 +174,9 @@ fn assert_each_phase_once_per_worker(lines: &[Line], extra_worker: &[&str], err:
 
 #[test]
 fn off_an_isolated_call_writes_no_phase_line() {
-    let host = start(None);
-    let (body, err, out) = call(&host);
+    let mut host = start(None);
+    let (body, err) = call(&host);
+    let out = host.stopped_stdout();
     assert!(!body.is_empty());
     assert!(!err.contains("restact-phase"), "stderr carries a phase line with the switch off:\n{err}");
     assert!(!out.contains("restact-phase"), "stdout carries a phase line with the switch off:\n{out}");
@@ -179,16 +185,17 @@ fn off_an_isolated_call_writes_no_phase_line() {
 #[test]
 fn a_value_other_than_one_or_true_is_off() {
     let host = start(Some("0"));
-    let (_, err, _) = call(&host);
+    let (_, err) = call(&host);
     assert!(!err.contains("restact-phase"), "{err}");
 }
 
 #[test]
 fn on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answer_is_unchanged() {
     let off = start(None);
-    let (off_body, _, _) = call(&off);
-    let on = start(Some("1"));
-    let (on_body, err, out) = call(&on);
+    let (off_body, _) = call(&off);
+    let mut on = start(Some("1"));
+    let (on_body, err) = call(&on);
+    let out = on.stopped_stdout();
     assert_eq!(on_body, off_body, "the switch changes the answer");
     assert!(!out.contains("restact-phase"), "a phase line reached stdout:\n{out}");
 
@@ -213,8 +220,9 @@ fn on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answe
 /// In the JSON log format each phase is one whole JSON object on `restact.phase` at `INFO`, carrying the same line.
 #[test]
 fn in_the_json_log_format_each_phase_is_one_object_whose_message_is_the_line() {
-    let host = start_with(Some("1"), &[("RESTACT_LOG_FORMAT", "json")]);
-    let (_, err, out) = call(&host);
+    let mut host = start_with(Some("1"), &[("RESTACT_LOG_FORMAT", "json")]);
+    let (_, err) = call(&host);
+    let out = host.stopped_stdout();
     assert!(!out.contains("restact-phase"), "a phase line reached stdout:\n{out}");
     let mut messages = Vec::new();
     for l in err.lines().filter(|l| l.contains("restact-phase")) {
@@ -234,10 +242,10 @@ fn in_the_json_log_format_each_phase_is_one_object_whose_message_is_the_line() {
 #[test]
 fn a_narrower_log_filter_hides_the_lines_unless_it_names_restact_phase() {
     let quiet = start_with(Some("1"), &[("RESTACT_LOG", "warn")]);
-    let (_, err, _) = call(&quiet);
+    let (_, err) = call(&quiet);
     assert!(!err.contains("restact-phase"), "RESTACT_LOG=warn still printed phase lines:\n{err}");
     let named = start_with(Some("1"), &[("RESTACT_LOG", "warn,restact.phase=info")]);
-    let (_, err, _) = call(&named);
+    let (_, err) = call(&named);
     let (lines, bad) = parse(&err);
     assert!(bad.is_empty(), "{bad:?}");
     assert_eq!(assert_each_phase_once_per_worker(&lines, &[], &err), 1);
@@ -261,7 +269,6 @@ fn concurrent_isolated_calls_write_whole_lines_and_every_worker_has_every_phase_
     for t in threads {
         t.join().unwrap();
     }
-    std::thread::sleep(Duration::from_millis(500));
     let err = host.log("host.err");
     let (lines, bad) = parse(&err);
     assert!(bad.is_empty(), "{} interleaved or malformed phase lines, first: {:?}", bad.len(), bad.first());
@@ -287,7 +294,6 @@ fn a_component_verb_reports_the_artifact_phases_on_both_sides() {
         answer = body;
     }
     assert!(!answer.is_empty());
-    std::thread::sleep(Duration::from_millis(500));
     let err = host.log("host.err");
     let (lines, bad) = parse(&err);
     assert!(bad.is_empty(), "{bad:?}");

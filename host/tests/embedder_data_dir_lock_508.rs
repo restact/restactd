@@ -3,13 +3,13 @@
 //! `custom_route_embedding.rs`: the test runs itself as the embedding host.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use restactd::HostBuilder;
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
@@ -27,26 +27,13 @@ fn host_child() {
     }
 }
 
-type Log = Arc<Mutex<Vec<u8>>>;
-fn drain(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = s.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            l2.lock().unwrap().extend_from_slice(&buf[..n]);
-        }
-    });
-    log
-}
-
+use drained::Log;
 struct Embedded {
     child: Child,
     out: Log,
     err: Log,
+    out_reader: Option<std::thread::JoinHandle<()>>,
+    err_reader: Option<std::thread::JoinHandle<()>>,
 }
 impl Drop for Embedded {
     fn drop(&mut self) {
@@ -74,9 +61,9 @@ fn spawn_child(dir: &std::path::Path) -> Embedded {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn embedded host");
-    let out = drain(child.stdout.take().unwrap());
-    let err = drain(child.stderr.take().unwrap());
-    Embedded { child, out, err }
+    let (out, out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (err, err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
+    Embedded { child, out, err, out_reader, err_reader }
 }
 
 #[test]
@@ -112,7 +99,8 @@ fn embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused() {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    std::thread::sleep(Duration::from_millis(100));
+    drained::finish(&mut b.out_reader, &b.out, "stdout");
+    drained::finish(&mut b.err_reader, &b.err, "stderr");
     let err = txt(&b.err);
     assert_eq!(
         status.code(),

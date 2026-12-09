@@ -174,6 +174,9 @@ probe_build() {
     || bad "obj-probe does not build (see $RUN_DIR/restact-probe-build.log)"
 }
 
+# The ceiling cells' verb: {"k":..,"n":..} sets an array of n small objects, with "path" on that object (it needs more fuel than the default).
+TBIG='function invoke(i){ var o=JSON.parse(i), v=new Array(o.n).fill({a:0}); if (o.path) { obj.setAt(o.path, o.k, v); } else { obj.set(o.k, v); } return "ok"; }'
+
 # One JS verb drives every JS cell: input is {"op":..,"k":..,"v":..,"path":..,"exp":..}.
 TJ='function invoke(i){ var o=JSON.parse(i);
   if (o.op==="get"){ var v=obj.get(o.k); return JSON.stringify({t:(v===null||v===undefined)?"none":typeof v, arr:Array.isArray(v), v:(v===undefined?null:v)}); }
@@ -295,6 +298,40 @@ typed_matrix() {
   exp1 "[$p] control: the text backslash-u0000 (no NUL) is accepted" 'ok' 'setj kd "a\\u0000b"'
   body "[$p] control: and it reads back as backslash-u0000 text" '"kd":"a\\u0000b"' "${AH[@]}" "$B/v1/tp/1"
   jbody "[$p] control: js obj.set of the text backslash-u0000 is accepted" 'ok' '{"op":"set","k":"zc","v":"a\\u0000b"}'
+  # A JSON document holds at most 65536 non-empty objects (and about a million values in all), and a stored object's own
+  # property map is one of them: a verb's `set`/`set-at`/`set-at-if` of 65537 answers 422 invalid-input and stores nothing, in the
+  # Rust probe and the JavaScript tier, and the properties of one object count together. Controls: 65535 objects is stored.
+  say "[$p] (5b) a value past the document ceiling is refused at the verb tier"
+  objs() { awk -v n="$1" 'BEGIN{printf "["; for(i=0;i<n;i++) printf "%s{\"a\":0}", (i?",":""); printf "]"}'; }
+  local CEIL=65536 IN="$RUN_DIR/ceiling.in" c out o
+  code "[$p] deploy ty/{id}:big with extra fuel" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$TBIG" "$B/v1/modules?verb=ty/{id}:big&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  for o in tp/31 tp/32 tp/33 ty/31 ty/32 ty/33 ty/34; do
+    code "[$p] alice seeds $o" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/v1/$o"
+  done
+  vref() { local d="$1" url="$2" out; shift 2; out="$(curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST "$@" "$url")"
+    case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$d";; *) bad "$d — 422 without invalid-input: '${out:0:300}'";; esac;; *) bad "$d — wanted 422, got '${out:0:300}'";; esac; }
+  { printf 'setj kbig '; objs $((CEIL+1)); } >"$IN"
+  vref "[$p] probe set of a json value with 65537 objects is refused 422 invalid-input" "$B/v1/tp/31:probe" --data-binary @"$IN"
+  { printf 'setatj tp/32 kbig '; objs $((CEIL+1)); } >"$IN"
+  vref "[$p] probe set-at of a json value with 65537 objects on a foreign object is refused" "$B/v1/tp/31:probe" --data-binary @"$IN"
+  case "$p" in */atomic-invocation) ;; *)  # set-at-if is refused 501 under atomic-invocation (ADR-0061)
+    { printf 'cas tp/32 kbig '; objs $((CEIL+1)); printf ' -'; } >"$IN"
+    vref "[$p] probe set-at-if of a json value with 65537 objects is refused 422 invalid-input" "$B/v1/tp/31:probe" --data-binary @"$IN";;
+  esac
+  vref "[$p] js obj.set of 65537 objects is refused 422 invalid-input" "$B/v1/ty/31:big" --data '{"k":"kbig","n":65537}'
+  vref "[$p] js obj.setAt of 65537 objects on a foreign object is refused" "$B/v1/ty/31:big" --data '{"path":"ty/32","k":"kbig","n":65537}'
+  for o in tp/31 tp/32 ty/31 ty/32; do nbody "[$p] nothing named kbig was stored on $o" '"kbig"' "${AH[@]}" "$B/v1/$o"; done
+  # Two properties, each under the ceiling and over it together: the second is refused and not stored.
+  code "[$p] js obj.set of 40000 objects fits" 200 "${AH[@]}" -X POST --data '{"k":"ta","n":40000}' "$B/v1/ty/33:big"
+  c="$(curl -gs -o /dev/null -w '%{http_code}' "${AH[@]}" -X POST --data '{"k":"tb","n":40000}' "$B/v1/ty/33:big")"
+  case "$c" in 413|422) ok "[$p] a second 40000 objects on the same object is refused (HTTP $c)";; *) bad "[$p] the second 40000 objects wanted 413 or 422, got $c";; esac
+  nbody "[$p] the refused second property was not stored" '"tb"' "${AH[@]}" "$B/v1/ty/33"
+  # Controls: the ceiling itself is stored, so the refusals above are the limit and not a verb that cannot build the value.
+  { printf 'setj kok '; objs $((CEIL-1)); } >"$IN"
+  out="$(curl -gs "${AH[@]}" -X POST --data-binary @"$IN" "$B/v1/tp/33:probe")"
+  [ "$out" = ok ] && ok "[$p] control: the probe stores 65535 objects" || bad "[$p] control: the probe wanted ok, got '${out:0:300}'"
+  out="$(curl -gs "${AH[@]}" -X POST --data '{"k":"kok","n":65535}' "$B/v1/ty/34:big")"
+  [ "$out" = ok ] && ok "[$p] control: js obj.set of 65535 objects is stored" || bad "[$p] control: js wanted ok, got '${out:0:300}'"
 }
 
 # ---- (9) set-at-if for a principal who may write a property and may not read it ---------------------

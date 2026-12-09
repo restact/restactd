@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
-. "$(dirname "${BASH_SOURCE[0]}")/lib/mono.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Schedules + topic subscriptions as registered resources (ADR-0045 — the
 # ADR-0014 remainder): a schedule binds an interval to a target action, a

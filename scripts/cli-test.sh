@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
-. "$(dirname "${BASH_SOURCE[0]}")/lib/mono.sh"
 # The `restact` client CLI skeleton (restact#486, ADR-0128 and docs/cli.md).
 #
 # Black-box. Starts its own restactd per executor backend (in-process, then RESTACT_ISOLATION=process)
@@ -1174,8 +1173,8 @@ try:
     os.write(fd, inp.encode())
 except OSError:
     pass
-out, end = b"", time.time() + 30
-while time.time() < end:
+out, end = b"", time.monotonic() + 30
+while time.monotonic() < end:
     r, _, _ = select.select([fd], [], [], 1)
     if r:
         try:
@@ -1211,8 +1210,8 @@ if sin == "pipe":
         pass
 else:
     os.write(master, inp.encode())
-out, end = b"", time.time() + 30
-while time.time() < end:
+out, end = b"", time.monotonic() + 30
+while time.monotonic() < end:
     r, _, _ = select.select([master], [], [], 1)
     if r:
         try:
@@ -1805,8 +1804,8 @@ base, marker, count, tmo, env, cli = sys.argv[1:7]
 count = int(count); tmo = float(tmo); env = json.loads(env)
 fo = open(base + ".out", "wb"); fe = open(base + ".err", "wb")
 p = subprocess.Popen([cli] + sys.argv[7:], env=env, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe)
-end = time.time() + tmo; hit = False
-while time.time() < end and p.poll() is None:
+end = time.monotonic() + tmo; hit = False
+while time.monotonic() < end and p.poll() is None:
     try:
         n = open(base + ".out", "rb").read().count(marker.encode())
     except OSError:
@@ -2216,10 +2215,11 @@ n="$(rcount GET /v1/docs/room)"
 
 say "T8 round 2: a stream of bare id lines is not a healthy connection"
 fmode sse-idstorm; : > "$RLOG"
-start=$SECONDS
+start=$(mono_s)
 CLI_TMO=25 cli events tail docs/room
 rc_is "R2: retry 0 plus an id-only frame, closed again and again, ends in exit 5" 5
-[ $((SECONDS - start)) -le 20 ] && ok "R2: ...within seconds ($((SECONDS - start)) s)" || bad "R2: took $((SECONDS - start)) s"
+took=$(( $(mono_s) - start ))
+[ "$took" -le 20 ] && ok "R2: ...within seconds ($took s)" || bad "R2: took $took s"
 n="$(rcount GET /v1/docs/room)"
 [ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "R2: a bounded number of connects ($n)" || bad "R2: $n connects (wanted 2 to 12)"
 fmode ok

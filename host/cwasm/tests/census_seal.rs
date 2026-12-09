@@ -17,7 +17,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hmac::{Hmac, KeyInit, Mac};
-use restact_cwasm::{open, reseal, seal, CacheKey, Error, Fingerprint};
+use restact_cwasm::{census_len, open, reseal, seal, CacheKey, Error, Fingerprint};
 use sha2::Sha256;
 use wasmtime::component::Component;
 use wasmtime::{Config, Engine};
@@ -298,7 +298,8 @@ fn c5_a_closure_that_refuses_yields_the_refusal_and_no_entry() {
 }
 
 /// No function of the crate tags a byte slice: the public functions are the ones ADR-0119 D7 allows, and the
-/// two that tag take a `Component` (`seal`) or an entry whose tag already verified (`reseal`).
+/// two that tag take a `Component` (`seal`) or an entry whose tag already verified (`reseal`). `census_len` only
+/// reads the length an entry declares for a diagnostic line; it tags and deserializes nothing.
 #[test]
 fn c5_the_crates_public_functions_are_the_known_set() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).expect("lib.rs");
@@ -308,7 +309,25 @@ fn c5_the_crates_public_functions_are_the_known_set() {
         .map(|rest| rest.split(['(', '<']).next().unwrap().to_string())
         .collect();
     names.sort();
-    assert_eq!(names, ["as_bytes", "as_bytes", "from_bytes", "from_bytes", "of", "open", "prefix", "reseal", "seal"]);
+    assert_eq!(names, ["as_bytes", "as_bytes", "census_len", "from_bytes", "from_bytes", "of", "open", "prefix", "reseal", "seal"]);
+}
+
+#[test]
+fn c5_census_len_reads_the_declared_length_and_refuses_what_is_not_an_entry_frame() {
+    let f = fixture();
+    assert_eq!(census_len(&f.entry), Some(CENSUS.len()), "a sealed entry's census length");
+
+    let fixed = HEADER_LEN + TAG_LEN + 2;
+    assert_eq!(census_len(&[]), None, "empty");
+    assert_eq!(census_len(&f.entry[..fixed - 1]), None, "shorter than the fixed prefix");
+    let mut wrong = f.entry.clone();
+    wrong[0] ^= 1;
+    assert_eq!(census_len(&wrong), None, "wrong header");
+    let artifact = f.comp.serialize().unwrap();
+    assert_eq!(census_len(&tagged_entry(&f.key, &f.fp, &[7u8; 1024], &artifact)), Some(1024), "exactly the bound");
+    assert_eq!(census_len(&tagged_entry(&f.key, &f.fp, &[7u8; 1025], &artifact)), None, "over the bound");
+    assert_eq!(census_len(&f.entry[..fixed + CENSUS.len() - 1]), None, "the declared census runs past the end");
+    assert_eq!(census_len(&f.entry[..fixed + CENSUS.len()]), Some(CENSUS.len()), "a census that ends the entry");
 }
 
 // --------------------------------------------------------------------------------- admit runs before the deserializer
