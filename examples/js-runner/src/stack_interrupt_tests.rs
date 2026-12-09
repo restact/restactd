@@ -66,7 +66,11 @@ fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
         return "eval-error".to_string();
     }
     match ctx.with(|c| c.drain_jobs().is_ok()) {
-        true => format!("jobs-done tripped={}", tripped.get()),
+        true => {
+            let marker: String = ctx.with(|c| c.eval("typeof __marker === 'undefined' ? '' : String(__marker)").unwrap_or_default());
+            let marker = if marker.is_empty() { String::new() } else { format!(" marker={marker}") };
+            format!("jobs-done tripped={}{marker}", tripped.get())
+        }
         false => format!("jobs-error tripped={}", tripped.get()),
     }
 }
@@ -576,4 +580,127 @@ fn a_trip_inside_a_capture_target_trap_ends_the_call_as_cpu_budget() {
     let script = "function invoke(i){ var p = new Proxy({}, { defineProperty() { for (;;) {} } }); for (;;) Error.captureStackTrace(p); }";
     let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
     assert!(cpu_budget(&got), "want cpu-budget, got {got}");
+}
+
+/// A builtin that catches the error its callee raised must pass an uncatchable one on, not turn it into a rejection, a `false`
+/// or a `SuppressedError`. Each site is entered in a loop whose callee does nothing, so the tick cap's trip lands inside the
+/// builtin and not in a spinning body, and `k` extra native calls before the site move where in it the trip lands. A trip that
+/// was swallowed shows as the runner's backstop (`exit:97`) instead of `cpu-budget`.
+fn swallow_site_cells(sites: &[(&str, &str)], phases: &[usize]) -> Vec<(String, String)> {
+    let mut cells = Vec::new();
+    for (name, site) in sites {
+        for k in phases {
+            let pad = "Math.abs(0); ".repeat(*k);
+            cells.push((format!("{name}, k={k}"), format!("function invoke(i) {{ for (;;) {{ {pad}{site} }} }}")));
+        }
+    }
+    cells
+}
+
+fn all_swallow_cells(cells: &[(String, String)]) {
+    let cells: Vec<(&str, String)> = cells.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+    // A loop of pending promises must reach the tick cap before it reaches the heap cap.
+    all_answer(&cells, 1 << 26, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// The sites the review named, at sixteen phases each.
+#[test]
+fn a_trip_inside_a_promise_or_typed_array_builtin_ends_the_call_as_cpu_budget() {
+    let sites = [
+        ("Promise.all", "Promise.all([]);"),
+        ("Promise.allSettled", "Promise.allSettled([]);"),
+        ("Promise.any", "Promise.any([]);"),
+        ("Promise.race", "Promise.race([]);"),
+        ("Promise.try", "Promise.try(function () {});"),
+        ("new Promise", "new Promise(function () {});"),
+        ("for await over a sync iterable", "(async function () { for await (var x of [1]) {} })();"),
+        (
+            "Reflect.defineProperty on a Float64Array",
+            "Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf() { return 1; } } });",
+        ),
+    ];
+    let phases: Vec<usize> = (0..16).collect();
+    all_swallow_cells(&swallow_site_cells(&sites, &phases));
+}
+
+/// The other builtins that caught an error and went on.
+#[test]
+fn a_trip_inside_a_disposal_close_or_import_builtin_ends_the_call_as_cpu_budget() {
+    let aip = "Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype))";
+    let async_dispose = format!("{aip}[Symbol.asyncDispose].call({{ return() {{}} }});");
+    let sites = [
+        ("Promise.resolve of a thenable", "Promise.resolve({ get then() { return 1; } });"),
+        ("using, after a throw", "try { using x = { [Symbol.dispose]() {} }; throw 1; } catch (e) {}"),
+        (
+            "DisposableStack, after a throw",
+            "var s = new DisposableStack(); s.defer(function () {}); s.defer(function () { throw 1; }); try { s.dispose(); } catch (e) {}",
+        ),
+        ("AsyncDisposableStack", "var s = new AsyncDisposableStack(); s.defer(function () {}); s.disposeAsync();"),
+        ("AsyncIterator dispose", async_dispose.as_str()),
+        (
+            "for-of close on throw",
+            "try { for (var x of { [Symbol.iterator]() { return { next() { return { done: false }; }, return() {} }; } }) { throw 1; } } catch (e) {}",
+        ),
+        (
+            "Array.from close on throw",
+            "try { Array.from({ [Symbol.iterator]() { return { next() { return { done: false }; }, return() {} }; } }, function () { throw 1; }); } catch (e) {}",
+        ),
+        (
+            "destructuring close on throw",
+            "try { var [a = (function () { throw 1; })()] = { [Symbol.iterator]() { return { next() { return { done: false }; }, return() {} }; } }; } catch (e) {}",
+        ),
+        ("import() specifier", "import({ toString() { return 'x'; } });"),
+    ];
+    all_swallow_cells(&swallow_site_cells(&sites, &[0, 3, 7, 11]));
+}
+
+/// Control: an ordinary error in each of these callees is still caught, and the handler sees it: the handler stores the error in
+/// `__marker`, which `run_jobs` reports after the queue is drained.
+#[test]
+fn an_ordinary_error_in_a_swallowing_builtin_is_still_a_rejection_the_handler_sees() {
+    let h = ".catch(function (e) { __marker = 'seen:' + e; });";
+    let cells = [
+        ("Promise.try", format!("Promise.try(function () {{ throw 1; }}){h}")),
+        ("new Promise", format!("new Promise(function () {{ throw 1; }}){h}")),
+        ("Promise.all iterator", format!("Promise.all({{ [Symbol.iterator]() {{ throw 1; }} }}){h}")),
+        ("Promise.allSettled iterator", format!("Promise.allSettled({{ [Symbol.iterator]() {{ throw 1; }} }}){h}")),
+        ("Promise.any iterator", format!("Promise.any({{ [Symbol.iterator]() {{ throw 1; }} }}){h}")),
+        ("Promise.race iterator", format!("Promise.race({{ [Symbol.iterator]() {{ throw 1; }} }}){h}")),
+        ("Promise.all element", format!("Promise.all([{{ get then() {{ throw 1; }} }}]){h}")),
+        ("Promise.resolve of a thenable", format!("Promise.resolve({{ get then() {{ throw 1; }} }}){h}")),
+        (
+            "for await over a sync iterator",
+            format!("(async function () {{ for await (var x of {{ [Symbol.iterator]() {{ return {{ next() {{ throw 1; }} }}; }} }}) {{}} }})(){h}"),
+        ),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .map(|(name, s)| (name, answer_in(&format!("var __marker; {s}"), MIN_SCRIPT_HEAP_BYTES, Some(TICKS), true)))
+        .filter(|(_, a)| a != "jobs-done tripped=false marker=seen:1")
+        .map(|(name, a)| format!("  {name}: {a}"))
+        .collect();
+    assert!(bad.is_empty(), "want jobs-done tripped=false marker=seen:1\n{}", bad.join("\n"));
+}
+
+/// Control: the conversion error of a typed-array define is still `false`, and the iterator's close keeps the error it was
+/// closing for when `return()` throws.
+#[test]
+fn an_ordinary_error_in_a_define_or_a_close_keeps_its_answer() {
+    let cases = [
+        (
+            "function invoke(i) { return String(Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf() { throw 1; } } })); }",
+            "ok:false",
+        ),
+        (
+            "function invoke(i) { try { for (var x of { [Symbol.iterator]() { return { next() { return { done: false }; }, return() { throw 2; } }; } }) { throw 1; } } catch (e) { return String(e); } }",
+            "ok:1",
+        ),
+        (
+            "function invoke(i) { try { using x = { [Symbol.dispose]() { throw 2; } }; throw 1; } catch (e) { return String(e.error) + String(e.suppressed); } }",
+            "ok:21",
+        ),
+    ];
+    for (script, want) in cases {
+        assert_eq!(answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), want, "{script}");
+    }
 }

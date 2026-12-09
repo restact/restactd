@@ -205,3 +205,37 @@ fn a_trip_inside_prepare_stack_trace_ends_the_call_as_cpu_budget() {
         .collect();
     assert!(bad.is_empty(), "want error:cpu-budget:\n{}", bad.join("\n"));
 }
+
+/// A builtin that catches the error its callee raised must pass the tick cap's trip on: a swallowed trip lets the loop run until the
+/// instance's backstop traps, which answers a different error from `cpu-budget`. Each site is entered in a loop whose callee does
+/// nothing, with `k` extra native calls before it to move where the trip lands.
+#[test]
+fn a_trip_inside_a_swallowing_builtin_ends_the_call_as_cpu_budget() {
+    let sites = [
+        ("Promise.all", "Promise.all([]);"),
+        ("Promise.allSettled", "Promise.allSettled([]);"),
+        ("Promise.any", "Promise.any([]);"),
+        ("Promise.race", "Promise.race([]);"),
+        ("Promise.try", "Promise.try(function () {});"),
+        ("for await", "(async function () { for await (var x of [1]) {} })();"),
+        ("Reflect.defineProperty", "Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf() { return 1; } } });"),
+        ("using", "try { using x = { [Symbol.dispose]() {} }; throw 1; } catch (e) {}"),
+        (
+            "iterator close on a throw",
+            "try { for (var x of { [Symbol.iterator]() { return { next() { return { done: false }; }, return() {} }; } }) { throw 1; } } catch (e) {}",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, site) in sites {
+        for k in [0usize, 1, 4, 9, 15] {
+            let pad = "Math.abs(0); ".repeat(k);
+            let script = format!("function invoke(i) {{ for (;;) {{ {pad}{site} }} }}");
+            let Some(r) = call(&script, Opts { ticks: Some(20), ..Opts::default() }) else { continue };
+            let a = answer(&r);
+            if !a.starts_with("error:cpu-budget:") {
+                bad.push(format!("  {name}, k={k}: {a}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "want error:cpu-budget:\n{}", bad.join("\n"));
+}

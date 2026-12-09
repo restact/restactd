@@ -2226,20 +2226,30 @@ mod interrupt_tests {
         }
     }
 
-    /// Builtins that catch the abort without honouring its uncatchable flag let the script resume;
-    /// the handler's backstop must stop the instance.
+    /// A builtin that catches the abort must hand an uncatchable one on: the call then ends as `cpu-budget` and the child exits 0.
+    /// A site that still swallows it lets the script resume, and the handler's backstop must stop the instance.
     #[test]
     fn swallowing_builtins_hit_the_backstop() {
-        for (name, script) in [
-            ("Promise constructor", "function invoke(i){ while(true){ new Promise(()=>{ while(true){} }); } }"),
-            ("Promise.try", "function invoke(i){ while(true){ Promise.try(()=>{ while(true){} }); } }"),
-            ("thenable getter", "function invoke(i){ while(true){ Promise.resolve({ get then(){ while(true){} } }); } }"),
-            ("Promise.all iterator", "function invoke(i){ while(true){ Promise.all({ [Symbol.iterator](){ while(true){} } }); } }"),
-            ("Promise.race iterator", "function invoke(i){ while(true){ Promise.race({ [Symbol.iterator](){ while(true){} } }); } }"),
-            ("using", "function invoke(i){ while(true){ try { using x = { [Symbol.dispose](){ while(true){} } }; throw 1; } catch(e){} } }"),
-            ("DisposableStack", "function invoke(i){ while(true){ try { const s = new DisposableStack(); s.defer(()=>{ while(true){} }); s.defer(()=>{ throw 1; }); s.dispose(); } catch(e){} } }"),
+        for (name, script, exit) in [
+            ("Promise constructor", "function invoke(i){ while(true){ new Promise(()=>{ while(true){} }); } }", 0),
+            ("Promise.try", "function invoke(i){ while(true){ Promise.try(()=>{ while(true){} }); } }", 0),
+            ("thenable getter", "function invoke(i){ while(true){ Promise.resolve({ get then(){ while(true){} } }); } }", 0),
+            ("Promise.all iterator", "function invoke(i){ while(true){ Promise.all({ [Symbol.iterator](){ while(true){} } }); } }", 0),
+            ("Promise.race iterator", "function invoke(i){ while(true){ Promise.race({ [Symbol.iterator](){ while(true){} } }); } }", 0),
+            ("using", "function invoke(i){ while(true){ try { using x = { [Symbol.dispose](){ while(true){} } }; throw 1; } catch(e){} } }", 0),
+            ("DisposableStack", "function invoke(i){ while(true){ try { const s = new DisposableStack(); s.defer(()=>{ while(true){} }); s.defer(()=>{ throw 1; }); s.dispose(); } catch(e){} } }", 0),
+            ("for await over a sync iterator", "function invoke(i){ while(true){ (async function(){ for await (var x of { [Symbol.iterator](){ return { next(){ while(true){} } }; } }) {} })(); } }", 0),
+            ("Reflect.defineProperty", "function invoke(i){ while(true){ Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf(){ while(true){} } } }); } }", 0),
+            ("iterator close on a throw", "function invoke(i){ while(true){ try { for (var x of { [Symbol.iterator](){ return { next(){ return { done: false }; }, return(){ while(true){} } }; } }) { throw 1; } } catch(e){} } }", 0),
+            // The async generator resolves its request's promise from a helper that discards the result of the resolving function, so
+            // a trip in a poisoned `Object.prototype.then` is swallowed there.
+            (
+                "async generator resolution, then getter",
+                "function invoke(i){ Object.defineProperty(Object.prototype, 'then', { get(){ while(true){} }, configurable: true }); while(true){ (async function*(){ yield 1; })().next(); } }",
+                BACKSTOP_EXIT,
+            ),
         ] {
-            assert_eq!(child_exit(script), Some(BACKSTOP_EXIT), "{name}: the instance must be stopped");
+            assert_eq!(child_exit(script), Some(exit), "{name}");
         }
     }
 
