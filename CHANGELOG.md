@@ -9,6 +9,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Added
 
+- A JSON document holds at most 1,048,576 values and 65,536 non-empty objects, in a request body, a verb's `json` property value or a stored object; one over either is `400 invalid-input`, and a merged object over either is `413`. `POST /mcp` also charges an estimate of its parsed body to the request-body budget.
 - A request's execute checks, and a webhook delivery's check before its signature, resolve each distinct `readers:` path once per caller, however many entries or hops name it. A store that fails those reads writes one warning per caller and path per request in each process that evaluates it (the worker is a second process), and the matcher counts as a non-match. A grant that changes after the request's first check applies from the next request.
 - A `calls` entry that begins with a URI scheme and `://` is refused `400 invalid-input` at deploy, and nothing is deployed.
 - A URL path that is not valid UTF-8 once decoded answers `400 invalid-input` with a problem body on every `/v1` route, and a deploy whose `verb` is not valid UTF-8 is refused the same way.

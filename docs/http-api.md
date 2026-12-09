@@ -217,6 +217,7 @@ Boundaries:
   longer be read or deleted over HTTP.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
+- **Per-document caps:** a JSON document holds at most 1,048,576 values and 65,536 non-empty objects, in a request body, a verb's `json` property value or a stored object. A body over either is `400 invalid-input` naming the limit, on the data plane and the management routes. A write whose merged object would hold more than either, across all its properties, is `413` like the other object caps.
 
 A `PUT`, `PATCH` or `DELETE` of an object outside a request's [`Restact-Write-Scope`](#write-scope-invocation-write-scope) is `403 forbidden`, decided from the path before any stored state is read and before an accessor verb would run.
 

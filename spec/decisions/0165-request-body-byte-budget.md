@@ -190,3 +190,7 @@ and error-code docs and the `plugins/` cheat-sheets carry the new variable and t
 
 ADR-0144, ADR-0049 and ADR-0050 (the operations bound), ADR-0161, ADR-0117 (guard order), ADR-0100
 (span); the core draft's Errors table (`unavailable`).
+
+## Amendment 2026-12-08: the `/mcp` parse charge
+
+D9's `/mcp` body scan also counts the values and non-empty objects of the request (ADR-0136, amendment 2026-12-08). rmcp builds a `Value` from the body, so the facet charges an estimate of that `Value` to the request's body budget as well: twice the estimate (96 bytes per value plus 640 per non-empty object, plus the body's own bytes), minus the body bytes already charged, taken from the same share and budget as the body. A charge that could never fit, even with nothing else in flight, is `413` `payload-too-large` with no `Retry-After`, since a retry cannot help. One that fits only after other requests finish is refused `429` `quota` when the share cannot hold it and `503` `unavailable` when the node budget cannot, both with `Retry-After: 1`; each refusal happens before rmcp parses the request and leaves the `access body-incomplete` line a verified caller's other refusals leave. With the budget `off` nothing is charged. A body over the document ceiling is refused by the same scan as a repeated member name.

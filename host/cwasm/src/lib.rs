@@ -201,6 +201,11 @@ fn split(entry: &[u8]) -> Result<(&[u8], Body<'_>), Error> {
     Ok((tag, Body { len, census, artifact }))
 }
 
+/// The census length `entry` declares, for a diagnostic line; `None` when it does not parse as an entry's frame.
+pub fn census_len(entry: &[u8]) -> Option<usize> {
+    split(entry).ok().map(|(_, body)| body.census.len())
+}
+
 /// Seal `component` for the component bytes that hash to `digest`. The artifact is produced here
 /// by `Component::serialize`, so the only bytes that can carry a valid tag are wasmtime's own
 /// output; [`open`] never hands the deserializer anything else. `census` receives that artifact and
