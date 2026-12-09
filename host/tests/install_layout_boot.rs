@@ -28,6 +28,8 @@
 mod bound_port;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -225,6 +227,12 @@ impl Host {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        // Held until the host is healthy, so a cold runner compile is not repeated by every host booted at once.
+        let runners: Vec<_> = [("javascript", js_runner_path()), ("python", py_runner_path())]
+            .into_iter()
+            .filter_map(|(tier, p)| p.map(|p| (tier, p)))
+            .collect();
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &runners);
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = drain(child.stdout.take().unwrap());
         let stderr = drain(child.stderr.take().unwrap());
@@ -240,6 +248,7 @@ impl Host {
             assert!(Instant::now() < deadline, "restactd never became healthy; stderr:\n{}", text(&stderr));
             std::thread::sleep(Duration::from_millis(20));
         }
+        warm.warmed(&text(&stdout));
         Host { child, base, stdout, stderr }
     }
 
