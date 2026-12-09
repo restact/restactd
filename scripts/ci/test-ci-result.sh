@@ -52,7 +52,15 @@ case_ "an unknown part that failed under heavy=false" 1 "{$(cl success false),$(
 case_ "an unknown part that was skipped under heavy=true" 1 "{$(cl success true),$(parts success success success),$(part future-part skipped)}"
 case_ "an unknown part that succeeded" 0 "{$(cl success true),$(parts success success success),$(part future-part success)}"
 
-# Never 0 on input it cannot judge.
+# A classify that succeeded without a heavy output counts as heavy, so skipped parts fail.
+case_ "classify succeeded with no heavy output, parts skipped" 1 "{$(cl success -),$(parts skipped skipped skipped)}"
+
+# Never 0 on input it cannot judge: jq takes its exit status from the last document, so a bad first one must not hide.
+case_ "two documents, the first not an object" 2 "5 {$(cl success false),$(parts skipped skipped skipped)}"
+case_ "two documents, the first invalid JSON" 2 "{ {$(cl success true),$(parts success success success)}"
+# No part besides classify means the wiring broke: a vacuous pass is never right.
+case_ "classify only, heavy=true" 2 "{$(cl success true)}"
+case_ "classify only, failed" 2 "{$(cl failure -)}"
 for bad in '' '   ' 'not json' '{' '[]' '"x"' 'null' '{}' '{"gate":{"result":"success","outputs":{}}}'; do
   case_ "unusable input '$bad'" 2 "$bad"
 done

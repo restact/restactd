@@ -64,7 +64,7 @@ jobs:
     steps:
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: suites
+          shared-key: suites-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: bash scripts/build-js-runner.sh
       - run: bash scripts/build-examples.sh
@@ -75,18 +75,19 @@ jobs:
     runs-on: ubuntu-latest
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 75
+    timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 75 }}
     steps:
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: suites
-          save-if: false
+          shared-key: suites-lanes
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: bash scripts/build-js-runner.sh
       - run: bash scripts/build-examples.sh
       - run: bash scripts/build-py-runner.sh
       - run: bash scripts/ci/lanes.sh
-        timeout-minutes: 65
+        timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 120 || 65 }}
         env:
+          RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
           RESTACT_REQUIRE_PY: '1'
           RESTACT_GATE_MCP: ${{ needs.classify.outputs.mcp }}
@@ -100,7 +101,7 @@ jobs:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ubuntu-latest
     needs: [classify, gate, suites-host, suites-lanes]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
