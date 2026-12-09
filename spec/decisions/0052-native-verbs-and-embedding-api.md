@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [29]
+amends: [29, 147]
 summary: >-
   A verb may be implemented by a trusted host-registered Rust function (a native verb) that participates in resolution, run-as-caller, quota, composition and dispatch like any verb, and that an upload at a more specific route shadows only when the embedder opts that native in. restactd is also a library: HostBuilder registers native verbs, custom routes and the builtin site.
 ---
@@ -214,3 +214,14 @@ Native verbs are bounded by the call's wall like guests, and the wall is compute
 - An embedder native slower than its `NativeVerbSpec.limits.wall_clock_ms` (2 s by default) now answers `504`; raise the limit if it needs longer.
 
 This brings natives under the rule the original decision already stated ("bounded by wall-time"); no feature token and no change to `wit/`.
+
+## Amendment (2026-12-09, restactd#1973): a native verb does not attest quota or timeout
+
+Accepted by Christopher Byrd, 2026-12-09.
+
+A native verb's refusals are the host's word (ADR-0147), so a native that returned `quota` or `timeout` was answered `429` with `Retry-After` or `504`, though the quota ledger and the request deadline are not machinery it runs.
+
+- **Rule.** A native verb that returns `quota` or `timeout` gets `422` `invalid-input` naming the code, with no `Retry-After` and no other host header, unless the host's own quota or deadline machinery raised that code in the same request tree. A refusal that reached the native through its own composed call, or through the commit of its writes, was raised by the host and keeps its status. A native's wall-clock expiry is the host's, as before.
+- **Every other code stays the host's word.** A native may return any other code, reserved or its own, and it keeps its status and detail.
+- **Isolation.** The worker runs the same gate at its root, so an isolated native's forged `quota` is refused in the worker, and the parent reads the status from the code table as for any reply.
+- **Spec.** restact/restact#261 proposes the same rule as a SHOULD NOT in the draft; this amendment follows it and does not wait for it. Discovery does not advertise it and the limits wait for that proposal.

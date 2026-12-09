@@ -1,5 +1,5 @@
-//! Plain-script QuickJS defects fixed in TelegramMessenger/quickjs (restact/restactd#1880). Each case runs the
-//! fork's own regression test as a global script on the runner's engine, in a child process with core dumps off,
+//! Plain-script QuickJS defects fixed in TelegramMessenger/quickjs (restact/restactd#1880) and quickjs-ng. Each case
+//! runs the upstream regression test as a global script on the runner's engine, in a child process with core dumps off,
 //! so an engine crash is a named failure and not a dead harness. A case passes when the script finishes without
 //! a thrown assertion; the controls (still-valid shapes) pass on an unfixed engine too.
 
@@ -1026,6 +1026,29 @@ m.set(a, b);
 m.set(b, a);
 assert(m.get(a), b);
 assert(m.get(b), a);
+"##.to_string());
+
+// ports quickjs-ng@3d5cb148a's test (tests/regexp-delete-lastindex-recompile.js, ng#1827): a global regexp whose lastIndex
+// recompiles it frees the bytecode a replace had already read, and the unrelated regexp takes the freed block, so a
+// replace that still reads it deletes the wrong text
+fork_case!(a_regexp_recompiled_by_its_own_last_index_does_not_delete_with_freed_bytecode, r##"
+const regexp = new RegExp("a", "g");
+let unrelated;
+Object.defineProperty(regexp, "constructor", {
+    get() {
+        regexp.lastIndex = {
+            valueOf() {
+                regexp.compile("b", "g");
+                unrelated = new RegExp("c", "g");
+                return 0;
+            },
+        };
+        return RegExp;
+    },
+});
+assert("ccc".replace(regexp, ""), "ccc");
+assert(regexp.source, "b");
+assert(unrelated.source, "c");
 "##.to_string());
 
 /// Cycle garbage past the engine's collection threshold, so a collection runs in the middle of a script. The
