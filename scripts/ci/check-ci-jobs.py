@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Guard: the job graph of .github/workflows/ci.yml. Usage: check-ci-jobs.py [WORKFLOW_FILE] | --selftest.
+Exit 1 on a finding.
+
+Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
+  * the required check "spike-smoke + conformance (JS + Python required)" is the job `suites`, a verdict
+    over classify, gate, suites-host and suites-lanes that builds nothing, runs only
+    scripts/ci/ci-result.sh on toJSON(needs) and runs on every outcome (always(), so a cancelled run fails it
+    instead of leaving a skipped check, which GitHub counts as passing);
+  * nothing can turn a verdict or a key step into a pass: no continue-on-error on the verdict, gate or suites
+    jobs or on their key steps, no step-level if on them, no "|| true" after their commands;
+  * nothing waits on lint-test; the heavy jobs wait on `gate` and run only when it succeeded; `gate` is the
+    compile gate (check-unsafe, the workspace clippy line of lint-test) and never saves the rust cache;
+  * both suites jobs build the three required guests, require both runners on the step that runs the suites,
+    use their own rust-cache key and save it, from main only; no job saves the cache from a pull request;
+    suites-lanes keeps its classify gates, RESTACT_LANES and its log upload;
+  * suites-lanes' job and lanes-step timeouts follow the lane count (a serial run is the slow branch) and the
+    step stays at least 5 minutes under the job in both branches;
+  * static, plugins-static and supply-chain do not wait on classify;
+  * every job has a timeout, and every needs entry names a job.
+"""
+import copy, pathlib, re, sys
+import yaml
+
+REQUIRED_NAME = "spike-smoke + conformance (JS + Python required)"
+VERDICT_NEEDS = {"classify", "gate", "suites-host", "suites-lanes"}
+HEAVY = ("suites-host", "suites-lanes", "postgres", "otel", "wasm-runner")
+SUITES = ("suites-host", "suites-lanes")
+GUEST_BUILDS = ("scripts/build-js-runner.sh", "scripts/build-examples.sh", "scripts/build-py-runner.sh")
+UNGATED = ("static", "plugins-static", "supply-chain")
+VERDICT_RUN = 'scripts/ci/ci-result.sh "$NEEDS"'
+GATE_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
+# Any || on a key step could swallow its failure (|| true, || echo ok); they need none.
+NEVER_FAIL = re.compile(r"\|\||;\s*(?:true|:)\s*(?:$|;)|\bset\s+\+e\b", re.M)
+LANES_TIMEOUT = re.compile(r"^\$\{\{\s*(.+?)\s*==\s*'1'\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}$")
+
+
+def needs_of(job):
+    n = job.get("needs") or []
+    return [n] if isinstance(n, str) else list(n)
+
+
+def steps_of(job):
+    return job.get("steps") or []
+
+
+def run_text(job):
+    return "\n".join(str(s.get("run", "")) for s in steps_of(job))
+
+
+def step_text(s):
+    return str(s.get("run", "")) + "\n" + "\n".join(str(v) for v in (s.get("env") or {}).values())
+
+
+def cache_steps(job):
+    return [s for s in steps_of(job) if "rust-cache" in str(s.get("uses", ""))]
+
+
+def saves(step):
+    v = (step.get("with") or {}).get("save-if")
+    return v is not False and str(v).strip().lower() != "false"
+
+
+def coe_on(x):
+    v = x.get("continue-on-error")
+    return v is not None and v is not False and str(v).strip().lower() != "false"
+
+
+def steps_running(job, needle):
+    return [s for s in steps_of(job) if needle in str(s.get("run", ""))]
+
+
+def lanes_timeout(v):
+    m = LANES_TIMEOUT.match(str(v).strip())
+    return (re.sub(r"\s+", "", m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def check(wf):
+    errs = []
+    jobs = wf.get("jobs") or {}
+
+    def job(name):
+        if name not in jobs:
+            errs.append(f"{name}: no such job")
+        return jobs.get(name) or {}
+
+    def key_step(label, st):
+        # A step that can fail the run must not be able to pass it.
+        if coe_on(st):
+            errs.append(f"{label}: continue-on-error would let it pass when it fails")
+        if "if" in st:
+            errs.append(f"{label}: must not carry an if (it would skip the check)")
+        if NEVER_FAIL.search(str(st.get("run", ""))):
+            errs.append(f"{label}: its command must not be followed by '|| true' or the like")
+
+    for n, j in jobs.items():
+        for d in needs_of(j):
+            if d not in jobs:
+                errs.append(f"{n}: needs {d}, which is not a job")
+        if n != "suites-lanes" and not isinstance(j.get("timeout-minutes"), int):
+            errs.append(f"{n}: no timeout-minutes")
+        if "lint-test" in needs_of(j):
+            errs.append(f"{n}: must not wait on lint-test (it runs alongside; gate is the compile gate)")
+        for c in cache_steps(j):
+            if saves(c) and "refs/heads/main" not in str((c.get("with") or {}).get("save-if")):
+                errs.append(f"{n}: a saving rust-cache must be limited to refs/heads/main (no save from a pull request)")
+
+    for n in ("suites", "gate") + HEAVY:
+        if coe_on(jobs.get(n) or {}):
+            errs.append(f"{n}: job-level continue-on-error would report success when it fails")
+
+    named = [n for n, j in jobs.items() if j.get("name") == REQUIRED_NAME]
+    if named != ["suites"]:
+        errs.append(f"the job named '{REQUIRED_NAME}' must be exactly `suites`, got {named}")
+    s = job("suites")
+    if set(needs_of(s)) != VERDICT_NEEDS:
+        errs.append(f"suites: needs must be exactly {sorted(VERDICT_NEEDS)}, got {sorted(needs_of(s))}")
+    if str(s.get("if", "")).strip() != "${{ always() }}":
+        errs.append("suites: if must be exactly ${{ always() }}: a cancelled run must fail the required check, not skip it")
+    verdict = steps_running(s, "scripts/ci/ci-result.sh")
+    if not verdict or not any("toJSON(needs)" in str((st.get("env") or {}).get("NEEDS", "")) for st in verdict):
+        errs.append("suites: a step must run scripts/ci/ci-result.sh on env NEEDS: toJSON(needs)")
+    for st in verdict:
+        key_step("suites verdict step", st)
+        if str(st.get("run", "")).strip() != VERDICT_RUN:
+            errs.append(f"suites: the verdict step's run must be exactly {VERDICT_RUN}")
+    if "cargo" in run_text(s) or any("rust-cache" in str(st.get("uses", "")) for st in steps_of(s)):
+        errs.append("suites: the verdict job builds nothing (no cargo, no rust-cache)")
+
+    g = job("gate")
+    if "classify" not in needs_of(g):
+        errs.append("gate: must need classify")
+    if "needs.classify.outputs.heavy != 'false'" not in str(g.get("if", "")):
+        errs.append("gate: if must contain needs.classify.outputs.heavy != 'false'")
+    unsafe = steps_running(g, "make check-unsafe")
+    if not unsafe:
+        errs.append("gate: must run make check-unsafe")
+    for st in unsafe:
+        key_step("gate check-unsafe step", st)
+    clippy = steps_running(g, "cargo clippy")
+    if not any(str(st.get("run", "")).strip() == GATE_CLIPPY for st in clippy):
+        errs.append(f"gate: must run exactly '{GATE_CLIPPY}' (lint-test's line, no narrowing, no exclusions)")
+    for st in clippy:
+        key_step("gate clippy step", st)
+    gc = cache_steps(g)
+    if not gc or any(saves(c) for c in gc):
+        errs.append("gate: needs a rust-cache step and none may save (save-if: false)")
+
+    for n in HEAVY:
+        j = job(n)
+        if "gate" not in needs_of(j):
+            errs.append(f"{n}: must need gate")
+        cond = str(j.get("if", "")).strip()
+        if "needs.gate.result == 'success'" not in cond or "always()" in cond or not cond.startswith("${{ !cancelled() &&"):
+            errs.append(f"{n}: if must be ${{ !cancelled() && ... needs.gate.result == 'success' ... }} (no always())")
+
+    keys = {}
+    for n in SUITES:
+        j = job(n)
+        for b in GUEST_BUILDS:
+            hits = steps_running(j, b)
+            if not hits:
+                errs.append(f"{n}: must run {b} (a required guest build)")
+            for st in hits:
+                key_step(f"{n} {b}", st)
+        cs = cache_steps(j)
+        if not cs:
+            errs.append(f"{n}: needs a rust-cache step")
+        if cs and not any(saves(c) for c in cs):
+            errs.append(f"{n}: its rust-cache step must save (from main), the suites jobs each own a cache entry")
+        keys[n] = {str((c.get("with") or {}).get("shared-key")) for c in cs}
+    if any("None" in k for k in keys.values()) or len(set().union(*keys.values())) < sum(len(k) for k in keys.values()):
+        errs.append(f"each suites job needs its own rust-cache shared-key, got {keys}")
+
+    h, l = job("suites-host"), job("suites-lanes")
+    host_steps, lanes_steps = steps_running(h, "scripts/ci/host-tests.sh"), steps_running(l, "scripts/ci/lanes.sh")
+    if not host_steps or "scripts/ci/lanes.sh" in run_text(h):
+        errs.append("suites-host: must run host-tests.sh and not lanes.sh")
+    if not lanes_steps or "scripts/ci/host-tests.sh" in run_text(l):
+        errs.append("suites-lanes: must run lanes.sh and not host-tests.sh")
+    for n, j, sts in (("suites-host", h, host_steps), ("suites-lanes", l, lanes_steps)):
+        for st in sts:
+            key_step(f"{n} suites step", st)
+            seen = {**(j.get("env") or {}), **(st.get("env") or {})}
+            for var in ("RESTACT_REQUIRE_JS", "RESTACT_REQUIRE_PY"):
+                if str(seen.get(var)) != "1":
+                    errs.append(f"{n}: {var}=1 must be visible to the step that runs the suites (job or step env)")
+    for st in lanes_steps:
+        e = st.get("env") or {}
+        if "RESTACT_LANES" not in e:
+            errs.append("suites-lanes: the lanes step must set RESTACT_LANES")
+        if "needs.classify.outputs.mcp" not in str(e.get("RESTACT_GATE_MCP")):
+            errs.append("suites-lanes: RESTACT_GATE_MCP must come from needs.classify.outputs.mcp")
+        if "needs.classify.outputs.plugins_e2e" not in str(e.get("RESTACT_GATE_PLUGINS_E2E")):
+            errs.append("suites-lanes: RESTACT_GATE_PLUGINS_E2E must come from needs.classify.outputs.plugins_e2e")
+        jt, stt = lanes_timeout(l.get("timeout-minutes")), lanes_timeout(st.get("timeout-minutes"))
+        lanes_expr = re.sub(r"\s+", "", str(e.get("RESTACT_LANES", "")).replace("${{", "").replace("}}", ""))
+        want = re.sub(r"\s+", "", lanes_expr)
+        if not jt or not stt:
+            errs.append("suites-lanes: the job and lanes-step timeouts must be ${{ (<RESTACT_LANES expression>) == '1' && SERIAL || PARALLEL }} (a serial run takes longer than a parallel one)")
+        else:
+            for who, t in (("job", jt), ("step", stt)):
+                if t[0].strip("()") != want.strip("()"):
+                    errs.append(f"suites-lanes: the {who} timeout must branch on the same expression as RESTACT_LANES")
+            if stt[1] > jt[1] - 5 or stt[2] > jt[2] - 5:
+                errs.append(f"suites-lanes: the lanes step needs a timeout at least 5 below the job's in both branches ({stt[1:]} vs {jt[1:]})")
+            if jt[1] <= jt[2] or stt[1] <= stt[2]:
+                errs.append("suites-lanes: the serial ('1') branch must allow more time than the parallel one")
+    if not lanes_steps:
+        errs.append("suites-lanes: no step runs lanes.sh")
+    if not any("upload-artifact" in str(st.get("uses", "")) and ("failure()" in str(st.get("if", "")) or "always()" in str(st.get("if", "")))
+               for st in steps_of(l)):
+        errs.append("suites-lanes: needs an upload-artifact step that runs on failure()")
+
+    for n in UNGATED:
+        if "classify" in needs_of(job(n)):
+            errs.append(f"{n}: reads nothing from classify, so it must not wait on it")
+
+    # A main run that starts must finish: it is the integration run, and main alone saves the caches. Newer main
+    # pushes still wait in the group, where the newest pending run replaces older pending ones.
+    conc = wf.get("concurrency") or {}
+    if re.sub(r"\s+", "", str(conc.get("cancel-in-progress", ""))) != "${{github.ref!='refs/heads/main'}}":
+        errs.append("concurrency: cancel-in-progress must be ${{ github.ref != 'refs/heads/main' }} (never cancel a running main run)")
+    return errs
+
+
+def load(p):
+    return yaml.safe_load(pathlib.Path(p).read_text())
+
+
+def step_by(w, jobname, needle, field="run"):
+    for st in steps_of(w["jobs"][jobname]):
+        if needle in str(st.get(field, "")):
+            return st
+    raise KeyError(f"{jobname}: no step with {field} containing {needle}")
+
+
+def drop_step(w, jobname, needle, field="run"):
+    st = step_by(w, jobname, needle, field)
+    w["jobs"][jobname]["steps"].remove(st)
+
+
+def strip_var(w, jobname, var):
+    j = w["jobs"][jobname]
+    (j.get("env") or {}).pop(var, None)
+    for st in steps_of(j):
+        (st.get("env") or {}).pop(var, None)
+
+
+def lanes_step(w): return step_by(w, "suites-lanes", "scripts/ci/lanes.sh")
+def host_step(w): return step_by(w, "suites-host", "scripts/ci/host-tests.sh")
+def cache_of(w, n): return cache_steps(w["jobs"][n])[0]
+
+
+def mutations():
+    def m_needs_lint(w): w["jobs"]["suites-host"]["needs"] = ["classify", "gate", "lint-test"]
+    def m_verdict_needs(w): w["jobs"]["suites"]["needs"] = ["classify", "gate", "suites-host"]
+    def m_verdict_if(w): w["jobs"]["suites"]["if"] = "${{ !cancelled() }}"
+    def m_verdict_toJSON(w): step_by(w, "suites", "ci-result.sh")["env"] = {"NEEDS": "x"}
+    def m_verdict_builds(w): w["jobs"]["suites"]["steps"].append({"run": "cargo build"})
+    def m_verdict_name(w): w["jobs"]["suites"]["name"] = "other"
+    def m_verdict_coe(w): step_by(w, "suites", "ci-result.sh")["continue-on-error"] = True
+    def m_verdict_step_if(w): step_by(w, "suites", "ci-result.sh")["if"] = "${{ false }}"
+    def m_verdict_or_true(w): step_by(w, "suites", "ci-result.sh")["run"] += " || true"
+    def m_suites_job_coe(w): w["jobs"]["suites"]["continue-on-error"] = True
+    def m_host_job_coe(w): w["jobs"]["suites-host"]["continue-on-error"] = True
+    def m_lanes_job_coe(w): w["jobs"]["suites-lanes"]["continue-on-error"] = "true"
+    def m_gate_job_coe(w): w["jobs"]["gate"]["continue-on-error"] = True
+    def m_gate_if(w): w["jobs"]["gate"]["if"] = "${{ !cancelled() }}"
+    def m_gate_unsafe(w): drop_step(w, "gate", "make check-unsafe")
+    def m_gate_unsafe_coe(w): step_by(w, "gate", "make check-unsafe")["continue-on-error"] = True
+    def m_gate_clippy(w): step_by(w, "gate", "cargo clippy")["run"] = "cargo clippy -p restactd -- -D warnings"
+    def m_gate_clippy_coe(w): step_by(w, "gate", "cargo clippy")["continue-on-error"] = True
+    def m_gate_clippy_or_true(w): step_by(w, "gate", "cargo clippy")["run"] += " || true"
+    def m_gate_clippy_exclude(w): step_by(w, "gate", "cargo clippy")["run"] = "cargo clippy --workspace --exclude restactd --all-targets -- -D warnings"
+    def m_gate_saves(w): cache_of(w, "gate").setdefault("with", {})["save-if"] = "${{ github.ref == 'refs/heads/main' }}"
+    def m_otel_nogate(w): w["jobs"]["otel"]["needs"] = ["classify"]
+    def m_otel_always(w): w["jobs"]["otel"]["if"] = "${{ always() || needs.gate.result == 'success' }}"
+    def m_pg_if(w): w["jobs"]["postgres"]["if"] = "${{ !cancelled() }}"
+    def m_no_build(w): drop_step(w, "suites-lanes", "build-py-runner")
+    def m_build_coe(w): step_by(w, "suites-host", "build-js-runner")["continue-on-error"] = True
+    def m_build_if(w): step_by(w, "suites-lanes", "build-examples")["if"] = "${{ false }}"
+    def m_no_require(w): strip_var(w, "suites-host", "RESTACT_REQUIRE_JS")
+    def m_require_moved(w):
+        strip_var(w, "suites-lanes", "RESTACT_REQUIRE_PY")
+        w["jobs"]["suites-lanes"]["steps"][0].setdefault("env", {})["RESTACT_REQUIRE_PY"] = "1"
+    def m_lanes_unset(w): lanes_step(w)["env"].pop("RESTACT_LANES")
+    def m_host_lanes(w): w["jobs"]["suites-host"]["steps"].append({"run": "bash scripts/ci/lanes.sh"})
+    def m_lanes_host(w): w["jobs"]["suites-lanes"]["steps"].append({"run": "scripts/ci/host-tests.sh"})
+    def m_host_coe(w): host_step(w)["continue-on-error"] = True
+    def m_host_or_true(w): host_step(w)["run"] += " || true"
+    def m_host_or_echo(w): host_step(w)["run"] += " || echo ok"
+    def m_host_if(w): host_step(w)["if"] = "${{ false }}"
+    def m_lanes_coe(w): lanes_step(w)["continue-on-error"] = True
+    def m_lanes_semicolon_true(w): lanes_step(w)["run"] += "; true"
+    def m_lanes_if(w): lanes_step(w)["if"] = "${{ github.event_name == 'push' }}"
+    def m_mcp(w): lanes_step(w)["env"]["RESTACT_GATE_MCP"] = "1"
+    def m_plugins(w): lanes_step(w)["env"]["RESTACT_GATE_PLUGINS_E2E"] = "1"
+    def m_upload(w): step_by(w, "suites-lanes", "upload-artifact", "uses")["if"] = "${{ success() }}"
+    def m_keys(w): cache_of(w, "suites-lanes")["with"]["shared-key"] = cache_of(w, "suites-host")["with"]["shared-key"]
+    def m_lanes_nosave(w): cache_of(w, "suites-lanes")["with"]["save-if"] = False
+    def m_host_nosave(w): cache_of(w, "suites-host")["with"]["save-if"] = False
+    def m_save_anywhere(w): cache_of(w, "suites-host")["with"]["save-if"] = True
+    def m_pr_saves(w): w["jobs"]["otel"]["steps"].append({"uses": "Swatinem/rust-cache@v2", "with": {"shared-key": "otel"}})
+    def m_static_classify(w): w["jobs"]["static"]["needs"] = "classify"
+    def m_supply_classify(w): w["jobs"]["supply-chain"]["needs"] = ["classify"]
+    def m_timeout(w): w["jobs"]["otel"].pop("timeout-minutes")
+    def m_step_timeout(w): lanes_step(w)["timeout-minutes"] = w["jobs"]["suites-lanes"]["timeout-minutes"]
+    def m_step_notimeout(w): lanes_step(w).pop("timeout-minutes")
+    def m_job_timeout_fixed(w): w["jobs"]["suites-lanes"]["timeout-minutes"] = 75
+    def m_serial_squeezed(w): lanes_step(w)["timeout-minutes"] = "${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 65 }}"
+    def m_serial_parallel_swapped(w):
+        for t in (w["jobs"]["suites-lanes"], lanes_step(w)):
+            t["timeout-minutes"] = re.sub(r"&& (\d+) \|\| (\d+)", r"&& \2 || \1", t["timeout-minutes"])
+    def m_main_cancelled(w): w["concurrency"]["cancel-in-progress"] = True
+    def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
+    return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
+
+
+def selftest():
+    root = pathlib.Path(__file__).resolve().parents[2]
+    good = load(pathlib.Path(__file__).parent / "testdata" / "ci-jobs-good.yml")
+    real = load(root / ".github/workflows/ci.yml")
+    base_real = check(real)
+    fail = 0
+
+    def report(label, ok, detail=""):
+        nonlocal fail
+        print(("ok   " if ok else "FAIL ") + label + (f": {detail}" if detail and not ok else ""))
+        fail |= not ok
+
+    e = check(good)
+    report("good fixture has no findings", not e, "; ".join(e))
+    for name, mut in mutations():
+        w = copy.deepcopy(good)
+        mut(w)
+        report(f"{name[2:]} is refused (fixture)", bool(check(w)), "no finding")
+        # The same mutation on the real workflow, so a rule that only fits the fixture's shape cannot pass unnoticed.
+        # A finding the unmutated workflow already has hides the mutation's, so that case is skipped, not passed.
+        w = copy.deepcopy(real)
+        try:
+            mut(w)
+        except (KeyError, IndexError, StopIteration) as ex:
+            report(f"{name[2:]} applies to ci.yml", False, repr(ex))
+            continue
+        new = [x for x in check(w) if x not in base_real]
+        if new:
+            report(f"{name[2:]} is refused (ci.yml)", True)
+        elif base_real:
+            print(f"skip {name[2:]} (ci.yml): findings it would add are already present")
+        else:
+            report(f"{name[2:]} is refused (ci.yml)", False, "no finding")
+    return fail
+
+
+def main(argv):
+    if argv[1:] == ["--selftest"]:
+        return selftest()
+    p = argv[1] if len(argv) > 1 else str(pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml")
+    errs = check(load(p))
+    for e in errs:
+        print("check-ci-jobs: " + e, file=sys.stderr)
+    if not errs:
+        print("check-ci-jobs: ok")
+    return 1 if errs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

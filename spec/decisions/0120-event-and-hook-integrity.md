@@ -586,7 +586,7 @@ The byte bounds on published events (restact#645) settled these points in D3's l
   among them, each within the data cap plus its topic, and all together within the across-topic budget.
   The worker's error detail is cut to a fixed size, and its stdout is read up to a limit derived from the
   verb memory ceiling and these caps. A reply over the limit is a failed worker, and the root verb is
-  charged its whole fuel limit, as for a kill.
+  charged its whole fuel limit; a kill is charged that limit plus the forfeits the worker reported (ADR-0180, amendment 2026-12-08).
 
 ## References
 
