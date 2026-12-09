@@ -240,8 +240,8 @@ pub(crate) struct AppState {
     /// `POST /admin/reown`; `None` (default) -> 404 and no `admin-reown` token.
     pub(crate) reown_policy: Option<Vec<crate::policy::Subject>>,
     /// The configured wasm in-flight cap (`RESTACT_MAX_WASM_INFLIGHT`; 0 =
-    /// unbounded). The admin reset's best-effort quiesce acquires this many
-    /// permits so running invocations drain before the wipe.
+    /// unbounded). The admin reset's quiesce acquires this many permits so
+    /// running invocations drain before the wipe, and refuses when it cannot.
     pub(crate) wasm_permits: usize,
     /// Durable checkpoints (ADR-0048): `Some(matchers)` when
     /// `RESTACT_ADMIN_CHECKPOINT` enables `POST /admin/checkpoint` for matching

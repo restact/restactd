@@ -910,7 +910,7 @@ impl RestactMcpServer {
                 return CallToolResult::structured_error(problem_value(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("verb-listing task failed: {j}"),
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "verb-listing", j).to_string(),
                     "",
                 ))
             }
@@ -963,7 +963,7 @@ impl RestactMcpServer {
             crate::http_util::problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("object-listing task failed: {j}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "object-listing", j).to_string(),
                 "",
             )
         });
@@ -1020,7 +1020,7 @@ impl RestactMcpServer {
             crate::http_util::problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("data-plane task failed: {j}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "data-plane", path, j).to_string(),
                 path,
             )
         });

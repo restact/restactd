@@ -15305,6 +15305,101 @@ async fn admin_reset_forgets_idempotency_replays() {
     );
 }
 
+// ---- the reset refuses a quiesce that cannot complete (ADR-0047) ----------
+
+/// The state with the reset policy open to everyone and the wasm in-flight budget set to `permits`
+/// (`0` is `RESTACT_MAX_WASM_INFLIGHT=0`: unbounded). Call before the state is shared.
+fn reset_state_with_permits(permits: usize) -> Arc<AppState> {
+    let st = with_reset_policy(fresh_state(), &["public"]);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    // Production sizes the semaphore at MAX_PERMITS when the cap is unbounded.
+    let slots = if permits == 0 { tokio::sync::Semaphore::MAX_PERMITS } else { permits };
+    st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(slots));
+    st.wasm_permits = permits;
+    Arc::new(st)
+}
+
+/// A stored object and a deployed verb: what a refused reset must leave in place.
+async fn seed_reset_survivors(st: &Arc<AppState>) {
+    assert!(send(st, put_json("/v1/things/1", br#"{"name":"keep"}"#)).await.0.is_success());
+    deploy_demo(st, "verb=vs:keep", &component_with_no_imports()).await;
+}
+
+async fn assert_reset_survivors(st: &Arc<AppState>, what: &str) {
+    let (s, body) = get(st, "/v1/things/1").await;
+    assert_eq!(s, StatusCode::OK, "{what}: the object must survive: {body}");
+    assert!(body.contains("keep"), "{what}: {body}");
+    let (_, disc) = get(st, "/.well-known/restact").await;
+    assert!(disc.contains("vs:keep"), "{what}: the deployed verb must survive: {disc}");
+}
+
+/// A reset refused for its quiesce answers the compile-lease refusal's shape: 503 `unavailable`,
+/// `Retry-After: 1`, and a detail saying nothing changed.
+async fn assert_reset_refused_unchanged(st: &Arc<AppState>) -> String {
+    let req = Request::builder().method("POST").uri("/admin/reset").body(Body::empty()).unwrap();
+    let (s, headers, body) = send(st, req).await;
+    let body = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("problem body {body}: {e}"));
+    assert_eq!(v["restact_code"], "unavailable", "{body}");
+    assert!(v["detail"].as_str().unwrap_or("").contains("changed nothing"), "{body}");
+    body
+}
+
+#[tokio::test]
+async fn admin_reset_with_an_unbounded_wasm_cap_refuses_503_and_changes_nothing() {
+    let st = reset_state_with_permits(0);
+    seed_reset_survivors(&st).await;
+    let body = assert_reset_refused_unchanged(&st).await;
+    // The skipped quiesce names its reason so an operator can fix the setting.
+    assert!(body.contains("in-flight"), "the detail must say the wasm in-flight cap is unbounded: {body}");
+    assert_reset_survivors(&st, "unbounded cap").await;
+    // The admin lock was released: a second attempt is refused the same way, not 409.
+    assert_reset_refused_unchanged(&st).await;
+}
+
+// A cap above u32::MAX cannot be held in one acquire, so the reset must refuse rather than hold a remainder.
+#[tokio::test]
+async fn admin_reset_with_a_cap_above_u32_refuses_503_and_changes_nothing() {
+    let st = reset_state_with_permits(u32::MAX as usize + 1);
+    seed_reset_survivors(&st).await;
+    let body = assert_reset_refused_unchanged(&st).await;
+    assert!(body.contains("4294967295"), "the detail must name the limit: {body}");
+    assert_reset_survivors(&st, "cap above u32").await;
+    assert_reset_refused_unchanged(&st).await;
+}
+
+// Paused time lets the 10 s quiesce timeout elapse at once; no timeout seam is needed.
+#[tokio::test(start_paused = true)]
+async fn admin_reset_whose_quiesce_times_out_refuses_503_and_changes_nothing() {
+    let st = reset_state_with_permits(4);
+    seed_reset_survivors(&st).await;
+    // A running wasm invocation holds one permit; the reset takes the other three, then times out.
+    let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
+    assert_reset_refused_unchanged(&st).await;
+    assert_eq!(st.wasm_limiter.available_permits(), 3, "the refusal must return the permits the reset had taken");
+    // Reads take a wasm permit too, so the invocation ends before the survivors are read.
+    drop(held);
+    assert_reset_survivors(&st, "quiesce timeout").await;
+    // The admin lock was released: the same reset now goes through.
+    let (s, body) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND, "the retry wipes");
+    assert_eq!(st.wasm_limiter.available_permits(), 4, "the successful reset returns its quiesce permits");
+}
+
+#[tokio::test]
+async fn admin_reset_with_a_bounded_cap_and_no_invocations_still_succeeds() {
+    let st = reset_state_with_permits(4);
+    seed_reset_survivors(&st).await;
+    let (s, body) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("\"reset\":true"), "{body}");
+    assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(st.wasm_limiter.available_permits(), 4, "permits returned");
+}
+
 // ---- durable checkpoints (POST /admin/checkpoint + @host/checkpoint, ADR-0048)
 
 /// Send a request and return ONLY the status — for SSE responses, whose body
