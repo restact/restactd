@@ -880,6 +880,14 @@ fn check_owner(state: &AppState, route: &str) -> Result<(), Failure> {
 fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Result<Done, Failure> {
     let cap = module_media(&v.file).map_err(Failure::new)?.1;
     let bytes = read_planned(root, &v.file, cap, &v.sha256)?;
+    // The same refusal an HTTP deploy gets (ADR-0052): a record stored at a native's key would never be served, and one
+    // that wins over a shadow-denying native would hide it. The registry is fixed at boot, so once is enough.
+    if let Some(conflict) = state.exec.native_write_conflict(&v.route, crate::registry::NativeWrite::Define) {
+        return Err(Failure::new(match conflict {
+            crate::registry::NativeConflict::Key => crate::management::NATIVE_KEY_DETAIL,
+            crate::registry::NativeConflict::Shadow => crate::management::NATIVE_SHADOW_DETAIL,
+        }));
+    }
     // Before any compile is paid for, and again under the section's lock.
     check_owner(state, &v.route)?;
     let prepared = if v.media == "application/wasm" {

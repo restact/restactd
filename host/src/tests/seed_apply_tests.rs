@@ -135,6 +135,7 @@ impl Executor for SpyExec {
     fn resolve_defining_route(&self, route: &str) -> Option<String> { self.inner.resolve_defining_route(route) }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> { self.inner.verb_policy(route) }
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> { self.inner.verb_registration_at(route) }
+    fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> { self.inner.native_write_conflict(route, write) }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
@@ -208,9 +209,16 @@ struct Rig {
 }
 
 fn rig(binding: ObjectBinding) -> Rig {
+    rig_with(binding, |_| {})
+}
+
+/// A rig whose executor is set up by `setup` (native verbs) before the spy wraps it.
+fn rig_with(binding: ObjectBinding, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let probe = Arc::new(Probe::default());
-    let exec = Arc::new(SpyExec { inner: WasmtimeExecutor::new(store.clone()).expect("executor"), probe: probe.clone() });
+    let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
+    setup(&inner);
+    let exec = Arc::new(SpyExec { inner, probe: probe.clone() });
     let st = crate::tests::http_tests::mk_state_bound(exec, None, Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
@@ -411,6 +419,44 @@ fn a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_ano
     assert_eq!(code_sha(&r, "fd/foreign:run"), Some(sha256_hex(&theirs)), "the tenant's verb is untouched");
     let boot = lines(&layer, TARGET_BOOT);
     assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("fd/foreign:run")), "{boot:?}");
+}
+
+/// A native at `route`, shadow-denying unless `allow`.
+fn native_at(exec: &WasmtimeExecutor, route: &str, allow: bool) {
+    use crate::wasm_exec::{NativeCtx, NativeVerbSpec, Shadow};
+    let handler: crate::NativeHandler = Arc::new(|_: &mut NativeCtx| Ok(Vec::new()));
+    let spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous")).shadow(if allow { Shadow::Allow } else { Shadow::Deny });
+    exec.register_native_verb(route, spec, handler);
+}
+
+#[test]
+fn a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_one_under_an_allowing_one_is_not() {
+    let r = rig_with(ObjectBinding::Implicit, |e| {
+        native_at(e, "nk/{id}:t", false);
+        native_at(e, "na/{id}:t", true);
+    });
+    let d = bundle(
+        vec![verb("nk/{id}:t", "a.wasm", true), verb("nk/7:t", "b.wasm", true), verb("na/7:t", "c.wasm", true), verb("nk/{id}:other", "d.wasm", true)],
+        &[("a.wasm", &wat_unique(940)), ("b.wasm", &wat_unique(941)), ("c.wasm", &wat_unique(942)), ("d.wasm", &wat_unique(943))],
+    );
+    let plan = plan_for(&r, &d);
+    let (layer, _g) = capture();
+    apply(&r, &plan).expect("an optional refusal does not refuse");
+    let boot = lines(&layer, TARGET_BOOT);
+    assert!(boot.iter().any(|l| l.contains("nk/{id}:t") && l.contains("cannot be written")), "the native's own key: {boot:?}");
+    assert!(boot.iter().any(|l| l.contains("nk/7:t") && l.contains("covers this route")), "below a shadow-denying native: {boot:?}");
+    assert!(!registered(&r, "nk/7:t") && r.st.exec.verb_code("nk/7:t").is_none());
+    assert!(registered(&r, "na/7:t"), "a native that allows shadowing leaves the route to the seed");
+    assert!(registered(&r, "nk/{id}:other"), "another verb name on the same object is no conflict");
+    assert!(!r.probe.prepared_routes().iter().any(|p| p.starts_with("nk/") && p.ends_with(":t")), "nothing compiled for a refused route");
+}
+
+#[test]
+fn a_required_verb_entry_at_a_natives_key_refuses_the_apply() {
+    let r = rig_with(ObjectBinding::Implicit, |e| native_at(e, "nr/{id}:t", false));
+    let d = bundle(vec![verb("nr/{id}:t", "a.wasm", false)], &[("a.wasm", &wat_unique(944))]);
+    let e = apply(&r, &plan_for(&r, &d)).expect_err("a required refusal refuses");
+    assert!(e.contains("nr/{id}:t") && e.contains("cannot be written"), "{e}");
 }
 
 #[test]

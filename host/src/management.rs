@@ -1736,8 +1736,8 @@ fn resolve_verify(
     Ok(warnings)
 }
 
-const NATIVE_KEY_DETAIL: &str = "the verb at this route is provided by the server and cannot be written";
-const NATIVE_SHADOW_DETAIL: &str = "a server-provided verb covers this route";
+pub(crate) const NATIVE_KEY_DETAIL: &str = "the verb at this route is provided by the server and cannot be written";
+pub(crate) const NATIVE_SHADOW_DETAIL: &str = "a server-provided verb covers this route";
 
 /// ADR-0052 sub-decision 2: a write at a native verb's own route is refused 403 whatever the native's `shadow`,
 /// as is a definition that would win over a `Shadow::Deny` native. The fixed details name no native route. The
@@ -1769,7 +1769,7 @@ pub(crate) fn native_property_refusal(state: &AppState, principal: &Principal, d
     let kind = native_write_kind(prop, method)?;
     let conflict = state.exec.native_write_conflict(route, kind)?;
     if non_canonical_object_path(route)
-        || (matches!(prop, "code" | "policy") && *method == Method::PUT && route_too_long(state, route).is_some())
+        || (matches!(prop, "code" | "policy") && *method == Method::PUT && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
         || (kind == NativeWrite::Define && root_scope_gate(state, principal, delegated, route).is_some())
     {
         return None;

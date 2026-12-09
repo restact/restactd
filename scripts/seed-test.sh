@@ -189,6 +189,23 @@ cells() {
     body "[$p] the tenant's object is unchanged" 'alice note' "${AH[@]}" "$B/v1/notes"
     body "[$p] control: a seed on an absent anchor deploys as anonymous" '"owner":"anonymous"' "$B/v1/ctrl:hello/history"
   fi
+
+  say "[$p] a verb entry is refused where an HTTP deploy would be, at a native verb"
+  if [ "$HAVE_JS" = 1 ]; then
+    mkbundle "$W/$p-nat" '{"restact_seed":1,"entries":[{"verb":"ctr/{id}:bump","module":"ok.js","optional":true},{"verb":"ctr/7:bump","module":"ok.js","optional":true},{"verb":"sdnat/{id}:go","module":"ok.js","optional":true}]}'
+    start_host "$W/$p-nat" RESTACT_DEMO_NATIVE=1 "$@" || return 0
+    inlog "[$p] an optional entry at a native's own key warns" 'warning.*ctr/{id}:bump.*cannot be written'
+    inlog "[$p] one below a shadow-denying native warns" 'warning.*ctr/7:bump.*covers this route'
+    inlog "[$p] the summary counts the two failures" 'seed: .*failed 2'
+    code "[$p] control: another route of the bundle was seeded" 200 "$B/v1/sdnat/{id}:go/meta"
+    code "[$p] no record was stored at the native's key" 404 "$B/v1/ctr/{id}:bump/history"
+    mkbundle "$W/$p-nat2" '{"restact_seed":1,"entries":[{"verb":"ctr/{id}:bump","module":"ok.js"}]}'
+    refuses "[$p] a required entry at a native's key refuses the boot" "$W/$p-nat2" RESTACT_DEMO_NATIVE=1 "$@"
+    inlog "[$p] ... naming the route" 'ctr/{id}:bump'
+  fi
+  # The repository bundles hold no native's route.
+  start_host "$PWD/examples:$PWD/site/examples:$PWD/scripts/fixtures/docs" RESTACT_DEMO_NATIVE=1 "$@" || return 0
+  if grep '^seed: ' "$LOG" | grep -qv 'failed 0$'; then bad "[$p] a repository bundle failed under RESTACT_DEMO_NATIVE=1: $(grep '^seed: ' "$LOG" | tr '\n' '|')"; else ok "[$p] the repository bundles seed with no failure beside the demo natives"; fi
 }
 
 # The repository's own bundles: every record and docs object compared with its manifest entry and file.

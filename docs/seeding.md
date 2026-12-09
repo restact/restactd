@@ -92,6 +92,7 @@ content. `POST /admin/reset` plans first and wipes only when the plan is clean, 
 | An `optional` entry fails to apply | A warning; the rest go on |
 | A required entry fails to apply | Boot refused; entries already applied stay and are applied again next boot |
 | A route or anchor another owner holds | The entry fails, and what that owner holds is kept |
+| A verb entry at a native verb's route, or one a shadow-denying native covers | The entry fails, as the HTTP deploy is refused (`403`) |
 | The plan has an error during a reset | The reset answers `500` and wipes nothing |
 | A required entry fails after a reset's wipe | The reset answers `500` and says the store was reset; the host keeps serving |
 
