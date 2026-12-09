@@ -12,6 +12,12 @@ use super::*;
 /// document drawn from the component catalog. Used to tag the descriptor `role`.
 pub(crate) const PRESENTATION_MEDIA_TYPE: &str = "application/vnd.restact.ui+json";
 
+/// Whether `ct` names the presentation media type: type and subtype compared case-insensitively, parameters
+/// ignored (RFC 9110, Section 8.3.1; restact#279).
+pub(crate) fn is_presentation_type(ct: &str) -> bool {
+    crate::http_util::media_base(ct) == PRESENTATION_MEDIA_TYPE
+}
+
 /// The discovery document (draft §Discovery), served at /.well-known/restact.
 /// Shape: `{ service: <x-restact serviceConfig>, verbs: [<x-restact-verb>...] }`
 /// — directly composing the two definitions in the companion OpenAPI extension.
@@ -800,12 +806,14 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
         // function (reloaded from the store or registered natively, which skip the deploy-time
         // kind check) stays an application verb, as the schema's lifecycle-hook branch needs `action`.
         desc["role"] = serde_json::Value::String("lifecycle-hook".into());
-    } else if vi.produces.as_deref() == Some(PRESENTATION_MEDIA_TYPE) {
-        // A presentation (view) verb (ADR-0056): a non-reserved-name function
-        // producing a UI document. Tagged so a catalog-aware client can build
-        // its navigation from discovery (the `produces` type is the equivalent
-        // signal). A reserved-name view (e.g. `:get`) keeps its accessor role
-        // above; the client keys on `produces` there.
+    } else if vi.kind == crate::wasm_exec::VerbKind::Function
+        && !crate::wasm_exec::is_hook_name(&vi.name)
+        && vi.produces.as_deref().is_some_and(is_presentation_type)
+    {
+        // A presentation (view) verb (ADR-0056, restact#279): a function whose name is not reserved and whose
+        // `produces` is the UI type by type and subtype, so a catalog-aware client can build its navigation from
+        // discovery. An action that declares the type is never a view, however it was stored, and a reserved-name
+        // view (e.g. `:get`) keeps its accessor role above.
         desc["role"] = serde_json::Value::String("view".into());
     }
     // Output media type (ADR-0023), if declared.

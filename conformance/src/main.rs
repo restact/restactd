@@ -2332,6 +2332,58 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send_get_content("/v1/conf:wc?input=alpha%20beta", &[], b"alpha beta gamma")?;
         status(&r, 400).and_then(|_| contains(&r.body, "invalid-input"))
     });
+    // Presentation: `role: "view"` marks a function whose `produces` is the UI type, compared by type and subtype,
+    // and a server refuses an action that declares the type, by `produces` or by `http_produces`.
+    const UI_PLAIN: &str = "application%2Fvnd.restact.ui%2Bjson";
+    const UI_MIXED: &str = "Application%2FVnd.Restact.UI%2BJSON%3B%20charset%3Dutf-8";
+    let has_httpv = r.features.contains(HTTPV_TOKEN);
+    r.run("OPT/PRES-VIEW-01", Optional("presentation-verbs"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        for (route, produces) in [("confpres:mixedView", UI_MIXED), ("confpres:plain", "application%2Fjson")] {
+            let q = format!("/v1/modules?verb={route}&kind=function&produces={produces}&wall_ms=30000");
+            let up = c.send("POST", &q, &ct, Some(&wc))?;
+            if ![200, 201].contains(&up.status) {
+                return Err(format!("{UNAVAILABLE}the server did not deploy {route} (answered {})", up.status));
+            }
+        }
+        let d = c.send("GET", "/.well-known/restact", &[], None)?;
+        let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+        let role = |route: &str| {
+            v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str() == Some(route)))
+                .map(|e| e["verb"]["role"].clone())
+                .ok_or(format!("{route} is missing from discovery"))
+        };
+        let mixed = role("confpres:mixedView")?;
+        if mixed != "view" {
+            return Err(format!("a function producing the UI type in another case and with a parameter has role {mixed}, not \"view\""));
+        }
+        let plain = role("confpres:plain")?;
+        if !plain.is_null() {
+            return Err(format!("a function producing application/json has role {plain}"));
+        }
+        Ok(())
+    });
+    r.run("OPT/PRES-KIND-01", Optional("presentation-verbs"), move |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let mut vectors = vec![
+            ("confpres:act1", format!("kind=action&produces={UI_PLAIN}"), "produces"),
+            ("confpres:act2", format!("kind=action&produces={UI_MIXED}"), "produces"),
+        ];
+        if has_httpv {
+            vectors.push(("confpres:act3", format!("kind=action&http=true&http_produces=text%2Fcsv,{UI_PLAIN}"), "http_produces"));
+        }
+        for (route, q, param) in vectors {
+            let up = c.send("POST", &format!("/v1/modules?verb={route}&{q}&wall_ms=30000"), &ct, Some(&wc))?;
+            vnd_problem(&up, 400, "invalid-input").map_err(|e| format!("?{q}: {e}"))?;
+            detail_names_any(&up, &[param]).map_err(|e| format!("?{q}: {e}"))?;
+            httpv_not_deployed(c, route)?;
+        }
+        Ok(())
+    });
     // Reserved names (#1092 items 1 and 2): the core reserves the Read-Set response headers and
     // the `restact-delegated` aud value. A server that does not advertise the feature owning
     // them must neither emit the headers nor honor the aud. Both skip where the feature is

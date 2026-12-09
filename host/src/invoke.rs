@@ -1741,7 +1741,7 @@ pub(crate) struct HttpVerbResponse;
 /// invocation (the two call sites in this file that just ran a verb), `None` for a
 /// path with no live invocation to report on (the idempotent-replay branch above,
 /// which resends a PRIOR action's stored bytes with no fresh read observation). When
-/// `Some` and the resolved Content-Type is exactly `application/vnd.restact.ui+json`
+/// `Some` and the resolved Content-Type is `application/vnd.restact.ui+json` by type and subtype
 /// (ADR-0056), this also computes and inserts the ADR-0083 half-1 read-set header
 /// (`Restact-Read-Set` or, on overflow, `Restact-Read-Set-Coarse`) — see
 /// `read_set_headers` below for the bounds/disclosure/coarsening logic.
@@ -1756,7 +1756,7 @@ fn produced_response_with_read_set(
     let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
     let ct = HeaderValue::from_str(&chosen).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let is_presentation = chosen == crate::discovery::PRESENTATION_MEDIA_TYPE;
+    let is_presentation = crate::discovery::is_presentation_type(&chosen);
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     if undeclared {

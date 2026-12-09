@@ -1185,6 +1185,28 @@ async fn upload_module_inner(
         Ok(h) => h,
         Err(resp) => return *resp,
     };
+    // restact#279: only a function may answer with the presentation media type, by `produces` or `http_produces`.
+    if kind == crate::wasm_exec::VerbKind::Action {
+        let ui = |t: &str| crate::discovery::is_presentation_type(t);
+        let param = if p.produces.as_deref().is_some_and(ui) {
+            Some("produces")
+        } else if http.as_ref().is_some_and(|h| h.produces.iter().any(|t| ui(t))) {
+            Some("http_produces")
+        } else {
+            None
+        };
+        if let Some(param) = param {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!(
+                    "{param} names {}, which only a function may answer with (kind=function)",
+                    crate::discovery::PRESENTATION_MEDIA_TYPE
+                ),
+                &p.verb,
+            );
+        }
+    }
     let runs_as_stated = p.runs_as.is_some();
     let secrets_mount = rules.secrets_mount.clone();
     let secrets_backend = state.secrets_backend.clone();

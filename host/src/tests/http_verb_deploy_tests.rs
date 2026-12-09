@@ -1072,3 +1072,48 @@ async fn a_rollback_to_http_code_under_a_plain_record_is_refused() {
         assert!(after.http.is_none(), "[{}] still plain", be.name);
     }
 }
+
+// ---- restact#279: only a function may answer with the presentation media type ----------------
+
+/// The presentation media type, written as the deploy query carries it, in its plain form and in a form that differs
+/// only in case and parameters: both name the type by type and subtype.
+const UI_FORMS: [&str; 2] = [
+    "application%2Fvnd.restact.ui%2Bjson",
+    "Application%2FVnd.Restact.UI%2BJSON%3B%20charset%3Dutf-8",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter() {
+    let st = token_on();
+    let tok = token("alice");
+    for ui in UI_FORMS {
+        for q in [format!("kind=action&produces={ui}"), format!("produces={ui}")] {
+            assert_refused(&st, &tok, &format!("{}:a", uniq("t279")), &q, "produces").await;
+        }
+        let q = format!("kind=action&http=true&http_produces=text/csv,{ui}");
+        assert_refused(&st, &tok, &format!("{}:h", uniq("t279")), &q, "http_produces").await;
+    }
+    for q in [
+        format!("kind=function&produces={}", UI_FORMS[1]),
+        format!("kind=function&http=true&http_produces={}", UI_FORMS[0]),
+        "kind=action&produces=application%2Fjson".to_string(),
+    ] {
+        let r = deploy(&st, &tok, &format!("verb={}:ok&{q}", uniq("t279"))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{q}: {}", r.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_turns_a_view_into_an_action_is_refused() {
+    let st = token_on();
+    let tok = token("alice");
+    let route = format!("{}:view", uniq("t279"));
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=function&produces={}", UI_FORMS[0])).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=action&produces={}", UI_FORMS[0])).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(r.json["restact_code"], "invalid-input", "{}", r.text);
+    assert!(r.json["detail"].as_str().unwrap_or("").contains("produces"), "{}", r.text);
+    let rec = record(&st, &route).expect("the function is still stored");
+    assert_eq!(rec.kind, "function", "the refused replacement changed nothing");
+}

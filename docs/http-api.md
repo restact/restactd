@@ -765,9 +765,12 @@ book-API demo's data plane).
 **Presentation verbs** (feature token `presentation-verbs`, always advertised): a
 `kind=function` verb deployed with `?produces=application/vnd.restact.ui+json` returns a declarative
 **UI document** — a JSON tree of components from a fixed catalog (the trust boundary) that a
-catalog-aware client renders. Such a verb carries `role: "view"` in its descriptor (unless its name
-is a reserved accessor or hook name (`on` plus an uppercase letter), where the `produces` type is the equivalent signal), so a
-client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
+catalog-aware client renders. The type is compared by type and subtype, case-insensitively and ignoring
+parameters. Only a function may declare it: a deploy of an action whose `produces`, or any `http_produces`
+entry, is the UI type is refused `400` `invalid-input` naming the parameter, and nothing is deployed. Such a
+function carries `role: "view"` in its descriptor (unless its name is a reserved accessor or hook name (`on`
+plus an uppercase letter), where the `produces` type is the equivalent signal), so a client builds its
+navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
 the presentation verbs in [the REST:ACT specification](https://github.com/restact/restact).
 
