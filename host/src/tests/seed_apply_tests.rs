@@ -471,6 +471,21 @@ fn a_coupled_anchor_another_principal_owns_refuses_the_verb() {
 
 // ------------------------------------------------------------------------------------------ order
 
+#[test]
+fn a_coupled_verb_that_fails_to_prepare_leaves_no_anchor_behind() {
+    let r = rig(ObjectBinding::Strict);
+    let d = bundle(
+        vec![verb("bad/things:run", "bad.wasm", true), verb("good/things:run", "good.wasm", false)],
+        &[("bad.wasm", b"this is not a component"), ("good.wasm", &wat_unique(934))],
+    );
+    apply(&r, &plan_for(&r, &d)).expect("an optional prepare failure does not refuse");
+    let prepared = r.probe.prepared_routes();
+    assert!(prepared.contains(&"bad/things:run".to_string()), "the refused module reached its prepare: {prepared:?}");
+    assert!(registered(&r, "good/things:run"), "control: the good verb deployed");
+    assert!(r.st.exec.object_owner("good/things").unwrap().is_some(), "control: a deployed verb's anchor is created");
+    assert!(r.st.exec.object_owner("bad/things").unwrap().is_none(), "a refused module leaves no empty anchor object");
+}
+
 /// The anchor is created outside the section (the section holds its lock and the write takes the same one), the
 /// compile runs with no section open, and the commit runs inside the section that holds the anchor.
 #[test]
@@ -577,6 +592,20 @@ fn the_plans_text_size_check_counts_member_names_and_the_owner_stamp() {
         let e = plan_text(&name, fits + 1).expect_err(&format!("name {name_len}: one byte over the executor's cap"));
         assert!(e.contains("limit"), "{e}");
     }
+}
+
+/// The running total ends the loop at the file that crosses the cap, so a file after it is never read: a third text
+/// member whose file is absent would otherwise be the reported failure.
+#[test]
+fn the_plans_running_text_total_ends_the_read_before_a_later_missing_file() {
+    let half = vec![b'x'; crate::wasm_exec::MAX_OBJECT_BYTES / 2 + 1];
+    let d = bundle(
+        vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt", "c": "absent.txt" } })],
+        &[("a.txt", &half), ("b.txt", &half)],
+    );
+    let e = seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()]).err().expect("two halves are over one object's cap").to_string();
+    assert!(e.contains("text members are"), "the running total names the size, not the missing third file: {e}");
+    assert!(!e.contains("absent.txt"), "{e}");
 }
 
 #[test]

@@ -194,19 +194,21 @@ cells() {
 # The repository's own bundles: every record and docs object compared with its manifest entry and file.
 CHECK="$RUN_DIR/check-bundles.py"
 cat >"$CHECK" <<'PY'
-import json, os, re, shutil, subprocess, sys, urllib.request, urllib.error
+import json, os, re, sys, urllib.request, urllib.error
 
 base, root, dirs = sys.argv[1], sys.argv[2], sys.argv[3:]
 bad = []
 
 def component_imports(path):
-    tool = os.environ.get("WASM_TOOLS") or shutil.which("wasm-tools")
-    if not tool:
+    # The component names each import it declares in its import section. The host reports only the
+    # granted interfaces, which would make an allow that was dropped look like a component that never asked.
+    try:
+        b = open(path, "rb").read()
+    except OSError:
         return None
-    r = subprocess.run([tool, "component", "wit", path], capture_output=True, text=True)
-    if r.returncode != 0:
+    if b"rest-act:plugin/" not in b:
         return None
-    return {"plugin/" + m for m in re.findall(r"import rest-act:plugin/(compose|object|event)@", r.stdout)}
+    return {"plugin/" + m.decode() for m in re.findall(rb"rest-act:plugin/(compose|object|event)@", b)}
 
 def get(path):
     try:
@@ -233,7 +235,7 @@ for d in dirs:
             caps = json.dumps(v["capabilities"])
             imports = component_imports(os.path.join(d, e["module"])) if e["module"].endswith(".wasm") else None
             if e["module"].endswith(".wasm") and imports is None:
-                bad.append("%s: cannot read the component's imports (wasm-tools missing?)" % route)
+                bad.append("%s: cannot read the component's imports (unreadable, or it names no rest-act:plugin interface)" % route)
                 imports = set()
             if v["kind"] != e.get("kind", "action"):
                 bad.append("%s: kind %s" % (route, v["kind"]))

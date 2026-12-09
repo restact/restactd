@@ -438,7 +438,7 @@ fn object_entries_are_written_as_anonymous_with_members_text_and_policy_as_writt
     let body = "line one\nline two \u{e9}\n";
     let m = man(vec![
         json!({ "object": "sdobj/a", "members": { "k": "v", "n": 3, "nested": { "x": [1, 2] } }, "text": { "body": "body.txt" } }),
-        json!({ "object": "sdobj/pol", "members": { "k": "p", "$policy": { "read": ["public"], "write": ["owner"] } } }),
+        json!({ "object": "sdobj/pol", "members": { "k": "p", "$policy": { "read": ["sub:alice"], "write": ["sub:alice"] } } }),
         json!({ "object": "sdobj/empty" }),
     ]);
     let b = bundle(&m, &[("body.txt", body.as_bytes())]);
@@ -457,12 +457,17 @@ fn object_entries_are_written_as_anonymous_with_members_text_and_policy_as_writt
         assert_eq!(a["nested"], json!({ "x": [1, 2] }), "[{name}] nested members as written");
         assert_eq!(a["body"], body, "[{name}] a text member is the file's text");
         assert_eq!(h.get_as("/v1/sdobj/empty", &alice).0, 200, "[{name}] an entry with no members creates an empty object");
-        // ?meta=policy is a manage gate (404 to anyone but the anonymous owner's operator), so the stored
-        // policy is observed through what it decides: read is public, write is owner-only.
+        // ?meta=policy is a manage gate (404 to anyone but the anonymous owner's operator), so the stored policy is
+        // observed through what it decides, with matchers that differ from the default (public read, owner write):
+        // only alice may read and write, though she is not the owner.
         let (c, p) = h.get("/v1/sdobj/pol");
-        assert_eq!(c, 200, "[{name}] the seeded read matcher admits an anonymous caller: {p}");
-        assert_eq!(h.put_obj("sdobj/pol", Some(&alice), r#"{"k":"alice"}"#) / 100, 4, "[{name}] the seeded write matcher is owner-only");
-        assert_eq!(h.json("/v1/sdobj/pol")["k"], "p", "[{name}] and the member is unchanged");
+        assert!(c == 401 || c == 403 || c == 404, "[{name}] the seeded read matcher refuses an anonymous caller, got {c}: {p}");
+        let (c, p) = h.get_as("/v1/sdobj/pol", &alice);
+        assert_eq!(c, 200, "[{name}] the seeded read matcher admits alice: {p}");
+        assert_eq!(h.put_obj("sdobj/pol", Some(&alice), r#"{"k":"alice"}"#) / 100, 2, "[{name}] the seeded write matcher admits alice");
+        assert_eq!(h.get_as("/v1/sdobj/pol", &alice).1.contains("\"alice\""), true, "[{name}] and her write landed");
+        let bob = mint("bob", d.path());
+        assert_eq!(h.put_obj("sdobj/pol", Some(&bob), r#"{"k":"bob"}"#) / 100, 4, "[{name}] the seeded write matcher refuses everyone else");
         // The owner is anonymous, never the tenant: alice cannot write the seeded object (and nothing is taken from her).
         let w = h.put_obj("sdobj/a", Some(&alice), r#"{"k":"alice"}"#);
         assert!(w == 401 || w == 403, "[{name}] a tenant may not write an anonymous-owned seed, got {w}");

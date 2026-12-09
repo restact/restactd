@@ -245,3 +245,48 @@ fn a_seed_racing_a_tenant_deploy_of_the_same_route_ends_with_one_owner() {
         assert!(o.contains("from-the-tenant") && !o.contains("from-the-seed"), "node {} runs the tenant's code: {o}", i + 1);
     }
 }
+
+#[test]
+fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
+    let Some(url) = database() else { return };
+    if js_runner().is_none() {
+        require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
+        return;
+    }
+    let s = suffix();
+    let route = format!("sdpgx{s}:go");
+    let anchor = format!("sdpgx{s}");
+    let mut tenant = Node::spawn(&url, None);
+    tenant.wait_up();
+    let alice = mint("alice");
+    let (c, b) = tenant.req("PUT", &format!("/v1/{anchor}"), Some(&alice), "application/json", br#"{"k":"v"}"#);
+    assert_eq!(c / 100, 2, "the tenant's anchor: {b}");
+
+    let bun = bundle(vec![json!({ "verb": route, "module": "seed.js", "optional": true })]);
+    let dirs = bun.path().to_str().unwrap().to_string();
+    let mut seeded = Node::spawn(&url, Some(&dirs));
+    // The tenant deploys without pause while the other node boots and seeds, so either order can occur.
+    let q = format!("/v1/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
+    let (mut accepted, mut attempts) = (false, 0u32);
+    let end = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < end {
+        let c = tenant.req("POST", &q, Some(&alice), "text/javascript", TENANT_JS.as_bytes()).0;
+        attempts += 1;
+        assert!(c / 100 == 2 || matches!(c, 403 | 409), "a deploy is accepted or refused as not the owner, never anything else: {c}");
+        accepted |= c / 100 == 2;
+        if text(&seeded.stdout).contains("REST:ACT host on") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    seeded.wait_up();
+    assert!(attempts > 0);
+    let want = if accepted { "alice" } else { "anonymous" };
+    for (i, n) in [&tenant, &seeded].into_iter().enumerate() {
+        assert_eq!(n.owner_as(&route, Some(&alice)), want, "node {} agrees: the owner is alice iff a tenant deploy was accepted ({attempts} attempts)", i + 1);
+        let (c, o) = n.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
+        assert_eq!(c, 200, "node {} runs {route}: {o}", i + 1);
+        let code = if accepted { "from-the-tenant" } else { "from-the-seed" };
+        assert!(o.contains(code), "node {} runs the winner's code ({code}): {o}", i + 1);
+    }
+}
