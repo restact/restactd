@@ -8619,13 +8619,13 @@ pub(crate) mod store_read_fault_tests;
 mod set_at_if_non_reader_tests;
 
 #[cfg(test)]
+mod native_attested_codes_tests;
+
+#[cfg(test)]
 mod wall_effects_tests;
 
 #[cfg(test)]
 mod write_scope_tests;
-
-#[cfg(test)]
-mod native_attested_codes_tests;
 
 #[cfg(test)]
 mod write_scope_site_tests;

@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [29]
+amends: [29, 147]
 summary: >-
   A verb may be implemented by a trusted host-registered Rust function (a native verb) that participates in resolution, run-as-caller, quota, composition and dispatch like any verb, and that an uploaded verb at the same key shadows. restactd is also a library: HostBuilder registers native verbs, custom routes and the builtin site.
 ---

@@ -119,7 +119,7 @@ accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any
 backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
 tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native root's `limits.wall_clock_ms` bounds the verbs it composes, not its own host work.
 
-A native verb's errors keep their code and status, with one exception: only the host's quota and deadline checks raise `quota` and `timeout`, so a native that returns either answers `422` `invalid-input` naming the code, with no `Retry-After`. A refusal the host itself raised in the same request, such as a composed call's `quota` or `timeout` or the commit's `quota`, keeps its status when the native passes it up.
+A native verb's errors keep their code and status, with one exception: only the host's quota and deadline checks raise `quota` and `timeout`, so a native that returns either answers `422` `invalid-input` naming the code, with no `Retry-After`. A refusal the host itself raised in the same request, such as a composed call's `quota` or `timeout` or the commit's `quota`, keeps its status when the native passes it up. A native fronting a busy or slow upstream answers `unavailable` (`503`) instead.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
