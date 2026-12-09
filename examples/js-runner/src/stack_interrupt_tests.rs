@@ -379,3 +379,34 @@ fn an_interrupt_in_a_thenable_job_is_not_a_rejection_a_catch_handler_sees() {
     let got = answer_in(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), true);
     assert_eq!(got, "jobs-error tripped=true");
 }
+
+/// 081d50c: a Unicode script class (`\p{sc=...}`, `\p{scx=...}`) whose result set cannot be allocated sent the
+/// builder's failure path back to itself, so compiling the regexp near the heap cap never returned. The script fills the heap
+/// to its cap, releases a few entries, and compiles; sweeping the entries released puts the refusal inside the builder for
+/// some count. Every call must answer, as a catchable failure, a refusal or a compiled regexp.
+#[test]
+fn c081d50c_a_script_class_compiled_at_the_heap_cap_never_hangs() {
+    let mut compiled = 0;
+    let mut refused = 0;
+    for property in ["sc=Latin", "scx=Latin", "scx=Common"] {
+        for released in 0..90 {
+            let script = format!(
+                "function invoke(i){{ var keep = []; try {{ for (;;) keep.push('x'.repeat(200) + keep.length); }} catch (e) {{}} \
+                 keep.length -= {released}; \
+                 try {{ new RegExp('\\\\p{{{property}}}', 'u'); return 'compiled'; }} catch (e) {{ return 'caught'; }} }}"
+            );
+            let got = answer(&script, MIN_SCRIPT_HEAP_BYTES, None);
+            assert_ne!(got, "hung", "\\p{{{property}}} with {released} entries released: the compile never returned");
+            assert!(
+                got == "ok:compiled" || got == "ok:caught" || got.starts_with("error:memory-limit:"),
+                "\\p{{{property}}} with {released} entries released: {got}"
+            );
+            if got == "ok:compiled" {
+                compiled += 1;
+            } else {
+                refused += 1;
+            }
+        }
+    }
+    assert!(compiled > 0 && refused > 0, "the sweep never crossed the heap cap inside a compile ({compiled} compiled, {refused} refused)");
+}

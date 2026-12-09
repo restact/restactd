@@ -114,6 +114,28 @@ macro_rules! fork_case {
     };
 }
 
+// quickjs-ng 3d5cb14: a global regexp whose lastIndex recompiles it frees the bytecode a replace had already read. The
+// unrelated regexp takes the freed block, so a replace that still reads it deletes the wrong text.
+fork_case!(a_regexp_recompiled_by_its_own_last_index_does_not_delete_with_freed_bytecode, r##"
+const regexp = new RegExp("a", "g");
+let unrelated;
+Object.defineProperty(regexp, "constructor", {
+    get() {
+        regexp.lastIndex = {
+            valueOf() {
+                regexp.compile("b", "g");
+                unrelated = new RegExp("c", "g");
+                return 0;
+            },
+        };
+        return RegExp;
+    },
+});
+assert("ccc".replace(regexp, ""), "ccc");
+assert(regexp.source, "b");
+assert(unrelated.source, "c");
+"##.to_string());
+
 // ports TelegramMessenger/quickjs@db22ea7's test
 fork_case!(new_super_is_a_syntax_error_and_super_property_new_still_works, r##"
 function is_syntax_error(src) {
