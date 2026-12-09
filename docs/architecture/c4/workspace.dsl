@@ -35,7 +35,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     registrations = component "registrations" "Schedules + topic subscriptions as registered resources." "Rust module" "Component"
                     replay_floor = component "replay_floor" "The authorization floor of event replay: a mark recorded with every change to the authority that governs…" "Rust module" "Component"
                     response_budget = component "response_budget" "A per-node byte budget for response bodies the node holds while a client reads slowly." "Rust module" "Component"
-                    site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                     sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
                     unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
                     write_scope = component "write_scope" "The invocation write scope: the Restact-Write-Scope request field bounds what one request may write." "Rust module" "Component"
@@ -324,7 +323,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_lib_registry = restactd.host.lib -> restactd.host.registry "uses" "" "Minor"
         r_lib_server = restactd.host.lib -> restactd.host.server "uses" "" "Minor"
         r_lib_shared_state = restactd.host.lib -> restactd.host.shared_state "uses" "" "Minor"
-        r_lib_site = restactd.host.lib -> restactd.host.site "uses" "" "Minor"
         r_lib_sse = restactd.host.lib -> restactd.host.sse "uses" "" "Minor"
         r_lib_store = restactd.host.lib -> restactd.host.store "uses" "" "Minor"
         r_lib_wasm_exec = restactd.host.lib -> restactd.host.wasm_exec "uses" "" "Minor"
@@ -435,8 +433,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_shared_state_app_state = restactd.host.shared_state -> restactd.host.app_state "uses" "" "Minor"
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
         r_shared_state_webhook_replay = restactd.host.shared_state -> restactd.host.webhook_replay "uses"
-        r_site_app_state = restactd.host.site -> restactd.host.app_state "uses" "" "Minor"
-        r_site_http_util = restactd.host.site -> restactd.host.http_util "uses" "" "Minor"
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
         r_store_sync = restactd.host.store -> restactd.host.sync "uses" "" "Minor"
@@ -670,7 +666,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.registrations
             include restactd.host.replay_floor
             include restactd.host.response_budget
-            include restactd.host.site
             include restactd.host.sse
             include restactd.host.store
             include restactd.host.unread_body
@@ -684,7 +679,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_management_policy
             exclude r_principal_inflight_app_state
             exclude r_replay_floor_store
-            exclude r_site_app_state
             exclude r_wasm_exec_app_state
             exclude r_wasm_exec_management
             exclude r_wasm_exec_replay_floor

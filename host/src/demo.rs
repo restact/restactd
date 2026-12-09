@@ -3,9 +3,7 @@
 use crate::*;
 
 /// The stock host's extension set. By default it registers NOTHING (behavior is
-/// byte-identical to a host without ADR-0052). Independently, setting
-/// `RESTACT_BUILTIN_SITE=1` mounts the built-in static site + the `repo_doc`
-/// in-repo-docs fallback (ADR-0106; off by default, see below). Setting
+/// byte-identical to a host without ADR-0052). Setting
 /// `RESTACT_DEMO_NATIVE=1` adds these demo surfaces, none of which exist on a
 /// default host:
 /// - the native verb `sys:objects` — a function that lists the caller's readable
@@ -24,15 +22,6 @@ use crate::*;
 ///   off-box, not an inert read like the others.
 pub(crate) fn configure_host() -> HostBuilder {
     let mut b = HostBuilder::new();
-    // ADR-0106 D2: independent of RESTACT_DEMO_NATIVE — an operator sets either,
-    // both or neither. Only `1`/`true` (trimmed, case-insensitive) turn the site
-    // on; anything else, including a typo, fails closed. Read only here, never in
-    // `run()`/`serve()`/`build_router` — an embedder fixes its own surface in code
-    // via `HostBuilder::with_builtin_site()`, and this variable has no effect on
-    // an embedding binary.
-    if env_bool("RESTACT_BUILTIN_SITE") {
-        b = b.with_builtin_site();
-    }
     let demo = env_bool("RESTACT_DEMO_NATIVE");
     if demo {
         let handler: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {

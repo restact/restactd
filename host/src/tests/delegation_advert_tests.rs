@@ -732,7 +732,7 @@ async fn m8_two_routers_from_one_state_keep_independent_recognition() {
         let obj = mine(&st, &token(&alice)).await;
         let uri = format!("/v1/{obj}");
         let (_gid, dt) = deleg(&st, &token(&alice), &bob, json!({})).await;
-        let build = |live: bool| crate::build_router_assembled(st.clone(), Vec::new(), false, live);
+        let build = |live: bool| crate::build_router_assembled(st.clone(), Vec::new(), live);
         // Live router built FIRST, dark router built LAST ...
         let (live, dark) = (build(true), build(false));
         let r = send(live.clone(), "GET", &uri, Some(&dt), None).await;
@@ -824,7 +824,7 @@ async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() 
             ),
             (
                 "dark assembled",
-                crate::build_router_assembled(on_st.clone(), routes.clone(), false, false),
+                crate::build_router_assembled(on_st.clone(), routes.clone(), false),
             ),
         ];
         for (label, router) in routers {
@@ -855,7 +855,7 @@ async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() 
         assert_eq!(hits.load(Ordering::SeqCst), 3, "[{n}] the handler ran for the verifiable ordinary-bearer controls only, never for a delegated token");
         // Three runs so far: two ordinary-bearer controls plus the no-credential control.
         // CONTROL (green today): a recognising router keeps M2's 403 for a revoked token.
-        let live = crate::build_router_assembled(on_st.clone(), routes, false, true);
+        let live = crate::build_router_assembled(on_st.clone(), routes, true);
         assert_eq!(
             call(
                 &on_st,

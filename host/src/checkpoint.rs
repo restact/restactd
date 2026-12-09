@@ -50,7 +50,7 @@ pub(crate) async fn off_gate(
 }
 
 fn not_configured() -> Response {
-    crate::site::not_found_response(ROUTE)
+    crate::http_util::not_found_response(ROUTE)
 }
 
 /// Is the interval loop configured (`RESTACT_CHECKPOINT_INTERVAL_SECS` > 0)?

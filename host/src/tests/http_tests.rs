@@ -8086,250 +8086,13 @@ async fn custom_routes_map_results_skip_bad_methods_and_catch_panics() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0106 — "the built-in static site is off by default": GREEN, pinning
-// the implemented D1-D7 behavior.
-//
-// `HostBuilder::with_builtin_site()`/`builtin_site()` and the internal
-// `build_router_with(state, custom_routes, builtin_site)` (`server/router.rs`, next to
-// `build_router`) implement the switch: `build_router_with` mounts the site
-// only when `builtin_site` is `true` — see its doc comment in `server/router.rs`.
-// Consequently:
-//   - tests that assert the site-off default pin that a fresh host mounts
-//     neither the site nor `repo_doc`;
-//   - a test whose two arms (`false`/`true`) are structurally identical
-//     (there is exactly one router shape for the case under test) pins an
-//     invariant (protocol parity, the shared 404 shape) that holds in both
-//     modes.
-// Each test below states which case it is.
+// ADR-0194 (supersedes ADR-0106) — an embedder owns `GET /` and every path
+// outside the protocol's prefixes; the 404 and the 405 beside it.
 // ═════════════════════════════════════════════════════════════════════════
 
-/// Point CWD at the repo root — the SAME target `site.rs`'s
-/// `repo_doc_serves_safelisted_files_and_listings_rejects_escapes` test
-/// uses (this crate's one other CWD-mutating test), so a race between the
-/// two (or between two of the tests below) is an idempotent overwrite to
-/// the identical path, never a destructive one. `repo_doc` resolves
-/// relative to the process CWD, so any test that reaches it (directly or
-/// via the unmatched-path fallback) needs this.
-fn adr0106_set_cwd_to_repo_root() {
-    std::env::set_current_dir(repo_root()).expect("set cwd to repo root for repo_doc");
-}
-
-async fn adr0106_send(app: axum::Router, method: &str, path: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
-    (status, headers, body)
-}
-
-/// The `detail` field of a `problem+json` body, or `""` if the body isn't one.
-fn adr0106_detail(body: &[u8]) -> String {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_string))
-        .unwrap_or_default()
-}
-
-fn adr0106_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// D3's exact 20 `GET` routes — the 10 pages, a concrete `/uses/{name}`
-/// (`mud.html`, a real file under `site/uses/`), the 3 assets, and the 6
-/// example sources.
-const ADR0106_SITE_PATHS: &[&str] = &[
-    "/",
-    "/index.html",
-    "/playground.html",
-    "/why.html",
-    "/concepts.html",
-    "/demos.html",
-    "/docs.html",
-    "/use-cases.html",
-    "/history.html",
-    "/reference.html",
-    "/uses/mud.html",
-    "/style.css",
-    "/play.js",
-    "/reference.js",
-    "/examples/hello.js",
-    "/examples/whoami.js",
-    "/examples/counter.js",
-    "/examples/hello.py",
-    "/examples/whoami.py",
-    "/examples/counter.py",
-];
-
-/// Step 0 — a characterization pin against a fixed request list, recording
-/// status/Content-Type/body-digest. Already calls `with_builtin_site()`'s
-/// stand-in (`build_router_with(..., true)`) directly, so once the
-/// implementer gives `build_router_with` its real D7 body this stays green
-/// with NO further edit — these assertions must never need editing (the ADR
-/// text: "The flip then points the same test at `with_builtin_site()`
-/// without editing its expectations").
+/// `register_route("GET", "/")` builds without panicking and serves the embedder's own body.
 #[tokio::test]
-async fn adr0106_step0_todays_builtin_site_router_characterization_pin() {
-    adr0106_set_cwd_to_repo_root();
-    let requests: &[(&str, &str)] = &[
-        ("GET", "/"),
-        ("GET", "/playground.html"),
-        ("GET", "/uses/mud.html"),
-        ("GET", "/style.css"),
-        ("GET", "/examples/hello.js"),
-        ("HEAD", "/"),
-        ("GET", "/wit/world.wit"),
-        ("GET", "/openapi"),
-        ("GET", "/src/main.rs"),
-        ("POST", "/index.html"),
-    ];
-    let mut pins: Vec<(StatusCode, Option<String>, String)> = Vec::new();
-    for (method, path) in requests {
-        let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), true);
-        let (status, headers, body) = adr0106_send(app, method, path).await;
-        let ctype = headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap().to_string());
-        pins.push((status, ctype, adr0106_hex(&body)));
-    }
-
-    assert_eq!(pins[0].0, StatusCode::OK, "GET /");
-    assert_eq!(pins[0].1.as_deref(), Some("text/html; charset=utf-8"), "GET / content-type");
-    assert_eq!(pins[1].0, StatusCode::OK, "GET /playground.html");
-    assert_eq!(pins[2].0, StatusCode::OK, "GET /uses/mud.html");
-    assert_eq!(pins[3].0, StatusCode::OK, "GET /style.css");
-    assert_eq!(pins[3].1.as_deref(), Some("text/css; charset=utf-8"), "GET /style.css content-type");
-    assert_eq!(pins[4].0, StatusCode::OK, "GET /examples/hello.js");
-    assert_eq!(pins[5].0, StatusCode::OK, "HEAD /");
-    assert_eq!(pins[6].0, StatusCode::OK, "GET /wit/world.wit");
-    assert_eq!(pins[6].1.as_deref(), Some("text/plain; charset=utf-8"), "GET /wit/world.wit content-type");
-    assert_eq!(pins[7].0, StatusCode::OK, "GET /openapi (directory listing)");
-    assert_eq!(pins[7].1.as_deref(), Some("text/html; charset=utf-8"), "GET /openapi content-type");
-    assert_eq!(pins[8].0, StatusCode::NOT_FOUND, "GET /src/main.rs — refused by repo_doc");
-    assert_eq!(pins[9].0, StatusCode::METHOD_NOT_ALLOWED, "POST /index.html");
-
-    // Cheap self-check that the digests read real, distinct content rather
-    // than a constant.
-    assert_ne!(pins[0].2, pins[1].2, "/ and /playground.html must not be byte-identical");
-}
-
-/// Step 1 — a fresh `HostBuilder` defaults to the site OFF.
-/// Pins that `GET /` 404s by default rather than serving the site.
-#[tokio::test]
-async fn adr0106_default_builder_has_no_site_get_slash_404s() {
-    for builder in [crate::HostBuilder::new(), crate::HostBuilder::default()] {
-        let on = builder.builtin_site();
-        assert!(!on, "a fresh HostBuilder must default to the site OFF (this already holds: D1's derive)");
-        let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), on);
-        let (status, _headers, body) = adr0106_send(app, "GET", "/").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "GET / must 404 by default (ADR-0106 D1/D4)");
-        assert_eq!(adr0106_detail(&body), "no resource at /");
-    }
-}
-
-/// Step 2 — every one of D3's 20 site paths 404s by default, with a paired
-/// control proving the table names real routes.
-#[tokio::test]
-async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
-    for path in ADR0106_SITE_PATHS {
-        let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), false);
-        let (status, _headers, body) = adr0106_send(app, "GET", path).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{path} must 404 by default");
-        assert_eq!(adr0106_detail(&body), format!("no resource at {path}"), "{path}'s 404 detail");
-    }
-
-    // Paired control: the SAME 20 paths, site on, are answered by the site
-    // handler — 200, or the handler's OWN refusal detail, never the shared
-    // "no resource at …" shape.
-    for path in ADR0106_SITE_PATHS {
-        let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), true);
-        let (status, _headers, body) = adr0106_send(app, "GET", path).await;
-        let detail = adr0106_detail(&body);
-        assert!(
-            status == StatusCode::OK || !detail.starts_with("no resource at"),
-            "{path} with the site on must be answered by the site handler, not the shared \
-             fallback shape; got {status} {detail:?}"
-        );
-    }
-}
-
-/// Step 3 - no repo-doc disclosure by default, with a positive control
-/// (a fixture tree of `<dir>/README.md` files, never the live repo's prose)
-/// proving the fixture CAN disclose.
-#[tokio::test]
-async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
-    const SAFE_DIRS: &[&str] = &["openapi", "examples", "conformance", "wit", "docs"];
-    let tree = tempfile::tempdir().expect("fixture repo tree");
-    for dir in SAFE_DIRS {
-        std::fs::create_dir_all(tree.path().join(dir)).unwrap();
-        std::fs::write(
-            tree.path().join(dir).join("README.md"),
-            format!("# Fixture {dir} marker\n\nBody text for {dir}.\n"),
-        )
-        .unwrap();
-    }
-    // `spec/` exists in the tree but is not safelisted: 404 even with the site on.
-    std::fs::create_dir_all(tree.path().join("spec/decisions")).unwrap();
-    std::fs::write(tree.path().join("spec/decisions/README.md"), "# Fixture spec-decisions marker\n").unwrap();
-    {
-        let app = crate::build_router_rooted(fresh_state(), Vec::new(), true, false, Some(tree.path().to_path_buf()));
-        let (status, _h, body) = adr0106_send(app, "GET", "/spec/decisions/README.md").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "/spec/decisions/README.md must 404 even with the site on");
-        assert!(
-            !String::from_utf8_lossy(&body).contains("Fixture spec-decisions marker"),
-            "spec content must never be served"
-        );
-    }
-    for dir in SAFE_DIRS {
-        let real = std::fs::read_to_string(tree.path().join(dir).join("README.md")).unwrap();
-        let fingerprint = real
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or_else(|| panic!("{dir}/README.md has no non-blank line"))
-            .to_string();
-
-        let st = fresh_state();
-        let app = crate::build_router_rooted(st, Vec::new(), false, false, Some(tree.path().to_path_buf()));
-        let (status, _h, body) = adr0106_send(app, "GET", &format!("/{dir}/README.md")).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "/{dir}/README.md must 404 by default");
-        assert!(
-            !String::from_utf8_lossy(&body).contains(&fingerprint),
-            "/{dir}/README.md's content must never appear in the default 404 body"
-        );
-
-        let st2 = fresh_state();
-        let app2 = crate::build_router_rooted(st2, Vec::new(), false, false, Some(tree.path().to_path_buf()));
-        let (status2, _h2, body2) = adr0106_send(app2, "GET", &format!("/{dir}")).await;
-        assert_eq!(status2, StatusCode::NOT_FOUND, "/{dir} listing must 404 by default");
-        assert!(
-            !String::from_utf8_lossy(&body2).contains("README.md"),
-            "/{dir}'s listing must not name README.md by default"
-        );
-
-        // Positive control: with the site on, the same fixture DOES disclose.
-        let st3 = fresh_state();
-        let app3 = crate::build_router_rooted(st3, Vec::new(), true, false, Some(tree.path().to_path_buf()));
-        let (status3, _h3, body3) = adr0106_send(app3, "GET", &format!("/{dir}/README.md")).await;
-        assert_eq!(status3, StatusCode::OK, "/{dir}/README.md must be served with the site on (fixture check)");
-        assert!(
-            String::from_utf8_lossy(&body3).contains(&fingerprint),
-            "positive control: real content must appear with the site on"
-        );
-    }
-}
-
-/// Step 4 (main arm) — `register_route("GET", "/")` on a default builder
-/// must build without panicking and serve the embedder's own body.
-/// `/` is free by default (the site is off), so an embedder's own `GET /`
-/// route builds cleanly instead of colliding with axum's own "Overlapping
-/// method route" panic.
-#[tokio::test]
-async fn adr0106_get_slash_is_free_by_default() {
+async fn adr0194_get_slash_is_free_for_an_embedder() {
     let mut builder = crate::HostBuilder::new().register_route(
         "GET",
         "/",
@@ -8337,126 +8100,32 @@ async fn adr0106_get_slash_is_free_by_default() {
             Ok(crate::RouteResponse::json(b"{\"embedder\":true}".to_vec()))
         }),
     );
-    let on = builder.builtin_site();
     let routes = builder.take_routes();
     let st = fresh_state();
-    let app = crate::build_router_with(st, routes, on);
-    let (status, _h, body) = adr0106_send(app, "GET", "/").await;
+    let app = crate::build_router_with(st, routes);
+    let (status, _h, body) = adr0194_send(app, "GET", "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("\"embedder\":true"));
 }
 
-/// Step 4 (paired control) — the SAME registration, with the site
-/// explicitly on, still panics — proving the main-arm test above reaches
-/// axum's real collision panic rather than something else. Passes now
-/// (this is already true today).
-#[test]
-#[should_panic(expected = "Overlapping method route")]
-fn adr0106_get_slash_still_panics_with_the_site_on() {
-    let mut builder = crate::HostBuilder::new().with_builtin_site().register_route(
-        "GET",
-        "/",
-        std::sync::Arc::new(|_rc: crate::RouteContext| {
-            Ok(crate::RouteResponse::json(b"{\"embedder\":true}".to_vec()))
-        }),
-    );
-    let on = builder.builtin_site();
-    let routes = builder.take_routes();
+/// With no embedder `/`, `POST /` is 404 (nothing matches, so there is no 405 to give). With an embedder's
+/// `GET /`, `POST /` is 405, like any other custom route.
+#[tokio::test]
+async fn adr0194_post_slash_is_404_without_an_embedder_and_405_with_one() {
     let st = fresh_state();
-    let _ = crate::build_router_with(st, routes, on);
-}
-
-/// Step 5 — 404 shape identity between modes, expressed as a DIRECT
-/// response comparison (never hand-copied JSON), for a path outside
-/// `repo_doc`'s safelist. D4's `detail` echoes the request path, so a
-/// byte-for-byte match is only achievable — and only meaningful — for the
-/// SAME literal path compared ACROSS modes; this includes the ADR's own
-/// illustrative path (`/src/main.rs`, D4's "e.g." example of a repo_doc
-/// refusal) as one of the two paths checked. Passes now (both modes are
-/// literally the same router under the stub); must stay true once D4's
-/// shared `site::not_found` lands.
-#[tokio::test]
-async fn adr0106_404_shape_identity_between_modes_for_the_same_path() {
-    adr0106_set_cwd_to_repo_root();
-    for path in ["/nope", "/src/main.rs"] {
-        let st_default = fresh_state();
-        let app_default = crate::build_router_with(st_default, Vec::new(), false);
-        let (status_d, headers_d, body_d) = adr0106_send(app_default, "GET", path).await;
-
-        let st_site = fresh_state();
-        let app_site = crate::build_router_with(st_site, Vec::new(), true);
-        let (status_s, headers_s, body_s) = adr0106_send(app_site, "GET", path).await;
-
-        assert_eq!(status_d, status_s, "{path}: status must match between modes");
-        assert_eq!(
-            headers_d.get(header::CONTENT_TYPE),
-            headers_s.get(header::CONTENT_TYPE),
-            "{path}: Content-Type must match between modes"
-        );
-        assert_eq!(body_d, body_s, "{path}: body bytes must match between modes");
-    }
-}
-
-/// Step 6 / D5 — the protocol routes are unaffected by the switch: status +
-/// Content-Type match pairwise between modes, for every route D5 lists.
-/// Passes now (both modes are the same router under the stub); must stay
-/// true once the switch actually does something.
-#[tokio::test]
-async fn adr0106_protocol_routes_unchanged_between_modes() {
-    const ROUTES: &[(&str, &str)] = &[
-        ("GET", "/healthz"),
-        ("GET", "/readyz"),
-        ("GET", "/.well-known/restact"),
-        ("GET", "/openapi.json"),
-        ("GET", "/v1"),
-        ("OPTIONS", "/v1"),
-        ("GET", "/v1/modules"),
-        ("GET", "/v1/some-object"),
-        ("GET", "/v1/schedules"),
-        ("GET", "/v1/subscriptions"),
-        ("GET", "/operations"),
-        ("GET", "/admin/reset"),
-        ("GET", "/admin/checkpoint"),
-    ];
-    for (method, path) in ROUTES {
-        let st_default = fresh_state();
-        let app_default = crate::build_router_with(st_default, Vec::new(), false);
-        let (status_d, headers_d, _) = adr0106_send(app_default, method, path).await;
-
-        let st_site = fresh_state();
-        let app_site = crate::build_router_with(st_site, Vec::new(), true);
-        let (status_s, headers_s, _) = adr0106_send(app_site, method, path).await;
-
-        assert_eq!(status_d, status_s, "{method} {path}: status must match between modes");
-        assert_eq!(
-            headers_d.get(header::CONTENT_TYPE),
-            headers_s.get(header::CONTENT_TYPE),
-            "{method} {path}: Content-Type must match between modes"
-        );
-    }
-}
-
-/// Step 8 — methods. On a default router with NO embedder `/`, `POST /` is
-/// 404 (no route matches at all, so there's no 405 to give — the site's
-/// GET-only `/` no longer exists). With an embedder's `GET /`, `POST /` is
-/// 405, like any other custom route.
-#[tokio::test]
-async fn adr0106_methods_post_slash_404_by_default_405_with_embedder() {
-    let st = fresh_state();
-    let app = crate::build_router_with(st, Vec::new(), false);
-    let (status, _h, _b) = adr0106_send(app, "POST", "/").await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "POST / with no site and no embedder / must 404, not 405");
+    let app = crate::build_router_with(st, Vec::new());
+    let (status, _h, _b) = adr0194_send(app, "POST", "/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "POST / with no embedder / must 404, not 405");
 
     let mut builder = crate::HostBuilder::new().register_route(
         "GET",
         "/",
         std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec()))),
     );
-    let on = builder.builtin_site();
     let routes = builder.take_routes();
     let st2 = fresh_state();
-    let app2 = crate::build_router_with(st2, routes, on);
-    let (status2, _h2, _b2) = adr0106_send(app2, "POST", "/").await;
+    let app2 = crate::build_router_with(st2, routes);
+    let (status2, _h2, _b2) = adr0194_send(app2, "POST", "/").await;
     assert_eq!(status2, StatusCode::METHOD_NOT_ALLOWED, "POST / with an embedder GET / must be 405");
 }
 

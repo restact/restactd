@@ -89,22 +89,14 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// Build the application router, choosing whether the built-in static site +
-/// `repo_doc` fallback are mounted (ADR-0106). `build_router` (below) is a thin
-/// wrapper that passes `false`, so its nine existing test call sites keep
-/// exercising the production default; only `serve()` passes the builder's own
-/// [`HostBuilder::builtin_site`] flag.
-pub(crate) fn build_router_with(
-    state: Arc<AppState>,
-    custom_routes: Vec<RouteSpec>,
-    builtin_site: bool,
-) -> axum::Router {
+/// Build the application router. Every path the host does not route answers the one 404 (ADR-0194).
+pub(crate) fn build_router_with(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Router {
     // ADR-0109 D12: the grants API, the exchange and recognition are mounted
     // exactly when the host advertises `delegated-tokens` (it can sign and the
     // operator has not switched delegation off): one predicate, so the
     // advertisement, the routes and authentication cannot disagree.
     let grants_live = grants::delegation_live(&state);
-    build_router_assembled(state, custom_routes, builtin_site, grants_live)
+    build_router_assembled(state, custom_routes, grants_live)
 }
 
 /// #863: PostgreSQL cannot store U+0000, so a URL path naming it (`%00` is the only spelling of a
@@ -132,25 +124,7 @@ async fn restore_guard(State(state): State<Arc<AppState>>, req: axum::extract::R
 
 /// [`build_router_with`] plus the one switch the delegation PRs move: whether
 /// the grants API (`/v1/tokens/grants`, ADR-0109 D2) is mounted live or dark.
-pub(crate) fn build_router_assembled(
-    state: Arc<AppState>,
-    custom_routes: Vec<RouteSpec>,
-    builtin_site: bool,
-    grants_live: bool,
-) -> axum::Router {
-    build_router_rooted(state, custom_routes, builtin_site, grants_live, None)
-}
-
-/// [`build_router_assembled`] with the directory the built-in site's `repo_doc`
-/// fallback serves from. `None` (every production caller) is the process working
-/// directory; tests pass a fixture tree.
-pub(crate) fn build_router_rooted(
-    state: Arc<AppState>,
-    custom_routes: Vec<RouteSpec>,
-    builtin_site: bool,
-    grants_live: bool,
-    repo_root: Option<std::path::PathBuf>,
-) -> axum::Router {
+pub(crate) fn build_router_assembled(state: Arc<AppState>, custom_routes: Vec<RouteSpec>, grants_live: bool) -> axum::Router {
     let mut router = axum::Router::new()
         .route(
             "/healthz",
@@ -168,15 +142,6 @@ pub(crate) fn build_router_rooted(
                 .options(|| async { options_response(PROBE_METHODS) })
                 .fallback(|| async { not_allowed(PROBE_METHODS) }),
         );
-    // ADR-0106 D1/D3/D7: the built-in static site (10 pages, the use-case
-    // route, 3 assets, 6 example sources — `site::site_routes()`) is merged
-    // ONLY when the switch is on, and BEFORE the custom-route loop below, so
-    // a site-on collision with an embedder's own route still panics at the
-    // same point it always has. Off by default: none of those paths exist,
-    // and they are ordinary custom-route territory for an embedder.
-    if builtin_site {
-        router = router.merge(site::site_routes());
-    }
     // Path-scoped sub-token mint (ADR-0092 D2): a strictly-attenuated,
     // read-only, single-prefix-confined, short-lived credential minted from an
     // authenticated caller's own authority. A static route, like `/v1/modules`
@@ -195,7 +160,7 @@ pub(crate) fn build_router_rooted(
         // falling through to the `/v1/{*path}` data plane, where a deployed
         // `tokens/...` accessor could capture a client's bearer posted to the
         // well-known mint path.
-        router = router.route("/v1/tokens/sub", axum::routing::any(site::not_found));
+        router = router.route("/v1/tokens/sub", axum::routing::any(not_found));
     }
     router = router
         .route(
@@ -333,24 +298,8 @@ pub(crate) fn build_router_rooted(
     // object can never be created where they will live. Dark (every method,
     // `404`) until delegation is advertised.
     router = router.merge(if grants_live { grants::live_routes() } else { grants::dark_routes() });
-    // ADR-0106 D4: the site's own `repo_doc` fallback — curated read-only
-    // access to in-repo docs (the OpenAPI
-    // extension, examples, conformance, WIT) so the static site's
-    // `../openapi/`, `../conformance/`, etc. links resolve same-origin. Safelisted
-    // top-level dirs only, with canonicalized containment. Mounted only when
-    // the site is on; a site-less host gets `site::not_found`, the SAME
-    // problem+json shape `repo_doc` already gives for any path outside its
-    // safelist (`site::not_found_response`), so a client cannot tell "site
-    // off" from "no such resource". Both accept any method, like today's
-    // `repo_doc`.
-    router = if builtin_site {
-        router.fallback(move |uri: axum::http::Uri| {
-            let root = repo_root.clone();
-            async move { site::repo_doc_in(root, uri).await }
-        })
-    } else {
-        router.fallback(site::not_found)
-    };
+    // Every unrouted path, whatever the method, is the same 404 (ADR-0194 D2).
+    router = router.fallback(not_found);
     // axum's body-limit rejection is a bare text 413; answer it as the problem document every
     // other request-size refusal is. Layered here, before the embedder routes and the MCP facet
     // exist, so their own 413 bodies are never rewritten.
@@ -413,14 +362,10 @@ pub(crate) fn build_router_rooted(
         .with_state(state)
 }
 
-/// The production default: the built-in site off (ADR-0106 D1). Kept as its
-/// own entry point for its nine existing test call sites (`http_tests` ×6,
-/// `spans_tests` ×2, `mcp_facet` ×1) — `serve()` calls `build_router_with`
-/// directly with the builder's own flag, so this wrapper has no non-test
-/// caller any more.
+/// The test entry point; `serve()` calls `build_router_with` directly.
 #[cfg(test)]
 pub(crate) fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Router {
-    build_router_with(state, custom_routes, false)
+    build_router_with(state, custom_routes)
 }
 
 // One method list per fixed route: OPTIONS and the 405 `Allow` both read it.

@@ -13,9 +13,6 @@
 //! response and a function's `?input=` content schema are bare refs to it ([`apply_schemas`]),
 //! so the document size is independent of route length times ref count.
 //!
-//! The dev-mode `repo_doc` static fallback ([`crate::site`]) is NOT the canonical
-//! OpenAPI surface — this generated document is.
-//!
 //! ## Operator-supplied base document (ADR-0055)
 //!
 //! `RESTACT_OPENAPI_SPEC=<path>` names an operator-authored OpenAPI 3.1 document

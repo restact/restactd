@@ -360,19 +360,11 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0106 test plan step 7 — the unmatched-path span pin above, and an
-// embedder route's `http.route`, parameterized/checked over BOTH the
-// site-off and site-on modes (D7: the fallback changes which closure
-// answers but stays outside the span layer either way, so the span shape
-// must be identical). Uses `crate::build_router_with` (`server/router.rs`, next to
-// `build_router`; see its doc comment and the block comment above
-// `adr0106_send` in `http_tests.rs`): it mounts the site only when
-// `builtin_site` is `true`, so `/` is free by default and the
-// embedder-route test below builds cleanly and records `http.route="/"`.
+// The unmatched-path span, and an embedder route's `http.route` (ADR-0194).
 // ═════════════════════════════════════════════════════════════════════════
 
-fn router_with(state: &Arc<AppState>, builtin_site: bool) -> axum::Router {
-    crate::build_router_with(state.clone(), Vec::new(), builtin_site)
+fn router_with(state: &Arc<AppState>) -> axum::Router {
+    crate::build_router_with(state.clone(), Vec::new())
 }
 
 async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) {
@@ -382,36 +374,28 @@ async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) 
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// Pins that the unmatched-path shape holds identically in both arms even
-/// though `builtin_site` genuinely changes what the router mounts.
+/// An unmatched path records no `http.route`: the fallback answers outside the matched-route span field.
 #[tokio::test]
-async fn adr0106_http_server_span_omits_http_route_on_unmatched_path_in_both_modes() {
-    for builtin_site in [false, true] {
-        let (layer, _guard) = install_capture();
-        let st = js_state();
-        let req = Request::builder()
-            .method("GET")
-            .uri("/totally-bogus-unregistered-path-xyz")
-            .header("host", "example.test")
-            .body(Body::empty())
-            .unwrap();
-        let (s, _) = send_on(router_with(&st, builtin_site), req).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "builtin_site={builtin_site}");
+async fn adr0194_http_server_span_omits_http_route_on_unmatched_path() {
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+    let req = Request::builder()
+        .method("GET")
+        .uri("/totally-bogus-unregistered-path-xyz")
+        .header("host", "example.test")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _) = send_on(router_with(&st), req).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
-        let servers = layer.spans_named("http.server");
-        assert_eq!(servers.len(), 1, "builtin_site={builtin_site}; captured: {:?}", layer.spans());
-        assert!(
-            !servers[0].fields.contains_key("http.route"),
-            "builtin_site={builtin_site}: an unmatched route must record NO http.route field"
-        );
-    }
+    let servers = layer.spans_named("http.server");
+    assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
+    assert!(!servers[0].fields.contains_key("http.route"), "an unmatched route must record NO http.route field");
 }
 
-/// `/` is free by default (the site is off), so building the router with
-/// an embedder `GET /` succeeds and records `http.route="/"` — see this
-/// section's header comment.
+/// An embedder's `GET /` records `http.route="/"`.
 #[tokio::test]
-async fn adr0106_embedder_get_slash_records_http_route() {
+async fn adr0194_embedder_get_slash_records_http_route() {
     let (layer, _guard) = install_capture();
     let st = js_state();
     let mut builder = crate::HostBuilder::new().register_route(
@@ -419,9 +403,8 @@ async fn adr0106_embedder_get_slash_records_http_route() {
         "/",
         std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec()))),
     );
-    let on = builder.builtin_site();
     let routes = builder.take_routes();
-    let app = crate::build_router_with(st.clone(), routes, on);
+    let app = crate::build_router_with(st.clone(), routes);
     let req = Request::builder()
         .method("GET")
         .uri("/")
