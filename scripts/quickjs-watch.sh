@@ -6,7 +6,7 @@
 # release merged (examples/js-runner/quickjs/README.md). Missing, empty or malformed input fails closed.
 #
 # Inputs (each overridable so the selftest needs neither the registry nor the network):
-#   QUICKJS_WATCH_VENDORED    vendored version, e.g. 0.16.2 (default: read from the vendored rquickjs-sys)
+#   QUICKJS_WATCH_VENDORED    vendored version, e.g. 0.18.0 (default: read from the vendored rquickjs-sys)
 #   QUICKJS_WATCH_RQUICKJS    pinned rquickjs crate version (default: examples/js-runner/Cargo.lock)
 #   QUICKJS_WATCH_ADVISORIES  file with the advisories JSON (default: gh api .../security-advisories)
 #   QUICKJS_WATCH_LATEST      version of the latest upstream release (default: gh api .../releases/latest)

@@ -13,19 +13,47 @@ workspace `exclude` so clippy and the manifest guards never treat third-party co
 | `crate-patches/NNNN-<slug>.patch` | A second series, relative to the crate root and applied there, for `build.rs` alone (ADR-0182). It only tells cargo which files the build compiles, so it never changes what is compiled or how. Each carries `Upstream:` and `License: MIT` trailers. |
 | `POLL-INVENTORY.md` | Every audited loop and bulk call: where it is at the base commit, its class, the patch that polls it or the follow-up issue, and the test cells that cover it. Hand-written; update it with every series change. |
 | `tests/bug1672/` | The tests the backported upstream PRs add for the hunks the series took, byte for byte as the PRs have them, under quickjs-ng's licence (MIT, `rquickjs-sys/quickjs/LICENSE`). From #1756 @ `95c68fb9b28eaa73c173cdba5530dce32dee29c8`: `Array.prototype.{concat,copyWithin,flat,join,reverse,sort}.js`. From #1857 @ `109ec0a2ebb01c5897a506d75ddf1a567e1ee45e`: `Array.prototype.sort-default-comparison.js`, `JSON.{parse,rawJSON,rawJSON-1,rawJSON-2,rawJSON-3,stringify}.js`, `TypedArray.prototype.set.js`. They are not part of the crate, and `check-quickjs-vendor` does not cover them; `make quickjs-upstream-test` copies them into upstream's `tests/bug1672/` before it runs the suite. |
-| `tests/memlimit/` | The memory-limit cells: `memlimit-asan.c` fails the engine's allocator at every point of a script, a parse or a finalizer and checks that nothing crashes, leaks or hands script the exception marker. `run.sh` builds the vendored engine with clang under ASan and UBSan and runs one process per cell (`make quickjs-memlimit-asan`; ADR-0182). `cae8e980_atom_allocation_failure` (its fix is not in the series yet) and `cd4a9d4c_exception_value_not_stored` (a stored marker is a wrong value, not a memory fault, and the catch-all fix costs more than the budget, so it is left out) are skipped by name. |
+| `tests/memlimit/` | The memory-limit cells: `memlimit-asan.c` fails the engine's allocator at every point of a script, a parse or a finalizer and checks that nothing crashes, leaks or hands script the exception marker. `run.sh` builds the vendored engine with clang under ASan and UBSan and runs one process per cell (`make quickjs-memlimit-asan`; ADR-0182). `cd4a9d4c_exception_value_not_stored` (a stored marker is a wrong value, not a memory fault, and the catch-all fix costs more than the budget, so it is left out) are skipped by name. |
 | `LICENSE-rquickjs` | The rquickjs MIT notice (the crate ships none). QuickJS's own licence stays at `rquickjs-sys/quickjs/LICENSE`. |
 
 Left out (`EXCLUDE`): the 2.8 MB prebuilt `vendor/wasi-libc/lib/libc.a` (the runner builds against the WASI SDK, never
 this), the docs site, upstream CI files, the crate's `Cargo.lock`, and the version-control metadata files, which would
 change what git tracks or ignores.
 
+## Provenance and the series
+
+`SOURCE` pins rquickjs-sys 0.15.0, which vendors quickjs-ng at `d06a85c` (48 commits past v0.18.0; `quickjs.h` says 0.18.0).
+Upstream gained, in that range, a keyed hash (atoms, Map and Set, shapes, property tables), an uncatchable out of memory
+(`90aa2c4`) and uncatchable InternalError (`db0fe52`), entropy for `Math.random` through `wasi:random/random`, and several
+of the fixes this series used to carry. A patch whose fix upstream now has is dropped; one that upstream covers only in
+part is reduced to what is left, and says so in its header.
+
+| Patches | What | At `d06a85c` |
+|---|---|---|
+| 0001, 0006, 0009-0021, 0023, 0025, 0027-0032, 0034-0036, 0080-0085 | The weighted interrupt poll and the polls and charges of the builtins ([POLL-INVENTORY.md](POLL-INVENTORY.md)). | Ours, rebased. 0013 passes the context to the interrupt handler, as upstream's callback now does. 0012 and 0080 sit on upstream's `JS_IteratorNext1`. |
+| 0002 | An uncatchable error runs no script while it is built or propagates. | Re-derived: a native-frame InternalError is marked before its backtrace is built. |
+| 0003-0005 | Backports of the unmerged upstream PRs #1791, #1756 and #1857. | Rebased; still unmerged upstream. |
+| 0007, 0008, 0024 | String search and comparison, and the hash of long strings and ropes. | Rebased onto upstream's `memchr`, `memcmp` and cached string hash; their units are re-measured against the new base before the series lands. |
+| 0033 | The stack limit's overflow is uncatchable and polls at once. | Hand-ported onto upstream's `update_stack_limit`. |
+| 0022, 0026 | Mix the high bits of a number key's hash. | Dropped: `c8b37fa` keys every Map and Set key. |
+| 0040, 0044, 0048, 0049, 0054, 0094 | Fork and upstream use-after-free and slice fixes. | Dropped: `16ae782`, `4589fdb`, `b15a5f1`, `b3f3934`, `9520aeb`, `25a005b`. |
+| 0096-0098 | Three memory fixes of restactd#2036 (`3d5cb14`, `e22ce4d`, `081d50c`). | Upstream; not in this series. |
+| 0041 | Verify the return address of a finally block. | Reduced: `01df546` refuses `new super()`; the return-address check stays as defence in depth. |
+| 0042 | Async generator return state and async module continuations. | Reduced: `a13b615` hides the continuations from `CallSite.getFunction()`; the state checks stay. |
+| 0045 | A suspending opcode in a normal function's frame throws. | Reduced: `010d0fb` refuses `await using` in the parser; the runtime guard stays. |
+| 0046 | Stop the compile at a closure variable that cannot be added. | Reduced: `c835951` and `691775b` carry the limits and the error flag; the index checks stay, since the read of `closure_var[-1]` happens before the flag is read. |
+| 0047 | Take back a variable whose hash table cannot grow. | Reduced: `1a15283` sets the error flag; the undo of `var_count` stays. |
+| 0037-0039, 0043, 0050-0053, 0060-0074, 0086-0093 | Fork fixes for memory-limit and parser failures. | Carried (0038 and 0060 rebased by hand). |
+| 0101 | Free the value `drop()` skips from a built-in iterator. | Ours; upstream leaks it. |
+
+Numbers are final at merge, and gaps stay. 0095 (restactd#1578) is not in the series.
+
 ## Memory-safety fixes ported from the Telegram fork
 
-Patches 0060 onward carry the fixes of TelegramMessenger/quickjs (John Preston, with two by Artem Kolnogorov), published in
+Patches 0037 to 0039, 0043, 0050 to 0053 and 0060 onward carry the fixes of TelegramMessenger/quickjs (John Preston, with two by Artem Kolnogorov), published in
 quickjs-ng/quickjs#1917 under "under a memory limit", for a script that fills the heap cap and so picks which allocation fails.
 One patch is one fork commit (or two that touch the same lines) and its header names the commit and the author. Out of memory
-stays a catchable `InternalError` here (ADR-0171); the fork's change that makes it uncatchable is not ported. The one guard that
+is uncatchable, as in the fork: quickjs-ng `90aa2c4` came with the base, so the call ends `memory-limit` (ADR-0179). The one guard that
 differs is the backstop for a native that returns an exception with nothing thrown: it throws an error marked uncatchable, as
 patch 0002 does for an interrupt, so a returned marker never reaches script as an error (a native that stores the marker as a property value is the case the cd4a9d4c skip leaves open). It runs where an exception is read (`JS_GetException`, the
 catch decision in `JS_CallInternal`), and the promise paths that would run a handler stop on it instead. Async generators and
@@ -40,9 +68,8 @@ bytecode hold in `js_regexp_exec` (1% of a global match, unreachable once the co
 Patches 0086 to 0093 are more Telegram-fork fixes: the teardown of a `WeakMap` entry keyed by a symbol, three leaks on
 out-of-memory paths (`setPrototypeOf`, `Promise.allSettled` and `any`, a lazy prototype property assigned), and four
 parser fixes (the 16-bit scope count, `f?.()` through `with`, the colon after a destructuring key, `yield` in the
-first `using` declaration). Patch 0094 is quickjs-ng's own fix for freeing a `WeakMap` whose values are symbols.
-quickjs-ng's master has none of the fixes in 0086 to 0093, so a rebase onto it keeps them; 0093 does not apply there as written and
-is ported by hand at that rebase.
+first `using` declaration). quickjs-ng's own fix for freeing a `WeakMap` whose values are symbols (`25a005b`) is in the base, so
+its patch, 0094, is gone. None of the fixes in 0086 to 0093 is in the base.
 
 ## The check
 
