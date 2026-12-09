@@ -260,8 +260,10 @@ function hostileDiscovery() {
     route: evil("route"),
     verb: {
       name: evil("name"), kind: evil("kind"), binding: evil("binding"), sourceMediaType: evil("media"),
-      description: evil("desc"), produces: evil("produces"), calls: [evil("calls"), evil("calls")],
-      grants: { llm: evil("grant"), object: evil("grant") }, inputs: evil("inputs"), outputs: evil("outputs"),
+      // The descriptor fields the host really emits (discovery.rs, x-restact schema).
+      capabilities: { interfaces: [evil("iface"), evil("iface")] },
+      callGraph: [{ verb: evil("cgverb"), kind: evil("cgkind") }],
+      runsAs: evil("runsas"), requiresFeatures: [evil("reqfeat")], produces: evil("produces"),
     },
   });
   return {
@@ -299,9 +301,67 @@ test("every Discovery-panel value from a hostile host goes through esc()", async
   for (const tag of ["route", "kind", "binding", "path", "version", "feature"]) {
     assert.ok(shown(tag), tag + " values must be rendered, escaped");
   }
-  // The panel is the discovery view: it also shows the declarations (and self-check results).
-  const declared = ["desc", "produces", "calls", "grant", "inputs", "outputs", "openapi"].filter(shown);
-  assert.ok(declared.length > 0, "the Discovery panel must render verb declarations, escaped; rendered none of them");
+  // The declares column: each real descriptor field of a verb is rendered in that verb's row, escaped.
+  const row = env.log.html.find((h) => /alert\(route\d+\)/.test(h)) || "";
+  const missing = ["iface", "cgverb", "cgkind", "runsas", "reqfeat", "produces"].filter(
+    (tag) => !new RegExp("&lt;script&gt;alert\\(" + tag + "\\d+\\)&lt;/script&gt;&quot;&#39;&amp;&lt;img").test(row));
+  assert.deepStrictEqual(missing, [], "the verb rows must render these declaration fields, escaped");
+});
+
+test("index.html carries a strict CSP, no inline handlers and no third-party assets", () => {
+  const html = readFileSync(join(dir, "index.html"), "utf8");
+  const m = html.match(/<meta[^>]*http-equiv=["']Content-Security-Policy["'][^>]*content=["']([^"']*)["']/i);
+  assert.ok(m, "index.html must have a Content-Security-Policy meta tag");
+  const d = Object.fromEntries(m[1].split(";").map((x) => x.trim()).filter(Boolean).map((x) => { const [k, ...v] = x.split(/\s+/); return [k, v]; }));
+  assert.deepStrictEqual(d["default-src"], ["'self'"]);
+  assert.deepStrictEqual(d["script-src"], ["'self'"], "script-src must be 'self' only, no 'unsafe-inline'");
+  assert.ok(d["connect-src"] && d["connect-src"].includes("http:") && d["connect-src"].includes("https:"), "connect-src must allow http: and https:");
+  assert.deepStrictEqual(d["object-src"], ["'none'"]);
+  assert.deepStrictEqual(d["base-uri"], ["'none'"]);
+  assert.ok(!/<[^>]*\son[a-z]+\s*=/i.test(html), "no inline on* handler attributes");
+  const ext = [...html.matchAll(/<link[^>]*href=["'](https?:)?\/\/[^"']*["'][^>]*>/gi)].map((x) => x[0]);
+  assert.deepStrictEqual(ext, [], "no third-party stylesheet, font or preconnect link");
+  const css = readFileSync(join(dir, "style.css"), "utf8");
+  assert.ok(!/@import|url\(\s*["']?(https?:)?\/\//i.test(css), "style.css must not load a remote asset");
+});
+
+test("every fetch passes redirect: error", async () => {
+  const env = makeEnv({
+    search: "?host=" + encodeURIComponent("http://127.0.0.1:8080"),
+    fetchHandler: () => ({ status: 200, text: "{}" }),
+  });
+  const seen = [];
+  const inner = env.sb.fetch;
+  env.sb.fetch = (url, opts) => { seen.push({ url: String(url), redirect: opts && opts.redirect }); return inner(url, opts); };
+  await env.boot();
+  await vm.runInContext('loadExample("counter")', env.sb).catch(() => {});
+  env.getEl("i-route").value = "hello:greet";
+  env.getEl("i-method").dataset.value = "GET";
+  await vm.runInContext("invoke()", env.sb).catch(() => {});
+  await env.settle();
+  assert.ok(seen.length >= 3, "the intercept must fire: discovery, an example and an invoke were fetched");
+  for (const s of seen) assert.strictEqual(s.redirect, "error", s.url + " must be fetched with redirect: \"error\"");
+});
+
+test("the base Invoke calls is the base the page shows", async () => {
+  const env = makeEnv({
+    search: "?host=" + encodeURIComponent("http://127.0.0.1:8080"),
+    fetchHandler: () => ({ status: 200, text: "{}" }),
+  });
+  await env.boot();
+  env.getEl("base").value = "http://other.example:9";   // edited, Refresh not pressed
+  env.getEl("i-route").value = "hello:greet";
+  env.getEl("i-method").dataset.value = "GET";
+  const before = env.log.fetches.length;
+  await vm.runInContext("invoke()", env.sb).catch(() => {});
+  await env.settle();
+  const calls = env.log.fetches.slice(before);
+  assert.ok(calls.length > 0, "the intercept must fire: Invoke made a request");
+  const shown = String(env.getEl("base-active").textContent || "");
+  assert.ok(shown.includes("http://"), "the page must show a base; shows " + JSON.stringify(shown));
+  for (const c of calls) {
+    assert.ok(c.url.startsWith(shown.trim().replace(/\/$/, "")), "Invoke called " + c.url + " but the page shows " + shown);
+  }
 });
 
 test("nothing reads the Allow header", async () => {
