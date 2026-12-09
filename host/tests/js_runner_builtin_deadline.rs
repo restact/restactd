@@ -2521,7 +2521,7 @@ floor_cases! {
     integer_to_string_in_a_loop => "var k = 7; for (;;) { k.toString(); }";
 }
 
-// Guards that held the floor only and hold the ceiling too now that their sites charge fixed work (restactd#2046).
+// Calls whose loop sits under the ceiling because their site charges fixed work, and over the floor (restactd#2046).
 floor_cases! {
     set_is_disjoint_from_setlike_tiny_in_a_loop => "var o = { size: 0, has() {}, keys: () => [1].values() }; for (;;) { new Set([1]).isDisjointFrom(o); }";
     proxy_own_keys_tiny_in_a_loop => "var p = new Proxy({}, { ownKeys: () => ['a', 'b'] }); for (;;) { Reflect.ownKeys(p); }";
@@ -2529,6 +2529,47 @@ floor_cases! {
     arraybuffer_transfer_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b = b.transfer(); }";
     error_with_no_stack_trace_in_a_loop => "Error.stackTraceLimit = 0; for (;;) { new Error('x'); }";
     object_keys_of_an_empty_object_in_a_loop => "var o = {}; for (;;) { Object.keys(o); }";
+}
+
+// ADR-0182 D4: a charge stands for work done and is never above it. A tick that is all fixed work at 400 fuel a unit is
+// 4M fuel, so a loop of one call whose charge is at or under its work, as the loop is, does not tick faster than that: a
+// charge above the work of one of these inputs shows as a gap under the floor. The inputs are the cheapest of their
+// class: a double with one significant digit is one big-number pass in js_dtoa, one with more is at least two and a
+// back-conversion; a whole number below 2**53 takes the integer path.
+const D4_FLOOR: u64 = 3_500_000;
+
+macro_rules! work_floor_cases {
+    ($($name:ident => $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_checked(stringify!($name), $body, D4_FLOOR, false); }
+    )*};
+}
+
+work_floor_cases! {
+    clean_double_2e_minus_251_to_string_in_a_loop => "var d = 2e-251; for (;;) { d.toString(); }";
+    clean_double_9e_minus_60_to_string_in_a_loop => "var d = 9e-60; for (;;) { d.toString(); }";
+    clean_double_3e_271_to_string_in_a_loop => "var d = 3e271; for (;;) { d.toString(); }";
+    clean_double_2e_255_to_string_in_a_loop => "var d = 2e255; for (;;) { d.toString(); }";
+    clean_double_6e_minus_271_to_string_in_a_loop => "var d = 6e-271; for (;;) { d.toString(); }";
+    clean_double_half_to_string_in_a_loop => "var d = 0.5; for (;;) { d.toString(); }";
+    denormal_double_to_string_in_a_loop => "var d = 2.1e-308; for (;;) { d.toString(); }";
+    double_of_two_passes_to_string_in_a_loop => "var d = 3.5e250; for (;;) { d.toString(); }";
+    double_of_seventeen_digits_to_string_in_a_loop => "var d = 1.2345678901234566e40; for (;;) { d.toString(); }";
+    whole_number_double_to_string_in_a_loop => "var d = 1765300000000; for (;;) { d.toString(); }";
+    whole_number_double_below_2_pow_53_to_string_in_a_loop => "var d = 2 ** 52 + 1; for (;;) { d.toString(); }";
+    negative_whole_number_double_to_string_in_a_loop => "var d = -(2 ** 31); for (;;) { d.toString(); }";
+    infinity_to_string_in_a_loop => "var d = Infinity; for (;;) { d.toString(); }";
+    nan_to_string_in_a_loop => "var d = NaN; for (;;) { d.toString(); }";
+    to_fixed_of_a_tiny_double_in_a_loop => "var d = 1e-300; for (;;) { d.toFixed(0); }";
+    to_precision_one_digit_in_a_loop => "var d = 0.5; for (;;) { d.toPrecision(1); }";
+    to_precision_at_a_large_exponent_in_a_loop => "var d = 1e300; for (;;) { d.toPrecision(5); }";
+    to_string_radix_2_in_a_loop => "var d = 0.5; for (;;) { d.toString(2); }";
+    object_is_frozen_of_a_frozen_object_in_a_loop => "var o = Object.freeze({}); for (;;) { Object.isFrozen(o); }";
+    parse_float_of_zero_in_a_loop => "for (;;) { parseFloat('0'); }";
+    date_parse_of_one_space_in_a_loop => "for (;;) { Date.parse(' '); }";
+    set_is_subset_of_that_answers_at_once_in_a_loop => "var s = new Set([1, 2, 3]), t = new Set(); for (;;) { s.isSubsetOf(t); }";
+    object_entries_of_a_function_in_a_loop => "var f = function () {}; for (;;) { Object.entries(f); }";
+    object_entries_of_an_empty_array_in_a_loop => "var a = []; for (;;) { Object.entries(a); }";
 }
 
 // The cheapest forms whose loop is over the ceiling until their site charges its fixed work: the floor is what an
