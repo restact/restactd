@@ -686,7 +686,7 @@ async fn handle_v1_inner(
                 charge.mark_inline();
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
-                    property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body, planned)
+                    crate::wasm_exec::on_blocking_pool(|| property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body, planned))
                 })
             };
             let joined = match (permit, read_permit) {

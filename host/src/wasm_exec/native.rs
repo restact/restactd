@@ -356,20 +356,18 @@ impl NativeCtx {
 
     /// Drive an `async` future to completion from inside the (synchronous) native verb
     /// — e.g. an outbound HTTP call for ActivityPub federation delivery, or a signed
-    /// fetch of a remote actor's key. Spins a temporary current-thread runtime, so it
-    /// works both in-process (on the blocking pool) and inside an isolation worker
-    /// (a plain thread with no ambient runtime). `None` if a runtime cannot be created
-    /// (resource exhaustion), if the thread already has an entered runtime (see the
-    /// invariant below), or once the frame has met a keyless fault. The call BLOCKS the
+    /// fetch of a remote actor's key. In-process the future runs on the host's own
+    /// runtime (the verb is on the blocking pool); in an isolation worker, a plain thread
+    /// with no runtime, on a temporary current-thread one. `None` if a runtime cannot be
+    /// created (resource exhaustion), if called from an async context (see [`run_off_reactor`]),
+    /// or once the frame has met a keyless fault. The call BLOCKS the
     /// thread for the future's duration — bounded by the request/wall-clock budget; for large fan-outs use the
     /// schedule/async-operation path rather than blocking one request. (Untrusted
     /// *uploaded* verbs reach the outside through ADR-0051's broker, not this.)
     ///
-    /// INVARIANT: must run on a thread with **no entered tokio runtime** — building a
-    /// runtime from inside one panics. Native verbs satisfy this because invocation is
-    /// always dispatched off-reactor (in-process via `spawn_blocking`; the isolation
-    /// worker on a plain OS thread) — the same discipline wasmtime-wasi's sync shims
-    /// require. Do not call native verbs inline from an async task.
+    /// INVARIANT: never call a native verb inline from an async task; invocation is
+    /// dispatched off-reactor (in-process via the host's blocking hops, the isolation
+    /// worker on a plain OS thread), the same discipline wasmtime-wasi's sync shims require.
     pub fn block_on<F: std::future::Future>(&self, fut: F) -> Option<F::Output> {
         // After a keyless fault the future is dropped unrun (`None`), like the writers' refusal.
         if self.keyless_fault() {
@@ -379,25 +377,60 @@ impl NativeCtx {
     }
 }
 
-/// Drive `fut` to completion on a temporary current-thread runtime. Returns `None` if a
-/// runtime cannot be created OR if called from a thread that **already has an entered
-/// tokio runtime** (building one inside another panics) — so the invariant is enforced,
-/// not merely documented: a misuse degrades to `None` instead of crashing the process.
-/// Native verbs always run off-reactor (`spawn_blocking` / the isolation worker), so the
-/// guard never fires in correct use.
-pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Output> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tracing::error!(
-            target: crate::telemetry::facade::TARGET_WASM,
-            "restact: NativeCtx::block_on called from an async context; refusing (would panic)"
-        );
-        return None;
+thread_local! {
+    // True while this thread runs a closure the host handed to `spawn_blocking`. Tokio sets the runtime handle
+    // on a blocking-pool thread and on a worker thread alike and has no public "is this thread inside the
+    // executor" check, so the host marks the one case it can prove.
+    static ON_BLOCKING_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the previous marker value on drop, so a panic cannot leave a pooled thread marked.
+struct PoolMark(bool);
+
+impl PoolMark {
+    fn set(on: bool) -> Self {
+        Self(ON_BLOCKING_POOL.with(|c| c.replace(on)))
     }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()
-        .map(|rt| rt.block_on(fut))
+}
+
+impl Drop for PoolMark {
+    fn drop(&mut self) {
+        ON_BLOCKING_POOL.with(|c| c.set(self.0));
+    }
+}
+
+/// Run `f`, a closure the host passes to `spawn_blocking`, with the thread marked as a blocking-pool thread so a
+/// native's [`NativeCtx::block_on`] may drive its future on the runtime. Every host hop that can reach a native
+/// verb goes through this (`invoke.rs`'s `hop_holding`, custom routes, the management property hop).
+pub(crate) fn on_blocking_pool<R>(f: impl FnOnce() -> R) -> R {
+    let _mark = PoolMark::set(true);
+    f()
+}
+
+/// Drive `fut` to completion off the reactor.
+/// - A thread with no tokio runtime (the isolation worker) uses a temporary current-thread runtime.
+/// - A marked blocking-pool thread (see [`on_blocking_pool`]) runs it on the host's runtime, so timers and
+///   IO are the ones the rest of the host uses. The marker is cleared while the future runs, so a native
+///   reached from inside it is refused rather than nesting a runtime.
+/// - Any other thread that carries a handle (a runtime worker, a task poll, an unmarked hop) gets `None`:
+///   blocking there would panic or stall the executor, so a misuse degrades instead of crashing the process.
+///
+/// Returns `None` as well if a temporary runtime cannot be created.
+pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Output> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if ON_BLOCKING_POOL.with(|c| c.get()) => {
+            let _unmarked = PoolMark::set(false);
+            Some(handle.block_on(fut))
+        }
+        Ok(_) => {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "restact: NativeCtx::block_on called from an async context; refusing (would panic)"
+            );
+            None
+        }
+        Err(_) => tokio::runtime::Builder::new_current_thread().enable_all().build().ok().map(|rt| rt.block_on(fut)),
+    }
 }
 
 /// Metadata for registering a native verb — everything a `DeployedVerb` carries except
@@ -545,9 +578,11 @@ mod tests {
         let got = rt.block_on(async {
             tokio::task::spawn_blocking(|| {
                 assert!(tokio::runtime::Handle::try_current().is_ok(), "fixture premise: a blocking-pool thread carries the handle");
-                run_off_reactor(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    42
+                super::on_blocking_pool(|| {
+                    run_off_reactor(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        42
+                    })
                 })
             })
             .await
