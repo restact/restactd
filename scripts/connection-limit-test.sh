@@ -4,8 +4,8 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Connection bounds, black-box: a cap on open connections (reset at accept), a header-read deadline
 # that also closes idle keep-alive connections, a send-stall deadline, the request-head limit, the
-# open-file raise, the loopback probe listener and the boot refusals of every new variable. Boots A
-# and B run on both executor backends; the refusal, open-file and Boot C cells run once.
+# open-file raise, the loopback probe listener, a per-source share of the cap (Boot S) and the boot
+# refusals of every new variable. Boots A, B and S run on both executor backends; the refusal, open-file and Boot C cells run once.
 # Guards that hold before and after the change: B9 (the head limit must not fall below the largest
 # servable deploy) and B10 (graceful shutdown already delivers an in-flight request).
 set -u
@@ -290,6 +290,28 @@ def cell_probe(port, pport):
     st = healthz(port, 3)
     ok("P4 the main cap is independent of the probe's") if not st else bad(f"P4 the full main listener answered: {st}")
 
+def cell_S(port):
+    """A share of 4 per source: the fifth connection from 127.0.0.1 is reset with no bytes, while another source is served."""
+    try: hold = fill(port, 4)
+    except (FillTimeout, OSError) as e:
+        bad(f"S1 could not hold four connections from one source: {e}"); return
+    hold[0].sendall(head("/healthz", port=port)); st, _ = read_response(hold[0])
+    ok("S1 a source's connections within its share are served") if (st or "").startswith("HTTP/1.1 200") else bad(f"S1 a holder got {st}")
+    seen, closed = ninth(port, [])
+    ok("S2 the fifth connection from one source is reset with no HTTP bytes") if closed and b"HTTP/" not in seen else bad(f"S2 the fifth connection was not refused (closed={closed}, saw {seen[:40]!r})")
+    s = socket.socket()
+    try: s.bind(("127.0.0.2", 0))
+    except OSError:
+        print("SKIP S3 127.0.0.2 cannot be bound here"); return
+    s.connect((H, port)); s.sendall(head("/healthz", "Connection: close\r\n", port=port))
+    st, _ = read_response(s, 10); s.close()
+    ok("S3 a second source is served while the first is at its share") if (st or "").startswith("HTTP/1.1 200") else bad(f"S3 the second source got {st}")
+    hold.pop().close()
+    t0 = time.monotonic(); st = None
+    while time.monotonic() - t0 < 20 and not (st or "").startswith("HTTP/1.1 200"):
+        st = healthz(port); time.sleep(0.2)
+    ok("S4 closing a connection frees the source a slot") if (st or "").startswith("HTTP/1.1 200") else bad("S4 no slot after a holder closed")
+
 def cell_B1(port):
     t0 = time.monotonic(); s = conn(port)
     seen, closed, _ = recv_all_until_closed(s, 20); dt = time.monotonic() - t0
@@ -510,6 +532,16 @@ boot_a() {
   cell probe "$PORT" "$PPORT"
 }
 
+boot_s() {
+  local label="$1"; shift
+  say "[$label] Boot S: share of 4 connections per source"
+  start_host RESTACT_MAX_CONNECTIONS_PER_SOURCE=4 "$@" || return
+  grep -E 'RESTACT_MAX_CONNECTIONS_PER_SOURCE' "$LOG" | grep -qw 4 && ok "S0 the boot line states the share" || bad "S0 no boot line states RESTACT_MAX_CONNECTIONS_PER_SOURCE=4"
+  cell S "$PORT"
+  grep -E 'warning:.*RESTACT_MAX_CONNECTIONS_PER_SOURCE' "$LOG" | grep -qw 4 && ok "S5 the refusal is logged naming the variable" || bad "S5 no warning names RESTACT_MAX_CONNECTIONS_PER_SOURCE"
+  grep -E 'warning:.*RESTACT_MAX_CONNECTIONS_PER_SOURCE' "$LOG" | grep -qE '127\.0\.0\.[12]' && bad "S5 a log line names a source address" || ok "S5 no per-source log line names a source address"
+}
+
 boot_b() {
   local label="$1"; shift
   say "[$label] Boot B: cap 64, deadlines 2000 ms, blob limit 40 MiB"
@@ -531,6 +563,7 @@ for backend in inproc isolation; do
   [ "$backend" = isolation ] && extra=(RESTACT_ISOLATION=process)
   boot_a "$backend" "${extra[@]}"
   boot_b "$backend" "${extra[@]}"
+  boot_s "$backend" "${extra[@]}"
 done
 
 # Each bad value must refuse to start, naming the variable, ending "refusing to start", with the
@@ -559,6 +592,8 @@ refusal() {  # refusal VAR VALUE [ALSO_NAMED_VAR]
 
 say "boot refusals"
 for v in '' '-1' '1k' 'OFF' '99999999999999999999' $'\x1b[31m'; do refusal RESTACT_MAX_CONNECTIONS "$v"; done
+for v in '' '-1' '1k' 'OFF' '99999999999999999999' $'\x1b[31m'; do refusal RESTACT_MAX_CONNECTIONS_PER_SOURCE "$v"; done
+refusal RESTACT_MAX_CONNECTIONS_PER_SOURCE 1025 RESTACT_MAX_CONNECTIONS
 for var in RESTACT_HEADER_READ_TIMEOUT_MS RESTACT_SEND_TIMEOUT_MS; do
   for v in 999 86400001 75s; do refusal "$var" "$v"; done
 done
