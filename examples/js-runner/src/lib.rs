@@ -2836,7 +2836,9 @@ mod builtin_abort_tests {
         // 300 distinct keys (their deduplication stays under the cap) walked for each of 1,500 objects.
         json_stringify_property_list_walk => "var k = Object.keys(Array(300).fill(0)); JSON.stringify(Array(1500).fill({}), k)";
         proxy_own_keys_duplicate_check => "var k = []; for (var i = 0; i < 4000; i++) k.push('' + i); Reflect.ownKeys(new Proxy({}, { ownKeys: () => k }))";
-        proxy_own_keys_invariant_check => "var k = []; for (var i = 0; i < 3000; i++) k.push('' + i); var t = Object.preventExtensions(Array(3000).fill(0)); Reflect.ownKeys(new Proxy(t, { ownKeys: () => k.concat('length') }))";
+        // 900 keys: the setup and the duplicate scan stay under the cap, and the invariant check, a scan as long again, takes it
+        // over, so only a poll in the check stops the script (at 1,100 the duplicate scan alone is past it).
+        proxy_own_keys_invariant_check => "var k = Object.keys(Array(900).fill(0)); var t = Object.preventExtensions(Array(900).fill(0)); Reflect.ownKeys(new Proxy(t, { ownKeys: () => k.concat('length') }))";
         // Element loops over a few million elements.
         typedarray_indexof => "new Uint8Array(1 << 23).indexOf(1)";
         typedarray_lastindexof => "new Uint8Array(1 << 23).lastIndexOf(1)";
@@ -2972,7 +2974,7 @@ mod builtin_abort_tests {
     fn the_sweep_victims_finish_under_the_cap() {
         for (name, setup) in [
             ("distinct keys", "var k = []; for (var i = 0; i < 4000; i++) k.push('' + i);"),
-            ("keys and a non-extensible target", "var k = []; for (var i = 0; i < 3000; i++) k.push('' + i); var t = Object.preventExtensions(Array(3000).fill(0));"),
+            ("keys and a non-extensible target", "var k = Object.keys(Array(900).fill(0)); var t = Object.preventExtensions(Array(900).fill(0));"),
             ("property list", "var k = Object.keys(Array(300).fill(0)), a = Array(1500).fill({});"),
             ("sparse array", "var a = new Array(300000000);"),
             ("two typed arrays", "var u = new Uint8Array(1 << 22), v = new Uint8Array(1 << 22);"),
