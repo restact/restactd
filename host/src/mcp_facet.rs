@@ -138,7 +138,7 @@ pub(crate) fn mount(
 }
 
 /// The largest `POST /mcp` body the facet reads. It is rmcp's own default
-/// (`DEFAULT_MAX_REQUEST_BODY_BYTES` in rmcp 3.7.0 `streamable_http_server/tower.rs`, which is
+/// (`DEFAULT_MAX_REQUEST_BODY_BYTES` in rmcp 3.12.0 `streamable_http_server/tower.rs`, which is
 /// `pub(crate)`), set on the transport config as well so the two cannot drift.
 const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -149,7 +149,8 @@ const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// no value. Every `POST` is scanned whatever its headers say (rmcp matches media types and
 /// `Accept` values more loosely than a header test here could, so a narrower scan would leave
 /// bodies rmcp still parses unchecked); rmcp still answers 406/415 from the headers, and a
-/// body that is not JSON is left to its own answer. A declared length over `MCP_MAX_BODY_BYTES`
+/// body that is not JSON is left to its own answer. A body over the document ceiling (values or non-empty objects)
+/// is refused the same way, and `charge_parsed_size` takes the request's estimate from the body budget. A declared length over `MCP_MAX_BODY_BYTES`
 /// is a 413 here, and so is a body that outgrows it, so a read failure never reaches rmcp
 /// (which would answer it with a 500).
 async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
@@ -180,7 +181,8 @@ async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middlew
             )
         }
     };
-    if let Some(detail) = crate::strict_json::repeat_detail(&bytes) {
+    let (refusal, counts) = crate::strict_json::scan(&bytes);
+    if let Some(detail) = refusal {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": Value::Null,
@@ -191,10 +193,34 @@ async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middlew
         resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
         return resp;
     }
+    if let Some(refused) = charge_parsed_size(&bytes, counts, &parts.extensions) {
+        return refused;
+    }
     if scoped && !is_single_tool_call(&bytes) {
         return refuse_scope_off_a_tool_call();
     }
     next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
+}
+
+/// rmcp builds a `Value` from the body: charge twice an estimate of it, less the bytes already charged, to the body
+/// budget. A charge that could never fit is `413` (a retry cannot help); `None` when taken or when no budget is set.
+fn charge_parsed_size(body: &[u8], (values, objects): (usize, usize), extensions: &axum::http::Extensions) -> Option<axum::response::Response> {
+    const PER_VALUE: usize = 96;
+    const PER_OBJECT: usize = 640;
+    let charge = crate::body_budget::current_charge()?;
+    let estimate = values.saturating_mul(PER_VALUE).saturating_add(objects.saturating_mul(PER_OBJECT)).saturating_add(body.len());
+    let extra = estimate.saturating_mul(2).saturating_sub(body.len());
+    let refused = if !charge.could_ever_take(extra) {
+        crate::http_util::problem(axum::http::StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large", "request body too large".into(), "mcp")
+    } else {
+        match charge.try_take(extra) {
+            Ok(()) => return None,
+            Err(crate::body_budget::Refusal::Share) => crate::http_util::anonymous_body_share_full_problem(),
+            Err(crate::body_budget::Refusal::Node) => crate::http_util::body_budget_full_problem(),
+        }
+    };
+    crate::body_budget::log_late_refusal(extensions, charge.held());
+    Some(refused)
 }
 
 /// `400 invalid-input` for `Restact-Write-Scope` on an `/mcp` message that is not one `tools/call`: an initialize, a
@@ -280,8 +306,8 @@ fn cancelled_result() -> CallToolResult {
 /// A success body is returned exactly as the verb produced it. A declared `Content-Type` classifies it;
 /// an undeclared one (the host's octet-stream fallback, marked `UndeclaredMediaType`) is classified by
 /// content: strict JSON, else valid UTF-8 as text, else a blob.
-/// A JSON type (`application/json`, `+json`) whose body parses with no repeated member name and not the reserved
-/// raw-value one (U+0000 is admitted) and that the negotiated revision admits (an object; any value from
+/// A JSON type (`application/json`, `+json`) whose body parses with no repeated member name, not the reserved
+/// raw-value one and within the document ceiling of values and non-empty objects (U+0000 is admitted) and that the negotiated revision admits (an object; any value from
 /// `2026-07-28`) is `structuredContent` plus one text block of the body bytes. Any other
 /// valid-UTF-8 body of a textual or absent type is that text block alone. Everything else
 /// (a non-textual type, or bytes that are not UTF-8) is base64 of the exact bytes: an `image` or
@@ -343,7 +369,7 @@ fn http_verb_result(status: StatusCode, location: Option<String>, content_type: 
     let utf8 = std::str::from_utf8(bytes).ok();
     if let (false, Some(text)) = (bytes.is_empty(), utf8) {
         let is_json = content_type.as_deref().map(media_essence).is_some_and(|e| is_json_essence(&e));
-        // A repeated member name or the reserved raw-value name leaves `body` as the exact text, so no two readers of one result disagree.
+        // A repeated member name, the reserved raw-value name or a document over the ceiling leaves `body` as the exact text, so no two readers of one result disagree.
         let body = if is_json { crate::strict_json::from_slice_allow_nul(bytes).ok() } else { None };
         envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.to_string())));
     }
@@ -415,7 +441,7 @@ fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, ve
     };
     if textual {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            // Repeated names and the reserved raw-value name make it text only; U+0000 is admitted (the refusal protects storage, and output is not stored).
+            // Repeated names, the reserved raw-value name and a document over the ceiling make it text only; U+0000 is admitted (the refusal protects storage, and output is not stored).
             if is_json {
                 if let Ok(v) = crate::strict_json::from_slice_allow_nul(bytes) {
                     if v.is_object() || admits_any_structured(version) {
@@ -592,7 +618,7 @@ impl ServerHandler for RestactMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "This server IS a REST:ACT host (https://github.com/stackumi/restactd) \
+                "This server IS a REST:ACT host (https://github.com/restact/restactd) \
                  speaking MCP directly over its own HTTP listener — there is no \
                  bridge process and no separate credential: the bearer token on THIS request \
                  authenticates exactly as it would against GET/POST /v1/... on the same host, \

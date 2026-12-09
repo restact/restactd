@@ -741,6 +741,6 @@ the source of truth for the per-decision pins.
 - External: OTLP/HTTP and the OTel SDK environment-variable and `TRACEPARENT` carrier conventions;
   W3C Trace Context (Level 2 draft, `Server-Timing` `trace`); the stable HTTP semantic conventions.
 
-## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
 
 The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

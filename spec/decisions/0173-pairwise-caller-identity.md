@@ -13,9 +13,9 @@ the interface stays ambient), ADR-0084 (the value form of `invoker()`), ADR-0109
 and its native-verb parity sentence, which D9 now restores), ADR-0052 §2 (the `NativeCtx` identity accessors), ADR-0125 D3 (one more store artifact, one more entry a data directory may hold).
 **Feature tokens:** `identity-subject-kind` (always advertised with `caller-identity`), `identity-real` (advertised
 only when the operator discloses), `object-set-subject` (always advertised). **Driven by:** restactd#1495, which
-implements stackumi/restact#150 (merged as stackumi/restact#152) and stackumi/restact#155 (merged as
-stackumi/restact#156). **Relates to:** [restact#151](https://github.com/stackumi/restact/issues/151), decided by
-[restact#162](https://github.com/stackumi/restact/pull/162) (hook input and event payloads carry real subjects, D11), stackumi/restact-js#100 (the JavaScript host re-pins the runner that bridges `subject-kind`).
+implements restact/restact#150 (merged as restact/restact#152) and restact/restact#155 (merged as
+restact/restact#156). **Relates to:** [restact#151](https://github.com/restact/restact/issues/151), decided by
+[restact#162](https://github.com/restact/restact/pull/162) (hook input and event payloads carry real subjects, D11), restact/restact-js#100 (the JavaScript host re-pins the runner that bridges `subject-kind`).
 
 **Amended** on 2026-11-18: native verbs read pairwise values by default and the real identity only through
 `real_*` accessors, so a native verb's output no longer carries the real subject to a verb that composes it (D9
@@ -36,7 +36,7 @@ edited in place after the whole-branch reviews.
 
 **Standard changes, approved by Nathan Byrd on 2026-11-15:** additive `wit/` (a `subject-form` enum and a
 `subject-kind` function on `identity`, `set-subject` and `set-subject-at` on `object`) and three `featureToken` enum
-values in the x-restact schema. The draft text is already merged in stackumi/restact at a0822e8. The edits to the doc
+values in the x-restact schema. The draft text is already merged in restact/restact at a0822e8. The edits to the doc
 comments of existing `identity` declarations (`subject`, `claim`, `invoker`, `actor`) and to the interface's header
 comment are not declaration changes, but they still need a maintainer's approval (ADR-0116).
 
@@ -303,7 +303,7 @@ set-subject-at: func(path: string, name: string) -> result<_, invocation-error>;
   verb granted `object`, whose caller may write a property the verb can read back, learns that caller's real subject
   in two calls (`set-subject`, then `get`). The draft requires the function and says so ("the functions add a
   convenient way to learn the caller's real subject"). Granting `object` to an action verb is, for callers with write
-  authority, a grant of their identity; [restact#166](https://github.com/stackumi/restact/issues/166) proposes sealed
+  authority, a grant of their identity; [restact#166](https://github.com/restact/restact/issues/166) proposes sealed
   subject values to close this. An anonymous `set-subject-at` answers `forbidden` ("no subject to write") even
   where a `set-at` by the same principal would answer `quota` at the storage residency cap; accepted, since anonymous
   can never write a subject.
@@ -396,8 +396,8 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
 
 - **Hook input and event payloads** carry `subject` and `actor` in real form (`write_event_payload`,
   `host/src/wasm_exec.rs:1052`; `with_actor`), and a subscription delivers the event to a verb as input. The draft
-  decides this: [restact#151](https://github.com/stackumi/restact/issues/151) is settled by
-  [restact#162](https://github.com/stackumi/restact/pull/162) (spec commit a6179a6): hook input and event payloads
+  decides this: [restact#151](https://github.com/restact/restact/issues/151) is settled by
+  [restact#162](https://github.com/restact/restact/pull/162) (spec commit a6179a6): hook input and event payloads
   name the writer by real subject, never a pairwise one, and restactd already complies (`wasm_exec.rs` ~1060-1090). A
   hook fires synchronously inside the write, so under `conditional` consistency a verb's `set-at` can run an owner's
   hook that stores the real subject, and the verb reads it back in the same invocation. The precondition is D7's, so
@@ -471,7 +471,7 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
   argument.
 - The two script runners, the wasm-runner pair and every example's generated bindings change, so the runner shas and
   any `RESTACT_JS_RUNNER_SHA`/`RESTACT_PY_RUNNER_SHA` pin change. A restactd release ships the new `js_runner.wasm`
-  for stackumi/restact-js to re-pin. A host that keeps an older stored runner advertises the new tokens while its
+  for restact/restact-js to re-pin. A host that keeps an older stored runner advertises the new tokens while its
   scripts have no `caller.subjectKind` or `obj.setSubject`; the tier docs say so.
 - The Rust SDK gains `caller::subject_kind`, `object::set_subject` and `object::set_subject_at` (a minor version).
 - Engine refusal details no longer name the caller (D10); data-plane answers built by the shared write core change with
@@ -488,7 +488,7 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
   for owner `anonymous`.
 - After release, the registry rows `identity-subject-kind`, `identity-real` and `object-set-subject` move from
   `reserved` to `provisional`, and concepts.md loses its "the reference host does not yet do this" notes
-  (a stackumi/restact PR).
+  (a restact/restact PR).
 
 ### Migration note
 
@@ -552,12 +552,12 @@ the setting:
 
 ## References
 
-- draft-byrd-restact-protocol-00 §"Caller Identity" and §"Security Considerations" (stackumi/restact a0822e8);
+- draft-byrd-restact-protocol-00 §"Caller Identity" and §"Security Considerations" (restact/restact a0822e8);
   draft-byrd-restact-objects-00 §"Object Data Access"; draft-byrd-restact-delegation-00 (actor value form, "Pairwise
   subjects").
 - registries/feature-tokens.md rows `caller-identity`, `identity-subject-kind`, `identity-real`, `object-set-subject`,
   `identity-invoker`, `identity-actor`.
 - ADR-0027, ADR-0039, ADR-0042, ADR-0044, ADR-0046, ADR-0071 A4 (the page-token key pattern), ADR-0084, ADR-0109 D11,
   ADR-0052 §2, ADR-0116, ADR-0119 D3 (a secret on the worker's stdin), ADR-0125, ADR-0174 (the keyless `internal` precedent).
-- restactd#1495 and its three comments; stackumi/restact#150, #151, #152, #155, #156; stackumi/restact-js#100.
+- restactd#1495 and its three comments; restact/restact#150, #151, #152, #155, #156; restact/restact-js#100.
 - RFC 2104 (HMAC), RFC 4648 §5 (base64url).

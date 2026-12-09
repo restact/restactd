@@ -7,7 +7,7 @@ Convened by Chris Byrd. The output feeds the final plan that Nathan Byrd reviews
 - **The plan:** `plan.md` (in this directory), with 26 tasks plus T4a and T7a, PR cuts, sizes, and recommendations on the draft's open items. Section 7 lists where the draft and the host disagree or the draft is silent.
 
 ## Materials
-- **The draft:** the HTTP Verbs extension draft, `/home/chris/code/restact-specs-wt/975-http-verbs/draft-byrd-restact-http-verbs-00.md` (branch spec/975-http-verbs, stackumi/restact PR #90).
+- **The draft:** the HTTP Verbs extension draft, `/home/chris/code/restact-specs-wt/975-http-verbs/draft-byrd-restact-http-verbs-00.md` (branch spec/975-http-verbs, restact/restact PR #90).
 - **The coordinator's critical review (F1–F10):** `critical-review.md` (in this directory). The architect has already amended the ADR for it.
 - **Task tests and review notes:** in the coordinator's working notes (not published):
   - T3: `975-t3-tests.md`, `975-t3-review.md`.

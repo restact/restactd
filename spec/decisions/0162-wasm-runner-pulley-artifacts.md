@@ -11,7 +11,7 @@ summary: >-
 **Status.** Accepted 2026-11-11; proposed 2026-11-10. Nathan Byrd's answers for restact-js on
 restactd#1262, posted 2026-11-11, decided M1 and Q1 to Q5 (see Questions decided). **Feature
 token:** none; restactd serves nothing new. **Driven by:** restactd#1262 and the spike in
-restactd#1257; stackumi/restact-js#27, which runs uploaded components through the pinned runner;
+restactd#1257; restact/restact-js#27, which runs uploaded components through the pinned runner;
 Chris Byrd's ruling of 2026-11-10 that this ships before the public release and that the `unsafe`
 deserialize gets a security review. **Amends:** none. It applies the order of ADR-0119 (verify, then
 deserialize) and its counted-allow guard, ADR-0024's runner frame and ADR-0147's runner-code rule,
@@ -514,8 +514,8 @@ Host-side and channel-neutral for restactd:
 ## References
 
 - restactd#1262, restactd#1257, restactd#1238, restactd#1494, restactd#1498, restactd#1484, restactd#1503,
-  stackumi/restact-js#27, stackumi/restact-js#2 (its ADR 0002), restact-js ADR 0003 and ADR 0011 section 4,
-  stackumi/restact#142 and #145
+  restact/restact-js#27, restact/restact-js#2 (its ADR 0002), restact-js ADR 0003 and ADR 0011 section 4,
+  restact/restact#142 and #145
 - ADR-0024, ADR-0082, ADR-0119, ADR-0147, ADR-0154, ADR-0161 (D3, D6, D8, D9, D11, D16, D23, D24)
 - The draft's §languages and Security Considerations
 - Wasmtime stability tiers and security policy (docs.wasmtime.dev)

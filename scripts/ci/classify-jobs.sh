@@ -8,7 +8,7 @@
 # Each is `true` when a changed path is on that job's trigger set. An empty list, a blank line or a
 # git-quoted path is all `true`: a mistake here must cost minutes, never a silently skipped gate.
 # classify-event.sh prints all `true` for push / manual runs and all `false` for a draft PR; the
-# jobs (otel, postgres, wasm-runner) and scripts/ci/lanes.sh (the mcp and plugins_e2e entries of the suites job) test
+# jobs (otel, postgres, wasm-runner) and scripts/ci/lanes.sh (the mcp and plugins_e2e entries of the suites-lanes job) test
 # `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
 # counts by path only.
 #
