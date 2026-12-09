@@ -495,6 +495,8 @@ impl Fx {
             let mut s = NativeVerbSpec::new(kind, crate::policy::Policy::default_for("alice"));
             s.granted_data = true;
             s.granted_event = true;
+            // The cells write very large values; the wall is not what they test, and a loaded run must not end as a timeout.
+            s.limits.wall_clock_ms = 60_000;
             exec.register_native_verb(&format!("{root}/{{id}}:{verb}"), s, interpreter());
         }
         let exec = Arc::new(exec);
