@@ -479,7 +479,7 @@ pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: He
         Err(j) => {
             return with_identity_headers(
                 &state,
-                crate::http_util::problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("openapi task failed: {j}"), ""),
+                crate::http_util::problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "openapi", j).to_string(), ""),
                 false,
             )
         }

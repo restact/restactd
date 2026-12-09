@@ -13,7 +13,7 @@ A minimal start, with an empty secrets file the host can use (the egress guide's
 ```sh
 mkdir -p secrets && chmod 700 secrets
 echo '{}' > secrets/secrets.json && chmod 600 secrets/secrets.json
-export RESTACT_JWT_SECRET=$(openssl rand -base64 32)
+export RESTACT_JWT_SECRET=$(openssl rand -base64 48)
 RESTACT_DATA_DIR=./data \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
 RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \

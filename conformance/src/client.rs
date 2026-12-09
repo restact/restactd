@@ -95,9 +95,20 @@ pub fn location_id(request_url: &str, location: &str) -> Option<String> {
     u.path_segments()?.rfind(|s| !s.is_empty()).map(String::from)
 }
 
-/// `scheme://host:port` of a URL, for the same-origin test before a token is attached.
-fn origin_of(u: &str) -> Option<String> {
-    url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization())
+/// Whether `target` lies under `base`: the same origin and a path equal to the base's prefix or
+/// inside it, by whole segments, compared after parsing so dot segments are folded. An encoded
+/// slash or backslash is never under the base: common proxies decode them and route elsewhere.
+fn is_under_base(target: &str, base: &str) -> bool {
+    let (Ok(t), Ok(b)) = (url::Url::parse(target), url::Url::parse(base)) else { return false };
+    if t.origin() != b.origin() {
+        return false;
+    }
+    let lower = t.path().to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    let prefix = b.path().trim_end_matches('/');
+    prefix.is_empty() || t.path() == prefix || t.path().strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub struct Client {
@@ -373,9 +384,10 @@ impl Client {
     ) -> Result<Resp, String> {
         let from = if from_path.starts_with("http") { from_path.to_string() } else { join_base(&self.base, from_path) };
         let target = resolve_ref(&from, reference);
-        // A reference to another origin carries no credentials: neither the client's token nor an
-        // explicit authorization header, or a hostile server could harvest them with a `Location`.
-        if origin_of(&target) != origin_of(&from) {
+        // A reference outside the base URL (another origin, or another application on this one)
+        // carries no credentials: neither the client's token nor an explicit authorization header,
+        // or a hostile server could harvest them with a `Location`.
+        if !is_under_base(&target, &self.base) {
             let kept: Vec<(&str, &str)> =
                 headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("authorization")).copied().collect();
             return self.anonymous().send(method, &target, &kept, body);
@@ -820,6 +832,85 @@ pub(crate) mod tests {
         assert!(head.starts_with("get /x "), "{head}");
         assert!(!head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"), "{head}");
         assert!(head.contains("x-keep: 1"), "{head}");
+    }
+
+    /// A server that answers every request on every connection, recording each request head.
+    fn recording_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = heads.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
+                let sink = sink.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    sink.lock().expect("lock").push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                });
+            }
+        });
+        (format!("http://{addr}"), heads)
+    }
+
+    #[test]
+    fn a_reference_under_the_base_prefix_carries_the_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
+        for reference in ["/restact", "/restact/operations/7", "../operations/7"] {
+            let r = c.send_ref("GET", reference, "/v1/a:act", &[], None).expect("send");
+            assert_eq!(r.status, 200);
+        }
+        let heads = heads.lock().expect("lock");
+        assert_eq!(heads.len(), 3);
+        for h in heads.iter() {
+            assert!(h.contains("authorization: bearer secret-token"), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_same_origin_reference_outside_the_base_prefix_carries_no_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
+        let cases = [
+            "/other-app/collect",
+            "/restactx/operations/7",
+            "/restact/../other-app/collect",
+            "/restact/%2e%2e/other-app/collect",
+            "/",
+            "/restact/..%2Fother-app/collect",
+            "/restact/..%2fother-app/collect",
+            "/restact/%2e%2e%2fother-app/collect",
+            "/restact%2F..%2Fother-app/collect",
+            "/restact/..%5Cother-app/collect",
+        ];
+        for reference in cases {
+            let before = heads.lock().expect("lock").len();
+            let r = c
+                .send_ref("GET", reference, "/v1/a:act", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
+                .expect("send");
+            assert_eq!(r.status, 200);
+            let seen = heads.lock().expect("lock");
+            assert_eq!(seen.len(), before + 1, "{reference:?} was requested, so the test is not vacuous");
+            let head = &seen[before];
+            assert!(
+                !head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"),
+                "{reference:?} is outside /restact but carried a credential: {head}"
+            );
+            assert!(head.contains("x-keep: 1"), "{head}");
+        }
+    }
+
+    #[test]
+    fn with_no_base_prefix_a_same_origin_reference_keeps_the_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(origin, Some("secret-token".into()));
+        c.send_ref("GET", "/anything/at/all", "/v1/a:act", &[], None).expect("send");
+        let heads = heads.lock().expect("lock");
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].contains("authorization: bearer secret-token"), "{}", heads[0]);
     }
 
     /// A server that reads only the request head, answers `status` with `Connection: close` and closes

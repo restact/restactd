@@ -66,7 +66,7 @@ one.
   verbs build with **plain `cargo build --target wasm32-wasip2`** (the SDK carries the wit-bindgen
   export — no cargo-component); their artifacts land under `wasm32-wasip2/release/`, not the cargo-
   component examples' `wasm32-wasip1/`. The bindings are generated in the
-  SDK's `build.rs` (`wit-bindgen-rust` 0.63 as a build dependency, `generate_to_out_dir`) and
+  SDK's `build.rs` (`wit-bindgen-rust` 0.64 as a build dependency, `generate_to_out_dir`) and
   included from `OUT_DIR`.
 - **The JavaScript tier** (ADR-0024) is *interpreted*, not compiled: the trusted QuickJS runner
   component (`examples/js-runner/`) is built once with `scripts/build-js-runner.sh`
@@ -304,6 +304,12 @@ features and runs against any compliant server.
   light CI jobs (CI runs on GitHub-hosted runners). Iterate on the local tiers, then `gh pr ready` starts the
   authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
   pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
+- **Outside contributors' PRs are never built on a maintainer workstation** (Chris, 2026-11-04,
+  restactd#981). A PR whose commits come from anyone but the maintainers gets the text conflict
+  check only (`git merge-tree --write-tree --name-only origin/main <branch>`). Never check it out,
+  build, test or run its scripts locally: its `build.rs`, proc-macros and Makefile would run beside
+  the maintainer's `gh` token, SSH agent and cluster credentials. GitHub-hosted CI compiles it
+  instead. The maintainers' own PRs keep the local compile gate.
 - **Issues and PRs are kept managed** (Chris, 2026-10-08). Every fix has an issue and every PR
   names the issues it touches (`Closes #N` full fix / `Part of #N` partial or stacked / `Refs #N`
   related). A follow-up found in review becomes an issue. A stacked PR, whose base is a feature

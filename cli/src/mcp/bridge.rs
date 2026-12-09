@@ -3961,6 +3961,66 @@ mod tests {
         }
     }
 
+    /// A host mounted under `/restact` whose discovery advertises `advertised`; the document is
+    /// per-caller (served in full only to a request with `Authorization`).
+    async fn prefixed_openapi_host(advertised: &'static str) -> restact::testing::MockHost {
+        restact::testing::mock_router(move |req| match req.path.as_str() {
+            "/restact/.well-known/restact" => restact::testing::json_reply(
+                200,
+                &serde_json::json!({"service": {"openapi": advertised}, "verbs": [
+                    {"route": "demo:greet", "verb": {"name": "greet", "kind": "function"}}]}),
+            ),
+            "/restact/openapi.json" | "/other-app/openapi.json" | "/restactx/openapi.json"
+                if req.header("authorization").is_some() =>
+            {
+                (200, "content-type: application/json\r\n".to_string(), GREETING_OPENAPI.as_bytes().to_vec())
+            }
+            "/restact/openapi.json" | "/other-app/openapi.json" | "/restactx/openapi.json" => (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_vec(),
+            ),
+            _ => restact::testing::problem_reply(404, "no"),
+        })
+        .await
+    }
+
+    /// The caller's own document is fetched with the bearer only when it lies under the host's
+    /// base URL, prefix included; another application on the same origin never sees it.
+    #[tokio::test]
+    async fn an_advertised_document_inside_the_prefix_gets_the_bearer() {
+        let host = prefixed_openapi_host("/restact/openapi.json").await;
+        let client = HostClient::new(&format!("{}/restact", host.url), None).unwrap();
+        let server = server_without_override(client);
+        let catalog = server.refresh_catalog(Some("owner")).await.unwrap();
+        assert!(greet_output_schema(&catalog).is_some(), "the in-prefix document is fetched as the caller");
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_advertised_document_outside_the_prefix_gets_no_bearer() {
+        for advertised in [
+            "/other-app/openapi.json",
+            "/restactx/openapi.json",
+            "/restact/../other-app/openapi.json",
+            "/restact/..%2Fother-app/openapi.json",
+            "/restact/..%2fother-app/openapi.json",
+            "/restact/%2e%2e%2fother-app/openapi.json",
+            "/restact%2F..%2Fother-app/openapi.json",
+            "/restact/..%5Cother-app/openapi.json",
+        ] {
+            let host = prefixed_openapi_host(advertised).await;
+            let client = HostClient::new(&format!("{}/restact", host.url), None).unwrap();
+            let server = server_without_override(client);
+            let catalog = server.refresh_catalog(Some("owner")).await.unwrap();
+            let fetched: Vec<_> = host.requests().into_iter().filter(|r| r.path.ends_with("/openapi.json")).collect();
+            assert!(!fetched.is_empty(), "{advertised}: the advertised document was requested, so the test is not vacuous");
+            for r in &fetched {
+                assert_eq!(r.header("authorization"), None, "{advertised}: {} is outside /restact", r.path);
+            }
+            assert_eq!(greet_output_schema(&catalog), None, "{advertised}: the shared anonymous document applies");
+        }
+    }
+
     /// A dynamic tool's host comes from its `<host>--` name prefix, so a call fetches that
     /// host alone; a name no host owns fetches nothing.
     #[test]

@@ -63,7 +63,7 @@ argument) and prints the token alone. It ships with the `restactd` host; install
 it with `cargo install --locked --git https://github.com/restact/restactd restactd`.
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+export RESTACT_JWT_SECRET="<the host's secret>"   # the same value the host runs with; `openssl rand -base64 48` makes one
 restactd token mint --sub alice                       # plain user
 restactd token mint --sub wizard --role admin         # role:admin
 restactd token mint --sub b1 --group builders --scope write:docs \

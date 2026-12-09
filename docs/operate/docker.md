@@ -98,7 +98,7 @@ The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`
 The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use:
 
 ```sh
-SECRET=$(openssl rand -base64 32)   # restactd token mint signs tokens with it
+SECRET=$(openssl rand -base64 48)   # restactd token mint signs tokens with it
 docker run -d -p 8080:8080 -v restact-data:/data \
   -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ALLOWED_HOSTS=restact.example.com,restactd \
@@ -211,7 +211,7 @@ restact.example.com {
 Create the secret and start the stack:
 
 ```sh
-echo "RESTACT_JWT_SECRET=$(openssl rand -base64 32)" > .env
+echo "RESTACT_JWT_SECRET=$(openssl rand -base64 48)" > .env
 chmod 600 .env
 docker compose up -d --build
 ```
