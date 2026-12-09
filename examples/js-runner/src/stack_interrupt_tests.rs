@@ -1,7 +1,8 @@
-//! Native stack and interrupt bypasses in the engine, one cell per Telegram quickjs fork commit that closes one
-//! (quickjs-ng/quickjs#1917, section C). A recursion the engine does not guard exhausts the native stack and
-//! faults; an interpreter branch that never polls lets a script outrun the tick cap. Each cell runs the script in a
-//! child process with core dumps off, so a fault or a hang is a named red assertion instead of a dead harness.
+//! Native stack and interrupt bypasses in the engine, one cell per Telegram quickjs fork or quickjs-ng commit
+//! that closes one (quickjs-ng/quickjs#1917, section C). A recursion the engine does not guard exhausts the native
+//! stack and faults; an interpreter branch that never polls lets a script outrun the tick cap. Each cell runs the
+//! script in a child process with core dumps off, so a fault or a hang is a named red assertion instead of a dead
+//! harness.
 //! A stack the engine refuses ends the call as `memory-limit` (ADR-0186); a recursion the fix makes
 //! iterative returns its answer.
 

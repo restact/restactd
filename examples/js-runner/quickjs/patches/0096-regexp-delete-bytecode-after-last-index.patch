@@ -8,9 +8,10 @@ bytecode pointer and flags before it read lastIndex. A global regexp whose lastI
 script: its valueOf can call compile() on the regexp, which frees the bytecode already read, and a RegExp built after it
 takes the freed block. The match loop then ran on freed memory: a heap use-after-free in the runner's linear memory,
 reached with plain RegExp calls and no capability, which deleted the wrong text or trapped the call as a runner fault.
-JS_RegExpDelete now reads lastIndex first and takes the bytecode and flags after it. A regexp that is neither global nor
-sticky now makes the same property Get too, one more on the replace path, which the cost differential measures.
-quickjs-ng's tests/regexp-delete-lastindex-recompile.js is not taken.
+JS_RegExpDelete now reads lastIndex first and takes the bytecode and flags after it. The lastIndex Get now also happens
+when a non-global regexp's flags report 'g'; that matches the general exec path and the spec (ToLength(Get(lastIndex))),
+and lastIndex is a non-configurable data property, so no getter runs. quickjs-ng's
+tests/regexp-delete-lastindex-recompile.js is not taken.
 
 Backported from quickjs-ng/quickjs 3d5cb148a (quickjs-ng#1827).
 Upstream: https://github.com/quickjs-ng/quickjs/commit/3d5cb148a7f8f9e4717acb7813aedc7a8bba09cc

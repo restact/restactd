@@ -1,6 +1,7 @@
-/* Memory-limit cells for the QuickJS engine, each named by the Telegram fork commit whose fix it checks
- * (TelegramMessenger/quickjs, MIT). Run one cell per process: ./memlimit-asan <cell>; a fault under
- * AddressSanitizer, a failed assert or a leak abort is a failing cell. Built by run.sh. */
+/* Memory cells for the QuickJS engine, each named by the Telegram fork or quickjs-ng (cng) commit whose fix it checks
+ * (TelegramMessenger/quickjs, quickjs-ng/quickjs, MIT). Most fail the allocator at every point of a script; the rest run
+ * a script that reaches a memory fix with no failed allocation. Run one cell per process: ./memlimit-asan <cell>; a
+ * fault under AddressSanitizer, a failed assert or a leak abort is a failing cell. Built by run.sh. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1308,6 +1309,22 @@ static void cng081d50c_unicode_script_allocation_failure(void)
     alarm(0);
 }
 
+/* the same failure with only Script_Extensions classes, refused from the last allocation down: an unfixed engine spins
+ * at the first refusal that leaves no buffer to free (the sweep above hits that one first and never gets further), and
+ * a later refusal frees the two buffers again, which ASan reports as a use after free instead of waiting out the
+ * watchdog */
+static void cng081d50c_unicode_script_extensions_allocation_failure(void)
+{
+    static const char src[] = "[/\\p{scx=Latin}/u, /\\p{scx=Common}/u, /[\\p{scx=Greek}x]/v].length;";
+    long n, requests = compile_with_alloc_failure(src, JS_EVAL_TYPE_GLOBAL, 0);
+    assert(requests > 0);
+    signal(SIGALRM, spin_watchdog);
+    alarm(60);
+    for (n = requests; n >= 1; n--)
+        compile_with_alloc_failure(src, JS_EVAL_TYPE_GLOBAL, n);
+    alarm(0);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1341,6 +1358,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cng1827_regexp_delete_recompile_in_last_index),
     CELL(cng1826_array_find_interrupt_frees_the_element_once),
     CELL(cng081d50c_unicode_script_allocation_failure),
+    CELL(cng081d50c_unicode_script_extensions_allocation_failure),
 };
 
 int main(int argc, char **argv)

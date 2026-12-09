@@ -3,12 +3,12 @@ From: Kayyo321 <s@koyak.net>
 Date: Fri, 16 Oct 2026 12:34:19 -0400
 Subject: [PATCH] Fix infinite loop on allocation failure in unicode_script()
 
-unicode_script(), which builds the set behind \p{sc=...} and \p{scx=...} classes, ended its failure path with `goto
-fail`, a jump to the label it was already under. When an allocation is refused while such a class compiles, the function
-never returned, and with Script_Extensions it also freed the same two buffers again on every turn. A verb's script
-reaches it with `new RegExp('\\p{sc=Latin}', 'u')` once the heap is near the script-heap cap, with no capability: the
-call spins until the host's fuel or epoch limit ends it as a runner fault, or corrupts the heap, instead of failing as a
-catchable memory error. The patch returns -1, so the compile reports the failure.
+unicode_script(), which builds the set behind \p{sc=...} and \p{scx=...} classes, ended its failure path with a `goto`
+to the label it was already under. When an allocation is refused while such a class compiles, the function never
+returned, and with Script_Extensions it also freed the same two buffers again on every turn. A verb's script reaches it
+with `new RegExp('\\p{sc=Latin}', 'u')` once the heap is near the script-heap cap, with no capability: the call spins
+until the fuel limit ends it as `cpu-budget` (429) or the epoch deadline stops it, or corrupts the heap, instead of
+failing as a catchable memory error. The patch returns -1, so the compile reports the failure.
 
 Backported from quickjs-ng/quickjs 081d50c27.
 Upstream: https://github.com/quickjs-ng/quickjs/commit/081d50c2792c16763f0e4a62ee4fdfb902b15a67
