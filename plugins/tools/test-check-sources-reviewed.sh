@@ -324,7 +324,7 @@ else
     done
   done <"$MAP"
   [ "$entries" -gt 0 ] || fail "the real map has no entries"
-  # The sources the hand-distilled sheets were derived from before the map existed.
+  # The sources the hand-distilled sheets are derived from.
   for want in docs/http-api.md docs/authoring-verbs.md docs/configuration.md \
     docs/building-applications.md conformance/README.md sdk/README.md docker-compose.postgres.yml; do
     grep -q "^$want -> " "$MAP" || fail "real map lacks source $want"
@@ -332,12 +332,35 @@ else
   echo "ok ($entries entries)"
 fi
 
-echo "== the old lock machinery is gone"
+echo "== no lock or second source list remains"
 [ ! -e "$REPO_ROOT/plugins/tools/sources.lock" ] || fail "plugins/tools/sources.lock still exists"
 if grep -q -e '--update-lock' -e '--check-lock' -e 'DISTILLED_SOURCES' "$REPO_ROOT/plugins/tools/sync-vendored.sh"; then
   fail "sync-vendored.sh still carries the lock or its own source list"
 fi
 [ ! -e "$REPO_ROOT/plugins/tools/test-lock-merge.sh" ] || fail "test-lock-merge.sh still exists"
+
+echo "== a non-ASCII map path is refused under a UTF-8 collation locale"
+new_repo
+printf 'docs/\303\251.md -> plugins/x/a1.md\n' >>"$R/plugins/tools/distilled-sources.map"
+printf 'x\n' >"$R/docs/$(printf '\303\251').md"
+git -C "$R" add -A; git -C "$R" commit --quiet -m "non-ascii source"
+OUT="$(cd "$R" && LC_ALL=en_US.UTF-8 "$CHECK" "$BASE..HEAD" 2>&1)" && RC=0 || RC=$?
+expect "non-ascii map path" 2 && echo ok
+
+echo "== a git that prints the trailers placeholder back is refused"
+new_repo; touch_commit edit docs/a.md
+SHIM="$TMP/shim$n"; mkdir -p "$SHIM"
+REAL_GIT="$(command -v git)"
+cat >"$SHIM/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = log ]; then echo '%(trailers:key=Plugins-Reviewed,valueonly)'; exit 0; fi
+done
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$SHIM/git"
+OUT="$(cd "$R" && PATH="$SHIM:$PATH" "$CHECK" "$BASE..HEAD" 2>&1)" && RC=0 || RC=$?
+expect "old git placeholder" 2 && echo ok
 
 if [ "$fails" -gt 0 ]; then
   echo "$fails failure(s)" >&2

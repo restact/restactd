@@ -13,9 +13,10 @@
 # single canonical marketplace.json (the repo-root .claude-plugin/ one — a
 # second marketplace.json anywhere under plugins/ would shadow it), the
 # distilled-sources review gate's fixture tests (tools/test-check-sources-reviewed.sh and
-# tools/test-ci-sources-range.sh), (if shellcheck is installed) every plugins/**/*.sh passes shellcheck, and the mcp/restact-pins.env updater's
-# fixture test (tools/test-update-restact-pins.sh) and the MCP bootstrap's
-# decision-logic fixture test (tools/test-restact-bootstrap.sh) pass.
+# tools/test-ci-sources-range.sh), (if shellcheck is installed) every plugins/**/*.sh
+# passes shellcheck, and the mcp/restact-pins.env updater's fixture test
+# (tools/test-update-restact-pins.sh) and the MCP bootstrap's decision-logic fixture
+# test (tools/test-restact-bootstrap.sh) pass.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

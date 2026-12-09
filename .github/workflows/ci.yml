@@ -689,16 +689,15 @@ jobs:
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
       - name: plugins-lint
         run: make plugins-lint
-      # A canonical doc behind a distilled cheat-sheet needs a sheet edit or a Plugins-Reviewed: trailer
-      # in the same range. The range comes from the checkout's own merge parents (ci-sources-range.sh),
-      # never from the event's base sha, which goes stale; it exits 2 when it cannot decide, and the
-      # gate never runs on a guessed range.
+      # The range comes from the checkout's merge parents, never the event's base sha, which goes
+      # stale; ci-sources-range.sh exits 2 when it cannot decide, so the gate never runs on a guess.
       - name: distilled-sources review gate
         env:
           EVENT: ${{ github.event_name }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           range="$(./plugins/tools/ci-sources-range.sh)"
+          if [ -z "$range" ]; then echo "ci-sources-range.sh printed no range" >&2; exit 1; fi
           make plugins-sources-check PLUGINS_RANGE="$range"
 
   postgres:

@@ -18,6 +18,9 @@
 # repo to check.
 set -euo pipefail
 unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+# The C locale keeps the path pattern ASCII-only and git's output unquoted, so a map path
+# is matched or refused the same way under every locale.
+export LC_ALL=C
 
 die() { echo "check-sources-reviewed: $*" >&2; exit 2; }
 
@@ -53,8 +56,11 @@ else
   START="$LEFT_SHA"
 fi
 
-CHANGED="$(git -C "$TOP" diff --name-only --no-renames "$LEFT_SHA$SEP$RIGHT_SHA" --)" || die "git diff failed for $RANGE"
+CHANGED="$(git -C "$TOP" -c core.quotePath=false diff --name-only --no-renames "$LEFT_SHA$SEP$RIGHT_SHA" --)" || die "git diff failed for $RANGE"
 TRAILERS="$(git -C "$TOP" log --no-show-signature --format='%(trailers:key=Plugins-Reviewed,valueonly)' "$LEFT_SHA..$RIGHT_SHA" --)" || die "git log failed for $RANGE"
+
+# An old git prints the unknown format back verbatim, which would read as a trailer.
+case "$TRAILERS" in *'%('*) die "this git does not expand %(trailers:key=...,valueonly); upgrade git" ;; esac
 
 # Here-strings, not a pipe: grep -q exiting early would SIGPIPE a big writer and read as "no match".
 reviewed_by_trailer=0
