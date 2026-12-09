@@ -382,22 +382,16 @@ fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_at_least_
     }
 }
 
-/// A parent catches two children that loop and trap, then traps at once itself. Its forfeit is capped by its own
-/// run time, which leaves out the time inside its compose calls, so the tree is charged the two children's grants
-/// (each child's stale leftover is its grant, and its run time is far past what the cap needs) and little more.
-/// If the children's time counted for the parent too, its cap would reach its whole grant and the charge would
-/// be double the children's, so the bound is 1.5 times the children's.
-///
-/// The parent's own run time is wall time, so a starved parent thread inflates its forfeit: the bound leaves
-/// `CHILD_GRANT` of fuel for it, which is `CHILD_GRANT / 120` ns of stall. The grant is large and the loops long
-/// enough that each child still earns its whole grant (about 400 ms against the 130 ms that takes), so a stall of
-/// over 130 ms is needed to break the bound.
+/// A parent catches two trapping children, then traps. Its forfeit is capped by its own run time, not its children's,
+/// so the tree is charged about the two children's grants; counting their time again would double that, past the
+/// 1.5x bound. That run time is wall time, so the bound leaves `CHILD_GRANT / 120` ns (about 133 ms) of parent stall.
 #[test]
 fn a_parent_that_traps_after_catching_trapping_children_is_not_charged_their_time_again() {
     const CHILD_GRANT: u64 = 16_000_000_000;
     // About 3.6G fuel and 400 ms of looping per child.
     const CHILD_ITERATIONS: u64 = 600_000_000;
-    // The tree's wall is one deadline over both loops; a starved box must not turn the parent's trap into a wall stop.
+    // One deadline over both loops (an isolation worker clamps it to its own kill timeout), so a starved box does not
+    // turn the parent's trap into a wall stop.
     const TREE_WALL_MS: u64 = 120_000;
     for (be, stored) in combos() {
         let n = format!("[{be:?}/{stored:?}]");
