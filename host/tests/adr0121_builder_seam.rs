@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use restactd::HostBuilder;
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
@@ -34,21 +36,6 @@ fn host_child() {
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;
-
-fn drain(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = s.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            l2.lock().unwrap().extend_from_slice(&buf[..n]);
-        }
-    });
-    log
-}
 
 fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
@@ -99,13 +86,14 @@ fn a_builder_reserved_prefix_is_enforced_by_the_booted_host() {
         return;
     }
     let mut child = spawn_child("agent:");
-    let out = drain(child.stdout.take().unwrap());
-    let err = drain(child.stderr.take().unwrap());
+    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
     let refused = put(port, "/v1/seam/a", "agent:ws:slug");
     let served = put(port, "/v1/seam/b", "repo:x");
     let _ = child.kill();
     let _ = child.wait();
+    drained::finish(&mut err_reader, &err, "stderr");
     assert_eq!(refused, 401, "the builder-reserved prefix must be refused; stderr:\n{}", text(&err));
     assert_eq!(served, 201, "a colon subject outside the prefix is served; stderr:\n{}", text(&err));
 }
@@ -118,8 +106,8 @@ fn an_empty_builder_prefix_is_a_boot_error() {
         return;
     }
     let mut child = spawn_child("");
-    let out = drain(child.stdout.take().unwrap());
-    let err = drain(child.stderr.take().unwrap());
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut status = None;
     while Instant::now() < deadline {
@@ -133,7 +121,8 @@ fn an_empty_builder_prefix_is_a_boot_error() {
         let _ = child.kill();
     }
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(150));
+    drained::finish(&mut out_reader, &out, "stdout");
+    drained::finish(&mut err_reader, &err, "stderr");
     let (o, e) = (text(&out), text(&err));
     let st = status.unwrap_or_else(|| panic!("the host booted instead of refusing; stdout:\n{o}\nstderr:\n{e}"));
     assert!(!st.success(), "exit status {st}; stderr:\n{e}");
@@ -163,8 +152,8 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn");
-        let _out = drain(child.stdout.take().unwrap());
-        let err = drain(child.stderr.take().unwrap());
+        let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+        let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut status = None;
         while Instant::now() < deadline {
@@ -178,7 +167,8 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
             let _ = child.kill();
         }
         let _ = child.wait();
-        std::thread::sleep(Duration::from_millis(150));
+        drained::finish(&mut out_reader, &out, "stdout");
+        drained::finish(&mut err_reader, &err, "stderr");
         let e = text(&err);
         let st = status.unwrap_or_else(|| panic!("{var}: the host booted instead of refusing; stderr:\n{e}"));
         assert!(!st.success(), "{var}: exit status {st}");

@@ -27,13 +27,15 @@
 //! (PostgreSQL cells: add `--features postgres`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -236,21 +238,6 @@ fn mint(sub: &str) -> String {
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn reader(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
-
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
 }
@@ -336,8 +323,8 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -351,7 +338,8 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
             return Outcome::Booted(Host { child, base, stderr });
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut out_reader, &stdout, "stdout");
+            drained::finish(&mut err_reader, &stderr, "stderr");
             return Outcome::Exited { code: st.code(), stderr: text(&stderr) };
         }
         assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s");
@@ -466,8 +454,19 @@ fn scrub_floor(s: &str) -> String {
     format!("{}{}", &s[..start], &s[end..])
 }
 
+/// The test's hold on the data directory lock. An `flock` belongs to the open file description, and
+/// a child forked by another test thread keeps a copy until its exec, so dropping unlocks with
+/// `LOCK_UN`, which releases the lock however many copies of the description exist.
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold the data directory's lock from this process, with `text` as the holder text.
-fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
+fn hold(dir: &Path, text: &[u8]) -> Held {
     std::fs::create_dir_all(dir.join("locks")).unwrap();
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -478,7 +477,7 @@ fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
         .unwrap();
     f.write_all(text).unwrap();
     f.try_lock().expect("the test takes the data directory lock");
-    f
+    Held(f)
 }
 
 const SERVER_TEXT: &[u8] = b"{\"holder\":\"server\",\"pid\":1,\"since\":1,\"build\":\"test\"}\n";
@@ -1076,6 +1075,46 @@ fn d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint() {
     assert!(o.stderr.contains("restact admin reown"), "{}", o.dump());
 }
 
+/// restactd#2049: a child that still holds a copy of the guard's open file description (one forked by
+/// another test thread before its exec) must not keep the directory locked once the guard drops. This
+/// child keeps its copy for the whole test, so the window is always open.
+#[test]
+fn a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it() {
+    let d = tempfile::tempdir().unwrap();
+    let guard = hold(d.path(), OTHER_TEXT);
+    let lock_path = d.path().join("locks/data-dir.lock");
+    // True when another open file description of the lock file cannot take the lock.
+    let busy = || {
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        match f.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(e)) => panic!("probing the lock failed: {e}"),
+        }
+    };
+    assert!(busy(), "control: a held guard locks the directory");
+    // Kills and reaps the child even when an assertion below panics.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // A stdio descriptor is not close-on-exec, so this child keeps its copy across the exec.
+    let child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::from(guard.0.try_clone().unwrap()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let mut child = Reap(child);
+    assert!(child.0.try_wait().unwrap().is_none(), "the child that holds the copy is running");
+    drop(guard);
+    assert!(!busy(), "the dropped guard left the directory locked: a child holds a copy of its descriptor");
+}
+
 /// ADR-0131 D3: the lock is "held for the whole run, a terminal prompt included, with the holder
 /// text `reown`. A server started meanwhile exits 1 naming `restactd reown`."
 #[test]
@@ -1087,7 +1126,7 @@ fn d3_the_lock_is_held_through_the_prompt_with_the_holder_reown() {
         d.path(),
         &[],
     );
-    let out = reader(child.stdout.take().unwrap());
+    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
     while !text(&out).contains("[y/N]") {

@@ -113,8 +113,8 @@ elif mode == "sub":
     s = socket.create_connection(("127.0.0.1", port))
     s.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream\r\nLast-Event-ID: {after}\r\n\r\n".encode())
     buf = b""
-    t0 = time.time()
-    while time.time() - t0 < secs:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < secs:
         r, _, _ = select.select([s], [], [], 0.25)
         if r:
             try:
@@ -147,12 +147,12 @@ elif mode == "slow":
         buf += d
     out(of, "STATUS " + buf.decode("latin1", "replace").split("\r\n", 1)[0])
     out(of, "READY")
-    t0 = time.time()
-    while not os.path.exists(gof) and time.time() - t0 < 180:
+    t0 = time.monotonic()
+    while not os.path.exists(gof) and time.monotonic() - t0 < 180:
         time.sleep(0.2)
-    last = time.time()
-    t0 = time.time()
-    while time.time() - last < 3 and time.time() - t0 < 30:
+    last = time.monotonic()
+    t0 = time.monotonic()
+    while time.monotonic() - last < 3 and time.monotonic() - t0 < 30:
         r, _, _ = select.select([s], [], [], 0.25)
         if r:
             try:
@@ -162,7 +162,7 @@ elif mode == "slow":
             if not d:
                 break
             buf += d
-            last = time.time()
+            last = time.monotonic()
     text = buf.decode("latin1", "replace")
     gap = text.find("event: gap")
     mark = text.find('"mark":"LAST"')
