@@ -56,6 +56,9 @@ jobs:
         with:
           shared-key: lint
           save-if: false
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - run: make check-unsafe
       - run: cargo clippy --workspace --all-targets -- -D warnings
   suites-host:
@@ -73,6 +76,9 @@ jobs:
         with:
           shared-key: suites-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - run: bash scripts/build-js-runner.sh
       - run: bash scripts/build-examples.sh
       - run: bash scripts/build-py-runner.sh
@@ -89,6 +95,9 @@ jobs:
         with:
           shared-key: suites-lanes
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - run: bash scripts/build-js-runner.sh
       - run: bash scripts/build-examples.sh
       - run: bash scripts/build-py-runner.sh

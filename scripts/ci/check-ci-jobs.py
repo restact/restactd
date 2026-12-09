@@ -17,9 +17,11 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
   * suites-lanes' job and lanes-step timeouts follow the lane count (a serial run is the slow branch) and the
     step stays at least 5 minutes under the job in both branches;
   * a `schedule` trigger runs a clean nightly (the cache ruling: regular CI reuses caches, the nightly starts
-    clean): its concurrency group is its own, so it neither cancels nor is cancelled by a main push, and every
-    cache restore (rust-cache, actions/cache, a setup-* `cache:` input) is skipped on it with an `if` that
-    names `github.event_name != 'schedule'`;
+    clean): its concurrency group, evaluated for a schedule and a push on main, differs between them, so it neither
+    cancels nor is cancelled by a main push; every cache restore (rust-cache, actions/cache, a setup-* `cache:`
+    input) is skipped on it by an `if` that is a conjunction naming `github.event_name != 'schedule'`; each job whose
+    rust-cache is skipped sets CARGO_INCREMENTAL=0 on schedule only (rust-cache's own export is gone with it); and
+    the node-toolchain action turns setup-node's package-manager cache off on schedule;
   * static, plugins-static and supply-chain do not wait on classify;
   * every job has a timeout, and every needs entry names a job.
 """
@@ -66,6 +68,56 @@ def saves(step):
 
 
 NOT_SCHEDULED = "github.event_name!='schedule'"
+IS_SCHEDULED = "github.event_name=='schedule'"
+EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+EXPR_TOKEN = re.compile(r"\s+|github\.(workflow|ref|event_name)|('[^']*')|==|!=|&&|\|\||[()]")
+
+
+def squash(x):
+    return re.sub(r"\s+", "", str(x))
+
+
+def conjuncts(cond):
+    # The `if` as a list of its && operands, or None when it uses || (a disjunction can run the step anyway).
+    c = EXPR.sub(lambda m: m.group(1), str(cond)).strip()
+    if "||" in c:
+        return None
+    return [re.sub(r"^\((.*)\)$", r"\1", squash(p)) for p in c.split("&&")]
+
+
+def eval_group(group, ctx):
+    # Evaluates a concurrency group over the three github fields it may name; None if it uses anything else.
+    def one(m):
+        e, pos, py = m.group(1), 0, []
+        while pos < len(e):
+            t = EXPR_TOKEN.match(e, pos)
+            if not t:
+                raise ValueError(e)
+            pos = t.end()
+            s = t.group(0)
+            py.append({"&&": " and ", "||": " or "}.get(s) or (f"ctx[{t.group(1)!r}]" if t.group(1) else s))
+        # Safe: EXPR_TOKEN admits only github.<field>, string literals and operators, and builtins are removed.
+        return str(eval("".join(py), {"__builtins__": {}}, {"ctx": ctx}))
+    try:
+        return EXPR.sub(one, str(group))
+    except (ValueError, SyntaxError, TypeError):
+        return None
+
+
+def setup_node_with(action):
+    for s in steps_of(action.get("runs") or {}):
+        if "actions/setup-node" in str(s.get("uses", "")):
+            return s.get("with") or {}
+    return None
+
+
+def action_errors(action):
+    w = setup_node_with(action)
+    if w is None:
+        return ["node-toolchain: no setup-node step"]
+    if squash(w.get("package-manager-cache", "")) != "${{github.event_name!='schedule'}}":
+        return ["node-toolchain: setup-node needs package-manager-cache: ${{ github.event_name != 'schedule' }} so the nightly restores no npm cache"]
+    return []
 
 
 def triggers(wf):
@@ -128,8 +180,15 @@ def check(wf):
                 errs.append(f"{n}: a saving rust-cache must be limited to refs/heads/main (no save from a pull request)")
 
         for c in cache_restores(j):
-            if NOT_SCHEDULED not in re.sub(r"\s+", "", str(c.get("if", ""))):
-                errs.append(f"{n}: a cache restore needs an if that skips it on schedule ({NOT_SCHEDULED}): the nightly runs clean")
+            if NOT_SCHEDULED not in (conjuncts(c.get("if", "")) or []):
+                errs.append(f"{n}: a cache restore needs an if that is a conjunction naming {NOT_SCHEDULED} (no ||): the nightly runs clean")
+
+        # rust-cache exports CARGO_INCREMENTAL=0 only when it restores, so the skipped nightly sets it itself, and
+        # only on schedule: an unconditional write would override the PR volume mode's CARGO_INCREMENTAL=1.
+        if cache_steps(j) and not any(
+                "CARGO_INCREMENTAL=0" in str(s.get("run", "")) and "GITHUB_ENV" in str(s.get("run", ""))
+                and conjuncts(s.get("if", "")) == [IS_SCHEDULED] for s in steps_of(j)):
+            errs.append(f"{n}: a step with if: github.event_name == 'schedule' must write CARGO_INCREMENTAL=0 to GITHUB_ENV (the nightly skips rust-cache)")
 
     for n in ("suites", "gate") + HEAVY:
         if coe_on(jobs.get(n) or {}):
@@ -249,8 +308,15 @@ def check(wf):
         errs.append("concurrency: cancel-in-progress must be ${{ github.ref != 'refs/heads/main' }} (never cancel a running main run)")
     if "schedule" not in triggers(wf):
         errs.append("on: a schedule trigger (the clean nightly run) is missing")
-    if "schedule" not in str(conc.get("group", "")):
-        errs.append("concurrency: the group must name the schedule event so a nightly run never shares a group with a main push")
+    g = {k: eval_group(conc.get("group", ""), dict(workflow="CI", ref=r, event_name=e))
+         for k, (e, r) in {"sched": ("schedule", "refs/heads/main"), "push": ("push", "refs/heads/main"),
+                           "other": ("push", "refs/heads/x")}.items()}
+    if None in g.values():
+        errs.append("concurrency: the group uses an expression this check cannot evaluate (github.workflow, ref, event_name and string literals only)")
+    elif g["sched"] == g["push"]:
+        errs.append("concurrency: a scheduled run on main shares its group with a push to main, so one would cancel or queue behind the other")
+    elif g["push"] == g["other"]:
+        errs.append("concurrency: the group must still differ per ref")
     return errs
 
 
@@ -280,6 +346,7 @@ def strip_var(w, jobname, var):
 def lanes_step(w): return step_by(w, "suites-lanes", "scripts/ci/lanes.sh")
 def host_step(w): return step_by(w, "suites-host", "scripts/ci/host-tests.sh")
 def cache_of(w, n): return cache_steps(w["jobs"][n])[0]
+def inc_step(w, n): return next(s for s in steps_of(w["jobs"][n]) if "CARGO_INCREMENTAL" in str(s.get("run", "")))
 
 
 def mutations():
@@ -345,6 +412,13 @@ def mutations():
     def m_main_cancelled(w): w["concurrency"]["cancel-in-progress"] = True
     def m_no_schedule(w): triggers(w).pop("schedule")
     def m_sched_shares_group(w): w["concurrency"]["group"] = "${{ github.workflow }}-${{ github.ref }}"
+    def m_sched_group_suffix(w): w["concurrency"]["group"] = "${{ github.workflow }}-${{ github.ref }}-schedule"
+    def m_group_not_per_ref(w): w["concurrency"]["group"] = "${{ github.workflow }}-${{ github.event_name }}"
+    def m_cache_if_or(w): cache_of(w, "suites-host")["if"] = "${{ steps.ws.outputs.mode != 'volume' || github.event_name != 'schedule' }}"
+    def m_incremental_dropped(w): w["jobs"]["suites-host"]["steps"].remove(inc_step(w, "suites-host"))
+    def m_incremental_unconditional(w): inc_step(w, "gate").pop("if")
+    def m_incremental_on(w): inc_step(w, "suites-lanes")["run"] = 'echo CARGO_INCREMENTAL=1 >> "$GITHUB_ENV"'
+    def m_incremental_other_event(w): inc_step(w, "gate")["if"] = "github.event_name == 'push'"
     def m_cache_if_dropped(w): cache_of(w, "suites-host").pop("if")
     def m_cache_if_other(w): cache_of(w, "suites-lanes")["if"] = "${{ github.event_name == 'push' }}"
     def m_gate_cache_if_dropped(w): cache_of(w, "gate").pop("if")
@@ -368,6 +442,21 @@ def selftest():
 
     e = check(good)
     report("good fixture has no findings", not e, "; ".join(e))
+    # A group keyed on the event name separates the two just as well as the fixture's expression does.
+    w = copy.deepcopy(good)
+    w["concurrency"]["group"] = "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+    e = check(w)
+    report("an event_name concurrency group is accepted", not e, "; ".join(e))
+    action = load(root / ".github/actions/node-toolchain/action.yml")
+    e = action_errors(action)
+    report("node-toolchain turns the package-manager cache off on schedule", not e, "; ".join(e))
+    for label, val in (("dropped", None), ("on", True), ("unconditional off", False)):
+        a = copy.deepcopy(action)
+        sw = setup_node_with(a)
+        sw.pop("package-manager-cache", None)
+        if val is not None:
+            sw["package-manager-cache"] = val
+        report(f"node-toolchain package-manager-cache {label} is refused", bool(action_errors(a)), "no finding")
     for name, mut in mutations():
         w = copy.deepcopy(good)
         mut(w)
@@ -395,6 +484,8 @@ def main(argv):
         return selftest()
     p = argv[1] if len(argv) > 1 else str(pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml")
     errs = check(load(p))
+    if len(argv) <= 1:
+        errs += action_errors(load(pathlib.Path(__file__).resolve().parents[2] / ".github/actions/node-toolchain/action.yml"))
     for e in errs:
         print("check-ci-jobs: " + e, file=sys.stderr)
     if not errs:

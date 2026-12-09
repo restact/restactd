@@ -43,7 +43,7 @@
 #                              and the remaining plugin scripts against a local host (only when `plugins_e2e` is true).
 #                              RESTACT_LANES (repo variable RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in
 #                              three concurrent lanes; the job and step timeouts follow it (serial 130/120 min, 3 lanes 75/65).
-#                              Each suites job restores and, on main, saves its own rust-cache entry.
+#                              Each suites job restores and, on main, saves its own rust-cache entry (the nightly does neither).
 #   suites         arc-light   the required check ("spike-smoke + conformance (JS + Python required)"): a verdict over classify,
 #                              gate, suites-host and suites-lanes (scripts/ci/ci-result.sh on toJSON(needs)). It passes when classify
 #                              said `heavy` is false or every part succeeded, so a part skipped behind a red gate fails it. It runs
@@ -85,8 +85,7 @@ on:
     # ready_for_review: a draft PR runs only the light jobs; the heavy ones start when it is marked
     # ready. Not `labeled`: label churn would cancel a running heavy run (cancel-in-progress).
     types: [opened, synchronize, reopened, ready_for_review]
-  # The clean nightly run: no cache restore or save (concurrency below). 06:17 UTC, off the hour and
-  # well after nightly.yml's 04:41, so the two never queue for runners together.
+  # The clean nightly: no cache restore or save. 06:17 UTC is well after nightly.yml's 04:41, so the two never share runners.
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
@@ -104,7 +103,7 @@ permissions:
 
 # A new push to a PR branch cancels that branch's in-flight run. A main run that has started
 # always finishes: it is the integration run, and main alone saves the rust caches every other run
-# restores. A burst of merges still costs one run at a time, because the group holds one running
+# (but the nightly) restores. A burst of merges still costs one run at a time, because the group holds one running
 # and one pending run, and the newest push replaces the pending one. The docs-only skip for main
 # classifies diffs against the last SUCCESSFUL main run, so a replaced run's code is covered by
 # the next run that completes (restact#675). A scheduled run (github.ref is main too) has its own group, so it
@@ -171,7 +170,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        # The decision (manual / other-ref push / no usable last-green base / failed diff => heavy; docs-only push to
+        # The decision (manual / scheduled / other-ref push / no usable last-green base / failed diff => heavy; docs-only push to
         # main or draft PR => nothing heavy) lives in the
         # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
         # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
@@ -396,7 +395,7 @@ jobs:
           persist-credentials: false
       # restact#367b: PR runs build in a persistent checkout on a host volume so cargo is incremental.
       # Rulings: main and workflow_dispatch never use the volume (they keep rust-cache exactly as
-      # before); the weekly wipe (--weekly-wipe, here only) makes the
+      # before) and the nightly (schedule) uses neither the volume nor rust-cache; the weekly wipe (--weekly-wipe, here only) makes the
       # next PR run fully cold; the ADR-0119 compile cache (~/.cache/restactd) never persists, and the
       # script fails the job if one exists. Dependabot PRs stay on rust-cache (a third-party writer).
       # Repository variable RESTACT_CI_WORKDIR=off is the kill switch. Any attach failure falls back
@@ -429,6 +428,10 @@ jobs:
             . -> target
             examples/js-runner -> target
             examples/py-runner -> target
+      # rust-cache exports CARGO_INCREMENTAL=0 when it restores; the nightly skips it, so set it here to build as every other hosted run does.
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       # Compiles host/cwasm with --profile check, so it lives here and not in `static`;
       # clippy below reuses the wasmtime metadata it builds.
       - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
@@ -570,6 +573,9 @@ jobs:
             . -> target
             examples/js-runner -> target
             examples/py-runner -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
         run: make check-unsafe
       - name: clippy (workspace, warnings are errors)
@@ -647,6 +653,9 @@ jobs:
             examples/obj-probe-sdk -> target
             examples/bytes-sdk -> target
             examples/http-sdk -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
@@ -759,6 +768,9 @@ jobs:
             examples/obj-probe-sdk -> target
             examples/bytes-sdk -> target
             examples/http-sdk -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
@@ -983,6 +995,9 @@ jobs:
             examples/obj-probe -> target
             examples/http-probe-gated -> target
             examples/demo -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
       # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites-host already
@@ -1159,6 +1174,9 @@ jobs:
           workspaces: |
             . -> target
             examples/js-runner -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - name: Install cargo-component
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
@@ -1222,6 +1240,9 @@ jobs:
           workspaces: |
             examples/wasm-runner -> target
             examples/wasm-runner/harness -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       # The harness builds its four fixture verbs, so it needs cargo-component.
       - name: Install cargo-component
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15

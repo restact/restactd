@@ -27,12 +27,15 @@ args="$(cat "$D/gh.args" 2>/dev/null)"
 for q in 'repos/o/r/actions/workflows/ci.yml/runs' 'branch=main' 'event=push' 'status=success' 'per_page=1'; do
   case "$args" in *"$q"*) echo "ok   query has $q" ;; *) echo "FAIL query lacks $q: '$args'"; fail=1 ;; esac
 done
-# A scheduled run is never a base: a nightly's tree is not what a docs-only main push was vouched against, and it may
-# be a different commit than the last push. The stub answers by the event the query asks for, so asking for
-# anything but push yields a decoy sha.
+# A nightly's verdict is reported separately, so a green scheduled run never becomes the base a docs-only push skips
+# against. The stub is a run list, newest first (the green nightly, then the green push), filtered by the query's
+# event=, so a query without event=push would return the nightly's sha.
 sched=fedcba9876543210fedcba9876543210fedcba98
-printf '#!/usr/bin/env bash\ncase "$*" in *event=push*) echo %s ;; *) echo %s ;; esac\n' "$sha" "$sched" >"$D/bin/gh"
+cat >"$D/bin/gh" <<EOF
+#!/usr/bin/env bash
+ev=""; case "\$*" in *event=push*) ev=push ;; esac
+if [ "\$ev" = push ]; then echo $sha; else echo $sched; fi
+EOF
 got="$(env -u LAST_GREEN_CMD PATH="$D/bin:$PATH" GITHUB_REPOSITORY=o/r "$S" 2>/dev/null)"
-if [ "$got" = "$sha" ]; then echo "ok   a scheduled run is not a base"; else echo "FAIL scheduled run leaked into the base: got '$got'"; fail=1; fi
-case "$args" in *event=schedule*|*event=workflow_dispatch*) echo "FAIL query admits another event: '$args'"; fail=1 ;; *) echo "ok   query admits push only" ;; esac
+if [ "$got" = "$sha" ]; then echo "ok   a newer green scheduled run is not picked"; else echo "FAIL scheduled run leaked into the base: got '$got'"; fail=1; fi
 exit "$fail"
