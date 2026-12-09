@@ -213,9 +213,9 @@ run_dormant_record() {  # run_dormant_record <label> [extra env...]
 
   restart_host 1 "${env_[@]}" || return
   body "[$label] with the native registered it answers at its key" '"path":"notes/5"' -X GET "$B/v1/notes/5"
-  local n owned
+  local n
   n="$(curl -gs -H "$A" "$B/.well-known/restact" | python3 -c 'import json,sys; v=[e for e in json.load(sys.stdin)["verbs"] if e["route"]=="notes/{id}:get"]; print(len(v), str(v[0]["ownedByCaller"]).lower() if v else "none")')"
-  [ "$n" = "1 false" ] && ok "[$label] discovery lists the route once, not owned by alice" || bad "[$label] discovery: wanted '1 false', got '$n'"
+  if [ "$n" = "1 false" ]; then ok "[$label] discovery lists the route once, not owned by alice"; else bad "[$label] discovery: wanted '1 false', got '$n'"; fi
   for prop in history meta policy props code; do
     miss "[$label] GET :verb/$prop does not name the record's owner" 'alice' -H "$A" -X GET "$B/v1/$route/$prop"
   done

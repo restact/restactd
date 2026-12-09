@@ -15,6 +15,15 @@ struct RollbackPlan {
     opts: DeployOptions,
 }
 
+/// The route a definition at `def_path` is stored under.
+fn definition_route(def_path: &str, verb: &str) -> String {
+    if def_path.is_empty() {
+        format!(":{verb}")
+    } else {
+        format!("{def_path}:{verb}")
+    }
+}
+
 /// Why a rollback has no plan: the target is not (or no longer) in the history, or something else refused.
 enum PlanRefusal {
     NotInHistory,
@@ -409,7 +418,7 @@ impl WasmtimeExecutor {
         // its own key and has no record: a stored record there is dormant and is not served under the native's policy.
         let (object_path, verb) = split_route(route);
         let (_, def_path) = self.ctx.registry.resolve_def(object_path, verb).filter(|(dv, _)| dv.native.is_none())?;
-        let defining = if def_path.is_empty() { format!(":{verb}") } else { format!("{def_path}:{verb}") };
+        let defining = definition_route(&def_path, verb);
         self.store.deployment(&crate::registry::canonical_route(&defining)).ok().flatten()
     }
 
@@ -760,13 +769,7 @@ impl WasmtimeExecutor {
     /// Used to surface the defining object on a `GET :verb/code` of an inherited verb.
     pub fn resolve_defining_route(&self, route: &str) -> Option<String> {
         let (object_path, verb) = split_route(route);
-        self.ctx.registry.resolve_def(object_path, verb).map(|(_, def_path)| {
-            if def_path.is_empty() {
-                format!(":{verb}")
-            } else {
-                format!("{def_path}:{verb}")
-            }
-        })
+        self.ctx.registry.resolve_def(object_path, verb).map(|(_, def_path)| definition_route(&def_path, verb))
     }
 
     /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation

@@ -413,8 +413,19 @@ async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_wri
             assert!(!r.text.contains(&sha), "{who} GET :verb/{prop} carries the record's sha: {}", r.text);
         }
     }
+    // Each read answers as the native does: the history is write-gated (the record's owner is refused, the
+    // native's owner finds none), a native has no stored code, and it declares no properties.
+    let r = call(&rg.st, "GET", &format!("/v1/{e}/history"), Some(&token("alice")), None, Vec::new()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "alice GET :verb/history: {}", r.text);
     let r = call(&rg.st, "GET", &format!("/v1/{e}/history"), Some(&token("host")), None, Vec::new()).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "a native has no history: {}", r.text);
+    for who in ["host", "alice"] {
+        let r = call(&rg.st, "GET", &format!("/v1/{e}/code"), Some(&token(who)), None, Vec::new()).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{who}: a native has no stored code: {}", r.text);
+        let r = call(&rg.st, "GET", &format!("/v1/{e}/props"), Some(&token(who)), None, Vec::new()).await;
+        assert_eq!(r.status, StatusCode::OK, "{who} GET :verb/props: {}", r.text);
+        assert_eq!(r.json["dataProperties"], serde_json::json!([]), "{who}: the native declares no properties: {}", r.text);
+    }
 
     // A host that does not register the native serves the record again.
     let after = rig_over(mem, &[]);
@@ -499,4 +510,28 @@ async fn native_shadow_the_refusal_precedes_the_body_checks() {
             assert_forbidden(&r, NATIVE_KEY, &format!("{m} {p} with a malformed body"));
         }
     }
+}
+
+/// The early refusal yields to the credential's own refusals: a path-scoped sub-token and a read-only delegated
+/// token get their own codes at a native route, not the native's.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal() {
+    use crate::tests::grants_tests::{create, SECRET};
+    let rg = rig();
+    let now = crate::store::now_unix();
+    let sub = crate::auth::mint_hs256(
+        &serde_json::json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "feed/", "iat": now, "exp": now + 600}),
+        SECRET,
+    );
+    let g = create(&rg.st, &token("alice"), "bob", serde_json::json!({"read_only": true})).await;
+    let id = g["id"].as_str().expect("grant id").to_string();
+    let x = crate::tests::grants_exchange_tests::ok(crate::tests::grants_exchange_tests::xchg(&rg.st, &id, &token("bob"), crate::tests::grants_exchange_tests::ACCESS_TYPE).await);
+    let delegated = x.json["access_token"].as_str().expect("access_token").to_string();
+
+    let r = call(&rg.st, "PUT", &format!("/v1/{}/code", enc(DENY)), Some(&sub), Some("application/wasm"), b"junk".to_vec()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "sub-token PUT code: {}", r.text);
+    assert!(r.text.contains("path-scoped sub-token"), "the sub-token's own refusal, not the native's: {}", r.text);
+    let r = call(&rg.st, "PUT", &format!("/v1/{}/code", enc(DENY)), Some(&delegated), Some("application/wasm"), b"junk".to_vec()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "read-only grant PUT code: {}", r.text);
+    assert_eq!(r.json["restact_code"], "delegation-bound", "the grant's own refusal, not the native's: {}", r.text);
 }
