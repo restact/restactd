@@ -16,6 +16,8 @@
 //! `cargo test -p restactd --test checkpoint_restore_522`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
@@ -170,22 +172,7 @@ fn mint(sub: &str) -> String {
 
 // ---- running a host ----------------------------------------------------------------------------
 
-type Log = Arc<Mutex<Vec<u8>>>;
-
-fn reader(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
+use drained::Log;
 
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
@@ -307,8 +294,8 @@ fn spawn(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Outcome {
         }
     }
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -322,7 +309,7 @@ fn spawn(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Outcome {
             return Outcome::Booted(Host { child, port, base, stderr, token });
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut stderr_reader, &stderr, "stderr");
             return Outcome::Exited { code: st.code(), stderr: text(&stderr) };
         }
         assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s");
@@ -1258,8 +1245,19 @@ fn not_found() -> Reply {
     Reply::Status(404, "{}".into())
 }
 
+/// The test's hold on the data directory lock. An `flock` belongs to the open file description, and
+/// a child forked by another test thread keeps a copy until its exec, so dropping unlocks with
+/// `LOCK_UN`, which releases the lock however many copies of the description exist.
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold the data directory's lock from this process, with `text` as the holder text.
-fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
+fn hold(dir: &Path, text: &[u8]) -> Held {
     std::fs::create_dir_all(dir.join("locks")).unwrap();
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -1270,7 +1268,7 @@ fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
         .unwrap();
     f.write_all(text).unwrap();
     f.try_lock().expect("the test takes the data directory lock");
-    f
+    Held(f)
 }
 
 fn live(d: &Path, bind: &str, args: &[&str]) -> Out {

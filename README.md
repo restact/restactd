@@ -162,7 +162,7 @@ curl -X POST --data-binary @hello.js \
 curl 'localhost:8080/v1/greeter:hello?input=Ada'
 ```
 
-The `lang=` parameter selects the language; the request's `Content-Type` does not.
+On `POST /v1/modules` the `lang=` parameter selects the language, as the draft's deployment profile says, and the request's `Content-Type` is not read. Replacing a deployed verb's code with `PUT …:verb/code` takes the language from `Content-Type` instead.
 
 An action bound to every object under `pages/` can write that object's data:
 
