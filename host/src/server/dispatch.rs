@@ -561,6 +561,21 @@ async fn handle_v1_inner(
         headers.get("traceparent").and_then(|v| v.to_str().ok()),
         !principal.is_anonymous(),
     );
+    // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before the
+    // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota and reads no
+    // store. An anonymous caller on an authenticated host is 401 first, as everywhere.
+    if let Some(prop) = property.as_deref() {
+        if let Some(resp) = management::native_property_refusal(&state, &principal, deleg.is_some(), &route, prop, &method) {
+            // The sub-token and delegation refusals below decide on the credential alone and keep their codes.
+            if let Some(r) = deny_anonymous_mutation(&state, &principal, &method)
+                .or_else(|| sub_tokens::deny_unscoped(&principal, &route))
+                .or_else(|| delegation::deny_change(&deleg, &method, &route))
+            {
+                return r;
+            }
+            return resp;
+        }
+    }
     // A JSON body that repeats a member name is refused after authentication (an
     // anonymous mutation is a 401 first, body unparsed) and before any authority or
     // lookup decision.
@@ -616,11 +631,6 @@ async fn handle_v1_inner(
                 if let Some(name) = params.keys().min() {
                     return management::unknown_param_problem(&[name.as_str()], &[], &route);
                 }
-            }
-            // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before
-            // the in-flight slot, the compile and the wasm permit, so it spends no quota and reads no store.
-            if let Some(resp) = management::native_property_refusal(&state, &principal, deleg.is_some(), &route, &prop, &method) {
-                return resp;
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the

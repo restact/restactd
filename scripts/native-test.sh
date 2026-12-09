@@ -178,10 +178,69 @@ run_auth_scoping() {
   fi
 }
 
+# A record stored at a native's exact key before the native was registered is dormant: the native answers, nothing
+# lists or serves the record, no verb-management write reaches it, and it answers again on a host without the native.
+restart_host() {  # restart_host <native 1|0> [extra env...] over the same data dir
+  local nat="$1"; shift
+  stop_host
+  if [ "$nat" = 1 ]; then
+    env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_NATIVE=1 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  else
+    env -u RESTACT_DEMO_NATIVE RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  fi
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to restart (see $LOG)"; return 1
+}
+
+run_dormant_record() {  # run_dormant_record <label> [extra env...]
+  local label="$1"; shift
+  local WC="examples/word-count/target/wasm32-wasip1/release/word_count.wasm" route='notes/{id}:get'
+  command -v openssl >/dev/null 2>&1 || { say "Dormant record — $label — SKIP (openssl unavailable)"; return; }
+  if [ ! -f "$WC" ]; then
+    if [ "${RESTACT_REQUIRE_DEMO:-0}" = 1 ]; then bad "[$label] dormant record: $WC is not built"; else say "Dormant record — $label — SKIP ($WC not built)"; fi
+    return
+  fi
+  say "Native verbs — a stored record at a native's key is dormant — $label"
+  local ALICE A; ALICE="$(mint alice)"; A="Authorization: Bearer $ALICE"
+  local env_=(RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ADMIN_RESET=sub:alice "$@")
+  # Seed the record on a host that registers no native at the key.
+  stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-native.XXXXXX")"
+  restart_host 0 "${env_[@]}" || return
+  code "[$label] alice deploys at the key before the native exists" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' \
+       --data-binary @"$WC" "$B/v1/modules?verb=$route&kind=function&exec=public"
+  body "[$label] control: without the native the record's history names alice" '"owner":"alice"' -H "$A" -X GET "$B/v1/$route/history"
+
+  restart_host 1 "${env_[@]}" || return
+  body "[$label] with the native registered it answers at its key" '"path":"notes/5"' -X GET "$B/v1/notes/5"
+  local n owned
+  n="$(curl -gs -H "$A" "$B/.well-known/restact" | python3 -c 'import json,sys; v=[e for e in json.load(sys.stdin)["verbs"] if e["route"]=="notes/{id}:get"]; print(len(v), str(v[0]["ownedByCaller"]).lower() if v else "none")')"
+  [ "$n" = "1 false" ] && ok "[$label] discovery lists the route once, not owned by alice" || bad "[$label] discovery: wanted '1 false', got '$n'"
+  for prop in history meta policy props code; do
+    miss "[$label] GET :verb/$prop does not name the record's owner" 'alice' -H "$A" -X GET "$B/v1/$route/$prop"
+  done
+  code "[$label] POST /v1/modules at the key is 403" 403 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/v1/modules?verb=$route&kind=function"
+  code "[$label] PUT :verb/code is 403" 403 -X PUT -H "$A" -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/v1/$route/code"
+  code "[$label] DELETE :verb/code is 403" 403 -X DELETE -H "$A" "$B/v1/$route/code"
+  code "[$label] PUT :verb/policy is 403" 403 -X PUT -H "$A" -H "$JA" -d '{"execute":["public"]}' "$B/v1/$route/policy"
+
+  restart_host 0 "${env_[@]}" || return
+  body "[$label] without the native the record answers again" '"owner":"alice"' -H "$A" -X GET "$B/v1/$route/history"
+
+  # An operator reset wipes the record but not the native, so its key stays closed to a deployment.
+  restart_host 1 "${env_[@]}" || return
+  body "[$label] an operator reset succeeds" '"reset":true' -X POST -H "$A" "$B/admin/reset"
+  body "[$label] after a reset the native still answers" '"path":"notes/5"' -X GET "$B/v1/notes/5"
+  code "[$label] after a reset a write at the native's key is 403" 403 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/v1/modules?verb=$route&kind=function"
+  body "[$label] after a reset a shadowing write is refused" 'covers this route' -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/v1/modules?verb=notes/1:get&kind=function"
+}
+
 cargo build -q -p restactd || { echo "build failed"; exit 1; }
 run_matrix "in-process"
 run_matrix "process-isolation" RESTACT_ISOLATION=process
 run_auth_scoping
+run_dormant_record "in-process"
+run_dormant_record "process-isolation" RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -950,7 +950,7 @@ async fn a_shadow_and_its_template_each_carry_their_owners_bit() {
 /// At most one entry per route: with a native and a stored upload at one pattern, discovery and
 /// the facet's `list_verbs` list the native (the definition that runs) once, not owned by the caller.
 #[tokio::test]
-async fn a_route_with_a_native_default_and_an_upload_has_one_entry_with_the_uploads_marker() {
+async fn a_route_holding_a_native_and_a_stored_upload_lists_once_as_the_native() {
     for process in backends() {
         let w = world(process, Cfg { mcp: true, ..Default::default() });
         let b = w.backend;

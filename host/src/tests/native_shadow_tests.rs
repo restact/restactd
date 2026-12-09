@@ -403,7 +403,100 @@ async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_wri
     assert_eq!(who_answers(&rg, "feed/1:tally").await, NATIVE_BODY, "a refused write displaced the native");
     assert_eq!(stored_routes(&rg).len(), 1, "the record is still stored");
 
+    // No management read serves the record. The native's own write policy gates these, and none names the
+    // record's owner or carries its sha, whoever asks.
+    let sha = rg.mem.deployments().expect("deployments").into_iter().next().expect("the record").sha256;
+    for who in ["host", "alice"] {
+        for prop in ["history", "meta", "policy", "props", "code"] {
+            let r = call(&rg.st, "GET", &format!("/v1/{e}/{prop}"), Some(&token(who)), None, Vec::new()).await;
+            assert!(!r.text.contains("alice"), "{who} GET :verb/{prop} names the record's owner: {}", r.text);
+            assert!(!r.text.contains(&sha), "{who} GET :verb/{prop} carries the record's sha: {}", r.text);
+        }
+    }
+    let r = call(&rg.st, "GET", &format!("/v1/{e}/history"), Some(&token("host")), None, Vec::new()).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "a native has no history: {}", r.text);
+
     // A host that does not register the native serves the record again.
     let after = rig_over(mem, &[]);
     assert_ne!(who_answers(&after, "feed/1:tally").await, NATIVE_BODY, "the stored record is live again");
+}
+
+/// A property the dormant record declared owner-only stays declared after the native registers: a sibling verb's
+/// props write naming it gets the same refusal as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_dormant_records_property_declaration_still_conflicts() {
+    let Some(w) = wc() else { return };
+    let mem: Arc<dyn Store> = Arc::new(MemStore::new());
+    let first = rig_over(mem.clone(), &[]);
+    for route in [DENY, "feed/{id}:other"] {
+        let up = upload(&first, &token("alice"), route, w.clone()).await;
+        assert_eq!(up.status, StatusCode::CREATED, "seed {route}: {}", up.text);
+    }
+    let decl = br#"{"dataProperties":[{"name":"secret","acl":{"read":["owner"],"write":["owner"]}}]}"#.to_vec();
+    let put = call(&first.st, "PUT", &format!("/v1/{}/props", enc(DENY)), Some(&token("alice")), Some("application/json"), decl.clone()).await;
+    assert!(put.status.is_success(), "declare: {} {}", put.status, put.text);
+    let sibling = format!("/v1/{}/props", enc("feed/{id}:other"));
+    let before = call(&first.st, "PUT", &sibling, Some(&token("alice")), Some("application/json"), decl.clone()).await;
+    assert!(!before.status.is_success(), "control: a second verb may not redeclare the name: {} {}", before.status, before.text);
+
+    let rg = rig_over(mem, &[(DENY, None)]);
+    let after = call(&rg.st, "PUT", &sibling, Some(&token("alice")), Some("application/json"), decl).await;
+    assert_eq!((after.status, &after.json["detail"]), (before.status, &before.json["detail"]), "registering the native changed the answer: {}", after.text);
+}
+
+/// An operator reset wipes every stored definition but not the natives, so their keys stay closed to a deployment.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_reset_keeps_the_natives_and_their_refusals() {
+    let rg = rig();
+    rg.st.exec.reset().expect("reset");
+    assert_eq!(who_answers(&rg, "feed/1:tally").await, NATIVE_BODY, "the native answers after a reset");
+    let key = upload(&rg, &token("alice"), DENY, b"junk".to_vec()).await;
+    assert_forbidden(&key, NATIVE_KEY, "a write at the native's key after a reset");
+    let shadow = upload(&rg, &token("alice"), "feed/7:tally", b"junk".to_vec()).await;
+    assert_forbidden(&shadow, NATIVE_SHADOW, "a shadowing write after a reset");
+    assert!(stored_routes(&rg).is_empty(), "a refused write stored a record");
+}
+
+/// The property-plane refusal runs before the per-principal slot and the wasm permit: with both exhausted a write
+/// at a native route is still 403, not 429 or 503, while the same write elsewhere meets the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_the_property_plane_refusal_takes_no_slot_or_permit() {
+    let mut rg = rig();
+    {
+        let st = Arc::get_mut(&mut rg.st).expect("sole owner");
+        st.principal_inflight = Arc::new(crate::principal_inflight::PrincipalInflight::new(Some(1), None));
+        st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(0));
+    }
+    let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    let _held = rg.st.principal_inflight.try_acquire(&rg.st, &alice, DENY).expect("slot").expect("alice is capped");
+    let ctl = call(&rg.st, "PUT", &format!("/v1/{}/policy", enc("elsewhere/1:x")), Some(&token("alice")), Some("application/json"), br#"{"execute":["public"]}"#.to_vec()).await;
+    assert_eq!(ctl.status, StatusCode::TOO_MANY_REQUESTS, "control: the cap is live: {}", ctl.text);
+
+    for (route, detail) in [(DENY, NATIVE_KEY), ("feed/7:tally", NATIVE_SHADOW)] {
+        let e = enc(route);
+        let cases = [
+            ("PUT", format!("/v1/{e}/code"), "application/wasm", b"junk".to_vec()),
+            ("PUT", format!("/v1/{e}/policy"), "application/json", br#"{"execute":["public"]}"#.to_vec()),
+            ("POST", format!("/v1/{e}/rollback"), "application/json", br#"{"sha256":"x"}"#.to_vec()),
+        ];
+        for (m, p, c, b) in cases {
+            let r = call(&rg.st, m, &p, Some(&token("alice")), Some(c), b).await;
+            assert_forbidden(&r, detail, &format!("{m} {p} with the cap and the permits exhausted"));
+        }
+    }
+}
+
+/// A malformed body at a native route is the native refusal, not a body error: the refusal precedes the body checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_the_refusal_precedes_the_body_checks() {
+    let rg = rig();
+    let e = enc(DENY);
+    let dup = br#"{"execute":["public"],"execute":["owner"]}"#.to_vec();
+    let nul = br#"{"execute":["a\u0000"]}"#.to_vec();
+    for body in [dup, nul] {
+        for (m, p) in [("PUT", format!("/v1/{e}/policy")), ("PUT", format!("/v1/{e}/props")), ("POST", format!("/v1/{e}/rollback"))] {
+            let r = call(&rg.st, m, &p, Some(&token("alice")), Some("application/json"), body.clone()).await;
+            assert_forbidden(&r, NATIVE_KEY, &format!("{m} {p} with a malformed body"));
+        }
+    }
 }

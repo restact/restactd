@@ -416,6 +416,16 @@ impl Entries {
         it
     }
 
+    /// Every entry, a dormant upload included. Property declarations resolve over this: a dormant record's
+    /// declarations keep their ACLs after a native registers at its key, so registering a native never loosens
+    /// who may read or write a property.
+    fn iter_all(&self) -> impl Iterator<Item = &Entry> {
+        let it = self.by_stamp.values();
+        #[cfg(test)]
+        let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
+        it
+    }
+
     /// Whether a native default with `shadow_deny` has a pattern that a definition at `q` would beat on some
     /// path: `q` is deeper, or of the same depth with the literal at the first segment where the two differ
     /// (they agree segment by segment otherwise). `q` equal to the native's own pattern is not a shadow.
@@ -469,7 +479,9 @@ impl Entries {
         self.dormant.remove(&stamp);
         if e.is_native {
             // The upload under a removed native is live again.
-            sibling.map(|s| self.dormant.remove(&s));
+            if let Some(s) = sibling {
+                self.dormant.remove(&s);
+            }
             if e.shadow_deny {
                 if let Some(n) = self.deny_natives.get_mut(verb) {
                     *n -= 1;
@@ -510,8 +522,13 @@ impl Entries {
         self.by_stamp.insert(e.stamp, e);
     }
 
+    /// Drop every upload and keep the natives: they are the host's own registrations, not stored state, so
+    /// a reset must not leave their keys open to a deployment.
     fn clear(&mut self) {
-        *self = Self::default();
+        let natives: Vec<Entry> = std::mem::take(self).by_stamp.into_values().filter(|e| e.is_native).collect();
+        for e in natives {
+            self.put(e);
+        }
     }
 
     /// Of `shas`, those no uploaded entry references (each once).
@@ -621,8 +638,8 @@ impl Registry {
         self.tombs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
-    /// resolves 404 until bootstrap / new deploys repopulate the index.
+    /// Remove every uploaded entry (the operator clean-reset, ADR-0047); the natives stay. Subsequent
+    /// resolves of an uploaded verb 404 until bootstrap / new deploys repopulate the index.
     ///
     /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
     /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
@@ -648,7 +665,7 @@ impl Registry {
     ) -> Option<(String, String)> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        for e in r.iter() {
+        for e in r.iter_all() {
             if e.path == pattern && e.verb != verb && (e.is_native || !natives_only) {
                 for p in &e.dv.data_properties {
                     if names.iter().any(|n| n == &p.name) {
@@ -815,7 +832,7 @@ impl Registry {
             // Among the verbs declaring `name` at this level, the most-specific
             // object wins (literal over wildcard), so the choice is deterministic.
             let declarers = r
-                .iter()
+                .iter_all()
                 .filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
             if let Some(e) = most_specific(declarers, anc) {
                 if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
@@ -843,7 +860,7 @@ impl Registry {
             })
         };
         let r = self.inner.read_safe();
-        r.iter()
+        r.iter_all()
             .filter(|e| covers(&e.path))
             .flat_map(|e| e.dv.data_properties.iter())
             .filter(|p| p.name == name)
@@ -864,7 +881,7 @@ impl Registry {
         let names: Vec<String> = {
             let r = self.inner.read_safe();
             let mut names: Vec<String> = Vec::new();
-            for e in r.iter() {
+            for e in r.iter_all() {
                 let matches_ancestor =
                     (0..=concrete.len()).any(|n| pattern_matches(&e.path, &concrete[..n]));
                 if matches_ancestor {
@@ -1865,6 +1882,43 @@ mod tests {
         }
     }
 
+    // A dormant record's property declarations stay in resolution, so registering a native at its key never
+    // loosens a property's ACL; the native still wins a same-name tie.
+    #[test]
+    fn a_dormant_records_property_declarations_still_resolve_and_conflict() {
+        for native_first in [true, false] {
+            let r = Registry::new();
+            let up = dv_with_props(VerbKind::Action, vec![pdef("secret")]);
+            if native_first {
+                r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+                r.insert("feed/{id}", "tally", up);
+            } else {
+                r.insert("feed/{id}", "tally", up);
+                r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+            }
+            assert!(r.resolve("feed/1", "tally").unwrap().native.is_some(), "the native is the definition");
+            assert!(r.resolve_property("feed/1", "secret").is_some(), "the dormant record's declaration still resolves");
+            assert_eq!(r.effective_properties("feed/1").len(), 1);
+            assert_eq!(r.declarations_named_under("secret", "feed/").len(), 1);
+            assert_eq!(r.property_conflict("feed/{id}", "other", &["secret".to_string()], false), Some(("secret".to_string(), "tally".to_string())));
+        }
+    }
+
+    #[test]
+    fn a_clear_keeps_the_natives_and_drops_the_uploads() {
+        let r = Registry::new();
+        r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+        r.insert("feed/{id}", "tally", dv(VerbKind::Action));
+        r.insert("docs", "ping", dv(VerbKind::Action));
+        r.clear();
+        assert!(r.resolve("docs", "ping").is_none());
+        assert!(r.resolve("feed/1", "tally").unwrap().native.is_some());
+        assert!(!r.exists_exact_uploaded("feed/{id}", "tally"));
+        assert_eq!(r.native_conflict("feed/{id}", "tally", NativeWrite::Define), Some(NativeConflict::Key));
+        assert_eq!(r.native_conflict("feed/7", "tally", NativeWrite::Define), Some(NativeConflict::Shadow), "the deny index is rebuilt");
+        assert_eq!(r.descriptors().len(), 1);
+    }
+
     #[test]
     fn more_specific_upload_beats_native_and_native_beats_less_specific_upload() {
         let r = Registry::new();
@@ -2632,7 +2686,7 @@ mod tests {
                         if rng.below(8) == 0 {
                             ctx.log.push("clear".into());
                             reg.clear();
-                            o.entries.clear();
+                            o.entries.retain(|e| e.native);
                         }
                     }
                 }

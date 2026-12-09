@@ -403,17 +403,13 @@ impl WasmtimeExecutor {
     /// attribution, and the bounded history ring (ADR-0089 D3). `None` if no
     /// verb is deployed there. Never blob bytes.
     pub fn verb_history(&self, route: &str) -> Option<DeploymentRecord> {
-        // `history` is a READ, like `code`/`meta`/`policy` GET: it resolves UP
-        // the ancestor walk to the EFFECTIVE (possibly inherited) definition —
-        // it does NOT create anything, so there is no shadow-on-write concern
-        // `replace_code`/`rollback` have. Before this fix, a concrete instance
-        // path of a wildcard verb (`widgets/7:poke`, defined only at
-        // `widgets/{id}:poke`) 404'd here — an exact string match against the
-        // store — while `GET :verb/code` 200'd (it resolves via the registry
-        // first). `resolve_defining_route` is the SAME helper `code` GET's
-        // MIN-10 `Content-Location` header uses, applied here to find the
-        // record to actually read (PR #71 security review item 7).
-        let defining = self.resolve_defining_route(route)?;
+        // `history` is a read, like `code`/`meta`/`policy` GET: it resolves up the ancestor walk to the
+        // effective (possibly inherited) definition, the same one `code` GET's `Content-Location` names, so an
+        // instance path of a wildcard verb finds the record stored at the wildcard. A native is the definition at
+        // its own key and has no record: a stored record there is dormant and is not served under the native's policy.
+        let (object_path, verb) = split_route(route);
+        let (_, def_path) = self.ctx.registry.resolve_def(object_path, verb).filter(|(dv, _)| dv.native.is_none())?;
+        let defining = if def_path.is_empty() { format!(":{verb}") } else { format!("{def_path}:{verb}") };
         self.store.deployment(&crate::registry::canonical_route(&defining)).ok().flatten()
     }
 
