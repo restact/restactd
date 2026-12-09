@@ -1236,8 +1236,8 @@ async fn webhook_pipeline(
         let (state, route, principal) = (state.clone(), route.to_string(), principal.clone());
         run_blocking_read_keeping(read_permit, move || {
             let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
-            let readers = crate::discovery::RequestReaders::new(&exec_readers);
-            state.exec.verb_policy(&route).is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers))
+            let readers_resolver = crate::discovery::RequestReaders::new(&exec_readers);
+            state.exec.verb_policy(&route).is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers_resolver))
         })
         .await
     };
