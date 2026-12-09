@@ -1554,13 +1554,17 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_FUEL_FRAME_SITE  3300 /* a bytecode frame it turns into a call site for Error.prepareStackTrace (3,540) */
 #define JS_POLL_FUEL_FRAME_SITE_NATIVE 3100 /* a native one (3,183) */
 #define JS_POLL_FUEL_PC2LINE       25 /* a byte of a function's line table find_line_num reads (a call per statement, two bytes, 114 fuel) */
-#define JS_POLL_FUEL_NUMBER_TEXT_SPECIAL 700 /* js_dtoa2 of a zero, an Infinity or a NaN: d.toString() costs 1,753, 1,566 and 1,571 fuel, of which the call is about 820 */
-#define JS_POLL_FUEL_NUMBER_TEXT 1200 /* of any other double: toFixed(0) of 7 costs 2,173 fuel, toFixed(2) of 1e-300 2,283 and toString(16) of 1.5 3,244 */
-#define JS_POLL_FUEL_NUMBER_TEXT_CHAR 80 /* a character of the output in the shortest and fixed-digit formats of radix 10: 0.1 + 0.2 (19 characters) costs 4,886 fuel against 2,683 for 0.5 (3), 4,994 for 123456.789 (10) and 6,758 for 123456789012345680000 (21); the table below adds the exponent's */
-#define JS_POLL_FUEL_PARSE_FLOAT  800 /* parseFloat of a finite number: parseFloat('1') costs 1,829 fuel and parseFloat('3.14') 3,019, of which the native call is about 820 (Date.now() costs 818) */
-#define JS_POLL_FUEL_DATE_PARSE   400 /* Date.parse of a non-empty string, apart from its characters: Date.parse('-') costs 1,433 fuel, Date.parse('') 1,212 */
-#define JS_POLL_FUEL_DATE_PARSE_CHAR 80 /* a character of it, to the 127 it reads: 115 fuel a character for an ISO form (3,957 for 20 against 2,110 for 4) and 177 for text that is no date (10,236 for 40 characters against 4,572 for 8) */
-#define JS_POLL_FUEL_NAMES_LIST   500 /* JS_GetOwnPropertyNamesInternal apart from its names: Object.isFrozen of an empty frozen object costs 1,466 fuel, of which the call is about 820 */
+#define JS_POLL_UNITS_NUMBER_NONFINITE 1 /* js_dtoa2 of an Infinity or a NaN: 770 to 781 fuel of work for toString, 863 to 935 for the other formats */
+#define JS_POLL_UNITS_NUMBER_ZERO     2 /* of a zero: 957 for toString, 1,053 to 1,161 for the fixed formats */
+#define JS_POLL_UNITS_NUMBER_FRAC     2 /* of toFixed: 1,178 at the least (1e-192 and 8.7e-308, whatever the digits asked for) */
+#define JS_POLL_UNITS_NUMBER_RADIX    4 /* of another radix, the digits made one big-number pass at a time: 2,171 at the least (toString(2) of 0.5), 2,423 in radix 16, 5,591 in radix 36 */
+#define JS_POLL_FUEL_NUMBER_INT     900 /* of a whole number below 2**53, which js_dtoa prints as an integer: 988 for one digit and 33 more for each digit after it (1,322 for 1765300000000, 1,480 for 16 digits) */
+#define JS_POLL_FUEL_NUMBER_INT_DIGIT 30 /* a digit of it */
+#define JS_POLL_UNITS_PARSE_WHOLE 1 /* parseFloat of a whole number: parseFloat('0') costs 707 fuel beyond the native call (Date.now() costs 818), '1' 1,139, '-0' 757, '1e10' 1,449 */
+#define JS_POLL_UNITS_PARSE_FRACTION 4 /* and of a number with a fraction, which takes the slower conversion: parseFloat('.5') costs 2,014, '3.14' 2,318, '123456.789' more */
+#define JS_POLL_FUEL_DATE_PARSE   500 /* Date.parse of a non-empty string, apart from its characters: the work of the call is 544 fuel and 86 a character at the least (a text of spaces: 630 for one, 11,451 for 127) */
+#define JS_POLL_FUEL_DATE_PARSE_CHAR 80 /* a character of it, to the 127 it reads (115 fuel for an ISO form and 177 for text that is no date) */
+#define JS_POLL_UNITS_NAMES_LIST  1 /* JS_GetOwnPropertyNamesInternal apart from its names: Object.isFrozen of an empty frozen object costs 488 to 546 fuel more than Object.isExtensible */
 #define JS_POLL_FUEL_NAMES_CALL   600 /* JS_GetOwnPropertyNames2's array and release apart from its names and the list: Object.keys({}) costs 2,528 fuel (1,700 past the call), 1,000 of it outside the list */
 #define JS_POLL_FUEL_NAMES_ITEM   600 /* a name of the last, partial chunk of that list made into a value and stored (the chunks before it are charged by item_units): Object.keys costs 1,400 to 1,540 fuel a name past the list's own work */
 #define JS_POLL_FUEL_NAMES_ENTRY 2000 /* and one made into a [name, value] pair by Object.entries (4,000 fuel a pair measured over 10 names) */
@@ -1573,7 +1577,7 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_FUEL_TYPED_NEW   1400 /* js_typed_array_constructor of a length or a buffer, past its buffer: new Uint8Array(4) costs 5,227 fuel and new Uint8Array(b) of a buffer 3,198 */
 #define JS_POLL_FUEL_BUFFER_NEW  1000 /* js_array_buffer_constructor3: new ArrayBuffer(4) costs 3,173 fuel and new ArrayBuffer(0) 3,153 */
 #define JS_POLL_FUEL_MAP_NEW     1000 /* js_map_constructor: new Map() costs 3,050 fuel, new Set() 3,059, new WeakMap() 3,070 */
-#define JS_POLL_FUEL_SETLIKE      800 /* js_setlike_get_props, the opening of every Set method: its two property reads (a Set's own size is a field); s.isSubsetOf(t) costs 4,056 fuel and s.intersection(t) 6,044 */
+#define JS_POLL_UNITS_SETLIKE       1 /* js_setlike_get_props, the opening of every Set method: its two property reads (a Set's own size is a field); s.isSubsetOf(t) that answers at once costs 770 to 820 fuel beyond the native call */
 #define JS_POLL_FUEL_ERROR_CTOR  1600 /* js_error_constructor apart from its backtrace: new Error('x') with Error.stackTraceLimit = 0 costs 3,615 fuel, new Error() 2,759 */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
@@ -9897,6 +9901,13 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel)
     js_interrupt_debit(ctx, (fuel + JS_POLL_FUEL_PER_FIXED_UNIT - 1) / JS_POLL_FUEL_PER_FIXED_UNIT);
 }
 
+/* The same for a charge already counted in units, which is how work of 400 to 800 fuel is charged one unit under it:
+   js_debit_fixed_work skips under JS_POLL_FUEL_MIN and rounds the rest up to a second unit. */
+static inline void js_debit_fixed_units(JSContext *ctx, int64_t units)
+{
+    js_interrupt_debit(ctx, units);
+}
+
 /* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
    out of line, so the name-list loops that call it keep their code. */
 static no_inline int js_poll_proxy_desc(JSContext *ctx, JSObject *p)
@@ -11107,7 +11118,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     assert(str_index == num_keys_count + str_keys_count);
     assert(sym_index == atom_count);
 
-    js_debit_fixed_work(ctx, JS_POLL_FUEL_NAMES_LIST);
+    js_debit_fixed_units(ctx, JS_POLL_UNITS_NAMES_LIST);
 
     if (num_keys_count != 0 && !num_sorted) {
         NumKeysSort sort_state = { ctx, 0, false };
@@ -16146,49 +16157,88 @@ static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
 
 /*---- floating point number to string conversions ----*/
 
-/* What the digits of a double cost beyond the fixed part and its output, by the biased binary exponent (entry 0 for a
-   denormal, then one per 64 exponents from the smallest normal) and by whether the mantissa has one significant digit
-   (a power of 10 times a digit, cheap to make) or more. Each entry is 80% of the least fuel measured over the mantissas
-   of its class at 80 decimal exponents (shortest format), so a charge stays under the work. The cost depends on the
-   mantissa too, so the entries are not monotonic. */
-static const int32_t js_number_text_exp_fuel[2][33] = {
-  {
-    93500, 6600, 13600, 40300, 5500, 4500, 4000, 3300,
-    5700, 2700, 2400, 3300, 1400, 6300, 1000, 600,
-    400, 0, 300, 1000, 2100, 3500, 8600, 10500,
-    7200, 9600, 10900, 13800, 30700, 16800, 45300, 53800,
-    52200
-  }, {
-    82900, 44700, 38500, 32900, 29800, 27800, 23100, 25300,
-    16400, 20000, 13100, 8400, 8000, 8300, 4000, 2300,
-    2800, 0, 800, 4300, 7700, 8700, 11500, 13600,
-    17300, 22800, 25900, 28800, 52800, 41200, 70300, 51200,
-    62500
+/* Units (400 fuel) of the text of a double in radix 10 apart from a whole number, a zero, an Infinity, a NaN and toFixed, by the
+   biased binary exponent (a bin is 16 exponents; a denormal's bins are 16 leading zero bits) and by the kind of work: the
+   shortest digits of a mantissa with one non-zero digit (one big-number pass in js_dtoa) and with more (at least two passes and
+   a back-conversion), and a fixed number of digits (toPrecision, toExponential(n)). An entry is the least work measured over
+   its bin, rounded down to whole units: for the first row over every double d * 10**p, for the others less 10% over the
+   mantissas sampled (a pass costs more when the mantissa needs a second try at the digit count), and none of 52,000 others
+   was under its entry. So a charge is never over the work of the input. */
+#define JS_NUMBER_TEXT_BINS 132
+static const uint16_t js_number_text_units[3][JS_NUMBER_TEXT_BINS] = {
+  { /* shortest, one non-zero digit */
+    146, 687, 1214, 1766, 27, 27, 25, 25, 25, 23, 24, 23,
+    23, 22, 21, 21, 20, 20, 20, 19, 18, 18, 17, 17,
+    17, 16, 16, 16, 15, 15, 13, 14, 14, 13, 13, 13,
+    12, 12, 11, 11, 12, 11, 10, 10, 10, 9, 10, 8,
+    9, 8, 8, 8, 8, 7, 8, 7, 7, 6, 6, 6,
+    6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4,
+    6, 6, 7, 7, 7, 9, 9, 9, 10, 10, 10, 12,
+    12, 15, 15, 14, 17, 17, 17, 20, 20, 23, 23, 23,
+    26, 26, 26, 30, 30, 30, 34, 34, 38, 38, 38, 42,
+    42, 42, 47, 47, 52, 52, 52, 57, 57, 57, 62, 62,
+    68, 68, 67, 73, 73, 73, 79, 79, 85, 85, 85, 92
+  },
+  { /* shortest, more */
+    130, 483, 854, 1700, 130, 129, 121, 120, 114, 112, 113, 105,
+    104, 104, 97, 97, 90, 89, 89, 82, 82, 82, 76, 75,
+    76, 68, 68, 63, 62, 63, 57, 57, 52, 51, 51, 47,
+    45, 46, 41, 41, 41, 36, 36, 32, 31, 31, 28, 27,
+    27, 24, 24, 24, 21, 20, 18, 17, 17, 15, 15, 15,
+    12, 12, 11, 10, 10, 8, 7, 6, 5, 7, 6, 5,
+    10, 10, 12, 13, 13, 16, 16, 17, 19, 20, 21, 24,
+    24, 28, 28, 28, 33, 33, 34, 39, 39, 42, 45, 45,
+    52, 52, 52, 58, 59, 61, 66, 66, 75, 75, 75, 83,
+    83, 87, 92, 92, 101, 102, 102, 111, 112, 111, 121, 122,
+    132, 133, 133, 145, 145, 145, 156, 156, 163, 169, 169, 180
+  },
+  { /* fixed digits */
+    22, 23, 23, 23, 22, 21, 21, 21, 19, 19, 19, 18,
+    18, 18, 17, 17, 16, 16, 16, 15, 15, 15, 14, 14,
+    13, 13, 13, 12, 12, 12, 11, 11, 10, 10, 11, 10,
+    10, 10, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7,
+    7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5,
+    5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 5, 5,
+    6, 6, 7, 8, 8, 9, 9, 10, 11, 11, 12, 13,
+    13, 14, 15, 15, 16, 18, 19, 20, 21, 21, 24, 24,
+    25, 27, 27, 28, 30, 30, 33, 34, 34, 37, 37, 38,
+    41, 41, 42, 45, 46, 50, 49, 50, 54, 54, 55, 59,
+    59, 64, 64, 65, 69, 69, 70, 74, 74, 80, 80, 81
   }
 };
 
-/* The text of a double. A zero, an Infinity or a NaN has no digits to make. Otherwise, in the shortest and fixed-digit
-   formats of radix 10, the digits cost with the output and with the exponent; the fixed-fraction format and the other
-   radixes cost far less at an extreme exponent, so they are charged the fixed part alone. A debit: no function gains an
-   exit. Integers never come here. */
+/* The text of a double, charged where it is made: a debit, so no function gains an exit. A whole number below 2**53 takes
+   js_dtoa's integer path, which costs a little more than a conversion's fixed part; the digits of the others are charged by
+   exponent. */
 static inline void js_debit_number_text(JSContext *ctx, double d, int radix, int flags, const char *buf, int len)
 {
-    int64_t fuel = JS_POLL_FUEL_NUMBER_TEXT_SPECIAL;
-    if (isfinite(d) && d != 0) {
-        fuel = JS_POLL_FUEL_NUMBER_TEXT;
-        if (radix == 10 && (flags & JS_DTOA_FORMAT_MASK) != JS_DTOA_FORMAT_FRAC) {
-            int be = (int)((float64_as_uint64(d) >> 52) & 0x7ff);
-            fuel += (int64_t)len * JS_POLL_FUEL_NUMBER_TEXT_CHAR;
-            /* within 64 of the exponent 0 the table adds almost nothing, and these are the doubles of a hot loop */
-            if ((unsigned)(be - 959) >= 128) {
-                int digits = 0; /* non-zero digits of the mantissa */
-                for (int i = 0; i < len && buf[i] != 'e'; i++)
-                    digits += buf[i] >= '1' && buf[i] <= '9';
-                fuel += js_number_text_exp_fuel[digits > 1][be == 0 ? 0 : ((be + 1) >> 6) + 1];
-            }
+    uint64_t a = float64_as_uint64(d);
+    int be = (int)((a >> 52) & 0x7ff), fmt = flags & JS_DTOA_FORMAT_MASK;
+    int64_t units;
+    if (be == 0x7ff) {
+        units = JS_POLL_UNITS_NUMBER_NONFINITE;
+    } else if ((a << 1) == 0) {
+        units = JS_POLL_UNITS_NUMBER_ZERO;
+    } else if (fmt == JS_DTOA_FORMAT_FREE && be >= 1023 && be <= 1075 &&
+               (flags & JS_DTOA_EXP_MASK) != JS_DTOA_EXP_ENABLED &&
+               (a & (((uint64_t)1 << (1075 - be)) - 1)) == 0) {
+        units = radix == 10 ? (JS_POLL_FUEL_NUMBER_INT + (int64_t)len * JS_POLL_FUEL_NUMBER_INT_DIGIT) / JS_POLL_FUEL_PER_FIXED_UNIT : 2;
+    } else if (fmt == JS_DTOA_FORMAT_FRAC) {
+        units = JS_POLL_UNITS_NUMBER_FRAC;
+    } else if (radix != 10) {
+        units = JS_POLL_UNITS_NUMBER_RADIX;
+    } else {
+        int bin = be == 0 ? (clz64(a & (((uint64_t)1 << 52) - 1)) - 12) >> 4 : 4 + (be >> 4);
+        int row = 2;
+        if (fmt == JS_DTOA_FORMAT_FREE) {
+            int digits = 0; /* non-zero digits of the mantissa */
+            for (int i = 0; i < len && buf[i] != 'e' && digits < 2; i++)
+                digits += buf[i] >= '1' && buf[i] <= '9';
+            row = digits > 1;
         }
+        units = js_number_text_units[row][bin];
     }
-    js_interrupt_debit_small(ctx, (fuel + JS_POLL_FUEL_PER_FIXED_UNIT - 1) / JS_POLL_FUEL_PER_FIXED_UNIT); /* under a tick: the largest is 80 * 128 + 70,300 + 1,200 */
+    js_debit_fixed_units(ctx, units);
 }
 
 static JSValue js_dtoa2(JSContext *ctx,
@@ -44187,7 +44237,7 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     JSValue obj, r, val, key, value;
     JSObject *p;
     JSPropertyEnum *atoms;
-    uint32_t len, i, j;
+    uint32_t len, i, j, j_polled = 0; /* j_polled: the values made when the last chunk was polled */
     int item_units, charge_result = !(kind & JS_NAMES_RESULT_UNCHARGED);
 
     kind &= ~JS_NAMES_RESULT_UNCHARGED;
@@ -44209,6 +44259,8 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
         if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
             js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * item_units))
             goto exception;
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0)
+            j_polled = j;
         if (flags & JS_GPN_ENUM_ONLY) {
             int desc_flags, res;
 
@@ -44261,8 +44313,8 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     /* an entry's pair is an array of its own, freed with the name and value in it */
     if (charge_result && kind == JS_ITERATOR_KIND_KEY_AND_VALUE)
         js_interrupt_debit_small(ctx, (int64_t)j * (JS_POLL_FUEL_NAMES_PAIR - JS_POLL_FUEL_NAMES_RESULT) / JS_POLL_FUEL_PER_UNIT);
-    /* the names after the last chunk's poll, which no chunk charge covers, and the fixed work of the call */
-    js_debit_fixed_work(ctx, JS_POLL_FUEL_NAMES_CALL + JS_POLL_TAIL(len) *
+    /* the values made since the last chunk's poll, which no chunk charge covers, and the fixed work of the call */
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_NAMES_CALL + (int64_t)(j - j_polled) *
                         (kind == JS_ITERATOR_KIND_KEY_AND_VALUE ? JS_POLL_FUEL_NAMES_ENTRY : JS_POLL_FUEL_NAMES_ITEM));
     goto done;
 
@@ -49712,9 +49764,13 @@ static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val,
     ret = js_atof(ctx, p, NULL, 10, 0);
     JS_FreeCString(ctx, str);
     /* not for a text that is no number, which stops at its first character */
-    if (JS_VALUE_GET_TAG(ret) == JS_TAG_INT ||
-        (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(ret)) && isfinite(JS_VALUE_GET_FLOAT64(ret))))
-        js_debit_fixed_work(ctx, JS_POLL_FUEL_PARSE_FLOAT);
+    if (JS_VALUE_GET_TAG(ret) == JS_TAG_INT) {
+        js_debit_fixed_units(ctx, JS_POLL_UNITS_PARSE_WHOLE);
+    } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(ret))) {
+        double v = JS_VALUE_GET_FLOAT64(ret);
+        if (isfinite(v))
+            js_debit_fixed_units(ctx, v == floor(v) ? JS_POLL_UNITS_PARSE_WHOLE : JS_POLL_UNITS_PARSE_FRACTION);
+    }
     return ret;
 }
 
@@ -58348,7 +58404,7 @@ static int js_setlike_get_props(JSContext *ctx, JSValueConst setlike,
         JS_ThrowTypeError(ctx, ".keys is not a function");
         goto fail;
     }
-    js_debit_fixed_work(ctx, JS_POLL_FUEL_SETLIKE);
+    js_debit_fixed_units(ctx, JS_POLL_UNITS_SETLIKE);
     *psize = size;
     *phas = has;
     *pkeys = keys;
@@ -62537,7 +62593,7 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
     }
     buf[i] = '\0';
     if (i > 0)
-        js_debit_fixed_work(ctx, JS_POLL_FUEL_DATE_PARSE + (int64_t)i * JS_POLL_FUEL_DATE_PARSE_CHAR);
+        js_debit_fixed_units(ctx, (JS_POLL_FUEL_DATE_PARSE + (int64_t)i * JS_POLL_FUEL_DATE_PARSE_CHAR) / JS_POLL_FUEL_PER_FIXED_UNIT);
     if (js_date_parse_isostring(buf, fields, &is_local)
     ||  js_date_parse_otherstring(buf, fields, &is_local)) {
         static int const field_max[6] = { 0, 11, 31, 24, 59, 59 };
