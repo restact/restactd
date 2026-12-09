@@ -289,8 +289,7 @@ fn hot_after_setup_under(name: &str, setup: &str, body: &str, ceiling: u64) {
     assert!(low >= MIN_FUEL_PER_TICK, "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor");
 }
 
-/// The ceiling of a cell that holds one realloc's copy of a buffer the size of the heap (restactd#1578): the copy is charged and
-/// polled before it, not split.
+/// The ceiling of a cell that holds one realloc's copy of a buffer of megabytes (restactd#1578): the copy is charged after it, not split.
 const REALLOC_RESIDUAL_GAP_FUEL: u64 = 20_000_000;
 
 macro_rules! hot_setup_residual_cases {
@@ -2242,8 +2241,8 @@ reentrancy_cases! {
     reentrancy_json_parse_reviver_over_object => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; var p = []; for (var i = 0; i < 1000; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#, "for (var q in h) delete h[q]", "JSON.parse(v, rv)";
 }
 
-// JSON.stringify quotes a string with a native loop that polls nothing, so a loop over a large string runs far past the
-// ceiling between clock reads. The strings are built before the marker so the gaps measured are the call's.
+// JSON.stringify's quoting is charged by the character, and a long output is made room for once. The strings are built before the
+// marker so the gaps measured are the call's.
 hot_setup_cases! {
     json_stringify_1mi_string_in_a_loop =>
         "var s = 'a'.repeat(1 << 20); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
@@ -2268,7 +2267,7 @@ hot_setup_cases! {
         "var s = 'a'.repeat(1 << 18) + String.fromCharCode(256); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
     json_stringify_array_of_four_256ki_strings_and_a_wide_one_in_a_loop =>
         "var s = 'a'.repeat(1 << 18), a = [s, s, s, s, String.fromCharCode(256)]; s.charCodeAt(0);", "for (;;) { JSON.stringify(a); }";
-    // Escapes make the output longer than the string: the buffer grows at the escape, charged and polled, not at an uncharged append.
+    // Escapes make the output longer than the string: the buffer is made room for by its quoted length, counted and charged first.
     json_stringify_4mi_quotes_in_a_loop =>
         "var s = '\"'.repeat(1 << 22); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
     json_stringify_3mi_text_then_1mi_quotes_in_a_loop =>
@@ -2328,6 +2327,34 @@ fn json_stringify_array_of_16000_strings_of_1ki_fits_the_heap() {
     assert!(matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")), "the call did not return a value: {}", r.answer);
     let answer: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
     assert_eq!(answer, "ok:16432001", "16000 strings of 1 KiB");
+}
+
+// The same boundary for the output of a wide string after a narrow one, and of escapes that double it: each completes at a size
+// the unpatched engine's one growth fits (it fits 6.24M characters before a wide one, and 11,218 strings of 1,024 quotes).
+fn json_stringify_fits_the_heap(name: &str, script: &str, want: &str) {
+    let Some(sh) = shared() else { return };
+    let r = run_with_fuel(sh, &format!("function invoke(i){{ try {{ {script} }} catch (e) {{ return 'threw:' + e.name + ':' + e.message; }} }}"), None, None, 12 * FUEL);
+    assert!(matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")), "{name}: the call did not return a value: {}", r.answer);
+    let answer: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
+    assert_eq!(answer, want, "{name}");
+}
+
+#[test]
+fn json_stringify_of_6_24m_narrow_characters_then_a_wide_one_fits_the_heap() {
+    json_stringify_fits_the_heap(
+        "narrow then wide",
+        "var s = 'a'.repeat(6240000), a = [s, String.fromCharCode(256)]; return 'ok:' + JSON.stringify(a).length;",
+        "ok:6240008",
+    );
+}
+
+#[test]
+fn json_stringify_of_11218_strings_of_1ki_quotes_fits_the_heap() {
+    json_stringify_fits_the_heap(
+        "11218 strings of 1 Ki quotes",
+        "var a = Array(11218).fill('\"'.repeat(1024)); return 'ok:' + JSON.stringify(a).length;",
+        "ok:23008119",
+    );
 }
 
 #[test]

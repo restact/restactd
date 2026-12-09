@@ -3273,6 +3273,36 @@ mod builtin_abort_tests {
         );
     }
 
+    /// JSON.stringify cut off at each of its polls (the call entry, the replacer array, the count and the quoting of a long string,
+    /// the poll after a growth of its output, the widening of the output in pieces) frees the stack, the buffer and the key list it
+    /// holds: the memory in use after each cut is what it was before.
+    #[test]
+    fn an_aborted_json_stringify_frees_what_it_holds() {
+        const WIDE: &str = "String.fromCharCode(256)";
+        for (setup, script, what, span, step) in [
+            ("var o = { a: 'x', b: [1, 'y'], c: { d: 'z' } }; o.a;", "for (var j = 0; j < 200; j++) JSON.stringify(o)", "calls of tiny objects", 40, 1),
+            (
+                "var o = {}, ks = []; for (var k = 0; k < 600; k++) { o['k' + k] = k; ks.push('k' + k); } ks.length;",
+                "for (var j = 0; j < 60; j++) JSON.stringify(o, ks)",
+                "calls with a replacer array",
+                40,
+                1,
+            ),
+            ("var s = 'a'.repeat(1 << 21); s.charCodeAt(0);", "JSON.stringify(s)", "quoting of a long string", 40, 1),
+            ("var s = '\"'.repeat(1 << 20); s.charCodeAt(0);", "JSON.stringify(s)", "quoting of a long string of escapes", 40, 1),
+            ("var s = 'a'.repeat(1 << 20), a = [s, s, s, s]; s.charCodeAt(0);", "JSON.stringify(a)", "growth of the output past a megabyte", 40, 1),
+            (
+                &format!("var s = 'a'.repeat(1 << 19), a = [s, {WIDE}]; s.charCodeAt(0);"),
+                "JSON.stringify(a)",
+                "widening of the output",
+                40,
+                1,
+            ),
+        ] {
+            a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, span, step, "");
+        }
+    }
+
     /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent and must round correctly.
     /// The random cases compare with `Number`, which rounds them right; an exact halfway point and a lone digit far beyond the
     /// kept ones decide a rounding `Number` gets wrong, so those name the correctly rounded value.

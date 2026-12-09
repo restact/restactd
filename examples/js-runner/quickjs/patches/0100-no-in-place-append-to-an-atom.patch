@@ -23,7 +23,7 @@ License: MIT
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 9acccc3..269ee88 100644
+index 2d410b2..8ea08e0 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -5726,7 +5726,9 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)

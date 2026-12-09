@@ -9185,12 +9185,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_JSON_QUOTE_WIDE 130 /* and of wide text (125) */
 #define JS_POLL_FUEL_JSON_ESCAPE   45 /* a character written as \" or \\ or \n and the like, beside that (40 for 8-bit text, 45 for wide) */
 #define JS_POLL_FUEL_JSON_UNICODE 2000 /* a control character or a lone surrogate written as \uXXXX through snprintf, beside that (1,790 and 1,810 in one call, 2,040 in a loop of them) */
-#define JS_POLL_FUEL_JSON_FREE_KEY 1600 /* what a member's charge (eight units) leaves unspent of the quoting of its key and value: the member costs about 4,400 fuel and the characters 116 each */
-#define JS_POLL_FUEL_JSON_FREE_ELEMENT 4000 /* the same for a string element: its charge is eight units, the element about 2,300 fuel and the characters 116 each */
-#define JS_POLL_FUEL_JSON_FREE_TOP 1000 /* the same for the string a call is given: the call charge less the 6,100 fuel of JSON.stringify('abc') */
+#define JS_POLL_FUEL_JSON_FREE_KEY 2000 /* what a member's charge (eight units, 6,400 fuel) leaves unspent of the quoting of its key and value: the member costs 3,960 fuel apart from the characters ({a:'b'} is 4,252) */
+#define JS_POLL_FUEL_JSON_FREE_ELEMENT 4000 /* the same for a string element: its charge is eight units, the element 1,840 fuel apart from the characters (['b'] is 1,982 above []) */
+#define JS_POLL_FUEL_JSON_FREE_TOP 1000 /* the same for the string a call is given: the call charge less the 5,850 fuel of JSON.stringify('abc') apart from its characters */
 #define JS_POLL_FUEL_JSON_REPLACER 1600 /* a replacer array, beside the call: its list, its length and the names it skips (760 fuel for the list; 10,300 in all for an empty list over {} against 9,600 without one) */
 #define JS_POLL_FUEL_JSON_WIDEN     45 /* a character of the output widened to 16 bits by a copy (43 measured) */
 #define JS_POLL_JSON_WIDEN_MAX 16384 /* characters of the output widened per charge */
+#define JS_POLL_FUEL_JSON_COUNT 30 /* a character of 8-bit text counted for the length of its quoted form, before it is quoted (29 measured) */
+#define JS_POLL_FUEL_JSON_COUNT_WIDE 50 /* and of wide text (49) */
+#define JS_POLL_JSON_COUNT_CHUNK 2048 /* characters counted per charge */
 #define JS_POLL_JSON_QUOTE_CHUNK (JS_INTERRUPT_POLL_INTERVAL >> 3) /* characters quoted per poll: the dearest costs 1,900 fuel, so a chunk stays near 0.5M */
 #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
 #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
@@ -15678,7 +15681,8 @@ static no_inline int js_json_widen(JSContext *ctx, StringBuffer *b, int new_len)
         JS_ThrowRangeError(ctx, "invalid string length");
         return string_buffer_set_error(b);
     }
-    new_size = min_int(max_int(new_len, b->size * 3 / 2), JS_STRING_LEN_MAX);
+    /* as string_buffer_write16 does: the same size when the text fits */
+    new_size = new_len <= b->size ? b->size : min_int(max_int(new_len, b->size * 3 / 2), JS_STRING_LEN_MAX);
     copied = b->size;
     str = js_realloc(ctx, b->str, sizeof(JSString) + ((size_t)new_size << 1));
     if (!str)
@@ -15698,10 +15702,9 @@ static no_inline int js_json_widen(JSContext *ctx, StringBuffer *b, int new_len)
     return 0;
 }
 
-/* string_buffer_realloc, with b made wide when asked, and the copy it may make charged after it, once it is a megabyte: the debit
-   lands in the tick that holds the copy, so the gap between clock reads stays near a tick. The copy runs in one stretch, as
-   it does for every other string (ADR-0182 D9: a second block of the buffer's size held beside it would count against the
-   memory limit; restactd#1578). Returns -1 on an error or an interrupt. */
+/* string_buffer_realloc, with b made wide when asked, and the copy it may make charged after it once it is a megabyte, so the
+   debit lands in the tick that holds the copy. The copy is one stretch, as it is for every other string: a second block held
+   beside the buffer would count against the memory limit (ADR-0182 D9, restactd#1578). Returns -1 on an error or an interrupt. */
 static no_inline int js_json_buffer_reserve(JSContext *ctx, StringBuffer *b, int new_len, int wide)
 {
     int64_t copied;
@@ -15714,6 +15717,47 @@ static no_inline int js_json_buffer_reserve(JSContext *ctx, StringBuffer *b, int
     return copied >= JS_POLL_BULK_CHUNK ? js_poll_work(ctx, copied * JS_POLL_FUEL_COPY) : 0;
 }
 
+/* The characters of the quoted form of p between its quotes, counted a chunk at a time, charged and polled, so the output buffer
+   is made room for once, by the finished length, as it is for every other string. Returns -1 on an interrupt. */
+static int js_json_quoted_length(JSContext *ctx, JSString *p, int64_t *plen)
+{
+    int i, i0, end;
+    int64_t n;
+    uint32_t c;
+
+    n = p->len;
+    for (i = 0; i < p->len; ) {
+        i0 = i;
+        end = p->len - i > JS_POLL_JSON_COUNT_CHUNK ? i + JS_POLL_JSON_COUNT_CHUNK : p->len;
+        if (!p->is_wide_char) {
+            for (; i < end; i++) {
+                c = str8(p)[i];
+                if (c < 32)
+                    n += (c == '\t' || c == '\n' || c == '\r' || c == '\b' || c == '\f') ? 1 : 5;
+                else if (c == '\"' || c == '\\')
+                    n++;
+            }
+        } else {
+            while (i < end) {
+                c = str16(p)[i++];
+                if (is_hi_surrogate(c) && i < p->len && is_lo_surrogate(str16(p)[i])) {
+                    i++; /* a pair is one character, written whole */
+                } else if (c < 32) {
+                    n += (c == '\t' || c == '\n' || c == '\r' || c == '\b' || c == '\f') ? 1 : 5;
+                } else if (c == '\"' || c == '\\') {
+                    n++;
+                } else if (is_surrogate(c)) {
+                    n += 5;
+                }
+            }
+        }
+        if (js_poll_work(ctx, (int64_t)(i - i0) * (p->is_wide_char ? JS_POLL_FUEL_JSON_COUNT_WIDE : JS_POLL_FUEL_JSON_COUNT)))
+            return -1;
+    }
+    *plen = n;
+    return 0;
+}
+
 /* Appends the quoted form of val to b, a chunk at a time, charged and polled, less free_fuel of the first chunk's charge (what the
    caller's own charge leaves unspent of it). Returns -1 on an error or an interrupt. */
 static int js_json_append_quoted(JSContext *ctx, StringBuffer *b, JSValueConst val1, int64_t free_fuel)
@@ -15721,7 +15765,7 @@ static int js_json_append_quoted(JSContext *ctx, StringBuffer *b, JSValueConst v
     JSValue val;
     JSString *p;
     int i, i0, end;
-    int64_t extra, need;
+    int64_t extra, need, quoted;
     uint32_t c;
     char buf[16];
 
@@ -15730,9 +15774,10 @@ static int js_json_append_quoted(JSContext *ctx, StringBuffer *b, JSValueConst v
         return -1;
     p = JS_VALUE_GET_STRING(val);
 
-    /* Room for the whole string's characters at once (past the longest string it throws); an escape makes more, and grows the
-       buffer again through the reserve, never through string_buffer_putc8's uncharged growth. */
-    need = (int64_t)b->len + p->len + 2;
+    /* Room for the whole quoted string once (past the longest string it throws), so nothing below grows the buffer. */
+    if (js_json_quoted_length(ctx, p, &quoted))
+        goto fail;
+    need = (int64_t)b->len + quoted + 2;
     if ((need > b->size || (p->is_wide_char && !b->is_wide_char)) &&
         js_json_buffer_reserve(ctx, b, need > JS_STRING_LEN_MAX ? JS_STRING_LEN_MAX + 1 : (int)need, p->is_wide_char))
         goto fail;
@@ -15765,8 +15810,6 @@ again:
         case '\\':
         quote:
             extra += JS_POLL_FUEL_JSON_ESCAPE;
-            if (b->len + 6 + (p->len - i) > b->size && js_json_buffer_reserve(ctx, b, b->len + 6 + (p->len - i), 0))
-                goto fail;
             if (string_buffer_putc8(b, '\\'))
                 goto fail;
             if (string_buffer_putc8(b, c))
@@ -15775,8 +15818,6 @@ again:
         default:
             if (c < 32 || is_surrogate(c)) {
                 extra += JS_POLL_FUEL_JSON_UNICODE;
-                if (b->len + 6 + (p->len - i) > b->size && js_json_buffer_reserve(ctx, b, b->len + 6 + (p->len - i), 0))
-                    goto fail;
                 snprintf(buf, sizeof(buf), "\\u%04x", c);
                 if (string_buffer_write8(b, (uint8_t*)buf, 6))
                     goto fail;
