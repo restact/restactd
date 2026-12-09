@@ -178,7 +178,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_DEMO_NATIVE` | off | `1` → register the demo native verbs `sys:objects`, `sys:query`, `notes/{id}:get` and `ctr/{id}:bump` (exercise the native path). |
+| `RESTACT_DEMO_NATIVE` | off | `1` → register the demo native verbs `sys:objects`, `sys:query`, `notes/{id}:get`, `ctr/{id}:bump` and the `late/{id}:act` pair (exercise the native path and its wall). |
 | `RESTACT_BUILTIN_SITE` | off | `1`/`true` → mount the built-in static site + `repo_doc` fallback (ADR-0106; see Core/storage above). |
 | `RESTACT_EXAMPLES` | off | `1`/`true` → seed the example content at startup and on reset: demo verbs, JS/Python example verbs, `docs/<page>` objects, renderers. Runners register regardless (ADR-0132). |
 | `RESTACT_DEMO_WASM` | `examples/demo/target/wasm32-wasip1/release/demo.wasm` | Demo component seeded with `RESTACT_EXAMPLES=1`; skipped if absent. |

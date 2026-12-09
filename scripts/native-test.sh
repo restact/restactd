@@ -102,6 +102,16 @@ run_matrix() {  # run_matrix <label> [extra env...]
   body "[$label] a rollback at a native's own key is refused" 'provided by the server' -X POST -H 'Content-Type: application/json' --data-binary '{"sha256":"x"}' "$B/v1/notes/{id}:get/rollback"
   body "[$label] a policy write that would create a shadow is refused" 'covers this route' -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":["public"]}' "$B/v1/notes/1:get/policy"
   code "[$label] the opted-in demo native admits a more specific upload (it reaches the body check)" 400 -X POST -H "$W" --data-binary x "$B/v1/modules?verb=ctr/1:bump&kind=action"
+  # restactd#1407: a native handler that returns past its wall limit answers 504 timeout and its buffered write is
+  # dropped; the control (same verb, no sleep) answers 200 and the write lands, so the cell cannot pass vacuously.
+  code "[$label] PUT late/2" 201 -X PUT -H "$JA" -d '{"title":"old"}' "$B/v1/late/2"
+  code "[$label] PUT late/3" 201 -X PUT -H "$JA" -d '{"title":"old"}' "$B/v1/late/3"
+  code "[$label] native action inside its wall answers 200" 200 -X POST -H "$JA" -d '{"op":"set","sleep_ms":0}' "$B/v1/late/2:act"
+  body "[$label] the in-time native write lands" '"title":"v"' -X GET "$B/v1/late/2"
+  code "[$label] native action past its wall answers 504" 504 -X POST -H "$JA" -d '{"op":"set","sleep_ms":1200}' "$B/v1/late/3:act"
+  body "[$label] the late native answer is restact_code timeout" '"restact_code":"timeout"' -X POST -H "$JA" -d '{"op":"set","sleep_ms":1200}' "$B/v1/late/3:act"
+  body "[$label] the late native write did not land" '"title":"old"' -X GET "$B/v1/late/3"
+  code "[$label] a native's own error after a swallowed late refusal answers 504" 504 -X POST -H "$JA" -d '{"op":"set_at","sleep_ms":1200,"swallow":true,"err":true}' "$B/v1/late/3:act"
   # Phase 4: the native verb negotiates its Content-Type on Accept. (In-process only —
   # the request context does not cross to an isolation worker; there it falls back to
   # the default JSON, which is still a valid Content-Type, so assert negotiation only
