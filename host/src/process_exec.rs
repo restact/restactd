@@ -1875,6 +1875,9 @@ impl Executor for ProcessExecutor {
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         self.inner.verb_registration_at(route)
     }
+    fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> {
+        self.inner.native_write_conflict(route, write)
+    }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         self.inner.verb_code(route)
     }
@@ -6754,6 +6757,7 @@ mod tests {
         "RESTACT_MAX_BLOCKING_READS_ANONYMOUS",
         "RESTACT_MAX_COMPONENT_FUNCTIONS",
         "RESTACT_MAX_CONNECTIONS",
+        "RESTACT_MAX_CONNECTIONS_PER_SOURCE",
         "RESTACT_MAX_INFLIGHT",
         "RESTACT_MAX_INFLIGHT_ANONYMOUS",
         "RESTACT_MAX_INFLIGHT_BODY_BYTES",

@@ -25,7 +25,9 @@ get it. A tool counts as present only when it is on `PATH`, because `make` runs 
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
 `eval "$(mise activate bash)"` to your shell rc (or put mise's shims directory on `PATH`) and open a new shell.
 The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
-script installs with `pip` when they are absent.
+script installs with `pip` when they are absent. `plugins-check` also compares your commits with
+`origin/main`, so a fresh clone or fork needs `git fetch origin main` first (it exits 2 without it, or
+takes `PLUGINS_RANGE=<revision range>`).
 
 ### Formatting
 
@@ -248,12 +250,14 @@ A workflow run from a fork waits for a maintainer to approve it, for every outsi
 Read the diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run
 executes that code on a GitHub-hosted runner with a read-only token and no secrets.
 
-A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
+A ready pull request into `main` skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
 subdirectory (except `docs/guides/rust.md`, which `make check-rust-snippets` compiles) or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
 top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
-embeds) and non-Markdown files directly in `docs/` are not on the list.
+embeds) and non-Markdown files directly in `docs/` are not on the list. A ready pull request whose base
+is any other branch runs every job, because retargeting it to `main` starts no new run and a skipped job
+would carry over.
 
 The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
 QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make quickjs-memlimit-asan`)

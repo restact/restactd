@@ -34,7 +34,7 @@ The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into
 1. Fork the repository and do your work on a branch of your fork, not on its `main`.
 2. Keep a pull request to one concern. A change to behavior comes with its tests and its documentation in the same pull request.
 3. In the description, name the issue the change touches: `Closes #N` for a full fix, `Part of #N` for a partial one.
-4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory other than `docs/guides/rust.md` (which `make check-rust-snippets` compiles), `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs. A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
+4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory other than `docs/guides/rust.md` (which `make check-rust-snippets` compiles), `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs, when the pull request targets `main` (a pull request into any other branch runs them all). A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
 
 ## Licence and sign-off
 
@@ -78,4 +78,4 @@ Non-obvious design decisions are recorded as numbered Architecture Decision Reco
 
 ## Documentation
 
-These pages live under [`docs/`](https://github.com/restact/restactd/tree/main/docs) and are plain Markdown, readable on GitHub. If you change the HTTP surface, update [HTTP API](../http-api.md) and, for configuration, [Configuration](../configuration.md). The agent skills under `plugins/` carry cheat-sheets distilled from these pages; `make plugins-check` tells you when one needs a review.
+These pages live under [`docs/`](https://github.com/restact/restactd/tree/main/docs) and are plain Markdown, readable on GitHub. If you change the HTTP surface, update [HTTP API](../http-api.md) and, for configuration, [Configuration](../configuration.md). The agent skills under `plugins/` carry cheat-sheets distilled from these pages; `make plugins-check` tells you when one needs a review. A change to a page listed in `plugins/tools/distilled-sources.map` must edit one of its cheat-sheets or carry a `Plugins-Reviewed: <what you checked>` trailer on one of its commits, and this holds for every contributor.

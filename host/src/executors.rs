@@ -11,7 +11,7 @@
 use crate::auth::Principal;
 use crate::policy::Policy;
 use crate::quota::QuotaHit;
-use crate::registry::VerbInfo;
+use crate::registry::{NativeConflict, NativeWrite, VerbInfo};
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
 /// What a reown changed on one verb (ADR-0111 D3's response entry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +240,10 @@ pub(crate) trait Executor: Send + Sync {
     /// replacement of existing ACL-protected data, gated on its own `write`, not
     /// on a route this resolves to via ancestry (that stays first-deployer-owns).
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration>;
+
+    /// Whether a `write` at `route` collides with a native verb (ADR-0052 sub-decision 2). Reads the route
+    /// and the registry only. Required, so an executor cannot skip the check by omission.
+    fn native_write_conflict(&self, route: &str, write: NativeWrite) -> Option<NativeConflict>;
 
     /// The resolved verb's component bytes + content hash (`code` property).
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;

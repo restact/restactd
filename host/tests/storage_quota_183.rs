@@ -140,7 +140,11 @@ fn worker(cap: Option<&str>) -> std::process::Output {
         c.env(VAR, v);
     }
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
-    child.stdin.take().expect("stdin").write_all(b"not a request").expect("write");
+    // A worker that refuses at start exits before it reads its request, so a broken pipe is not a failure; the
+    // exit status and stderr below decide the cell.
+    if let Err(e) = child.stdin.take().expect("stdin").write_all(b"not a request") {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write to the worker's stdin: {e}");
+    }
     let out = child.wait_with_output().expect("wait");
     let _ = std::fs::remove_dir_all(&dir);
     out

@@ -34,7 +34,7 @@ access method=GET path=/v1/demo:run subject=alice status=405
 
 The access log is the complete per-route record. Metric route labels fold into an overflow series when a host has very many distinct routes, and the access line does not.
 
-When the connection cap is full, the host logs `warning: connection cap reached (RESTACT_MAX_CONNECTIONS=N): refused M connection(s) since the last report, K open` on the `restact.connections` target: the first refusal at once, then at most one line every 10 seconds. It names no client address. Header timeouts, send stalls and client resets log at debug on the same target.
+When the connection cap is full, the host logs `warning: connection cap reached (RESTACT_MAX_CONNECTIONS=N): refused M connection(s) since the last report, K open` on the `restact.connections` target: the first refusal at once, then at most one line every 10 seconds. It names no client address. With `RESTACT_MAX_CONNECTIONS_PER_SOURCE` on, a connection reset because its source holds that many logs `warning: per-source connection share reached (RESTACT_MAX_CONNECTIONS_PER_SOURCE=N): refused M connection(s) since the last report` on the same target, throttled the same way and also naming no address. Header timeouts, send stalls and client resets log at debug on the same target.
 
 Values that callers control (paths, subjects, error text from a verb) are escaped before they are logged, so one request cannot forge a second log line. Verb `log` output is rate-limited per tenant and in total (`RESTACT_GUEST_LOG_RATE_PER_SEC`, `RESTACT_GUEST_LOG_BURST`, `RESTACT_GUEST_LOG_CEILING_PER_SEC`).
 
@@ -167,7 +167,7 @@ Count `429`, `504` and `507` responses in your proxy or from the access log to s
 ## What to alert on
 
 - `/readyz` failing for more than a few probe intervals.
-- The `connection cap reached` warning repeating: the node is at `RESTACT_MAX_CONNECTIONS`, from load, slow clients or a flood.
+- The `connection cap reached` warning repeating: the node is at `RESTACT_MAX_CONNECTIONS`, from load, slow clients or a flood. The `per-source connection share reached` warning repeating: one source holds its whole share (a flood from one address), or a proxy sits in front of a host where the share should be off.
 - A rising rate of `5xx` (a verb that runs past its wall-clock limit counts here, as a `504`), and of `429` with `restact_code: quota`.
 - `restact.events.dropped` above zero, and `restact.guest.log.dropped` climbing.
 - `restact.store.op.duration` and `restact.worker.spawn.duration` p99.

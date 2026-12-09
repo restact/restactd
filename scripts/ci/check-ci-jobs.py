@@ -28,6 +28,7 @@ HEAVY = ("suites-host", "suites-lanes", "postgres", "otel", "wasm-runner")
 SUITES = ("suites-host", "suites-lanes")
 GUEST_BUILDS = ("scripts/build-js-runner.sh", "scripts/build-examples.sh", "scripts/build-py-runner.sh")
 UNGATED = ("static", "plugins-static", "supply-chain")
+BASE_REF_EXPR = "${{ github.event.pull_request.base.ref }}"
 VERDICT_RUN = 'scripts/ci/ci-result.sh "$NEEDS"'
 GATE_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
 # Any || on a key step could swallow its failure (|| true, || echo ok); they need none.
@@ -126,6 +127,19 @@ def check(wf):
             errs.append(f"suites: the verdict step's run must be exactly {VERDICT_RUN}")
     if "cargo" in run_text(s) or any("rust-cache" in str(st.get("uses", "")) for st in steps_of(s)):
         errs.append("suites: the verdict job builds nothing (no cargo, no rust-cache)")
+
+    # The base branch reaches the classifier through env, never spliced into the script, and from the base ref: a
+    # ready PR into a base other than main must classify heavy (restactd#2045).
+    cl = steps_running(job("classify"), "scripts/ci/classify-event.sh")
+    if not cl:
+        errs.append("classify: a step must run scripts/ci/classify-event.sh")
+    for st in cl:
+        if str((st.get("env") or {}).get("BASE_REF", "")).strip() != BASE_REF_EXPR:
+            errs.append(f"classify: the classify-event.sh step's env BASE_REF must be exactly {BASE_REF_EXPR}")
+        if '"$BASE_REF"' not in str(st.get("run", "")):
+            errs.append('classify: the classify-event.sh step must pass "$BASE_REF" to the script')
+        if "github.event" in str(st.get("run", "")):
+            errs.append("classify: the classify-event.sh step's run must not inline an event expression (pass it through env)")
 
     g = job("gate")
     if "classify" not in needs_of(g):
@@ -313,6 +327,15 @@ def mutations():
         for t in (w["jobs"]["suites-lanes"], lanes_step(w)):
             t["timeout-minutes"] = re.sub(r"&& (\d+) \|\| (\d+)", r"&& \2 || \1", t["timeout-minutes"])
     def m_main_cancelled(w): w["concurrency"]["cancel-in-progress"] = True
+    def m_base_ref_dropped(w): step_by(w, "classify", "classify-event.sh")["env"].pop("BASE_REF")
+    def m_base_ref_head(w): step_by(w, "classify", "classify-event.sh")["env"]["BASE_REF"] = "${{ github.event.pull_request.head.ref }}"
+    def m_base_ref_inlined(w):
+        st = step_by(w, "classify", "classify-event.sh")
+        st["env"].pop("BASE_REF")
+        st["run"] = st["run"].replace('"$BASE_REF"', BASE_REF_EXPR)
+    def m_base_ref_unpassed(w):
+        st = step_by(w, "classify", "classify-event.sh")
+        st["run"] = st["run"].replace(' "$BASE_REF"', "")
     def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
     return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
 
