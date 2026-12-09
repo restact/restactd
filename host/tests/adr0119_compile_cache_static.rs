@@ -9,8 +9,9 @@
 //! - the root `Cargo.toml` keeps the Cranelift compile path optimized in dev builds, and every
 //!   crate it names still exists in `Cargo.lock` (a renamed crate would otherwise leave the
 //!   override matching nothing, with only a cargo warning);
-//! - the suites that boot full hosts with both runners serialize the first runner compile
-//!   (`common/shared_compile_cache.rs`, restactd#1967).
+//! - every suite that boots a runner host on the default compile cache (itself or through a `#[path]` helper)
+//!   serializes the first runner compile (`common/shared_compile_cache.rs`, restactd#1967), or sits in
+//!   `LOCK_EXEMPT` with a reason the guard re-checks.
 //!
 //! The scan is deliberately independent of the host crate's API, so it runs rather than failing
 //! to compile.
@@ -437,31 +438,202 @@ fn every_dev_profile_override_names_a_crate_in_cargo_lock() {
     }
 }
 
-/// The suites measured in restactd#1967 to boot full hosts with both runners. They share the default compile
-/// cache, so each must take the first-compile lock before it spawns a host and release it through `.warmed(`.
-const RUNNER_BOOT_SUITES: &[&str] = &["bootstrap_optin_677.rs", "install_layout_boot.rs"];
+/// Names a runner a host boots from: the env override or the built artifact.
+const RUNNER_NEEDLES: &[&str] = &["RESTACT_JS_RUNNER_WASM", "RESTACT_PY_RUNNER_WASM", "js_runner.wasm", "py_runner.wasm"];
 
-/// `text` without comment lines.
-fn code_lines(text: &str) -> Vec<String> {
-    text.lines().map(str::trim).filter(|l| !l.starts_with("//")).map(str::to_string).collect()
+/// A suite that boots a runner host but takes no shared first-compile lock, with the one-line reason and a
+/// needle the file must still contain for the reason to hold.
+struct Exempt {
+    file: &'static str,
+    reason: &'static str,
+    proof: &'static str,
+}
+
+const LOCK_EXEMPT: &[Exempt] = &[
+    Exempt {
+        file: "adr0119_compile_cache_boot.rs",
+        reason: "every spawn sets a private RESTACT_COMPILE_CACHE_DIR or clears HOME and XDG_CACHE_HOME, and it measures a cold compile a shared lock would hide",
+        proof: "RESTACT_COMPILE_CACHE_DIR",
+    },
+    Exempt {
+        file: "parent_dumpable_1517.rs",
+        reason: "its one spawn sets a private RESTACT_COMPILE_CACHE_DIR, so it shares nothing with other hosts",
+        proof: ".env(\"RESTACT_COMPILE_CACHE_DIR\"",
+    },
+];
+
+/// `text` without whole-line comments.
+fn code_text(text: &str) -> String {
+    text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+}
+
+/// Directory part of a path relative to host/tests, with `..` and `.` folded.
+fn join_norm(from_file: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = from_file.split('/').collect();
+    parts.pop();
+    for seg in rel.split('/') {
+        match seg {
+            "." | "" => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    parts.push("..");
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// The files `name` pulls in with `#[path = "..."]` that are themselves in the scan.
+fn path_helpers(name: &str, code: &str, files: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    code.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("#[path"))
+        .filter_map(|l| l.split('"').nth(1))
+        .map(|rel| join_norm(name, rel))
+        .filter(|h| files.contains_key(h))
+        .collect()
+}
+
+fn closure(name: &str, files: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let mut seen = vec![name.to_string()];
+    let mut i = 0;
+    while i < seen.len() {
+        for h in path_helpers(&seen[i], &files[&seen[i]], files) {
+            if !seen.contains(&h) {
+                seen.push(h);
+            }
+        }
+        i += 1;
+    }
+    seen
+}
+
+fn takes_lock(code: &str) -> bool {
+    code.lines().any(|l| l.trim().starts_with("#[path") && l.contains("shared_compile_cache.rs"))
+        && code.contains("first_compile_lock(")
+        && code.contains(".warmed(")
+}
+
+/// Satisfied by its own lock, or by a #[path] helper that spawns and is itself satisfied.
+fn satisfied(name: &str, files: &std::collections::BTreeMap<String, String>, depth: u32) -> bool {
+    if takes_lock(&files[name]) {
+        return true;
+    }
+    depth < 8
+        && path_helpers(name, &files[name], files)
+            .iter()
+            .any(|h| closure(h, files).iter().any(|c| files[c].contains("CARGO_BIN_EXE_restactd")) && satisfied(h, files, depth + 1))
+}
+
+/// Problems with first-compile-lock coverage over (name relative to host/tests, text) pairs; empty when sound.
+/// A file that spawns the host (itself or through a #[path] helper) and names a runner must take the lock
+/// or sit in `exempt`; a stale exemption is a problem too.
+fn lock_problems(sources: &[(String, String)], exempt: &[Exempt]) -> Vec<String> {
+    let files: std::collections::BTreeMap<String, String> = sources
+        .iter()
+        .filter(|(n, _)| n != "common/shared_compile_cache.rs" && n != "adr0119_compile_cache_static.rs")
+        .map(|(n, t)| (n.clone(), code_text(t)))
+        .collect();
+    let needs_lock = |name: &str| {
+        let all = closure(name, &files);
+        all.iter().any(|c| files[c].contains("CARGO_BIN_EXE_restactd")) && all.iter().any(|c| RUNNER_NEEDLES.iter().any(|n| files[c].contains(n)))
+    };
+    let mut out = Vec::new();
+    for name in files.keys() {
+        let exempted = exempt.iter().any(|e| e.file == name);
+        if needs_lock(name) && !satisfied(name, &files, 0) && !exempted {
+            out.push(format!("{name}: boots a runner host on the default compile cache without the first-compile lock (restactd#1967)"));
+        }
+    }
+    for e in exempt {
+        match files.get(e.file) {
+            None => out.push(format!("{}: exemption names a file that does not exist", e.file)),
+            Some(code) => {
+                if !code.contains(e.proof) {
+                    out.push(format!("{}: stale exemption, the file no longer contains {:?} ({})", e.file, e.proof, e.reason));
+                }
+                if !needs_lock(e.file) || satisfied(e.file, &files, 0) {
+                    out.push(format!("{}: stale exemption, the file no longer needs one (it takes the lock or boots no runner host)", e.file));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn host_test_sources() -> Vec<(String, String)> {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut paths = Vec::new();
+    rs_files(&tests, &mut paths);
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|p| (p.strip_prefix(&tests).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(&p).unwrap()))
+        .collect()
 }
 
 #[test]
 fn runner_booting_suites_serialize_their_first_compile() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let helper = std::fs::read_to_string(tests.join("common/shared_compile_cache.rs"))
-        .unwrap_or_else(|e| panic!("common/shared_compile_cache.rs is missing ({e}), the helper both suites route through"));
+    let sources = host_test_sources();
+    let helper = &sources.iter().find(|(n, _)| n == "common/shared_compile_cache.rs").expect("common/shared_compile_cache.rs, the lock helper").1;
     assert!(helper.contains("pub fn first_compile_lock("), "the helper must expose `first_compile_lock`");
-    for name in RUNNER_BOOT_SUITES {
-        let lines = code_lines(&std::fs::read_to_string(tests.join(name)).unwrap());
-        let has = |needle: &str| lines.iter().any(|l| l.contains(needle));
-        assert!(
-            lines.iter().any(|l| l.starts_with("#[path") && l.contains("common/shared_compile_cache.rs")),
-            "{name}: the `#[path = \"common/shared_compile_cache.rs\"]` module is missing (restactd#1967)"
-        );
-        assert!(has("first_compile_lock("), "{name}: no host spawn takes the first-compile lock, so a cold start compiles the runners in a wave (restactd#1967)");
-        assert!(has(".warmed("), "{name}: the lock is never released through `.warmed(`, so the cache is never marked warm (restactd#1967)");
-    }
+    let problems = lock_problems(&sources, LOCK_EXEMPT);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+const SPAWN_NO_LOCK: &str = "fn s() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); }";
+const SPAWN_LOCKED: &str = "#[path = \"common/shared_compile_cache.rs\"]\nmod shared_compile_cache;\n\
+    fn s() { let w = shared_compile_cache::first_compile_lock(&cmd, &r); Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); w.warmed(&out); }";
+
+fn src(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect()
+}
+
+#[test]
+fn lock_rule_flags_a_runner_spawner_without_the_lock() {
+    let p = lock_problems(&src(&[("a.rs", SPAWN_NO_LOCK)]), &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].starts_with("a.rs:"), "{p:?}");
+}
+
+#[test]
+fn lock_rule_passes_a_spawner_that_takes_the_lock() {
+    assert!(lock_problems(&src(&[("a.rs", SPAWN_LOCKED)]), &[]).is_empty());
+}
+
+#[test]
+fn lock_rule_ignores_commented_needles_and_spawners_without_a_runner() {
+    let commented = "// Command::new(env!(\"CARGO_BIN_EXE_restactd\")) RESTACT_JS_RUNNER_WASM\nfn x() {}";
+    let no_runner = "fn s() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")); }";
+    assert!(lock_problems(&src(&[("a.rs", commented), ("b.rs", no_runner)]), &[]).is_empty());
+}
+
+#[test]
+fn lock_rule_accepts_a_suite_whose_spawn_helper_takes_the_lock_and_names_the_unlocked_helper() {
+    let caller = "#[path = \"support/host.rs\"]\nmod host;\nconst R: &str = \"RESTACT_JS_RUNNER_WASM\";";
+    let ok = lock_problems(&src(&[("a.rs", caller), ("support/host.rs", SPAWN_LOCKED)]), &[]);
+    assert!(ok.is_empty(), "{ok:?}");
+    let bad = lock_problems(&src(&[("a.rs", caller), ("support/host.rs", SPAWN_NO_LOCK)]), &[]);
+    assert_eq!(bad.len(), 2, "the helper and its caller are both named: {bad:?}");
+}
+
+#[test]
+fn lock_rule_accepts_an_exempt_suite_and_rejects_a_stale_exemption() {
+    let own_dir = "fn s() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r).env(\"RESTACT_COMPILE_CACHE_DIR\", d); }";
+    let ex = [Exempt { file: "a.rs", reason: "private cache", proof: "RESTACT_COMPILE_CACHE_DIR" }];
+    assert!(lock_problems(&src(&[("a.rs", own_dir)]), &ex).is_empty());
+    // The reason no longer holds.
+    let p = lock_problems(&src(&[("a.rs", SPAWN_NO_LOCK)]), &ex);
+    assert!(p.iter().any(|m| m.contains("stale exemption")), "{p:?}");
+    // The file now takes the lock, so the exemption is dead weight.
+    let locked = format!("{SPAWN_LOCKED}// RESTACT_COMPILE_CACHE_DIR\nfn t() {{ let _ = \"RESTACT_COMPILE_CACHE_DIR\"; }}");
+    let p = lock_problems(&src(&[("a.rs", &locked)]), &ex);
+    assert!(p.iter().any(|m| m.contains("no longer needs")), "{p:?}");
+    // The file is gone.
+    let p = lock_problems(&src(&[("b.rs", "fn x() {}")]), &ex);
+    assert!(p.iter().any(|m| m.contains("does not exist")), "{p:?}");
 }
 
 /// An unoptimized sha2 adds about 0.3 s of the compile child's CPU per 10 MiB (restactd#1967); pinned by the manifest, not a timing.
