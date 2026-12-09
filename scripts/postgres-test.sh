@@ -712,13 +712,15 @@ done
 say "Phase D: create-only deploy and policy write are cluster-wide atomic (restact#204)"
 RACE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-race.XXXXXX")
 for i in $(seq 1 10); do
+  race_pids=()
   for n in A B; do
     base=$A; [ "$n" = B ] && base=$B
     ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
         -H 'If-None-Match: *' -H 'Content-Type: text/javascript' --data-binary "function invoke(i){return \"co$n\";}" \
         "$base/v1/modules?verb=cohort$i:go&kind=function&lang=text/javascript&$WALL" >"$RACE_DIR/code-$i-$n" ) &
+    race_pids+=($!)
   done
-  wait
+  wait "${race_pids[@]}"
 done
 co_bad=0
 for i in $(seq 1 10); do
@@ -737,9 +739,11 @@ for i in $(seq 1 5); do
   poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/polrace$i:go/code" || { bad "polrace$i:go did not propagate to B"; pol_bad=$((pol_bad+1)); continue; }
   ( curl -s -m 20 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
       --data-binary 'function invoke(i){return "v2";}' "$A/v1/modules?verb=polrace$i:go&kind=function&lang=text/javascript&$WALL" ) &
+  race_a=$!
   ( curl -s -m 20 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"execute":"public"}' "$B/v1/polrace$i:go/policy" ) &
-  wait
+  race_b=$!
+  wait "$race_a" "$race_b"
   # Each node's registry converges on the committed record through the LISTEN loop, so poll (up to
   # POLL_CAP) until the code is v2 and the policy is public before judging a lost write.
   for node in "$A" "$B"; do
@@ -772,9 +776,11 @@ for i in $(seq 1 10); do
   done
   ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"dataProperties":[{"name":"count"}]}' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
+  race_a=$!
   ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"dataProperties":[{"name":"count"}]}' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
-  wait
+  race_b=$!
+  wait "$race_a" "$race_b"
   pa=$(cat "$RACE_DIR/props-$i-A" 2>/dev/null); pb=$(cat "$RACE_DIR/props-$i-B" 2>/dev/null)
   case "$pa $pb" in "204 409"|"409 204") ;; *) props_bad=$((props_bad+1)); echo "    object props$i -> A(props$i:a)=$pa B(props$i:b)=$pb (want one 204 and one 409)";; esac
 done

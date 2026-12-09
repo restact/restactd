@@ -14,12 +14,12 @@ LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/poc-stalled-listener.XXXXXX")
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/poc-stalled-listener.XXXXXX")
 PIDS=()
 cleanup() {
+  local p all=("${PIDS[@]}")
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
-  [ -n "${STUCK:-}" ] && kill "$STUCK" 2>/dev/null
-  [ -n "${GOOD:-}" ] && kill "$GOOD" 2>/dev/null
-  [ -n "${BR:-}" ] && kill "$BR" 2>/dev/null
-  [ -n "${HOST:-}" ] && kill "$HOST" 2>/dev/null
-  wait 2>/dev/null
+  for p in "${STUCK:-}" "${GOOD:-}" "${BR:-}" "${HOST:-}"; do
+    [ -z "$p" ] || { kill "$p" 2>/dev/null; all+=("$p"); }
+  done
+  [ "${#all[@]}" -eq 0 ] || wait "${all[@]}" 2>/dev/null
   rm -rf "$DATA" "$LOGDIR"
 }
 trap cleanup EXIT
