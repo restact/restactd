@@ -48,8 +48,8 @@ route) and `references/hostbuilder.md` for the full distilled API.
 ## The workflow
 
 1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`,
-   `.register_route(...)`, `.reserve_subject_prefix(...)`, and (opt-in) `.with_builtin_site()`. All
-   four are chainable and return `Self`.
+   `.register_route(...)`, and `.reserve_subject_prefix(...)`. All
+   three are chainable and return `Self`.
 2. **Serve** with `restactd::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
    Every operational knob stays in the host config; embedding only *adds* verbs, routes, and
@@ -116,9 +116,8 @@ The host rejects a presented-but-invalid credential with `401` before the handle
   `RESTACT_COMPILE_CHILD` set. A binary that cannot enter `run` first names one that can with
   `HostBuilder::compile_child_exe(path)`; otherwise boot refuses with a probe failure.
 - **A colliding custom-route `(path, method)` panics at startup** (an operator error, surfaced
-  loudly). Custom routes are mounted only in the parent's router; native verbs, in both. A
-  default `HostBuilder` mounts NO built-in site, so `GET /` and the other 19 site paths are
-  free — they collide only if `.with_builtin_site()` is on.
+  loudly). Custom routes are mounted only in the parent's router; native verbs, in both. The host
+  serves no website (ADR-0194), so `GET /` and every path outside the protocol's prefixes are free.
 - **Verify the live path.** `RESTACT_DEMO_NATIVE=1` against the *stock* binary registers a
   demo native verbs (`sys:objects`, `sys:query`, the accessor `notes/{id}:get` and the action
   `ctr/{id}:bump`) and a demo route

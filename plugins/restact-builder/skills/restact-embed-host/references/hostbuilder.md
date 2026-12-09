@@ -34,7 +34,6 @@ as closures so the error type is inferred from the `NativeHandler` alias.)
 HostBuilder::new() -> Self                        // Default; cheap to Clone (handlers are Arc)
   .register_native_verb(route: impl Into<String>, spec: NativeVerbSpec, handler: NativeHandler) -> Self
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
-  .with_builtin_site() -> Self                     // opt-in (ADR-0106); off by default
   .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
   .compile_child_exe(path: impl Into<PathBuf>) -> Self        // ADR-0164 D1: the binary re-executed as the compile child
 ```
@@ -54,13 +53,6 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
   control character, stops the host at boot. Same effect as `RESTACT_RESERVED_SUBJECT_PREFIXES`.
-- `with_builtin_site()` mounts the reference host's own demo static site (10 pages,
-  `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves five
-  top-level directories of the process's working directory read-only. Idempotent, no argument,
-  no disabling counterpart — **off is the default**, so those paths are ordinary free
-  custom-route territory unless this is called. The stock binary reads
-  `RESTACT_BUILTIN_SITE=1`/`true` for the same effect; an embedding binary is unaffected by
-  that variable and must call this method itself.
 - **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.
@@ -134,9 +126,9 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
 public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
 
-A `(path, method)` collision with a built-in route panics at startup. On a default
-`HostBuilder` the 20 built-in-site paths (`GET /`, `/index.html`, …) are NOT built-in — they
-collide only when `with_builtin_site()` is also called.
+A `(path, method)` collision with a built-in route panics at startup. The host serves no website
+(ADR-0194), so `GET /` and every path outside the protocol's prefixes are free for an embedder; an
+unrouted path answers the host's one 404.
 
 ## Enablers (mostly ADR-0053)
 
