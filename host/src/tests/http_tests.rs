@@ -1939,16 +1939,18 @@ async fn upload_refuses_llm_import_disallowed_when_egress_unconfigured() {
 async fn upload_invalid_produces_is_rejected() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
-    // A `produces` that is not a valid header value → 400 invalid-input.
+    // A single ASCII media type whose parameter holds a control character is not a header value
+    // → 400 invalid-input, from the header-value check rather than the single-type one.
     let (s, body) = upload(
         &st,
-        "verb=bad:prod&produces=not%20a%20media%0Atype",
+        "verb=bad:prod&produces=text%2Fplain%3Bx%3D%01",
         Some("application/wasm"),
         &demo,
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("produces is not a valid media type"), "{body}");
 }
 
 #[tokio::test]
@@ -1965,6 +1967,7 @@ async fn upload_produces_that_is_not_a_single_media_type_is_rejected() {
         let (s, body) = upload(&st, &format!("verb=bad:one&produces={q}"), Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "produces={q}: {body}");
         assert!(body.contains("invalid-input"), "produces={q}: {body}");
+        assert!(body.contains("exactly one ASCII media type"), "produces={q} gets the specific message: {body}");
     }
 }
 
@@ -7685,7 +7688,8 @@ async fn verb_csp_977_no_produces_octet_fallback_is_hardened() {
 async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
     // A negotiated override cannot be refused at deploy, so serving must fail closed: a value
     // that is not exactly one media type is an attachment under the CSP.
-    for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "svg"].iter().enumerate() {
+    // The text/html row is inline as a type: only a type the host cannot send makes it an attachment.
+    for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "text/html;x=\u{e9}", "svg"].iter().enumerate() {
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let mut spec = crate::wasm_exec::NativeVerbSpec::new(
@@ -7708,6 +7712,13 @@ async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
             Some("attachment"),
             "{ct:?} must be an attachment"
         );
+        if !ct.is_ascii() {
+            assert_eq!(
+                h.get("content-type").and_then(|v| v.to_str().ok()),
+                Some("application/octet-stream"),
+                "{ct:?} is served as octet-stream"
+            );
+        }
     }
 }
 
@@ -29535,6 +29546,29 @@ async fn malformed_content_type_put_is_415_and_writes_nothing() {
         let (s, body) =
             put_cts_as_alice(&st, "/v1/mal660/ok", &["application/json; charset=utf-8"], br#"{"k":"v"}"#).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] control: {body}");
+    }
+}
+
+/// A Content-Type with a non-ASCII parameter reads as absent at the 415 gate (`header_str` is
+/// `to_str().ok()`), so the PUT is refused there and nothing is stored. The write core's own
+/// refusal of such a type is pinned at the executor level.
+#[tokio::test]
+async fn non_ascii_content_type_put_is_refused_and_writes_nothing() {
+    for b in crate::tests::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::tests::grants_tests::state_on(b.store.clone());
+        let tok = crate::tests::grants_tests::token("alice");
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/nonascii/o")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, axum::http::HeaderValue::from_bytes(b"image/png; x=\xc3\xa9").unwrap())
+            .body(Body::from(b"bytes".to_vec()))
+            .unwrap();
+        let (s, _, body) = send(&st, req).await;
+        let body = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
+        assert_eq!(get_as(&st, "/v1/nonascii/o", &tok).await.0, StatusCode::NOT_FOUND, "[{n}] nothing was written");
     }
 }
 

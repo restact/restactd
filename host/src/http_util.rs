@@ -533,14 +533,20 @@ pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
 /// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
 /// other than HTML (HTML stays inline: docs pages, render-html). A value that is not exactly one
 /// media type (a comma list, a slash-less value) fails closed: a browser may read it as a
-/// script-capable type the classifier did not see, so it is an attachment too. Callers must not
+/// script-capable type the classifier did not see, so it is an attachment too, and so is one
+/// that is not ASCII or that `HeaderValue` refuses: the caller then sends a fallback type, so
+/// nothing vouches for what the verb meant. Callers pass the type the verb CHOSE and must not
 /// insert these headers themselves.
 pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, content_type: &str) {
     use axum::http::HeaderValue;
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
     let base = media_base(content_type);
-    if !is_single_media_type(content_type) || (base != "text/html" && is_script_capable_media_type(&base)) {
+    if !is_single_media_type(content_type)
+        || !content_type.is_ascii()
+        || HeaderValue::from_str(content_type).is_err()
+        || (base != "text/html" && is_script_capable_media_type(&base))
+    {
         headers.insert(
             axum::http::header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment"),
@@ -714,6 +720,8 @@ mod tests {
         assert!(attached("text/html,image/svg+xml,"));
         assert!(attached("svg"));
         assert!(attached("image/svg+xml;x=\u{e9}"));
+        // Inline as a type, so only the rule for a value HeaderValue refuses makes this an attachment.
+        assert!(attached("text/html;x=\u{e9}"));
         assert!(attached("application/xml"));
         assert!(!attached("text/html"));
         assert!(!attached("TEXT/HTML; charset=utf-8"));
