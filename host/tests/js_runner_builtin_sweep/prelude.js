@@ -81,7 +81,9 @@ var __S = (function () {
     ta: function () { return [new Int32Array(8), 0, 1]; },
     Ls: function () { return [bigStr()]; },
     La: function () { return [bigArr()]; },
-    Lo: function () { return [bigObj()]; }
+    Lo: function () { return [bigObj()]; },
+    // 50k integer keys: the name list sorts them (Object.keys, JSON.stringify, for-in).
+    Li: function () { var o = {}; for (var i = 0; i < 50000; i++) o[i] = 1; return [o]; }
   };
 
   var entries = [], seenObj = new Set(), seenFn = new Set();

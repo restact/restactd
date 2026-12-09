@@ -35,7 +35,7 @@ const MAX_SETUP_FUEL: u64 = FUEL - READS * MAX_GAP_FUEL - 100_000_000;
 /// The least functions the prelude must find, so a broken walk fails loudly rather than sweeping nothing.
 const MIN_FUNCTIONS: usize = 400;
 /// Argument shapes every function is called on, then the long-input shapes.
-const SHAPES: &[&str] = &["none", "n1", "d1", "s", "o", "a", "f", "f2", "ss", "nn", "od", "ta", "Ls", "La", "Lo"];
+const SHAPES: &[&str] = &["none", "n1", "d1", "s", "o", "a", "f", "f2", "ss", "nn", "od", "ta", "Ls", "La", "Lo", "Li"];
 /// The shapes a function is called on with a receiver that grows with the input.
 const LONG_RECEIVER_SHAPES: &[&str] = &["none", "n1", "d1", "s", "f", "ss", "nn"];
 
