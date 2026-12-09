@@ -27,7 +27,7 @@ pub fn pinned_wasi() -> WasiCtxBuilder {
     let mut b = WasiCtxBuilder::new();
     b.secure_random(wasmtime_wasi::Deterministic::new(bytes.clone()))
         .insecure_random(wasmtime_wasi::Deterministic::new(bytes))
-        .insecure_random_seed(0x5eed_0f_c0ffee_1234_5678_9abc_def0_u128);
+        .insecure_random_seed(0x5eed_0fc0_ffee_1234_5678_9abc_def0_u128);
     b
 }
 

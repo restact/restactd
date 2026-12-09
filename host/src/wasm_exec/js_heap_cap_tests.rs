@@ -278,8 +278,9 @@ fn repeat_char(c: char, n: usize) -> Vec<u8> {
 fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
     let len = "function invoke(i){ return String(i.length); }";
     let echo = "function invoke(i){ return i; }";
-    // Fills the heap to its cap with 64 KiB typed arrays, frees two, then echoes CJK input: the worst valid-UTF-8 HTTP case.
-    let cjk_fill = "function invoke(i){ var k = []; try { for (var n = 0; n < 1000; n++) k.push(new Uint8Array(65536)); } catch (e) {} k.pop(); k.pop(); return i; }";
+    // Fills the heap to within a few arrays of its cap with 64 KiB typed arrays (running out is uncatchable), frees two,
+    // then echoes CJK input: the worst valid-UTF-8 HTTP case.
+    let cjk_fill = "function invoke(i){ var k = []; try { for (var n = 0; n < 248; n++) k.push(new Uint8Array(65536)); } catch (e) {} k.pop(); k.pop(); return i; }";
     // 46 MiB of UTF-8 (two bytes a character) and 12 MiB of UTF-8 (three bytes a character).
     let latin = repeat_char('\u{e9}', 23 * MIB);
     let bad_utf8 = vec![0xFFu8; 12032 * 1024];

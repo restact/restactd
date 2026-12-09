@@ -2060,12 +2060,13 @@ hot_setup_cases! {
     control_json_parse_one_wide_string_literal_of_100k_in_a_loop => r#"var t = '"' + String.fromCharCode(256).repeat(100000) + '"'; t.charCodeAt(0);"#, r#"for (;;) { JSON.parse(t); }"#;
 }
 
-// 200k string-named properties are about 35 MiB of heap in the runner, over its 24 MiB script cap, so JSON.parse of one ends in a
-// catchable out-of-memory error (an uncaught one is a memory-limit answer) instead of a long stretch; 100k fit.
+// 200k string-named properties are about 35 MiB of heap in the runner, over its 24 MiB script cap, so JSON.parse of one ends the
+// call with a memory-limit answer (an out-of-memory error is uncatchable, so the script's try does not see it) instead of a long
+// stretch; 100k fit.
 #[test]
 fn json_parse_of_string_keys_fits_the_script_heap_at_100k_and_not_at_200k() {
     let Some(sh) = shared() else { return };
-    for (n, expect) in [(100_000, "ok:parsed"), (200_000, "threw:InternalError")] {
+    for (n, expect) in [(100_000, "ok:parsed"), (200_000, "")] {
         let body = format!(
             "var t = '{{'; for (var b = 0; b < {}; b++) {{ var p = []; for (var j = 0; j < 100; j++) p.push('\"k' + (b * 100 + j) + '\":1'); t += p.join(',') + ','; }} t += '\"z\":1}}'; p = null; t.charCodeAt(0); try {{ JSON.parse(t); return 'ok:parsed'; }} catch (e) {{ return 'threw:' + e.name; }}",
             n / 100
@@ -2073,7 +2074,12 @@ fn json_parse_of_string_keys_fits_the_script_heap_at_100k_and_not_at_200k() {
         // Building the 200k-key text costs about 2G fuel, over the default budget.
         let r = run_with_fuel(sh, &format!("function invoke(i){{ {body} }}"), None, None, 6_000_000_000);
         let answer: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
-        assert!(answer.contains(expect), "{n} string keys: expected {expect}, got {answer:?} ({})", r.outcome);
+        if expect.is_empty() {
+            // The refusal is the call's answer, not a value the script returned.
+            assert!(answer.is_empty() && r.outcome.to_string().contains("memory-limit"), "{n} string keys: expected a memory-limit answer, got {answer:?} ({})", r.outcome);
+        } else {
+            assert!(answer.contains(expect), "{n} string keys: expected {expect}, got {answer:?} ({})", r.outcome);
+        }
     }
 }
 
