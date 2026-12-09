@@ -2537,10 +2537,10 @@ floor_only_cases! {
     string_add_short_in_a_loop => "var a = 'a', b = 'b'; for (;;) { a + b; }";
 }
 
-// A tick of this loop is over 100M fuel, so the default fuel limit leaves under ten reads to check the floor against.
+// The function constructor compiles a wrapper of two functions, which the compile's fixed charge covers, so the loop holds the ceiling.
 #[test]
 fn new_function_with_no_source_in_a_loop() {
-    hot_checked_with_fuel("new_function_with_no_source_in_a_loop", "for (;;) { new Function(); }", D3_FLOOR, false, 3 * FUEL);
+    hot_checked("new_function_with_no_source_in_a_loop", "for (;;) { new Function(); }", D3_FLOOR, true);
 }
 
 // Shapes named in the comments of restactd#2046.
