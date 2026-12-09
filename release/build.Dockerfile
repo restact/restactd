@@ -61,14 +61,14 @@ COPY host/src/wasm_exec/component_count.rs ./host/src/wasm_exec/component_count.
 COPY scripts/release/wasm-runner-inner.sh /usr/local/bin/wasm-runner-inner.sh
 RUN wasm-runner-inner.sh /out/wasm-runner
 
-FROM quay.io/pypa/manylinux_2_28_x86_64:2026.11.14-1@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c AS linux-x86_64
+FROM quay.io/pypa/manylinux_2_28_x86_64:2026.12.05-4@sha256:d325f4e0a9735c2dd2f37e20ebd5e3c062ad21de0f33cdb8b932d094662f0c05 AS linux-x86_64
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
 
 # The rust-toolchain digest is a multi-arch index, so `--platform linux/arm64` resolves the arm64 toolchain.
-FROM quay.io/pypa/manylinux_2_28_aarch64:2026.11.14-1@sha256:34a5e614a4eb26f73f8bf44cbbf2acf8011620453d03ea35a58537bb3cde44de AS linux-aarch64
+FROM quay.io/pypa/manylinux_2_28_aarch64:2026.12.05-4@sha256:30c76996869faa6f490fd7f77ba3f67a87618addce04f32e7c5ce0e012777b46 AS linux-aarch64
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 ENV RUSTUP_HOME=/usr/local/rustup \
