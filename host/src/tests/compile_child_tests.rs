@@ -620,7 +620,9 @@ fn compile_child_a_compile_past_the_cpu_limit_is_classed_cpu() {
     let start = Instant::now();
     let f = failure(load_component_with(&mode, Some(&cache), &engine, &wasm));
     assert_eq!(f.class, Class::Cpu, "{f:?}");
-    assert!(start.elapsed() < Duration::from_secs(10), "stopped at the CPU limit, not at the compile's end: {:?}", start.elapsed());
+    // Class::Cpu is only SIGXCPU from RLIMIT_CPU, so it already proves the limit stopped the child. A starved
+    // child needs far more wall time than 1 CPU-second, so this bound only catches a hang under the 60 s backstop.
+    assert!(start.elapsed() < Duration::from_secs(45), "the CPU limit never fired: {:?}", start.elapsed());
     assert!(cwasm_files(cfg.root()).is_empty(), "a refused compile leaves no cache entry");
 
     // The same limit compiles an honest component, so the class is the shape's cost and not the child's startup.
