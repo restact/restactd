@@ -18,8 +18,9 @@
 # repo to check.
 set -euo pipefail
 unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
-# The C locale keeps the path pattern ASCII-only and git's output unquoted, so a map path
-# is matched or refused the same way under every locale.
+# The C locale keeps the byte-wise path pattern ASCII-only, so a map path is matched or
+# refused the same way under every locale; core.quotePath=false (below) has git print
+# non-ASCII changed paths unquoted, so they compare as written.
 export LC_ALL=C
 
 die() { echo "check-sources-reviewed: $*" >&2; exit 2; }
