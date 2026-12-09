@@ -226,19 +226,13 @@ the heavy jobs again and cancels the earlier run, so a draft is a cheap place fo
 `main` a run that has started always finishes: it is the integration check, and only `main` saves the rust
 caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
 
-Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
-runs, and pull requests, forks included. The self-hosted runners serve the repository only while it is
-private and are not registered to it once it is public. That registration is the
-control; the workflow files enforce nothing, because a pull request runs its own copy of them. The
-`runs-on` expression in [`ci.yml`](../.github/workflows/ci.yml) reads `github.event.repository.private`
-and picks the self-hosted runner only when it is `true`, so the flip needs no workflow edit, and an
-unknown value runs hosted. GitHub puts the repository's details in the payload of scheduled runs too
-([changelog](https://github.blog/changelog/2022-09-27-github-actions-additional-information-available-in-github-event-payload-for-scheduled-workflow-runs)).
-Each self-hosted job opens with a step that asks the API whether the repository is private and fails
-unless the answer is exactly `true` (a guard against our own misconfiguration), and
-`make check-runner-routing` pins the expression and that step, word for word, in every routed job. The hosted runners are smaller than the self-hosted
-ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
-before treating it as a regression.
+Every CI job runs on GitHub-hosted runners: pushes, scheduled and manual runs, and pull requests, forks
+included. Each `runs-on` is a pinned image label (`ubuntu-26.04`, or a pinned macOS or Arm label in the release
+matrix), never `*-latest`, so an image move arrives as a deliberate pull request. `make check-runner-routing`
+refuses `self-hosted`, `arc-*`, `*-latest`, a variable or any other expression in a `runs-on`, and a matrix
+whose values are not all on its allowlist; it also refuses a job with no `timeout-minutes`. A hosted VM is
+smaller than a workstation, so a timing-sensitive test can fail there where it passes locally. A re-run may
+unblock a pull request only alongside a filed issue: a flaky failure is a bug to root-cause, not to retry away.
 
 Once a week, [`weekly-package.yml`](../.github/workflows/weekly-package.yml) checks that every crate
 we publish would still publish: `make package-check-verify` builds each workspace crate from its own
@@ -305,8 +299,7 @@ No suite stops its lane at the first failure; the step fails if any suite failed
 suite's log is replayed in a collapsible group, cut to its first 200 and last 2,000 lines with a marker naming the
 elided count. The whole log stays in the lane directory, and goes in the `suite-lanes` artifact when the step fails.
 A failure adds an error annotation with its last `FAIL` lines. The step summary lists wall time per suite, with CPU
-throttling where the cgroup sets a CPU quota in `cpu.max`, and steal time from `/proc/stat` where it doesn't, as on
-a hosted VM. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
+steal time from `/proc/stat`, the contention figure a hosted VM offers. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
 the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
 the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and
 end CPU probes (`scripts/ci/cpu-probe.sh`) print the same counters, and on a VM also the CPU model, `nproc`, load,
