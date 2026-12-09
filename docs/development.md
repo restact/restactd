@@ -186,7 +186,7 @@ non-root Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The 
 override it with the names clients use.
 
 ```sh
-make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev . (IMAGE=restactd for a plain local name)
+make docker-build                    # docker build -t ghcr.io/restact/restactd:dev . (IMAGE=restactd for a plain local name)
 make docker-run                      # -p 127.0.0.1:8080:8080 (loopback only; with no authentication a wider PORT is refused at boot), persisting to the `restact-data` volume
 # raw equivalents:
 docker build -t restactd:dev .
@@ -357,7 +357,7 @@ builds still run `apt-get` inside `docker build`, so an image build can still de
   it through new `$defs`, then run the validator.
 - Design decisions are recorded in `spec/decisions/`, indexed in its README. When you make a
   non-obvious design decision, add or extend a record. Deferred work is a
-  [GitHub issue](https://github.com/stackumi/restactd/issues).
+  [GitHub issue](https://github.com/restact/restactd/issues).
 - In the `RESTACT_WORKER` subprocess path, only the response goes to stdout. All diagnostics use
   `eprintln!` (stderr); never `println!` on that path.
 - Optional features are discovery-gated. Advertise them in `service.features`; a verb may require a
@@ -397,6 +397,6 @@ builds still run `apt-get` inside `docker build`, so an image build can still de
 
 ## Where things live
 
-- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
-- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md), its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, listed in the [specification repository's README](https://github.com/stackumi/restact#specification-documents)
-- Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)
+- Concepts and the why: [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md)
+- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md), its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, listed in the [specification repository's README](https://github.com/restact/restact#specification-documents)
+- Deferred work: [GitHub issues](https://github.com/restact/restactd/issues)

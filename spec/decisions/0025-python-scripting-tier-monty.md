@@ -157,7 +157,7 @@ accepted, with the mitigations in that sub-decision.
   hard-coded `"text/javascript"` strings lifted to per-language constants. No change to `deploy_source`,
   framing, the data/compose plumbing, or the wasmtime linker.
 - Discovery advertises `text/x-python` in `acceptedSourceLanguages` once the runtime is registered; the
-  [source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md) gains a `text/x-python` row describing
+  [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md) gains a `text/x-python` row describing
   host-interpretation by the embedded monty runner (chosen to match the registry's existing `text/x-rust`
   `x-` convention; there is no IANA-registered `text/python`).
 

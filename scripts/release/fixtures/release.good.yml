@@ -283,10 +283,10 @@ jobs:
       - name: push the images
         if: ${{ vars.PUBLISH_APPROVED == 'true' }}
         run: |
-          docker run --rm -v "$PWD:/w" quay.io/skopeo/stable@sha256:1111111111111111111111111111111111111111111111111111111111111111 copy oci-archive:/w/a-slim.tar docker://ghcr.io/stackumi/restactd:0.1.0
+          docker run --rm -v "$PWD:/w" quay.io/skopeo/stable@sha256:1111111111111111111111111111111111111111111111111111111111111111 copy oci-archive:/w/a-slim.tar docker://ghcr.io/restact/restactd:0.1.0
       - uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
         with:
-          subject-name: ghcr.io/stackumi/restactd
+          subject-name: ghcr.io/restact/restactd
           subject-digest: sha256:0000
           push-to-registry: true
       - name: undraft

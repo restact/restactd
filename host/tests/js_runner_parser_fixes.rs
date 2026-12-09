@@ -1,5 +1,5 @@
 //! Parser and teardown bugs fixed in TelegramMessenger/quickjs and quickjs-ng that valid verb code, or a verb that
-//! compiles a caller-supplied snippet, reaches on the wasm32 build of the runner (stackumi/restactd#1880). Each
+//! compiles a caller-supplied snippet, reaches on the wasm32 build of the runner (restact/restactd#1880). Each
 //! cell runs the real js_runner.wasm under wasmtime. A parser fault there is an uncatchable InternalError that ends
 //! the call, so a red cell shows as an error answer; a teardown that finds live objects shows as the runner's
 //! `unreachable` backstop. The three out-of-memory leaks (a prototype, an element function and an assigned value
