@@ -166,7 +166,7 @@ openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pi
 
 .PHONY: js-test
 js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; needs node)
-	node --test site/play.test.mjs
+	node --test site/play.test.mjs site/reference.test.mjs
 
 .PHONY: deny
 deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner harness + the restact-sdk (advisories/licenses/bans/sources)
