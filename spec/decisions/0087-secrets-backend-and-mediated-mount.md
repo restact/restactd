@@ -378,7 +378,7 @@ a stated capability difference between backends (the one D2b exception).
 
 ## Amendment (2026-11-29, restactd#1850): a creating write may not widen the born policy
 
-Ruled by Nathan Byrd, 2026-11-29 (restactd#1850, stackumi/restact#233; spec text stackumi/restact#238).
+Ruled by Nathan Byrd, 2026-11-29 (restactd#1850, restact/restact#233; spec text restact/restact#238).
 
 R1's rule that a creating write carrying its own `$policy` stands is replaced. A creating write at a mount
 path, with or without `value`, is refused `400` `invalid-input` when its `$policy` is broader than

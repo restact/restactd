@@ -24,7 +24,7 @@ The scripting tiers (JS/Python) are **on by default**; `--build-arg WITH_JS=fals
 
 ### Released images
 
-Releases publish two images to `ghcr.io/stackumi/restactd`, assembled from the release binaries:
+Releases publish two images to `ghcr.io/restact/restactd`, assembled from the release binaries:
 
 | Flavour | Tags |
 |---|---|

@@ -1939,16 +1939,18 @@ async fn upload_refuses_llm_import_disallowed_when_egress_unconfigured() {
 async fn upload_invalid_produces_is_rejected() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
-    // A `produces` that is not a valid header value → 400 invalid-input.
+    // A single ASCII media type whose parameter holds a control character is not a header value
+    // → 400 invalid-input, from the header-value check rather than the single-type one.
     let (s, body) = upload(
         &st,
-        "verb=bad:prod&produces=not%20a%20media%0Atype",
+        "verb=bad:prod&produces=text%2Fplain%3Bx%3D%01",
         Some("application/wasm"),
         &demo,
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("produces is not a valid media type"), "{body}");
 }
 
 #[tokio::test]
@@ -1965,6 +1967,7 @@ async fn upload_produces_that_is_not_a_single_media_type_is_rejected() {
         let (s, body) = upload(&st, &format!("verb=bad:one&produces={q}"), Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "produces={q}: {body}");
         assert!(body.contains("invalid-input"), "produces={q}: {body}");
+        assert!(body.contains("exactly one ASCII media type"), "produces={q} gets the specific message: {body}");
     }
 }
 
@@ -7685,7 +7688,8 @@ async fn verb_csp_977_no_produces_octet_fallback_is_hardened() {
 async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
     // A negotiated override cannot be refused at deploy, so serving must fail closed: a value
     // that is not exactly one media type is an attachment under the CSP.
-    for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "svg"].iter().enumerate() {
+    // The text/html row is inline as a type: only a type the host cannot send makes it an attachment.
+    for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "text/html;x=\u{e9}", "svg"].iter().enumerate() {
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let mut spec = crate::wasm_exec::NativeVerbSpec::new(
@@ -7708,6 +7712,13 @@ async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
             Some("attachment"),
             "{ct:?} must be an attachment"
         );
+        if !ct.is_ascii() {
+            assert_eq!(
+                h.get("content-type").and_then(|v| v.to_str().ok()),
+                Some("application/octet-stream"),
+                "{ct:?} is served as octet-stream"
+            );
+        }
     }
 }
 
@@ -29538,6 +29549,29 @@ async fn malformed_content_type_put_is_415_and_writes_nothing() {
     }
 }
 
+/// A Content-Type with a non-ASCII parameter reads as absent at the 415 gate (`header_str` is
+/// `to_str().ok()`), so the PUT is refused there and nothing is stored. The write core's own
+/// refusal of such a type is pinned at the executor level.
+#[tokio::test]
+async fn non_ascii_content_type_put_is_refused_and_writes_nothing() {
+    for b in crate::tests::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::tests::grants_tests::state_on(b.store.clone());
+        let tok = crate::tests::grants_tests::token("alice");
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/nonascii/o")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, axum::http::HeaderValue::from_bytes(b"image/png; x=\xc3\xa9").unwrap())
+            .body(Body::from(b"bytes".to_vec()))
+            .unwrap();
+        let (s, _, body) = send(&st, req).await;
+        let body = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
+        assert_eq!(get_as(&st, "/v1/nonascii/o", &tok).await.0, StatusCode::NOT_FOUND, "[{n}] nothing was written");
+    }
+}
+
 /// ADR-0126 D3: a tab in the Content-Type is never read as JSON and the blob write answers 422.
 #[tokio::test]
 async fn tab_in_content_type_put_is_422_and_stores_nothing() {
@@ -32572,4 +32606,152 @@ mod live_floor_tests {
         assert_eq!(fired, 1, "the onDelete at the floor is delivered");
         assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
     }
+}
+
+// =========================================================================
+// restactd#206: a verb policy's `readers:` entries cost one inheritance walk per distinct path per
+// request (ADR-0108 D7), however many entries name it and however many places evaluate the policy.
+// A store-counting state (`FaultStore::get_attrs_log`) stands in for "store reads"; run with
+// RESTACT_REQUIRE_DEMO=1 so a missing demo.wasm fails instead of skipping.
+// =========================================================================
+
+fn reads_of(log: &[String], path: &str) -> usize {
+    log.iter().filter(|p| p.as_str() == path).count()
+}
+
+/// Reads `get_attrs` made while `f` ran (the log is append-only, so take the suffix).
+async fn reads_during<F: std::future::Future<Output = T>, T>(
+    fs: &crate::tests::fault_store_tests::FaultStore,
+    f: F,
+) -> (T, Vec<String>) {
+    let before = fs.get_attrs_log().len();
+    let out = f.await;
+    (out, fs.get_attrs_log()[before..].to_vec())
+}
+
+/// One request evaluates the same `readers:` entries at every point that checks execute (the
+/// gate, the target validation, the invoke); each distinct path is still walked once, for an
+/// admitted caller and a denied one, and a walk is deep (the anchor is read once per walk).
+#[tokio::test]
+async fn issue_206_one_readers_walk_per_distinct_path_per_request() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdm/a", &alice, &["owner"]).await;
+    rd_put_object(&st, "rdm/b", &alice, &["owner"]).await;
+    // d carries no own policy: its walk reads the object and then the governing anchor.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/rdm/anc",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    assert_eq!(put_json_as(&st, "/v1/rdm/anc/d", &alice, br#"{"n":"1"}"#).await, StatusCode::CREATED);
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm:run",
+        "rdm:run",
+        &alice,
+        serde_json::json!({
+            "read": ["owner"],
+            "execute": ["readers:rdm/a", "readers:rdm/b", "readers:rdm/a", "readers:rdm/anc/d", "readers:rdm/b", "readers:rdm/anc/d"],
+            "write": ["owner"]
+        }),
+    )
+    .await;
+
+    for (who, tok, want) in [("bob (admitted by the last distinct entry)", &bob, StatusCode::OK), ("carol (denied)", &carol, StatusCode::FORBIDDEN)] {
+        let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm:run", tok)).await;
+        assert_eq!(s, want, "{who}");
+        for p in ["rdm/a", "rdm/b", "rdm/anc/d"] {
+            assert!(reads_of(&log, p) >= 1, "{who}: {p} was never read; the counter is not seeing the walk: {log:?}");
+            assert!(reads_of(&log, p) <= 1, "{who}: {p} walked {} times in one request: {log:?}", reads_of(&log, p));
+        }
+        assert_eq!(reads_of(&log, "rdm/anc"), 1, "{who}: the anchor is read once, by the single walk of rdm/anc/d: {log:?}");
+    }
+}
+
+/// A failing walk memoizes as deny: under a store that fails every readers path, one request
+/// writes at most one warn per distinct path (the warn is written exactly where the injected
+/// error is returned, so reads of a failing path count the warns) and is still refused.
+#[tokio::test]
+async fn issue_206_faulty_store_bounds_the_warns_and_still_denies() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let paths: Vec<String> = (0..10).map(|i| format!("rdm2/p{i}")).collect();
+    for (i, p) in paths.iter().enumerate() {
+        let read: &[&str] = if i == 9 { &["owner", "sub:bob"] } else { &["owner"] };
+        rd_put_object(&st, p, &alice, read).await;
+    }
+    let mut entries = Vec::new();
+    for _ in 0..3 {
+        entries.extend(paths.iter().map(|p| format!("readers:{p}")));
+    }
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm2:run",
+        "rdm2:run",
+        &alice,
+        serde_json::json!({"read": ["owner"], "execute": entries, "write": ["owner"]}),
+    )
+    .await;
+
+    assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "control: healthy, bob is admitted by p9");
+    for p in &paths {
+        fs.fail_get_attrs(p);
+    }
+    let injected0 = fs.injected();
+    let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm2:run", &bob)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a failing walk is a deny, never an allow");
+    assert!(fs.injected() > injected0, "no fault was injected: the readers reads do not reach the store at these paths");
+    for p in &paths {
+        assert!(reads_of(&log, p) <= 1, "{p}: {} failing walks (one warn each) in one request: {log:?}", reads_of(&log, p));
+    }
+
+    // The deny is not remembered past the request.
+    fs.heal();
+    assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "healed store admits bob on the next request");
+}
+
+/// The memo belongs to one request: each of several requests reads the store for itself, answers for its
+/// own caller, and sees a grant revoked since the last. Two principals inside one request are pinned by
+/// `request::tests::readers_memo_answers_each_principal_and_path_once_per_request`.
+#[tokio::test]
+async fn issue_206_the_memo_is_per_request() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdm3/ws", &alice, &["owner", "sub:bob"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm3:run",
+        "rdm3:run",
+        &alice,
+        serde_json::json!({"read": ["owner"], "execute": ["readers:rdm3/ws"], "write": ["owner"]}),
+    )
+    .await;
+
+    // bob, carol, bob: each request reads the store for itself and answers for its own caller.
+    for (who, tok, want) in [("bob", &bob, StatusCode::OK), ("carol", &carol, StatusCode::FORBIDDEN), ("bob again", &bob, StatusCode::OK)] {
+        let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm3:run", tok)).await;
+        assert_eq!(s, want, "{who}");
+        assert!(reads_of(&log, "rdm3/ws") >= 1, "{who}: answered without reading the store (a memo outlived its request): {log:?}");
+        assert!(reads_of(&log, "rdm3/ws") <= 1, "{who}: more than one walk in one request: {log:?}");
+    }
+
+    // A grant revoked between two requests applies to the very next one.
+    rd_put_object(&st, "rdm3/ws", &alice, &["owner"]).await;
+    let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm3:run", &bob)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "revoked grant, next request");
+    assert!(reads_of(&log, "rdm3/ws") >= 1, "re-walked: {log:?}");
 }

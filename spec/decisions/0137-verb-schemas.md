@@ -14,7 +14,7 @@ Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP 
 **Status.** Accepted 2026-11-02 (the maintainer approved the design the same day). Implemented on restactd#808. D8 was amended on 2026-11-10 by
 Chris Byrd for HTTP verbs (ADR-0161 Channel reach).
 
-**Origin.** Driven by restactd#808. The spec side is stackumi/restact#38. It closes the request-schema
+**Origin.** Driven by restactd#808. The spec side is restact/restact#38. It closes the request-schema
 half of #239. Deriving schemas from a TypeScript signature is #819, which fills the same two members
 later.
 
@@ -391,7 +391,7 @@ headers and a body, so its result is not the body alone.
 
 ## References
 
-- restactd#808, #239, #628, #819; stackumi/restact#38.
+- restactd#808, #239, #628, #819; restact/restact#38.
 - [ADR-0054](0054-discovery-advertised-openapi.md),
   [ADR-0055](0055-operator-supplied-openapi-base.md),
   [ADR-0060](0060-verb-redeploy-write-acl.md),

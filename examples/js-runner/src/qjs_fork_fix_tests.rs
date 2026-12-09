@@ -1,4 +1,4 @@
-//! Plain-script QuickJS defects fixed in TelegramMessenger/quickjs (stackumi/restactd#1880). Each case runs the
+//! Plain-script QuickJS defects fixed in TelegramMessenger/quickjs (restact/restactd#1880). Each case runs the
 //! fork's own regression test as a global script on the runner's engine, in a child process with core dumps off,
 //! so an engine crash is a named failure and not a dead harness. A case passes when the script finishes without
 //! a thrown assertion; the controls (still-valid shapes) pass on an unfixed engine too.
