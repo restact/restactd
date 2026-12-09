@@ -645,7 +645,7 @@ jobs:
 
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
   # Two gates: this fast static lint (frontmatter, path references, shellcheck,
-  # vendored-copy + sources.lock drift sentinels), and plugins-e2e, a lane C entry of the
+  # vendored-copy drift and the distilled-sources review gate), and plugins-e2e, a lane C entry of the
   # suites job (scripts/ci/lanes.txt) that drives the `restact` CLI and the remaining plugin
   # scripts (verify-discovery.sh, preflight, the installer's lock semantics and the MCP
   # bootstrap) against a locally built host — so a wire-surface change breaks CI before it
@@ -690,20 +690,16 @@ jobs:
       - name: plugins-lint
         run: make plugins-lint
       # A canonical doc behind a distilled cheat-sheet needs a sheet edit or a Plugins-Reviewed: trailer
-      # in the same range: a pull request's own commits, or a push's first-parent step (main takes PRs
-      # as merge commits, so that step is the whole PR; a direct push is checked against its parent).
+      # in the same range. The range comes from the checkout's own merge parents (ci-sources-range.sh),
+      # never from the event's base sha, which goes stale; it exits 2 when it cannot decide, and the
+      # gate never runs on a guessed range.
       - name: distilled-sources review gate
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          case "$EVENT_NAME" in
-            pull_request) range="$BASE_SHA...$HEAD_SHA" ;;
-            push) range="HEAD^1..HEAD" ;;
-            *) echo "::notice::no commit range for $EVENT_NAME; the distilled-sources gate runs on pull requests and pushes"; exit 0 ;;
-          esac
-          make plugins-sources-check RANGE="$range"
+          range="$(./plugins/tools/ci-sources-range.sh)"
+          make plugins-sources-check PLUGINS_RANGE="$range"
 
   postgres:
     name: postgres backend — active-active (ADR-0050)

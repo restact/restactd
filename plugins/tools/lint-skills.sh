@@ -12,8 +12,8 @@
 # under plugins/, plugin.json / marketplace.json parse and their versions agree, a
 # single canonical marketplace.json (the repo-root .claude-plugin/ one — a
 # second marketplace.json anywhere under plugins/ would shadow it), the
-# the distilled-sources review gate's fixture test (tools/test-check-sources-reviewed.sh), (if the
-# linter is installed) every plugins/**/*.sh passes shellcheck, and the mcp/restact-pins.env updater's
+# distilled-sources review gate's fixture tests (tools/test-check-sources-reviewed.sh and
+# tools/test-ci-sources-range.sh), (if shellcheck is installed) every plugins/**/*.sh passes shellcheck, and the mcp/restact-pins.env updater's
 # fixture test (tools/test-update-restact-pins.sh) and the MCP bootstrap's
 # decision-logic fixture test (tools/test-restact-bootstrap.sh) pass.
 set -uo pipefail
@@ -185,6 +185,7 @@ fi
 
 # --- the distilled-sources review gate (check-sources-reviewed.sh) -------------
 "$REPO_ROOT/plugins/tools/test-check-sources-reviewed.sh" || FAILURES=$((FAILURES + 1))
+"$REPO_ROOT/plugins/tools/test-ci-sources-range.sh" || FAILURES=$((FAILURES + 1))
 
 # --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
 "$REPO_ROOT/plugins/tools/test-restact-bootstrap.sh" || FAILURES=$((FAILURES + 1))

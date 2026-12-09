@@ -25,7 +25,9 @@ get it. A tool counts as present only when it is on `PATH`, because `make` runs 
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
 `eval "$(mise activate bash)"` to your shell rc (or put mise's shims directory on `PATH`) and open a new shell.
 The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
-script installs with `pip` when they are absent.
+script installs with `pip` when they are absent. `plugins-check` also compares your commits with
+`origin/main`, so a fresh clone or fork needs `git fetch origin main` first (it exits 2 without it, or
+takes `PLUGINS_RANGE=<revision range>`).
 
 ### Formatting
 

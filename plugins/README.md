@@ -230,8 +230,8 @@ against a locally built host (`make plugins-e2e`):
   branch's commits (since `origin/main` locally; the pull request's own commits or the pushed
   range in CI) change a listed doc, the gate fails unless the same commits edit one of its
   sheets or one commit message carries a `Plugins-Reviewed: <what you checked>` trailer.
-  Locally it needs `origin/main`; `make plugins-sources-check RANGE=<revision range>` checks any
-  range. Adding a canonical doc is an edit to the map.
+  Locally it needs `origin/main`; `make plugins-sources-check PLUGINS_RANGE=<revision range>` checks any
+  range. Adding a canonical doc is an edit to the map, and an edit to the map needs the trailer.
 - `make plugins-e2e` — boots a host (auth on, strict binding) and drives the
   client plugin's commands (`restact discover`, `restactd token mint`,
   `restact deploy`, `restact call`) through discover → verify → mint → deploy → invoke,

@@ -746,12 +746,12 @@ plugins-lint: ## Lint the agent skills (frontmatter/paths/budgets; needs python3
 	./plugins/tools/lint-skills.sh
 
 # A canonical doc behind a distilled cheat-sheet needs a sheet edit or a Plugins-Reviewed: trailer in the
-# same range. RANGE defaults to this branch's commits since origin/main; CI passes the PR or push range.
+# same range. PLUGINS_RANGE defaults to this branch's commits since origin/main; CI passes the PR or push range.
 .PHONY: plugins-sources-check
-plugins-sources-check: ## Fail when a mapped canonical doc changed in RANGE (default: since origin/main) with no sheet edit or Plugins-Reviewed: trailer
-	@if [ -n "$(RANGE)" ]; then ./plugins/tools/check-sources-reviewed.sh "$(RANGE)"; \
+plugins-sources-check: ## Fail when a mapped canonical doc changed in PLUGINS_RANGE (default: since origin/main) with no sheet edit or Plugins-Reviewed: trailer
+	@if [ -n "$(PLUGINS_RANGE)" ]; then ./plugins/tools/check-sources-reviewed.sh "$(PLUGINS_RANGE)"; \
 	else \
-	  base=$$(git merge-base origin/main HEAD 2>/dev/null) || { echo "ERROR: no origin/main to compare against (git fetch origin main), or pass RANGE=<revision range>"; exit 2; }; \
+	  base=$$(git merge-base origin/main HEAD 2>/dev/null) || { echo "ERROR: no origin/main to compare against (git fetch origin main), or pass PLUGINS_RANGE=<revision range>"; exit 2; }; \
 	  ./plugins/tools/check-sources-reviewed.sh "$$base..HEAD"; \
 	fi
 
