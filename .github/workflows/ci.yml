@@ -42,16 +42,18 @@
 #                              `restact mcp` bridge suites (only when `mcp` is true) and plugins-e2e, the `restact` CLI
 #                              and the remaining plugin scripts against a local host (only when `plugins_e2e` is true).
 #                              RESTACT_LANES (repo variable RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in
-#                              three concurrent lanes. suites-host saves the rust-cache entry both jobs share.
+#                              three concurrent lanes; the job and step timeouts follow it (serial 130/120 min, 3 lanes 75/65).
+#                              Each suites job restores and, on main, saves its own rust-cache entry.
 #   suites         arc-light   the required check ("spike-smoke + conformance (JS + Python required)"): a verdict over classify,
 #                              gate, suites-host and suites-lanes (scripts/ci/ci-result.sh on toJSON(needs)). It passes when classify
-#                              said `heavy` is false or every part succeeded, so a part skipped behind a red gate fails it.
+#                              said `heavy` is false or every part succeeded, so a part skipped behind a red gate fails it. It runs
+#                              `always()`, so a cancelled run fails it as well: GitHub treats a skipped required check as passing.
 #   postgres       arc-restact heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner    arc-restact heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
 #   otel           arc-restact heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
 # The heavy jobs start only when `gate` SUCCEEDED (a red or skipped gate starts nothing). The gate is a
-# few minutes against lint-test's twenty or more, and catches most clippy failures before ~70 minutes of heavy jobs
+# few minutes against lint-test's 13 to 31, and catches most clippy failures before the 36 to 54 minutes of heavy jobs
 # start; lint-test runs alongside it and nothing waits on lint-test.
 #
 # Runner routing (restact#470): ARC only while the repository is private; once it is public, or when the payload
@@ -576,7 +578,7 @@ jobs:
     runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # 26 min of tests on a warm cache plus the guest builds; the slowest hosted VM seen, cold, took 46 min.
+    # About 26 to 30 min of tests on a fast VM, 41 on the slowest hosted one, plus setup and the guest builds.
     timeout-minutes: 70
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
@@ -609,12 +611,13 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      # The one suites cache entry: only this job saves it, from main (see lint-test's rust-cache step). suites-lanes
-      # restores the same key. Extra workspaces: see lint-test's rust-cache step.
+      # Each suites job has its own entry (the two build different dependency sets: suites-lanes also builds the CLI and
+      # the conformance runner), saved from main only (see lint-test's rust-cache step). Each entry is about 1 GB, which
+      # keeps the repository inside the 10 GB cache cap. Extra workspaces: see lint-test's rust-cache step.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
-          shared-key: suites
+          shared-key: suites-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
@@ -688,8 +691,9 @@ jobs:
     runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # About 31 min of suites on a fast VM, 54 on the slowest hosted one, plus setup and the guest builds.
-    timeout-minutes: 75
+    # Three lanes take about 31 min on a fast VM and 43 on the slowest hosted one; one serial lane takes about 74 and
+    # 111. Both timeouts follow the lane count, and the step's stays shorter than the job's so the log upload runs.
+    timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 75 }}
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
@@ -721,12 +725,12 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      # Restores the entry suites-host saves (same shared key and workspaces); it never saves.
+      # Its own entry, saved from main only; see suites-host's rust-cache step.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
-          shared-key: suites
-          save-if: false
+          shared-key: suites-lanes
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
             examples/js-runner -> target
@@ -775,13 +779,13 @@ jobs:
         run: bash scripts/build-py-runner.sh
       # RESTACT_LANES=1 (the default) runs the suites serially in MANIFEST order (warmup, then lanes
       # A, B, C), streaming each suite's output live; 3 runs three concurrent lanes after a serial warm-up,
-      # logs replayed at the end (restact#872). The repository variable RESTACT_CI_LANES is the switch and
-      # the kill switch (docs/development.md, CI). The step has its own timeout, shorter than the job's,
+      # logs replayed at the end (restact#872). The repository variable RESTACT_CI_LANES is the switch
+      # (docs/development.md, CI); the job and step timeouts follow it. The step has its own timeout, shorter than the job's,
       # so the log upload below still runs; the logs (not the data dirs) are uploaded on a failure, a cancel
       # or that timeout. The mcp bridge suites are gated by classify's `mcp` and plugins-e2e by its
       # `plugins_e2e`; plugins-e2e uses the JS runner built above and the binaries the warmup builds.
       - name: black-box suites (scripts/ci/lanes.sh)
-        timeout-minutes: 65  # about 54 min on the slowest hosted VM, plus 20%
+        timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 120 || 65 }}
         env:
           RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
@@ -808,13 +812,14 @@ jobs:
         run: scripts/ci/cpu-probe.sh end
 
   # The required check. It reads classify and the parts of a heavy run and passes only when they all succeeded, or
-  # when classify said the run needs none of them. GitHub counts a skipped job as passing, so without this a part
-  # skipped behind a red gate would let the check through. It builds nothing, so it takes the light runner.
+  # when classify said the run needs none of them. GitHub counts a skipped job as passing, so a part skipped behind
+  # a red gate would let the check through, and so would this job if a cancelled run skipped it: hence `always()`,
+  # with the script failing a cancelled part. It builds nothing, so it takes the light runner.
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
     needs: [classify, gate, suites-host, suites-lanes]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     timeout-minutes: 5
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
