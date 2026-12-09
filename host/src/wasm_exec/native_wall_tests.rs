@@ -267,8 +267,8 @@ fn a_late_forged_quota_is_a_timeout() {
         ctl["code"] = json!("quota");
         let c = run(atomic, ctl);
         assert!(
-            !timed_out(&c.result) && c.result.is_err(),
-            "control (atomic={atomic}): an in-time forged quota is not a timeout, got {:?}",
+            matches!(&c.result, Err(InvokeError::Guest { code, message }) if code == "invalid-input" && message.contains("quota")),
+            "control (atomic={atomic}): an in-time forged quota is refused by the attested-code gate, got {:?}",
             c.result
         );
         let mut input = late("set");

@@ -228,7 +228,7 @@ A native verb's refusals are the host's word (ADR-0147), so a native that return
 
 ## Amendment (2026-12-09, restactd#1973): limits a native verb is exempt from, and a late native error
 
-Accepted by Christopher Byrd, 2026-12-09: the protocol text (restact/restact#280) and this alignment of the host to it.
+Accepted by Christopher Byrd, 2026-12-09: the protocol text (restact/restact#280), and on restactd#1973 the choice to align the host with its rule on late results rather than record the difference.
 
 Follows the "Server-provided verbs" paragraph of [Resource Limits](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md#resource-limits-limits) in the protocol draft (restact/restact#280) and the matching sentence on `defaultCapabilities` in its Discovery section.
 

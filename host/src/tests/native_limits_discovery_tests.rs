@@ -1,7 +1,7 @@
 //! A native verb's descriptor advertises the wall-clock limit and no memory or compute limit: the host does not
 //! enforce those two for a server-provided verb. An uploaded verb's descriptor and the document's
 //! `defaultCapabilities` keep all three. Checked on every surface that carries a descriptor: the discovery
-//! document, `:meta` and `/openapi.json`.
+//! document, `:verb/meta` and `/openapi.json`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
