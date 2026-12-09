@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+cat <<EOF >/dev/null
+wait
+EOF
+wait # OFFENSE

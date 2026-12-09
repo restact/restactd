@@ -84,20 +84,20 @@ CG="${CPU_PROBE_CGROUP:-/sys/fs/cgroup}"
 throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
   if [ -r "$CG/cpu.stat" ]; then awk '/^nr_throttled/{a=$2} /^throttled_usec/{b=$2} END{print a+0, b+0}' "$CG/cpu.stat"; else echo "0 0"; fi
 }
-# With no cgroup quota (a hosted VM) the per-suite CPU figure is steal time from /proc/stat instead.
-HAVE_CG=0; [ -r "$CG/cpu.stat" ] && HAVE_CG=1
 # shellcheck source=scripts/ci/memory-counters.sh
 . ./scripts/ci/memory-counters.sh
 # shellcheck source=scripts/ci/cpu-counters.sh
 . ./scripts/ci/cpu-counters.sh
-# The replay of one suite's log is cut to its first REPLAY_HEAD and last REPLAY_TAIL lines: a 164 MB log held a
-# runner for two hours after the suite had finished. The log file itself stays whole, and so does the artifact.
+# Without a cgroup CPU quota (a hosted VM) the per-suite CPU figure is steal time from /proc/stat instead.
+HAVE_CG=0; cg_has_quota "$CG" && HAVE_CG=1
+# The replay of a suite's log is cut to its first REPLAY_HEAD and last REPLAY_TAIL lines, so a runaway log cannot
+# hold a runner for hours after the suite's timeout. The file stays whole.
 REPLAY_HEAD=200; REPLAY_TAIL=2000
 replay_log() { # label file
   local n; n="$(awk 'END { print NR }' "$2" 2>/dev/null)"; n="${n:-0}"
   if [ "$n" -le $((REPLAY_HEAD + REPLAY_TAIL)) ]; then cat "$2" 2>/dev/null; return 0; fi
   head -n "$REPLAY_HEAD" "$2"
-  echo "lanes.sh: $((n - REPLAY_HEAD - REPLAY_TAIL)) lines elided from the replay of $1; the full log is in the suite-lanes artifact"
+  echo "lanes.sh: $((n - REPLAY_HEAD - REPLAY_TAIL)) line(s) elided from the replay of $1; the full log is in the lane directory, and in the suite-lanes artifact when the step fails"
   tail -n "$REPLAY_TAIL" "$2"
 }
 

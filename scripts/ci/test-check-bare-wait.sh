@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Self-test of scripts/ci/check-bare-wait.sh (restactd#2022). A bare `wait` joins every background job of the
-# shell, including a leaked one that holds a pipe or a port, so a script waits on the pids it started. `wait -n`
-# with no pid names no job either (it returns on whichever finishes first), so it is refused too; `wait -n "$a" "$b"` passes.
+# Self-test of scripts/ci/check-bare-wait.sh (restactd#2022); the rule and its limits are in that script's header.
 # Each testdata/bare-wait/*.fixture file marks its offending line with `# OFFENSE`; the lint is run on explicit
 # files (fixtures end in .fixture so the default scan of *.sh never sees them).
-# Heredoc bodies are not parsed: a script that writes shell text for a test builds it with printf, not a heredoc.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 lint=scripts/ci/check-bare-wait.sh
@@ -21,6 +18,8 @@ for f in "$fx"/*.fixture; do
     *)
       want="$(grep -n '# OFFENSE' "$f" | head -1 | cut -d: -f1)"
       [ -n "$want" ] || { echo "FAIL $b: fixture has no # OFFENSE marker"; fail=1; continue; }
+      # `# OFFENSE-N`: the command starts N lines above the marker (a comment cannot follow a backslash)
+      up="$(grep -o '# OFFENSE-[0-9]*' "$f" | head -1 | cut -d- -f2)"; want=$((want - ${up:-0}))
       out="$(bash "$lint" "$f" 2>&1)"; rc=$?
       if [ "$rc" -ne 1 ]; then echo "FAIL $b: want exit 1, got $rc"; fail=1
       elif ! grep -q "$f:$want:" <<<"$out"; then echo "FAIL $b: output does not name $f:$want:"; printf '%s\n' "$out"; fail=1

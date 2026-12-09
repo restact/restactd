@@ -31,3 +31,17 @@ x="$(
 )"
 y="$(cd /tmp && ls 2>&1 >/dev/null)"
 z="$(cmd &>/dev/null; cmd >&2; cmd 2>&1 || true)"
+cat <<EOF
+wait
+sleep 9 &
+EOF
+cat <<-'EOF'
+	wait
+	EOF
+cat <<"EOF" | cat
+wait
+EOF
+x=$(( 1 << n )); (( y = x << 2 )); echo "$(( x << 1 ))"
+wait -n -p id "$pid"
+command wait "$pid"
+command -v wait

@@ -3,6 +3,16 @@
 # A hosted VM has no cgroup cpu.stat, so steal (the hypervisor ran something else) and iowait are the evidence that
 # tells a slow VM from a real bug. CPU_PROBE_PROC points at another /proc (tests).
 
+# cg_has_quota DIR: true when DIR/cpu.max names a CPU limit. The cgroup v2 root has cpu.stat but no cpu.max, so a
+# hosted VM (steps run in the root) has no quota and a pod with `max` has none either.
+cg_has_quota() {
+  local first
+  [ -r "$1/cpu.max" ] || return 1
+  read -r first _ <"$1/cpu.max" 2>/dev/null || return 1
+  case "$first" in ''|max) return 1 ;; esac
+  return 0
+}
+
 # cpu_jiffies: "total steal iowait" from the first cpu line, or n/a. Total is user..steal: the guest columns are
 # already inside user and nice.
 cpu_jiffies() {

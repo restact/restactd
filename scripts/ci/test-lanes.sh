@@ -286,9 +286,14 @@ cap_ok=1
 for n in 1 200; do has_line "line-$n" || { echo "FAIL replay: line-$n (inside the first 200) is missing"; cap_ok=0; }; done
 for n in 201 5000 7990; do has_line "line-$n" && { echo "FAIL replay: line-$n (the elided middle) was printed"; cap_ok=0; }; done
 for n in 8500 10000; do has_line "line-$n" || { echo "FAIL replay: line-$n (inside the last 2000) is missing"; cap_ok=0; }; done
+# the tail starts exactly 2000 lines from the end of the log (its last line is the memory line, so line-N is log line N)
+first_tail=$((total - 1999))
+has_line "line-$first_tail" || { echo "FAIL replay: line-$first_tail (the first line of the tail) is missing"; cap_ok=0; }
+has_line "line-$((first_tail - 1))" && { echo "FAIL replay: line-$((first_tail - 1)) (one before the tail) was printed"; cap_ok=0; }
 [ "$cap_ok" = 1 ] && echo "ok   replay: first 200 and last 2000 lines, not the middle" || fail=1
-if grep -qxF "lanes.sh: $elided lines elided from the replay of bad; the full log is in the suite-lanes artifact" "$T/out.txt"; then echo "ok   replay: the marker names the elided count and the suite-lanes artifact"
-else echo "FAIL replay: no marker 'lanes.sh: $elided lines elided from the replay of bad; the full log is in the suite-lanes artifact'"; grep -n 'elided' "$T/out.txt" | head -3; fail=1; fi
+marker() { echo "lanes.sh: $1 line(s) elided from the replay of $2; the full log is in the lane directory, and in the suite-lanes artifact when the step fails"; }
+if grep -qxF "$(marker "$elided" bad)" "$T/out.txt"; then echo "ok   replay: the marker names the elided count, the lane directory and the suite-lanes artifact"
+else echo "FAIL replay: no marker '$(marker "$elided" bad)'"; grep -n 'elided' "$T/out.txt" | head -3; fail=1; fi
 if [ "$(grep -cx 'line-[0-9]*' "$T/rt/lanes/A/bad.log")" = 10000 ] && grep -qx 'line-5000' "$T/rt/lanes/A/bad.log"; then echo "ok   replay: the log on disk is complete"
 else echo "FAIL replay: the log on disk lost lines"; fail=1; fi
 runner "a failed suite under the cap replays whole" fail 'A|small|seq -f line-%g 1 150; exit 1' 'FAIL\(rc=1\)' RESTACT_LANES=3
@@ -296,17 +301,38 @@ cap_ok=1
 for n in 1 75 150; do has_line "line-$n" || { echo "FAIL small replay: line-$n is missing"; cap_ok=0; }; done
 grep -q 'lines elided' "$T/out.txt" && { echo "FAIL small replay: a marker on a log under the cap"; cap_ok=0; }
 [ "$cap_ok" = 1 ] && echo "ok   replay: a log under the cap has no marker" || fail=1
+# exactly head + tail lines (a green entry: no memory line) replays whole; one more line elides exactly one
+runner "a suite log of exactly 2200 lines replays whole" pass 'A|edge|seq -f line-%g 1 2200' 'edge PASS' RESTACT_LANES=3
+cap_ok=1
+[ "$(wc -l <"$T/rt/lanes/A/edge.log")" = 2200 ] || { echo "FAIL edge: the log is not 2200 lines"; cap_ok=0; }
+for n in 1 200 201 1100 2200; do has_line "line-$n" || { echo "FAIL edge: line-$n is missing from a log at the cap"; cap_ok=0; }; done
+grep -q 'elided' "$T/out.txt" && { echo "FAIL edge: a marker on a log of exactly 2200 lines"; cap_ok=0; }
+[ "$cap_ok" = 1 ] && echo "ok   replay: a log of exactly 2200 lines has no marker" || fail=1
+runner "a suite log of 2201 lines elides exactly one" pass 'A|over|seq -f line-%g 1 2201' 'over PASS' RESTACT_LANES=3
+cap_ok=1
+for n in 1 200 202 2201; do has_line "line-$n" || { echo "FAIL over: line-$n is missing"; cap_ok=0; }; done
+has_line "line-201" && { echo "FAIL over: line-201 (the elided line) was printed"; cap_ok=0; }
+grep -qxF "$(marker 1 over)" "$T/out.txt" || { echo "FAIL over: no marker '$(marker 1 over)'"; cap_ok=0; }
+[ "$cap_ok" = 1 ] && echo "ok   replay: one line over the cap elides exactly one" || fail=1
 
 # --- the summary shows steal where there is no cgroup quota (a hosted VM), the throttling where there is ---
 # The entry rewrites the fake counters, so the delta over its run is known: steal 100 of 1000 jiffies.
-mkdir -p "$T/vm/proc" "$T/vm/nocg"
+# A VM's cgroup root has cpu.stat (with zero throttling) and no cpu.max; a pod with no limit has cpu.max "max".
+mkdir -p "$T/vm/proc" "$T/vm/nocg" "$T/vm/unlimited"
+printf 'usage_usec 168246236482\nuser_usec 138661846486\nsystem_usec 29584389996\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n' | tee "$T/vm/nocg/cpu.stat" >"$T/vm/unlimited/cpu.stat"
+echo 'max 100000' >"$T/vm/unlimited/cpu.max"
 echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
 runner "no cgroup quota: the summary column shows steal" pass "A|vm|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"" 'vm PASS' \
   RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/nocg" GITHUB_STEP_SUMMARY="$T/vm/summary.md"
 if grep -qE '^\| lane \| suite \| result \| wall \| .*steal' "$T/vm/summary.md" && grep -qE '^\| A \| vm \| PASS \| [0-9.]+m \| .*steal 10\.0%' "$T/vm/summary.md"; then echo "ok   summary: steal column with the entry's delta"
 else echo "FAIL summary: no steal column or value (want 'steal 10.0%' in the vm row)"; cat "$T/vm/summary.md" 2>/dev/null | head -12; fail=1; fi
-if grep -qE 'throttled' "$T/vm/summary.md" && grep -qE '\| (0 periods|n/a)' "$T/vm/summary.md"; then echo "FAIL summary: a VM row reports cgroup throttling"; fail=1; else echo "ok   summary: no cgroup throttling claimed on a VM"; fi
-mkdir -p "$T/vm/cg"; printf 'nr_periods 10\nnr_throttled 0\nthrottled_usec 0\n' >"$T/vm/cg/cpu.stat"
+if grep -qiE 'throttl|periods' "$T/vm/summary.md" || grep -qE 'throttled' "$T/out.txt"; then echo "FAIL summary: a VM row reports cgroup throttling"; fail=1; else echo "ok   summary: no cgroup throttling claimed on a VM"; fi
+echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
+runner "a cgroup with cpu.max max has no quota: steal, not throttling" pass "A|unl|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"" 'unl PASS .*cpu steal 10\.0%' \
+  RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/unlimited" GITHUB_STEP_SUMMARY="$T/vm/summary3.md"
+grep -qE '^\| A \| unl \| PASS \| [0-9.]+m \| steal 10\.0%' "$T/vm/summary3.md" && ! grep -qi 'throttl' "$T/vm/summary3.md" && echo "ok   summary: an unlimited pod shows steal" || { echo "FAIL summary: an unlimited pod row"; cat "$T/vm/summary3.md" 2>/dev/null | head; fail=1; }
+echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
+mkdir -p "$T/vm/cg"; printf 'nr_periods 10\nnr_throttled 0\nthrottled_usec 0\n' >"$T/vm/cg/cpu.stat"; echo '50000 100000' >"$T/vm/cg/cpu.max"
 runner "a cgroup quota: the throttling delta is read from CPU_PROBE_CGROUP" pass "A|thr|printf 'nr_periods 20\\nnr_throttled 4\\nthrottled_usec 2000000\\n' >\"$T/vm/cg/cpu.stat\"" 'thr PASS .*cpu throttled: 4 periods / 2000 ms' \
   RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/cg" GITHUB_STEP_SUMMARY="$T/vm/summary2.md"
 grep -qE '^\| A \| thr \| PASS \| [0-9.]+m \| 4 periods / 2000 ms' "$T/vm/summary2.md" && echo "ok   summary: the cgroup column keeps its format" || { echo "FAIL summary: cgroup row lost its format"; cat "$T/vm/summary2.md" 2>/dev/null | head; fail=1; }
