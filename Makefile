@@ -756,8 +756,9 @@ plugins-sources-check: ## Fail when a mapped canonical doc changed in RANGE (def
 	fi
 
 .PHONY: plugins-sources-check-test
-plugins-sources-check-test: ## Test plugins/tools/check-sources-reviewed.sh (the distilled-sources review gate) against throwaway git repos
+plugins-sources-check-test: ## Test plugins/tools/check-sources-reviewed.sh and ci-sources-range.sh (the distilled-sources review gate) against throwaway git repos
 	./plugins/tools/test-check-sources-reviewed.sh
+	./plugins/tools/test-ci-sources-range.sh
 
 .PHONY: plugins-e2e
 plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end against a locally built host (needs the JS runner: make build-js-runner)
