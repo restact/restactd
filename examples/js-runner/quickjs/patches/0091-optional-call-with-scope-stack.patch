@@ -19,7 +19,7 @@ License: MIT
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index f13a5b4..aa97988 100644
+index e17dfb2..88288ad 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -29343,7 +29343,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)

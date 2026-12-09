@@ -32,7 +32,7 @@ License: MIT
  1 file changed, 26 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index d1ff1c1..387689a 100644
+index 0c84f0c..be62074 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -23406,8 +23406,10 @@ static int js_async_generator_completed_return(JSContext *ctx,

@@ -30,7 +30,7 @@ License: MIT
  1 file changed, 8 insertions(+), 11 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c3ef11e..9fef1d3 100644
+index 6136655..79616d3 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -23074,6 +23074,7 @@ typedef struct JSAsyncGeneratorRequest {

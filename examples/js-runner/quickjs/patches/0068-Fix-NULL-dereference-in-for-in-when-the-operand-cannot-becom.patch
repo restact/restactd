@@ -27,7 +27,7 @@ License: MIT
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 6d6e8a6..d5aed8b 100644
+index 951540b..46b7723 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -18091,6 +18091,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)

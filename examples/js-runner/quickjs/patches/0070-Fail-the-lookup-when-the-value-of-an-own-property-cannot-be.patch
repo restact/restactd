@@ -24,7 +24,7 @@ License: MIT
  1 file changed, 4 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 88fd3d4..a0d7440 100644
+index b1c82e6..980cbfc 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -10936,6 +10936,8 @@ retry:

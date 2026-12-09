@@ -43,7 +43,7 @@ License: MIT
  1 file changed, 265 insertions(+), 98 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 771fce9..f199439 100644
+index af2c9a5..0ee1860 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1526,6 +1526,8 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,

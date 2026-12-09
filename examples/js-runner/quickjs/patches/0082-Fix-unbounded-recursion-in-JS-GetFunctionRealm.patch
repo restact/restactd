@@ -16,7 +16,7 @@ License: MIT
  1 file changed, 5 insertions(+), 8 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 15c7b2a..decf627 100644
+index 0717a9b..aba6216 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -22509,6 +22509,7 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)

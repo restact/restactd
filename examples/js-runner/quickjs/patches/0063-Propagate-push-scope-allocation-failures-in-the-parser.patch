@@ -29,7 +29,7 @@ License: MIT
  1 file changed, 38 insertions(+), 15 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b9c936e..e8235a0 100644
+index ee29fd1..526fc96 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -26098,6 +26098,9 @@ static void pop_scope(JSParseState *s) {

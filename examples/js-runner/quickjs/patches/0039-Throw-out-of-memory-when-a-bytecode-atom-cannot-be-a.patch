@@ -24,7 +24,7 @@ License: MIT
  1 file changed, 5 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index d9a0d24..c4f4fde 100644
+index a1650bd..d5606a7 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -42405,6 +42405,11 @@ static int JS_ReadObjectAtoms(BCReaderState *s)

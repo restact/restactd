@@ -21,7 +21,7 @@ License: MIT
  1 file changed, 7 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index e8235a0..341efbf 100644
+index 526fc96..c51b905 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -28335,6 +28335,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,

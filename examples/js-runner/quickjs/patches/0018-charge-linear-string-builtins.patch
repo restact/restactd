@@ -45,7 +45,7 @@ License: MIT
  1 file changed, 313 insertions(+), 46 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index f199439..01ecea5 100644
+index 0ee1860..db08446 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1528,6 +1528,7 @@ static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ct

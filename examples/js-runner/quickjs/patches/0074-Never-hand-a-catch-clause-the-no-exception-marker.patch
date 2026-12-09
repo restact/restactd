@@ -51,7 +51,7 @@ License: MIT
  1 file changed, 68 insertions(+), 3 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 50923c6..744d729 100644
+index b04de68..d58ae95 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1165,6 +1165,7 @@ struct JSObject {

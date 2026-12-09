@@ -17,7 +17,7 @@ License: MIT
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 6550836..d1ff1c1 100644
+index 58f7174..0c84f0c 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -22346,6 +22346,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,

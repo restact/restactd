@@ -27,7 +27,7 @@ License: MIT
  1 file changed, 3 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index d7df102..3c04010 100644
+index be4b75b..233d868 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -18503,6 +18503,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)

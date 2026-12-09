@@ -30,7 +30,7 @@ License: MIT
  1 file changed, 12 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 1560735..e9ad9c6 100644
+index 88708ad..7cfb829 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -62223,7 +62223,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,

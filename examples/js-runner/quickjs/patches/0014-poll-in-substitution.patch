@@ -29,7 +29,7 @@ License: MIT
  1 file changed, 90 insertions(+), 4 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c70f8cf..56c4cb0 100644
+index 919deb9..2561ba9 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -9084,6 +9084,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)

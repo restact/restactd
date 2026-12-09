@@ -22,7 +22,7 @@ License: MIT
  1 file changed, 15 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c30cf5e..94705df 100644
+index 38b1d58..90480df 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -2660,9 +2660,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,

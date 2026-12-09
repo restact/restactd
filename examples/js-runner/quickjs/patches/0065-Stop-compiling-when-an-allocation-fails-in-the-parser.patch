@@ -104,7 +104,7 @@ index 658e43a..6479d6d 100644
          goto error;
      }
 diff --git a/quickjs.c b/quickjs.c
-index 341efbf..20f855d 100644
+index c51b905..014636a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8664,6 +8664,12 @@ bool JS_HasException(JSContext *ctx)

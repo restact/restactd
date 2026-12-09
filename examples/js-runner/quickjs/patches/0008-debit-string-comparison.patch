@@ -34,8 +34,8 @@ answered at once and charged nothing, however long: it does no work. A
 comparison of at most JS_POLL_CMP_FAST characters of one width (2.26 a
 character on 8 bits, 6.5 on 16: at most 208 fuel) is under JS_POLL_FUEL_MIN of
 work and is not charged, nor is one of up to JS_POLL_CMP_FAST_MIXED characters
-of mixed widths (23 at 19 are 437); startsWith and endsWith take that path for
-their one position, with string_common_len where upstream calls memcmp (21
+of mixed widths (22 at 19.6 are 431); startsWith and endsWith take that path
+for their one position, with string_common_len where upstream calls memcmp (21
 fuel a character, 670 for 32). A longer comparison is charged by count.
 
 Upstream: none yet
@@ -45,7 +45,7 @@ License: MIT
  1 file changed, 116 insertions(+), 55 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 423da1b..daacb89 100644
+index 423da1b..993b5cd 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1523,7 +1523,8 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
@@ -62,8 +62,8 @@ index 423da1b..daacb89 100644
  }
  /* A comparison of at most this many characters is not charged one by one: the position or call that asks pays for it. */
  #define JS_POLL_CMP_FAST 32
-+/* The same for a pair of mixed widths, which cost 19 fuel a character: 23 of them are under JS_POLL_FUEL_MIN. */
-+#define JS_POLL_CMP_FAST_MIXED 23
++/* The same for a pair of mixed widths, which cost 19.6 fuel a character: 22 of them (431) are under JS_POLL_FUEL_MIN. */
++#define JS_POLL_CMP_FAST_MIXED 22
  
  typedef struct JSClassShortDef {
      JSAtom class_name;

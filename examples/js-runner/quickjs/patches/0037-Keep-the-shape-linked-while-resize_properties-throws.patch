@@ -23,7 +23,7 @@ License: MIT
  1 file changed, 6 insertions(+), 3 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index ae119ea..a382aac 100644
+index d398c46..6e4a6f9 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -6516,11 +6516,14 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,

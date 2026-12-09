@@ -2450,6 +2450,8 @@ mod builtin_abort_tests {
     /// A dense array of 2**19 elements costs about 6 ticks to build (its list copy is charged), so the cells over one run
     /// under a cap a little above that, and their builtin must take the call past it.
     const DENSE_CAP: u32 = 8;
+    /// The cap of the 16-bit key cell: its setup is a join of 2 Mi characters, which a cap of 3 would not let finish.
+    const WIDE_KEY_CAP: u32 = 12;
     const WALL: Duration = Duration::from_secs(10);
 
     /// Child half: runs `ABORT_SCRIPT` and prints the outcome on a marked line. Returning from
@@ -2804,13 +2806,25 @@ mod builtin_abort_tests {
         // A rope hashed leaf by leaf, unflattened: 2**29 characters from 28 nodes.
         map_has_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Map().has(r)";
         set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
-        // A flat key of 4 Mi characters, hashed once for a Map, as a property name and as a Symbol.for registry key, and a
-        // BigInt key of 15,625 limbs (the size limit allows no more) looked up again and again, each lookup hashing every limb.
-        // The hash is charged in chunks, so a stop lands inside it.
+        // Flat 8-bit keys of 4 Mi characters, and a BigInt key of 15,625 limbs (the size limit) hashed 400 times.
         map_has_flat_key => concat!("new Map().has([", big!(22), "].join(''))");
         property_name_long_flat => concat!("var o = {}; o[[", big!(22), "].join('')] = 1");
         symbol_for_long_flat => concat!("Symbol.for([", big!(22), "].join(''))");
         map_has_bigint_key => "var m = new Map(), b = (1n << 1000000n) - 1n; for (var j = 0; j < 400; j++) m.has(b)";
+    }
+
+    // A 16-bit key of 2 Mi characters with its one wide character last: the pass that looks for it and the hash after it run
+    // in the loops of hash_string_poll that the 8-bit cells above do not reach. About 12 ticks, so the setup has its own cap.
+    #[test]
+    fn a_wide_key_is_cut_off_while_it_is_hashed() {
+        let build = concat!("var k = [", big!(21), ", '\\u0100'].join('');");
+        expect_ok_at("wide key setup", &format!("function invoke(i){{ {build} return 'done'; }}"), WIDE_KEY_CAP);
+        for (name, hash) in [("map", "new Map().has(k)"), ("property name", "var o = {}; o[k] = 1"), ("Symbol.for", "Symbol.for(k)")] {
+            let bare = format!("function invoke(i){{ {build} {hash}; return 'done'; }}");
+            expect_abort_at(&format!("wide key as {name} bare"), &bare, WIDE_KEY_CAP);
+            let caught = format!("function invoke(i){{ {build} try {{ {hash}; }} catch (e) {{ return 'caught'; }} return 'done'; }}");
+            expect_abort_at(&format!("wide key as {name} caught"), &caught, WIDE_KEY_CAP);
+        }
     }
 
     // The long fast arrays: the builder is charged, so these run under `DENSE_CAP` and their builtin takes the call past it.

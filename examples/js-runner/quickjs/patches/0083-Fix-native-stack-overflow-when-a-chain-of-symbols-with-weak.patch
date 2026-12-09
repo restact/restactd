@@ -17,7 +17,7 @@ License: MIT
  1 file changed, 18 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index decf627..6550836 100644
+index aba6216..58f7174 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -389,6 +389,8 @@ struct JSRuntime {

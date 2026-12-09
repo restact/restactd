@@ -66,7 +66,7 @@ License: MIT
  1 file changed, 438 insertions(+), 22 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 74db1ef..1560735 100644
+index 01db81a..88708ad 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1529,6 +1529,21 @@ static inline void js_interrupt_debit(JSContext *ctx, int64_t units);

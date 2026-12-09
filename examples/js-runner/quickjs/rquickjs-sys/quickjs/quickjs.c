@@ -2337,8 +2337,8 @@ static inline int string_compare_units(JSString *p1, JSString *p2, int c)
 }
 /* A comparison of at most this many characters is not charged one by one: the position or call that asks pays for it. */
 #define JS_POLL_CMP_FAST 32
-/* The same for a pair of mixed widths, which cost 19 fuel a character: 23 of them are under JS_POLL_FUEL_MIN. */
-#define JS_POLL_CMP_FAST_MIXED 23
+/* The same for a pair of mixed widths, which cost 19.6 fuel a character: 22 of them (431) are under JS_POLL_FUEL_MIN. */
+#define JS_POLL_CMP_FAST_MIXED 22
 
 typedef struct JSClassShortDef {
     JSAtom class_name;

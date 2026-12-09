@@ -296,7 +296,7 @@ index 66c0b38..9e14bfe 100644
  /* Unicode character range functions */
  
 diff --git a/quickjs.c b/quickjs.c
-index fd70110..79d3d46 100644
+index 391ce4b..dfd8dfd 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -9071,6 +9071,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)

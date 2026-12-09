@@ -32,7 +32,7 @@ License: MIT
  1 file changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 9deb7d6..9f3fb1c 100644
+index 740138b..2e37383 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -10015,10 +10015,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,

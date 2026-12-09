@@ -23,7 +23,7 @@ License: MIT
  1 file changed, 53 insertions(+), 10 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c4f4fde..c3ef11e 100644
+index d5606a7..6136655 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -38502,6 +38502,9 @@ typedef struct StackSizeState {
