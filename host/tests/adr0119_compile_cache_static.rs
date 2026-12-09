@@ -469,7 +469,7 @@ struct Exempt {
 const LOCK_EXEMPT: &[Exempt] = &[
     Exempt {
         file: "adr0119_compile_cache_boot.rs",
-        reason: "every spawn sets a private RESTACT_COMPILE_CACHE_DIR or clears HOME and XDG_CACHE_HOME, and it measures a cold compile a shared lock would hide",
+        reason: "its runner-booting spawns name a private RESTACT_COMPILE_CACHE_DIR, and it measures a cold compile a shared lock would hide",
         proof: ".env_remove(\"XDG_CACHE_HOME\")",
     },
     Exempt {
@@ -482,8 +482,9 @@ const LOCK_EXEMPT: &[Exempt] = &[
 /// What the guard reads from one test source: its code (comments blanked, literals kept) and the counts it compares.
 struct Facts {
     code: String,
-    /// Lines that start the restactd binary or the test binary as an embedding host. A `compile_child_exe(` line only
-    /// names the binary for the host's compile child, and a line marked `OPT_OUT` is not counted.
+    /// Lines that name the restactd binary or the test binary as an embedding host (an approximation of spawns: a
+    /// second spawn of one named path, or a lock call inside a string literal, is not told apart). A
+    /// `compile_child_exe(` line only names the binary for the compile child, and an `OPT_OUT` line is not counted.
     sites: usize,
     locks: usize,
     warmed: usize,
