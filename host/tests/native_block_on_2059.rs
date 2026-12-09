@@ -2,8 +2,9 @@
 //! under process isolation (ADR-0052; restactd#2059): a plain value and a timer, over HTTP on a real host.
 //!
 //! A native verb needs an embedder `HostBuilder`, and an isolation worker is a re-exec of the same binary, so
-//! this target has its own `main` (`harness = false`): run as the host when `NATIVE_BLOCK_ON_CHILD` or
-//! `RESTACT_WORKER` is set, otherwise as the driver that spawns itself once per backend. The driver speaks
+//! this target has its own `main` (`harness = false`): run as the host under any host re-exec marker
+//! (`HOST_MARKERS`), as the driver that spawns itself once per backend only when cargo or nextest started it,
+//! and otherwise refuse. The driver speaks
 //! enough of libtest's command line for nextest: `--list` names the cells, `<name> --exact` runs one.
 //!
 //! Run with `cargo test -p restactd --test native_block_on_2059`.
@@ -46,20 +47,17 @@ fn builder() -> HostBuilder {
 }
 
 /// The markers under which this binary is a re-exec of a host: the driver's own child, and every child a host
-/// starts from `current_exe()` (isolation worker, confinement boot probe, compile child). `restactd::run`
-/// dispatches each of them.
+/// starts from `current_exe()` (isolation worker, confinement boot probe, compile child). It must cover every
+/// marker `restactd::run` dispatches.
 const HOST_MARKERS: [&str; 4] = [CHILD, "RESTACT_WORKER", "RESTACT_CONFINE_PROBE_CHILD", "RESTACT_COMPILE_CHILD"];
 
-/// Whether the parent process runs this same executable. The driver is started by cargo or nextest, never by
-/// itself, so a re-exec this file does not know about can never become a second driver and spawn more hosts.
-fn parent_is_self() -> bool {
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return false };
-    let Some(ppid) = status.lines().find_map(|l| l.strip_prefix("PPid:")).map(str::trim) else { return false };
-    match (std::fs::read_link(format!("/proc/{ppid}/exe")), std::env::current_exe()) {
-        (Ok(parent), Ok(me)) => parent == me,
-        _ => false,
-    }
-}
+/// Cargo and nextest set this for the test binary they run. Every host this file starts, and every child a host
+/// starts, gets a cleared environment without it, so a re-exec missing from `HOST_MARKERS` cannot become a second
+/// driver and spawn more hosts.
+const DRIVER_ENV: &str = "CARGO_MANIFEST_DIR";
+
+/// Flags of libtest's command line that take a value in the next argument, so that value is not a cell filter.
+const VALUE_FLAGS: [&str; 6] = ["--test-threads", "--format", "--skip", "--color", "--logfile", "-Z"];
 
 fn main() -> std::process::ExitCode {
     if HOST_MARKERS.iter().any(|m| std::env::var_os(m).is_some()) {
@@ -68,8 +66,8 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
-    if parent_is_self() {
-        eprintln!("native_block_on_2059: started by itself with no host marker; refusing to drive");
+    if std::env::var_os(DRIVER_ENV).is_none() {
+        eprintln!("native_block_on_2059: no host marker and not started by cargo or nextest; refusing to drive");
         return std::process::ExitCode::from(3);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -84,7 +82,12 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     // A cell name is a filter; with `--exact` it must match whole. Other flags are ignored.
-    let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let filters: Vec<&String> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| !a.starts_with('-') && !(*i > 0 && VALUE_FLAGS.contains(&args[i - 1].as_str())))
+        .map(|(_, a)| a)
+        .collect();
     let selected = |name: &str| filters.is_empty() || filters.iter().any(|f| if flag("--exact") { f.as_str() == name } else { name.contains(f.as_str()) });
     let mut failed = 0;
     for (name, isolated) in CELLS.iter().filter(|(n, _)| selected(n)) {
