@@ -62,8 +62,8 @@ listen_notif_count() {
 
 # drain [secs] -> read whatever else arrives into NOTIFS for a short window (to prove an ABSENCE).
 drain() {
-  local deadline=$((SECONDS + ${1:-2})) line
-  while [ "$SECONDS" -lt "$deadline" ]; do
+  local deadline=$(( $(mono_now) + ${1:-2})) line
+  while [ "$(mono_now)" -lt "$deadline" ]; do
     if read -r -t 1 -u "${MCP[0]}" line; then NOTIFS+=("$line"); fi
   done
 }
@@ -71,8 +71,8 @@ drain() {
 # wait_ack <subscription-id> [secs] -> read into NOTIFS until the acknowledgement tagged with that
 # subscription id has arrived (an earlier stream's acknowledgement does not count).
 wait_ack() {
-  local deadline=$((SECONDS + ${2:-5})) line
-  while [ "$SECONDS" -lt "$deadline" ]; do
+  local deadline=$(( $(mono_now) + ${2:-5})) line
+  while [ "$(mono_now)" -lt "$deadline" ]; do
     if printf '%s\n' "${NOTIFS[@]-}" | jq -e --argjson id "$1" 'select(.method=="notifications/subscriptions/acknowledged")
         | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == $id)' >/dev/null 2>&1; then
       return 0
@@ -328,8 +328,8 @@ run_capacity_round() {
   mcp26_start RESTACT_MCP_HOST_URL="$BASE"
   local n id
   for n in $(seq 1 256); do mcp26_listen '{"toolsListChanged":true}'; done
-  local first_id=1 granted=0 line deadline=$((SECONDS + 60))
-  while [ "$granted" -lt 256 ] && [ "$SECONDS" -lt "$deadline" ]; do
+  local first_id=1 granted=0 line deadline=$(( $(mono_now) + 60))
+  while [ "$granted" -lt 256 ] && [ "$(mono_now)" -lt "$deadline" ]; do
     if read -r -t 2 -u "${MCP[0]}" line; then
       case "$line" in *'"toolsListChanged":true'*) granted=$((granted + 1));; esac
     fi

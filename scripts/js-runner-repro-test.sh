@@ -9,6 +9,7 @@ unset CARGO_TARGET_DIR
 # Host CFLAGS must never reach the runner's C compile; clang rejects -march for wasm32, so a leak fails the build.
 export CFLAGS="-DRESTACT_REPRO_HOST_FLAG -march=native"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/monotonic.sh"
 mkdir -p "$ROOT/target"
 WORK="$(mktemp -d "$ROOT/target/js-runner-repro.XXXXXX")"
 cleanup() { [ "${KEEP:-0}" = 1 ] && echo "kept: $WORK" || rm -rf "$WORK"; }
@@ -25,11 +26,11 @@ mkcopy() { # name
 }
 build() { # name [run-dir] -> prints sum; run-dir defaults to the copy, a symlink to it exercises the physical-root mapping
   local d="$WORK/$1" t0 t1
-  t0=$(date +%s)
+  t0=$(mono_now)
   if ! (cd "${2:-$d}" && bash scripts/build-js-runner.sh >"$WORK/$1.log" 2>&1); then
     echo "FAIL: build in $1 failed:" >&2; tail -20 "$WORK/$1.log" >&2; return 1
   fi
-  t1=$(date +%s)
+  t1=$(mono_now)
   echo "build $1: $((t1 - t0))s, target $(du -sh "$d/examples/js-runner/target" | cut -f1)" >&2
   { sha256sum "$d/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm" 2>/dev/null \
     || shasum -a 256 "$d/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"; } | cut -d' ' -f1

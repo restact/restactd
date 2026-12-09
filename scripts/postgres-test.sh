@@ -47,35 +47,35 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 # seconds pass, so a slow runner costs time and not a false FAIL, and a fast one costs nothing.
 # Waits that ARE the measurement (a quiet window proving nothing else fires, a schedule counted
 # over a fixed interval, a restart-replay drain) stay plain sleeps.
-POLL_CAP=15   # seconds; a wall-clock deadline ($SECONDS): a poll is bounded at POLL_CAP plus one attempt
+POLL_CAP=15   # seconds; a monotonic deadline (mono_now): a poll is bounded at POLL_CAP plus one attempt
 # poll_eq WANT CMD [ARGS...]: run CMD until its stdout equals WANT; POLL_GOT holds the last value.
 poll_eq() {
-  local want="$1" end=$((SECONDS + POLL_CAP)); shift
+  local want="$1" end=$(( $(mono_now) + POLL_CAP )); shift
   POLL_GOT=""
   while :; do
     POLL_GOT=$("$@" 2>/dev/null)
     [ "$POLL_GOT" = "$want" ] && return 0
-    [ "$SECONDS" -ge "$end" ] && return 1
+    [ "$(mono_now)" -ge "$end" ] && return 1
     sleep 0.2
   done
 }
 # poll_ge MIN CMD [ARGS...]: run CMD until its stdout is an integer >= MIN.
 poll_ge() {
-  local min="$1" end=$((SECONDS + POLL_CAP)); shift
+  local min="$1" end=$(( $(mono_now) + POLL_CAP )); shift
   POLL_GOT=""
   while :; do
     POLL_GOT=$("$@" 2>/dev/null)
     case "$POLL_GOT" in ''|*[!0-9]*) ;; *) [ "$POLL_GOT" -ge "$min" ] && return 0;; esac
-    [ "$SECONDS" -ge "$end" ] && return 1
+    [ "$(mono_now)" -ge "$end" ] && return 1
     sleep 0.2
   done
 }
 # poll_file_has FILE PATTERN: wait until a capture file contains PATTERN (grep -a).
 poll_file_has() {
-  local end=$((SECONDS + POLL_CAP))
+  local end=$(( $(mono_now) + POLL_CAP ))
   while :; do
     grep -aq "$2" "$1" 2>/dev/null && return 0
-    [ "$SECONDS" -ge "$end" ] && return 1
+    [ "$(mono_now)" -ge "$end" ] && return 1
     sleep 0.2
   done
 }
@@ -743,12 +743,12 @@ for i in $(seq 1 5); do
   # Each node's registry converges on the committed record through the LISTEN loop, so poll (up to
   # POLL_CAP) until the code is v2 and the policy is public before judging a lost write.
   for node in "$A" "$B"; do
-    end=$((SECONDS + POLL_CAP))
+    end=$(( $(mono_now) + POLL_CAP ))
     while :; do
       code=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/v1/polrace$i:go/code")
       pol=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/v1/polrace$i:go/policy")
       case "$code" in *v2*) case "$pol" in *public*) break;; esac;; esac
-      [ "$SECONDS" -ge "$end" ] && break
+      [ "$(mono_now)" -ge "$end" ] && break
       sleep 0.2
     done
     case "$code" in *v2*) ;; *) pol_bad=$((pol_bad+1)); echo "    polrace$i on $node: re-upload lost (code='$code')";; esac
@@ -1085,8 +1085,8 @@ setup_ok "H3 setup: bell/5 PUT"
 h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob5:bump","topic":"bell/5","event":"onChange"}' "$A/v1/subscriptions")
 [ "$h3" = "201" ] && ok "H3: bob registers on bell/5 (201)" || bad "H3 registration: $h3 (want 201)"
-ready=""; dl=$((SECONDS + POLL_CAP))
-while [ "$SECONDS" -lt "$dl" ]; do
+ready=""; dl=$(( $(mono_now) + POLL_CAP ))
+while [ "$(mono_now)" -lt "$dl" ]; do
   sc=$(curl -sf -m 10 -H "$BH" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob5:bump'))" 2>/dev/null || echo 0)
   vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$BH" "$B/v1/subbob5:bump/code")
   { [ "$sc" -ge 1 ] && [ "$vc" = "200" ]; } && { ready=1; break; }; sleep 0.2
@@ -2157,7 +2157,7 @@ truncate_all
 TOP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 [ -f "$TOP" ] || TOP=
 VTAG="t$$x$(date +%s)"
-V_START=$(date +%s)
+V_START=$(date +%s)   # wallclock-ok: compared with blob_pins.pinned_at, a database wall-clock timestamp
 t_sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 t_count() { pg_sql "SELECT count(*) FROM blobs WHERE sha256='$1'"; }
 t_blob() { # <desc> <present|absent> <sha>
