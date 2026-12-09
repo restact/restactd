@@ -235,18 +235,24 @@ fn a_swallowed_refusal_still_ends_as_a_timeout() {
     }
 }
 
-/// 8: a late handler error with no refusal keeps its own code (the verdict only rewrites a success or a refusal).
+/// 8: a handler that returns an error past its wall, with no refusal, is a timeout and its buffered write is dropped:
+/// a late result is discarded whatever it is.
 #[test]
-fn a_late_handler_error_with_no_refusal_keeps_its_code() {
+fn a_late_handler_error_is_a_timeout() {
     for atomic in LEVELS {
-        let mut input = late("none");
+        let mut ctl = in_time("set");
+        ctl["err"] = json!(true);
+        let c = run(atomic, ctl);
+        assert!(
+            matches!(&c.result, Err(InvokeError::Guest { code, .. }) if code == "invalid-input"),
+            "control (atomic={atomic}): an in-time error keeps its code, got {:?}",
+            c.result
+        );
+        let mut input = late("set");
         input["err"] = json!(true);
         let l = run(atomic, input);
-        assert!(
-            matches!(&l.result, Err(InvokeError::Guest { code, .. }) if code == "invalid-input"),
-            "atomic={atomic}: a late error must keep its code, got {:?}",
-            l.result
-        );
+        assert!(timed_out(&l.result), "atomic={atomic}: a late error must be a timeout, got {:?}", l.result);
+        assert_eq!(l.title.as_deref(), Some("old"), "atomic={atomic}: a late error committed its buffered write");
     }
 }
 

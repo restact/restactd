@@ -241,16 +241,19 @@ fn swallowed_refusal(isolation: bool, atomic: bool) {
 }
 matrix!(swallowed_refusal_is_still_504, swallowed_refusal);
 
-fn late_error_keeps_code(isolation: bool, atomic: bool) {
+fn late_error_is_a_timeout(isolation: bool, atomic: bool) {
     let t = tag(isolation, atomic);
     let h = start(isolation, atomic);
+    // The same error inside the wall keeps its code, so the late cell cannot pass on a handler that always fails.
+    let mut ctl = in_time("none");
+    ctl["err"] = json!(true);
+    let (s, code) = act(&h, ctl);
+    assert_eq!(code, "invalid-input", "{t}: control: an in-time error keeps its code (HTTP {s})");
     let mut input = late("none");
     input["err"] = json!(true);
-    let (s, code) = act(&h, input);
-    assert_eq!(code, "invalid-input", "{t}: a late error with no refusal keeps its code (HTTP {s})");
-    assert_ne!(s, 504, "{t}");
+    assert_timeout(act(&h, input), &t);
 }
-matrix!(late_error_without_refusal_keeps_its_code, late_error_keeps_code);
+matrix!(late_error_without_refusal_is_504, late_error_is_a_timeout);
 
 fn in_time_foreign_write_then_late_return(isolation: bool, atomic: bool) {
     let t = tag(isolation, atomic);
