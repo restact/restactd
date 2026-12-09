@@ -19,7 +19,7 @@
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,7 +49,11 @@ fn cache_cfg(root: &Path) -> CompileCacheConfig {
     CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| r.clone())).expect("not fatal").expect("a fresh root enables the cache")
 }
 
-/// The stub compile child. Its spawn number is claimed with `mkdir`, so concurrent spawns never share one.
+/// A create's exit status is not a lock with every coreutils (a uutils mkdir can exit 0 when it loses the race); the
+/// noclobber create is O_EXCL in every POSIX shell, and the subshell keeps a failed redirect on ':' from exiting the stub.
+const CLAIM: &str = r#"while ! (set -C; : > "$d/n.$n") 2>/dev/null; do n=$((n+1)); done"#;
+
+/// The stub compile child. Its spawn number is claimed with `CLAIM`, so concurrent spawns never share one.
 fn stub_exe(dir: &Path, real: &Path) -> PathBuf {
     stub_exe_feeding(dir, real, "")
 }
@@ -65,7 +69,7 @@ fn stub_exe_feeding(dir: &Path, real: &Path, feed: &str) -> PathBuf {
 ulimit -c 0
 d={d}
 n=1
-while ! mkdir "$d/n.$n" 2>/dev/null; do n=$((n+1)); done
+{CLAIM}
 echo s >> "$d/COUNT"
 cat > "$d/in.$n"
 ls -l /proc/$$/fd > "$d/fds.$n" 2>&1
@@ -224,6 +228,13 @@ fn request_report(dir: &Path, expected: &[String]) -> String {
         })
         .collect();
     reads.sort();
+    let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
+    for (n, _) in &reads {
+        *seen.entry(*n).or_default() += 1;
+    }
+    for (n, k) in seen.iter().filter(|(_, k)| **k > 1) {
+        lines.push(format!("spawn number {n} was claimed by {k} children"));
+    }
     lines.extend(reads.iter().map(|(n, src)| format!("child {n} read {src}")));
     lines.push(format!("the parent expected module sha256 {expected:?}"));
     lines.join("\n")
@@ -629,6 +640,66 @@ fn a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys() {
     // The stub's own log, not the recorded requests, says the second child read the first one's request.
     assert!(report.contains("child 1 read in.1") && report.contains("child 2 read in.1"), "the report says what each child read: {report}");
     assert!(report.contains(&format!("the parent expected module sha256 {expected:?}")), "{report}");
+}
+
+/// Two spawns, one after the other, under a `mkdir` that answers success on a lost race, must still get 1 then 2.
+#[test]
+fn the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost_race() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shim = tmp.path().join("shim");
+    std::fs::create_dir(&shim).unwrap();
+    let real = ["/usr/bin/mkdir", "/bin/mkdir"].into_iter().find(|p| Path::new(p).exists()).expect("a real mkdir");
+    script(&shim.join("mkdir"), &format!("#!/bin/sh\n{real} \"$@\" 2>/dev/null || [ -d \"$1\" ]\n"));
+    let d = tmp.path().join("claims");
+    std::fs::create_dir(&d).unwrap();
+    let run = || {
+        let out = std::process::Command::new("env")
+            .args(["-i".to_string(), format!("PATH={}:/usr/bin:/bin", shim.display()), format!("d={}", d.display())])
+            .args(["/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!((run(), run()), ("1".to_string(), "2".to_string()), "a second claim must not reuse the first's number");
+}
+
+/// 64 shells claiming at once in one directory must each get a distinct number, 1 through 64.
+#[test]
+fn sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("claims");
+    std::fs::create_dir(&d).unwrap();
+    // `timeout` bounds each claim, so a child left behind by a panic, or a claim spinning on a vanished directory, ends.
+    let children: Vec<_> = (0..64)
+        .map(|_| {
+            std::process::Command::new("env")
+                .args(["-i".to_string(), format!("d={}", d.display()), "PATH=/usr/bin:/bin".to_string()])
+                .args(["timeout", "60", "/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut got: Vec<usize> = children
+        .into_iter()
+        .map(|c| {
+            let out = c.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, (1..=64).collect::<Vec<usize>>(), "every claim gets its own number");
+}
+
+#[test]
+fn the_report_names_a_spawn_number_that_more_than_one_child_claimed() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("READS"), "1 /x/in.1\n1 /x/in.1\n2 /x/in.2\n").unwrap();
+    let report = request_report(tmp.path(), &[]);
+    assert!(report.contains("spawn number 1 was claimed by 2 children"), "{report}");
+    assert!(!report.contains("spawn number 2 was claimed"), "{report}");
 }
 
 #[test]

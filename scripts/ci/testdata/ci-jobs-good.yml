@@ -18,7 +18,9 @@ jobs:
       plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
     steps:
       - id: c
-        run: echo heavy=true >> "$GITHUB_OUTPUT"
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
   static:
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}

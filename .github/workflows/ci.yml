@@ -13,10 +13,12 @@
 #                              (docs/<subdir>/**, docs/*.md, docs-site/**, spec/decisions/ files no
 #                              test reads, .claude/**, top-level *.md and LICENSE*; ADR-0100 stays
 #                              heavy because a test reads it). A
-#                              classify failure runs everything heavy. Docs-only PRs skip the heavy jobs.
+#                              classify failure runs everything heavy. A ready PR whose base is not `main` is heavy with every
+#                              gate on (retargeting starts no new run, so a skip would follow it to main; restactd#2045).
+#                              Docs-only PRs into main skip the heavy jobs.
 #                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
 #                              `otel`, `postgres`, `plugins_e2e`, `mcp`, `wasm_runner` and `quickjs_asan` (`plugins_e2e` and `mcp` gate suite entries, `quickjs_asan` a
-#                              step of lint-test, not jobs). On a ready PR each runs only when the change touches its trigger paths (the evidence is
+#                              step of lint-test, not jobs). On a ready PR into `main` each runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
 #                              use of shared_state); a heavy push, manual runs and any classify failure run all
@@ -165,11 +167,12 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_AFTER: ${{ github.sha }}
           REF: ${{ github.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        # The decision (manual / other-ref push / no usable last-green base / failed diff => heavy; docs-only push to
-        # main or draft PR => nothing heavy) lives in the
+        # The decision (manual / other-ref push / no usable last-green base / failed diff / ready PR whose base is not
+        # main => heavy; docs-only push to main or draft PR => nothing heavy) lives in the
         # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
         # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
         # The draft flag is the PR's LIVE state (pr-draft.sh), never the payload's: a stale synchronize
@@ -180,7 +183,7 @@ jobs:
           # A push diffs the last SUCCESSFUL main run's head..HEAD, never `before` (restact#675): a docs-only
           # merge replacing a queued code merge must not hide that code from every heavy run. No base => heavy.
           if [ "$EVENT" = push ]; then BASE_SHA="$(scripts/ci/last-green-main.sh)"; HEAD_SHA="$PUSH_AFTER"; fi
-          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" | tee -a "$GITHUB_OUTPUT"
+          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
