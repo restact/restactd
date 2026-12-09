@@ -194,10 +194,19 @@ cells() {
 # The repository's own bundles: every record and docs object compared with its manifest entry and file.
 CHECK="$RUN_DIR/check-bundles.py"
 cat >"$CHECK" <<'PY'
-import json, os, sys, urllib.request, urllib.error
+import json, os, re, shutil, subprocess, sys, urllib.request, urllib.error
 
 base, root, dirs = sys.argv[1], sys.argv[2], sys.argv[3:]
 bad = []
+
+def component_imports(path):
+    tool = os.environ.get("WASM_TOOLS") or shutil.which("wasm-tools")
+    if not tool:
+        return None
+    r = subprocess.run([tool, "component", "wit", path], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    return {"plugin/" + m for m in re.findall(r"import rest-act:plugin/(compose|object|event)@", r.stdout)}
 
 def get(path):
     try:
@@ -222,14 +231,17 @@ for d in dirs:
                 continue
             v = meta["verb"]
             caps = json.dumps(v["capabilities"])
+            imports = component_imports(os.path.join(d, e["module"])) if e["module"].endswith(".wasm") else None
+            if e["module"].endswith(".wasm") and imports is None:
+                bad.append("%s: cannot read the component's imports (wasm-tools missing?)" % route)
+                imports = set()
             if v["kind"] != e.get("kind", "action"):
                 bad.append("%s: kind %s" % (route, v["kind"]))
             for opt, iface in (("compose", "plugin/compose"), ("object", "plugin/object"), ("event", "plugin/event")):
-                # A grant only withholds: a component receives an interface it imports, so an allow on a .wasm
-                # entry is unobservable when the component never imports it; a deny must never appear.
-                wasm = e["module"].endswith(".wasm")
+                # An allow on a component shows only when it imports the interface, so the expectation is read from the
+                # component's own imports.
                 if e.get(opt) == "allow":
-                    mismatch = (iface not in caps) and not wasm
+                    mismatch = (iface not in caps) if imports is None else (iface in imports and iface not in caps)
                 else:
                     mismatch = iface in caps
                 if mismatch:
