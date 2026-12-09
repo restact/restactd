@@ -700,6 +700,8 @@ mod tests {
         assert!(attached("text/html,image/svg+xml,"));
         assert!(attached("svg"));
         assert!(attached("image/svg+xml;x=\u{e9}"));
+        // Inline as a type, so only the rule for a value HeaderValue refuses makes this an attachment.
+        assert!(attached("text/html;x=\u{e9}"));
         assert!(attached("application/xml"));
         assert!(!attached("text/html"));
         assert!(!attached("TEXT/HTML; charset=utf-8"));
