@@ -28,7 +28,7 @@ Run the **smallest tier that covers the change** while iterating, then the tiers
 PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs (`classify`,
 `static`, `plugins-static`, `supply-chain`), so the local tiers carry the iteration. The heavy jobs
 (`lint-test`, `suites`, `postgres`, `otel`, `wasm-runner`) start at `gh pr ready` unless every
-changed path is on `classify-changes.sh`'s docs skip-list; on a ready PR `otel`, `postgres`, `wasm-runner`,
+changed path is on `classify-changes.sh`'s docs skip-list; a ready PR whose base is not `main` (a stacked PR) runs everything; on a ready PR into `main`, `otel`, `postgres`, `wasm-runner`,
 and the suites job's `plugins-e2e` and `mcp` entries run only when the changed paths need them
 (`scripts/ci/classify-jobs.sh`), and manual runs run everything. A push to main runs everything unless every path changed since the last successful main run is on the docs skip-list (a docs-only push is light; no successful run to diff against means heavy). A host change
 that alters observable behaviour needs its black-box suite on **both backends** (the suites run

@@ -102,7 +102,7 @@ ev() { local want="$1"; shift; local got; got="$(cd "$T" && "$here/classify-even
   if [ "$got" = "heavy=$want" ]; then echo "ok   event heavy=$want <- $*"; else echo "FAIL event want $want got '$got' <- $*"; fail=1; fi; }
 ev true  push "$base" "$docs"
 ev true  workflow_dispatch "" ""
-ev true  pull_request "" ""
+ev true  pull_request "" "" "" "" main
 ev false pull_request "$base" "$docs" "" "" main
 ev true  pull_request "$base" "$code" "" "" main
 ev true  pull_request deadbeefdeadbeef "$docs" "" "" main

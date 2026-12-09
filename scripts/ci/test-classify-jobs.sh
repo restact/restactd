@@ -212,19 +212,19 @@ wev true push "$base" "$code"; wev true workflow_dispatch "" ""; wev false pull_
 wev false pull_request "$base" "$lock"; wev false pull_request "$base" "$code"; wev false push "$base" "$docs" "" "$M"
 # A PR whose base is not exactly `main` keeps no skipped required job once retargeted to main, so it fails closed
 # (heavy, every gate true); a draft stays light because ready_for_review starts a fresh run. Push ignores BASE_REF.
-ev "$HF" pull_request "$base" "$docs" false "" main        # (a) docs-only into main: unchanged
-ev "$HT" pull_request "$base" "$docs" false "" feature/x   # (b) the same diff into another base
-ev "$HT" pull_request "$base" "$code" false "" feature/x   # (c) lib.rs alone would gate otel/postgres/mcp off
-ev "$HT" pull_request "$lock" "$pg" false "" feature/x     # (c) pg-only path would gate otel/plugins/mcp off
+ev "$HF" pull_request "$base" "$docs" false "" main        # docs-only into main: unchanged
+ev "$HT" pull_request "$base" "$docs" false "" feature/x   # the same diff into another base
+ev "$HT" pull_request "$base" "$code" false "" feature/x   # lib.rs alone would gate every job off
+ev "$HT" pull_request "$lock" "$pg" false "" feature/x     # pg-only path would gate otel/plugins/mcp off
 ev "$HT" pull_request "$base" "$docs" "" "" feature/x
-ev "$HT" pull_request "$base" "$docs" false "" ""          # (d) empty BASE_REF fails closed
+ev "$HT" pull_request "$base" "$docs" false "" ""          # empty BASE_REF fails closed
 ev "$HT" pull_request "$base" "$docs" false "" mainline    # exactly main, not a prefix
 ev "$HT" pull_request "$base" "$docs" false "" Main
 ev "$HT" pull_request "$base" "$docs" false "" refs/heads/main
-ev "$HF" pull_request "$base" "$docs" true "" feature/x    # (e) draft into another base stays light
+ev "$HF" pull_request "$base" "$docs" true "" feature/x    # draft into another base stays light
 ev "$HF" pull_request "$base" "$code" true "" feature/x
 ev "$HF" pull_request "$base" "$docs" true "" ""           # draft with no base ref stays light
-ev "$HF" push "$base" "$docs" "" "$M" feature/x         # (f) push ignores BASE_REF
+ev "$HF" push "$base" "$docs" "" "$M" feature/x         # push ignores BASE_REF
 ev "$HT" push "$base" "$code" "" "$M" feature/x
 ev "$HT" workflow_dispatch "$base" "$docs" "" "$M" main
 qev true pull_request "$base" "$docs" false "" feature/x
