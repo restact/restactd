@@ -32,9 +32,10 @@ cargo run -p restactd
 
 **2. Durable + authenticated** (still localhost) — survives restart; auth on.
 ```sh
-RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes cargo run -p restactd
+SECRET=$(openssl rand -base64 48)   # keep it: restactd token mint needs the same value
+RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET="$SECRET" cargo run -p restactd
 ```
-The secret must be at least 32 bytes (`openssl rand -base64 32`); shorter is refused at boot.
+The secret must be at least 32 bytes (`openssl rand -base64 48`); shorter is refused at boot, and so is the well-known example value `replace-with-at-least-32-random-bytes`.
 
 **3. Hardened, exposed** — bind public, isolate per request, cap denial-of-wallet.
 ```sh

@@ -1294,6 +1294,318 @@ fn webhook_checks_send_runs_as_owner_when_advertised() {
     webhook_deploys_runs_as(true);
 }
 
+// ---- webhook receivers: random key, narrow grants, teardown --------------------
+
+/// Every request the webhook stub saw, in order: method, target, body.
+type WhLog = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum WhMode {
+    /// A receiver that refuses every POST as unsigned, so each scheme check fails.
+    Refuse,
+    /// A GitHub-scheme receiver that verifies the signature with the stored secret's text, so that check passes.
+    Verify,
+    /// The deploy is refused after the secret was written.
+    DeployRefused,
+    /// The verb's DELETE answers 500; everything else works.
+    VerbDeleteFails,
+}
+
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn b64_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for ch in s.trim_end_matches('=').bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => continue,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+/// The key bytes a stored secret value encodes: a hex or base64 text, or `whsec_` plus base64.
+fn secret_key_bytes(value: &str) -> Vec<u8> {
+    let v = value.strip_prefix("whsec_").unwrap_or(value);
+    if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        (0..32).map(|i| u8::from_str_radix(&v[2 * i..2 * i + 2], 16).unwrap()).collect()
+    } else {
+        b64_decode(v)
+    }
+}
+
+fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
+    use hmac::{Hmac, KeyInit, Mac};
+    let log: WhLog = Arc::default();
+    let log2 = log.clone();
+    let secrets: Mutex<std::collections::HashMap<String, String>> = Mutex::default();
+    let delivered: Mutex<Vec<String>> = Mutex::default();
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(["verb-http-handler", "webhook-verification", "runs-as-owner"]);
+    let refuse = |why: &str| {
+        Reply::json(403, json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": format!("this route accepts only signed deliveries: {why}")}))
+    };
+    let srv = serve(move |req: &Req| {
+        log2.lock().unwrap().push((req.method.clone(), req.target.clone(), req.body.clone()));
+        if let Some(id) = req.header("webhook-id").filter(|i| !i.is_empty()) {
+            log2.lock().unwrap().push(("HDR".into(), "webhook-id".into(), id.as_bytes().to_vec()));
+        }
+        let deleted = req.method == "DELETE";
+        match (req.method.as_str(), req.path()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/v1/modules") if mode == WhMode::DeployRefused => {
+                Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input", "detail": "refused"}))
+            }
+            ("POST", "/v1/modules") => Reply::json(201, json!({})),
+            ("PUT", p) if p.starts_with("/v1/confsecrets/") => {
+                let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                secrets.lock().unwrap().insert(p.to_string(), v["value"].as_str().unwrap_or("").to_string());
+                Reply::json(201, json!({}))
+            }
+            (_, p) if deleted && p.ends_with("/code") && mode == WhMode::VerbDeleteFails => Reply::json(500, json!({"title": "boom"})),
+            (_, p) if deleted && (p.ends_with("/code") || p.starts_with("/v1/confsecrets/")) => Reply::empty(204),
+            ("POST", p) if p.ends_with(":recv") && mode == WhMode::Verify && p.contains("confwh-github") => {
+                let Some(sig) = req.header("x-hub-signature-256") else { return refuse("missing-header") };
+                let secret_path = format!("/v1/confsecrets/{}", p.trim_start_matches("/v1/").trim_end_matches(":recv"));
+                let key = secrets.lock().unwrap().get(&secret_path).cloned().unwrap_or_default();
+                let mut m = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key.as_bytes()).unwrap();
+                m.update(&req.body);
+                if sig != format!("sha256={}", hex_of(&m.finalize().into_bytes())) {
+                    return refuse("signature does not match");
+                }
+                let mut seen = delivered.lock().unwrap();
+                if seen.contains(&sig.to_string()) {
+                    return Reply::empty(200).with_header("restact-webhook-replay", "1");
+                }
+                seen.push(sig.to_string());
+                let ops: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                Reply { content_type: "text/plain", body: ops[0]["value"].as_str().unwrap_or("").to_string(), ..Reply::empty(200) }
+            }
+            ("POST", p) if p.ends_with(":recv") => refuse("missing-header"),
+            (_, p) if p.ends_with(":recv") => Reply::json(405, json!({"title": "method not allowed"})).with_header("allow", "POST"),
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    });
+    (srv, log)
+}
+
+fn wh_entries(log: &WhLog) -> Vec<(String, String, Vec<u8>)> {
+    log.lock().unwrap().clone()
+}
+
+fn wh_pos(log: &[(String, String, Vec<u8>)], method: &str, path_has: &str) -> Option<usize> {
+    log.iter().position(|(m, t, _)| m == method && t.split('?').next().unwrap_or("").contains(path_has))
+}
+
+const WH_CHECKS: [(&str, &str); 5] = [
+    ("OPT/WEBHOOK-GITHUB", "confwh-github"),
+    ("OPT/WEBHOOK-STRIPE", "confwh-stripe"),
+    ("OPT/WEBHOOK-SLACK", "confwh-slack"),
+    ("OPT/WEBHOOK-STANDARD", "confwh-standardwebhooks"),
+    ("OPT/WEBHOOK-METHOD", "confwhmethod"),
+];
+
+/// The value written to each secret in a run, by secret name.
+fn wh_keys(log: &[(String, String, Vec<u8>)]) -> Vec<(String, String)> {
+    log.iter()
+        .filter(|(m, t, _)| m == "PUT" && t.starts_with("/v1/confsecrets/"))
+        .map(|(_, t, b)| {
+            let v: Value = serde_json::from_slice(b).unwrap();
+            (t.trim_start_matches("/v1/confsecrets/").to_string(), v["value"].as_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn webhook_keys_are_32_random_bytes_and_not_derivable_from_the_deliveries() {
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let (srv, log) = webhook_stub(WhMode::Refuse);
+        let r = webhook_run(&srv, "OPT/WEBHOOK-");
+        assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "PASS", "{}", r.dump());
+        runs.push(wh_entries(&log));
+    }
+    let (a, b) = (wh_keys(&runs[0]), wh_keys(&runs[1]));
+    assert_eq!(a.len(), 5, "one key per check: {a:?}");
+    assert_eq!(b.len(), 5, "one key per check in the second run: {b:?}");
+    for ((name, va), (_, vb)) in a.iter().zip(&b) {
+        assert_eq!(secret_key_bytes(va).len(), 32, "{name}: not 32 bytes of key: {va}");
+        assert_ne!(va, vb, "{name}: the same key in two runs");
+        for v in [va, vb] {
+            for leak in ["conformance", "padding", "webhook-key", "httpv"] {
+                assert!(!v.contains(leak), "{name}: key text is a non-random key ({leak}): {v}");
+            }
+        }
+    }
+    // The markers and ids a delivery carries stay unique per run and say nothing of the key.
+    let mut markers = Vec::new();
+    for log in &runs {
+        let keys = wh_keys(log);
+        let mut seen = 0;
+        for (m, t, body) in log {
+            if m != "POST" || !t.split('?').next().unwrap_or("").ends_with(":recv") || body.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(body).into_owned();
+            let name = t.trim_start_matches("/v1/").split(':').next().unwrap().to_string();
+            let key = &keys.iter().find(|(n, _)| *n == name).unwrap().1;
+            let raw = secret_key_bytes(key);
+            for needle in [key.clone(), key.trim_start_matches("whsec_").to_string(), hex_of(&raw), hex_of(&raw[..8]), hex_of(&raw[..4])] {
+                if !needle.is_empty() {
+                    assert!(!text.contains(&needle), "{name}: a delivery body carries key material: {text}");
+                }
+            }
+            if let Some(i) = text.find("ran:") {
+                let marker = text[i..].split('"').next().unwrap().to_string();
+                // ran:httpv-<scheme>-<pid>-<nanos>: neither number may show in the stored key. A needle shorter than
+                // seven characters is skipped, since a random 64-character key could hold it by chance.
+                let mut parts = marker.rsplitn(3, '-');
+                let (nanos, pid) = (parts.next().unwrap(), parts.next().unwrap());
+                for num in [nanos.parse::<u128>().unwrap(), pid.parse::<u128>().unwrap()] {
+                    for needle in [num.to_string(), format!("{num:x}")].into_iter().filter(|n| n.len() >= 7) {
+                        for hay in [key.as_str(), hex_of(&raw).as_str()] {
+                            assert!(!hay.contains(&needle), "{name}: the key carries the marker's pid or timestamp {needle}: {hay}");
+                        }
+                    }
+                }
+                markers.push(marker);
+                seen += 1;
+            }
+        }
+        assert!(seen > 0, "no delivery carried a ran: marker: the checks never reached a delivery");
+    }
+    let (m0, m1) = (&markers[..markers.len() / 2], &markers[markers.len() / 2..]);
+    assert!(m0.iter().all(|m| !m1.contains(m)), "a ran: marker repeated across runs: {markers:?}");
+}
+
+#[test]
+fn webhook_standard_message_id_is_unique_per_run_and_says_nothing_of_the_key() {
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (srv, log) = webhook_stub(WhMode::Refuse);
+        let r = webhook_run(&srv, "OPT/WEBHOOK-STANDARD");
+        assert_eq!(r.tag("OPT/WEBHOOK-STANDARD"), "FAIL", "{}", r.dump());
+        let entries = wh_entries(&log);
+        let keys = wh_keys(&entries);
+        let raw = secret_key_bytes(&keys[0].1);
+        assert_eq!(raw.len(), 32, "the standard-webhooks key is not 32 bytes: {}", keys[0].1);
+        let run_ids: Vec<String> = entries.iter().filter(|(m, ..)| m == "HDR").map(|(_, _, b)| String::from_utf8_lossy(b).into_owned()).collect();
+        assert!(!run_ids.is_empty(), "no delivery carried a webhook-id");
+        for id in &run_ids {
+            for needle in [hex_of(&raw), hex_of(&raw[..8]), keys[0].1.trim_start_matches("whsec_").to_string()] {
+                assert!(!id.contains(&needle), "the webhook-id carries key material: {id}");
+            }
+        }
+        ids.push(run_ids[0].clone());
+    }
+    assert_ne!(ids[0], ids[1], "the webhook-id repeated across runs");
+}
+
+#[test]
+fn webhook_receivers_deploy_with_object_and_compose_denied() {
+    let (srv, log) = webhook_stub(WhMode::Refuse);
+    let r = webhook_run(&srv, "OPT/WEBHOOK-");
+    assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "PASS", "{}", r.dump());
+    let deploys: Vec<String> = wh_entries(&log).into_iter().filter(|(m, t, _)| m == "POST" && t.starts_with("/v1/modules")).map(|(_, t, _)| t).collect();
+    assert_eq!(deploys.len(), 5, "{deploys:?}");
+    for t in &deploys {
+        assert!(t.contains("object=deny"), "a receiver deployed with the default object grant: {t}");
+        assert!(t.contains("compose=deny"), "a receiver deployed with the default compose grant: {t}");
+        assert!(t.contains("http=true") && t.contains("verify="), "the deploy lost its webhook parameters: {t}");
+    }
+}
+
+/// Asserts the verb and the secret were deleted after the check's last request to its receiver route, and
+/// returns the positions of the verb delete and the secret delete.
+fn assert_torn_down(log: &[(String, String, Vec<u8>)], route_name: &str, ctx: &str) -> (usize, usize) {
+    let recv = format!("/v1/{route_name}:recv");
+    let last_delivery = log
+        .iter()
+        .rposition(|(_, t, _)| t.split('?').next() == Some(recv.as_str()))
+        .unwrap_or_else(|| panic!("{ctx}: the check never sent a request to {recv}"));
+    let del_secret = wh_pos(log, "DELETE", &format!("/v1/confsecrets/{route_name}"));
+    let del_verb = wh_pos(log, "DELETE", &format!("{recv}/code"));
+    let (Some(secret), Some(verb)) = (del_secret, del_verb) else {
+        panic!("{ctx}: teardown incomplete for {route_name}: verb delete {del_verb:?}, secret delete {del_secret:?}")
+    };
+    assert!(secret > last_delivery, "{ctx}: the secret {route_name} was deleted before the check finished");
+    assert!(verb > last_delivery, "{ctx}: the verb {route_name}:recv was deleted before the check finished");
+    (verb, secret)
+}
+
+#[test]
+fn webhook_checks_delete_the_verb_and_the_secret_after_a_failing_check() {
+    let (srv, log) = webhook_stub(WhMode::Refuse);
+    let r = webhook_run(&srv, "OPT/WEBHOOK-");
+    for (id, name) in WH_CHECKS {
+        if id != "OPT/WEBHOOK-METHOD" {
+            assert_eq!(r.tag(id), "FAIL", "{id} should fail against a receiver that refuses every delivery: {}", r.dump());
+        }
+        let entries = wh_entries(&log);
+        assert_torn_down(&entries, name, id);
+    }
+}
+
+#[test]
+fn webhook_checks_delete_the_verb_and_the_secret_after_a_passing_check() {
+    let (srv, log) = webhook_stub(WhMode::Verify);
+    let r = webhook_run(&srv, "OPT/WEBHOOK-");
+    assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "PASS", "{}", r.dump());
+    assert_eq!(r.tag("OPT/WEBHOOK-GITHUB"), "PASS", "the verifying receiver should pass the github check: {}", r.dump());
+    let entries = wh_entries(&log);
+    assert_torn_down(&entries, "confwhmethod", "OPT/WEBHOOK-METHOD");
+    assert_torn_down(&entries, "confwh-github", "OPT/WEBHOOK-GITHUB");
+}
+
+#[test]
+fn webhook_checks_delete_the_secret_when_the_deploy_is_refused() {
+    let (srv, log) = webhook_stub(WhMode::DeployRefused);
+    let r = webhook_run(&srv, "OPT/WEBHOOK-");
+    for (id, name) in WH_CHECKS {
+        assert_ne!(r.tag(id), "PASS", "{id}: {}", r.dump());
+        let entries = wh_entries(&log);
+        let put = wh_pos(&entries, "PUT", &format!("/v1/confsecrets/{name}")).unwrap_or_else(|| panic!("{id}: no secret write"));
+        assert!(
+            wh_pos(&entries, "DELETE", &format!("/v1/confsecrets/{name}")).is_some_and(|i| i > put),
+            "{id}: the secret {name} written before the refused deploy was left in the mount"
+        );
+    }
+}
+
+#[test]
+fn webhook_check_that_passed_fails_when_its_teardown_fails_and_names_the_teardown() {
+    let (srv, log) = webhook_stub(WhMode::VerbDeleteFails);
+    let r = webhook_run(&srv, "OPT/WEBHOOK-METHOD");
+    let (verb, secret) = assert_torn_down(&wh_entries(&log), "confwhmethod", "OPT/WEBHOOK-METHOD");
+    assert!(secret > verb, "the secret delete must follow the failed verb delete");
+    assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "FAIL", "a leftover public receiver must not pass: {}", r.dump());
+    let d = r.detail("OPT/WEBHOOK-METHOD").to_ascii_lowercase();
+    assert!(d.contains("teardown") || d.contains("delet") || d.contains("clean"), "the failure does not name the teardown: {d}");
+}
+
+#[test]
+fn webhook_teardown_failure_does_not_mask_the_checks_own_failure() {
+    let (srv, log) = webhook_stub(WhMode::VerbDeleteFails);
+    let r = webhook_run(&srv, "OPT/WEBHOOK-GITHUB");
+    let (verb, secret) = assert_torn_down(&wh_entries(&log), "confwh-github", "OPT/WEBHOOK-GITHUB");
+    assert!(secret > verb, "the secret delete must follow the failed verb delete");
+    assert_eq!(r.tag("OPT/WEBHOOK-GITHUB"), "FAIL", "{}", r.dump());
+    assert!(r.detail("OPT/WEBHOOK-GITHUB").contains("a signature made with another key"), "the check's own verdict was masked: {}", r.dump());
+}
+
 // ---- OPT/WSCOPE-PATCH accessor deploy ------------------------------------------------------------
 
 /// What the stub saw of the PATCH cell: the paths PATCHed, the verbs deployed, and the stored objects.
