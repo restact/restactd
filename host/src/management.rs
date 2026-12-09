@@ -1547,7 +1547,7 @@ async fn upload_module_inner(
         })
     })
     .await
-    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
+    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string()))));
     match result {
         Ok((info, advisory, extras)) => {
             // A source-language verb shares the runner, whose imports are the world

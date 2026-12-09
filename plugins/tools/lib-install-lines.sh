@@ -11,8 +11,8 @@ _install_scan() {
     BEGIN {
       key = "(" hex40() "|head)"
       root = "\"[$][{]XDG_CACHE_HOME:-[$]HOME/[.]cache[}]\"/restact/restact/cargo-install/" key
-      CANON = "^cargo install --locked( --rev " hex40() ")? --git https://github[.]com/stackumi/restactd( --root " root ")? (restact|restactd)$"
-      HINT = "an install command sits alone on one line: a fenced line, or one inline span; write it as cargo install --locked [--rev <commit>] --git https://github.com/stackumi/restactd [--root \"${XDG_CACHE_HOME:-$HOME/.cache}\"/restact/restact/cargo-install/<commit>] restact"
+      CANON = "^cargo install --locked( --rev " hex40() ")? --git https://github[.]com/restact/restactd( --root " root ")? (restact|restactd)$"
+      HINT = "an install command sits alone on one line: a fenced line, or one inline span; write it as cargo install --locked [--rev <commit>] --git https://github.com/restact/restactd [--root \"${XDG_CACHE_HOME:-$HOME/.cache}\"/restact/restact/cargo-install/<commit>] restact"
       split("$ { } ; | & \\ -- stackumi <code <pre", FORBID, " ")
     }
     # The line as the checker reads it: no CR, indentation, `>` markers or one list marker.
@@ -24,7 +24,7 @@ _install_scan() {
     }
     function trig(low) {
       if (index(low, "--git")) return 1
-      if (index(low, "stackumi/restactd") && (index(low, "cargo") || index(low, "install"))) return 1
+      if (index(low, "restact/restactd") && (index(low, "cargo") || index(low, "install"))) return 1
       return index(low, "cargo") && index(low, "install") && low ~ /(^|[^a-z0-9_])restactd?([^a-z0-9_]|$)/
     }
     # Named entities dropped; &#NN; and &#xNN; of any length as the character they spell

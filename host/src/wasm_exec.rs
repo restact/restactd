@@ -1507,7 +1507,7 @@ pub(crate) fn fire_hook(
     // registrant, so the frame's own run time leaves it out.
     let (result, consumed) = {
         let _other = OtherTree::enter();
-        run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None)
+        run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None, false)
     };
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
@@ -5833,8 +5833,8 @@ fn invoke_core_resolved(
 
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
-    let readers_resolver: &dyn crate::policy::ReadersResolver = ctx;
-    if !dv.policy.allows(Action::Execute, principal, readers_resolver) {
+    let readers_resolver = crate::request::RequestScopedReaders(ctx);
+    if !dv.policy.allows(Action::Execute, principal, &readers_resolver) {
         return Err(if principal.is_anonymous() {
             InvokeError::Unauthorized
         } else {
@@ -6102,19 +6102,12 @@ fn invoke_core_resolved(
             let (r, store, trap_ran) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
-                let tree_at = tree_deadline.get();
-                if worker_deadline_passed() || tree_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                let Some(deadline) = frame_deadline_ticks(ctx, tree_deadline, frame_ticks) else {
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store, None);
-                }
-                // No frame runs past the root's wall (fuel is one pool for the tree, wall is one deadline).
-                let tree_ticks = tree_at.map_or(u64::MAX, |at| {
-                    let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
-                    left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
-                });
-                let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
+                };
                 let (mut r, mut store, trap_ran) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
                 if r.is_ok() {
@@ -6178,8 +6171,7 @@ fn invoke_core_resolved(
 }
 
 /// One wall-clock deadline for a composition tree: the root's wall, counted from when the root
-/// frame is armed (so a wasm root's compile and snapshot load don't spend it; a native root starts
-/// it at entry) and shared by every frame. A tree started inside another (a lifecycle hook fired by
+/// frame is armed (so a wasm root's compile and snapshot load don't spend it) and shared by every frame. A tree started inside another (a lifecycle hook fired by
 /// a write inside it) also ends by that tree's deadline, so a hook cannot outrun the request's wall.
 struct TreeDeadline {
     wall: std::time::Duration,
@@ -6260,6 +6252,22 @@ fn deadline_passed(at: Option<std::time::Instant>, now: std::time::Instant) -> b
 /// lifecycle hook) may start then, so the worker returns its response before the parent's kill.
 fn worker_deadline_passed() -> bool {
     deadline_passed(WORKER_DEADLINE.get().copied(), std::time::Instant::now())
+}
+
+/// A frame's wall in ticks, taken right before it is armed: its own limit, cut down to what the call tree has
+/// left (no frame runs past the root's wall; fuel is one pool for the tree, wall is one deadline) and to the
+/// worker's overall deadline. `None` when the worker or the tree is already past its deadline, so the frame
+/// never starts. Guest and native frames both arm from this, so the two cannot drift.
+fn frame_deadline_ticks(ctx: &ExecCtx, tree_deadline: &TreeDeadline, frame_ticks: u64) -> Option<u64> {
+    let tree_at = tree_deadline.get();
+    if worker_deadline_passed() || tree_at.is_some_and(|at| std::time::Instant::now() >= at) {
+        return None;
+    }
+    let tree_ticks = tree_at.map_or(u64::MAX, |at| {
+        let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+        left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
+    });
+    Some(clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms))
 }
 
 /// A frame's epoch deadline in ticks, cut down to the worker's overall deadline when there is one.
@@ -6460,7 +6468,8 @@ fn invoke_native(
             )));
         }
     }
-    if tree_deadline.get().is_some_and(|at| std::time::Instant::now() >= at) {
+    // A worker past its wasm deadline, or a tree past its own, starts no further frame, native or not.
+    if worker_deadline_passed() || tree_deadline.passed() {
         return Err(InvokeError::Timeout);
     }
     // A drained shared pool means an ancestor wasm frame already spent the request's
@@ -6479,6 +6488,13 @@ fn invoke_native(
         }
     } else {
         None
+    };
+    // A native frame is bounded by the same wall as a guest's, computed the same way; nothing has run yet, so a
+    // tree that ran out while the snapshot loaded ends it here.
+    let frame_ticks = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
+    let Some(deadline) = frame_deadline_ticks(ctx, tree_deadline, frame_ticks) else {
+        call_stack.lock_safe().pop();
+        return Err(InvokeError::Timeout);
     };
     let state = HostState {
         wall: WallGuard::default(),
@@ -6516,6 +6532,8 @@ fn invoke_native(
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
         http: None,
     };
+    let mut state = state;
+    state.wall.arm(deadline, ctx.tick_ms);
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code.
@@ -6527,6 +6545,13 @@ fn invoke_native(
         if nctx.keyless_fault() {
             store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
+        }
+        // A success returned past the wall, or a return after a call was refused (for starting past the wall, or
+        // by a timed-out ancestor probe), is a timeout and commits nothing, as for a guest frame. The answer goes
+        // out when the handler returns: native code cannot be stopped.
+        if nctx.wall().refused() || (nctx.wall().expired() && result.is_ok()) {
+            store_fault = Some(InvokeError::Timeout);
+            return Err(ie("timeout", "wall-clock deadline exceeded".into()));
         }
         // A native verb is host code: what it refuses with is the host's word.
         if let Err(g) = &result {
@@ -7118,11 +7143,12 @@ impl WasmtimeExecutor {
         // `restact.invoke` below. This is an OBSERVABILITY pre-check: the
         // real enforcement still runs inside `invoke_core`/`run_tree` at
         // EVERY hop (composed sub-invocations included), so this duplicates
-        // that one check ONLY at the root — a pure, side-effect-free
-        // re-evaluation of the same `dv`/`principal`, never a second source
-        // of truth. Entered only long enough for `invoke_span` below to pick
-        // it up as parent; the actual `Err` (if denied) still comes from
-        // `invoke_core`, so `restact.invoke.outcome` is unaffected.
+        // that one check ONLY at the root — a side-effect-free
+        // re-evaluation of the same `dv`/`principal` that shares the request's
+        // `readers:` answers with the real check. Entered only long enough for
+        // `invoke_span` below to pick it up as parent; the actual `Err` (if
+        // denied) still comes from `invoke_core`, so `restact.invoke.outcome`
+        // is unaffected.
         let policy_span = crate::telemetry::facade::policy_span();
         // One label for the span AND the duration metric, so a test of the span
         // pins the metric's value too.
@@ -7130,8 +7156,8 @@ impl WasmtimeExecutor {
         let mut may_execute = false;
         let span = {
             let _policy_entered = policy_span.enter();
-            let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
-            if dv.policy.allows(Action::Execute, principal, readers_resolver) {
+            let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver) {
                 may_execute = true;
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
@@ -7218,6 +7244,7 @@ impl WasmtimeExecutor {
             crate::write_scope::invoke_write_scope(),
             resolved,
             entry,
+            true,
         );
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit_account(&tenant, consumed);
@@ -7318,6 +7345,7 @@ impl WasmtimeExecutor {
             crate::write_scope::invoke_write_scope(),
             resolved,
             entry,
+            true,
         );
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
@@ -7344,6 +7372,9 @@ fn run_tree(
     // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
     resolved: (Arc<DeployedVerb>, String, String),
     entry: Option<&crate::http_verb::frame::HttpEntry>,
+    // Whether a trapped frame's forfeit is also sent to the isolation parent: only the request's own tree, since a
+    // hook tree is billed to its registrant and its forfeit is not the caller's.
+    report_forfeits: bool,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
     // Every load of this tree, composed callees and the hooks its writes fire included, is the root caller's.
@@ -7360,7 +7391,7 @@ fn run_tree(
     let _deadline_scope = DeadlineScope::enter(&tree_deadline);
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
-    let call_stack = Arc::new(CallStack::new().billed_to(entry.and_then(|e| e.account().cloned())));
+    let call_stack = Arc::new(CallStack::new().billed_to(entry.and_then(|e| e.account().cloned())).reporting_forfeits(report_forfeits));
     // Every blob this tree wrote through and did not commit is reclaimed when the tree ends, however it ends.
     let _pins = PinRelease { store: ctx.store.clone(), stack: call_stack.clone() };
     // The request root has no calling frame — `None` caller kind, full capability
@@ -7409,6 +7440,9 @@ pub(crate) struct CallStack {
     account: Option<CostAccount>,
     /// The fuel the tree's trapped frames left unmeasured: refunded to the shared pool, charged to the quota.
     forfeited: std::sync::atomic::AtomicU64,
+    /// Whether each forfeit is also sent to the isolation parent, which charges them if it kills the worker
+    /// before the reply that carries the sum. Outside a worker the send is a no-op.
+    report_forfeits: bool,
 }
 
 /// Per tree, never touching the store. `through` is every byte the tree pinned that is not the committed
@@ -7447,12 +7481,21 @@ impl CallStack {
             inflight: Mutex::new(InflightBytes::default()),
             account: None,
             forfeited: std::sync::atomic::AtomicU64::new(0),
+            report_forfeits: false,
         }
     }
 
     /// A trapped frame's stale leftover, which the quota is charged on top of what the pool measured.
     fn forfeit(&self, fuel: u64) {
         let _ = self.forfeited.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_add(fuel)));
+        if self.report_forfeits {
+            crate::frames::report_forfeit(fuel);
+        }
+    }
+
+    fn reporting_forfeits(mut self, on: bool) -> Self {
+        self.report_forfeits = on;
+        self
     }
 
     fn billed_to(mut self, account: Option<CostAccount>) -> Self {
@@ -8413,6 +8456,7 @@ mod script_blob_read_tests {
             ";charset=utf-8",
             "image /png",
             "image/p ng",
+            "image/png; x=\u{e9}",
         ] {
             match exec.object_put_blob("media/bad", &alice, ct, vec![1, 2, 3], None) {
                 Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
@@ -8590,6 +8634,9 @@ pub(crate) mod store_read_fault_tests;
 
 #[cfg(test)]
 mod set_at_if_non_reader_tests;
+
+#[cfg(test)]
+mod native_wall_tests;
 
 #[cfg(test)]
 mod wall_effects_tests;

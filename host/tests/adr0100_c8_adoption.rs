@@ -484,12 +484,19 @@ fn c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error() {
         );
         assert_eq!(r.status, 200, "[{label}] a malformed traceparent must never fail the request; got {} {}", r.status, r.body);
     }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let added = host.stderr_text()[before..].to_string();
     let r = req(&host.base, "GET", "/v1/c8pinsix/obj", Some(&tok), Some(&good), None);
     assert_eq!(r.status, 200, "well-formed control GET: {}", r.body);
 
+    // The exit after SIGTERM joins the stderr reader at EOF, so the text read after it holds every line the
+    // malformed requests could have written. The shutdown notice is written only after SIGTERM and so follows them
+    // all: it ends the window. The control GET's own line names its inbound id; it is not one of theirs.
     let reqs = collect(&stub, &mut host);
+    let added = host.stderr_text()[before..]
+        .lines()
+        .take_while(|l| !l.starts_with("shutdown signal received"))
+        .filter(|l| !l.contains(&good.trace))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut failures = Vec::new();
     if !added.trim().is_empty() {
         failures.push(format!("malformed headers must produce NO stderr line; got:\n{added}"));

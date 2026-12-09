@@ -21,6 +21,8 @@
 //! cell here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
@@ -30,7 +32,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "audit-392-test-secret-0123456789abcdef-xyz";
@@ -197,22 +199,7 @@ fn mint(sub: &str) -> String {
 
 // ---- running a host ----------------------------------------------------------------------------
 
-type Log = Arc<Mutex<Vec<u8>>>;
-
-fn reader(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
+use drained::Log;
 
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
@@ -223,6 +210,8 @@ struct Host {
     base: String,
     stdout: Log,
     stderr: Log,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 fn agent() -> ureq::Agent {
@@ -230,6 +219,11 @@ fn agent() -> ureq::Agent {
 }
 
 impl Host {
+    /// After the host has exited, wait for both readers to reach EOF so `output` is the whole log.
+    fn drain_exited(&mut self) {
+        drained::finish(&mut self.stdout_reader, &self.stdout, "stdout");
+        drained::finish(&mut self.stderr_reader, &self.stderr, "stderr");
+    }
     /// Everything the host has printed so far.
     fn output(&self) -> String {
         format!("{}\n{}", text(&self.stdout), text(&self.stderr))
@@ -297,8 +291,8 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -309,10 +303,10 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
-            return Host { child, base, stdout, stderr };
+            return Host { child, base, stdout, stderr, stdout_reader, stderr_reader };
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut stderr_reader, &stderr, "stderr");
             panic!("host exited ({:?}) instead of booting:\n{}", st.code(), text(&stderr));
         }
         assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s; stderr:\n{}", text(&stderr));
@@ -1222,6 +1216,7 @@ fn a_stop_does_not_wait_for_the_boot_precedence_count() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let took = t.elapsed().as_secs_f64();
+    h.drain_exited();
     eprintln!("stop took {took:.2}s, the count {count:.2}s");
     assert!(took < count / 2.0, "a stop took {took:.1}s; the whole count takes {count:.1}s");
     assert!(!h.output().contains("same-level pattern pairs"), "a cancelled count prints no line:\n{}", h.output());

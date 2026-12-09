@@ -34,13 +34,15 @@ else
     echo "SKIP $s (red on this tree, see the list above)"
   done
 fi
+cell_timeout=600
 fail=0
 for c in "${cells[@]}"; do
   [ -n "$c" ] || continue
-  if out="$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:handle_abort=1 UBSAN_OPTIONS=print_stacktrace=1 timeout 600 "$bin" "$c" 2>&1)"; then
+  if out="$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:handle_abort=1 UBSAN_OPTIONS=print_stacktrace=1 timeout "$cell_timeout" "$bin" "$c" 2>&1)"; then
     echo "PASS $c"
   else
-    echo "FAIL $c: $(printf '%s\n' "$out" | grep -m1 -E 'ERROR: AddressSanitizer|runtime error|Assertion|LeakSanitizer|no such cell|^(case|source) ' || echo "exit $?")"
+    rc=$?
+    echo "FAIL $c: $(printf '%s\n' "$out" | grep -m1 -E 'ERROR: AddressSanitizer|runtime error|Assertion|LeakSanitizer|no such cell|^(case|source) ' || { [ "$rc" = 124 ] && echo "timed out after $cell_timeout s" || echo "exit $rc"; })"
     fail=1
   fi
 done

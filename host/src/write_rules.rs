@@ -152,16 +152,18 @@ pub(crate) fn check_produces_len(produces: Option<&str>, verb: &str) -> Result<(
 /// `produces` is a header value naming exactly one ASCII media type, so a bad value fails visibly at deploy (a 201 and a
 /// silently dropped header otherwise).
 pub(crate) fn check_produces_media(produces: &str, verb: &str) -> Result<(), Refusal> {
-    if HeaderValue::from_str(produces).is_err() {
-        return Err(Refusal::invalid("produces is not a valid media type", verb));
-    }
     // Exactly one media type (#977): a list or a slash-less value could be read by a browser as a
-    // script-capable type the host's classifier did not see.
+    // script-capable type the host's classifier did not see. It runs first so a non-ASCII value gets
+    // this message, not the bare header-value one.
     if !produces.is_ascii() || !crate::http_util::is_single_media_type(produces) {
         return Err(Refusal::invalid(
             "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)",
             verb,
         ));
+    }
+    // A control character in a parameter passes the type test above but is not a header value.
+    if HeaderValue::from_str(produces).is_err() {
+        return Err(Refusal::invalid("produces is not a valid media type", verb));
     }
     Ok(())
 }

@@ -10,15 +10,15 @@
 //! `cargo test -p restactd --test bootstrap_optin_677`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PROCESS: &[(&str, &str)] = &[("RESTACT_ISOLATION", "process")];
@@ -53,22 +53,7 @@ macro_rules! require_artifacts {
     };
 }
 
-type Log = Arc<Mutex<Vec<u8>>>;
-
-fn reader(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
+use drained::Log;
 
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
@@ -165,8 +150,8 @@ fn boot(dir: &Path, seed: Option<&str>, extra: &[(&str, &str)]) -> Host {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -180,7 +165,7 @@ fn boot(dir: &Path, seed: Option<&str>, extra: &[(&str, &str)]) -> Host {
             return Host { child, base, stdout, stderr };
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut stderr_reader, &stderr, "stderr");
             panic!("host exited ({:?}) instead of booting:\n{}", st.code(), text(&stderr));
         }
         assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s");
@@ -191,6 +176,7 @@ fn boot(dir: &Path, seed: Option<&str>, extra: &[(&str, &str)]) -> Host {
 /// Control: with the bundles seeded, every surface answers, so a 404 under "unset" is the absence of the variable
 /// and not a missing file.
 fn assert_seeded(name: &str, h: &Host) {
+    // The summary is a `println!` before the boot line, so the stdout reader that saw the boot line has it.
     assert!(text(&h.stdout).lines().any(|l| l.starts_with("seed: ")), "[{name}] a 'seed: ...' summary line is printed:\n{}", h.output());
     assert_eq!(h.demo_run() / 100, 2, "[{name}] demo:run is deployed");
     assert_eq!(h.get("/v1/hello:greet"), 200, "[{name}] hello:greet is deployed");
@@ -200,6 +186,8 @@ fn assert_seeded(name: &str, h: &Host) {
 }
 
 /// Nothing is seeded: none of the surfaces exist, and no line claims they do.
+/// The log check can only be a point-in-time read on a live host (after a reset a late line could trail the
+/// reader); the HTTP 404 checks below are what pin the behaviour.
 fn assert_unseeded(name: &str, h: &Host) {
     let out = h.output();
     assert!(!out.contains("seed: "), "[{name}] no 'seed: ...' line is printed:\n{out}");

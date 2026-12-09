@@ -1,5 +1,5 @@
 # Black-box suite manifest (restact#872, #881). One run per line: lane|label[?gate]|command
-# Run by scripts/ci/lanes.sh (CI's `suites` job and `make suites`); checked by scripts/ci/test-lanes.sh.
+# Run by scripts/ci/lanes.sh (CI's `suites-lanes` job and `make suites`); checked by scripts/ci/test-lanes.sh.
 # Lanes: warmup runs serially first (a failure there stops the run); A, B, C run concurrently when
 # RESTACT_LANES=3, and everything runs serially in THIS order when RESTACT_LANES=1 (the default).
 # The step lasts as long as its slowest lane, so lanes are balanced by measured wall time (the job log's

@@ -15,8 +15,8 @@ truthful.
 - `spec/decisions/*.md` (ADRs) — write a new numbered ADR for any non-obvious decision that isn't
   already recorded; amend an existing one with a dated amendment section rather than rewriting it.
 - `plugins/**/references/*.md` cheat-sheets — edit the canonical source, run `make plugins-sync`,
-  and re-bless with `./plugins/tools/sync-vendored.sh --update-lock` only after reviewing the
-  distilled sheet. Never hand-edit a vendored copy.
+  and edit the distilled sheet or add a `Plugins-Reviewed:` commit trailer after reviewing it
+  (`plugins/tools/check-sources-reviewed.sh`). Never hand-edit a vendored copy.
 - `cli/docs/mcp/SPEC-GAPS.md` when a gap is resolved upstream.
 
 Out of scope: rewriting design intent — you document decisions already made, you don't make new
@@ -73,7 +73,7 @@ flag it to the orchestrator instead of guessing.
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
-  is a `gh issue create -R stackumi/restactd` with labels (exactly one type: `bug enhancement
+  is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
   native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
   `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.

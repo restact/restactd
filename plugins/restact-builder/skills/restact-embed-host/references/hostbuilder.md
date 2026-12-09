@@ -68,7 +68,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; a native root's limits.wall_clock_ms bounds its composed subtree
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it answers 504 and commits nothing
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
@@ -145,7 +145,9 @@ collide only when `with_builtin_site()` is also called.
   canonical pattern is a read-time transform (`avatar:get` reads bytes, transforms, returns
   new bytes — no second stored copy, no write capability).
 - **Representation negotiation** — one object, many representations; inspect `accept()` and
-  `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API).
+  `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A
+  type the host cannot send as written (a non-ASCII parameter) is served as
+  `application/octet-stream`, as an attachment.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`
   (setuid-style, ADR-0044).

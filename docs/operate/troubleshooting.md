@@ -132,7 +132,8 @@ A set-but-unusable authentication setting stops the host before it serves, and t
 - Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
 - `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number, or `RESTACT_OIDC_JWT_HEADER` is not a valid header name.
 - `RESTACT_JWT_SECRET` or `RESTACT_TRUSTED_IDENTITY_HEADER` is set but empty or blank.
-- `RESTACT_JWT_SECRET` is shorter than 32 bytes. The message reads `RESTACT_JWT_SECRET is too short`. Generate a secret with `openssl rand -base64 32`.
+- `RESTACT_JWT_SECRET` is shorter than 32 bytes. The message reads `RESTACT_JWT_SECRET is too short`. Generate a secret with `openssl rand -base64 48`.
+- `RESTACT_JWT_SECRET` is `replace-with-at-least-32-random-bytes`, the example value from the docs, which anyone can read. The message reads `RESTACT_JWT_SECRET is a published example value`. `restactd token mint` refuses it too. Generate a secret with `openssl rand -base64 48`.
 - `RESTACT_TRUSTED_ROLES_HEADER`, `RESTACT_TRUSTED_SCOPES_HEADER` or `RESTACT_TRUSTED_GROUPS_HEADER` is set without `RESTACT_TRUSTED_IDENTITY_HEADER`.
 - Any of these variables holds a value that is not valid UTF-8.
 
@@ -230,7 +231,7 @@ The same configuration with `RESTACT_WEBHOOK_VERIFICATION` set to on is refused,
 
 ### Refuses to start over a connection setting
 
-`RESTACT_MAX_CONNECTIONS`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off`, and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
+`RESTACT_MAX_CONNECTIONS`, `RESTACT_MAX_CONNECTIONS_PER_SOURCE`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off` (the per-source share also refuses a value above `RESTACT_MAX_CONNECTIONS`), and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
 
 ### Export is configured but nothing arrives
 
@@ -246,7 +247,7 @@ The binary was built without `--features otel`. See [OpenTelemetry](observabilit
 
 ### Connections reset under load
 
-Clients see "connection reset" or "connection refused" with no status, and the log carries `connection cap reached`. The node holds `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept; the request never reached a handler, so retrying, or letting a proxy retry another upstream, is safe. Count what holds the slots: event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`), and idle keep-alive connections from a proxy's pool. Raise the cap when those are legitimate (the open-file limit follows it), or lower the proxy's pool. Connections that never finish a request head are closed after `RESTACT_HEADER_READ_TIMEOUT_MS`, and a client that stops reading a response is cut after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as a proxy reuses them and it returns `502`, the proxy's idle timeout is above the host's: lower it or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
+Clients see "connection reset" or "connection refused" with no status, and the log carries `connection cap reached` or, with `RESTACT_MAX_CONNECTIONS_PER_SOURCE` set, `per-source connection share reached`. The second means one client address holds its whole share, whether or not the node has room; behind a proxy every connection has the proxy's address, so the share must be off there (limit per client at the proxy). For the first, the node holds `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept; the request never reached a handler, so retrying, or letting a proxy retry another upstream, is safe. Count what holds the slots: event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`), and idle keep-alive connections from a proxy's pool. Raise the cap when those are legitimate (the open-file limit follows it), or lower the proxy's pool. Connections that never finish a request head are closed after `RESTACT_HEADER_READ_TIMEOUT_MS`, and a client that stops reading a response is cut after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as a proxy reuses them and it returns `502`, the proxy's idle timeout is above the host's: lower it or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
 
 ### `503` on large reads
 

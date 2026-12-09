@@ -6,7 +6,7 @@
 //! implements it today, and a process- or microVM-isolated backend (ADR-0018)
 //! or a cloud adapter (Cloudflare Workers for Platforms, AWS Lambda, Cloud Run,
 //! Azure Hyperlight-Wasm) can implement it later without touching the protocol
-//! layer. See [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) §10.
+//! layer. See [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) §10.
 
 use crate::auth::Principal;
 use crate::policy::Policy;

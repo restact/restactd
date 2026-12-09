@@ -9,10 +9,12 @@ You need a running restactd with the JavaScript runner (see [Install](install.md
 A shared app needs to know who is calling. Start the host with a signing secret for HS256 bearer tokens and a data directory, from the repository root:
 
 ```bash
-RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes RESTACT_DATA_DIR=./shelf-data cargo run -p restactd
+SECRET=$(openssl rand -base64 48)
+echo "$SECRET"
+RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR=./shelf-data cargo run -p restactd
 ```
 
-That secret is a placeholder. For anything beyond this walkthrough, generate one with `openssl rand -base64 32`; the host refuses to start with a secret shorter than 32 bytes.
+The host refuses to start with a secret shorter than 32 bytes. The host runs in the foreground, so copy the secret printed above; step 2 needs the same value in the second terminal.
 
 Two things change when authentication is on. Anonymous callers can read but cannot deploy verbs or write data, and the host defaults to strict object binding, which means you must create an object before you deploy a verb on it. The tutorial uses both.
 
@@ -24,10 +26,10 @@ mkdir link-shelf && cd link-shelf
 
 ## 2. Make two users
 
-restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export the secret in the `link-shelf` terminal first. In a checkout, as in step 1, run it through cargo. The manifest path points cargo back at the repository root, one level above `link-shelf`:
+restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export it in the `link-shelf` terminal, giving it the secret printed in step 1. In a checkout, as in step 1, run it through cargo. The manifest path points cargo back at the repository root, one level above `link-shelf`:
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+export RESTACT_JWT_SECRET='<the secret printed in step 1>'
 ALICE=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub alice --ttl 1h)
 BOB=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --ttl 1h)
 ```
@@ -39,7 +41,7 @@ ALICE=$(restactd token mint --sub alice --ttl 1h)
 BOB=$(restactd token mint --sub bob --ttl 1h)
 ```
 
-The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open. In a new shell, `cd` to `link-shelf` and run all three lines again, because the new shell has no exported secret.
+The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open. In a new shell, `cd` to `link-shelf`, export `RESTACT_JWT_SECRET` again with the same secret, and re-run the two mint lines.
 
 ## 3. Store links as object data
 

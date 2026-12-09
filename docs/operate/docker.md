@@ -2,12 +2,12 @@
 
 The repository's `Dockerfile` builds restactd, the example verbs and both scripting-tier runners into a small non-root image. This page covers building it, running it, persisting data, and a single-node deployment with authentication and TLS.
 
-Releases publish images to `ghcr.io/stackumi/restactd` (see [Released images](#released-images)). You can also build the image from a checkout of the repository.
+Releases publish images to `ghcr.io/restact/restactd` (see [Released images](#released-images)). You can also build the image from a checkout of the repository.
 
 ## Build the image
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/restact/restactd
 cd restactd
 make docker-build IMAGE=restactd   # tags restactd:dev, with the JavaScript and Python tiers
 ```
@@ -24,7 +24,7 @@ The Dockerfile also takes `--build-arg WITH_OPENBAO=true` to compile the OpenBao
 
 ## Released images
 
-Releases publish two images to `ghcr.io/stackumi/restactd`, built from the release binaries rather than from source.
+Releases publish two images to `ghcr.io/restact/restactd`, built from the release binaries rather than from source.
 
 | Flavour | Tags | Contents |
 |---|---|---|
@@ -37,11 +37,11 @@ Pin the image you deploy by digest, not by tag, so a re-pushed `latest` or `X.Y`
 
 ```sh
 VERSION=0.1.0                            # the release you want
-docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/stackumi/restactd@sha256:<digest>
+docker buildx imagetools inspect ghcr.io/restact/restactd:$VERSION
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/restact/restactd@sha256:<digest>
 ```
 
-`gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners` checks an image's build provenance.
+`gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners` checks an image's build provenance.
 
 ## Run it
 
@@ -98,7 +98,7 @@ The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`
 The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use:
 
 ```sh
-SECRET=$(openssl rand -base64 32)   # restactd token mint signs tokens with it
+SECRET=$(openssl rand -base64 48)   # restactd token mint signs tokens with it
 docker run -d -p 8080:8080 -v restact-data:/data \
   -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ALLOWED_HOSTS=restact.example.com,restactd \
@@ -211,7 +211,7 @@ restact.example.com {
 Create the secret and start the stack:
 
 ```sh
-echo "RESTACT_JWT_SECRET=$(openssl rand -base64 32)" > .env
+echo "RESTACT_JWT_SECRET=$(openssl rand -base64 48)" > .env
 chmod 600 .env
 docker compose up -d --build
 ```

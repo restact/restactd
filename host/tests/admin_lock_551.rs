@@ -426,6 +426,11 @@ fn reset_whose_client_left_still_reseeds(backend: &[(&str, &str)]) {
     let dirs = bundle.path().to_str().unwrap().to_string();
     env.push(("RESTACT_SEED_DIRS", &dirs));
     let h = boot(data.path(), ckpt.path(), pause.path(), &env);
+    // The summary line is written before the boot line, but the stdout reader is a separate thread: wait for it.
+    let end = Instant::now() + Duration::from_secs(30);
+    while seed_runs(&h) == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let boot_runs = seed_runs(&h);
     assert!(boot_runs >= 1, "the boot seeding leaves its summary line on stdout:\n{}", text(&h.stdout));
 
@@ -441,6 +446,11 @@ fn reset_whose_client_left_still_reseeds(backend: &[(&str, &str)]) {
     std::fs::write(rpause.path().join("release"), b"").unwrap();
     let after = checkpoint_until_not_busy(&h.base);
     assert_eq!(after, 200);
+    // The post-reset summary line is written by the host, but the stdout reader is a separate thread: wait for it.
+    let end = Instant::now() + Duration::from_secs(30);
+    while seed_runs(&h) <= boot_runs && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
         seed_runs(&h),
         boot_runs + 1,

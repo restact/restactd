@@ -351,3 +351,64 @@ fn a_forged_out_of_memory_text_stays_a_script_error() {
         assert_eq!(code, "script-error", "{message}");
     }
 }
+
+/// Call `payloads` in order on ONE instance of the pre-instantiated runner, so they share its linear
+/// memory. None when the runner is not built.
+fn run_frames_on_one_instance(payloads: Vec<Vec<u8>>) -> Option<Vec<Outcome>> {
+    let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let Ok(runner) = std::fs::read(js) else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+        return None;
+    };
+    let (_store, exec) = super::store_read_fault_tests::setup_on(Arc::new(MemStore::new()));
+    let sha = exec.register_script_runtime("text/javascript", &runner).expect("register js runner");
+    let ctx = exec.ctx();
+    let pre = ctx.pre_for_sha(&sha).expect("pre-instantiate the runner");
+    let fuel = 100_000_000_000;
+    let deadline = (30_000 / ctx.tick_ms).max(1);
+    let mut state = super::store_read_fault_tests::frame(&exec, "alice");
+    state.wasi = clocks::verb_wasi_ctx(&crate::wasi_limits::WasiLimits::default());
+    state.pool = Arc::new(AtomicU64::new(fuel));
+    state.max_memory = 64 * MIB;
+    state.wall.arm(deadline, ctx.tick_ms);
+    let mut store = Store::new(&ctx.engine, state);
+    store.limiter(|s| s);
+    store.set_epoch_deadline(deadline);
+    store.set_fuel(fuel).expect("fuel");
+    let plugin = pre.instantiate(&mut store).expect("instantiate the runner once");
+    let mut out = Vec::new();
+    for payload in payloads {
+        out.push(match plugin.call_invoke(&mut store, &payload).expect("the call does not trap") {
+            Ok(bytes) => Ok(bytes),
+            Err(g) => Err(guest_error(g.code, g.message)),
+        });
+    }
+    Some(out)
+}
+
+/// A runner instance serves one call: the second `invoke` on it is refused `internal` (RUN, then
+/// VALIDATE), and a fresh instance afterwards serves its first call, so no embedder can run a second
+/// call over memory a refused allocation may have corrupted.
+#[test]
+fn a_second_call_on_one_runner_instance_is_refused_and_a_fresh_instance_serves() {
+    let Some(same) = run_frames_on_one_instance(vec![
+        uncapped_frame(frame::FRAME_RUN, TRIVIAL),
+        uncapped_frame(frame::FRAME_RUN, TRIVIAL),
+        uncapped_frame(frame::FRAME_VALIDATE, TRIVIAL),
+    ]) else {
+        return;
+    };
+    assert!(same[0].is_ok(), "control: the first call on the instance runs: {:?}", same[0]);
+    let (code, message) = guest_code(&same[1]);
+    assert_eq!(code, "internal", "the second RUN on one instance: {message}");
+    assert_eq!(message, "a runner instance serves one call");
+    let (code, message) = guest_code(&same[2]);
+    assert_eq!(code, "internal", "a VALIDATE after a call on one instance: {message}");
+    assert_eq!(message, "a runner instance serves one call");
+
+    let Some(fresh) = run_frames(vec![uncapped_frame(frame::FRAME_RUN, TRIVIAL), uncapped_frame(frame::FRAME_RUN, TRIVIAL)]) else {
+        return;
+    };
+    assert!(fresh.iter().all(Result::is_ok), "a fresh instance serves its call again: {fresh:?}");
+}

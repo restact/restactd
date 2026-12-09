@@ -174,7 +174,7 @@ pub(crate) async fn authenticate_request_inner(
                     return Err(problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "internal",
-                        format!("auth task failed: {join}"),
+                        crate::http_util::task_failed!(telemetry::facade::TARGET_AUTH, "auth", join).to_string(),
                         "",
                     ))
                 }
@@ -289,7 +289,7 @@ async fn delegated_principal(
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("auth task failed: {e}"),
+                crate::http_util::task_failed!(telemetry::facade::TARGET_AUTH, "auth", e).to_string(),
                 "",
             )
         })?

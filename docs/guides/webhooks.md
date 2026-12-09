@@ -2,7 +2,7 @@
 
 A webhook sender such as GitHub, Stripe or Slack calls a URL without credentials and signs the request body with a key it shares with you. restactd can check that signature before your verb runs, so the verb never holds the key and no other entry point can skip the check. This guide builds a receiver for GitHub events that queues work, drains the queue on a schedule, and then covers the signing recipes for the other schemes, what a sender sees when it retries, and the limits you will meet.
 
-The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
+The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
 
 ## Prerequisites
 
@@ -13,7 +13,7 @@ A minimal start, with an empty secrets file the host can use (the egress guide's
 ```sh
 mkdir -p secrets && chmod 700 secrets
 echo '{}' > secrets/secrets.json && chmod 600 secrets/secrets.json
-export RESTACT_JWT_SECRET=$(openssl rand -base64 32)
+export RESTACT_JWT_SECRET=$(openssl rand -base64 48)
 RESTACT_DATA_DIR=./data \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
 RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \

@@ -479,6 +479,8 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
             ("tab in the type".into(), "run", "setbytes text/plain%09x x".into(), "invalid-input"),
             ("comma list".into(), "run", "setbytes text/plain,text/html x".into(), "invalid-input"),
             ("no slash".into(), "run", "setbytes plain x".into(), "invalid-input"),
+            ("non-ASCII parameter".into(), "run", "setbytes image/png;x=%C3%A9 x".into(), "invalid-input"),
+            ("non-ASCII parameter at".into(), "run", format!("setbytesat {other} image/png;x=%C3%A9 x"), "invalid-input"),
             ("json".into(), "run", "setbytes application/json x".into(), "invalid-input"),
             ("json with a parameter".into(), "run", "setbytes application/json;charset=utf-8 x".into(), "invalid-input"),
             ("json, any case".into(), "run", "setbytes Application/JSON x".into(), "invalid-input"),

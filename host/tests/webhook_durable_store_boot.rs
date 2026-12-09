@@ -7,10 +7,11 @@
 //! off its own boot line, and a refusal exits before binding, so no test shares a port.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -42,28 +43,14 @@ const SCRUB: &[&str] = &[
     BODY_CAP,
 ];
 
-fn drain(mut s: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let b2 = buf.clone();
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 4096];
-        while let Ok(n) = s.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            b2.lock().unwrap().extend_from_slice(&chunk[..n]);
-        }
-    });
-    buf
-}
-
 fn text(b: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&b.lock().unwrap()).into_owned()
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;
+type Reader = Option<std::thread::JoinHandle<()>>;
 
-fn spawn(env: &[(&str, &str)]) -> (std::process::Child, Log, Log) {
+fn spawn(env: &[(&str, &str)]) -> (std::process::Child, Log, Log, Reader, Reader) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in SCRUB {
         c.env_remove(v);
@@ -73,18 +60,19 @@ fn spawn(env: &[(&str, &str)]) -> (std::process::Child, Log, Log) {
         c.env(k, v);
     }
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
-    let out = drain(child.stdout.take().unwrap());
-    let err = drain(child.stderr.take().unwrap());
-    (child, out, err)
+    let (out, out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (err, err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
+    (child, out, err, out_reader, err_reader)
 }
 
 /// Boot expecting a refusal: the exit code and the two streams. A host that binds instead is killed and fails the test.
 fn refused(env: &[(&str, &str)]) -> (Option<i32>, String, String) {
-    let (mut child, out, err) = spawn(env);
+    let (mut child, out, err, mut out_reader, mut err_reader) = spawn(env);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut out_reader, &out, "stdout");
+            drained::finish(&mut err_reader, &err, "stderr");
             return (st.code(), text(&out), text(&err));
         }
         if text(&out).contains("REST:ACT host on") || Instant::now() > deadline {
@@ -98,24 +86,35 @@ fn refused(env: &[(&str, &str)]) -> (Option<i32>, String, String) {
 
 /// Boot expecting to serve: the stderr once the boot line is out. A host that exits first fails the test.
 fn serving(env: &[(&str, &str)]) -> String {
-    let (mut child, out, err) = spawn(env);
+    let (mut child, out, err, _out_reader, mut err_reader) = spawn(env);
     bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
     let _ = child.kill();
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(100));
+    drained::finish(&mut err_reader, &err, "stderr");
     let e = text(&err);
     assert!(!e.lines().any(|l| l.contains("fatal:")), "no fatal line while serving; stderr: {e}");
     e
 }
 
+/// Kills the host when a panicking `f` unwinds, so a failed case leaks no child.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Boot expecting to serve, run `f` against the bound port, and return the stderr with `f`'s result.
 fn serving_with<T>(env: &[(&str, &str)], f: impl FnOnce(u16) -> T) -> (String, T) {
-    let (mut child, out, err) = spawn(env);
-    let port = bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
+    let (child, out, err, _out_reader, mut err_reader) = spawn(env);
+    let mut host = KillOnDrop(child);
+    let port = bound_port::wait_for_bound_port(&mut host.0, &out, &err, Duration::from_secs(60));
     let got = f(port);
-    let _ = child.kill();
-    let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(100));
+    let _ = host.0.kill();
+    let _ = host.0.wait();
+    drained::finish(&mut err_reader, &err, "stderr");
     (text(&err), got)
 }
 

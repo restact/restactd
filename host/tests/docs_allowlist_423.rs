@@ -10,16 +10,16 @@
 //! Run: `cargo test -p restactd --test docs_allowlist_423`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PROCESS: &[(&str, &str)] = &[("RESTACT_ISOLATION", "process")];
@@ -132,22 +132,7 @@ fn each_manifest_title_is_the_pages_first_heading_plus_the_suffix() {
 
 // ---- HTTP cells ----------------------------------------------------------------------------------
 
-type Log = Arc<Mutex<Vec<u8>>>;
-
-fn reader(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
+use drained::Log;
 
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
@@ -201,8 +186,8 @@ fn boot(data: &Path, seed_dirs: &str, extra: &[(&str, &str)]) -> Host {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -216,7 +201,7 @@ fn boot(data: &Path, seed_dirs: &str, extra: &[(&str, &str)]) -> Host {
             return Host { child, base, stdout, stderr };
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut stderr_reader, &stderr, "stderr");
             panic!("host exited ({:?}) instead of booting:\n{}", st.code(), text(&stderr));
         }
         assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s");

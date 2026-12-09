@@ -15,7 +15,8 @@
 #   (5) with HS256 auth + `role:admin`: anonymous -> 401 (M3), wrong role -> 403,
 #       admin -> 200;
 #   (6) the wipe matrix again under process isolation (ADR-0019) for
-#       executor-backend parity.
+#       executor-backend parity;
+#   (7) with RESTACT_MAX_WASM_INFLIGHT=0 the reset cannot quiesce: 503, nothing wiped, both backends.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -148,6 +149,23 @@ fi
 say "(6) the wipe matrix under process isolation (ADR-0019)"
 start_host RESTACT_ADMIN_RESET=public RESTACT_ISOLATION=process || exit 1
 wipe_matrix "process"
+
+# A reset that cannot quiesce changes nothing: with the wasm in-flight cap off it refuses 503 and the state stays.
+refusal_cell() {
+  local label="$1"
+  code "[$label] cap 0: a JS verb deploys" 201 -X POST -H "$JS" --data-binary "$COUNTER" \
+    "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
+  bodyeq "[$label] cap 0: the counter increments" '1' -X POST "$B/v1/ctr/1:bump"
+  code "[$label] cap 0: the reset refuses 503" 503 -X POST "$B/admin/reset"
+  body "[$label] cap 0: the refusal says it changed nothing" 'changed nothing' -X POST "$B/admin/reset"
+  bodyeq "[$label] cap 0: the verb and its object survive" '2' -X POST "$B/v1/ctr/1:bump"
+}
+
+say "(7) the wasm in-flight cap off: the reset refuses 503 and changes nothing, both backends"
+start_host RESTACT_ADMIN_RESET=public RESTACT_MAX_WASM_INFLIGHT=0 || exit 1
+refusal_cell "in-process"
+start_host RESTACT_ADMIN_RESET=public RESTACT_MAX_WASM_INFLIGHT=0 RESTACT_ISOLATION=process || exit 1
+refusal_cell "process"
 
 say "summary"
 printf '  %d passed, %d failed\n' "$PASS" "$FAIL"

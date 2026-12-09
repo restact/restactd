@@ -12,8 +12,8 @@ summary: >-
 core draft's "Discovery" section, a Security Considerations bullet, a feature-token registry row and the x-restact
 schema's token list and new `$defs`). **Amends:** ADR-0139 (the listing gains one member per entry; D2 below states
 as a MUST what 0139's filter already guarantees, reverses 0139's "two entries" for a shadowed native default and its upload, and changes D5's caching of the anonymous document).
-**Feature token:** `verb-owned-by-caller` (new). **Driven by:** stackumi/restact#222; the spec text is merged as
-stackumi/restact#241 (commit 35ea7dc). **Relates to:** ADR-0118 D9 (shadowing), ADR-0173 (pairwise
+**Feature token:** `verb-owned-by-caller` (new). **Driven by:** restact/restact#222; the spec text is merged as
+restact/restact#241 (commit 35ea7dc). **Relates to:** ADR-0118 D9 (shadowing), ADR-0173 (pairwise
 identity), ADR-0188 (the facet's `list_verbs`, delegated tokens), ADR-0190 (the consumer, restactd#1844, on branch
 `feat/1844-foreign-actions`), ADR-0052 (channel reach).
 
@@ -116,7 +116,7 @@ black-box.
 **Residual it closes.** Under D1 alone the bit said "the caller owns this definition", yet a write-grantee (a principal the
 owner gave `write`) can replace the code, or the declarations that govern an invocation, of a verb the owner owns. The
 owner's client would then run another principal's work unscoped. The bit is true only when the owner also put the work in
-place, per the spec's "Ownership marker" (stackumi/restact#242).
+place, per the spec's "Ownership marker" (restact/restact#242).
 
 **What is recorded.** `DeploymentRecord` gains three principals, each stored as the principal and never as a yes/no flag,
 on Mem, Fs and PostgreSQL (the record is one `jsonb` value there, so no column or migration is needed):
@@ -192,7 +192,7 @@ path serves both.
 
 ## References
 
-- stackumi/restact#222 and #241; restactd#1844, restactd#390.
+- restact/restact#222 and #241; restactd#1844, restactd#390.
 - ADR-0052, ADR-0108, ADR-0109, ADR-0118 (D9), ADR-0139, ADR-0173, ADR-0187, ADR-0188 (D4), ADR-0190.
 - `draft-byrd-restact-protocol-00`: "Discovery", "Ownership marker", "Security Considerations".
   `registries/feature-tokens.md`.

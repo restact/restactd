@@ -743,7 +743,7 @@ mint_exp() { # mint_exp <sub> <exp-claim-json-or-empty> -> HS256 JWT; an empty <
 exp_block() { # exp_block <label> <extra VAR=val ...>
   local lbl="$1"; shift
   local now week good over none
-  now=$(date +%s); week=604800
+  now=$(date +%s); week=604800  # wallclock-ok: a token exp is built from the wall clock
   good="$(mint_exp expalice $((now + week)))"
   over="$(mint_exp expalice $((now + week + 3600)))"
   none="$(mint_exp expalice '')"

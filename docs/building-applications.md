@@ -117,7 +117,7 @@ answer refuses boot.
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
 accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any verb. It's just
 backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
-tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native root's `limits.wall_clock_ms` bounds the verbs it composes, not its own host work.
+tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native verb's `limits.wall_clock_ms` (2 s by default) is its wall like a wasm verb's, and a native root's wall bounds the verbs it composes. The calls that reach the store, the bus, another verb or outside work (`set_at`/`set_value_at`/`set_subject_at`, `remove_at`, `publish`, `compose` and `block_on`) are refused with `timeout` after the wall and take no effect; the bound `set`/`set_value`/`set_subject`/`remove` still return `Ok` and are dropped with the buffer at the verdict. A handler that returns after the wall answers `504` and commits nothing it buffered. Native code cannot be stopped, so the `504` is sent when the handler returns (or at the request timeout if it never does); keep slow work inside the wall.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -219,7 +219,7 @@ held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To cha
 hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` is retried after a
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
 storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
-seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one media type with
+seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one ASCII media type with
 `invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
@@ -325,7 +325,9 @@ let handler = std::sync::Arc::new(|ctx: &mut NativeCtx| {
 
 This is the general seam (`text/html`, `application/json`, `application/activity+json`, JSON:API's
 `application/vnd.api+json`, …), not an ActivityPub one-off. The mechanism is in the host; each
-representation's *document shape* is yours.
+representation's *document shape* is yours. A type the host cannot send as written (a non-ASCII
+parameter, say) is served as `application/octet-stream` and as an attachment, since nothing vouches
+for what the verb meant.
 
 ### Run as the caller
 

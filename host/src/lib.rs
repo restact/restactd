@@ -23,7 +23,7 @@
 //! between 0.x releases.
 //!
 //! Configuration is by `RESTACT_*` environment variables, listed in
-//! <https://github.com/stackumi/restactd/blob/main/docs/configuration.md>.
+//! <https://github.com/restact/restactd/blob/main/docs/configuration.md>.
 #![warn(missing_docs)]
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
