@@ -27,10 +27,10 @@ License: MIT
  1 file changed, 12 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index ef717e6..5b4c919 100644
+index eedde2f..0156d56 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2427,6 +2427,11 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
+@@ -2438,6 +2438,11 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
      return unlikely(sp < rt->stack_limit);
  }
  
@@ -42,7 +42,7 @@ index ef717e6..5b4c919 100644
  static int js_random_bytes(JSRuntime *rt, void *buf, size_t len)
  {
      if (!rt->random_bytes)
-@@ -18419,6 +18424,10 @@ JSValue js_iterator_next2(JSContext *ctx, JSValueConst enum_obj, JSValueConst me
+@@ -18436,6 +18441,10 @@ JSValue js_iterator_next2(JSContext *ctx, JSValueConst enum_obj, JSValueConst me
              JSCFunctionType func;
              JSValueConst args[1];
  
@@ -53,7 +53,7 @@ index ef717e6..5b4c919 100644
              /* in case the function expects one argument */
              if (argc == 0) {
                  args[0] = JS_UNDEFINED;
-@@ -18454,6 +18463,7 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
+@@ -18471,6 +18480,7 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
                                  JSValueConst method,
                                  int argc, JSValueConst *argv, int *pdone)
  {
@@ -61,7 +61,7 @@ index ef717e6..5b4c919 100644
      return js_iterator_next2(ctx, enum_obj, method, argc, argv, pdone, true);
  }
  
-@@ -18497,6 +18507,7 @@ static JSValue JS_IteratorNext1(JSContext *ctx, JSValueConst enum_obj,
+@@ -18514,6 +18524,7 @@ static JSValue JS_IteratorNext1(JSContext *ctx, JSValueConst enum_obj,
                                  int argc, JSValueConst *argv,
                                  int *pdone, int flags)
  {
@@ -69,7 +69,7 @@ index ef717e6..5b4c919 100644
      return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, flags, true);
  }
  
-@@ -18504,6 +18515,7 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+@@ -18521,6 +18532,7 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
                                 JSValueConst method,
                                 int argc, JSValueConst *argv, int *pdone)
  {

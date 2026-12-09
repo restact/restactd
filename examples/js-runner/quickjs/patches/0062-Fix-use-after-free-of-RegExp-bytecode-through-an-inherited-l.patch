@@ -31,10 +31,10 @@ License: MIT
  1 file changed, 7 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b8d6721..534e035 100644
+index f31d03d..3524cf5 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -52128,6 +52128,8 @@ static void js_regexp_finalizer(JSRuntime *rt, JSValueConst val)
+@@ -52183,6 +52183,8 @@ static void js_regexp_finalizer(JSRuntime *rt, JSValueConst val)
  {
      JSObject *p = JS_VALUE_GET_OBJ(val);
      JSRegExp *re = &p->u.regexp;
@@ -43,7 +43,7 @@ index b8d6721..534e035 100644
      JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, re->bytecode));
      JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, re->pattern));
  }
-@@ -52245,8 +52247,11 @@ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
+@@ -52300,8 +52302,11 @@ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
          obj = js_create_from_ctor(ctx, ctor, JS_CLASS_REGEXP);
          if (JS_IsException(obj))
              goto fail;

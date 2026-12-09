@@ -41,10 +41,10 @@ License: MIT
  1 file changed, 29 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 20b85e2..f64d5e2 100644
+index 4eb58a3..6cd7d93 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9064,6 +9064,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9069,6 +9069,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
  #define JS_POLL_CANDIDATE_UNITS    1 /* string search by first character: a position where it matches and the rest is compared */
  #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
@@ -55,9 +55,9 @@ index 20b85e2..f64d5e2 100644
 +#define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
 +#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built */
  #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
- #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
- #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
-@@ -51667,7 +51673,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+ #define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 800 fuel a unit may cost (ADR-0182) */
+ #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls: 32,768, at most 0.9M fuel */
+@@ -51710,7 +51716,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
      }
      if (rc == 1) {
          /* the result and its captures, built for each match */
@@ -67,7 +67,7 @@ index 20b85e2..f64d5e2 100644
              goto fail;
      }
      if (rc != 1) {
-@@ -51738,6 +51745,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -51781,6 +51788,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                      group_name = JS_NewAtom(ctx, group_name_ptr);
                      if (group_name == JS_ATOM_NULL)
                          goto fail;
@@ -76,7 +76,7 @@ index 20b85e2..f64d5e2 100644
                  }
                  group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
              }
-@@ -52389,7 +52398,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52432,7 +52441,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
          JSValue result;
          /* the results are as many as the matches; a replacement with no token charges nothing of its own */
          if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
@@ -85,7 +85,7 @@ index 20b85e2..f64d5e2 100644
              goto exception;
          result = results->arr[j];
          if (js_get_length32(ctx, &nCaptures, result) < 0)
-@@ -52415,6 +52424,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52458,6 +52467,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              goto exception;
          for(n = 1; n < nCaptures; n++) {
              JSValue capN;
@@ -96,7 +96,7 @@ index 20b85e2..f64d5e2 100644
              capN = JS_GetPropertyInt64(ctx, result, n);
              if (JS_IsException(capN))
                  goto exception;
-@@ -52427,6 +52440,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52470,6 +52483,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
                                              JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                  goto exception;
          }
@@ -104,7 +104,7 @@ index 20b85e2..f64d5e2 100644
          JS_FreeValue(ctx, namedCaptures);
          namedCaptures = JS_GetProperty(ctx, result, JS_ATOM_groups);
          if (JS_IsException(namedCaptures))
-@@ -52471,6 +52485,14 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52514,6 +52528,14 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
      }
@@ -119,7 +119,7 @@ index 20b85e2..f64d5e2 100644
      string_buffer_concat(b, sp, nextSourcePosition, sp->len);
      res = string_buffer_end(b);
      goto done1;
-@@ -52643,6 +52665,10 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+@@ -52686,6 +52708,10 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
                  if (js_get_length64(ctx, &numberOfCaptures, z))
                      goto exception;
                  for(i = 1; i < numberOfCaptures; i++) {
@@ -130,7 +130,7 @@ index 20b85e2..f64d5e2 100644
                      sub = JS_GetPropertyInt64(ctx, z, i);
                      if (JS_IsException(sub))
                          goto exception;
-@@ -52656,6 +52682,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+@@ -52699,6 +52725,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
                      if (lengthA == lim)
                          goto done;
                  }

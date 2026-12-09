@@ -296,10 +296,10 @@ index 66c0b38..9e14bfe 100644
  /* Unicode character range functions */
  
 diff --git a/quickjs.c b/quickjs.c
-index 209cab0..e1c35c5 100644
+index 32430c3..b6a94a8 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9064,6 +9064,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9069,6 +9069,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
  #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
  #define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit is about 290 fuel) */
@@ -310,7 +310,7 @@ index 209cab0..e1c35c5 100644
  #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
  #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
-@@ -49559,6 +49563,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
+@@ -49602,6 +49606,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
      return !lre_is_cased(c1);
  }
  
@@ -325,7 +325,7 @@ index 209cab0..e1c35c5 100644
  static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
  {
      uint32_t *b;
-@@ -49567,9 +49579,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
+@@ -49610,9 +49622,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
      j = -1;
      n = p->len;
      b = js_malloc(ctx, max_int(1, n) * sizeof(*b));
@@ -353,7 +353,7 @@ index 209cab0..e1c35c5 100644
      *pbuf = b;
      return j;
  }
-@@ -49602,23 +49629,42 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
+@@ -49645,23 +49672,42 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
          goto exception;
  
      // TODO(bnoordhuis) skip normalization when input is latin1
@@ -399,7 +399,7 @@ index 209cab0..e1c35c5 100644
      if (i < n)
          cmp = compare_u32(as[i], bs[i]);
      else
-@@ -49691,7 +49737,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
+@@ -49734,7 +49780,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
      StringBuffer b_s, *b = &b_s;
      if (string_buffer_init(ctx, b, len))
          return JS_EXCEPTION;
@@ -417,7 +417,7 @@ index 209cab0..e1c35c5 100644
          if (string_buffer_putc(b, buf[i]))
              goto fail;
      }
-@@ -49751,10 +49806,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+@@ -49794,10 +49849,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
      }
  
      out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,

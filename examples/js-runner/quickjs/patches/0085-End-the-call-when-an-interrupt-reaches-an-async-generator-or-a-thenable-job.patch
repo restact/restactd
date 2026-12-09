@@ -32,10 +32,10 @@ License: MIT
  1 file changed, 26 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index ee278c5..8f36e51 100644
+index 1f09113..cd9a9cd 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -23391,8 +23391,10 @@ static int js_async_generator_completed_return(JSContext *ctx,
+@@ -23408,8 +23408,10 @@ static int js_async_generator_completed_return(JSContext *ctx,
      return res;
  }
  
@@ -48,7 +48,7 @@ index ee278c5..8f36e51 100644
  {
      JSAsyncGeneratorRequest *next;
      JSValue func_ret, value;
-@@ -23446,6 +23448,10 @@ static void js_async_generator_resume_next(JSContext *ctx,
+@@ -23463,6 +23465,10 @@ static void js_async_generator_resume_next(JSContext *ctx,
          resume_exec:
              func_ret = async_func_resume(ctx, &s->func_state);
              if (JS_IsException(func_ret)) {
@@ -59,7 +59,7 @@ index ee278c5..8f36e51 100644
                  value = JS_GetException(ctx);
                  js_async_generator_complete(ctx, s);
                  js_async_generator_reject(ctx, s, value);
-@@ -23492,7 +23498,8 @@ static void js_async_generator_resume_next(JSContext *ctx,
+@@ -23509,7 +23515,8 @@ static void js_async_generator_resume_next(JSContext *ctx,
              abort();
          }
      }
@@ -69,7 +69,7 @@ index ee278c5..8f36e51 100644
  }
  
  static JSValue js_async_generator_resolve_function(JSContext *ctx,
-@@ -23528,7 +23535,8 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+@@ -23545,7 +23552,8 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
              /* return value of await */
              s->func_state.frame.cur_sp[-1] = js_dup(arg);
          }
@@ -79,7 +79,7 @@ index ee278c5..8f36e51 100644
      }
      return JS_UNDEFINED;
  }
-@@ -23567,7 +23575,10 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
+@@ -23584,7 +23592,10 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
      req->resolving_funcs[1] = resolving_funcs[1];
      list_add_tail(&req->link, &s->queue);
      if (s->state != JS_ASYNC_GENERATOR_STATE_EXECUTING) {
@@ -91,7 +91,7 @@ index ee278c5..8f36e51 100644
      }
      return promise;
   fail:
-@@ -59361,6 +59372,16 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
+@@ -59468,6 +59479,16 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                           rt->promise_hook_opaque);
      }
      res = JS_Call(ctx, then, thenable, 2, vc(args));

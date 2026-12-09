@@ -34,7 +34,7 @@ part is reduced to what is left, and says so in its header.
 | 0080-0084 | Stack checks and an interrupt poll on paths the Telegram fork found. | Backports of John Preston's fork commits `57f61a1`, `a4727f8`, `5dfe7c8`, `cfb7229` and `5fd1959`. 0080 sits on upstream's `JS_IteratorNext1`. |
 | 0002 | An uncatchable error runs no script while it is built or propagates. | Re-derived: a native-frame InternalError is marked before its backtrace is built. |
 | 0003-0005 | Backports of the unmerged upstream PRs #1791, #1756 and #1857. | Rebased; still unmerged upstream. |
-| 0007, 0008, 0024 | String search and comparison, and the hash of long strings and ropes. | Rebased onto upstream's `memchr`, `memcmp` and cached string hash; their units are re-measured against the new base before the series lands. |
+| 0007, 0008, 0024 | String search and comparison, and the hash of long strings and ropes. | Rebased onto upstream's `memchr` scan and cached string hash, with their units measured on this base (each patch body has the fuel per unit). The comparison keeps `string_common_len` where upstream calls `memcmp`, which is dearer and reports no mismatch position. |
 | 0033 | The stack limit's overflow is uncatchable and polls at once. | Hand-ported onto upstream's `update_stack_limit`. |
 | 0022, 0026 | Mix the high bits of a number key's hash. | Dropped: `c8b37fa` keys every Map and Set key. |
 | 0040, 0044, 0048, 0049, 0054, 0094 | Fork and upstream use-after-free and slice fixes. | Dropped: `16ae782`, `4589fdb`, `b15a5f1`, `b3f3934`, `9520aeb`, `25a005b`. |
@@ -53,7 +53,7 @@ Numbers are final at merge, and gaps stay. 0095 (restactd#1578) is not in the se
 
 ## Memory-safety fixes ported from the Telegram fork
 
-Patches 0037, 0038, 0043, 0045 to 0047, 0050 to 0053, 0060 to 0074, 0080 to 0084 and 0086 to 0093 carry the fixes of TelegramMessenger/quickjs (John Preston, with two by Artem Kolnogorov), published in
+Patches 0037, 0038, 0041 to 0043, 0045 to 0047, 0050 to 0053, 0060 to 0074, 0080 to 0084 and 0086 to 0093 carry the fixes of TelegramMessenger/quickjs, each credited as its own header has it (John Preston, except 0045 by Arseny271 and 0063 by Artem Kolnogorov; 0037 is ours, the same change as John Preston's `fe1216f`, found independently), published in
 quickjs-ng/quickjs#1917 under "under a memory limit", for a script that fills the heap cap and so picks which allocation fails.
 One patch is one fork commit (or two that touch the same lines) and its header names the commit and the author. Out of memory
 is uncatchable, as in the fork: quickjs-ng `90aa2c4` came with the base, so the call ends `memory-limit` (ADR-0179). The one guard that

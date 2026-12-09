@@ -34,10 +34,10 @@ License: MIT
  1 file changed, 23 insertions(+), 8 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index f2f18ec..b4f2f26 100644
+index f609054..52e2f92 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -4221,6 +4221,7 @@ static void __JS_FreeAtom(JSRuntime *rt, uint32_t i)
+@@ -4233,6 +4233,7 @@ static void __JS_FreeAtom(JSRuntime *rt, uint32_t i)
  static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
  {
      JSRuntime *rt = ctx->rt;
@@ -45,7 +45,7 @@ index f2f18ec..b4f2f26 100644
      uint32_t n;
      if (is_num_string(&n, p)) {
          if (n <= JS_ATOM_MAX_INT) {
-@@ -4228,8 +4229,10 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
+@@ -4240,8 +4241,10 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
              return __JS_AtomFromUInt32(n);
          }
      }
@@ -58,7 +58,7 @@ index f2f18ec..b4f2f26 100644
  }
  
  /* JS_NewAtomStr for a string a script chose: the hash of a long one is charged and polled a chunk at a time, so a key
-@@ -4239,6 +4242,7 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
+@@ -4251,6 +4254,7 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
  static no_inline JSAtom JS_NewAtomStrPoll(JSContext *ctx, JSString *p)
  {
      JSRuntime *rt = ctx->rt;
@@ -66,7 +66,7 @@ index f2f18ec..b4f2f26 100644
      uint32_t n, h;
      if (is_num_string(&n, p)) {
          if (n <= JS_ATOM_MAX_INT) {
-@@ -4250,7 +4254,10 @@ static no_inline JSAtom JS_NewAtomStrPoll(JSContext *ctx, JSString *p)
+@@ -4262,7 +4266,10 @@ static no_inline JSAtom JS_NewAtomStrPoll(JSContext *ctx, JSString *p)
          js_free_string(rt, p);
          return JS_ATOM_NULL;
      }
@@ -78,7 +78,7 @@ index f2f18ec..b4f2f26 100644
  }
  
  /* `str` may be pure ASCII or UTF-8 encoded */
-@@ -4287,8 +4294,7 @@ JSAtom JS_NewAtomUInt32(JSContext *ctx, uint32_t n)
+@@ -4299,8 +4306,7 @@ JSAtom JS_NewAtomUInt32(JSContext *ctx, uint32_t n)
          JSValue val = js_new_string8_len(ctx, buf, len);
          if (JS_IsException(val))
              return JS_ATOM_NULL;
@@ -88,7 +88,7 @@ index f2f18ec..b4f2f26 100644
      }
  }
  
-@@ -4302,8 +4308,7 @@ static JSAtom JS_NewAtomInt64(JSContext *ctx, int64_t n)
+@@ -4314,8 +4320,7 @@ static JSAtom JS_NewAtomInt64(JSContext *ctx, int64_t n)
          JSValue val = js_new_string8_len(ctx, buf, len);
          if (JS_IsException(val))
              return JS_ATOM_NULL;
@@ -98,7 +98,7 @@ index f2f18ec..b4f2f26 100644
      }
  }
  
-@@ -11500,6 +11505,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
+@@ -11517,6 +11522,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                  /* faster to iterate */
                  while (cur_len > len) {
                      atom = JS_NewAtomUInt32(ctx, cur_len - 1);
@@ -107,7 +107,7 @@ index f2f18ec..b4f2f26 100644
                      ret = delete_property(ctx, p, atom);
                      JS_FreeAtom(ctx, atom);
                      if (unlikely(!ret)) {
-@@ -25789,7 +25796,9 @@ static __exception int emit_push_const(JSParseState *s, JSValue val,
+@@ -25806,7 +25813,9 @@ static __exception int emit_push_const(JSParseState *s, JSValue val,
          /* warning: JS_NewAtomStr frees the string value */
          js_dup(val);
          atom = JS_NewAtomStr(s->ctx, JS_VALUE_GET_STRING(val));
@@ -118,7 +118,7 @@ index f2f18ec..b4f2f26 100644
              emit_op(s, OP_push_atom_value);
              emit_u32(s, atom);
              return 0;
-@@ -34694,6 +34703,8 @@ static __exception int js_parse_source_element(JSParseState *s)
+@@ -34711,6 +34720,8 @@ static __exception int js_parse_source_element(JSParseState *s)
      return 0;
  }
  
@@ -127,7 +127,7 @@ index f2f18ec..b4f2f26 100644
  /* `filename` may be pure ASCII or UTF-8 encoded */
  static JSFunctionDef *js_new_function_def(JSContext *ctx,
                                            JSFunctionDef *parent,
-@@ -34759,6 +34770,10 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
+@@ -34776,6 +34787,10 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
      //fd->pc2line_last_line_num = line_num;
      //fd->pc2line_last_pc = 0;
  

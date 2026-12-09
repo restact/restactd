@@ -18,10 +18,10 @@ License: MIT
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index a47ec95..d4835f8 100644
+index 7bcf2bb..ed47ca6 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -11946,7 +11946,7 @@ retry:
+@@ -11963,7 +11963,7 @@ retry:
              } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
                  /* Instantiate property and retry (potentially useless) */
                  if (JS_AutoInitProperty(ctx, p1, prop, pr, prs))

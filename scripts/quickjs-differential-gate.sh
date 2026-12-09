@@ -15,7 +15,7 @@ dir="${1:?usage: quickjs-differential-gate.sh DIR}"
 CONTROL_TOLERANCE_PCT=0.001
 
 # The named rows, their medians and their causes are in ADR-0182 (Consequences and Approval).
-EXCEPTION_LIMITS="${QUICKJS_DIFF_EXCEPTION_LIMITS-proxy_own_keys_non_extensible/16=3.0 proxy_own_keys/16=2.6 map_has_rope/16=3.8 json_parse/2047=2.4 json_parse/2049=2.4 json_parse/100000=2.7}"
+EXCEPTION_LIMITS="${QUICKJS_DIFF_EXCEPTION_LIMITS-proxy_own_keys_non_extensible/16=3.0 proxy_own_keys/16=2.6 json_parse/2047=2.4 json_parse/2049=2.4 json_parse/100000=2.7}"
 
 shopt -s nullglob
 pairs=0

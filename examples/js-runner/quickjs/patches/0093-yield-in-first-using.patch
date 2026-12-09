@@ -23,10 +23,10 @@ License: MIT
  1 file changed, 10 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index b8a72d5..1e09f26 100644
+index b89b10b..00b9019 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -30656,6 +30656,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+@@ -30673,6 +30673,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
      JSContext *ctx = s->ctx;
      JSFunctionDef *fd = s->cur_func;
      JSAtom name = JS_ATOM_NULL;
@@ -35,7 +35,7 @@ index b8a72d5..1e09f26 100644
  
      for (;;) {
          if (s->token.val == TOK_IDENT) {
-@@ -30733,6 +30735,12 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+@@ -30750,6 +30752,12 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                                 stack instead of catch_offset. */
                              emit_goto(s, OP_catch,
                                  fd->scopes[fd->scope_level].using_label_catch);
@@ -48,7 +48,7 @@ index b8a72d5..1e09f26 100644
                          }
                          if (is_await)
                              fd->scopes[fd->scope_level].is_await_using = 1;
-@@ -30792,6 +30800,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+@@ -30809,6 +30817,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
          if (next_token(s))
              return -1;
      }

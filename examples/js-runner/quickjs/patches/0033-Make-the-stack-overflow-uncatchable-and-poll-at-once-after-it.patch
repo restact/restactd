@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 24 Nov 2026 12:00:00 -0600
-Subject: [PATCH] Make the stack overflow uncatchable and poll at once after
- it
+Subject: [PATCH] Make the stack overflow uncatchable and poll at once after it
 
 quickjs-ng a2563ad already keeps the stack limit on wasi, with a default size
 there, so a runtime on wasm32 checks its stack. This patch adds a comment to
@@ -42,7 +41,7 @@ License: MIT
  1 file changed, 41 insertions(+), 3 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index ab45361..18d63f1 100644
+index aaf31da..5eafc75 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -384,6 +384,7 @@ struct JSRuntime {
@@ -53,7 +52,7 @@ index ab45361..18d63f1 100644
      /* true if inside build_backtrace, to avoid recursing */
      bool in_build_stack_trace;
      /* true if inside JS_FreeRuntime */
-@@ -3285,6 +3286,8 @@ JSRuntime *JS_GetRuntime(JSContext *ctx)
+@@ -3296,6 +3297,8 @@ JSRuntime *JS_GetRuntime(JSContext *ctx)
  
  static void update_stack_limit(JSRuntime *rt)
  {
@@ -62,7 +61,7 @@ index ab45361..18d63f1 100644
      if (rt->stack_size == 0 || rt->stack_top < rt->stack_size) {
          rt->stack_limit = 0; /* no limit */
      } else {
-@@ -9199,7 +9202,41 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
+@@ -9216,7 +9219,41 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
  
  static JSValue JS_ThrowStackOverflow(JSContext *ctx)
  {
@@ -105,7 +104,7 @@ index ab45361..18d63f1 100644
  }
  
  static JSValue JS_ThrowTypeErrorNotAConstructor(JSContext *ctx,
-@@ -9299,7 +9336,8 @@ static void JS_ThrowInterrupted(JSContext *ctx)
+@@ -9316,7 +9353,8 @@ static void JS_ThrowInterrupted(JSContext *ctx)
  static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
  {
      JSRuntime *rt = ctx->rt;
@@ -115,7 +114,7 @@ index ab45361..18d63f1 100644
      if (rt->interrupt_handler) {
          if (rt->interrupt_handler(ctx, rt->interrupt_opaque)) {
              JS_ThrowInterrupted(ctx);
-@@ -51870,7 +51908,7 @@ static int js_regexp_charge(void *opaque, int steps)
+@@ -51925,7 +51963,7 @@ static int js_regexp_charge(void *opaque, int steps)
      ctx->interrupt_counter -= steps >> 1;
      if (ctx->interrupt_counter > 0)
          return 0;

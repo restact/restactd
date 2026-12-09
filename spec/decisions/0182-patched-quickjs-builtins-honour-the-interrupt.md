@@ -301,8 +301,8 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
   where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except the named rows in
-  `scripts/quickjs-differential-gate.sh`, up to 3.8%: `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6,
-  `map_has_rope/16` 3.8, `json_parse/2047` and `/2049` 2.4, `json_parse/100000` 2.7 (Approval). A row is gated on the
+  `scripts/quickjs-differential-gate.sh`, up to 3.0%: `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6,
+  `json_parse/2047` and `/2049` 2.4, `json_parse/100000` 2.7 (Approval). A row is gated on the
   overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses (the shape
   hash mixes in the prototype pointer, a Map or Set key hashes its object pointer), so one layout moves a row's fuel, and
   the overhead, by 1 to 1.5 points with no change to the code. The script builds both runners at each offset (0 to 112

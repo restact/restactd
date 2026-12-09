@@ -19,10 +19,10 @@ License: MIT
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 2742858..7a073ba 100644
+index 10e7daa..8ed7a4d 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -29328,7 +29328,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
+@@ -29345,7 +29345,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                                  fd->byte_code.buf[fd->last_opcode_pos] = opcode;
                              }
                          }

@@ -19,10 +19,10 @@ License: MIT
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 7a073ba..b8a72d5 100644
+index 8ed7a4d..b89b10b 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -28498,7 +28498,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
+@@ -28515,7 +28515,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
              int prop_type;
              if (s->token.val == TOK_ELLIPSIS) {
                  if (!has_ellipsis) {
@@ -31,7 +31,7 @@ index 7a073ba..b8a72d5 100644
                      return -1;
                  }
                  if (next_token(s))
-@@ -28537,7 +28537,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
+@@ -28554,7 +28554,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
              label_lvalue = -1;
              depth_lvalue = 0;
              if (prop_type == PROP_TYPE_IDENT) {

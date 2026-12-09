@@ -22,10 +22,10 @@ License: MIT
  1 file changed, 15 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index ae8b543..b8d6721 100644
+index 149b8a1..f31d03d 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2647,9 +2647,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
+@@ -2658,9 +2658,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
      rt->sab_funcs = *sf;
  }
  
@@ -37,7 +37,7 @@ index ae8b543..b8d6721 100644
  {
      JSRuntime *rt = ctx->rt;
      JSJobEntry *e;
-@@ -2657,7 +2656,10 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+@@ -2668,7 +2667,10 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
  
      assert(!rt->in_free);
  
@@ -49,7 +49,7 @@ index ae8b543..b8d6721 100644
      if (!e)
          return -1;
      e->ctx = ctx;
-@@ -2670,6 +2672,13 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+@@ -2681,6 +2683,13 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
      return 0;
  }
  
@@ -63,7 +63,7 @@ index ae8b543..b8d6721 100644
  bool JS_IsJobPending(JSRuntime *rt)
  {
      return !list_empty(&rt->job_list);
-@@ -67168,7 +67177,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67275,7 +67284,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
                  JSValueConst args[2];
                  args[0] = fre->cb;
                  args[1] = fre->held_val;

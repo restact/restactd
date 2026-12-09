@@ -18,10 +18,10 @@ License: MIT
  1 file changed, 5 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 5b4c919..fea8d11 100644
+index 0156d56..42a1027 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9945,6 +9945,11 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
+@@ -9962,6 +9962,11 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
      p = JS_VALUE_GET_OBJ(obj);
      if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
          JSBoundFunction *s = p->u.bound_function;

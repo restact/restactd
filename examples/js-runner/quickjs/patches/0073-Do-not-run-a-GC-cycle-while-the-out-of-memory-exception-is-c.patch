@@ -43,10 +43,10 @@ License: MIT
  1 file changed, 3 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index a967bc1..b5ab3e0 100644
+index dfdd708..b16ff9f 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -1725,6 +1725,9 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
+@@ -1736,6 +1736,9 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
                  rt->malloc_gc_threshold);
  #endif
      if (force_gc) {

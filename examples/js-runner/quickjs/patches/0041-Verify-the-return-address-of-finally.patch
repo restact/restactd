@@ -23,10 +23,10 @@ License: MIT
  1 file changed, 53 insertions(+), 10 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b9f2aff..fa45e03 100644
+index 597763c..e052f08 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -38487,6 +38487,9 @@ typedef struct StackSizeState {
+@@ -38504,6 +38504,9 @@ typedef struct StackSizeState {
      int stack_len_max;
      uint16_t *stack_level_tab;
      int32_t *catch_pos_tab;
@@ -36,7 +36,7 @@ index b9f2aff..fa45e03 100644
      int *pc_stack;
      int pc_stack_len;
      int pc_stack_size;
-@@ -38494,7 +38497,8 @@ typedef struct StackSizeState {
+@@ -38511,7 +38514,8 @@ typedef struct StackSizeState {
  
  /* 'op' is only used for error indication */
  static __exception int ss_check(JSContext *ctx, StackSizeState *s,
@@ -46,7 +46,7 @@ index b9f2aff..fa45e03 100644
  {
      if ((unsigned)pos >= s->bc_len) {
          JS_ThrowInternalError(ctx, "bytecode buffer overflow (op=%d, pc=%d)", op, pos);
-@@ -38517,6 +38521,10 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
+@@ -38534,6 +38538,10 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
              JS_ThrowInternalError(ctx, "inconsistent catch position: %d %d (pc=%d)",
                                    s->catch_pos_tab[pos], catch_pos, pos);
              return -1;
@@ -57,7 +57,7 @@ index b9f2aff..fa45e03 100644
          } else {
              return 0;
          }
-@@ -38525,6 +38533,7 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
+@@ -38542,6 +38550,7 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
      /* mark as explored and store the stack size */
      s->stack_level_tab[pos] = stack_len;
      s->catch_pos_tab[pos] = catch_pos;
@@ -65,7 +65,7 @@ index b9f2aff..fa45e03 100644
  
      /* queue the new PC to explore */
      if (js_resize_array(ctx, (void **)&s->pc_stack, sizeof(s->pc_stack[0]),
-@@ -38540,6 +38549,7 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38557,6 +38566,7 @@ static __exception int compute_stack_size(JSContext *ctx,
  {
      StackSizeState s_s, *s = &s_s;
      int i, diff, n_pop, pos_next, stack_len, pos, op, catch_pos, catch_level;
@@ -73,7 +73,7 @@ index b9f2aff..fa45e03 100644
      const JSOpCode *oi;
      const uint8_t *bc_buf;
  
-@@ -38553,22 +38563,31 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38570,22 +38580,31 @@ static __exception int compute_stack_size(JSContext *ctx,
      for(i = 0; i < s->bc_len; i++)
          s->stack_level_tab[i] = 0xffff;
      s->pc_stack = NULL;
@@ -106,7 +106,7 @@ index b9f2aff..fa45e03 100644
          op = bc_buf[pos];
          if (op == 0 || op >= OP_COUNT) {
              JS_ThrowInternalError(ctx, "invalid opcode (op=%d, pc=%d)", op, pos);
-@@ -38596,6 +38615,14 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38613,6 +38632,14 @@ static __exception int compute_stack_size(JSContext *ctx,
              JS_ThrowInternalError(ctx, "stack underflow (op=%d, pc=%d)", op, pos);
              goto fail;
          }
@@ -121,7 +121,7 @@ index b9f2aff..fa45e03 100644
          stack_len += oi->n_push - n_pop;
          if (stack_len > s->stack_len_max) {
              s->stack_len_max = stack_len;
-@@ -38629,41 +38656,51 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38646,41 +38673,51 @@ static __exception int compute_stack_size(JSContext *ctx,
          case OP_if_true8:
          case OP_if_false8:
              diff = (int8_t)bc_buf[pos + 1];
@@ -180,7 +180,7 @@ index b9f2aff..fa45e03 100644
                  goto fail;
              catch_pos = pos;
              break;
-@@ -38713,17 +38750,23 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38730,17 +38767,23 @@ static __exception int compute_stack_size(JSContext *ctx,
          default:
              break;
          }
