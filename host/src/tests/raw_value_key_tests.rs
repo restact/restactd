@@ -30,6 +30,8 @@ fn bodies() -> Vec<(&'static str, String)> {
         ("nested object", format!(r#"{{"p":{{"q":{{"{KEY}":"x"}}}}}}"#)),
         ("inside an array", format!(r#"{{"p":[1,{{"{KEY}":"x"}}]}}"#)),
         ("beside other members", format!(r#"{{"p":{{"ok":1,"{KEY}":"x"}}}}"#)),
+        // "!" sorts before "$": the name is not first in a store's key order (jsonb orders by length, then bytes).
+        ("after a member that sorts first", format!(r#"{{"p":{{"!":1,"{KEY}":"x"}}}}"#)),
         ("as the property name", format!(r#"{{"{KEY}":"x"}}"#)),
         ("with a non-string payload", format!(r#"{{"p":{{"{KEY}":1}}}}"#)),
     ]
