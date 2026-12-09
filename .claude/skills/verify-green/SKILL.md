@@ -13,7 +13,7 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 
 | Tier | Command | Mirrors CI job | Runs locally? |
 |---|---|---|---|
-| Static guards | `make ci-static` (toolchain pin, old-name, bin-name, sdk-wit, bindings, openapi-validate, js-test, classify self-test, workflow lint (actionlint + zizmor), check-c4 (the C4 model against the source tree), adr-check; compiles no crate) | `static` (arc-light; runs on every PR, docs-only included) | yes |
+| Static guards | `make ci-static` (toolchain pin, old-name, bin-name, sdk-wit, bindings, openapi-validate, js-test, classify self-test, workflow lint (actionlint + zizmor), check-c4 (the C4 model against the source tree), adr-check; compiles no crate) | `static` (runs on every PR, docs-only included) | yes |
 | Unit + lint | `make clippy` + `cargo test -p <pkg> [filter]` | part of `lint-test` (workspace minus restactd) | yes |
 | restactd's whole suite | `make host-tests` (builds both runners + examples; JS/PY/DEMO/SDK required; ~10 min) | the `suites-host` job (`host-tests.sh`) | yes |
 | Full gate | `make ci` (`ci-static`, `check-unsafe`, clippy + clippy-otel/-postgres/-openbao + clippy-guests, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + the `suites-host` job + `supply-chain` + `plugins-static` | yes |

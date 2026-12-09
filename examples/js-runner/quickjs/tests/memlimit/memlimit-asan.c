@@ -1,10 +1,13 @@
-/* Memory-limit cells for the QuickJS engine, each named by the Telegram fork commit whose fix it checks
- * (TelegramMessenger/quickjs, MIT). Run one cell per process: ./memlimit-asan <cell>; a fault under
- * AddressSanitizer, a failed assert or a leak abort is a failing cell. Built by run.sh. */
+/* Memory cells for the QuickJS engine, each named by the Telegram fork or quickjs-ng (cng) commit whose fix it checks
+ * (TelegramMessenger/quickjs, quickjs-ng/quickjs, MIT). Most fail the allocator at every point of a script; the rest run
+ * a script that reaches a memory fix with no failed allocation. Run one cell per process: ./memlimit-asan <cell>; a
+ * fault under AddressSanitizer, a failed assert or a leak abort is a failing cell. Built by run.sh. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <signal.h>
+#include <unistd.h>
 #include "quickjs.h"
 #include "cutils.h"
 
@@ -1237,6 +1240,103 @@ static void cng1844_weak_map_symbol_values_finalizer(void)
     }
 }
 
+/* a global regexp recompiled from its own lastIndex (quickjs-ng 3d5cb14): the match of String.prototype.replace with a global
+ * regexp must read its bytecode after lastIndex, whose valueOf may recompile the regexp and free the old bytecode */
+static void cng1827_regexp_delete_recompile_in_last_index(void)
+{
+    static const char code[] =
+        "var regexp = new RegExp('a', 'g'), unrelated;\n"
+        "Object.defineProperty(regexp, 'constructor', { get() {\n"
+        "  regexp.lastIndex = { valueOf() { regexp.compile('b', 'g'); unrelated = new RegExp('c', 'g'); return 0; } };\n"
+        "  return RegExp;\n"
+        "} });\n"
+        "if ('ccc'.replace(regexp, '') !== 'ccc') throw new Error('wrong result');\n"
+        "if (regexp.source !== 'b' || unrelated.source !== 'c') throw new Error('wrong regexps');\n";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* the first call declines, so the one that stops the call comes at least one pass in */
+static int interrupt_on_second_call(JSRuntime *rt, void *opaque)
+{
+    return ++*(int *)opaque >= 2;
+}
+
+/* find, findIndex, findLast and findLastIndex release the element at the end of each pass; an interrupt that stops the call
+ * at the next pass must not release it again (quickjs-ng e22ce4d). The array holds each object once, so a second release
+ * frees an object the array still owns and the teardown touches it. The loop and each call poll once, so which of the two
+ * the handler's second call lands on depends on the parity of the polls before it: the preamble polls shift it, and the
+ * cell runs both parities. */
+static void cng1826_array_find_interrupt_frees_the_element_once(void)
+{
+    static const char *const calls[] = {
+        "a.find(Array.isArray)", "a.findIndex(Array.isArray)", "a.findLast(Array.isArray)", "a.findLastIndex(Array.isArray)",
+    };
+    size_t i, shift;
+    for (i = 0; i < countof(calls); i++) {
+        for (shift = 0; shift < 2; shift++) {
+            char code[256];
+            int polls = 0;
+            JSRuntime *rt = new_runtime();
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue ret = eval(ctx, "var a = Array.from({ length: 60000 }, () => ({}));");
+            assert(!JS_IsException(ret));
+            JS_FreeValue(ctx, ret);
+            JS_SetInterruptHandler(rt, interrupt_on_second_call, &polls);
+            snprintf(code, sizeof(code), "%s%s;", shift ? "Array.isArray(1); " : "", calls[i]);
+            ret = eval(ctx, code);
+            /* the interrupt did stop the call, past its first pass */
+            assert(JS_IsException(ret) && polls >= 2);
+            JS_FreeValue(ctx, ret);
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_SetInterruptHandler(rt, NULL, NULL);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+}
+
+static void spin_watchdog(int sig)
+{
+    static const char msg[] = "Assertion failed: compiling a \\p{Script=...} class never returned after a failed allocation\n";
+    (void)sig;
+    if (write(2, msg, sizeof(msg) - 1) < 0) {}
+    _exit(1);
+}
+
+/* unicode_script() ended its failure path with a jump to itself, so a refused allocation while a script class compiled spun
+ * (Script=) or freed the same buffers again (Script_Extensions=); the watchdog turns the spin into a failing cell
+ * (quickjs-ng 081d50c). */
+static void cng081d50c_unicode_script_allocation_failure(void)
+{
+    signal(SIGALRM, spin_watchdog);
+    alarm(60);
+    sweep_compile("[/\\p{sc=Latin}/u, /\\p{scx=Latin}/u, /[\\p{Script=Greek}x]/v, /\\p{scx=Common}/u, /\\p{sc=Unknown}/u].length;",
+                  JS_EVAL_TYPE_GLOBAL);
+    alarm(0);
+}
+
+/* the same failure with only Script_Extensions classes, refused from the last allocation down: an unfixed engine spins
+ * at the first refusal that leaves no buffer to free (the sweep above hits that one first and never gets further), and
+ * a later refusal frees the two buffers again, which ASan reports as a use after free instead of waiting out the
+ * watchdog */
+static void cng081d50c_unicode_script_extensions_allocation_failure(void)
+{
+    static const char src[] = "[/\\p{scx=Latin}/u, /\\p{scx=Common}/u, /[\\p{scx=Greek}x]/v].length;";
+    long n, requests = compile_with_alloc_failure(src, JS_EVAL_TYPE_GLOBAL, 0);
+    assert(requests > 0);
+    signal(SIGALRM, spin_watchdog);
+    alarm(60);
+    for (n = requests; n >= 1; n--)
+        compile_with_alloc_failure(src, JS_EVAL_TYPE_GLOBAL, n);
+    alarm(0);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1267,6 +1367,10 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c397b59c_promise_combinator_out_of_memory),
     CELL(c397dc5f_set_property_lazy_prototype_out_of_memory),
     CELL(cng1844_weak_map_symbol_values_finalizer),
+    CELL(cng1827_regexp_delete_recompile_in_last_index),
+    CELL(cng1826_array_find_interrupt_frees_the_element_once),
+    CELL(cng081d50c_unicode_script_allocation_failure),
+    CELL(cng081d50c_unicode_script_extensions_allocation_failure),
 };
 
 int main(int argc, char **argv)

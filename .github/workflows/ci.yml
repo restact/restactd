@@ -4,7 +4,7 @@
 # Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites-host job's
 # tests + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
 # `make plugins-e2e` cover the rest; the SDK world builds are lint-test-only):
-#   classify       arc-light   decides `heavy`: manual and scheduled runs and pushes to other refs are always heavy, a push to main is
+#   classify                   decides `heavy`: manual and scheduled runs and pushes to other refs are always heavy, a push to main is
 #                              heavy unless last-green..HEAD is docs-only, where last-green is the head_sha
 #                              of the newest successful main push run (scripts/ci/last-green-main.sh,
 #                              restact#675; no such run, or one that is not an ancestor of HEAD, is heavy), a DRAFT PR is never
@@ -23,22 +23,22 @@
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
 #                              use of shared_state); a heavy push, manual runs and any classify failure run all
 #                              of them, because the jobs and scripts/ci/lanes.sh test `!= 'false'`, so an unset output runs.
-#   static         arc-light   always runs, docs-only PRs included, and waits on nothing: toolchain-pin / old-name / bin-name /
+#   static                     always runs, docs-only PRs included, and waits on nothing: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
 #                              validator, the playground JS tests, adr-check, the classify self-test, `make check-calibration-inputs` (the wasm-runner calibration's recorded input fingerprint), `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree), `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs), `make ci-result-test` (the verdict script of `suites`) and `make check-ci-jobs` (this graph). Builds no crate.
-#   plugins-static arc-light   always runs, waits on nothing: skill lint + vendored-copy drift (reads docs/) + the distilled-sources review gate (plugins/tools/check-sources-reviewed.sh).
-#   supply-chain   arc-light   always runs, waits on nothing: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
-#   gate           arc-restact heavy: the compile gate, `make check-unsafe` and `cargo clippy --workspace --all-targets`, alone and
+#   plugins-static             always runs, waits on nothing: skill lint + vendored-copy drift (reads docs/) + the distilled-sources review gate (plugins/tools/check-sources-reviewed.sh).
+#   supply-chain               always runs, waits on nothing: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
+#   gate                       heavy: the compile gate, `make check-unsafe` and `cargo clippy --workspace --all-targets`, alone and
 #                              on lint-test's rust-cache entry (restore only). Every heavy job below waits on it.
-#   lint-test      arc-restact heavy, runs alongside gate: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
+#   lint-test                  heavy, runs alongside gate: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, its docs build and its package check, `cargo test --workspace --exclude restactd`
 #                              (conformance, mcp), both runners' native tests, the wasm-runner pair's clippy (its tests run in the `wasm-runner` job) and, gated on `quickjs_asan`, the
 #                              vendored QuickJS memory-limit cells under ASan and UBSan (`make quickjs-memlimit-asan`).
-#   suites-host    arc-restact heavy, needs gate: builds the JS and Python runner TCBs and the examples as REQUIRED steps,
+#   suites-host                heavy, needs gate: builds the JS and Python runner TCBs and the examples as REQUIRED steps,
 #                              then runs restactd's whole suite once (scripts/ci/host-tests.sh,
 #                              RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, runs the integration binaries concurrently
 #                              under cargo-nextest; `make host-tests` locally).
-#   suites-lanes   arc-restact heavy, needs gate: the same three required builds, then every black-box suite listed in
+#   suites-lanes               heavy, needs gate: the same three required builds, then every black-box suite listed in
 #                              scripts/ci/lanes.txt, run by scripts/ci/lanes.sh (`make suites` locally) with RESTACT_REQUIRE_JS/PY=1
 #                              (a missing runner FAILS instead of skipping) on both executor backends, plus the
 #                              `restact mcp` bridge suites (only when `mcp` is true) and plugins-e2e, the `restact` CLI
@@ -46,32 +46,22 @@
 #                              RESTACT_LANES (repo variable RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in
 #                              three concurrent lanes; the job and step timeouts follow it (serial 130/120 min, 3 lanes 75/65).
 #                              Each suites job restores and, on main, saves its own rust-cache entry (the nightly does neither).
-#   suites         arc-light   the required check ("spike-smoke + conformance (JS + Python required)"): a verdict over classify,
+#   suites                     the required check ("spike-smoke + conformance (JS + Python required)"): a verdict over classify,
 #                              gate, suites-host and suites-lanes (scripts/ci/ci-result.sh on toJSON(needs)). It passes when classify
 #                              said `heavy` is false or every part succeeded, so a part skipped behind a red gate fails it. It runs
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
-#   postgres       arc-restact heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
-#   wasm-runner    arc-restact heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
-#   otel           arc-restact heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
+#   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
+#   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
+#   otel                       heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
 # The heavy jobs start only when `gate` SUCCEEDED (a red or skipped gate starts nothing). The gate is a
 # few minutes against lint-test's 13 to 31, and catches most clippy failures before the 36 to 54 minutes of heavy jobs
 # start; lint-test runs alongside it and nothing waits on lint-test.
 #
-# Runner routing (restact#470): ARC only while the repository is private; once it is public, or when the payload
-# does not say, every job runs hosted on `ubuntu-latest`, with no edit on the day it flips. Scheduled runs carry
-# the repository's details too: https://github.blog/changelog/2022-09-27-github-actions-additional-information-available-in-github-event-payload-for-scheduled-workflow-runs
-# A cost switch, NOT a security control: a pull request runs its own copy of this file. The control is runner
-# registration: the self-hosted runners are not registered to a public repository. The first step of each job
-# asks the API whether the repository is private and fails closed unless it is (defence in depth against our own
-# misconfiguration); `make check-runner-routing` pins the expression and that step.
-#
-# Runners (self-hosted ARC on discovery): the heavy jobs run on `arc-restact` (one runner, 6
-# dedicated CPUs, request = limit, because restactd enforces a hard 2000 ms per-verb deadline).
-# A job runs on `arc-light` (the org's shared 1-CPU set, restact#344) only if it builds and boots no
-# host, runs no wasm verb, runs no smoke/e2e/black-box suite and needs no Docker. Every job carries
-# a `timeout-minutes`, and every heavy job brackets itself with scripts/ci/cpu-probe.sh so the
-# cgroup CFS throttling counters show whether the 408 flakes (restact#342) are CPU-quota throttling.
+# Runners: every job runs on a GitHub-hosted `ubuntu-26.04` runner (the image is pinned, never `-latest`);
+# `make check-runner-routing` refuses any other label and any job without a `timeout-minutes`. The 4-vCPU hosted VM
+# shares its host, and restactd enforces a hard 2000 ms per-verb deadline, so every heavy job brackets itself with
+# scripts/ci/cpu-probe.sh: the VM's steal and iowait counters show whether the 408 flakes (restact#342) are a noisy neighbour.
 #
 # NOTE — no `cargo fmt --check`: this codebase is intentionally NOT rustfmt-
 # formatted (rustfmt.toml sets disable_all_formatting; default rustfmt would rewrite
@@ -128,7 +118,7 @@ env:
 jobs:
   classify:
     name: classify changes (docs-only PRs skip the heavy jobs)
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     # pull-requests: read for the live draft lookup (scripts/ci/pr-draft.sh); the job-level grant
     # replaces the workflow default, so contents stays listed.
@@ -145,20 +135,6 @@ jobs:
       mcp: ${{ steps.c.outputs.mcp }}
       quickjs_asan: ${{ steps.c.outputs.quickjs_asan }}
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && 1 || 0 }}   # 0 (full history) for a PR (merge base) and a push (so the last-green base commit is present); `&& 0 ||` would always yield 1, since 0 is falsy
@@ -190,27 +166,13 @@ jobs:
           scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
-  # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
+  # they run ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
   static:
     name: static guards + openapi + playground + adr-check
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
-    timeout-minutes: 15  # about 8 min on the light runner, plus headroom
+    timeout-minutes: 15  # about 9 min, plus headroom
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -252,7 +214,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: workflows lint clean (actionlint + shellcheck, zizmor)
         run: make workflow-lint
-      - name: no pull-request job can reach an ARC runner from a fork or the public repo
+      - name: every job runs on a pinned GitHub-hosted runner and has a timeout
         run: make check-runner-routing
       - name: every STATIC_GATES entry has a step in this job
         run: make check-static-gates
@@ -339,8 +301,6 @@ jobs:
       # Every scripts/release/*-test.sh but package-check-test.sh: package-test, release-runners-test, crate-metadata-test, build-target-test, ...
       - name: release tooling static tests
         run: make release-static
-      - name: persistent workdir self-test
-        run: make ci-workdir-test
       - name: bootstrap static check
         run: make bootstrap-test
       - name: env-namespace guard (host vs client)
@@ -378,44 +338,15 @@ jobs:
 
   lint-test:
     name: clippy + unit tests
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 45  # a run on an old rust-cache takes about 30; the weekly wipe makes one PR run fully cold
+    timeout-minutes: 45  # a run on an old rust-cache takes about 30; a cold one takes longer
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # restact#367b: PR runs build in a persistent checkout on a host volume so cargo is incremental.
-      # Rulings: main and workflow_dispatch never use the volume (they keep rust-cache exactly as
-      # before) and the nightly (schedule) uses neither the volume nor rust-cache; the weekly wipe (--weekly-wipe, here only) makes the
-      # next PR run fully cold; the ADR-0119 compile cache (~/.cache/restactd) never persists, and the
-      # script fails the job if one exists. Dependabot PRs stay on rust-cache (a third-party writer).
-      # Repository variable RESTACT_CI_WORKDIR=off is the kill switch. Any attach failure falls back
-      # to mode=cache, which is the rust-cache path below.
-      - name: persistent workdir (PR only)
-        id: ws
-        if: >-
-          github.event_name == 'pull_request'
-          && runner.environment == 'self-hosted'
-          && github.event.pull_request.user.login != 'dependabot[bot]'
-          && vars.RESTACT_CI_WORKDIR != 'off'
-        run: scripts/ci/workdir.sh attach --weekly-wipe
-      - name: cpu throttling probe (start)
+      - name: cpu probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
@@ -428,7 +359,7 @@ jobs:
       # cache-workspace-crates: false): each workspace's own crates, the runners included, are
       # recompiled every run, and cargo's fingerprints cover changed sources.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
@@ -452,7 +383,7 @@ jobs:
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the
       # default workspace clippy above does NOT compile it (ADR-0087 D2, review-
       # B6-c7b.md m-7). It needs no external service (unlike `postgres`, gated
-      # in its own job with a Docker sidecar), so a plain clippy step here is
+      # in its own job with a Docker service container), so a plain clippy step here is
       # cheapest.
       - name: clippy (--features openbao, warnings are errors)
         run: cargo clippy -p restactd --features openbao --all-targets -- -D warnings
@@ -525,7 +456,7 @@ jobs:
       - name: QuickJS memory-limit cells under ASan and UBSan (ADR-0182)
         if: ${{ needs.classify.outputs.quickjs_asan != 'false' }}
         run: make quickjs-memlimit-asan
-      - name: cpu throttling probe (end)
+      - name: cpu probe (end)
         if: always()
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
@@ -536,43 +467,20 @@ jobs:
   # workspaces) and is restore-only: a job that saves a second entry would only crowd the repository's cache budget.
   gate:
     name: compile gate (check-unsafe + workspace clippy)
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 15  # about 3 min warm, 6 cold
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # persistent PR workdir: see lint-test's attach step
-      - name: persistent workdir (PR only)
-        id: ws
-        if: >-
-          github.event_name == 'pull_request'
-          && runner.environment == 'self-hosted'
-          && github.event.pull_request.user.login != 'dependabot[bot]'
-          && vars.RESTACT_CI_WORKDIR != 'off'
-        run: scripts/ci/workdir.sh attach
-      - name: cpu throttling probe (start)
+      - name: cpu probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         with:
           shared-key: lint-test
           save-if: false
@@ -587,7 +495,7 @@ jobs:
         run: make check-unsafe
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cpu throttling probe (end)
+      - name: cpu probe (end)
         if: always()
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
@@ -596,46 +504,23 @@ jobs:
   # `suites` below reads both results.
   suites-host:
     name: restactd tests (JS + Python required)
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     # About 26 to 30 min of tests on a fast VM, 41 on the slowest hosted one, plus setup and the guest builds.
     timeout-minutes: 70
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # persistent PR workdir: see lint-test's attach step
-      - name: persistent workdir (PR only)
-        id: ws
-        if: >-
-          github.event_name == 'pull_request'
-          && runner.environment == 'self-hosted'
-          && github.event.pull_request.user.login != 'dependabot[bot]'
-          && vars.RESTACT_CI_WORKDIR != 'off'
-        run: scripts/ci/workdir.sh attach
-      - name: cpu throttling probe (start)
+      - name: cpu probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # Each suites job has its own entry, since suites-lanes also builds the CLI and the conformance runner. Main alone
       # saves (see lint-test's rust-cache step); at 1.3-1.5 GB an entry, a generation still fits the 10 GB cap.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         with:
           shared-key: suites-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -703,7 +588,7 @@ jobs:
           RESTACT_REQUIRE_JS: '1'
           RESTACT_REQUIRE_PY: '1'
         run: scripts/ci/host-tests.sh
-      - name: cpu throttling probe (end)
+      - name: cpu probe (end)
         if: always()
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
@@ -711,46 +596,23 @@ jobs:
   # Every black-box suite, from the one manifest scripts/ci/lanes.txt (`make suites` runs the same script). Runs beside suites-host.
   suites-lanes:
     name: black-box suites (JS + Python required)
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     # Three lanes take about 31 min on a fast VM and 43 on the slowest hosted one; one serial lane takes about 74 and
     # 111. Both timeouts follow the lane count, and the step's stays shorter than the job's so the log upload runs.
     timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 75 }}
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # persistent PR workdir: see lint-test's attach step
-      - name: persistent workdir (PR only)
-        id: ws
-        if: >-
-          github.event_name == 'pull_request'
-          && runner.environment == 'self-hosted'
-          && github.event.pull_request.user.login != 'dependabot[bot]'
-          && vars.RESTACT_CI_WORKDIR != 'off'
-        run: scripts/ci/workdir.sh attach
-      - name: cpu throttling probe (start)
+      - name: cpu probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # Its own entry, saved from main only; see suites-host's rust-cache step.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         with:
           shared-key: suites-lanes
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -832,7 +694,7 @@ jobs:
             ${{ runner.temp }}/lanes/*/tmp/restact-*/*.log
           retention-days: 7
           if-no-files-found: ignore
-      - name: cpu throttling probe (end)
+      - name: cpu probe (end)
         if: always()
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
@@ -841,28 +703,14 @@ jobs:
   # when classify said the run needs none of them. GitHub counts a skipped job as passing, so a part skipped behind
   # a red gate would let the check through. It runs on `!cancelled()`: in a cancelled run it ends cancelled, which
   # blocks a merge without a red failure from a dead run; in a live run the script fails a part that was cancelled
-  # (a timeout). It builds nothing, so it takes the light runner.
+  # (a timeout). It builds nothing.
   suites:
     name: spike-smoke + conformance (JS + Python required)
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     needs: [classify, gate, suites-host, suites-lanes]
     if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -881,26 +729,11 @@ jobs:
   # breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift
-    # The org's shared light scale set (restact#344): no restactd, no verb, no Docker, so no wall-clock
-    # deadline to protect. It fits beside any heavy job, so this no longer queues behind one.
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    # No restactd, no verb, no Docker, so no wall-clock deadline to protect.
+    runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -930,15 +763,10 @@ jobs:
 
   postgres:
     name: postgres backend — active-active (ADR-0050)
-    # Self-hosted while the repository is private (public: hosted, whose image has Docker). The ARC
-    # runner pods carry a per-pod Docker-in-Docker sidecar (stackumi/infra `arc/README.md`, "Docker
-    # in the runner pod"); the service container below is started against that sidecar's daemon, and
-    # its published port lands in the pod's own network namespace, which the runner container shares,
-    # so 127.0.0.1:5432 below means the same thing it means on a hosted runner.
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
-    # Passing runs take 22-25 minutes on arc-restact and up to 21 on a hosted runner.
+    # Passing runs take up to 25 minutes.
     timeout-minutes: 35
     services:
       postgres:
@@ -954,47 +782,21 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
-      # The daemon proof. `services:` above has ALREADY had to talk to the sidecar by
-      # the time any step runs (the runner starts service containers before step 1),
-      # so a failure there is a job-setup failure with a less obvious message; this
-      # step puts the daemon's own identity in the log where a human can read it, and
-      # is the documented verification for the dind sidecar.
-      - name: docker info (proves the dind sidecar's daemon is reachable)
+      # `services:` above starts before step 1, so a daemon failure is a job-setup failure with a less obvious
+      # message; this step puts the daemon's identity in the log.
+      - name: docker info (proves the Docker daemon is reachable)
         run: docker info
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # persistent PR workdir: see lint-test's attach step
-      - name: persistent workdir (PR only)
-        id: ws
-        if: >-
-          github.event_name == 'pull_request'
-          && runner.environment == 'self-hosted'
-          && github.event.pull_request.user.login != 'dependabot[bot]'
-          && vars.RESTACT_CI_WORKDIR != 'off'
-        run: scripts/ci/workdir.sh attach
-      - name: cpu throttling probe (start)
+      - name: cpu probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
       # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
@@ -1125,7 +927,7 @@ jobs:
           RESTACT_TEST_REQUIRE_PG: "1"
           RESTACT_QUERY_TEST_ONLY_PG: "1"
         run: bash scripts/query-test.sh
-      - name: cpu throttling probe (end)
+      - name: cpu probe (end)
         if: always()
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
@@ -1138,45 +940,22 @@ jobs:
     # bound on :0 (never a real collector — CI opens no socket to one, ADR-0100
     # D2 residual) and deploy JS verbs, so the JS runner is built first and
     # RESTACT_REQUIRE_JS=1 turns a missing runner into a failure, not a skip.
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.otel != 'false' }}
     timeout-minutes: 25
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # persistent PR workdir: see lint-test's attach step
-      - name: persistent workdir (PR only)
-        id: ws
-        if: >-
-          github.event_name == 'pull_request'
-          && runner.environment == 'self-hosted'
-          && github.event.pull_request.user.login != 'dependabot[bot]'
-          && vars.RESTACT_CI_WORKDIR != 'off'
-        run: scripts/ci/workdir.sh attach
-      - name: cpu throttling probe (start)
+      - name: cpu probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
       # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
@@ -1195,7 +974,7 @@ jobs:
       # binaries that mention otel (any case) or are adr0100_*; everything else runs without it in host-tests.sh (restact#873).
       - name: host tests (--features otel, narrowed, JS required)
         run: scripts/ci/otel-tests.sh
-      - name: cpu throttling probe (end)
+      - name: cpu probe (end)
         if: always()
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
@@ -1204,44 +983,21 @@ jobs:
     name: wasm-runner pair — tests (ADR-0162)
     # The pair's native tests under both feature sets, then the harness against the built pair. Its own job, because a cold
     # run (two LTO wasm32 Wasmtime builds, then a native Wasmtime + Cranelift harness) does not fit beside lint-test's 30 minutes.
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.wasm_runner != 'false' }}
     timeout-minutes: 30
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # persistent PR workdir: see lint-test's attach step
-      - name: persistent workdir (PR only)
-        id: ws
-        if: >-
-          github.event_name == 'pull_request'
-          && runner.environment == 'self-hosted'
-          && github.event.pull_request.user.login != 'dependabot[bot]'
-          && vars.RESTACT_CI_WORKDIR != 'off'
-        run: scripts/ci/workdir.sh attach
-      - name: cpu throttling probe (start)
+      - name: cpu probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         with:
           shared-key: wasm-runner
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1259,33 +1015,18 @@ jobs:
       - uses: ./.github/actions/node-toolchain
       - name: wasm-runner tests (both feature sets, harness against the built pair)
         run: make test-wasm-runner
-      - name: cpu throttling probe (end)
+      - name: cpu probe (end)
         if: always()
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans) + gitleaks
-    # The shared light scale set, like plugins-static (restact#344): dependency-graph and history
-    # scans only, nothing deadline-sensitive.
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    # Dependency-graph and history scans only, nothing deadline-sensitive.
+    runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
     timeout-minutes: 10  # gitleaks scans the full history over the network
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # the gitleaks step scans the whole history, not just the tip

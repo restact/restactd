@@ -248,8 +248,7 @@ def check(wf):
             if NOT_SCHEDULED not in (conjuncts(c.get("if", "")) or []):
                 errs.append(f"{n}: a cache restore needs an if that is a conjunction naming {NOT_SCHEDULED} (no ||): the nightly runs clean")
 
-        # rust-cache exports CARGO_INCREMENTAL=0 only when it restores, so the skipped nightly sets it itself, and
-        # only on schedule: an unconditional write would override the PR volume mode's CARGO_INCREMENTAL=1.
+        # rust-cache exports CARGO_INCREMENTAL=0 only when it restores, so the nightly, which skips it, sets it itself.
         if cache_steps(j) and not any(
                 "CARGO_INCREMENTAL=0" in str(s.get("run", "")) and "GITHUB_ENV" in str(s.get("run", ""))
                 and conjuncts(s.get("if", "")) == [IS_SCHEDULED] for s in steps_of(j)):
@@ -495,7 +494,7 @@ def mutations():
     def m_sched_shares_group(w): w["concurrency"]["group"] = "${{ github.workflow }}-${{ github.ref }}"
     def m_sched_group_suffix(w): w["concurrency"]["group"] = "${{ github.workflow }}-${{ github.ref }}-schedule"
     def m_group_not_per_ref(w): w["concurrency"]["group"] = "${{ github.workflow }}-${{ github.event_name }}"
-    def m_cache_if_or(w): cache_of(w, "suites-host")["if"] = "${{ steps.ws.outputs.mode != 'volume' || github.event_name != 'schedule' }}"
+    def m_cache_if_or(w): cache_of(w, "suites-host")["if"] = "${{ github.ref != 'refs/heads/x' || github.event_name != 'schedule' }}"
     def m_incremental_dropped(w): w["jobs"]["suites-host"]["steps"].remove(inc_step(w, "suites-host"))
     def m_incremental_unconditional(w): inc_step(w, "gate").pop("if")
     def m_incremental_on(w): inc_step(w, "suites-lanes")["run"] = 'echo CARGO_INCREMENTAL=1 >> "$GITHUB_ENV"'
@@ -609,8 +608,8 @@ def tree_selftest():
     import tempfile
     fail = 0
     gates = "STATIC_GATES := " + " ".join(RETRY_GATES) + "\n"
-    bare = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl -fsSL -o x https://example.invalid/x\n"
-    cargo = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo build\n"
+    bare = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n      - run: curl -fsSL -o x https://example.invalid/x\n"
+    cargo = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-26.04\n    steps:\n      - run: cargo build\n"
     action = "name: a\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: curl -fsSL -o x https://example.invalid/x\n"
     cells = (
         ("a clean tree passes", {}, True),

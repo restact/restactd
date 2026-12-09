@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qi Deng <ikow@users.noreply.github.com>
+Date: Mon, 2 Nov 2026 11:56:49 -0800
+Subject: [PATCH] Fix RegExp deletion bytecode lifetime (#1827)
+
+The delete-the-matches path of String.prototype.replace with an empty replacement (JS_RegExpDelete) read the regexp's
+bytecode pointer and flags before it read lastIndex. A global regexp whose lastIndex holds an object makes that read run
+script: its valueOf can call compile() on the regexp, which frees the bytecode already read, and a RegExp built after it
+takes the freed block. The match loop then ran on freed memory: a heap use-after-free in the runner's linear memory,
+reached with plain RegExp calls and no capability, which deleted the wrong text or trapped the call as a runner fault.
+JS_RegExpDelete now reads lastIndex first and takes the bytecode and flags after it. The lastIndex Get now also happens
+when a non-global regexp's flags report 'g'; that matches the general exec path and the spec (ToLength(Get(lastIndex))),
+and lastIndex is a non-configurable data property, so no getter runs. quickjs-ng's
+tests/regexp-delete-lastindex-recompile.js is not taken.
+
+Backported from quickjs-ng/quickjs 3d5cb148a (quickjs-ng#1827).
+Upstream: https://github.com/quickjs-ng/quickjs/commit/3d5cb148a7f8f9e4717acb7813aedc7a8bba09cc
+License: MIT
+---
+ quickjs.c |    7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 0d41f4d58..db1260c6b 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -52592,14 +52592,13 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+     if (JS_IsException(str_val))
+         goto fail;
+     str = JS_VALUE_GET_STRING(str_val);
++    val = JS_GetProperty(ctx, this_val, JS_ATOM_lastIndex);
++    if (JS_IsException(val) || JS_ToLengthFree(ctx, &last_index, val))
++        goto fail;
+     re_bytecode = str8(re->bytecode);
+     re_flags = lre_get_flags(re_bytecode);
+     if ((re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) == 0) {
+         last_index = 0;
+-    } else {
+-        val = JS_GetProperty(ctx, this_val, JS_ATOM_lastIndex);
+-        if (JS_IsException(val) || JS_ToLengthFree(ctx, &last_index, val))
+-            goto fail;
+     }
+     /* size by alloc_count: the register executor uses capture[] beyond
+        the capture positions for its registers (see js_regexp_exec). */

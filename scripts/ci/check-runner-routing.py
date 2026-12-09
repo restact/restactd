@@ -1,47 +1,25 @@
 #!/usr/bin/env python3
-"""Guard: every workflow job runs on a GitHub-hosted label or the routed expression. Usage:
+"""Guard: every workflow job runs on a pinned GitHub-hosted label and has a timeout. Usage:
 check-runner-routing.py [WORKFLOW_DIR [SCAN_DIR...]]. Exit 1 on a finding.
 
 This is a hygiene check on the trusted branch, NOT a security control: a pull request runs its own
-copy of the workflows, so it can edit this away. The control is outside the repo (the ARC runners
-are not registered to the public repository). The guard keeps our own edits honest.
+copy of the workflows, so it can edit this away. The guard keeps our own edits honest.
 
-Routing follows the repository's visibility, which flips in place: `github.event.repository.private`
-is true only while the repository is private, so anything else (public, or no payload) is hosted.
-
-Allowlist, over every .github/workflows/*.y*ml:
-  * runs-on is a literal GitHub-hosted label (ubuntu-*, macos-*, windows-*), `${{ matrix.os }}` whose
-    every value is such a label, or exactly the routed expression for an arc-* label;
-  * a routed job's first step is exactly the fail-closed refusal step (CANONICAL_STEP): off a hosted
-    runner it asks the API whether the repository is private and exits 1 unless the answer is exactly
-    `true`; any other key, such as `continue-on-error`, or any other script text is refused;
+Rules, over every .github/workflows/*.y*ml:
+  * runs-on is exactly one label from HOSTED_LABELS, or `${{ matrix.os }}` whose matrix lists only such
+    labels (an `include` list of rows that all carry `os`, or an `os:` list). A floating label
+    (`*-latest`), self-hosted, arc-*, a label list, a runner group, `vars.*` and any other expression are refused;
+  * every job has timeout-minutes: an integer above zero, or an expression;
   * no repository id is a routing key: `repository_id` (any case) and `GITHUB_REPOSITORY_ID` are
     refused in a workflow, and this repository's id does not appear under the scanned directories;
   * weekly-package.yml's job runs only when the repository is not private;
-  * self-hosted, `vars.*` labels, labels from any other expression and reusable-workflow jobs
-    (`uses:` at job level) are refused, and so is a pull_request_target trigger.
+  * reusable-workflow jobs (`uses:` at job level) are refused, and so is a pull_request_target trigger.
 """
 import re, sys, pathlib
 import yaml
 
-HOSTED = re.compile(r"(ubuntu|macos|windows)-[a-z0-9.-]+")
-ROUTED = re.compile(r"\$\{\{ github\.event\.repository\.private == true && '(arc-[a-z]+)' \|\| 'ubuntu-latest' \}\}")
-GUARD_IF = "${{ runner.environment != 'github-hosted' }}"
-GUARD_ENV = "${{ github.token }}"
-# The whole step, so no edit can make it fail open: the run text is compared exactly (a script's newlines
-# matter), the other fields after whitespace normalisation.
-CANONICAL_STEP = {
-    "name": "refuse a non-hosted runner unless the repository is private",
-    "if": GUARD_IF,
-    "env": {"GH_TOKEN": GUARD_ENV},
-    "run": (
-        'visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error\n'
-        'if [ "$visibility" != true ]; then\n'
-        '  echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2\n'
-        '  exit 1\n'
-        'fi'
-    ),
-}
+# Pinned images only: a floating label changes under us without an edit. A new image is added here on purpose.
+HOSTED_LABELS = {"ubuntu-26.04", "ubuntu-24.04-arm", "macos-15"}
 # A job that runs only once the repository is public (informational checks that need hosted network access).
 PUBLIC_ONLY = {"weekly-package.yml": {"package": "${{ github.event.repository.private != true }}"}}
 # Split so this file does not trip its own scan.
@@ -50,13 +28,47 @@ TEXT_SUFFIXES = {".yml", ".yaml", ".md", ".sh", ".py", ".json", ".toml", ".mk", 
 
 def norm(s): return re.sub(r"\s+", " ", str(s)).strip()
 
-def same_step(step):
-    if not isinstance(step, dict) or set(step) != set(CANONICAL_STEP):
-        return False
-    env = step.get("env")
-    return (norm(step["name"]) == norm(CANONICAL_STEP["name"]) and norm(step["if"]) == norm(CANONICAL_STEP["if"])
-            and isinstance(env, dict) and {k: norm(v) for k, v in env.items()} == {k: norm(v) for k, v in CANONICAL_STEP["env"].items()}
-            and str(step["run"]).rstrip() == CANONICAL_STEP["run"])
+def matrix_labels(job):
+    """The labels `matrix.os` can take, or None when the matrix does not state them as plain strings."""
+    m = (job.get("strategy") or {}).get("matrix")
+    if not isinstance(m, dict):
+        return None
+    vals = []
+    if "os" in m:
+        os_ = m["os"]
+        if not isinstance(os_, list):
+            return None
+        vals += os_
+    rows = m.get("include")
+    if rows is not None:
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, dict) or "os" not in row:
+                return None
+            vals.append(row["os"])
+    return vals or None
+
+def check_runner(who, job):
+    ro = job.get("runs-on")
+    if isinstance(ro, str) and norm(ro) == "${{ matrix.os }}":
+        vals = matrix_labels(job)
+        if vals is None or not all(isinstance(v, str) and v in HOSTED_LABELS for v in vals):
+            return [f"{who}: matrix.os must list only pinned hosted labels {sorted(HOSTED_LABELS)} (got {vals})"]
+        return []
+    if not (isinstance(ro, str) and ro in HOSTED_LABELS):
+        return [f"{who}: runs-on {ro!r} is not one label from the hosted allowlist {sorted(HOSTED_LABELS)}"]
+    return []
+
+def check_timeout(who, job):
+    t = job.get("timeout-minutes")
+    if isinstance(t, bool) or t is None:
+        return [f"{who}: no timeout-minutes"]
+    if isinstance(t, int) and t > 0:
+        return []
+    if isinstance(t, str) and "${{" in t:
+        return []
+    return [f"{who}: timeout-minutes {t!r} must be a positive integer or an expression"]
 
 def check(path):
     wf = yaml.safe_load(path.read_text())
@@ -70,18 +82,8 @@ def check(path):
         if "uses" in job:
             errs.append(f"{who}: reusable-workflow jobs are not allowed (their runners are not checked)")
             continue
-        ro = norm(job.get("runs-on", ""))
-        if ro == "${{ matrix.os }}":
-            vals = [i.get("os") for i in (job.get("strategy", {}).get("matrix", {}).get("include") or [])]
-            if not vals or not all(isinstance(v, str) and HOSTED.fullmatch(v) for v in vals):
-                errs.append(f"{who}: matrix.os values are not all GitHub-hosted labels ({vals})")
-        elif ROUTED.fullmatch(ro):
-            steps = job.get("steps") or []
-            first = steps[0] if steps else {}
-            if not same_step(first):
-                errs.append(f"{who}: first step must be exactly the fail-closed refusal step (gh api visibility check, exit 1 unless true)")
-        elif not HOSTED.fullmatch(ro):
-            errs.append(f"{who}: runs-on {ro!r} is neither a hosted label nor the routed expression")
+        errs += check_runner(who, job)
+        errs += check_timeout(who, job)
     if re.search(r"repository_id", path.read_text(), re.I):
         errs.append(f"{path}: the repository id (github.repository_id, GITHUB_REPOSITORY_ID) is not a routing key (it survives a visibility flip)")
     for name, want in PUBLIC_ONLY.get(path.name, {}).items():
