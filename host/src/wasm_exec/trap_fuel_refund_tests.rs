@@ -382,23 +382,24 @@ fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_at_least_
     }
 }
 
-/// A parent catches two children that loop and trap, then traps at once itself. Its forfeit is capped by its own
-/// run time, which leaves out the time inside its compose calls, so the tree is charged the two children's grants
-/// (each child's stale leftover is its grant, and its run time is far past what the cap needs) and little more.
-/// If the children's time counted for the parent too, its cap would reach its whole 4G grant and the charge would
-/// be about 8G, so the bound is 1.5 times the children's 4G.
+/// A parent catches two trapping children, then traps. Its forfeit is capped by its own run time, not its children's,
+/// so the tree is charged about the two children's grants; counting their time again would double that, past the
+/// 1.5x bound. That run time is wall time, so the bound leaves `CHILD_GRANT / 120` ns (about 133 ms) of parent stall.
 #[test]
 fn a_parent_that_traps_after_catching_trapping_children_is_not_charged_their_time_again() {
-    const CHILD_GRANT: u64 = 2_000_000_000;
-    // About 900M fuel and 100 ms or more of looping per child.
-    const CHILD_ITERATIONS: u64 = 150_000_000;
+    const CHILD_GRANT: u64 = 16_000_000_000;
+    // About 3.6G fuel and 400 ms of looping per child.
+    const CHILD_ITERATIONS: u64 = 600_000_000;
+    // One deadline over both loops (an isolation worker clamps it to its own kill timeout), so a starved box does not
+    // turn the parent's trap into a wall stop.
+    const TREE_WALL_MS: u64 = 120_000;
     for (be, stored) in combos() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let child = route("child");
         let parent = route("parent");
-        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn_n(CHILD_ITERATIONS))), Limits { fuel: CHILD_GRANT, ..limits() }, None, false);
-        deploy(&rig, &parent, &composing_guest_calls(&child, 2, true), Limits { fuel: 2 * CHILD_GRANT, ..limits() }, Some(&child), false);
+        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn_n(CHILD_ITERATIONS))), Limits { fuel: CHILD_GRANT, wall_clock_ms: TREE_WALL_MS, ..limits() }, None, false);
+        deploy(&rig, &parent, &composing_guest_calls(&child, 2, true), Limits { fuel: 2 * CHILD_GRANT, wall_clock_ms: TREE_WALL_MS, ..limits() }, Some(&child), false);
         let (result, charged) = run(&rig, &parent);
         assert!(result.is_err(), "{n} the parent traps after the children: {result:?}");
         if be == Be::InProc {
@@ -579,4 +580,49 @@ fn a_hook_run_inside_a_frame_is_not_part_of_the_frames_forfeit() {
         assert!(hook_charged > GRANT / 2, "{n} the hook ran to its wall and its registrant was charged {hook_charged}: the write did not fire it");
         assert!(charged < GRANT / 2, "{n} the writer ran for milliseconds but was charged {charged} of its {GRANT} grant");
     }
+}
+
+/// A worker sends each trapped frame's forfeit to its parent so a kill can charge it. Two children loop and trap
+/// under a parent that catches them: the figures reported are the two forfeits the tree was charged, one each, and
+/// what remains of the charge is the pool's measure of a few instructions.
+#[test]
+fn a_tree_of_trapping_children_reports_exactly_the_forfeits_it_charged() {
+    const CHILD_GRANT: u64 = 100_000_000;
+    let rig = rig(Be::InProc, Stored::Mem);
+    let child = route("child");
+    let parent = route("parent");
+    deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn())), Limits { fuel: CHILD_GRANT, ..limits() }, None, false);
+    deploy(&rig, &parent, &composing_guest_calls(&child, 2, false), limits(), Some(&child), false);
+    crate::frames::tests_forfeits::start();
+    let (result, charged) = run(&rig, &parent);
+    let reported = crate::frames::tests_forfeits::take();
+    assert!(result.is_ok(), "the parent catches both traps: {result:?}");
+    assert_eq!(reported.len(), 2, "one forfeit per trapped child: {reported:?}");
+    assert!(reported.iter().all(|f| *f >= MIN_BURNED), "each child burned the loop before it trapped: {reported:?}");
+    let sum: u64 = reported.iter().sum();
+    assert!(charged >= sum, "the charge includes every reported forfeit: {charged} under {sum}");
+    assert!(charged - sum < MIN_BURNED, "what the charge holds beyond the forfeits is only the pool's small measure: {charged} against {sum}");
+}
+
+/// A hook a write fires is its own tree, billed to its registrant, so its trap's forfeit is not the caller's and is
+/// never reported to the parent. The writer traps at once, so what it reports is far below the hook's.
+#[test]
+fn a_hook_that_traps_inside_a_request_reports_nothing() {
+    const GRANT: u64 = 100_000_000_000;
+    let rig = rig(Be::InProc, Stored::Mem);
+    let root = format!("tfr{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let object = format!("{root}/o1");
+    let mut o = opts(VerbKind::Action, false, false);
+    o.limits = Limits { fuel: GRANT, wall_clock_ms: 1_000, ..Limits::default() };
+    o.policy = crate::policy::Policy::default_for("bob");
+    rig.exec.deploy(&format!("{object}:onCreate"), &guest(false, "(loop $l (br $l))"), o).expect("deploys the hook");
+    let writer = format!("{root}/w:run");
+    deploy(&rig, &writer, &write_then_trap_guest(&object), Limits { fuel: GRANT, ..limits() }, None, true);
+    crate::frames::tests_forfeits::start();
+    let (result, _charged) = run(&rig, &writer);
+    let reported = crate::frames::tests_forfeits::take();
+    assert!(matches!(&result, Err(InvokeError::Trap(_))), "the writer traps after its write: {result:?}");
+    let hook_charged = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
+    assert!(hook_charged > GRANT / 2, "the hook ran to its wall and trapped, so it had a forfeit to report: {hook_charged}");
+    assert!(reported.iter().sum::<u64>() < GRANT / 2, "the hook's forfeit was reported as the request's: {reported:?}");
 }
