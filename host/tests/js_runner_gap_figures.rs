@@ -4,8 +4,7 @@
 //! `RESTACT_JS_GAP_README=<file>` replaces the block between the two marker comments of a README with it.
 //! Each class's hot stretch is followed by a short loop, so the stretch lies between two reads; a class whose stretch
 //! reaches the end of the fuel with no read after it is marked as a lower bound. The harness runs a second call after
-//! the first, so a stretch stops at the first call's `end` log; the teardown row alone runs on to that second call's
-//! first read.
+//! the first, so a stretch stops at the first call's `end` log; the teardown row alone runs on to that call's return.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod js_runner_support;
 use js_runner_support::{run, shared, Opts, Outcome, Run};
@@ -30,7 +29,7 @@ struct Class {
     setup: &'static str,
     /// The hot stretch.
     hot: &'static str,
-    /// The stretch is the return and the runtime's teardown, so it runs to the first read of the harness's next call.
+    /// The stretch is the return and the runtime's teardown, so it runs from the last read to the return of the call.
     teardown: bool,
 }
 
@@ -69,7 +68,7 @@ const CLASSES: &[Class] = &[
     Class { class: "string_buffer_widen", issue: "#1489", workload: "unescape('a' x 4 Mi + '%u0100')", setup: "var s = 'a'.repeat(4 << 20) + '%u0100';", hot: "unescape(s);", teardown: false },
     Class { class: "long flat compare", issue: "#1489", workload: "two equal 8 Mi narrow strings", setup: "var p = 'a'.repeat(8 << 20), q = 'a'.repeat(8 << 20);", hot: "p === q;", teardown: false },
     Class { class: "huge free", issue: "#1489", workload: "drop an array of 256k split pieces", setup: "var pieces = 'a,'.repeat(1 << 18).split(',');", hot: "pieces = null;", teardown: false },
-    Class { class: "huge free at teardown", issue: "#1489", workload: "return with an array of 256k split pieces live, to the next call's first read", setup: "var pieces = 'a,'.repeat(1 << 18).split(',');", hot: "", teardown: true },
+    Class { class: "huge free at teardown", issue: "#1489", workload: "return with an array of 256k split pieces live, from the last read to the return", setup: "var pieces = 'a,'.repeat(1 << 18).split(',');", hot: "", teardown: true },
     Class { class: "script compile", issue: "#1648", workload: "new Function of 200k statements (1.6 MB)", setup: "var src = 'var a = 1;'.repeat(200000);", hot: "new Function(src);", teardown: false },
     Class { class: "regexp compile", issue: "#1648", workload: "16,000 forward named back-references", setup: "var pat = '(?:\\\\k<g>)'.repeat(16000) + '(?<g>a)';", hot: "new RegExp(pat);", teardown: false },
     // Strings of two blocks, each block a char pair of one fixed h * 263 + c value, so every key has one hash whatever the seed.
@@ -85,7 +84,7 @@ const CLASSES: &[Class] = &[
     Class { class: "JSON.parse string literal", issue: "#1874", workload: "one ASCII string literal of 1 Mi characters", setup: "var t = '\"' + 'x'.repeat(1 << 20) + '\"'; t.charCodeAt(0);", hot: "JSON.parse(t);", teardown: false },
     Class { class: "JSON.parse string literal", issue: "#1874", workload: "one Latin-1 string literal of 1 Mi characters, two bytes each in UTF-8", setup: "var t = '\"' + String.fromCharCode(233).repeat(1 << 20) + '\"'; t.charCodeAt(0);", hot: "JSON.parse(t);", teardown: false },
     Class { class: "JSON.parse string literal", issue: "#1874", workload: "one wide string literal of 1 Mi characters", setup: "var t = '\"' + String.fromCharCode(256).repeat(1 << 20) + '\"'; t.charCodeAt(0);", hot: "JSON.parse(t);", teardown: false },
-    Class { class: "JSON.parse text", issue: "#1874", workload: "one object of 100k string-named properties (1.1 Mi chars), the result kept", setup: "var t = '{'; for (var b = 0; b < 1000; b++) { var p = []; for (var j = 0; j < 100; j++) p.push('\"k' + (b * 100 + j) + '\":1'); t += p.join(',') + ','; } t += '\"z\":1}'; var p = null, keep = null; t.charCodeAt(0);", hot: "keep = JSON.parse(t);", teardown: false },
+    Class { class: "GC over a large live source", issue: "#1473", workload: "one object of 100k string-named properties (1.1 Mi chars), the result kept", setup: "var t = '{'; for (var b = 0; b < 1000; b++) { var p = []; for (var j = 0; j < 100; j++) p.push('\"k' + (b * 100 + j) + '\":1'); t += p.join(',') + ','; } t += '\"z\":1}'; var p = null, keep = null; t.charCodeAt(0);", hot: "keep = JSON.parse(t);", teardown: false },
     Class { class: "huge free", issue: "#1489", workload: "drop the object JSON.parse returned for 100k string-named properties", setup: "var t = '{'; for (var b = 0; b < 1000; b++) { var p = []; for (var j = 0; j < 100; j++) p.push('\"k' + (b * 100 + j) + '\":1'); t += p.join(',') + ','; } t += '\"z\":1}'; var p = null; var keep = JSON.parse(t); t = null;", hot: "keep = null;", teardown: false },
     Class { class: "JSON.parse reviver", issue: "#1874", workload: "reviver over an array of 5,000 elements", setup: "var t = '[' + '1,'.repeat(4999) + '1]', rv = function (k, v) { return v; };", hot: "JSON.parse(t, rv);", teardown: false },
     Class { class: "JSON.parse reviver", issue: "#1874", workload: "reviver over an array of 50,000 elements", setup: "var t = '[' + '1,'.repeat(49999) + '1]', rv = function (k, v) { return v; };", hot: "JSON.parse(t, rv);", teardown: false },
@@ -132,25 +131,19 @@ fn measure(c: &'static Class) -> Row {
         return Row { c, gap: 0, lower_bound: true, reads: 0, note: format!("operands not built: {:?}", r.outcome) };
     };
     let end = r.logs.iter().find(|l| l.0 == "end");
-    // Fuel left at the marker, at each read after it, and at the end of the stretch (or of the fuel net).
-    // The harness runs a second call after the first, so the reads stop at `end`: a stretch from the first call's
-    // teardown to the next call's start is no stretch of the script. A teardown class takes that stretch on purpose.
+    // Fuel left at the marker, at each read after it, and at the end of the stretch: the `end` log, or for a teardown class
+    // the call's return, so that the release of what the call left live is in the stretch (no read follows a return).
     let stop = end.map_or(r.reads.len(), |e| e.2);
     let mut marks: Vec<u64> = vec![hot.1];
     marks.extend(r.reads[hot.2..stop].iter().copied());
-    if c.teardown {
-        marks.extend(r.reads.get(stop).copied());
-    }
     let reads_in_window = marks.len() - 1;
-    if !c.teardown {
-        marks.push(end.map_or(0, |e| e.1));
-    }
+    marks.push(if c.teardown { FUEL.saturating_sub(r.fuel_used) } else { end.map_or(0, |e| e.1) });
     let gap = marks.windows(2).map(|w| w[0].saturating_sub(w[1])).max().unwrap_or(0);
     let note = match (&r.outcome, end) {
         (Outcome::Returned(s), Some(_)) if s.contains("Ok") => String::new(),
         (o, _) => format!("{o:?}"),
     };
-    Row { c, gap, lower_bound: end.is_none() || reads_in_window == 0 || (c.teardown && r.reads.get(stop).is_none()), reads: reads_in_window, note }
+    Row { c, gap, lower_bound: end.is_none() || reads_in_window == 0, reads: reads_in_window, note }
 }
 
 fn civil_date() -> String {
@@ -188,7 +181,7 @@ fn table(rows: &[Row], sha: &str) -> String {
         civil_date()
     );
     for r in rows {
-        let cell = if r.lower_bound { format!("at least {} (no read before the fuel net)", fmt_m(r.gap)) } else { fmt_m(r.gap) };
+        let cell = if r.lower_bound { format!("at least {} (no read closes the stretch)", fmt_m(r.gap)) } else { fmt_m(r.gap) };
         let cf = human(r.gap as f64 * CF_NS_PER_FUEL);
         let cf = if r.lower_bound { format!("at least {cf}") } else { cf };
         s.push_str(&format!("| {} | {} | {} | {} | {} |\n", r.c.class, r.c.issue, r.c.workload.replace('|', "\\|"), cell, cf));

@@ -24,10 +24,10 @@ License: MIT
  1 file changed, 15 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index be4ef30..8429028 100644
+index 980cbfc..683be20 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -7065,11 +7065,16 @@ JSValue JS_NewObject(JSContext *ctx)
+@@ -7063,11 +7063,16 @@ JSValue JS_NewObject(JSContext *ctx)
  static void js_function_set_properties(JSContext *ctx, JSValue func_obj,
                                         JSAtom name, int len)
  {
@@ -46,7 +46,7 @@ index be4ef30..8429028 100644
  }
  
  static bool js_class_has_bytecode(JSClassID class_id)
-@@ -12816,11 +12821,16 @@ static bool js_object_has_name(JSContext *ctx, JSValue obj)
+@@ -12814,11 +12819,16 @@ static bool js_object_has_name(JSContext *ctx, JSValue obj)
  static int JS_DefineObjectName(JSContext *ctx, JSValue obj,
                                 JSAtom name, int flags)
  {

@@ -21,10 +21,10 @@ License: MIT
  1 file changed, 7 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index dc898a9..5449204 100644
+index 526fc96..c51b905 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -28337,6 +28337,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
+@@ -28335,6 +28335,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
  
      label_parse = new_label(s);
      label_assign = new_label(s);
@@ -33,7 +33,7 @@ index dc898a9..5449204 100644
  
      start_addr = s->cur_func->byte_code.size;
      if (hasval) {
-@@ -30765,6 +30767,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30763,6 +30765,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
      label_body = new_label(s);
      label_break = new_label(s);
      label_next = new_label(s);
@@ -42,7 +42,7 @@ index dc898a9..5449204 100644
  
      /* create scope for the lexical variables declared in the enumeration
         expressions. XXX: Not completely correct because of weird capturing
-@@ -31438,6 +31442,9 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31436,6 +31440,9 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
              label_cont = new_label(s);
              label_body = new_label(s);
              label_break = new_label(s);

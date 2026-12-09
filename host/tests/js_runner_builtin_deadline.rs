@@ -287,6 +287,15 @@ fn hot_after_setup(name: &str, setup: &str, body: &str) {
     assert!(low >= MIN_FUEL_PER_TICK, "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor");
 }
 
+/// `hot` with its own ceiling, for a cell the generic one cannot tell from a wrong charge.
+fn hot_under(name: &str, body: &str, bound: u64) {
+    let Some(sh) = shared() else { return };
+    let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), None);
+    assert!(matches!(r.outcome, Outcome::OutOfFuel), "{name}: expected the script to run until the fuel safety net, got: {}", r.outcome);
+    let gap = max_gap(&r);
+    assert!(gap <= bound, "{name}: max gap {gap} fuel between clock reads exceeds {bound} ({} reads)", r.reads.len());
+}
+
 macro_rules! hot_setup_cases {
     ($($name:ident => $setup:expr, $body:expr;)*) => {$(
         #[test]
@@ -458,6 +467,19 @@ macro_rules! floor_only_cases {
 /// ADR-0182 D3's floor per tick (50 fuel per unit).
 const D3_FLOOR: u64 = 500_000;
 
+// A needle of 24 to 32 characters against a haystack of another width is charged by count (19.6 fuel a character, so a unit
+// of work every 16 characters): a tick is 1.9M to 2.2M fuel. Left free, as an 8-bit comparison of that length is, a tick
+// of the loop would run 8.5M, so a bound of 4M tells the two apart.
+#[test]
+fn string_startswith_mixed_24_in_a_loop_is_charged() {
+    hot_under("string_startswith_mixed_24", "var a = 'a'.repeat(100) + '\\u0100', b = 'a'.repeat(24); for (;;) { a.startsWith(b); }", 4_000_000);
+}
+
+#[test]
+fn string_startswith_mixed_32_in_a_loop_is_charged() {
+    hot_under("string_startswith_mixed_32", "var a = 'a'.repeat(100) + '\\u0100', b = 'a'.repeat(32); for (;;) { a.startsWith(b); }", 4_000_000);
+}
+
 // Loops that call a patched builtin on a tiny input: a charge taken for work not yet done would show here as a tick
 // that costs too little fuel.
 floor_cases! {
@@ -550,6 +572,10 @@ hot_cases! {
     string_rope_compare_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = x + 'c', b = x + 'b'; for (;;) { a < b; }";
     string_rope_equals_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = x + 'c', b = x + 'b'; for (;;) { a === b; }";
     string_startswith_long_in_a_loop => "var a = 'a'.repeat(1 << 19) + 'b', b = 'a'.repeat(1 << 19) + 'c'; for (;;) { a.startsWith(b); }";
+    // One position of at most JS_POLL_CMP_FAST characters is not charged (about 70 fuel at 32 characters of 8 bits, 431 at 22 of
+    // mixed widths), so a loop of them is bounded by the interpreter's own polls.
+    string_startswith_short_in_a_loop => "var a = 'a'.repeat(100), b = 'a'.repeat(32); for (;;) { a.startsWith(b); }";
+    string_startswith_mixed_in_a_loop => "var a = 'a'.repeat(100) + '\\u0100', b = 'a'.repeat(22); for (;;) { a.startsWith(b); }";
     string_includes_quadratic => "('a'.repeat(1 << 22)).includes('a'.repeat((1 << 21) - 1) + 'b');";
     string_replace_quadratic => "('a'.repeat(1 << 22)).replace('a'.repeat((1 << 21) - 1) + 'b', 'x');";
     // 32k pieces: dropping the result frees every one, in a loop of its own that nothing polls, which at a million pieces
@@ -2068,7 +2094,7 @@ fn json_parse_of_string_keys_fits_the_script_heap_at_100k_and_not_at_200k() {
     let Some(sh) = shared() else { return };
     for (n, expect) in [(100_000, "ok:parsed"), (200_000, "")] {
         let body = format!(
-            "var t = '{{'; for (var b = 0; b < {}; b++) {{ var p = []; for (var j = 0; j < 100; j++) p.push('\"k' + (b * 100 + j) + '\":1'); t += p.join(',') + ','; }} t += '\"z\":1}}'; p = null; t.charCodeAt(0); try {{ JSON.parse(t); return 'ok:parsed'; }} catch (e) {{ return 'threw:' + e.name; }}",
+            "var t = '{{'; for (var b = 0; b < {}; b++) {{ var p = []; for (var j = 0; j < 100; j++) p.push('\"k' + (b * 100 + j) + '\":1'); t += p.join(',') + ','; }} t += '\"z\":1}}'; p = null; t.charCodeAt(0); log('cb'); try {{ JSON.parse(t); return 'ok:parsed'; }} catch (e) {{ return 'threw:' + e.name; }}",
             n / 100
         );
         // Building the 200k-key text costs about 2G fuel, over the default budget.
@@ -2077,6 +2103,8 @@ fn json_parse_of_string_keys_fits_the_script_heap_at_100k_and_not_at_200k() {
         if expect.is_empty() {
             // The refusal is the call's answer, not a value the script returned.
             assert!(answer.is_empty() && r.outcome.to_string().contains("memory-limit"), "{n} string keys: expected a memory-limit answer, got {answer:?} ({})", r.outcome);
+            // The text was built and the call reached the try, so the out-of-memory is JSON.parse's.
+            assert_eq!(r.callbacks, 1, "{n} string keys: the call must reach the parse");
         } else {
             assert!(answer.contains(expect), "{n} string keys: expected {expect}, got {answer:?} ({})", r.outcome);
         }

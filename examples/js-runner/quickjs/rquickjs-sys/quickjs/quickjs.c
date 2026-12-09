@@ -2391,6 +2391,8 @@ static inline int string_compare_units(JSString *p1, JSString *p2, int c)
 }
 /* A comparison of at most this many characters is not charged one by one: the position or call that asks pays for it. */
 #define JS_POLL_CMP_FAST 32
+/* The same for a pair of mixed widths, which cost 19.6 fuel a character: 22 of them (431) are under JS_POLL_FUEL_MIN. */
+#define JS_POLL_CMP_FAST_MIXED 22
 
 typedef struct JSClassShortDef {
     JSAtom class_name;
@@ -3689,10 +3691,6 @@ static no_inline int hash_string_poll(JSContext *ctx, JSString *str, uint32_t h,
 
     if (!str->is_wide_char)
         return hash_bytes_poll(ctx, str8(str), len, h, ph);
-    if (len <= JS_POLL_HASH_CHUNK) {
-        *ph = hash_string(ctx->rt, str, h);
-        return js_poll_work(ctx, (int64_t)len * (JS_POLL_FUEL_HASH_SCAN + JS_POLL_FUEL_HASH_NARROW16));
-    }
     /* the first pass, as hash_string16() has it: does any character need 16 bits? */
     wide = false;
     for (i = 0; i < len && !wide; i += n) {
@@ -9595,7 +9593,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built, its array and its match */
 #define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match of a result only the output holds: a string freed (100 to 300 fuel, measured 150); an undefined one costs less and is charged the same */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
-#define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 800 fuel a unit may cost (ADR-0182) */
+#define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 1,000 fuel a unit may cost (ADR-0182) */
 #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls: 32,768, at most 0.9M fuel */
 #define JS_POLL_BIGINT_WINDOW JS_INTERRUPT_POLL_INTERVAL /* limb steps of BigInt work that build up before they are charged and polled */
 #define JS_POLL_BIGINT_CALL (JS_POLL_CALL_UNITS * JS_POLL_LIMBS_PER_UNIT) /* an operation on a heap BigInt (allocation, setup), in limb steps */
@@ -50177,11 +50175,9 @@ static inline __attribute__((always_inline)) int string_search(JSContext *ctx, J
     if (v_len == 1)
         return string_search_char(ctx, p, string_get(p1, 0), start, stop, inc);
     if (start == stop) {
-        if (likely(v_len <= JS_POLL_CMP_FAST)) { /* a short comparison: no charge */
-            if (likely(!p->is_wide_char && !p1->is_wide_char))
-                return memcmp(str8(p) + start, str8(p1), v_len) ? -1 : start;
+        /* a short comparison, under JS_POLL_FUEL_MIN of work: no charge */
+        if (likely(v_len <= JS_POLL_CMP_FAST && (v_len <= JS_POLL_CMP_FAST_MIXED || p->is_wide_char == p1->is_wide_char)))
             return string_common_len(p, p1, start, 0, v_len) < v_len ? -1 : start;
-        }
         r = string_cmp(ctx, p, p1, start, 0, v_len, &work);
         if (unlikely(r < 0))
             return -2;

@@ -25,10 +25,10 @@ License: MIT
  1 file changed, 4 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index d880553..3689c4f 100644
+index 46b7723..b1c82e6 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -7654,6 +7654,8 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
+@@ -7652,6 +7652,8 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
      JSBoundFunction *bf = p->u.bound_function;
      int i;
  
@@ -37,7 +37,7 @@ index d880553..3689c4f 100644
      JS_FreeValueRT(rt, bf->func_obj);
      JS_FreeValueRT(rt, bf->this_val);
      for(i = 0; i < bf->argc; i++) {
-@@ -7669,6 +7671,8 @@ static void js_bound_function_mark(JSRuntime *rt, JSValueConst val,
+@@ -7667,6 +7669,8 @@ static void js_bound_function_mark(JSRuntime *rt, JSValueConst val,
      JSBoundFunction *bf = p->u.bound_function;
      int i;
  

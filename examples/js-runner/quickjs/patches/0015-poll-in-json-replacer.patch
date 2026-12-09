@@ -24,10 +24,10 @@ License: MIT
  1 file changed, 16 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 42f8aa5..d417c39 100644
+index 2561ba9..9ee9adc 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9080,6 +9080,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9082,6 +9082,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
  #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
  #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */

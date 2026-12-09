@@ -310,7 +310,7 @@ index 8656e98..631ec82 100644
  int lre_parse_escape(const uint8_t **pp, int allow_utf16);
  /* lre_is_space() is provided as an inline in libunicode.h */
 diff --git a/quickjs.c b/quickjs.c
-index 74239eb..23023b2 100644
+index e167759..919deb9 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -622,6 +622,7 @@ struct JSContext {
@@ -321,7 +321,7 @@ index 74239eb..23023b2 100644
  
      struct list_head loaded_modules; /* list of JSModuleDef.link */
  
-@@ -3004,6 +3005,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
+@@ -3006,6 +3007,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
          return NULL;
      }
      ctx->rt = rt;
@@ -329,7 +329,7 @@ index 74239eb..23023b2 100644
      list_add_tail(&ctx->link, &rt->context_list);
      for(i = 0; i < rt->class_count; i++)
          ctx->class_proto[i] = JS_NULL;
-@@ -9078,6 +9080,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9080,6 +9082,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
  #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
  #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */

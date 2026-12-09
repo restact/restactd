@@ -310,6 +310,18 @@ fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
     check("cjk 12 MiB", &r[3], &cjk);
 }
 
+/// The fill above sits near the cap: 8 more arrays of the same size end the call in memory-limit, so a heap that gets
+/// cheaper per array, or a cap that moves, shows here rather than leaving the guard passing with room to spare.
+#[test]
+fn the_fill_the_guard_uses_is_near_the_heap_cap() {
+    let fill = "function invoke(i){ var k = []; for (var n = 0; n < 256; n++) k.push(new Uint8Array(65536)); return i; }";
+    let cjk = repeat_char('\u{4e00}', 4 * MIB);
+    let Some(r) = run_frames_in(128 * MIB, vec![frame::frame(frame::FRAME_RUN, fill.as_bytes(), &cjk)]) else {
+        return;
+    };
+    assert_out_of_memory(&r[0], "256 arrays of 64 KiB");
+}
+
 /// An input whose copies outgrow the runner's declared maximum is the verb's memory limit (507), not a
 /// heap `script-error` and not a trap. The store limit is raised so only the runner's maximum can bind.
 /// Peaks near 300 MiB resident (input, frame, runner growth).

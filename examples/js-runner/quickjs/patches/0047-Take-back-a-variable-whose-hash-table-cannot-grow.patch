@@ -27,10 +27,10 @@ License: MIT
  1 file changed, 23 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index ed396d6..9d497e0 100644
+index 6db623a..41ed974 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -26120,8 +26120,13 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+@@ -26118,8 +26118,13 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
      memset(vd, 0, sizeof(*vd));
      vd->var_name = JS_DupAtom(ctx, name);
      vd->func_pool_idx = -1;
@@ -45,7 +45,7 @@ index ed396d6..9d497e0 100644
      return fd->var_count - 1;
   fail:
      fd->has_compile_error = true;
-@@ -35590,6 +35595,7 @@ static int add_var_this(JSContext *ctx, JSFunctionDef *fd)
+@@ -35588,6 +35593,7 @@ static int add_var_this(JSContext *ctx, JSFunctionDef *fd)
      return idx;
  }
  
@@ -53,7 +53,7 @@ index ed396d6..9d497e0 100644
  static int resolve_pseudo_var(JSContext *ctx, JSFunctionDef *s,
                                 JSAtom var_name)
  {
-@@ -35623,10 +35629,9 @@ static int resolve_pseudo_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35621,10 +35627,9 @@ static int resolve_pseudo_var(JSContext *ctx, JSFunctionDef *s,
          var_idx = s->this_var_idx;
          break;
      default:
@@ -66,7 +66,7 @@ index ed396d6..9d497e0 100644
  }
  
  /* test if 'var_name' is in the variable object on the stack. If is it
-@@ -35721,17 +35726,24 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35719,17 +35724,24 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
              var_idx = find_var(ctx, s, var_name);
          }
  
@@ -92,7 +92,7 @@ index ed396d6..9d497e0 100644
          }
      }
      if (var_idx >= 0) {
-@@ -35894,14 +35906,20 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35892,14 +35904,20 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
              var_idx = resolve_pseudo_var(ctx, fd, var_name);
              if (var_idx >= 0)
                  break;

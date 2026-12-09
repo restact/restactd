@@ -17,10 +17,10 @@ License: MIT
  1 file changed, 1 insertion(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 00b9019..a75ca37 100644
+index b20ba9a..71a6212 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -48714,6 +48714,7 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
+@@ -48712,6 +48712,7 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
                                          JS_ITERATOR_NEXT_DROP_VALUE);
                  if (JS_IsException(item))
                      goto step_fail;

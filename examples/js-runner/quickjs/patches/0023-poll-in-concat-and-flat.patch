@@ -27,10 +27,10 @@ License: MIT
  1 file changed, 54 insertions(+), 42 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 7d2bc41..7f96c0a 100644
+index ed9373c..01db81a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -44543,16 +44543,22 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
+@@ -44545,16 +44545,22 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
                  JS_ThrowTypeError(ctx, "Array loo long");
                  goto exception;
              }
@@ -59,7 +59,7 @@ index 7d2bc41..7f96c0a 100644
          } else {
              if (n >= MAX_SAFE_INTEGER) {
                  JS_ThrowTypeError(ctx, "Array loo long");
-@@ -45794,48 +45800,54 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
+@@ -45796,48 +45802,54 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
          return -1;
      }
  

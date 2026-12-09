@@ -16,10 +16,10 @@ License: MIT
  1 file changed, 5 insertions(+), 8 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 42a1027..880ae63 100644
+index 0717a9b..aba6216 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -22511,6 +22511,7 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
+@@ -22509,6 +22509,7 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
      JSObject *p;
      JSContext *realm;
  
@@ -27,7 +27,7 @@ index 42a1027..880ae63 100644
      if (JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)
          return ctx;
      p = JS_VALUE_GET_OBJ(func_obj);
-@@ -22536,17 +22537,13 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
+@@ -22534,17 +22535,13 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
              if (s->is_revoked) {
                  JS_ThrowTypeErrorRevokedProxy(ctx);
                  return NULL;

@@ -27,10 +27,10 @@ License: MIT
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 5f75d97..d880553 100644
+index 951540b..46b7723 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -18093,6 +18093,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
+@@ -18091,6 +18091,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
      tag = JS_VALUE_GET_TAG(obj);
      if (tag != JS_TAG_OBJECT && tag != JS_TAG_NULL && tag != JS_TAG_UNDEFINED) {
          obj = JS_ToObjectFree(ctx, obj);

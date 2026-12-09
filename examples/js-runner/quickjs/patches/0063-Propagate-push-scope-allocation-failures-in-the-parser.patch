@@ -29,10 +29,10 @@ License: MIT
  1 file changed, 38 insertions(+), 15 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 3524cf5..dc898a9 100644
+index ee29fd1..526fc96 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -26100,6 +26100,9 @@ static void pop_scope(JSParseState *s) {
+@@ -26098,6 +26098,9 @@ static void pop_scope(JSParseState *s) {
          /* disable scoped variables */
          JSFunctionDef *fd = s->cur_func;
          int scope = fd->scope_level;
@@ -42,7 +42,7 @@ index 3524cf5..dc898a9 100644
          emit_op(s, OP_leave_scope);
          emit_u16(s, scope);
          fd->scope_level = fd->scopes[scope].parent;
-@@ -26151,7 +26154,11 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+@@ -26149,7 +26152,11 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
  static int add_scope_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
                           JSVarKindEnum var_kind)
  {
@@ -55,7 +55,7 @@ index 3524cf5..dc898a9 100644
      if (idx >= 0) {
          JSVarDef *vd = &fd->vars[idx];
          vd->var_kind = var_kind;
-@@ -27216,7 +27223,10 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
+@@ -27214,7 +27221,10 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
      fd->has_this_binding = true;
      fd->new_target_allowed = true;
  
@@ -67,7 +67,7 @@ index 3524cf5..dc898a9 100644
      fd->body_scope = fd->scope_level;
      if (has_super) {
          fd->is_derived_class_constructor = true;
-@@ -27294,7 +27304,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
+@@ -27292,7 +27302,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
          class_var_name = JS_DupAtom(ctx, class_var_name);
      }
  
@@ -77,7 +77,7 @@ index 3524cf5..dc898a9 100644
  
      if (s->token.val == TOK_EXTENDS) {
          class_flags = JS_DEFINE_CLASS_HAS_HERITAGE;
-@@ -27317,7 +27328,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
+@@ -27315,7 +27326,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
          goto fail;
  
      /* this scope contains the private fields */
@@ -87,7 +87,7 @@ index 3524cf5..dc898a9 100644
  
      emit_op(s, OP_push_const);
      ctor_cpool_offset = fd->byte_code.size;
-@@ -27379,7 +27391,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
+@@ -27377,7 +27389,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                      goto fail;
                  }
                  // stack is now: fclosure
@@ -97,7 +97,7 @@ index 3524cf5..dc898a9 100644
                  emit_op(s, OP_scope_get_var);
                  emit_atom(s, JS_ATOM_this);
                  emit_u16(s, 0);
-@@ -30457,7 +30470,8 @@ static __exception int js_parse_block(JSParseState *s)
+@@ -30455,7 +30468,8 @@ static __exception int js_parse_block(JSParseState *s)
          int has_using_be = 0;
          int scope_level;
  
@@ -107,7 +107,7 @@ index 3524cf5..dc898a9 100644
          scope_level = fd->scope_level;
          for(;;) {
              if (js_parse_statement_or_decl(s, DECL_MASK_ALL))
-@@ -30755,7 +30769,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30753,7 +30767,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
      /* create scope for the lexical variables declared in the enumeration
         expressions. XXX: Not completely correct because of weird capturing
         semantics in `for (i of o) a.push(function(){return i})` */
@@ -117,7 +117,7 @@ index 3524cf5..dc898a9 100644
  
      /* local for_in scope starts here so individual elements
         can be closed in statement. */
-@@ -31206,7 +31221,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31204,7 +31219,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
              if (next_token(s))
                  goto fail;
              /* create a new scope for `let f;if(1) function f(){}` */
@@ -127,7 +127,7 @@ index 3524cf5..dc898a9 100644
              set_eval_ret_undefined(s);
              if (js_parse_expr_paren(s))
                  goto fail;
-@@ -31347,7 +31363,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31345,7 +31361,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
  
              /* create scope for the lexical variables declared in the initial,
                 test and increment expressions */
@@ -137,7 +137,7 @@ index 3524cf5..dc898a9 100644
              for_scope_level = s->cur_func->scope_level;
              /* initial expression */
              tok = s->token.val;
-@@ -31555,7 +31572,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31553,7 +31570,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
              if (js_parse_expr_paren(s))
                  goto fail;
  
@@ -147,7 +147,7 @@ index 3524cf5..dc898a9 100644
              label_break = new_label(s);
              push_break_entry(s->cur_func, &break_entry,
                               label_name, label_break, -1, 1);
-@@ -31709,7 +31727,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31707,7 +31725,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                  if (next_token(s))
                      goto fail;
  
@@ -157,7 +157,7 @@ index 3524cf5..dc898a9 100644
                  emit_label(s, label_catch);
  
                  if (s->token.val == '{') {
-@@ -31745,7 +31764,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31743,7 +31762,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                  /* XXX: should keep the address to nop it out if there is no finally block */
                  emit_goto(s, OP_catch, label_catch2);
  
@@ -167,7 +167,7 @@ index 3524cf5..dc898a9 100644
                  push_break_entry(s->cur_func, &block_env, JS_ATOM_NULL,
                                   -1, -1, 1);
                  block_env.label_finally = label_finally;
-@@ -31842,7 +31862,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+@@ -31840,7 +31860,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
              if (js_parse_expr_paren(s))
                  goto fail;
  
@@ -177,7 +177,7 @@ index 3524cf5..dc898a9 100644
              with_idx = define_var(s, s->cur_func, JS_ATOM__with_,
                                    JS_VAR_DEF_WITH);
              if (with_idx < 0)
-@@ -39733,7 +39754,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
+@@ -39731,7 +39752,8 @@ static __exception int js_parse_function_decl2(JSParseState *s,
      /* in generators, yield expression is forbidden during the parsing
         of the arguments */
      fd->in_function_body = true;
@@ -187,7 +187,7 @@ index 3524cf5..dc898a9 100644
      fd->body_scope = fd->scope_level;
  
      if (s->token.val == TOK_ARROW) {
-@@ -40197,7 +40219,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+@@ -40195,7 +40217,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
      s->is_module = (m != NULL);
      s->allow_html_comments = !s->is_module;
  

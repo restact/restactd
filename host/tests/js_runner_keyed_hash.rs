@@ -167,6 +167,32 @@ fn the_crafted_numbers_share_one_old_hash_and_are_distinct() {
     assert!((0..4096).all(|i| hash(i) == hash(0)));
 }
 
+/// A key built at run time finds what a source literal made, at the lengths around the chunk the hash is charged in (2,048
+/// characters) and the free one (12): as a property name, a Map key, a Set member and a Symbol.for key. A 16-bit key is hashed
+/// in passes of its own, so one that is wrong for some length would miss here and nowhere else.
+#[test]
+fn wide_keys_built_at_run_time_equal_the_literal_ones() {
+    let Some(sh) = shared() else { return };
+    let mut body = String::new();
+    for n in [12usize, 13, 47, 48, 2047, 2048, 2049, 6000] {
+        for (ch, built) in [
+            ('\u{100}', format!("'a'.repeat({}) + String.fromCharCode(256)", n - 1)),
+            ('\u{e9}', format!("(String.fromCharCode(256) + 'a'.repeat({}) + String.fromCharCode(233)).slice(1)", n - 1)),
+        ] {
+            let lit = format!("{}{ch}", "a".repeat(n - 1));
+            body.push_str(&format!(
+                "r += (function () {{ var k = {built}; var o = {{ '{lit}': 1 }}, m = new Map([['{lit}', 2]]), s = new Set(['{lit}']); \
+                 if (o[k] !== 1) return ' name{n}'; if (m.get(k) !== 2) return ' map{n}'; if (!s.has(k)) return ' set{n}'; \
+                 if (Symbol.for('{lit}') !== Symbol.for(k)) return ' symbol{n}'; return ''; }})();\n"
+            ));
+        }
+    }
+    let src = format!("function invoke(i){{ var r = 'ok'; {body} return r; }}");
+    let r = run(sh, &src, &Opts { fuel: FUEL, ..Opts::default() });
+    let answer = r.returned.map(|b| String::from_utf8(b).expect("answer text"));
+    assert_eq!(answer.as_deref(), Some("ok"), "a run-time key missed the literal's ({:?})", r.outcome);
+}
+
 /// First Math.random of one fresh instance.
 fn first_random(fresh: bool) -> Option<String> {
     let sh = shared()?;
