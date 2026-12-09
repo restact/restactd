@@ -2,7 +2,7 @@
 status: accepted
 amends: [24, 167]
 summary: >-
-  The JS runner builds against a committed copy of rquickjs-sys (0.15.0 since 2026-12-09) whose QuickJS carries a reviewed patch
+  The JS runner builds against a committed copy of rquickjs-sys 0.15.0 whose QuickJS carries a reviewed patch
   series: native builtins charge the interrupt counter by the work they do and poll, and an uncatchable error
   runs no script. A static check proves the copy is the pinned crate plus the series. No wit/, standard,
   discovery or restactd behaviour change.
@@ -12,8 +12,7 @@ summary: >-
 **Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. The approval covers every decision listed under "Approval" below, with one condition on D8. **Amends:** ADR-0024 sub-decision 4
 (the sentence that builtins looping natively never reach the handler, so a fuel-less host keeps its own
 wall-clock bound) and ADR-0167 (the residual risk "builtins that loop natively without polling still escape", and
-D1's unit: a tick now also counts native work, still deterministic for a script, an input, a runner build and, since the
-2026-12-09 amendment, a hash seed).
+D1's unit: a tick now also counts native work, still deterministic for a script, an input, a runner build and a hash seed (Amendment, 2026-12-09).
 **Feature token:** none (D9). **Driven by:** restactd#1349 and #906. **Relates to:** #207 (the weekly QuickJS
 watch), quickjs-ng PRs #1756, #1791, #1857 and #1871, and quickjs-ng issue #1856.
 
@@ -37,10 +36,9 @@ are fuel-less embedders.
 
 Facts the decision rests on:
 
-- `rquickjs =0.14.0` pulls `rquickjs-sys 0.14.0` (crates.io checksum `cee271d0…3423`), the newest release. It
-  vendors quickjs-ng at commit `0fdea21f`, 26 commits past the v0.16.2 tag although `quickjs.h` says 0.16.2.
-  Its build script compiles the C it ships, with pre-generated bindings per target; there is no hook to swap a
-  source file, so patching means replacing the crate.
+- `rquickjs` pulls `rquickjs-sys`, which vendors quickjs-ng at a commit past a release tag (`SOURCE` has both). Its build
+  script compiles the C it ships, with pre-generated bindings per target; there is no hook to swap a source file, so
+  patching means replacing the crate.
 - quickjs-ng has merged polls for Array's iterating methods (#1674) and has open PRs for more Array loops
   (#1756, approved), fast-array search (#1791) and TypedArray, String.raw, JSON and change-by-copy loops (#1857).
   None of them charges by work: a fast-path poll every 2048 elements counts as one poll point. String search,
@@ -65,7 +63,7 @@ Facts the decision rests on:
     procedure), `LICENSE-rquickjs` (the crate ships no licence file; `quickjs/LICENSE` stays in the tree) and
     `POLL-INVENTORY.md` (D7).
   - `examples/js-runner/Cargo.toml` gains `[patch.crates-io] rquickjs-sys = { path = "quickjs/rquickjs-sys" }`
-    and `[workspace] exclude = ["quickjs/rquickjs-sys"]`. `rquickjs` stays pinned with `=` (0.15.0 since the 2026-12-09 amendment) from crates.io.
+    and `[workspace] exclude = ["quickjs/rquickjs-sys"]`. `rquickjs` stays pinned with `=`, currently 0.15.0, from crates.io.
   - Every cargo entry point works unchanged: the build script, the release runners stage (which already copies
     `examples/js-runner`), the dev Dockerfile, CI's clippy, unit-test and cargo-deny legs, `js-runner-repro` and
     Dependabot. The Rust side of the runner build gains a remap of the checkout root, since an excluded path crate
@@ -199,28 +197,27 @@ release's runners tarball.
 
 ## Amendment, 2026-12-09: a seeded engine (restactd#2035, #1674)
 
-The runner moved to rquickjs 0.15.0, which vendors quickjs-ng d06a85c (48 commits past v0.18.0). The new base brings:
+The runner builds on rquickjs 0.15.0, which vendors quickjs-ng d06a85c (48 commits past v0.18.0). Chris Byrd approved on
+2026-12-08 that fuel varies by a few steps with the hash seed, and ruled on #2035 that upstream's uncatchable out of memory
+error and `InternalError` stay with the engine's stop after the first refused allocation (O1 (a), ADR-0179 D9), and that a script may build one (O2 (a)).
 
-- **A keyed hash.** The engine draws a per-runtime key from `wasi:random/random` and hashes atoms, Map and Set keys, shapes,
-  property tables and `JSON.parse` records with it (wyhash), so keys that share one hash chain can no longer be computed
-  ahead of time. On wasm32 the keyed hash is a 32-bit wyhash variant over 96 bits of key, and `prop_hash_seed` is 31 bits.
-  Discovering collisions adaptively inside one call through the 1 ms clock is impractical but not proven impossible.
-- **The import.** The runner now imports `wasi:random/random`. A runtime draws 56 bytes, and each context 8 more for
-  `Math.random`, drawn separately so an output reveals nothing about the key. An instance serves one call, so each call
-  has its own seed. A host that caps `get-random-bytes` must allow 56 bytes; restactd's `RESTACT_WASI_MAX_RANDOM_BYTES`
-  has a floor of 256.
-- **Fuel with a seed.** Which keys share a bucket changes from run to run, so a script's fuel can vary by a few steps between
-  runs. It stays deterministic for a script, an input, a runner build and a seed. The cost gate and every fuel-exact test
-  supply a fixed seed through the WASI random source, for the pristine and the patched runner alike, so their controls stay
-  exact.
-- **The drop list.** Upstream now carries patches 0022 and 0026 (the keyed hash mixes every bit of a numeric key), 0040, 0044,
-  0048, 0049, 0054 and 0094, and restactd#2036's 0096 to 0098; they are dropped. Patches 0041, 0042, 0045, 0046 and 0047 are
-  reduced to what upstream does not cover, 0002, 0007, 0008, 0024 and 0033 are re-derived on the new code, and 0013 passes the
-  context to the interrupt handler (`quickjs/README.md` has the table). Patches 0101 to 0103 are new (0102 and 0103: ADR-0179 D9).
+- **A keyed hash.** The engine draws its keys from `wasi:random/random`: a runtime takes 56 bytes, 16 for `shape_hash_mul`, 8
+  for `prop_hash_seed` and 32 for `hash_key`. Atoms and Map and Set keys use wyhash with `hash_key` (a 32-bit variant over 96
+  bits on wasm32); shapes use `shape_hash_mul`; property tables and `JSON.parse` records use `hash_atom` mixed with the 31-bit
+  `prop_hash_seed`. Keys that share a chain cannot be computed ahead of time; finding them adaptively inside one call through
+  the 1 ms clock is impractical, not proven impossible.
+- **The import.** The runner imports `wasi:random/random`; each context takes 8 more bytes for `Math.random`, apart from the
+  keys, and every call has its own seed. A host that caps `get-random-bytes` must allow 56 bytes (restactd: floor 256).
+- **Fuel with a seed.** Fuel can differ by a few steps between runs; it is deterministic for a script, an input, a runner
+  build and a seed. The cost gate and every fuel-exact test pin the seed through the WASI random source, for both runners.
+- **The drop list.** Upstream carries 0022 and 0026 (its keyed hash mixes every bit of a numeric key), 0040, 0044, 0048, 0049,
+  0054, 0094 and restactd#2036's 0096 to 0098, so the series omits them. 0041, 0042, 0045, 0046 and 0047 keep only what upstream
+  lacks; 0002 is re-derived, 0007, 0008 and 0024 rebased onto upstream's `memchr` scan and string hash cache, 0033 hand-ported.
+  0101 to 0103 are ours (0102, 0103: ADR-0179 D9). `quickjs/README.md` has the table.
 
-The D7 follow-up "hash flooding of the atom table and Map/Set" is closed for verbs deployed or redeployed on the new runner.
-A verb keeps the runner its record names (ADR-0172 D5), so a verb deployed earlier keeps the unkeyed hash until it is
-redeployed, and the release notes tell operators to redeploy their JavaScript verbs. `SOURCE` and `quickjs/README.md` record the new base.
+The D7 follow-up "hash flooding of the atom table and Map/Set" is addressed for Map and Set keys, with cells over crafted
+string and number keys; the other tables are keyed by construction and have no flood cell. A verb keeps the runner its record
+names (ADR-0172 D5), so one deployed earlier keeps the unkeyed hash until it is redeployed, and the release notes say so.
 
 ## Approval
 
@@ -326,7 +323,8 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
 - The runner's sha256 changes from the first patch on. The next release's runners tarball and the baked
   `RESTACT_BUILD_JS_RUNNER_SHA` change through `make release-runners`; embedders that pin by hash re-pin, and the
   runner's release note is revised. A restactd host keeps running already-deployed JS verbs on their deploy-time
-  runner until they are redeployed, which needs no action, since restactd does not need the fix.
+  runner until they are redeployed. That needs no action for the fuel patches, since restactd does not need them; the keyed
+  hash needs a redeploy (Amendment, 2026-12-09).
 - Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only
   code costs the same fuel to within 0.001%, except a `for-of` over a builtin iterator (its step is inlined without the poll, since its loop
   polls: at most 0%, budget 1%); a
@@ -346,9 +344,8 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
   `ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, `ab_transfer/2047` and `/2049`) sit within the default
   budget.
-- Atoms, Map and Set keys, shapes, property tables and `JSON.parse` records hash with a per-runtime key (Amendment,
-  2026-12-09), so hash values and, by a few steps, fuel change from run to run while results do not. A verb deployed
-  before the amendment keeps the unkeyed hash until it is redeployed.
+- The hash tables use a per-runtime key (Amendment, 2026-12-09), so fuel varies by a few steps between runs and results do
+  not. A verb keeps the unkeyed hash until it is redeployed.
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
@@ -358,11 +355,10 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
 
 ## Channel reach
 
-None of the channels sees it. The HTTP API, discovery, the error codes and the OpenAPI document are unchanged:
-restactd meters fuel, results do not change, and `cpu-budget` already exists. The `restact mcp` bridge and the
-`plugins/` skills do not change, and no cheat-sheet needs an edit because a verb cannot observe where the handler
-runs. The consumers are third-party hosts that run the runner without fuel, through the runner artifact and its
-README.
+None of the channels sees the polling: the HTTP API, discovery, the error codes, the OpenAPI document, the `restact mcp`
+bridge and the `plugins/` skills are unchanged, since restactd meters fuel and a verb cannot observe where the handler runs.
+The consumers are third-party hosts that run the runner without fuel, through the runner artifact and its README. The
+out-of-memory behaviour of the 0.15 base is ADR-0179's channel reach.
 
 ## Residual risk
 
@@ -381,9 +377,7 @@ README.
   allocator first. Measured in the wasm cells, that leaves a gap of about 13.6M fuel for a ping-pong of 12 MiB
   blocks, and about 15.7M when the grow is zeroed in 1 MiB pieces, against `MAX_GAP_FUEL` of 10M. The gap is one
   copy and does not grow with the loop.
-- **The keyed hash is not proven against an adaptive attacker.** The key is 96 bits on wasm32 and `prop_hash_seed` is 31
-  bits. Discovering collisions inside one call through the 1 ms clock is impractical, not shown impossible, and a verb
-  that has not been redeployed is not covered at all (Amendment, 2026-12-09).
+- **The keyed hash is unproven against an adaptive attacker,** and an unredeployed verb has none (Amendment, 2026-12-09).
 - **A new abort path is attacker-timed.** A bug on an exit path is memory corruption inside the runner's wasm
   instance. It grants no authority (every capability is checked host-side against the caller), and each
   invocation gets a fresh instance under both real hosts. An embedder that pools one instance across principals

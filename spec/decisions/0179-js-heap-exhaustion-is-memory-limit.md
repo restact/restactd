@@ -12,7 +12,7 @@ summary: >-
 **Status.** Accepted 2026-11-17, a coordinator design for restactd#1239, within the maintainers' standing approval
 of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. **Amends:** ADR-0024 (the runner's error mapping) and ADR-0171 (D4, the
 "Mapping capped exhaustion" alternative, D9's "at the maximum" bullet, and the last Residual-risk bullet).
-**Feature token:** none. **Amended 2026-12-09** (D4, D5 and D9) by Chris Byrd's ruling of 2026-12-08 on restactd#2035,
+**Feature token:** none. **Amended 2026-12-09** (D3, D4, D5, D6, D8 and D9) by Chris Byrd's ruling of 2026-12-08 on restactd#2035,
 the re-vendor onto rquickjs 0.15, which takes upstream's uncatchable out of memory error and adds a stop after the first
 refusal. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
 limit `507`, while a JavaScript verb that exhausted its heap got `422` `script-error`. **No `wit/`, x-restact schema,
@@ -87,7 +87,8 @@ not an option: the script writes it.
   the runner's backstop counts the handler calls after a stack overflow but not after a refusal. When the error object itself cannot be allocated, the
   engine throws an out of memory error made at context creation, never `null`. The runner reads the flag beside the
   allocator's record, which names the cause. A script can build an uncatchable error with `throw new InternalError()`;
-  its own catch, finally and disposal are skipped, and the call ends `script-error`.
+  its own catch, finally and disposal are skipped. The call ends `script-error` when the error propagates; a builtin that takes
+  any exception, such as a Promise executor, absorbs it, and only a heap refusal turns a returned value into `507`.
 
   What remains. After a refusal the engine stops at the next poll, on return from the native call, and at the entry of
   any handler, a finally entered on a normal completion included (`OP_gosub`). When an opcode itself ignores a refused
