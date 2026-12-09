@@ -1,27 +1,50 @@
-//! Waiting for a spawned host's pipe reader to finish, so a test reads the whole of a stream.
+//! Reading the whole of a spawned host's pipe, so a test never asserts on a partial log.
 //!
-//! A host writes a boot warning to stderr before it prints its boot line to stdout, but the two
-//! pipes are read by separate threads, so a test that has seen the boot line (or the exit) can
-//! still be ahead of the stderr reader. The reader thread owns the only other clone of the log;
-//! when it hits EOF it drops that clone, so a strong count of one means every byte the host wrote
-//! is in the log.
+//! A host writes its boot warnings to stderr before it prints the boot line to stdout, but each
+//! pipe has its own reader thread, so a test that has seen the boot line (or the exit) can still
+//! be ahead of the stderr reader. `finish` waits for the reader thread to reach EOF and fails the
+//! test, with the log so far, if it does not: an open pipe after the host is gone is a leaked
+//! child, and a negative check on that log would pass on a partial read.
 #![allow(dead_code)]
 
+use std::io::Read;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// True once the reader behind `log` has seen EOF, false if it has not within `within`. A worker
-/// that still holds the pipe keeps it open, so the bound lets the caller read what is there.
-pub fn drained(log: &Arc<Mutex<Vec<u8>>>, within: Duration) -> bool {
-    let end = Instant::now() + within;
-    while Arc::strong_count(log) > 1 {
-        if Instant::now() >= end {
-            return false;
+pub type Log = Arc<Mutex<Vec<u8>>>;
+
+/// How long `finish` waits for a reader: far past any scheduling stall on a loaded runner.
+pub const DRAIN_WITHIN: Duration = Duration::from_secs(30);
+
+/// Drain `stream` into a shared log on its own thread, so the child never blocks on a full pipe.
+pub fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Log, Option<JoinHandle<()>>) {
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    let handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => log2.lock().unwrap().extend_from_slice(&buf[..n]),
+            }
         }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    true
+    });
+    (log, Some(handle))
 }
 
-/// How long the callers wait for a reader to finish: far past any scheduling stall on a loaded runner.
-pub const DRAIN_WITHIN: Duration = Duration::from_secs(30);
+/// Wait for the reader to see EOF, then join it. Panics with `what` and the log text if the pipe is
+/// still open after `DRAIN_WITHIN`. A reader already finished is a no-op.
+pub fn finish(reader: &mut Option<JoinHandle<()>>, log: &Log, what: &str) {
+    let Some(handle) = reader.as_ref() else { return };
+    let end = Instant::now() + DRAIN_WITHIN;
+    while !handle.is_finished() {
+        assert!(
+            Instant::now() < end,
+            "{what} pipe still open {DRAIN_WITHIN:?} after the host stopped; log so far:\n{}",
+            String::from_utf8_lossy(&log.lock().unwrap())
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = reader.take().map(JoinHandle::join);
+}

@@ -18,7 +18,6 @@ mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
-use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -33,21 +32,6 @@ const P555_V6: u16 = 9303;
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn drain(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
-
 fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
 }
@@ -56,6 +40,8 @@ struct Proc {
     child: Child,
     stdout: Log,
     stderr: Log,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Proc {
@@ -81,9 +67,9 @@ fn spawn(env: &[(&str, &str)]) -> Proc {
         c.env(k, v);
     }
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
-    let stdout = drain(child.stdout.take().unwrap());
-    let stderr = drain(child.stderr.take().unwrap());
-    Proc { child, stdout, stderr }
+    let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
+    Proc { child, stdout, stderr, stdout_reader, stderr_reader }
 }
 
 enum Result_ {
@@ -96,8 +82,8 @@ fn settle(p: &mut Proc) -> Result_ {
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(st) = p.child.try_wait().unwrap() {
-            drained::drained(&p.stdout, drained::DRAIN_WITHIN);
-            drained::drained(&p.stderr, drained::DRAIN_WITHIN);
+            drained::finish(&mut p.stdout_reader, &p.stdout, "stdout");
+            drained::finish(&mut p.stderr_reader, &p.stderr, "stderr");
             return Result_::Exited(st.code());
         }
         if text(&p.stdout).contains("REST:ACT host on http://") {
