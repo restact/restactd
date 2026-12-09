@@ -10,7 +10,7 @@ summary: >-
 # ADR-0138 — A route that resolves to no verb answers 404 `verb-not-deployed` (restactd#737)
 
 Proposed 2026-10-30; accepted 2026-10-30. The standard change was approved on 2026-10-29
-(stackumi/restact#30), and this design was accepted as
+(restact/restact#30), and this design was accepted as
 proposed: the `featureToken` enum value falls within that approval, the token is the code's own
 string, the verb-property plane and `OPTIONS` keep `not-found`, P4 goes into the draft, and a code a
 verb returned is answered `not-found`. Driven by restactd#737. Amends [ADR-0043](0043-compose-call-patterns.md)
@@ -424,7 +424,7 @@ Python check `SKIP`s without its source language, as `CORE/METH-06` does:
 
 ## References
 
-restactd#737, #803, #750, #627; stackumi/restact#30; ADR-0012, ADR-0023
+restactd#737, #803, #750, #627; restact/restact#30; ADR-0012, ADR-0023
 (#583 amendment), ADR-0030, ADR-0043, ADR-0052, ADR-0092, ADR-0093, ADR-0108, ADR-0109,
 ADR-0116, ADR-0117, ADR-0130. Code: `host/src/wasm_exec.rs` (`invoke_core`, `compose_invoke_inner`,
 `invoke_error_to_ie`, `WasmtimeExecutor::invoke`, `invoke_metered`), `host/src/registry.rs`,

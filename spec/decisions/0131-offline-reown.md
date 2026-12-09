@@ -455,7 +455,7 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
 
 ## References
 
-- [restact#392](https://github.com/stackumi/restactd/issues/392), restact#391, restact#292.
+- [restact#392](https://github.com/restact/restactd/issues/392), restact#391, restact#292.
 - ADR-0050 (PostgreSQL peers), ADR-0100 (print sites), ADR-0108 D11 (the per-verb critical
   section), ADR-0111, ADR-0118 D6 and D11, ADR-0121 (external subjects), ADR-0124, ADR-0125 D1 and
   D4, ADR-0129.

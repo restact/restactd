@@ -5833,8 +5833,8 @@ fn invoke_core_resolved(
 
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
-    let readers_resolver: &dyn crate::policy::ReadersResolver = ctx;
-    if !dv.policy.allows(Action::Execute, principal, readers_resolver) {
+    let readers_resolver = crate::request::RequestScopedReaders(ctx);
+    if !dv.policy.allows(Action::Execute, principal, &readers_resolver) {
         return Err(if principal.is_anonymous() {
             InvokeError::Unauthorized
         } else {
@@ -7118,11 +7118,12 @@ impl WasmtimeExecutor {
         // `restact.invoke` below. This is an OBSERVABILITY pre-check: the
         // real enforcement still runs inside `invoke_core`/`run_tree` at
         // EVERY hop (composed sub-invocations included), so this duplicates
-        // that one check ONLY at the root — a pure, side-effect-free
-        // re-evaluation of the same `dv`/`principal`, never a second source
-        // of truth. Entered only long enough for `invoke_span` below to pick
-        // it up as parent; the actual `Err` (if denied) still comes from
-        // `invoke_core`, so `restact.invoke.outcome` is unaffected.
+        // that one check ONLY at the root — a side-effect-free
+        // re-evaluation of the same `dv`/`principal` that shares the request's
+        // `readers:` answers with the real check. Entered only long enough for
+        // `invoke_span` below to pick it up as parent; the actual `Err` (if
+        // denied) still comes from `invoke_core`, so `restact.invoke.outcome`
+        // is unaffected.
         let policy_span = crate::telemetry::facade::policy_span();
         // One label for the span AND the duration metric, so a test of the span
         // pins the metric's value too.
@@ -7130,8 +7131,8 @@ impl WasmtimeExecutor {
         let mut may_execute = false;
         let span = {
             let _policy_entered = policy_span.enter();
-            let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
-            if dv.policy.allows(Action::Execute, principal, readers_resolver) {
+            let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver) {
                 may_execute = true;
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {

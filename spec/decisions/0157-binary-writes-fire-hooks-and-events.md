@@ -10,9 +10,9 @@ summary: >-
 # ADR-0157 — Binary writes fire hooks and events (restactd#1099)
 
 Accepted 2026-11-10 by Chris Byrd, from the design for restactd#1099. He chose the behaviour on 2026-11-10
-(stackumi/restact#55, option (a): no exception for binary values). Amends ADR-0039 (which writes fire
+(restact/restact#55, option (a): no exception for binary values). Amends ADR-0039 (which writes fire
 hooks and events), ADR-0053 (what a binary write does besides storing bytes) and ADR-0083 (subtree
-deliveries include binary writes). The draft text is stackumi/restact#109 and #110, which need a
+deliveries include binary writes). The draft text is restact/restact#109 and #110, which need a
 maintainer's approval like any change to the standard. The ADR that records `set-bytes` itself is
 restactd#1279; this one covers only the reaction to a binary write. **No feature token and no `wit/`,
 x-restact schema or discovery change.**
@@ -119,7 +119,7 @@ bytes can trigger it with `PUT {}`, so the silence protects nothing.
 
 ## Alternatives considered
 
-- **Spec exception: binary writes are silent** (stackumi/restact#55 option (b)). Rejected by the
+- **Spec exception: binary writes are silent** (restact/restact#55 option (b)). Rejected by the
   maintainer. Live views of media go stale, ADR-0143's boundary misses binary re-creations, and the
   draft would have two classes of writes.
 - **Carry `$blob-type` and `$blob-size` in the payload.** Rejected for the reasons in D2.
@@ -163,5 +163,5 @@ data plane and for events are updated with the docs.
 
 ## References
 
-restactd#1099, #1020, #1279, #227; stackumi/restact#55, #109, #110; ADR-0039, ADR-0053, ADR-0083,
+restactd#1099, #1020, #1279, #227; restact/restact#55, #109, #110; ADR-0039, ADR-0053, ADR-0083,
 ADR-0120, ADR-0127, ADR-0143, ADR-0151, ADR-0158.

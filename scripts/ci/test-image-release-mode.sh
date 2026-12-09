@@ -57,7 +57,7 @@ mk_img() {
   printf 'js\n' > "$c/runners/js_runner.wasm"; printf 'py\n' > "$c/runners/py_runner.wasm"
   printf 'sums\n' > "$c/runners/SHA256SUMS"; chmod 0644 "$c/runners/"*
   printf 'ca\n' > "$c/ca.crt"; : > "$c/data/.keep"; printf 'x\n' > "$c/app/x.txt"; printf 'x\n' > "$c/site/index.html"
-  local bin_chown="" run_chown="" extra="" lbl_src="org.opencontainers.image.source=https://github.com/stackumi/restactd" rev="$REV"
+  local bin_chown="" run_chown="" extra="" lbl_src="org.opencontainers.image.source=https://github.com/restact/restactd" rev="$REV"
   case "$mut" in
     good) ;;
     has-app) extra='COPY app/ /app/' ;;

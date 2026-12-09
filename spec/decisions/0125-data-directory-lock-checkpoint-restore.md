@@ -420,6 +420,6 @@ restact#555, restact#223, restact#215. ADR-0024, ADR-0045, ADR-0047, ADR-0048, A
 ADR-0052, ADR-0071, ADR-0072, ADR-0092, ADR-0109, ADR-0117, ADR-0124. `docs/operate/storage.md`,
 `docs/operate/docker.md`.
 
-## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
 
 The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

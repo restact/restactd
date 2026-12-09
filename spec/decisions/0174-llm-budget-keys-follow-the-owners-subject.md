@@ -12,7 +12,7 @@ summary: >-
 **Status.** Accepted 2026-11-17 (option (a), approved by Christopher Byrd). **Amends:** ADR-0095 (the envelope table's
 `bySubject` and `principal` members, and the D6.5 billing rule's "the sub-ceiling consulted is the real caller's"),
 ADR-0109 (the sentence "reserve and reconcile key on the real caller's label"). **Relates to:** ADR-0173.
-**Normative text:** the connectors draft's budget key, proposed in stackumi/restact#174.
+**Normative text:** the connectors draft's budget key, proposed in restact/restact#174.
 **Feature token:** none; the budget object shape is unchanged. **Driven by:** restactd#1549, a residual channel
 found in the #1495 design review.
 
@@ -100,4 +100,4 @@ operator reads.
 ## References
 
 ADR-0095 (typed connectors and `llm`, D6.5), ADR-0109 (delegated tokens, the budget plane), ADR-0173 (pairwise
-caller identity), ADR-0027 (the identity capability); stackumi/restact#174 (the budget key in the connectors draft).
+caller identity), ADR-0027 (the identity capability); restact/restact#174 (the budget key in the connectors draft).
