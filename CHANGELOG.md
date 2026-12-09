@@ -9,6 +9,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Added
 
+- `RESTACT_MAX_CONNECTIONS_PER_SOURCE` limits the open connections one source (an IPv4 address or an IPv6 `/64`) may hold on the main listener. It is off by default, is checked before `RESTACT_MAX_CONNECTIONS`, resets a connection over the share at accept, and refuses boot on a value above the global cap (ADR-0166).
 - A `calls` entry that begins with a URI scheme and `://` is refused `400 invalid-input` at deploy, and nothing is deployed.
 - A URL path that is not valid UTF-8 once decoded answers `400 invalid-input` with a problem body on every `/v1` route, and a deploy whose `verb` is not valid UTF-8 is refused the same way.
 - Discovery advertises `idempotency-key` to every caller.

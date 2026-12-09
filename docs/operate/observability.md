@@ -34,7 +34,7 @@ access method=GET path=/v1/demo:run subject=alice status=405
 
 The access log is the complete per-route record. Metric route labels fold into an overflow series when a host has very many distinct routes, and the access line does not.
 
-When the connection cap is full, the host logs `warning: connection cap reached (RESTACT_MAX_CONNECTIONS=N): refused M connection(s) since the last report, K open` on the `restact.connections` target: the first refusal at once, then at most one line every 10 seconds. It names no client address. Header timeouts, send stalls and client resets log at debug on the same target.
+When the connection cap is full, the host logs `warning: connection cap reached (RESTACT_MAX_CONNECTIONS=N): refused M connection(s) since the last report, K open` on the `restact.connections` target: the first refusal at once, then at most one line every 10 seconds. It names no client address. With `RESTACT_MAX_CONNECTIONS_PER_SOURCE` on, a connection reset because its source holds that many logs `warning: per-source connection share reached (RESTACT_MAX_CONNECTIONS_PER_SOURCE=N): refused M connection(s) since the last report` on the same target, throttled the same way and also naming no address. Header timeouts, send stalls and client resets log at debug on the same target.
 
 Values that callers control (paths, subjects, error text from a verb) are escaped before they are logged, so one request cannot forge a second log line. Verb `log` output is rate-limited per tenant and in total (`RESTACT_GUEST_LOG_RATE_PER_SEC`, `RESTACT_GUEST_LOG_BURST`, `RESTACT_GUEST_LOG_CEILING_PER_SEC`).
 

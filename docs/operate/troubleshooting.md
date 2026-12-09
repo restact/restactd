@@ -231,7 +231,7 @@ The same configuration with `RESTACT_WEBHOOK_VERIFICATION` set to on is refused,
 
 ### Refuses to start over a connection setting
 
-`RESTACT_MAX_CONNECTIONS`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off`, and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
+`RESTACT_MAX_CONNECTIONS`, `RESTACT_MAX_CONNECTIONS_PER_SOURCE`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off` (the per-source share also refuses a value above `RESTACT_MAX_CONNECTIONS`), and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
 
 ### Export is configured but nothing arrives
 
