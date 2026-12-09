@@ -11,7 +11,8 @@ use crate::discovery::verb_descriptor_json;
 use crate::registry::{NativeConflict, NativeWrite};
 use crate::policy::{render_subjects, Subject};
 use crate::write_rules::{
-    canonical_call_entry, check_canonical_route, check_description_len, check_produces_len, check_produces_media, non_canonical_object_path,
+    canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len, check_produces_media,
+    non_canonical_object_path,
     parse_exec, parse_kind, WriteRules,
 };
 
@@ -1185,27 +1186,9 @@ async fn upload_module_inner(
         Ok(h) => h,
         Err(resp) => return *resp,
     };
-    // restact#279: only a function may answer with the presentation media type, by `produces` or `http_produces`.
-    if kind == crate::wasm_exec::VerbKind::Action {
-        let ui = |t: &str| crate::discovery::is_presentation_type(t);
-        let param = if p.produces.as_deref().is_some_and(ui) {
-            Some("produces")
-        } else if http.as_ref().is_some_and(|h| h.produces.iter().any(|t| ui(t))) {
-            Some("http_produces")
-        } else {
-            None
-        };
-        if let Some(param) = param {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!(
-                    "{param} names {}, which only a function may answer with (kind=function)",
-                    crate::discovery::PRESENTATION_MEDIA_TYPE
-                ),
-                &p.verb,
-            );
-        }
+    let http_produces = http.as_ref().map(|h| h.produces.as_slice()).unwrap_or_default();
+    if let Err(r) = check_presentation_kind(kind, p.produces.as_deref(), http_produces, &p.verb) {
+        return r.into_response();
     }
     let runs_as_stated = p.runs_as.is_some();
     let secrets_mount = rules.secrets_mount.clone();

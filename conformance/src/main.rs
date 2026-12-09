@@ -2340,7 +2340,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/PRES-VIEW-01", Optional("presentation-verbs"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         let ct = [("content-type", "application/wasm")];
-        for (route, produces) in [("confpres:mixedView", UI_MIXED), ("confpres:plain", "application%2Fjson")] {
+        let deploys = [("confpres:mixedView", UI_MIXED), ("confpres:plain", "application%2Fjson"), ("confpres:get", UI_PLAIN)];
+        for (route, produces) in deploys {
             let q = format!("/v1/modules?verb={route}&kind=function&produces={produces}&wall_ms=30000");
             let up = c.send("POST", &q, &ct, Some(&wc))?;
             if ![200, 201].contains(&up.status) {
@@ -2363,6 +2364,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let plain = role("confpres:plain")?;
         if !plain.is_null() {
             return Err(format!("a function producing application/json has role {plain}"));
+        }
+        // A reserved name (here the `get` accessor) is never a view, whatever it produces.
+        let reserved = role("confpres:get")?;
+        if reserved == "view" {
+            return Err("a function with the reserved name get, producing the UI type, is tagged \"view\"".into());
         }
         Ok(())
     });

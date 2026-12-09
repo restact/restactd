@@ -293,9 +293,13 @@ fn big_ceiling() -> Vec<String> {
 }
 
 fn token_on() -> Arc<AppState> {
+    token_on_store(Arc::new(crate::store::MemStore::new()))
+}
+
+fn token_on_store(store: Arc<dyn Store>) -> Arc<AppState> {
     let owned = big_ceiling();
     let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-    http_state(Some(HttpVerbsConfig::for_test(&refs, &["https://ok.example"], false)))
+    state_on(store, Some(HttpVerbsConfig::for_test(&refs, &["https://ok.example"], false)))
 }
 
 async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, body: Vec<u8>) -> R {
@@ -1084,36 +1088,40 @@ const UI_FORMS: [&str; 2] = [
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter() {
-    let st = token_on();
-    let tok = token("alice");
-    for ui in UI_FORMS {
-        for q in [format!("kind=action&produces={ui}"), format!("produces={ui}")] {
-            assert_refused(&st, &tok, &format!("{}:a", uniq("t279")), &q, "produces").await;
+    for be in backends() {
+        let st = token_on_store(be.store.clone());
+        let tok = token("alice");
+        for ui in UI_FORMS {
+            for q in [format!("kind=action&produces={ui}"), format!("produces={ui}")] {
+                assert_refused(&st, &tok, &format!("{}:a", uniq("t279")), &q, "produces").await;
+            }
+            let q = format!("kind=action&http=true&http_produces=text/csv,{ui}");
+            assert_refused(&st, &tok, &format!("{}:h", uniq("t279")), &q, "http_produces").await;
         }
-        let q = format!("kind=action&http=true&http_produces=text/csv,{ui}");
-        assert_refused(&st, &tok, &format!("{}:h", uniq("t279")), &q, "http_produces").await;
-    }
-    for q in [
-        format!("kind=function&produces={}", UI_FORMS[1]),
-        format!("kind=function&http=true&http_produces={}", UI_FORMS[0]),
-        "kind=action&produces=application%2Fjson".to_string(),
-    ] {
-        let r = deploy(&st, &tok, &format!("verb={}:ok&{q}", uniq("t279"))).await;
-        assert_eq!(r.status, StatusCode::CREATED, "{q}: {}", r.text);
+        for q in [
+            format!("kind=function&produces={}", UI_FORMS[1]),
+            format!("kind=function&http=true&http_produces={}", UI_FORMS[0]),
+            "kind=action&produces=application%2Fjson".to_string(),
+        ] {
+            let r = deploy(&st, &tok, &format!("verb={}:ok&{q}", uniq("t279"))).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{q}: {}", r.text);
+        }
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_that_turns_a_view_into_an_action_is_refused() {
-    let st = token_on();
-    let tok = token("alice");
-    let route = format!("{}:view", uniq("t279"));
-    let r = deploy(&st, &tok, &format!("verb={route}&kind=function&produces={}", UI_FORMS[0])).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    let r = deploy(&st, &tok, &format!("verb={route}&kind=action&produces={}", UI_FORMS[0])).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
-    assert_eq!(r.json["restact_code"], "invalid-input", "{}", r.text);
-    assert!(r.json["detail"].as_str().unwrap_or("").contains("produces"), "{}", r.text);
-    let rec = record(&st, &route).expect("the function is still stored");
-    assert_eq!(rec.kind, "function", "the refused replacement changed nothing");
+    for be in backends() {
+        let st = token_on_store(be.store.clone());
+        let tok = token("alice");
+        let route = format!("{}:view", uniq("t279"));
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=function&produces={}", UI_FORMS[0])).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=action&produces={}", UI_FORMS[0])).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+        assert_eq!(r.json["restact_code"], "invalid-input", "{}", r.text);
+        assert!(r.json["detail"].as_str().unwrap_or("").contains("produces"), "{}", r.text);
+        let rec = record(&st, &route).expect("the function is still stored");
+        assert_eq!(rec.kind, "function", "the refused replacement changed nothing");
+    }
 }
