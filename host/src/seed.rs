@@ -545,11 +545,13 @@ fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen
         return Err(format!("member '{}' is null; a seed sets members and never removes one", field(name)));
     }
     let mut text = Vec::new();
-    // The executor's cap counts member names, the owner a create stamps and the key count; a seed it would refuse is
-    // refused at plan, so boot never half-applies an object.
+    // The executor's cap counts member names, the owner a create stamps and the key count. A seed the executor would
+    // refuse for size is refused here, before anything is written; other write refusals (ACL, creation gate) only show at apply.
     let owner = crate::auth::Principal::anonymous().label().to_string();
     let mut sized = members.incoming.clone();
     check_size(&sized, &owner)?;
+    // Text members alone already past the cap end the loop early, so the files held here stay within one object's cap.
+    let mut text_bytes = 0usize;
     for (name, v) in f.object("text")?.unwrap_or(&empty) {
         let file = v.as_str().ok_or_else(|| format!("text member '{}' must name a file", field(name)))?;
         if name.is_empty() || crate::wasm_exec::props::is_reserved_property(name) {
@@ -568,10 +570,15 @@ fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen
         if content.contains('\0') {
             return Err(format!("text file '{}' contains NUL", field(file)));
         }
+        text_bytes += name.len() + content.len();
+        if text_bytes > crate::wasm_exec::MAX_OBJECT_BYTES {
+            return Err(format!("the object would hold more than it may: text members are {text_bytes} bytes; limit is {}", crate::wasm_exec::MAX_OBJECT_BYTES));
+        }
         text.push(TextMember { name: name.clone(), file: file.to_string(), sha256: store::sha256_hex(content.as_bytes()) });
         sized.insert(name.clone(), Value::String(content));
-        check_size(&sized, &owner)?;
     }
+    // The executor's own count, once, over members and text together.
+    check_size(&sized, &owner)?;
     Ok((optional, Body::Object(ObjectSeed { path: path.to_string(), members: members.incoming, text })))
 }
 
@@ -658,7 +665,7 @@ fn resolve_object(root: &Root, o: &ObjectSeed) -> Option<Attrs> {
 // ---- the apply ---------------------------------------------------------------------------------
 
 /// Why an entry did not apply. `guest` marks text derived from the guest's own content (a compile or validation
-/// error echoes its identifiers), which rides the never-exported guest boot target (ADR-0100 rule 8, ADR-0193 D12).
+/// error echoes its identifiers), which rides the never-exported guest boot target (ADR-0100 rule 8, ADR-0193 D8).
 struct Failure {
     reason: String,
     guest: bool,
@@ -746,11 +753,13 @@ fn read_planned(root: &Root, file: &str, cap: usize, sha256: &str) -> Result<Vec
 }
 
 /// A route is the seed's to write only when it is absent or the anonymous owner's, and no principal has written its
-/// code (ADR-0193 D7): a verb a tenant deployed, or whose code a tenant replaced, is the tenant's.
+/// code (ADR-0193 D4): a verb a tenant deployed, or whose code a tenant replaced, is the tenant's. A store fault while
+/// reading the record refuses the entry; it is never read as "no other writer".
 fn check_owner(state: &AppState, route: &str) -> Result<(), Failure> {
     let anonymous = Principal::anonymous();
     let Some(reg) = state.exec.verb_registration_at(route) else { return Ok(()) };
-    let written_by_other = state.exec.verb_history(route).and_then(|r| r.deployed_by).is_some_and(|by| by != anonymous.label());
+    let record = state.store.deployment(&crate::registry::canonical_route(route)).map_err(|_| Failure::new("the deployment record could not be read (store unavailable)"))?;
+    let written_by_other = record.and_then(|r| r.deployed_by).is_some_and(|by| by != anonymous.label());
     if reg.policy.owner != anonymous.label() || written_by_other {
         return Err(Failure::new("route held by another owner"));
     }
@@ -762,8 +771,6 @@ fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Res
     let bytes = read_planned(root, &v.file, cap, &v.sha256)?;
     // Before any compile is paid for, and again under the section's lock.
     check_owner(state, &v.route)?;
-    // Outside the section: it holds the anchor's lock and the create takes the same one.
-    crate::bootstrap::ensure_backing_object(state, &v.route);
     let prepared = if v.media == "application/wasm" {
         state.exec.prepare_deploy(&v.route, &bytes, true, &v.opts)
     } else {
@@ -781,6 +788,9 @@ fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Res
             return Err(Failure { reason: err.to_string(), guest });
         }
     };
+    // After a successful prepare, so a refused module leaves no empty anchor behind. Outside the section: it holds the
+    // anchor's lock and the create takes the same one.
+    crate::bootstrap::ensure_backing_object(state, &v.route);
     let binding = state.object_binding;
     let anchor = crate::registry::concrete_ancestor(&v.route).filter(|_| binding.is_coupled());
     // The same section and gate an HTTP deploy takes (management.rs): the commit decides on the latest stored state.
@@ -845,6 +855,22 @@ mod tests {
 
     fn refused_entry(e: Value) -> String {
         refused(&manifest(vec![e]), &[("ok.js", b"function invoke(i){ return 1; }"), ("t.txt", b"text")])
+    }
+
+    #[test]
+    fn a_store_fault_reading_the_record_refuses_the_route_rather_than_reading_as_no_other_writer() {
+        use crate::tests::fault_store_tests::FaultStore;
+        let route = "own/v:run";
+        let fault = FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
+        let exec = std::sync::Arc::new(crate::wasm_exec::WasmtimeExecutor::new(fault.clone()).expect("executor"));
+        let st = crate::tests::http_tests::mk_state_bound(exec, None, Default::default(), ObjectBinding::Implicit);
+        let mut st = std::sync::Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.store = fault.clone();
+        st.exec.deploy(route, &crate::tests::compile_deploy_tests::wat_unique(7001), crate::tests::wasi_wall_tests::wait_opts()).expect("an anonymous-owned verb");
+        check_owner(&st, route).map_err(|f| f.reason).expect("the anonymous owner's route is the seed's");
+        fault.fail_deployment_read(&crate::registry::canonical_route(route));
+        let refused = check_owner(&st, route).expect_err("a fault refuses");
+        assert!(refused.reason.contains("could not be read"), "{}", refused.reason);
     }
 
     #[test]
