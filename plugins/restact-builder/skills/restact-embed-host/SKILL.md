@@ -90,9 +90,11 @@ per-tenant quota.
   `subject()`/`invoker()` (`Result`; the caller as an uploaded verb of the same owner reads it: pairwise by default)/`claim`/`actor`/`subject_kind`/`is_anonymous`/`roles`/`scopes`/`groups`, `set_subject`/`set_subject_at`, and the `real_*` accessors (`real_subject`, `real_invoker`, `real_claim`, `real_actor`, `real_principal`) for server-side use only: a real value must never reach a verb an untrusted party wrote, since whatever a native verb returns reaches every verb that composes it (ADR-0173 D9),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),
   `get_bytes(path)` (binary values), `block_on(future)` (drive outbound HTTP), `object_path()`.
-- **Default-vs-override.** A native verb is a *default* that an uploaded verb at the same
-  `(object, verb)` key **shadows** — deploy an upload and it wins; un-deploy and the native
-  re-appears. This is how you ship a sensible built-in a user may replace. At the native's exact key a replacement must also pass the native's own `write` policy; an anonymous-owned native (`Policy::default_for("anonymous")`) admits no signed-in user on an authenticated host, so users override it at a more specific route on an object they own.
+- **Default-vs-override.** No upload can write a native verb's own `(object, verb)` key (`403`). An
+  upload at a more specific route **shadows** it on the paths it matches only if you register the
+  native with `.shadow(Shadow::Allow)`; by default that upload is refused `403`. With the opt-in, deploy
+  an upload and it wins there; un-deploy and the native re-appears. This is how you ship a sensible
+  built-in a user may replace on their own object.
 
 ## Custom routes — URLs the protocol doesn't define
 

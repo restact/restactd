@@ -143,8 +143,11 @@ base="$(git -C "$T0" rev-parse HEAD)"
 ( cd "$T0" && echo b >>host/src/lib.rs && git commit -qam code ) >/dev/null; code="$(git -C "$T0" rev-parse HEAD)"
 ( cd "$T0" && echo b >>Cargo.lock && git commit -qam lock ) >/dev/null; lock="$(git -C "$T0" rev-parse HEAD)"
 ( cd "$T0" && echo b >host/src/pg/x.rs && git add -A && git commit -qm pg ) >/dev/null; pg="$(git -C "$T0" rev-parse HEAD)"
+# A pull_request call without an explicit BASE_REF (6th argument) runs against base `main`, the case these rows exercise.
+prmain() { ARGS=("$@"); if [ "${1:-}" = pull_request ] && [ "$#" -lt 6 ]; then while [ "${#ARGS[@]}" -lt 5 ]; do ARGS+=(""); done; ARGS+=(main); fi; }
 ev() { # "heavy otel postgres plugins_e2e mcp" then classify-event args
   local want="$1"; shift
+  prmain "$@"; set -- "${ARGS[@]}"
   local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null)"
   local line="" k v; for k in heavy $KEYS; do v="$(printf '%s\n' "$got" | sed -n "s/^$k=//p")"; line="$line$k=$v "; done
   local a; read -r -a a <<<"$want"; local exp="" i=0; for k in heavy $KEYS; do exp="$exp$k=${a[$i]} "; i=$((i+1)); done
@@ -199,10 +202,10 @@ ev "$HT" push "$base" "$docs" "" ""
 ev "$HT" workflow_dispatch "$base" "$docs" "" "$M"      # manual run stays heavy
 ev "$HF" pull_request "$base" "$docs" "" "$M"           # PR path unchanged (ref ignored)
 # classify-event.sh carries wasm_runner on every path (all true, all false for a draft, false on a light push).
-wev() { local want="$1"; shift; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^wasm_runner=//p')"
+wev() { local want="$1"; shift; prmain "$@"; set -- "${ARGS[@]}"; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^wasm_runner=//p')"
   if [ "$got" = "$want" ]; then echo "ok   event wasm_runner=$want <- $*"; else echo "FAIL event wasm_runner want '$want' got '$got' <- $*"; fail=1; fi; }
 # classify-event.sh carries quickjs_asan the same way: all true on a heavy push, a manual run and a failed diff, all false for a draft and a light push.
-qev() { local want="$1"; shift; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^quickjs_asan=//p')"
+qev() { local want="$1"; shift; prmain "$@"; set -- "${ARGS[@]}"; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^quickjs_asan=//p')"
   if [ "$got" = "$want" ]; then echo "ok   event quickjs_asan=$want <- $*"; else echo "FAIL event quickjs_asan want '$want' got '$got' <- $*"; fail=1; fi; }
 qev true push "$base" "$code"; qev true workflow_dispatch "" ""; qev true pull_request "" ""; qev true pull_request deadbeefdeadbeef "$docs"
 qev false pull_request "$base" "$docs"; qev false pull_request "$base" "$lock" true; qev false pull_request "$base" "$code"
@@ -213,4 +216,23 @@ qev true pull_request "$lock" "$qjs"; qev true push "$lock" "$qjs" "" "$M"; qev 
 qev true schedule "$base" "$docs" "" "$M"; wev true schedule "$base" "$docs" "" "$M"
 wev true push "$base" "$code"; wev true workflow_dispatch "" ""; wev false pull_request "$base" "$docs"; wev false pull_request "$base" "$lock" true
 wev false pull_request "$base" "$lock"; wev false pull_request "$base" "$code"; wev false push "$base" "$docs" "" "$M"
+# A PR whose base is not exactly `main` keeps no skipped required job once retargeted to main, so it fails closed
+# (heavy, every gate true); a draft stays light because ready_for_review starts a fresh run. Push ignores BASE_REF.
+ev "$HF" pull_request "$base" "$docs" false "" main        # docs-only into main: unchanged
+ev "$HT" pull_request "$base" "$docs" false "" feature/x   # the same diff into another base
+ev "$HT" pull_request "$base" "$code" false "" feature/x   # lib.rs alone would gate every job off
+ev "$HT" pull_request "$lock" "$pg" false "" feature/x     # pg-only path would gate otel/plugins/mcp off
+ev "$HT" pull_request "$base" "$docs" "" "" feature/x
+ev "$HT" pull_request "$base" "$docs" false "" ""          # empty BASE_REF fails closed
+ev "$HT" pull_request "$base" "$docs" false "" mainline    # exactly main, not a prefix
+ev "$HT" pull_request "$base" "$docs" false "" Main
+ev "$HT" pull_request "$base" "$docs" false "" refs/heads/main
+ev "$HF" pull_request "$base" "$docs" true "" feature/x    # draft into another base stays light
+ev "$HF" pull_request "$base" "$code" true "" feature/x
+ev "$HF" pull_request "$base" "$docs" true "" ""           # draft with no base ref stays light
+ev "$HF" push "$base" "$docs" "" "$M" feature/x         # push ignores BASE_REF
+ev "$HT" push "$base" "$code" "" "$M" feature/x
+ev "$HT" workflow_dispatch "$base" "$docs" "" "$M" main
+qev true pull_request "$base" "$docs" false "" feature/x
+wev true pull_request "$base" "$docs" false "" feature/x
 exit "$fail"

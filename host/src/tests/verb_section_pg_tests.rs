@@ -221,14 +221,15 @@ async fn pg_vcr_plain_post_cannot_take_peer_route() {
     assert_eq!(stored(&a, &route).owner, "alice", "the stored owner must stay alice");
 }
 
-/// Control (green before and after): a native default is never dropped by the route refresh.
+/// A native default is never dropped by the route refresh, and its key takes no write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_native_default_survives_refresh() {
     let r = route();
     let Some((_g, _a, b)) = two_nodes(Some((&r, "alice"))) else { return };
     let alice = token("alice");
     let (s, body) = deploy(&b, &r, &alice, true, v1()).await;
-    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "a native default counts as existing: {body}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "a native's key takes no write: {body}");
+    assert!(body.contains("provided by the server"), "the native-key refusal: {body}");
     let (s, _, t) = send(&b, "GET", &format!("/v1/{r}"), &alice, None, &[], vec![]).await;
     assert_eq!(s, StatusCode::OK, "the native default must still resolve: {t}");
 }

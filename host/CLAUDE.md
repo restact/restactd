@@ -122,10 +122,11 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
   `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
   `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data`/`granted_event`/`granted_llm` effective grants plus the `declared` grants they derive from (the stored record's `granted_*` hold the declared ones; a code-only replacement and a policy write carry them forward). A
-  `native` handle (ADR-0052) marks a host-implemented verb — a DEFAULT an uploaded verb at the same key
-  shadows (`Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]`; un-deploying re-exposes the native).
+  `native` handle (ADR-0052) marks a host-implemented verb. An upload at its exact key is refused, and one at a more specific
+  route is refused unless the native opted in (`Shadow::Allow`; `Registry::native_conflict`, checked in `handle_v1` before any store read).
+  `Node::best` resolves a verb: a literal child before a wildcard at each segment, the leftmost-literal rule, and at one path `slots` = `[uploaded, native]` with the native first, so a record stored at a native's exact key is dormant until the native is not registered.
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
-  data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_uploaded)`), and verb resolution does not use it.
+  data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_native)`), and verb resolution does not use it.
 - **`store.rs`** — `Store` trait (a `DeploymentRecord` carries `component`, set by the host at every code write and never a deploy parameter: an isolation worker indexes such a record without reading its blob and checks the code at invoke, #1816): `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
   reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the

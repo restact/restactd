@@ -13,10 +13,12 @@
 #                              (docs/<subdir>/**, docs/*.md, docs-site/**, spec/decisions/ files no
 #                              test reads, .claude/**, top-level *.md and LICENSE*; ADR-0100 stays
 #                              heavy because a test reads it). A
-#                              classify failure runs everything heavy. Docs-only PRs skip the heavy jobs.
+#                              classify failure runs everything heavy. A ready PR whose base is not `main` is heavy with every
+#                              gate on (retargeting starts no new run, so a skip would follow it to main; restactd#2045).
+#                              Docs-only PRs into main skip the heavy jobs.
 #                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
 #                              `otel`, `postgres`, `plugins_e2e`, `mcp`, `wasm_runner` and `quickjs_asan` (`plugins_e2e` and `mcp` gate suite entries, `quickjs_asan` a
-#                              step of lint-test, not jobs). On a ready PR each runs only when the change touches its trigger paths (the evidence is
+#                              step of lint-test, not jobs). On a ready PR into `main` each runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
 #                              use of shared_state); a heavy push, manual runs and any classify failure run all
@@ -115,6 +117,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Transient registry and index fetch failures retry before a job fails.
+  CARGO_NET_RETRY: 10
   # Line tables only for CI's dev/test builds (restact#412): backtraces keep file:line and
   # function names, but target/ and each rust-cache entry shrink by about half, and linking
   # the ~60 test binaries gets faster. Local builds keep full debuginfo.
@@ -167,11 +171,12 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_AFTER: ${{ github.sha }}
           REF: ${{ github.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        # The decision (manual / scheduled / other-ref push / no usable last-green base / failed diff => heavy; docs-only push to
-        # main or draft PR => nothing heavy) lives in the
+        # The decision (manual / scheduled / other-ref push / no usable last-green base / failed diff / ready PR whose base
+        # is not main => heavy; docs-only push to main or draft PR => nothing heavy) lives in the
         # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
         # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
         # The draft flag is the PR's LIVE state (pr-draft.sh), never the payload's: a stale synchronize
@@ -182,7 +187,7 @@ jobs:
           # A push diffs the last SUCCESSFUL main run's head..HEAD, never `before` (restact#675): a docs-only
           # merge replacing a queued code merge must not hide that code from every heavy run. No base => heavy.
           if [ "$EVENT" = push ]; then BASE_SHA="$(scripts/ci/last-green-main.sh)"; HEAD_SHA="$PUSH_AFTER"; fi
-          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" | tee -a "$GITHUB_OUTPUT"
+          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
@@ -239,7 +244,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d "${TMPDIR:-/tmp}/actionlint.XXXXXX")"
           tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL -o "$tmp/$tarball" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/$tarball" \
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$tarball"
           echo "$ACTIONLINT_SHA256  $tmp/$tarball" | sha256sum -c -
           mkdir -p "$HOME/.local/bin"
@@ -346,6 +351,8 @@ jobs:
         run: make check-internal-refs check-internal-refs-selftest
       - name: no bare mktemp, and the temp-dir tests leave TMPDIR empty (+ self-test)
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
+      - name: no bare wait in shell scripts, and the CPU probe (+ self-tests)
+        run: make check-bare-wait check-bare-wait-selftest cpu-probe-test
       - name: the demos publish an open host on loopback only (+ self-test)
         run: make check-loopback-publish check-loopback-publish-selftest
       - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
@@ -514,7 +521,7 @@ jobs:
             exit 0
           fi
           # installed here until the runner image ships clang
-          sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang libclang-rt-dev
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev
       - name: QuickJS memory-limit cells under ASan and UBSan (ADR-0182)
         if: ${{ needs.classify.outputs.quickjs_asan != 'false' }}
         run: make quickjs-memlimit-asan
@@ -1345,7 +1352,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d "${TMPDIR:-/tmp}/gitleaks.XXXXXX")"
           tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -fsSL -o "$tmp/$tarball" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/$tarball" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
           echo "$GITLEAKS_SHA256  $tmp/$tarball" | sha256sum -c -
           tar -xzf "$tmp/$tarball" -C "$tmp" gitleaks

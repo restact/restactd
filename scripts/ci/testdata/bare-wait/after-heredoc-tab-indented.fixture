@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+if true; then
+	cat <<-EOF
+		body
+	EOF
+fi
+wait # OFFENSE

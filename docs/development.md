@@ -256,12 +256,14 @@ A workflow run from a fork waits for a maintainer to approve it, for every outsi
 Read the diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run
 executes that code on a GitHub-hosted runner with a read-only token and no secrets.
 
-A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
+A ready pull request into `main` skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
 subdirectory (except `docs/guides/rust.md`, which `make check-rust-snippets` compiles) or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
 top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
-embeds) and non-Markdown files directly in `docs/` are not on the list.
+embeds) and non-Markdown files directly in `docs/` are not on the list. A ready pull request whose base
+is any other branch runs every job, because retargeting it to `main` starts no new run and a skipped job
+would carry over.
 
 The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
 QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make quickjs-memlimit-asan`)
@@ -306,14 +308,22 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 | `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
-suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
-lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408 or 504
-adds a warning (a likely sign that the host was starved of CPU). A failed or timed-out suite's line also carries
+suite's log is replayed in a collapsible group, cut to its first 200 and last 2,000 lines with a marker naming the
+elided count. The whole log stays in the lane directory, and goes in the `suite-lanes` artifact when the step fails.
+A failure adds an error annotation with its last `FAIL` lines. The step summary lists wall time per suite, with CPU
+throttling where the cgroup sets a CPU quota in `cpu.max`, and steal time from `/proc/stat` where it doesn't, as on
+a hosted VM. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
 the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
 the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and
-end CPU probes print the same counters. The lane logs (`*.log`, `*.rc`, `*.secs`, `*.mem`, and the logs in a
+end CPU probes (`scripts/ci/cpu-probe.sh`) print the same counters, and on a VM also the CPU model, `nproc`, load,
+steal and iowait since boot and over the bracket, `free -m`, `df -h`, the runner image and the shell and
+coreutils versions. The lane logs (`*.log`, `*.rc`, `*.secs`, `*.mem`, and the logs in a
 failed suite's kept run directory; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile. `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
+
+`make check-bare-wait` (with `make check-bare-wait-selftest`) refuses a `wait` with no pid and a background job in
+`$(...)` that nothing waits on, in the tracked shell scripts: a bare `wait` joins a leaked job too. An empty
+`"${pids[@]}"` is a bare wait at run time, so guard an array that can be empty.
 
 To try lanes on CI without changing the variable, run `ci.yml` by hand with its `lanes` input
 (`gh workflow run ci.yml -f lanes=3`); the input wins over the variable for that run only.
@@ -351,6 +361,12 @@ No workflow step may install packages with apt or `playwright install-deps`; the
 (`check-no-apt-test`). The one exception is the clang install of the ASan leg, which the guard allows only as one exact
 line directly under its marker comment in `ci.yml` or `nightly.yml`, until the runner image ships clang. The Dockerfile
 builds still run `apt-get` inside `docker build`, so an image build can still depend on a Debian mirror.
+The hosted image sets apt's own `Acquire::Retries`, so no step overrides it (`check-ci-jobs` refuses one).
+
+CI retries transient network failures: every workflow that runs cargo sets `CARGO_NET_RETRY: 10` at workflow level and no
+job, step or script lowers it, and every `curl` download in a workflow or composite action carries `--retry <n>`, `--retry-all-errors`
+and `--retry-delay` and writes with `-o`/`-O` (`check-ci-jobs` checks it). The Dockerfile builds do not
+inherit the variable.
 
 ## Conventions & constraints
 

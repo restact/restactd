@@ -5,6 +5,8 @@ on:
   pull_request:
   schedule:
     - cron: '17 6 * * *'
+env:
+  CARGO_NET_RETRY: 10
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -18,13 +20,18 @@ jobs:
       plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
     steps:
       - id: c
-        run: echo heavy=true >> "$GITHUB_OUTPUT"
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
   static:
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
     timeout-minutes: 15
     steps:
-      - run: make ci-static
+      - run: make ci-static check-bare-wait check-bare-wait-selftest cpu-probe-test
+      - run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o x \
+            https://example.invalid/x
   plugins-static:
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
