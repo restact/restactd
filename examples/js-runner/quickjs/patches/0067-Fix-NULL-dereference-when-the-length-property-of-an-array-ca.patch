@@ -26,10 +26,10 @@ License: MIT
  1 file changed, 7 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8e4806e..54d04bb 100644
+index 6734f80..fe4ae0b 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -6805,9 +6805,15 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
+@@ -6810,9 +6810,15 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
                      pr = &p->prop[0];
                  } else {
                      /* only used for the first array */

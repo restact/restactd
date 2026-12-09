@@ -22,7 +22,7 @@ License: MIT
  1 file changed, 15 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 0b72025..077a85d 100644
+index 0e5eeba..b56f122 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -2647,9 +2647,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
@@ -63,7 +63,7 @@ index 0b72025..077a85d 100644
  bool JS_IsJobPending(JSRuntime *rt)
  {
      return !list_empty(&rt->job_list);
-@@ -67080,7 +67089,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67168,7 +67177,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
                  JSValueConst args[2];
                  args[0] = fre->cb;
                  args[1] = fre->held_val;

@@ -24,10 +24,10 @@ License: MIT
  1 file changed, 4 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 1b48112..1c8c991 100644
+index 630a8fb..743fe5f 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -10916,6 +10916,8 @@ retry:
+@@ -10921,6 +10921,8 @@ retry:
                          desc->getter = JS_UNDEFINED;
                          desc->setter = JS_UNDEFINED;
                          desc->value = JS_GetPropertyUint32(ctx, JS_MKPTR(JS_TAG_OBJECT, p), idx);
@@ -36,7 +36,7 @@ index 1b48112..1c8c991 100644
                      } else if (flags_only) {
                          *pflags = JS_PROP_WRITABLE | JS_PROP_ENUMERABLE |
                              JS_PROP_CONFIGURABLE;
-@@ -49151,6 +49153,8 @@ static int js_string_get_own_property(JSContext *ctx,
+@@ -49239,6 +49241,8 @@ static int js_string_get_own_property(JSContext *ctx,
                      ch = string_get(p1, idx);
                      desc->flags = JS_PROP_ENUMERABLE;
                      desc->value = js_new_string_char(ctx, ch);

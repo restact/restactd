@@ -17,7 +17,7 @@ License: MIT
  1 file changed, 18 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index fc2e1b5..e06c638 100644
+index cae4565..d3c6078 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -389,6 +389,8 @@ struct JSRuntime {
@@ -29,7 +29,7 @@ index fc2e1b5..e06c638 100644
  
      struct JSStackFrame *current_stack_frame;
  
-@@ -67220,7 +67222,7 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
+@@ -67308,7 +67310,7 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
  
  static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
  {
@@ -38,7 +38,7 @@ index fc2e1b5..e06c638 100644
      JSWeakRefData *wrd;
      JSMapRecord *mr;
      JSMapState *s;
-@@ -67228,7 +67230,9 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67316,7 +67318,9 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
  
      /* first pass to remove the records from the WeakMap/WeakSet
         lists */
@@ -48,7 +48,7 @@ index fc2e1b5..e06c638 100644
          switch(wr->kind) {
          case JS_WEAK_REF_KIND_MAP:
              mr = wr->u.map_record;
-@@ -67258,10 +67262,20 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67346,10 +67350,20 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
          }
      }
  
@@ -71,7 +71,7 @@ index fc2e1b5..e06c638 100644
          switch(wr->kind) {
          case JS_WEAK_REF_KIND_MAP:
              mr = wr->u.map_record;
-@@ -67307,8 +67321,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67395,8 +67409,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
          }
          js_free_rt(rt, wr);
      }

@@ -17,10 +17,10 @@ License: MIT
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 3989651..96072d1 100644
+index ee8ec7f..4427cc6 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -18289,6 +18289,8 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
+@@ -18296,6 +18296,8 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
      }
      /* return the property */
      sp[0] = JS_AtomToValue(ctx, prop);

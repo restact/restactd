@@ -27,6 +27,8 @@ swallowed the error must not let the script go on, so the overflow also zeroes
 the poll counter, and the poll resets it to zero while the flag is set: the
 next call or backward branch, whatever the script was doing, reaches the
 embedder's handler first.
+A regexp match's charge (js_regexp_charge) resets the counter the same way, so a
+match that runs on after the overflow reaches the handler at its next charge.
 
 Every caller of JS_ThrowStackOverflow gets the uncatchable error: the
 interpreter's call paths, the parser and bytecode reader, JSON, and the

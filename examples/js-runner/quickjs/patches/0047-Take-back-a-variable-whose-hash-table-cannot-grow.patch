@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 20:52:30 +0400
+Subject: [PATCH] Take back a variable whose hash table cannot grow, and fail
+ on a missing binding
+
+add_var() counted a new variable before update_var_htab() doubled the hash
+table, so a failed reallocation left every later lookup probing a table
+twice the size of the one allocated. quickjs-ng 1a15283 sets
+has_compile_error there but leaves var_count past the table, and find_var_htab
+and the next insert derive their mask from var_count, so a later add_var in
+the same parse can index outside it; a script steers this by tuning its
+source size against the heap limit. add_var() now takes the variable back,
+as well as raising the flag.
+
+resolve_pseudo_var() tells "not a pseudo variable" from a failure, and
+resolve_scope_var() fails on an on-demand binding it could not add
+(`arguments`, `this`, new.target, the home object, a function expression's
+name) instead of resolving it as a global.
+
+Backported from TelegramMessenger/quickjs 08c81d7 and e18e8f5 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/08c81d77824f7b4277acd2458a416d50097dc343
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/e18e8f50c681167b956b4f4aec2d4c4f6af02996
+License: MIT
+---
+ quickjs.c | 28 +++++++++++++++++++++++-----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 1c360c2..936ce23 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -26103,8 +26103,13 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
+     memset(vd, 0, sizeof(*vd));
+     vd->var_name = JS_DupAtom(ctx, name);
+     vd->func_pool_idx = -1;
+-    if (update_var_htab(ctx, fd))
++    if (update_var_htab(ctx, fd)) {
++        /* take the variable back: var_count sizes the hash table, so a count left past a table that failed to grow
++           makes the next lookup or insert index outside it */
++        JS_FreeAtom(ctx, vd->var_name);
++        fd->var_count--;
+         goto fail;
++    }
+     return fd->var_count - 1;
+  fail:
+     fd->has_compile_error = true;
+@@ -35573,6 +35578,7 @@ static int add_var_this(JSContext *ctx, JSFunctionDef *fd)
+     return idx;
+ }
+ 
++/* return the variable index, -1 if not a pseudo variable of 's', -2 if error */
+ static int resolve_pseudo_var(JSContext *ctx, JSFunctionDef *s,
+                                JSAtom var_name)
+ {
+@@ -35606,10 +35612,9 @@ static int resolve_pseudo_var(JSContext *ctx, JSFunctionDef *s,
+         var_idx = s->this_var_idx;
+         break;
+     default:
+-        var_idx = -1;
+-        break;
++        return -1;
+     }
+-    return var_idx;
++    return var_idx < 0 ? -2 : var_idx;
+ }
+ 
+ /* test if 'var_name' is in the variable object on the stack. If is it
+@@ -35704,17 +35709,24 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+             var_idx = find_var(ctx, s, var_name);
+         }
+ 
+-        if (var_idx < 0 && is_pseudo_var)
++        if (var_idx < 0 && is_pseudo_var) {
+             var_idx = resolve_pseudo_var(ctx, s, var_name);
++            if (var_idx == -2)
++                return -1;
++        }
+ 
+         if (var_idx < 0 && var_name == JS_ATOM_arguments &&
+             s->has_arguments_binding) {
+             /* 'arguments' pseudo variable */
+             var_idx = add_arguments_var(ctx, s);
++            if (var_idx < 0)
++                return -1;
+         }
+         if (var_idx < 0 && s->is_func_expr && var_name == s->func_name) {
+             /* add a new variable with the function name */
+             var_idx = add_func_var(ctx, s, var_name);
++            if (var_idx < 0)
++                return -1;
+         }
+     }
+     if (var_idx >= 0) {
+@@ -35877,14 +35889,20 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+             var_idx = resolve_pseudo_var(ctx, fd, var_name);
+             if (var_idx >= 0)
+                 break;
++            if (var_idx == -2)
++                return -1;
+         }
+         if (var_name == JS_ATOM_arguments && fd->has_arguments_binding) {
+             var_idx = add_arguments_var(ctx, fd);
++            if (var_idx < 0)
++                return -1;
+             break;
+         }
+         if (fd->is_func_expr && fd->func_name == var_name) {
+             /* add a new variable with the function name */
+             var_idx = add_func_var(ctx, fd, var_name);
++            if (var_idx < 0)
++                return -1;
+             break;
+         }
+ 
+-- 
+2.56.1

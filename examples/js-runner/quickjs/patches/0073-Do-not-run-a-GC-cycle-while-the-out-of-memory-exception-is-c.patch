@@ -43,7 +43,7 @@ License: MIT
  1 file changed, 3 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 96072d1..2a609e4 100644
+index 4427cc6..e7824f4 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1725,6 +1725,9 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)

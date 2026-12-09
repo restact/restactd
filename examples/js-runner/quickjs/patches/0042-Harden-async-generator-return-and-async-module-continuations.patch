@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 22:00:04 +0400
+Subject: [PATCH] Harden the return of a finished async generator and an async
+ module's continuations
+
+build_backtrace() copies cur_func of every frame into the CallSite
+objects given to Error.prepareStackTrace, and the closures that resume an
+async generator after an await, or complete return() on a finished one,
+are on the stack while the generator body or a `then` getter creates an
+Error. A script took them with callSite.getFunction() and called them
+itself: the return() closure only asserted its state, so a release build
+read a request from an empty queue or freed one still in use.
+
+quickjs-ng a13b615 makes CallSite report undefined as the function of such
+a frame, which also covers every non-normal bytecode function; that hunk is
+not carried. What it leaves open is kept: the closure of return() acts only
+in the AWAITING_RETURN state, only once the reactions of the awaited value
+are registered, and only once; the two continuations of an async module
+return unless the module is in the EVALUATING_ASYNC state instead of
+asserting it. A script reaches the first through any strict async
+generator, and the module checks cost nothing, so they are kept for the
+modules a deploy validation declares.
+
+Backported from TelegramMessenger/quickjs 4a8f435 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/4a8f435aa165dee34b43bb22d19fe69ec974cf4f
+License: MIT
+---
+ quickjs.c | 19 ++++++++-----------
+ 1 file changed, 8 insertions(+), 11 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index fa45e03..08e290c 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -23059,6 +23059,7 @@ typedef struct JSAsyncGeneratorRequest {
+ typedef struct JSAsyncGeneratorData {
+     JSObject *generator; /* back pointer to the object (const) */
+     JSAsyncGeneratorStateEnum state;
++    bool return_registered; /* AWAITING_RETURN: the reactions of the awaited value are registered */
+     JSAsyncFunctionState func_state;
+     struct list_head queue; /* list of JSAsyncGeneratorRequest.link */
+ } JSAsyncGeneratorData;
+@@ -23260,6 +23261,7 @@ static int js_async_generator_completed_return(JSContext *ctx,
+     JS_FreeValue(ctx, resolving_funcs1[0]);
+     JS_FreeValue(ctx, resolving_funcs1[1]);
+     JS_FreeValue(ctx, promise);
++    s->return_registered = !res;
+     return res;
+ }
+ 
+@@ -23378,8 +23380,10 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+ 
+     if (magic >= 2) {
+         /* resume next case in AWAITING_RETURN state */
+-        assert(s->state == JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN ||
+-               s->state == JS_ASYNC_GENERATOR_STATE_COMPLETED);
++        if (s->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN ||
++            !s->return_registered)
++            return JS_UNDEFINED;
++        s->return_registered = false;
+         s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
+         if (is_reject) {
+             js_async_generator_reject(ctx, s, arg);
+@@ -33872,12 +33876,8 @@ static JSValue js_async_module_execution_rejected(JSContext *ctx, JSValueConst t
+     if (js_check_stack_overflow(ctx->rt, 0))
+         return JS_ThrowStackOverflow(ctx);
+ 
+-    if (module->status == JS_MODULE_STATUS_EVALUATED) {
+-        assert(module->eval_has_exception);
++    if (module->status != JS_MODULE_STATUS_EVALUATING_ASYNC)
+         return JS_UNDEFINED;
+-    }
+-
+-    assert(module->status == JS_MODULE_STATUS_EVALUATING_ASYNC);
+     assert(!module->eval_has_exception);
+     assert(module->async_evaluation);
+ 
+@@ -33911,11 +33911,8 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst
+     ExecModuleList exec_list_s, *exec_list = &exec_list_s;
+     int i;
+ 
+-    if (module->status == JS_MODULE_STATUS_EVALUATED) {
+-        assert(module->eval_has_exception);
++    if (module->status != JS_MODULE_STATUS_EVALUATING_ASYNC)
+         return JS_UNDEFINED;
+-    }
+-    assert(module->status == JS_MODULE_STATUS_EVALUATING_ASYNC);
+     assert(!module->eval_has_exception);
+     assert(module->async_evaluation);
+     module->async_evaluation = false;
+-- 
+2.56.1
