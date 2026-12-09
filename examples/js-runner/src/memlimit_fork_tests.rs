@@ -1,8 +1,8 @@
 //! Out-of-memory handling in the engine, driven through the runner's heap cap (ADR-0171): the cap
 //! is the allocator refusing a request, which is what a script that fills the heap chooses. Each cell
-//! names the Telegram quickjs fork commit whose fix it checks. An out-of-memory failure stays a
-//! catchable `InternalError`; a script must never see the engine's internal "no exception" marker as
-//! a value, and an uncatchable failure ends the call as `memory-limit`.
+//! names the Telegram quickjs fork commit whose fix it checks. An out-of-memory failure is
+//! uncatchable (ADR-0179), so it ends the call as `memory-limit`; a script must never see the engine's internal "no
+//! exception" marker as a value, and no catch clause of the script runs on a refusal.
 //! The cells that fault instead of returning a wrong value run natively under AddressSanitizer in
 //! `quickjs/tests/memlimit/run.sh`.
 
@@ -118,8 +118,11 @@ fn cae8e980_atom_out_of_memory_never_hands_script_the_marker() {
         catch(e) { return 'caught:'+typeof e; } return 'none'; }";
     let seen = sweep(script, 1024 * KIB, 2048 * KIB, 16 * KIB);
     assert_marker_never_seen(&seen);
-    // The script catches everything, so a refused call means an uncatchable error replaced the out-of-memory one.
+    // The refusal is uncatchable, so the script's catch never answers: a call is either finished or the memory limit.
     for (heap, r) in &seen {
-        assert!(r.is_ok(), "heap {heap}: the script could not catch the atom refusal ({r:?})");
+        match r {
+            Ok(t) => assert_eq!(t, "none", "heap {heap}: the catch clause ran on an uncatchable refusal ({t})"),
+            Err(e) => assert_eq!(e.message, "script heap limit exceeded", "heap {heap}: {}", e.message),
+        }
     }
 }

@@ -326,7 +326,7 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
 /// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Patch 0085 takes only the
 /// async-generator resume and the thenable job; the rest still take the uncatchable interrupt and rely on patch 0002 and the
 /// runner's backstop (ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
-fn swallowing_paths() -> Vec<(&'static str, String)> {
+pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
     const POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { {B} } });";
     const THEN_POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'then', { get() { {B} } });";
     const AIP: &str = "var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));";

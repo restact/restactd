@@ -647,8 +647,9 @@ static void cecf8a87_normalize_out_of_memory(void)
         ctx = JS_NewContext(rt);
         ret = eval(ctx, code);
         JS_SetMemoryLimit(rt, 0);
-        /* an out-of-memory error is catchable (ADR-0171): the catch clause may run, but what it receives
-           must be the error, never the engine's no-exception marker (typeof "unknown") */
+        /* an out-of-memory error is uncatchable (ADR-0179): the catch clause never runs, so the call ends with the
+           error, and a value the script returns is only ever "none" (finished); either way the script must never
+           receive the engine's no-exception marker (typeof "unknown") */
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
             assert(JS_IsError(e) || JS_IsNull(e));

@@ -1,7 +1,9 @@
-//! A refused allocation while the heap is full is a catchable out-of-memory error, never a fault in the collector
-//! and never a thrown nothing (restact/restactd#1878). Three engine paths are covered: the shape's own realloc
-//! (its error object can run the GC, which must find the half-grown shape on the GC list), the atom table's
-//! growth, and the atom read from built-in bytecode when a lazy builtin such as `Iterator.zip` loads.
+//! A refused allocation while the heap is full ends the call as `memory-limit` and never faults the engine: no
+//! crash in the collector, no thrown nothing, no script running on a half-built structure (restact/restactd#1878).
+//! The error is uncatchable (ADR-0179), so the catch clauses in these scripts must never run. Three engine paths are
+//! covered: the shape's own realloc (its error object can run the GC, which must find the half-grown shape on the GC
+//! list), the atom table's growth, and the atom read from built-in bytecode when a lazy builtin such as `Iterator.zip`
+//! loads.
 //!
 //! Each case runs in a child process, so a SIGSEGV or an abort is a red assertion naming the case, not a dead
 //! harness. The filler ranges bracket windows measured on the engine without the matching fix; a sweep keeps
@@ -28,8 +30,8 @@ fn assign_script(filler: usize) -> String {
     )
 }
 
-/// The same growth, answering what the catch clause received. `typeof` and the null test allocate nothing, so
-/// they hold on a full heap; the name is read only from a real error object.
+/// The same growth with a catch clause that answers what it received. The refusal is uncatchable, so the clause never
+/// runs; if it did, the call would answer with its value instead of the memory limit.
 fn assign_catch_value_script(filler: usize) -> String {
     format!(
         "function invoke(i){{ var f='x'.repeat({filler}); var o={{}}; try {{ for(var k=0;k<400000;k++) o['k'+k]=k; return 'filled'; }} \
@@ -37,13 +39,12 @@ fn assign_catch_value_script(filler: usize) -> String {
     )
 }
 
-/// Fills the heap until an atom or shape growth is refused and caught, then loads a lazy bytecode builtin on the
-/// still-full heap; the load's own refusal must reach the second catch clause as an error object.
+/// Holds a filler string that brings the heap close to its cap, then loads a lazy bytecode builtin: the load either
+/// fits, or its allocation is the refusal and the call ends as the memory limit. The catch clause never runs.
 fn lazy_builtin_script(filler: usize, builtin: &str) -> String {
     format!(
-        "function invoke(i){{ var f='x'.repeat({filler}); var o={{}}; \
-         try {{ for(var k=0;k<400000;k++) o['k'+k]=k; }} catch(e) {{}} \
-         try {{ {builtin}; return 'loaded'; }} catch(e2) {{ return e2 !== null && typeof e2 === 'object' ? 'object:' + e2.name : 'bad:' + typeof e2; }} }}"
+        "function invoke(i){{ var f='x'.repeat({filler}); \
+         try {{ {builtin}; return 'loaded'; }} catch(e2) {{ return 'caught:' + typeof e2; }} }}"
     )
 }
 
@@ -118,9 +119,12 @@ fn bad_cases(fillers: impl Iterator<Item = usize>, want: impl Fn(&str) -> bool, 
         .collect()
 }
 
+/// What the call answers when the heap refuses: the runner's fixed memory-limit error.
+const REFUSED: &str = "error:memory-limit:script heap limit exceeded";
+
 #[test]
-fn json_parse_of_200k_keys_at_the_default_heap_answers_out_of_memory() {
-    assert_eq!(answer(&json_script(200_000)), "threw:InternalError");
+fn json_parse_of_200k_keys_at_the_default_heap_ends_memory_limit() {
+    assert_eq!(answer(&json_script(200_000)), REFUSED);
 }
 
 /// The fault needs the shape realloc, not the property array, to be the refused allocation, so only some key
@@ -131,53 +135,60 @@ fn json_parse_key_count_sweep_never_faults_the_collector() {
         .step_by(2_000)
         .filter_map(|n| {
             let a = answer(&json_script(n));
-            (a != "threw:InternalError").then(|| format!("{n} keys: {a}"))
+            (a != REFUSED).then(|| format!("{n} keys: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "every case must be a catchable out-of-memory: {bad:#?}");
+    assert!(bad.is_empty(), "every case must end memory-limit, none faulting: {bad:#?}");
 }
 
 /// Measured without the shape fix: the faulting window is about 0.5 MB wide, near 8.9 to 9.5 MB of filler.
 #[test]
 fn plain_property_stores_to_400k_keys_never_fault_the_collector() {
-    let bad = bad_cases((8_800_000..=9_600_000).step_by(50_000), |a| a == "threw:InternalError", assign_script);
-    assert!(bad.is_empty(), "every case must be a catchable out-of-memory: {bad:#?}");
+    let bad = bad_cases((8_800_000..=9_600_000).step_by(50_000), |a| a == REFUSED, assign_script);
+    assert!(bad.is_empty(), "every case must end memory-limit, none faulting: {bad:#?}");
 }
 
 /// The failing allocation is the atom table's growth, which has no context to throw from; measured without the
 /// atom fix, the window is about 4.2 to 5.05 MB of filler.
 #[test]
-fn a_refused_atom_table_growth_is_a_catchable_out_of_memory() {
-    let bad = bad_cases((4_100_000..=5_100_000).step_by(50_000), |a| a == "object:InternalError", assign_catch_value_script);
-    assert!(bad.is_empty(), "the catch clause must receive the out-of-memory error: {bad:#?}");
+fn a_refused_atom_table_growth_ends_memory_limit_without_running_the_catch_clause() {
+    let bad = bad_cases((4_100_000..=5_100_000).step_by(50_000), |a| a == REFUSED, assign_catch_value_script);
+    assert!(bad.is_empty(), "the call must end memory-limit, the catch clause never running: {bad:#?}");
 }
 
 /// Array.fromAsync, Iterator.zip and Iterator.zipKeyed are bytecode loaded on first use, and the load reads atoms
-/// with an allocator that cannot throw. Iterator.zip is the cell for the reader's throw (without it, the catch
-/// clause gets the "no exception" marker for fillers of about 4.3 to 5.0 MB); the loop over all three is the cell
-/// for releasing the arguments of a failed load, which aborts the child at teardown for each of them.
+/// with an allocator that cannot throw. The sweep puts the filler just under the cap, so the load is the allocation
+/// that fits for some fillers and the one refused for others: it answers `loaded` or the memory limit, never a fault, a
+/// caught value or the "no exception" marker, and a failed load releases its arguments (it aborts the child at
+/// teardown otherwise). The exact failing position is covered by the C cell in
+/// `quickjs/tests/memlimit/memlimit-asan.c`, which this sweep cannot steer to.
 #[test]
-fn a_lazy_builtin_that_cannot_load_for_want_of_heap_throws_an_error() {
+fn a_lazy_builtin_that_cannot_load_for_want_of_heap_ends_memory_limit() {
     for builtin in ["Iterator.zip([[1]])", "Iterator.zipKeyed({a:[1]})", "Array.fromAsync([1])"] {
-        let bad = bad_cases(
-            (4_200_000..=5_100_000).step_by(50_000),
-            |a| a == "loaded" || a == "object:InternalError",
-            |k| lazy_builtin_script(k, builtin),
+        let seen: Vec<(usize, String)> = (LAZY_SWEEP.0..=LAZY_SWEEP.1).step_by(LAZY_STEP).map(|k| (k, answer(&lazy_builtin_script(k, builtin)))).collect();
+        let bad: Vec<String> = seen.iter().filter(|(_, a)| a != "loaded" && a != REFUSED).map(|(k, a)| format!("filler {k}: {a}")).collect();
+        assert!(bad.is_empty(), "{builtin} must load or end memory-limit: {bad:#?}");
+        assert!(
+            seen.iter().any(|(_, a)| a == REFUSED) && seen.iter().any(|(_, a)| a == "loaded"),
+            "{builtin}: the sweep must cross the cap (some fillers load, some are refused): {seen:#?}"
         );
-        assert!(bad.is_empty(), "{builtin} must load or throw an error object: {bad:#?}");
     }
 }
 
 /// A caller's input alone reaches the shape fault (small padding) and the atom growth (about 1 MB of padding) in a
-/// verb that only parses it.
+/// verb that only parses it; each ends memory-limit.
 #[test]
-fn a_verb_that_parses_its_input_survives_a_heap_filled_by_the_input() {
+fn a_verb_that_parses_its_input_ends_memory_limit_when_the_input_fills_the_heap() {
     let pads = (0..=300_000).step_by(50_000).chain((800_000..=1_200_000).step_by(50_000));
     let bad: Vec<String> = pads
         .filter_map(|pad| {
             let a = answer_with_input(PARSE_INPUT_SCRIPT, &padded_object_input(pad, 200_000), &format!("pad{pad}"));
-            (a != "threw:InternalError").then(|| format!("pad {pad}: {a}"))
+            (a != REFUSED).then(|| format!("pad {pad}: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "the input must end in a catchable out-of-memory: {bad:#?}");
+    assert!(bad.is_empty(), "the input must end memory-limit, none faulting: {bad:#?}");
 }
+
+/// Fillers (bytes of one string) that bracket the 24 MiB default heap's cap for a lazy builtin's load.
+const LAZY_SWEEP: (usize, usize) = (23_000_000, 25_200_000);
+const LAZY_STEP: usize = 100_000;
