@@ -48,7 +48,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   `CLAUDE.md`'s postures list, in the same change.
 - Never kill a host with `pkill -f target/debug/restactd` — kill by port (CLAUDE.md "Toolchain
   gotchas"). On pathfinder the k3d load balancer owns `:8080`; run local hosts on another port.
-- If the task needs a spec change (draft or registry via a PR to stackumi/restact, WIT, x-restact schema) or contradicts an
+- If the task needs a spec change (draft or registry via a PR to restact/restact, WIT, x-restact schema) or contradicts an
   accepted ADR, stop and escalate to the orchestrator — never work around the standard.
 - **Comments say why, briefly.** A comment states what the code can't show, in a line or two, and links the ADR
   when one holds the reasoning. No history ("previously", "before this change"), no stage, round or
@@ -79,7 +79,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
-  is a `gh issue create -R stackumi/restactd` with labels (exactly one type: `bug enhancement
+  is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
   native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
   `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.

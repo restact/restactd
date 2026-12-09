@@ -382,23 +382,24 @@ fn a_composed_child_that_traps_at_default_limits_is_caught_and_charged_at_least_
     }
 }
 
-/// A parent catches two children that loop and trap, then traps at once itself. Its forfeit is capped by its own
-/// run time, which leaves out the time inside its compose calls, so the tree is charged the two children's grants
-/// (each child's stale leftover is its grant, and its run time is far past what the cap needs) and little more.
-/// If the children's time counted for the parent too, its cap would reach its whole 4G grant and the charge would
-/// be about 8G, so the bound is 1.5 times the children's 4G.
+/// A parent catches two trapping children, then traps. Its forfeit is capped by its own run time, not its children's,
+/// so the tree is charged about the two children's grants; counting their time again would double that, past the
+/// 1.5x bound. That run time is wall time, so the bound leaves `CHILD_GRANT / 120` ns (about 133 ms) of parent stall.
 #[test]
 fn a_parent_that_traps_after_catching_trapping_children_is_not_charged_their_time_again() {
-    const CHILD_GRANT: u64 = 2_000_000_000;
-    // About 900M fuel and 100 ms or more of looping per child.
-    const CHILD_ITERATIONS: u64 = 150_000_000;
+    const CHILD_GRANT: u64 = 16_000_000_000;
+    // About 3.6G fuel and 400 ms of looping per child.
+    const CHILD_ITERATIONS: u64 = 600_000_000;
+    // One deadline over both loops (an isolation worker clamps it to its own kill timeout), so a starved box does not
+    // turn the parent's trap into a wall stop.
+    const TREE_WALL_MS: u64 = 120_000;
     for (be, stored) in combos() {
         let n = format!("[{be:?}/{stored:?}]");
         let rig = rig(be, stored);
         let child = route("child");
         let parent = route("parent");
-        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn_n(CHILD_ITERATIONS))), Limits { fuel: CHILD_GRANT, ..limits() }, None, false);
-        deploy(&rig, &parent, &composing_guest_calls(&child, 2, true), Limits { fuel: 2 * CHILD_GRANT, ..limits() }, Some(&child), false);
+        deploy(&rig, &child, &guest(false, &format!("{} {OUT_OF_BOUNDS}", burn_n(CHILD_ITERATIONS))), Limits { fuel: CHILD_GRANT, wall_clock_ms: TREE_WALL_MS, ..limits() }, None, false);
+        deploy(&rig, &parent, &composing_guest_calls(&child, 2, true), Limits { fuel: 2 * CHILD_GRANT, wall_clock_ms: TREE_WALL_MS, ..limits() }, Some(&child), false);
         let (result, charged) = run(&rig, &parent);
         assert!(result.is_err(), "{n} the parent traps after the children: {result:?}");
         if be == Be::InProc {

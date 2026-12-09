@@ -144,8 +144,8 @@ BIN
   chmod +x "$root/bin/restact"
   # Cargo's install metadata names the git source with the commit it built, `#<sha>`.
   if [ -n "${FAKE_HEAD_SHA:-}" ]; then
-    printf '{"installs":{"restact 0.1.0 (git+https://github.com/stackumi/restactd#%s)":{"bins":["restact"]}}}\n' "$FAKE_HEAD_SHA" >"$root/.crates2.json"
-    printf '[v1]\n"restact 0.1.0 (git+https://github.com/stackumi/restactd#%s)" = ["restact"]\n' "$FAKE_HEAD_SHA" >"$root/.crates.toml"
+    printf '{"installs":{"restact 0.1.0 (git+https://github.com/restact/restactd#%s)":{"bins":["restact"]}}}\n' "$FAKE_HEAD_SHA" >"$root/.crates2.json"
+    printf '[v1]\n"restact 0.1.0 (git+https://github.com/restact/restactd#%s)" = ["restact"]\n' "$FAKE_HEAD_SHA" >"$root/.crates.toml"
   fi
 fi
 exit 0
@@ -943,7 +943,7 @@ UPDATER="$REPO_ROOT/plugins/tools/update-restact-pins.sh"
 . "$REPO_ROOT/plugins/tools/lib-install-lines.sh"   # the production reader, run on every case below
 RA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 RB="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-U="https://github.com/stackumi/restactd"
+U="https://github.com/restact/restactd"
 # shellcheck disable=SC2016 # the literal text of a shell expansion, as the docs write it
 XR='"${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install'
 mkdir -p "$CONS"
@@ -1032,10 +1032,10 @@ cargo install --locked --git $U/ restact
 cargo install --locked --git=$U restact
 cargo install --locked --git "$U" restact
 cargo install --locked --git HTTPS://GITHUB.COM/Stackumi/restactd restact
-cargo install --locked --git https://www.github.com/stackumi/restactd restact
-cargo install --locked --git http://github.com/stackumi/restactd restact
-cargo install --locked --git ssh://git@github.com/stackumi/restactd restact
-cargo install --locked --git git@github.com:stackumi/restactd.git restact
+cargo install --locked --git https://www.github.com/restact/restactd restact
+cargo install --locked --git http://github.com/restact/restactd restact
+cargo install --locked --git ssh://git@github.com/restact/restactd restact
+cargo install --locked --git git@github.com:restact/restactd.git restact
 cargo +stable install --locked --git $U restact
 cargo install restact --locked --git $U
 cargo binstall --git $U restact
@@ -1185,9 +1185,9 @@ for pr in "" "$RA"; do
   line_case "root-plain-$lab" "$pr" fail "$head_ --root /c/cargo-install/${pr:-head} restact"
   # Trigger arms.
   raw_case "trig-repo-cargo-$lab" "$pr" fail "the repo and cargo with no install: $lab" "Build with cargo from $U."
-  raw_case "trig-upper-$lab" "$pr" fail "an upper-case repo name beside install: $lab" "Install from https://github.com/Stackumi/RestactD now."
+  raw_case "trig-upper-$lab" "$pr" fail "an upper-case repo name beside install: $lab" "Install from https://github.com/Restact/RestactD now."
   raw_case "trig-xrestact-$lab" "$pr" pass "xrestact is not the word restact: $lab" "Run cargo install xrestact to try it."
-  raw_case "trig-lookalike-$lab" "$pr" fail "a lookalike host: $lab" "cargo install --locked${pr:+ --rev $pr} --git https://githubxcom/stackumi/restactd restact"
+  raw_case "trig-lookalike-$lab" "$pr" fail "a lookalike host: $lab" "cargo install --locked${pr:+ --rev $pr} --git https://githubxcom/restact/restactd restact"
   raw_case "ws-tab-$lab" "$pr" pass "a tab inside a bare command: $lab" "cargo install"$'\t'"--locked${pr:+ --rev $pr} --git $U restact"
   raw_case "ws-dbl-$lab" "$pr" pass "a double space inside a bare command: $lab" "cargo install --locked${pr:+  --rev $pr} --git $U  restact"
   raw_case "ws-tab-span-$lab" "$pr" pass "a tab inside a span: $lab" "\`cargo install"$'\t'"--locked${pr:+ --rev $pr} --git $U restact\`"

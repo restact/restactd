@@ -12,7 +12,7 @@
 
 # PORT is the docker publish address; PORT=0.0.0.0:8080 exposes the container on every interface.
 # ---- Overridable variables (e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`) -----
-IMAGE      ?= ghcr.io/stackumi/restactd
+IMAGE      ?= ghcr.io/restact/restactd
 TAG        ?= dev
 PORT       ?= 127.0.0.1:8080
 DATA_VOL   ?= restact-data
@@ -109,7 +109,7 @@ test-members: ## Unit tests for the workspace members other than restactd (CI's 
 	cargo test --workspace --exclude restactd
 
 .PHONY: host-tests
-host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (the host-tests step of CI's suites job; ~7 min warm, scripts/ci/host-tests.sh)
+host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (CI's suites-host job; ~7 min warm, scripts/ci/host-tests.sh)
 	scripts/ci/host-tests.sh
 
 .PHONY: test-runners
@@ -377,6 +377,13 @@ STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-ve
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
 	bash scripts/ci/test-runner-routing.sh
 	python3 -I scripts/ci/check-runner-routing.py
+.PHONY: ci-result-test check-ci-jobs
+ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's verdict over the needs context
+	bash scripts/ci/test-ci-result.sh
+check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test
+	python3 -I scripts/ci/check-ci-jobs.py --selftest
+	python3 -I scripts/ci/check-ci-jobs.py
+STATIC_GATES += ci-result-test check-ci-jobs
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
@@ -503,7 +510,7 @@ clippy-guests: clippy-wasm-runner
 ci: test-wasm-runner
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + the suites-host job's tests + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -706,7 +713,7 @@ bench-isolation: ## Informational isolation-startup envelope vs verb, digest and
 	./scripts/bench-isolation.sh $(or $(RESULTS),target/bench-isolation-results)
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
+suites: build-runners build-examples ## CI's suites-host and suites-lanes jobs: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
 	scripts/ci/lanes.sh
 
@@ -858,7 +865,7 @@ C4_EXPORT ?= run
 C4_LOCAL_PORT ?= 9190
 DOCS_SITE_PORT ?= 9191
 # The deployed shape; the Pages workflow overrides both from actions/configure-pages.
-DOCS_SITE ?= https://stackumi.github.io
+DOCS_SITE ?= https://restact.github.io
 DOCS_BASE ?= /restactd
 export DOCS_SITE DOCS_BASE
 

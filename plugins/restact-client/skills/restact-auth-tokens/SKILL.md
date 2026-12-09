@@ -53,14 +53,14 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
   `RESTACT_MCP_BEARER` on a grant context is refused. A `403` `delegation-bound` on a deploy or a write means the
   grant is read-only: ask the user to run `restact grant set AGENT --write`. The grant narrows the agent only if its
   shell cannot read the user's own token (`~/.config/restact`); the harness settings that block that read are in
-  [Keep your own token away from the agent](https://github.com/stackumi/restactd/blob/main/docs/guides/ai-agents.md#keep-your-own-token-away-from-the-agent).
+  [Keep your own token away from the agent](https://github.com/restact/restactd/blob/main/docs/guides/ai-agents.md#keep-your-own-token-away-from-the-agent).
 
 ## Minting an HS256 token (dev / self-hosted servers)
 
 Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`).
 `restactd token mint` reads it from that environment variable (never from an
 argument) and prints the token alone. It ships with the `restactd` host; install
-it with `cargo install --locked --git https://github.com/stackumi/restactd restactd`.
+it with `cargo install --locked --git https://github.com/restact/restactd restactd`.
 
 ```sh
 export RESTACT_JWT_SECRET="<the host's secret>"   # the same value the host runs with; `openssl rand -base64 48` makes one

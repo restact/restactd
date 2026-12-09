@@ -16,7 +16,7 @@ import yaml
 NIGHTLY_CRON = '23 6 * * 1'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
 # change to publish updates this digest in the same change.
-PUBLISH_FROZEN_SHA256 = '9ac2353c776935e358fd830c506c56c295176212b1eb65e31ed2000c39f0c5bf'
+PUBLISH_FROZEN_SHA256 = 'bcb6c9d945cf5047ea1d2d8f205b404c93bef0737b484efbd6d3a728927c3d58'
 ROUTED = "${{ github.event.repository.private == true && '%s' || 'ubuntu-latest' }}"
 PIN = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
 RETENTION = "${{ github.event.repository.private == true && 1 || 7 }}"
@@ -352,7 +352,7 @@ def makefile_recipe(target):
 
 
 def published_if(d):
-    return ("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' "
+    return ("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'restact/restactd' "
             f"&& {CONFIRMED_PUBLIC} && !cancelled() && !failure()")
 
 
@@ -890,7 +890,7 @@ REAL_MUTANTS = [
     ('publish: a missing field counts as public (private == false coerces null to false)', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, 'github.event.repository.private == false')), 'R22-PUBLISH-IF'),
     ('publish: always() for !cancelled() && !failure()', lambda d: _pub_if(d, lambda c: c.replace('!cancelled() && !failure()', 'always()')), 'R22-PUBLISH-IF'),
     ('publish: the tag-ref condition dropped', lambda d: _pub_if(d, lambda c: c.replace("startsWith(github.ref, 'refs/tags/v') && ", '')), 'R22-PUBLISH-IF'),
-    ('publish: the repository pin dropped', lambda d: _pub_if(d, lambda c: c.replace("github.repository == 'stackumi/restactd' && ", '')), 'R22-PUBLISH-IF'),
+    ('publish: the repository pin dropped', lambda d: _pub_if(d, lambda c: c.replace("github.repository == 'restact/restactd' && ", '')), 'R22-PUBLISH-IF'),
     ('publish: the visibility guard dropped', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC + ' && ', '')), 'R22-PUBLISH-IF'),
     ('publish: decided on the repository id', lambda d: _pub_if(d, lambda c: c.replace(CONFIRMED_PUBLIC, "github.repository_id != '42'")), 'R22-PUBLISH-IF'),
     ('build-hosted: if inverted', lambda d: _sub_if(d['jobs']['build-hosted'], "github.event.repository.private != true", "github.event.repository.private == true"), 'R23-HOSTED-IF'),

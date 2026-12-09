@@ -1,4 +1,4 @@
-//! RD2 (stackumi/restactd#811, Refs stackumi/restact#40): the check-to-document table and
+//! RD2 (restact/restactd#811, Refs restact/restact#40): the check-to-document table and
 //! `--profile core`. These tests are written ahead of the implementation and do not compile
 //! until it exists (the crate has no stub pattern, so a missing API is the failure).
 //!
@@ -24,7 +24,7 @@
 //!   `Json` (#1447); an unknown profile or format value, a missing value or an unknown flag is an
 //!   `Err` that names the offending text.
 //!
-//! The headings below were generated once from the split drafts at stackumi/restact commit
+//! The headings below were generated once from the split drafts at restact/restact commit
 //! 255a0e9: every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
@@ -847,7 +847,7 @@ fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
 
 /// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
-/// stackumi/restact commit 255a0e9. `code-management` and `verb-reference-deployment` await a
+/// restact/restact commit 255a0e9. `code-management` and `verb-reference-deployment` await a
 /// maintainer's ruling; `data-plane` and `composition` are unruled. Update with that table.
 const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
 

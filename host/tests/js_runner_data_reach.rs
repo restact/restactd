@@ -1,7 +1,7 @@
 //! A QuickJS bug a caller can reach through DATA: a benign verb, built from ordinary APIs, takes a long string
 //! from its input and uses a slice of it as a property key and a Symbol description. The hostile part is the
 //! input. Runs the real js_runner.wasm under wasmtime, so it sees the wasm32 build of the engine. Skipped when
-//! the runner is not built; a panic under RESTACT_REQUIRE_JS=1 (stackumi/restactd#1880).
+//! the runner is not built; a panic under RESTACT_REQUIRE_JS=1 (restact/restactd#1880).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::disallowed_methods)] // test code compiles the runner directly (ADR-0119 D1 pins production code)
 use std::path::PathBuf;

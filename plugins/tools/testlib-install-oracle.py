@@ -12,7 +12,7 @@ import pathlib
 import re
 import sys
 
-URL = "https://github.com/stackumi/restactd"
+URL = "https://github.com/restact/restactd"
 HEX40 = "[0-9a-f]" * 40  # no interval, so it behaves the same on every regex engine
 KEY = "(" + HEX40 + "|head)"
 ROOT = r'"\$\{XDG_CACHE_HOME:-\$HOME/\.cache\}"/restact/restact/cargo-install/' + KEY
@@ -38,7 +38,7 @@ def normalize(raw):
 def _trig(low):
     if "--git" in low:
         return True
-    if "stackumi/restactd" in low and any(w in low for w in ("cargo", "install", "--git")):
+    if "restact/restactd" in low and any(w in low for w in ("cargo", "install", "--git")):
         return True
     return "cargo" in low and "install" in low and re.search(r"(?<![0-9A-Za-z_])restactd?(?![0-9A-Za-z_])", low, re.ASCII) is not None
 

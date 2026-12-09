@@ -17,7 +17,7 @@ decided here" no longer lists the facet), ADR-0139 (D6: only sub-tokens are refu
 (decision 2: delegation is no longer among the facet's refusals before a read permit, `0175:110-111`). **Feature
 token:**
 `mcp-delegated-tokens` (new). **Driven by:** restactd#1848 and
-stackumi/restact#215, ruled pre-release work by Nathan Byrd on 2026-11-29. **Relates to:** ADR-0092 (sub-tokens),
+restact/restact#215, ruled pre-release work by Nathan Byrd on 2026-11-29. **Relates to:** ADR-0092 (sub-tokens),
 ADR-0181 (consent), ADR-0187 and restactd#1847 (the write scope at the facet: the same code and the same draft
 section), restactd#1845 (the `restact` CLI obtains a delegated token).
 
@@ -247,7 +247,7 @@ for ADR-0109 D13, the actor argument of the invocation operations. Otherwise it 
 
 ### D10 — The Standard text (a standard change, approved 2026-12-01)
 
-One stackumi/restact PR covers #215 and #224 (ruling 5): #224 edits the next paragraph of the same section and the same Security Considerations.
+One restact/restact PR covers #215 and #224 (ruling 5): #224 edits the next paragraph of the same section and the same Security Considerations.
 
 **(a) MCP draft, "Requests".** The current sentence:
 
@@ -280,7 +280,7 @@ anchor `{#mcp-delegated}`.
 > "Delegated tokens (OPTIONAL, feature `delegated-tokens`)" section of {{RESTACT-DELEGATION}}). A path-scoped sub-token is refused as the "Requests"
 > paragraph says, whether or not the server advertises this token.
 
-**(c) MCP draft, "Security Considerations"**, a new paragraph, merged with the one stackumi/restact#224 asks for:
+**(c) MCP draft, "Security Considerations"**, a new paragraph, merged with the one restact/restact#224 asks for:
 
 > A facet client holds the whole authority of its credential; only the credential itself or a field of the request
 > narrows it. A full credential gives it its principal's full authority, and `invoke_verb` runs actions that other
@@ -471,7 +471,7 @@ Christopher Byrd (maintainer) ruled on 2026-12-01:
 3. **`list_verbs` under a read-only grant:** the subject's full view, the same as discovery shows (D4), so the
    facet filters by no more than the other surfaces do.
 4. **Telemetry (D8):** in this change. It is small, and the audit trail is part of "provenance is recorded".
-5. **The spec change:** one stackumi/restact PR covering #215 and #224, since they edit neighbouring paragraphs of
+5. **The spec change:** one restact/restact PR covering #215 and #224, since they edit neighbouring paragraphs of
    "Requests" and the same Security Considerations (D10).
 
 ## Implementation plan
@@ -480,7 +480,7 @@ B0 can run beside B1 and B2; B2 merges only after B0's text is approved. B0
 merges with the registry row `reserved` and B5 flips it to `provisional` after B2 merges. Holding B0 until B2 merges
 would save B5 but keep the approved text off the drafts while the host work runs. Each brief stands alone.
 
-- **B0 (orchestrator or docs-keeper; stackumi/restact): the Standard text.** One PR covering #215 and #224: apply D10 a to e to the MCP draft, the Delegation draft (both sentences of D10 d) and `registries/feature-tokens.md` (the row `reserved`), plus the two #224 items (the write scope header at `/mcp`, and the Security Considerations merged with D10 c). Approved 2026-12-01.
+- **B0 (orchestrator or docs-keeper; restact/restact): the Standard text.** One PR covering #215 and #224: apply D10 a to e to the MCP draft, the Delegation draft (both sentences of D10 d) and `registries/feature-tokens.md` (the row `reserved`), plus the two #224 items (the write scope header at `/mcp`, and the Security Considerations merged with D10 c). Approved 2026-12-01.
 - **B1 (test-engineer): failing tests first.** In `host/src/mcp_facet.rs`'s tests and `host/src/tests/`:
   - a read-only delegated token at `/mcp`: the three reads and a function succeed; an action and an HTTP action
     answer `403` `delegation-bound` with the problem the HTTP `POST` gets, compared as JSON; a private action of
@@ -543,12 +543,12 @@ would save B5 but keep the approved text off the drafts while the host work runs
   decided once the route resolves and still before policy (D3 here, the Delegation draft's sentence of D10 d); D7's
   refused-surface entry for the facet (`0109:378-379`), that it applies only where `mcp-delegated-tokens` is not
   advertised; and "Not decided here" (`0109:804`), whose bullet drops "delegated use of the MCP facet".
-- **B5 (orchestrator; stackumi/restact), after B2 merges:** flip the `mcp-delegated-tokens` registry row from
+- **B5 (orchestrator; restact/restact), after B2 merges:** flip the `mcp-delegated-tokens` registry row from
   `reserved` to `provisional`.
 
 ## References
 
-- restactd#1848; stackumi/restact#215 (the ruling of 2026-11-29) and #224; restactd#1845 and #1847.
+- restactd#1848; restact/restact#215 (the ruling of 2026-11-29) and #224; restactd#1845 and #1847.
 - ADR-0052, ADR-0092, ADR-0093, ADR-0100 (D4 and its `restact.auth.mechanism` row), ADR-0109 (D4, D5, D6, D7, D10,
   D11, D12, D13, "Not decided here"), ADR-0139 (D6, D8), ADR-0175 (decision 2), ADR-0181, ADR-0187 (open PRs #1846
   and #1849; host work restactd#1847, PR #1853).

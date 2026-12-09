@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The whole restactd test suite, run ONCE with every artifact built (restact#366).
 #
-# Callers: CI's `suites` job and `make host-tests`. Build the artifacts first
+# Callers: CI's `suites-host` job and `make host-tests`. Build the artifacts first
 # (`make build-runners build-examples`); this script then requires them, so a missing
 # runner/example is a failure, never a skip.
 #

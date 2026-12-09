@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0065 — UI catalog v0.5: the editable data grid (`dataGrid` + grid shapes, `editFacet` kinds)
 
-Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md);
+Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md);
 this record keeps the design choices. The url-cell external-link rule (D-2) is **superseded in its
 mechanism by ADR-0076's shared external-href gate**: the original `^https?://` prefix check and the
 claim that url cells are the single external-href surface no longer hold (url cells, `externalLink`
