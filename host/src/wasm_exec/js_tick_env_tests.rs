@@ -91,7 +91,6 @@ fn a_js_verb_runs_at_the_smallest_accepted_random_cap() {
 
 /// Two instances under the production context draw different first Math.random values: the seed is fresh per call.
 #[test]
-#[ignore = "until the 0.15 runner (restactd#2035 T2)"]
 fn production_instances_draw_different_math_random_values() {
     let src = "function invoke(i){ return String(Math.random()); }";
     let Some(a) = run_runner(clocks::verb_wasi_ctx(&limits()), src) else { return };

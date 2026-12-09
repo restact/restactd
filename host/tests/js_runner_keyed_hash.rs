@@ -266,7 +266,6 @@ fn secure_random_draws() -> Option<Vec<u64>> {
 
 /// One runtime draws 56 bytes (shape multipliers, property seed, hash key) and one context 8 (Math.random).
 #[test]
-#[ignore = "until the 0.15 runner (restactd#2035 T2)"]
 fn the_runner_draws_56_bytes_per_runtime_and_8_per_context_from_secure_random() {
     let Some(draws) = secure_random_draws() else { return };
     assert_eq!(draws, vec![56, 8], "the runner's secure-random requests");
@@ -274,7 +273,6 @@ fn the_runner_draws_56_bytes_per_runtime_and_8_per_context_from_secure_random() 
 
 /// The 0.14 imports plus wasi:random/random, which is the only new one.
 #[test]
-#[ignore = "until the 0.15 runner (restactd#2035 T2)"]
 fn the_runner_import_set_is_the_old_one_plus_secure_random() {
     let Some(got) = runner_imports() else { return };
     let mut want: Vec<String> = OLD_IMPORTS.iter().map(|s| s.to_string()).collect();

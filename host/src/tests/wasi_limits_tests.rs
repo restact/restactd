@@ -138,7 +138,7 @@ fn a_non_utf8_value_is_refused_naming_the_variable() {
 
 #[test]
 fn one_bad_setting_refuses_even_when_the_others_are_valid() {
-    let e = parse(&[(RANDOM, "100"), (POLL, "7"), (HANDLES, "1")]).expect_err("handles=1 is below the floor");
+    let e = parse(&[(RANDOM, "256"), (POLL, "7"), (HANDLES, "1")]).expect_err("handles=1 is below the floor");
     assert!(e.contains(HANDLES), "{e}");
 }
 
