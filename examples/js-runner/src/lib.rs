@@ -1770,7 +1770,10 @@ mod tests {
         )
         .expect("the probe script runs");
         let got: Vec<String> = serde_json_lite(&String::from_utf8(out).unwrap());
-        let want: Vec<&str> = PINNED_GLOBALS.to_vec();
+        // The test absorber is the one global a test build adds; the shipped runner's list is PINNED_GLOBALS alone.
+        assert!(!PINNED_GLOBALS.contains(&"__absorb"), "the pinned list is the shipped runner's: the test absorber does not belong in it");
+        let mut want: Vec<&str> = PINNED_GLOBALS.to_vec();
+        want.push("__absorb");
         let extra: Vec<&String> = got.iter().filter(|g| !want.contains(&g.as_str())).collect();
         let missing: Vec<&&str> = want.iter().filter(|w| !got.iter().any(|g| g == **w)).collect();
         assert!(
