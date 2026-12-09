@@ -310,7 +310,7 @@ jobs:
           python -m pip install --quiet -r scripts/ci/requirements.txt
           python openapi/scripts/validate.py
       - name: Playground JS tests (esc() output-encoding / XSS regression)
-        run: node --test site/play.test.mjs
+        run: node --test site/play.test.mjs site/reference.test.mjs
       - name: classify-changes self-test
         run: make ci-classify-test
       - name: suite lanes manifest check

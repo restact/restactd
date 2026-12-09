@@ -344,6 +344,8 @@ fn forged_sentence(code: &str, message: &str) -> String {
 const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
 
 thread_local! {
+    /// Set by the first `invoke`; a wasm instance has one copy of thread-local state, so this is per instance.
+    static SERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The tagged messages `throw` built for a runner code, so a script that types the tag itself
     /// is not mistaken for the host (ADR-0147).
     static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
@@ -1247,8 +1249,11 @@ fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationE
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        // A pooled instance serves many verbs: forget the previous call's minted codes (ADR-0147).
-        MINTED.with(|m| m.borrow_mut().clear());
+        // Fail closed before reading the frame: an unchecked out-of-memory path in the vendored QuickJS
+        // can corrupt low linear memory on wasm32, so a used instance never serves again (ADR-0171).
+        if SERVED.with(|s| s.replace(true)) {
+            return Err(err("internal", "a runner instance serves one call"));
+        }
         let f = parse_frame(&payload).map_err(|m| err("internal", m))?;
         let heap = effective_heap(f.heap_cap);
         // Read per frame, before the mode dispatch, so a malformed value fails validate (deploy) too.
@@ -1306,7 +1311,6 @@ mod tests {
     /// `internal` (the detail keeps saying which part failed), never a runner-private code.
     #[test]
     fn a_malformed_frame_answers_internal() {
-        use super::{Component, Guest};
         let mut oob = vec![0x52, 0x41, FRAME_RUN];
         oob.extend_from_slice(&100u32.to_le_bytes());
         oob.extend_from_slice(b"short");
@@ -1317,7 +1321,7 @@ mod tests {
             ("unknown mode", frame(0x7f, b"code", b"")),
         ];
         for (label, payload) in cases {
-            let e = <Component as Guest>::invoke(payload).expect_err(label);
+            let e = on_fresh_instance(payload).expect_err(label);
             assert_eq!(e.code, "internal", "{label}");
             assert!(!e.message.is_empty(), "{label}: the message names the fault");
         }
@@ -1346,15 +1350,75 @@ mod tests {
         }
     }
 
-    /// A mint left by an earlier call on a reused instance does not make a later script's hand-built
-    /// tag genuine: `invoke` forgets the previous call's mints (ADR-0147).
+    /// Each test thread is one runner instance, as each wasm instance is; this runs one call on a
+    /// fresh one, for tests that need several calls.
+    fn on_fresh_instance(payload: Vec<u8>) -> Result<Vec<u8>, super::InvocationError> {
+        use super::{Component, Guest};
+        std::thread::spawn(move || <Component as Guest>::invoke(payload)).join().expect("the call does not panic")
+    }
+
+    /// A runner instance serves one call: a second `invoke` on it is refused `internal` before its frame
+    /// is read, in RUN and in VALIDATE mode, so memory a refused allocation corrupted never serves a
+    /// later call. The refusal is the same whatever the second frame holds and whatever the first answered.
     #[test]
-    fn an_earlier_calls_mint_does_not_legitimise_a_later_forgery() {
-        use super::{Component, Guest, MINTED};
-        let tag = "\u{1}restact-host-error\u{1}memory-limit\u{1}x";
-        MINTED.with(|m| m.borrow_mut().insert(tag.to_string()));
+    fn a_second_call_on_one_instance_is_refused_internal() {
+        use super::{Component, Guest};
+        let ok = b"function invoke(i){ return 1; }";
+        let bad = b"function invoke(i){ throw new Error('boom'); }";
+        for (label, first, second) in [
+            ("run after run", frame(FRAME_RUN, ok, b""), frame(FRAME_RUN, ok, b"")),
+            ("run after a failed run", frame(FRAME_RUN, bad, b""), frame(FRAME_RUN, ok, b"")),
+            ("validate after run", frame(FRAME_RUN, ok, b""), frame(FRAME_VALIDATE, ok, b"")),
+            ("run after validate", frame(FRAME_VALIDATE, ok, b""), frame(FRAME_RUN, ok, b"")),
+            ("validate after validate", frame(FRAME_VALIDATE, ok, b""), frame(FRAME_VALIDATE, ok, b"")),
+            ("http after run", frame(FRAME_RUN, ok, b""), frame(0x03, ok, b"")),
+        ] {
+            // A thread per pair keeps the cells independent of the harness's threads.
+            let r = std::thread::spawn(move || {
+                let _ = <Component as Guest>::invoke(first); // the first outcome is not the point
+                <Component as Guest>::invoke(second)
+            })
+            .join()
+            .expect("the calls do not panic");
+            let e = r.expect_err(label);
+            assert_eq!(e.code, "internal", "{label}: {}", e.message);
+            assert_eq!(e.message, "a runner instance serves one call", "{label}");
+        }
+    }
+
+    /// The refusal comes before the frame is parsed: a second call whose frame is garbage gets the
+    /// one-call refusal, not the frame parser's error, so nothing of its payload is read on a used instance.
+    #[test]
+    fn the_second_call_is_refused_before_its_frame_is_parsed() {
+        use super::{Component, Guest};
+        let ok = frame(FRAME_RUN, b"function invoke(i){ return 1; }", b"");
+        let (used, fresh) = std::thread::spawn(move || {
+            let _ = <Component as Guest>::invoke(ok);
+            let used = <Component as Guest>::invoke(b"not a frame".to_vec()).expect_err("refused").message;
+            let fresh = on_fresh_instance(b"not a frame".to_vec()).expect_err("a fresh instance parses it").message;
+            (used, fresh)
+        })
+        .join()
+        .expect("the calls do not panic");
+        assert_eq!(used, "a runner instance serves one call");
+        assert_ne!(used, fresh, "a used instance's refusal is not the frame parser's: {used}");
+    }
+
+    /// The guard does not make a fresh instance fail: a first call on each of several instances runs.
+    #[test]
+    fn each_fresh_instance_serves_its_first_call() {
+        let ok = b"function invoke(i){ return 1; }";
+        assert_eq!(on_fresh_instance(frame(FRAME_RUN, ok, b"")).expect("run"), b"1");
+        assert!(on_fresh_instance(frame(FRAME_VALIDATE, ok, b"")).is_ok(), "validate");
+        assert_eq!(on_fresh_instance(frame(FRAME_RUN, ok, b"")).expect("run on another instance"), b"1");
+    }
+
+    /// A forged tag on the one call an instance serves is still refused (ADR-0147): the mint set
+    /// starts empty on every instance.
+    #[test]
+    fn a_forged_tag_on_a_fresh_instance_is_refused() {
         let script = b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001memory-limit\\u0001x'); }";
-        let e = <Component as Guest>::invoke(frame(FRAME_RUN, script, b"")).expect_err("a forged tag is an error");
+        let e = on_fresh_instance(frame(FRAME_RUN, script, b"")).expect_err("a forged tag is an error");
         assert_eq!(e.code, "invalid-input", "{}", e.message);
     }
 
@@ -1362,10 +1426,9 @@ mod tests {
     /// runs `invoke(input)` in mode 0x03 exactly as in 0x01.
     #[test]
     fn an_http_mode_frame_runs_invoke_like_a_plain_run() {
-        use super::{Component, Guest};
         let script = b"function invoke(i){ return 'A' + i; }";
-        let plain = <Component as Guest>::invoke(frame(0x01, script, b"x")).expect("mode 0x01 runs");
-        let http = <Component as Guest>::invoke(frame(0x03, script, b"x"))
+        let plain = on_fresh_instance(frame(0x01, script, b"x")).expect("mode 0x01 runs");
+        let http = on_fresh_instance(frame(0x03, script, b"x"))
             .unwrap_or_else(|e| panic!("mode 0x03 must run invoke: {}: {}", e.code, e.message));
         assert_eq!(http, plain, "0x03 answers what 0x01 answers");
         assert!(String::from_utf8_lossy(&http).contains('A'), "control: the script ran");
@@ -1464,18 +1527,17 @@ mod tests {
     /// and one at the floor runs the trivial script.
     #[test]
     fn the_guest_entry_point_honours_the_flag() {
-        use super::{Component, Guest};
         let script = b"function invoke(i){ return i; }";
         let floor = MIN_SCRIPT_HEAP_BYTES as u32;
-        let ok = <Component as Guest>::invoke(capped(FRAME_RUN, floor, script, b"hi")).expect("runs at the floor");
+        let ok = on_fresh_instance(capped(FRAME_RUN, floor, script, b"hi")).expect("runs at the floor");
         assert_eq!(ok, b"hi");
-        let e = <Component as Guest>::invoke(capped(FRAME_RUN, floor - 1, script, b"hi")).expect_err("under the floor");
+        let e = on_fresh_instance(capped(FRAME_RUN, floor - 1, script, b"hi")).expect_err("under the floor");
         assert_eq!(e.code, "internal");
         let mem = b"function invoke(i){ var k = []; for (var n = 0; n < 8; n++) k.push('x'.repeat(1048576) + n); return String(k.length); }";
-        let e = <Component as Guest>::invoke(capped(FRAME_RUN, 4 * 1024 * 1024, mem, b"")).expect_err("over the cap");
+        let e = on_fresh_instance(capped(FRAME_RUN, 4 * 1024 * 1024, mem, b"")).expect_err("over the cap");
         assert_eq!(e.code, "memory-limit");
         assert_eq!(e.message, "script heap limit exceeded");
-        assert_eq!(<Component as Guest>::invoke(frame(FRAME_RUN, mem, b"")).expect("uncapped"), b"8");
+        assert_eq!(on_fresh_instance(frame(FRAME_RUN, mem, b"")).expect("uncapped"), b"8");
     }
 
     #[test]
@@ -1775,7 +1837,9 @@ mod http_mode_tests {
     }
 
     fn call(mode: u8, script: &str) -> Result<Vec<u8>, super::InvocationError> {
-        <Component as Guest>::invoke(frame(mode, script, "in"))
+        // One runner instance serves one call, so each call gets a thread of its own.
+        let payload = frame(mode, script, "in");
+        std::thread::spawn(move || <Component as Guest>::invoke(payload)).join().expect("the call does not panic")
     }
 
     fn refusal(script: &str) -> String {

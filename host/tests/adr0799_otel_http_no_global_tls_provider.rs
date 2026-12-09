@@ -31,6 +31,8 @@ fn http_endpoint_telemetry_init_leaves_the_process_default_provider_unset() {
         rustls::crypto::CryptoProvider::get_default().is_none(),
         "telemetry init installed a process-wide rustls provider (restact#799)"
     );
+    // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("an embedder's own install_default() must succeed after telemetry init");
