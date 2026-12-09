@@ -6,7 +6,7 @@ summary: >-
   carry a Plugins-Reviewed commit trailer; check-sources-reviewed.sh checks the PR's own commits and fails
   closed for every author.
 ---
-# ADR-0193 — The cheat-sheet review gate is a per-PR acknowledgement, not a committed hash (restactd#2047)
+# ADR-0195 — The cheat-sheet review gate is a per-PR acknowledgement, not a committed hash (restactd#2047)
 
 **Status.** Accepted 2026-12-08, approved by Christopher Byrd (maintainer). **Date:** 2026-12-08 · **Amends:** none
 (no earlier ADR introduced `sources.lock`; the review rule lives in `CLAUDE.md` and `plugins/README.md`) ·
