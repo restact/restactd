@@ -42,7 +42,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
         Err(j) => {
             return with_identity_headers(
                 &state,
-                problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("discovery task failed: {j}"), ""),
+                problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "discovery", j).to_string(), ""),
                 false,
             )
         }

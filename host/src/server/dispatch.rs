@@ -80,7 +80,7 @@ async fn list_objects_handler_inner(
         problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
-            format!("object-listing task failed: {j}"),
+            crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "object-listing", j).to_string(),
             "",
         )
     });
@@ -354,7 +354,7 @@ async fn handle_v1_inner(
                         problem(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "internal",
-                            format!("meta task failed: {j}"),
+                            crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "meta", path, j).to_string(),
                             &path,
                         )
                     });
@@ -525,7 +525,7 @@ async fn handle_v1_inner(
                 problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("data-plane task failed: {j}"),
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "data-plane", path, j).to_string(),
                     &path,
                 )
             });
@@ -699,7 +699,7 @@ async fn handle_v1_inner(
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "internal",
-                        format!("management task failed: {j}"),
+                        crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "management", route, j).to_string(),
                         &route,
                     )
                 })

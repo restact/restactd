@@ -155,7 +155,7 @@ pub(crate) async fn run_checkpoint(
         checkpoint_locked(&st, &why).await
     })
     .await
-    .map_err(|e| CheckpointError::Failed(e.to_string()))?
+    .map_err(|e| CheckpointError::Failed(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "checkpoint", e).to_string()))?
 }
 
 async fn checkpoint_locked(state: &Arc<AppState>, reason: &str) -> Result<SnapshotInfo, CheckpointError> {
@@ -188,8 +188,14 @@ async fn checkpoint_locked(state: &Arc<AppState>, reason: &str) -> Result<Snapsh
         done
     })
     .await
-    .map_err(|e| e.to_string())
-    .and_then(|r| r.map_err(|e| e.to_string()));
+    .map_err(|e| crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "checkpoint copy", e).to_string())
+    // The store's error can name a path; it goes to the log, and the event and the answer keep a fixed text.
+    .and_then(|r| {
+        r.map_err(|e| {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "checkpoint copy failed: {e}");
+            "the snapshot could not be written".to_string()
+        })
+    });
     let duration_ms = t0.elapsed().as_millis();
     match res {
         Ok(()) => {

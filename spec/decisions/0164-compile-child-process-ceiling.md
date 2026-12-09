@@ -15,6 +15,8 @@ unenforced ceiling he ruled that a host which cannot enforce it refuses to boot,
 fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **Driven by:** restactd#1386.
 **Depends on:** ADR-0119 (its one compile function and verified deserialize).
 
+**Amended (2026-12-08, restactd#1405):** a reset whose quiesce times out, or is skipped because the wasm in-flight cap is `0` or above 4294967295, no longer goes on. It answers `503 unavailable` having changed nothing (ADR-0047's amendment of that date), which closes Residual risk 11.
+
 **Amends** three earlier decisions:
 
 - ADR-0082's 2026-11-11 amendment, whose compiled-unit cap was taken to bound compile memory and does not;
@@ -262,9 +264,9 @@ A rollback is planned against the verb's history, and the plan is checked again 
   deadline, only the wall backstop. After its quiesce and before its wipe, the reset takes one slot for all its
   built-ins, ahead of every deploy, and waits at most one backstop for it. If none comes, the reset answers
   `503 unavailable` having changed nothing, and the operator runs it again. Every compile in the reseed, runner
-  registration included, uses that one slot. When the quiesce drained every wasm execution permit, the reset keeps
-  them through the wipe and the reseed, so no deploy can take a built-in's name in between; when the quiesce timed
-  out, that stays as best-effort as ADR-0047 made it (Residual risk 11). Like the checkpoint (ADR-0125 D5), the reset
+  registration included, uses that one slot. The reset keeps every wasm execution permit
+  through the wipe and the reseed, so no deploy can take a built-in's name in between; a reset whose quiesce cannot
+  drain them refuses before the wipe (ADR-0047, amendment 2026-12-08). Like the checkpoint (ADR-0125 D5), the reset
   is exempt from the request timeout, so its answer reaches the operator. The off switch, authentication and the admin
   lock answer before any wait, and the reset is bounded by its quiesce, one backstop and its reseed. The cost: when
   another compile holds the slot as the reset starts, invocations wait up to one backstop longer than before.
@@ -500,10 +502,10 @@ the failed check, and an error-level line says what that costs.
    host itself if the child's OOM score could not be set.
 10. **A Wasmtime upgrade that raises a runner's cost past the ceiling** withdraws that runner at boot. The black-box
     suite registers both runners at the defaults, so this shows on the upgrade's pull request.
-11. **A reset whose quiesce times out does not stop deploys during its reseed.** As before this ADR, under ADR-0047's
-    best-effort reset, the wasm permits are then free, and a deploy of an already cached component, which needs no
-    slot, can take a built-in's name before the reseed registers it. The window is the reseed's own length. Refusing
-    such a reset would close it, at the cost of letting a long invocation delay a reset (follow-up to file).
+11. **Closed (2026-12-08).** A reset whose quiesce timed out used to leave the wasm permits free during its reseed, so
+    a deploy of an already cached component, which needs no slot, could take a built-in's name before the reseed
+    registered it. Such a reset now refuses with `503` and changes nothing (ADR-0047, amendment 2026-12-08), at the
+    cost of letting a long invocation delay a reset.
 
 ## References
 

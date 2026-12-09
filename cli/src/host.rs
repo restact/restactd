@@ -130,6 +130,8 @@ fn client_with_policy(
 /// Linux `SSL_CERT_FILE` / `SSL_CERT_DIR` replace it); a plain-http config has an empty root set,
 /// so it never loads or depends on a trust store.
 fn client_tls_config(https: bool) -> Result<rustls::ClientConfig, String> {
+    // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+    #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -1319,7 +1321,7 @@ impl HostCall<'_> {
 
     /// Follow the operation a 202 started: `location` (a URI reference, resolved against
     /// `request_url`) wins, else the `name` member joined to the base as text so a path prefix
-    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to the base's origin.
+    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to a URL under the base.
     pub async fn follow_operation(
         &self,
         request_url: &str,
@@ -1343,7 +1345,7 @@ impl HostCall<'_> {
             }
         };
         let home = reqwest::Url::parse(&self.host.base_url)?;
-        let bearer = if url.origin() == home.origin() { self.bearer } else { None };
+        let bearer = if is_under_base(&url, &home) { self.bearer } else { None };
         let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body, write_scope: None };
         self.host.execute(self.host.client.get(url), &ctx).await
     }
@@ -1484,10 +1486,117 @@ pub enum BlobFetch {
     Problem(Problem),
 }
 
+/// Whether `url` lies under `base`: the same origin and a path that is the base's path prefix or
+/// inside it, whole segments only. A server-supplied reference outside it belongs to another
+/// application on the origin and must not receive the bearer. Both are parsed, so dot segments
+/// (`%2e%2e` included) are already folded. A path holding an encoded slash or backslash is never
+/// under the base: nginx and Caddy decode them before routing, so the request lands elsewhere.
+pub fn is_under_base(url: &reqwest::Url, base: &reqwest::Url) -> bool {
+    if url.origin() != base.origin() {
+        return false;
+    }
+    let prefix = base.path().trim_end_matches('/');
+    let path = url.path();
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    prefix.is_empty() || path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{mock_once, mock_router, problem_reply};
+
+    fn under(url: &str, base: &str) -> bool {
+        is_under_base(&reqwest::Url::parse(url).unwrap(), &reqwest::Url::parse(base).unwrap())
+    }
+
+    #[test]
+    fn under_base_is_the_origin_and_whole_path_segments() {
+        let base = "http://h:1/restact";
+        assert!(under("http://h:1/restact", base), "equal to the prefix");
+        assert!(under("http://h:1/restact/", base));
+        assert!(under("http://h:1/restact/operations/7?x=1", base));
+        assert!(!under("http://h:1/restactx/operations/7", base), "a sibling that starts with the prefix");
+        assert!(!under("http://h:1/other", base));
+        assert!(!under("http://h:1/", base));
+        assert!(!under("http://h:1/restact/../other", base), "dot segments are folded by the parser");
+        assert!(!under("http://h:1/restact/%2e%2e/other", base));
+        assert!(!under("http://h:2/restact/operations/7", base), "another port");
+        assert!(!under("https://h:1/restact/operations/7", base), "another scheme");
+        assert!(!under("http://g:1/restact/operations/7", base), "another host");
+    }
+
+    #[test]
+    fn an_encoded_separator_is_never_under_the_base() {
+        // Proxies such as nginx and Caddy decode %2F and %5C before routing, so the path escapes the prefix.
+        for base in ["http://h:1/restact", "http://h:1"] {
+            for path in [
+                "/restact/..%2Fother-app/collect",
+                "/restact/..%2fother-app/collect",
+                "/restact/%2e%2e%2fother-app/collect",
+                "/restact%2F..%2Fother-app/collect",
+                "/restact/..%5Cother-app/collect",
+                "/restact/..%5cother-app/collect",
+                "/restact/operations%2F7",
+            ] {
+                assert!(!under(&format!("http://h:1{path}"), base), "{path} under {base}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_case_encoded_dots_are_folded_before_the_check() {
+        let base = "http://h:1/restact";
+        assert!(!under("http://h:1/restact/%2E%2E/other", base));
+        assert!(!under("http://h:1/restact/.%2E/other", base));
+    }
+
+    #[test]
+    fn under_base_compares_scheme_host_and_effective_port() {
+        // (url, base origin, same origin?); each runs with an empty prefix and a /restact prefix.
+        let origin = "https://host.example";
+        let cases: &[(&str, &str, bool)] = &[
+            ("https://host.example", origin, true),
+            ("https://host.example:443", origin, true),
+            ("https://host.example", "https://host.example:443", true),
+            ("https://host.example:8443", origin, false),
+            ("http://host.example:80", "http://host.example", true),
+            ("https://HOST.Example", origin, true),
+            ("https://user:pw@host.example", origin, true),
+            ("https://host.example@evil.example", origin, false),
+            ("https://host.example.", origin, false),
+            ("http://host.example", origin, false),
+            ("http://host.example:443", origin, false),
+            ("http://[::1]:8080", "http://[::1]:8080", true),
+            ("http://[::1]:9090", "http://[::1]:8080", false),
+            ("http://[::1]:8080", "http://127.0.0.1:8080", false),
+        ];
+        for (url, base, same) in cases {
+            for (prefix, path) in [("", "/x"), ("/restact", "/restact/x")] {
+                assert_eq!(under(&format!("{url}{path}"), &format!("{base}{prefix}")), *same, "{url}{path} vs {base}{prefix}");
+            }
+        }
+        // Not absolute URLs: never under any base.
+        assert!(reqwest::Url::parse("//other/x").is_err());
+        assert!(reqwest::Url::parse("not a url").is_err());
+    }
+
+    #[test]
+    fn a_trailing_slash_on_the_base_changes_nothing() {
+        assert!(under("http://h:1/restact", "http://h:1/restact/"));
+        assert!(under("http://h:1/restact/a", "http://h:1/restact/"));
+        assert!(!under("http://h:1/restactx", "http://h:1/restact/"));
+    }
+
+    #[test]
+    fn an_empty_prefix_covers_the_whole_origin() {
+        assert!(under("http://h:1/anything/at/all", "http://h:1"));
+        assert!(under("http://h:1/", "http://h:1/"));
+        assert!(!under("http://g:1/anything", "http://h:1"));
+    }
 
     #[tokio::test]
     async fn bearer_header_present_when_set() {

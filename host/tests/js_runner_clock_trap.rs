@@ -32,7 +32,7 @@ fn trapped(name: &str, src: &str, opts: Opts, never: &[&str]) {
     for m in never {
         assert!(!r.logged(m), "{name}: script ran on after the trap: {m:?} was logged (logs: {:?})", r.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
     }
-    assert!(r.reentry_refused, "{name}: the instance accepted a second call after the trap");
+    assert!(r.reentry_trapped, "{name}: the instance accepted a second call after the trap");
 }
 
 fn control(src: &str, opts: Opts) -> Option<Run> {
@@ -148,7 +148,7 @@ fn trap_after_a_swallowed_tick_cap_trip() {
     let sh = shared().unwrap();
     let r = run(sh, src, &Opts { ticks: Some(3), trap_after_marker: Some(1), ..Opts::default() });
     assert_eq!(r.outcome, Outcome::ClockTrap, "a call of the handler after the trip reads the clock ({} reads after the marker)", r.reads_after_marker());
-    assert!(r.reentry_refused);
+    assert!(r.reentry_trapped);
 }
 
 /// The runner's own backstop ends a script that keeps swallowing the trip; a clock trap that comes before it wins.
@@ -161,7 +161,7 @@ fn trap_before_the_backstop_of_a_script_that_keeps_swallowing_the_trip() {
     let sh = shared().unwrap();
     let r = run(sh, src, &Opts { ticks: Some(3), trap_after_marker: Some(3), ..Opts::default() });
     assert_eq!(r.outcome, Outcome::ClockTrap, "a clock trap inside the backstop's allowance ends the instance first ({} reads after the marker)", r.reads_after_marker());
-    assert!(r.reentry_refused);
+    assert!(r.reentry_trapped);
 }
 
 /// Stack overflow is uncatchable and the handler stops the script at every poll from then on, a finally block's loop
@@ -234,7 +234,7 @@ fn a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once() {
         r.reads_after_marker()
     );
     assert!(!r.logged("caught"), "the script caught the overflow");
-    assert!(r.reentry_refused, "the instance accepted a second call after the trap");
+    assert!(r.reentry_trapped, "the instance accepted a second call after the trap");
     let from = if pre > 0 { r.reads[m + pre - 1] } else { r.logs.iter().find(|l| l.0 == "hot").unwrap().1 };
     let to = *r.reads.last().unwrap();
     assert!(from - to <= MAX_GAP_FUEL, "{} fuel between the last read before the overflow and the trap", from - to);

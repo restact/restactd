@@ -845,7 +845,7 @@ async fn create_registration(
         Ok(true)
     })
     .await
-    .unwrap_or_else(|e| Err(std::io::Error::other(format!("the registration task failed: {e}"))));
+    .unwrap_or_else(|e| Err(std::io::Error::other(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_REGISTRATIONS, "registration", e))));
     match done {
         Ok(true) => {}
         Ok(false) => return cap_reached_problem(cap, noun),
@@ -1013,7 +1013,7 @@ async fn registration_item(
                 Ok(())
             })
             .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(format!("the registration task failed: {e}"))));
+            .unwrap_or_else(|e| Err(std::io::Error::other(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_REGISTRATIONS, "registration", e))));
             // Same generic-body treatment as the create path above.
             if let Err(e) = done {
                 return crate::management::store_error_problem(

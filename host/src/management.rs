@@ -1282,21 +1282,23 @@ async fn upload_module_inner(
     // Validate `produces` at the management plane so a bad value fails visibly
     // here (201 + silently-dropped header otherwise; review M2).
     if let Some(pr) = &p.produces {
-        if HeaderValue::from_str(pr).is_err() {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "produces is not a valid media type".into(),
-                &p.verb,
-            );
-        }
         // Exactly one media type (#977): a list or a slash-less value could be read by a
-        // browser as a script-capable type the host's classifier did not see.
+        // browser as a script-capable type the host's classifier did not see. It runs first
+        // so a non-ASCII value gets this message, not the bare header-value one.
         if !pr.is_ascii() || !crate::http_util::is_single_media_type(pr) {
             return problem(
                 StatusCode::BAD_REQUEST,
                 "invalid-input",
                 "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)".into(),
+                &p.verb,
+            );
+        }
+        // A control character in a parameter passes the type test above but is not a header value.
+        if HeaderValue::from_str(pr).is_err() {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "produces is not a valid media type".into(),
                 &p.verb,
             );
         }
@@ -1744,7 +1746,7 @@ async fn upload_module_inner(
         })
     })
     .await
-    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
+    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string()))));
     match result {
         Ok((info, advisory, extras)) => {
             // A source-language verb shares the runner, whose imports are the world

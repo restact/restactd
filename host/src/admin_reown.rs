@@ -206,7 +206,7 @@ pub(crate) async fn admin_reown(
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("reown task failed: {join}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reown", ROUTE, join).to_string(),
                 ROUTE,
             )
         }

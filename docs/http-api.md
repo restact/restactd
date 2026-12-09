@@ -285,7 +285,7 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   principal could have written directly, so a verb is never a confused deputy.
   A principal who may not read an existing object gets the answer a free
   path would give. Property ACLs do not apply, and the object's properties are left as they are.
-  - The media type must be a single type with no control character, else `invalid-input`; an empty one
+  - The media type must be a single ASCII type with no control character, else `invalid-input`; an empty one
     stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
     `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
   - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take the
@@ -1135,10 +1135,15 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 `POST` is `401` (the anonymous-mutation rule) and a non-matching principal `403`.
 
 ```sh
-POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs; 503 `unavailable` (`Retry-After: 1`) when the host is busy compiling and the reset changed nothing
+POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs; 503 `unavailable` (`Retry-After: 1`) when the reset cannot quiesce or the host is busy compiling, and the reset changed nothing
 ```
 
-The reset takes the compile scheduler's priority lease after it has drained running invocations and before it wipes
+The reset first drains running invocations by holding the whole `RESTACT_MAX_WASM_INFLIGHT` budget. If they do not finish
+within 10 s, or the cap is `0` (unbounded) or above `4294967295` (more than it can hold), it releases everything, wipes nothing and answers
+`503` with a detail that says the reset changed nothing; a timeout can be run again, and the unbounded cap needs
+`RESTACT_MAX_WASM_INFLIGHT` between 1 and `4294967295` first.
+
+It takes the compile scheduler's priority lease after the drain and before it wipes
 anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
 releases everything, wipes nothing and answers `503` "the host is busy compiling; the reset changed nothing; run it
 again". Once it holds the lease it keeps it through the reseed. The reset is exempt from `RESTACT_REQUEST_TIMEOUT_MS`,

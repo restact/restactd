@@ -60,8 +60,9 @@ pub struct Run {
     pub logs: Vec<(String, u64, usize)>,
     pub marker: Option<usize>,
     pub fuel_used: u64,
-    /// Whether a second call on the same store was refused (true once an instance has trapped).
-    pub reentry_refused: bool,
+    /// Whether a second call on the same store failed in the engine, as it does for an instance that trapped.
+    /// A call that returns is refused by the runner itself, as a guest `internal`, not here.
+    pub reentry_trapped: bool,
 }
 impl Run {
     pub fn logged(&self, msg: &str) -> bool {
@@ -207,10 +208,10 @@ pub fn run(sh: &Shared, script: &str, o: &Opts) -> Run {
         },
     };
     let fuel_used = o.fuel - store.get_fuel().unwrap_or(0);
-    let reentry_refused = {
+    let reentry_trapped = {
         let mut out2 = [Val::Bool(false)];
         invoke.call(&mut store, &[frame("function invoke(i){ return 'again'; }", b"")], &mut out2).is_err()
     };
     let st = store.into_data();
-    Run { outcome, reads: st.reads, logs: st.logs, marker: st.marker, fuel_used, reentry_refused }
+    Run { outcome, reads: st.reads, logs: st.logs, marker: st.marker, fuel_used, reentry_trapped }
 }
