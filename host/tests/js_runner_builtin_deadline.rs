@@ -2226,3 +2226,80 @@ reentrancy_cases! {
     reentrancy_json_parse_reviver_over_array => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; return '[' + '1,'.repeat(1499) + '1]'; })()"#, "h.length = 0", "JSON.parse(v, rv)";
     reentrancy_json_parse_reviver_over_object => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; var p = []; for (var i = 0; i < 1000; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#, "for (var q in h) delete h[q]", "JSON.parse(v, rv)";
 }
+
+// JSON.stringify quotes a string with a native loop that polls nothing, so a loop over a large string runs far past the
+// ceiling between clock reads. The strings are built before the marker so the gaps measured are the call's.
+hot_setup_cases! {
+    json_stringify_1mi_string_in_a_loop =>
+        "var s = 'a'.repeat(1 << 20); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_array_of_four_1mi_strings_in_a_loop =>
+        "var s = 'a'.repeat(1 << 20), a = [s, s, s, s]; s.charCodeAt(0);", "for (;;) { JSON.stringify(a); }";
+    json_stringify_256ki_quotes_needing_escapes_in_a_loop =>
+        "var s = '\"'.repeat(1 << 18); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_object_with_a_1mi_key_in_a_loop =>
+        "var o = {}; o['k'.repeat(1 << 20)] = 1;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_string_object_of_1mi_in_a_loop =>
+        "var s = new String('a'.repeat(1 << 20));", "for (;;) { JSON.stringify(s); }";
+    json_stringify_wide_512ki_string_in_a_loop =>
+        "var s = String.fromCharCode(256).repeat(1 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_object_of_64_values_of_16ki_in_a_loop =>
+        "var o = {}, v = 'a'.repeat(1 << 14); for (var k = 0; k < 64; k++) o['k' + k] = v;", "for (;;) { JSON.stringify(o); }";
+}
+
+// A call on a tiny input is charged for the work it does, never more (ADR-0182 D4), so a loop of them reaches the ceiling
+// and does not fall under the D3 floor.
+floor_cases! {
+    json_stringify_tiny_string_in_a_loop => "for (;;) { JSON.stringify('abc'); }";
+    json_stringify_number_in_a_loop => "for (;;) { JSON.stringify(1); }";
+    json_stringify_one_member_object_in_a_loop => "var o = { a: 1 }; for (;;) { JSON.stringify(o); }";
+}
+
+// The charge must not change what is written: each answer is the exact text the engine wrote before it. Answers are
+// ASCII-only (vis) because script_answer reads the returned bytes one by one.
+const VIS: &str = r#"function vis(t) { return t.replace(/[^ -~]/g, function (c) { return '<' + c.charCodeAt(0).toString(16) + '>'; }); } "#;
+
+fn json_answer(name: &str, body: &str) -> String {
+    script_answer(name, &format!("{VIS}{body}"))
+}
+
+#[test]
+fn json_stringify_output_of_strings_that_need_escapes() {
+    let body = r#"return 'ok:' + vis(JSON.stringify('a"b\\c\n\t\u0001\u001f/')) + vis(JSON.stringify('\u2028\u2029\ud800x\udfff')) + vis(JSON.stringify('\u0100\u00e9\ud83d\ude00'));"#;
+    let a = json_answer("escapes", body);
+    assert_one_of("escapes", &a, &[r#"ok:"a\"b\\c\n\t\u0001\u001f/""<2028><2029>\ud800x\udfff""<100><e9><d83d><de00>""#]);
+}
+
+#[test]
+fn json_stringify_output_of_a_large_string_keeps_every_character() {
+    let body = r#"var s = 'ab'.repeat(1 << 19), r = JSON.stringify(s); return 'ok:' + r.length + ',' + (r === '"' + s + '"') + ',' + JSON.parse(r).length;"#;
+    let a = json_answer("large string", body);
+    assert_one_of("large string", &a, &["ok:1048578,true,1048576"]);
+}
+
+#[test]
+fn json_stringify_output_of_a_large_escaped_string_keeps_every_character() {
+    let body = r#"var s = '"\\'.repeat(1 << 17), r = JSON.stringify(s), want = '"' + '\\"\\\\'.repeat(1 << 17) + '"'; return 'ok:' + r.length + ',' + (r === want) + ',' + (JSON.parse(r) === s);"#;
+    let a = json_answer("large escaped string", body);
+    assert_one_of("large escaped string", &a, &["ok:524290,true,true"]);
+}
+
+#[test]
+fn json_stringify_output_of_a_wide_string_keeps_every_character() {
+    let body = r#"var s = '\u0100\u2603'.repeat(1 << 18), r = JSON.stringify(s); return 'ok:' + r.length + ',' + (r === '"' + s + '"') + ',' + (JSON.parse(r) === s);"#;
+    let a = json_answer("wide string", body);
+    assert_one_of("wide string", &a, &["ok:524290,true,true"]);
+}
+
+#[test]
+fn json_stringify_output_of_keys_values_and_string_objects() {
+    let body = r#"var o = {}; o['k"' + 'x'.repeat(1 << 16)] = new String('v\n'); o.b = ['a', new String('b'), 1, null, undefined, true]; var r = JSON.stringify(o); return 'ok:' + r.length + ',' + vis(r.slice(0, 6)) + ',' + vis(r.slice(-45)) + ',' + JSON.parse(r).b.length;"#;
+    let a = json_answer("keys and string objects", body);
+    assert_one_of("keys and string objects", &a, &[r#"ok:65580,{"k\"x,xxxxxx":"v\n","b":["a","b",1,null,null,true]},6"#]);
+}
+
+#[test]
+fn json_stringify_output_with_indent_and_replacer_is_unchanged() {
+    let body = r#"return 'ok:' + JSON.stringify({ a: 'x"y', b: ['z'] }, null, 2).replace(/\n/g, '|') + JSON.stringify({ a: 'p', b: 'q' }, ['b']) + JSON.stringify({ a: 'p' }, function (k, v) { return typeof v === 'string' ? v + '"' : v; });"#;
+    let a = json_answer("indent and replacer", body);
+    assert_one_of("indent and replacer", &a, &[r#"ok:{|  "a": "x\"y",|  "b": [|    "z"|  ]|}{"b":"q"}{"a":"p\""}"#]);
+}
