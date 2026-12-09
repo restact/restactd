@@ -9905,7 +9905,7 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel)
    js_debit_fixed_work skips under JS_POLL_FUEL_MIN and rounds the rest up to a second unit. */
 static inline void js_debit_fixed_units(JSContext *ctx, int64_t units)
 {
-    js_interrupt_debit(ctx, units);
+    ctx->interrupt_counter -= (int)units; /* a constant or a table entry, far under an int */
 }
 
 /* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
@@ -16219,9 +16219,15 @@ static inline void js_debit_number_text(JSContext *ctx, double d, int radix, int
         units = JS_POLL_UNITS_NUMBER_NONFINITE;
     } else if ((a << 1) == 0) {
         units = JS_POLL_UNITS_NUMBER_ZERO;
-    } else if (fmt == JS_DTOA_FORMAT_FREE && be >= 1023 && be <= 1075 &&
-               (flags & JS_DTOA_EXP_MASK) != JS_DTOA_EXP_ENABLED &&
-               (a & (((uint64_t)1 << (1075 - be)) - 1)) == 0) {
+    } else if (radix == 10 && (flags & (JS_DTOA_FORMAT_MASK | JS_DTOA_EXP_MASK)) == 0 && (unsigned)(be - 1004) <= 71 &&
+               (be < 1023 || (a & (((uint64_t)1 << (1075 - be)) - 1)) != 0)) {
+        /* the doubles of a hot loop (1e-6 up, with a fraction), whose text has no exponent: a fraction of 1 or more has two
+           non-zero digits, and under 1 the text of one digit is "0.", zeros and the digit, so a non-zero digit before the last,
+           or a text too long for one, is more than one. Any other is charged as one digit, which is never over. */
+        int row = be >= 1023 || len >= 10 || (unsigned)(buf[len - 2] - '1') < 9;
+        units = js_number_text_units[row][4 + (be >> 4)];
+    } else if ((unsigned)(be - 1023) <= 52 && (a & (((uint64_t)1 << (1075 - be)) - 1)) == 0 &&
+               fmt == JS_DTOA_FORMAT_FREE && (flags & JS_DTOA_EXP_MASK) != JS_DTOA_EXP_ENABLED) {
         units = radix == 10 ? (JS_POLL_FUEL_NUMBER_INT + (int64_t)len * JS_POLL_FUEL_NUMBER_INT_DIGIT) / JS_POLL_FUEL_PER_FIXED_UNIT : 2;
     } else if (fmt == JS_DTOA_FORMAT_FRAC) {
         units = JS_POLL_UNITS_NUMBER_FRAC;
@@ -16233,7 +16239,7 @@ static inline void js_debit_number_text(JSContext *ctx, double d, int radix, int
         if (fmt == JS_DTOA_FORMAT_FREE) {
             int digits = 0; /* non-zero digits of the mantissa */
             for (int i = 0; i < len && buf[i] != 'e' && digits < 2; i++)
-                digits += buf[i] >= '1' && buf[i] <= '9';
+                digits += (unsigned)(buf[i] - '1') < 9;
             row = digits > 1;
         }
         units = js_number_text_units[row][bin];
@@ -44256,11 +44262,11 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     for(j = i = 0; i < len; i++) {
         JSAtom atom = atoms[i].atom;
         /* an object, or a proxy's ownKeys, hands back as many names as it likes, made into values here */
-        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
-            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * item_units))
-            goto exception;
-        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0)
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) {
+            if (i != 0 && js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * item_units))
+                goto exception;
             j_polled = j;
+        }
         if (flags & JS_GPN_ENUM_ONLY) {
             int desc_flags, res;
 
