@@ -167,7 +167,7 @@ Count `429`, `504` and `507` responses in your proxy or from the access log to s
 ## What to alert on
 
 - `/readyz` failing for more than a few probe intervals.
-- The `connection cap reached` warning repeating: the node is at `RESTACT_MAX_CONNECTIONS`, from load, slow clients or a flood. The `per-source connection share reached` warning repeating: one source holds `RESTACT_MAX_CONNECTIONS_PER_SOURCE`, a flood from one address, or a proxy in front of a host where the share should be off.
+- The `connection cap reached` warning repeating: the node is at `RESTACT_MAX_CONNECTIONS`, from load, slow clients or a flood. The `per-source connection share reached` warning repeating: one source holds its whole share (a flood from one address), or a proxy sits in front of a host where the share should be off.
 - A rising rate of `5xx` (a verb that runs past its wall-clock limit counts here, as a `504`), and of `429` with `restact_code: quota`.
 - `restact.events.dropped` above zero, and `restact.guest.log.dropped` climbing.
 - `restact.store.op.duration` and `restact.worker.spawn.duration` p99.
