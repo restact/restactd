@@ -537,6 +537,38 @@ mod tests {
         assert_eq!(run_off_reactor(async { 21 + 21 }), Some(42));
     }
 
+    /// The in-process server runs a native on a `spawn_blocking` thread, where tokio sets the runtime handle:
+    /// there the future must run (restactd#2059), timers and IO included.
+    #[test]
+    fn run_off_reactor_runs_on_a_blocking_pool_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let got = rt.block_on(async {
+            tokio::task::spawn_blocking(|| {
+                assert!(tokio::runtime::Handle::try_current().is_ok(), "fixture premise: a blocking-pool thread carries the handle");
+                run_off_reactor(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    42
+                })
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(got, Some(42));
+    }
+
+    /// A runtime WORKER thread must not block: it refuses (`None`) instead of panicking or deadlocking, as the
+    /// guard has always done for an async context.
+    #[test]
+    fn run_off_reactor_refuses_on_a_runtime_worker_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let joined = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), tokio::spawn(async { run_off_reactor(async { 42 }) }))
+                .await
+                .expect("no deadlock on a worker thread")
+        });
+        assert_eq!(joined.expect("no panic on a worker thread"), None);
+    }
+
     #[tokio::test]
     async fn run_off_reactor_refuses_inside_a_runtime() {
         // Building a runtime inside an entered one would panic — the guard returns None
