@@ -41,8 +41,7 @@ bindings` does it without compiling.
   `plugin-object` world that reads its object's `document` property (Markdown) via the gated
   `object` capability ([ADR-0023](../spec/decisions/0023-object-data-capability.md)) and returns a
   styled HTML page (`produces=text/html`). `examples/restact-seed.json` deploys it on `docs:renderHTML`, and
-  `docs/restact-seed.json` seeds the docs pages as objects, so the project's own documentation is rendered live by this verb (see
-  `/docs.html`, which needs `RESTACT_BUILTIN_SITE=1`). Built by `scripts/build-examples.sh`.
+  `docs/restact-seed.json` seeds the docs pages as objects, so the project's own documentation is rendered live by this verb (`GET /v1/docs/README:renderHTML`). Built by `scripts/build-examples.sh`.
 - **[`render-pdf/`](render-pdf)** — the same shape as `render-html`, rendering the `document`
   property to a PDF (`application/pdf`) with a small hand-written PDF writer.
 

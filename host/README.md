@@ -5,10 +5,7 @@ a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resourc
 **invocation plane** (run a verb as `GET` function / `POST` action, under hard limits, with
 composition and runs-as-caller), and the bare-object **data plane** (`GET`/`PUT /v1/<obj>` — the
 noun). Verbs can read and write that object data through the gated `object` capability
-([ADR-0023]). It can also serve the static [site](https://github.com/restact/restactd/tree/main/site) same-origin — including the project's
-docs, rendered live by the `docs:renderHTML` verb — opt-in via `RESTACT_BUILTIN_SITE=1`
-([ADR-0106]); off by default.
-
+([ADR-0023]).
 ## Run
 
 ```sh
@@ -26,8 +23,6 @@ Configuration is by environment variable (all optional):
 | `RESTACT_ISOLATION=process` | Run each invocation in an isolated worker subprocess ([ADR-0019]); requires `RESTACT_DATA_DIR`. |
 | `RESTACT_SEED_DIRS` | `:`-separated directories, each with a `restact-seed.json` manifest of verbs and objects written at boot and on reset as the anonymous owner. Unset seeds nothing. See [`docs/seeding.md`](../docs/seeding.md). |
 | `RESTACT_JS_RUNNER_WASM` | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024]). Default the built `examples/js-runner` path; absent → no JavaScript tier (discovery omits it; `PUT text/javascript` → 415). |
-| `RESTACT_SITE_DIR` | Static-site root (default `site`) — where the site's files are read from when it's on |
-| `RESTACT_BUILTIN_SITE` | Set `1`/`true` to mount the built-in static site + the `repo_doc` in-repo-docs fallback ([ADR-0106]). Off by default; stock binary only — an embedding binary uses `HostBuilder::with_builtin_site()` instead. |
 | `RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS` | Per-tenant quota caps. |
 
 ## Source map (`src/`)
@@ -50,4 +45,3 @@ design decisions behind it are recorded in [`spec/decisions/`](https://github.co
 [ADR-0019]: https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md
 [ADR-0024]: https://github.com/restact/restactd/blob/main/spec/decisions/0024-js-scripting-embed-interpret.md
 [ADR-0026]: https://github.com/restact/restactd/blob/main/spec/decisions/0026-frontend-agnostic-identity-seam.md
-[ADR-0106]: https://github.com/restact/restactd/blob/main/spec/decisions/0106-builtin-site-off-by-default.md

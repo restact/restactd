@@ -52,8 +52,7 @@ route) and `references/hostbuilder.md` for the full distilled API.
    three are chainable and return `Self`.
 2. **Serve** with `restactd::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
-   Every operational knob stays in the host config; embedding only *adds* verbs, routes, and
-   (opt-in) the reference host's own demo site.
+   Every operational knob stays in the host config; embedding only *adds* verbs and routes.
 
 ```rust
 use std::sync::Arc;

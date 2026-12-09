@@ -77,30 +77,19 @@ isolation label are process-global, so a second call after a failure keeps the f
 would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
-Embedding only adds native verbs and routes and, opt-in, the reference host's own built-in
-static site (`HostBuilder::with_builtin_site()`).
-A default `HostBuilder` never mounts it, so `GET /` and the other site paths are free for your own
-routes.
+Embedding only adds native verbs and routes. The reference host serves no website, so `GET /` and
+every other path outside the API are free for your own routes.
 
 ### `HostBuilder`
 
-A builder collected before serving. Four chainable methods:
+A builder collected before serving. Three chainable methods:
 
 ```rust
 HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/v1 HTTP route
-    .with_builtin_site()                          // opt in to the reference host's own site
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
 ```
-
-`with_builtin_site()` mounts
-the reference host's demo static site and
-its `repo_doc` fallback, which serves several top-level directories of the process's working
-directory read-only. That is a disclosure surface, not something to turn on casually off-box. It's
-idempotent, takes no argument, and there's no disabling counterpart: off is the default, so a
-plain `HostBuilder::new()` never mounts it and `GET /`/`GET /index.html`/etc. are ordinary
-custom-route territory for your own `register_route` calls.
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
 the same registrations the parent did). The worker receives only an allowlisted environment, so decide what to
@@ -248,8 +237,7 @@ a public WebFinger uses `Principal::anonymous`. A `register_route` path at or un
 shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/custom_routes.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
-built-in route panics at startup (an operator error, surfaced loudly). The built-in site paths are free custom-route territory
-unless `with_builtin_site()` is on, in which case they collide like any other built-in.
+built-in route panics at startup (an operator error, surfaced loudly). `GET /` and the other paths outside the API are free custom-route territory.
 
 ## The enablers
 

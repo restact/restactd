@@ -1,6 +1,6 @@
 ---
 name: run-host
-description: Start, check, and stop a local restactd for manual testing (curl, the `restact mcp` bridge, a browser on the built-in site) without colliding with k3d's :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
+description: Start, check, and stop a local restactd for manual testing (curl, the `restact mcp` bridge, the playground in a browser) without colliding with k3d's :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
 ---
 
 # run-host
@@ -13,7 +13,7 @@ taken — `lsof -iTCP:9180 -sTCP:LISTEN` first.
 
 ```sh
 cargo build -p restactd                       # or: make build
-RESTACT_BIND=127.0.0.1:9180 RESTACT_BUILTIN_SITE=1 sh -c \
+RESTACT_BIND=127.0.0.1:9180 sh -c \
   "echo \$\$ >$SCRATCHPAD/host-9180.pid; exec ./target/debug/restactd" >"$SCRATCHPAD/host-9180.log" 2>&1
 ```
 
@@ -27,7 +27,8 @@ notifies when it exits). Put the log in your scratchpad, not the repo. Common ad
   and object binding defaults to `strict` (ADR-0113).
 - `RESTACT_ISOLATION=process` — the process-isolation backend (needs a data dir or database URL). On macOS, or a kernel or
   container without Landlock, also set `RESTACT_WORKER_CONFINEMENT=off`, or the host refuses to start.
-- `RESTACT_SEED_DIRS=examples:site/examples:docs` — seed the demo verbs, the sample JS/Python verbs and the docs pages (nothing is seeded without it; `docs/seeding.md`).
+- `RESTACT_SEED_DIRS=examples:docs` — seed the demo verbs, the sample JS/Python verbs and the docs pages (nothing is seeded without it; `docs/seeding.md`).
+- `RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160` — admit the playground (`make playground`, a static page on :9160) and point it at this host with `?host=http://127.0.0.1:9180`.
 - The JS/Python tiers turn on only if the runners are built (`make build-runners`); otherwise
   `PUT text/javascript` / `text/x-python` → 415.
 
