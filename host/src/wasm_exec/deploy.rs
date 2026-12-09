@@ -1731,12 +1731,19 @@ mod tests {
         assert_eq!(crate::management::validation_charge(big_spent), big_spent, "the debit is the consumed fuel when it exceeds the floor");
         assert_eq!(crate::management::validation_charge(spent), crate::DEPLOY_FUEL, "a small source is charged the floor");
 
-        // Two preparations in one request (a hint that is re-prepared) pay for both.
+        // Two preparations in one request (a hint that is re-prepared) pay for both. Each run's fuel differs by a few steps
+        // with the instance's random seed, so the amounts add up exactly in the ledger, and the second run is read off the
+        // ledger of the same request, never compared with a separate run.
+        begin_validation_ledger();
+        note_validation_spend(5);
+        note_validation_spend(7);
+        assert_eq!(take_validation_spend(), Some(12), "validations in one request add up");
         begin_validation_ledger();
         let _ = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
+        let after_first = VALIDATION_SPEND.with(|c| c.get()).expect("the first validation ran");
         let _ = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
         let twice = take_validation_spend().expect("ran validation");
-        assert_eq!(twice, spent * 2, "validations in one request add up");
+        assert!(after_first > 0 && twice > after_first, "the second validation adds to the first: {after_first} then {twice}");
 
         begin_validation_ledger();
         let r = exec.deploy("ledger:junk", b"not a component", opts(VerbKind::Action, false));
