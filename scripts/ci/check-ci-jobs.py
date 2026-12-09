@@ -5,8 +5,8 @@ Exit 1 on a finding.
 Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
   * the required check "spike-smoke + conformance (JS + Python required)" is the job `suites`, a verdict
     over classify, gate, suites-host and suites-lanes that builds nothing, runs only
-    scripts/ci/ci-result.sh on toJSON(needs) and runs on every outcome (always(), so a cancelled run fails it
-    instead of leaving a skipped check, which GitHub counts as passing);
+    scripts/ci/ci-result.sh on toJSON(needs) and runs on every outcome but a cancelled run (!cancelled(): a
+    cancelled run's waiting verdict ends cancelled, not skipped, so it neither passes nor shows a false red check);
   * nothing can turn a verdict or a key step into a pass: no continue-on-error on the verdict, gate or suites
     jobs or on their key steps, no step-level if on them, no "|| true" after their commands;
   * nothing waits on lint-test; the heavy jobs wait on `gate` and run only when it succeeded; `gate` is the
@@ -265,8 +265,9 @@ def check(wf):
     s = job("suites")
     if set(needs_of(s)) != VERDICT_NEEDS:
         errs.append(f"suites: needs must be exactly {sorted(VERDICT_NEEDS)}, got {sorted(needs_of(s))}")
-    if str(s.get("if", "")).strip() != "${{ always() }}":
-        errs.append("suites: if must be exactly ${{ always() }}: a cancelled run must fail the required check, not skip it")
+    if str(s.get("if", "")).strip() != "${{ !cancelled() }}":
+        errs.append("suites: if must be exactly ${{ !cancelled() }}: a cancelled run's verdict ends cancelled, which is "
+                    "neither a pass nor a false red check")
     verdict = steps_running(s, "scripts/ci/ci-result.sh")
     if not verdict or not any("toJSON(needs)" in str((st.get("env") or {}).get("NEEDS", "")) for st in verdict):
         errs.append("suites: a step must run scripts/ci/ci-result.sh on env NEEDS: toJSON(needs)")
@@ -430,7 +431,9 @@ def inc_step(w, n): return next(s for s in steps_of(w["jobs"][n]) if "CARGO_INCR
 def mutations():
     def m_needs_lint(w): w["jobs"]["suites-host"]["needs"] = ["classify", "gate", "lint-test"]
     def m_verdict_needs(w): w["jobs"]["suites"]["needs"] = ["classify", "gate", "suites-host"]
-    def m_verdict_if(w): w["jobs"]["suites"]["if"] = "${{ !cancelled() }}"
+    def m_verdict_if(w): w["jobs"]["suites"]["if"] = "${{ always() }}"
+    def m_verdict_if_success(w): w["jobs"]["suites"]["if"] = "${{ success() }}"
+    def m_verdict_if_dropped(w): w["jobs"]["suites"].pop("if")
     def m_verdict_toJSON(w): step_by(w, "suites", "ci-result.sh")["env"] = {"NEEDS": "x"}
     def m_verdict_builds(w): w["jobs"]["suites"]["steps"].append({"run": "cargo build"})
     def m_verdict_name(w): w["jobs"]["suites"]["name"] = "other"
