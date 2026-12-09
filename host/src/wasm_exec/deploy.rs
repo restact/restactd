@@ -428,6 +428,7 @@ impl WasmtimeExecutor {
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
     /// allow-list, persist (content-addressed blob + record), and index it.
+    #[cfg(test)]
     pub fn deploy(
         &self,
         route: &str,
@@ -912,6 +913,7 @@ impl WasmtimeExecutor {
     /// interpreter runtime registered for its media type — there is NO per-upload
     /// compilation. At invoke time the host frames the source ahead of the
     /// request input and runs it through that runner.
+    #[cfg(test)]
     pub fn deploy_source(
         &self,
         route: &str,
@@ -921,18 +923,16 @@ impl WasmtimeExecutor {
         self.deploy_source_bound(route, source, opts, None, EdgeKinds::Record)
     }
 
-    /// [`Self::deploy_source`] for a host-shipped example: validated under the fixed
-    /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, so a slow node
-    /// cannot leave a built-in verb undeployed. Its source is always a file the host ships, read
-    /// at boot or at an admin reset, never request content.
-    pub fn deploy_source_trusted(
+    /// [`Self::prepare_deploy`] for source a seed directory ships: validated under the fixed
+    /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, so a slow node cannot
+    /// leave a seeded verb undeployed. The source is a file the operator mounted, never request content.
+    pub fn prepare_source_trusted(
         &self,
         route: &str,
         source: &[u8],
-        opts: DeployOptions,
-    ) -> std::result::Result<DeployInfo, DeployError> {
-        let prepared = self.prepare_source(route, source, &opts, None, super::frame::SEED_SOURCE_VALIDATE_WALL_MS)?;
-        self.commit_deploy_with(route, source, prepared, opts, EdgeKinds::Record)
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        self.prepare_source(route, source, opts, None, super::frame::SEED_SOURCE_VALIDATE_WALL_MS)
     }
 
     /// `deploy_source`, optionally bound to the runner a verb's own record already names

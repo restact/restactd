@@ -23,7 +23,6 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
-RENDER=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
@@ -91,8 +90,7 @@ start_host() {
   fi
   local bind_env="RESTACT_OBJECT_BINDING=$mode"
   [ "$mode" = "-" ] && bind_env="RESTACT_OBJECT_BINDING_UNSET=1"   # "-" = leave the binding unset (restact#282)
-  env -u RESTACT_OBJECT_BINDING "$bind_env" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
-      RESTACT_RENDER_WASM="$RENDER" RESTACT_DOCS_DIR=scripts/fixtures/docs "$@" \
+  env -u RESTACT_OBJECT_BINDING "$bind_env" RESTACT_DATA_DIR="$DATA" "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -639,7 +637,7 @@ ancestry_audit() {
   # never creates, so only a coupled-mode audit would call them orphans. The audit env is the upgrade
   # one: auth, implicit binding (orphans out of scope, D3) and inheritance on (the guard is on, D2).
   # BOOTENV is what start_host gives a host: the audit recomputes the bootstrap from the same files.
-  local BOOTENV="RESTACT_DEMO_WASM=$DEMO RESTACT_RENDER_WASM=$RENDER RESTACT_DOCS_DIR=scripts/fixtures/docs"
+  local BOOTENV="RESTACT_SEED_DIRS=$RESTACT_SEED_DIRS"
   local AENV="RESTACT_JWT_SECRET=$SECRET RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 $BOOTENV"
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   # a clean store: two principals, no ancestor above a foreign object
@@ -690,7 +688,7 @@ ancestry_audit() {
   printf '%s\n' "$AUDIT_OUT" | grep '^ancestry-audit:' | grep 'host-bootstrap' | grep -q docs \
     && ok "[$L] ... and the docs tree is listed as host-bootstrap" || bad "[$L] no host-bootstrap line for docs: '$AUDIT_OUT'"
   # the same store audited without the docs files to match against: the fail-safe case reports them
-  audit_run RESTACT_DEMO_WASM="$DEMO" RESTACT_RENDER_WASM="$RENDER" RESTACT_DOCS_DIR=/nonexistent-docs RESTACT_JWT_SECRET="$SECRET" "$@"
+  audit_run RESTACT_SEED_DIRS="$(pwd)/examples" RESTACT_JWT_SECRET="$SECRET" "$@"
   [ "$AUDIT_RC" = 3 ] && ok "[$L] with no docs files to match, the bootstrap objects are reported (exit 3)" || bad "[$L] docs dir absent: wanted exit 3, got $AUDIT_RC ($AUDIT_OUT)"
   # usage and store-root refusals never reach stdout
   local empty; empty="$(mktemp -d "${TMPDIR:-/tmp}/restact-objbind-empty.XXXXXX")"

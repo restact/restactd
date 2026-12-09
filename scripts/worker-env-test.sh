@@ -12,7 +12,6 @@ cd "$ROOT" || exit 2
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-wenv.XXXXXX")"
 run_dir_init worker-env
 LOG="$RUN_DIR/host.log"
@@ -57,7 +56,7 @@ RESTACT_SECRETS_URL="file:$DATA.sec/s.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secre
 RESTACT_EGRESS_ALLOW=example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
 RUST_LOG=warn RUST_BACKTRACE=1 TZ=UTC RESTACT_CONSISTENCY=atomic-invocation RESTACT_MAX_BLOB_BYTES=1048576 \
 RESTACT_GUEST_LOG_RATE_PER_SEC=21 RESTACT_MAX_VERB_MEMORY_MB=256 RESTACT_DEMO_NATIVE=1 \
-RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_PARENT_DUMPABLE=1 \
+RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_PARENT_DUMPABLE=1 \
   ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done

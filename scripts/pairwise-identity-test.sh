@@ -26,14 +26,13 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-export RESTACT_DOCS_DIR="${RESTACT_DOCS_DIR:-$ROOT/scripts/fixtures/docs}"   # fixture docs, never live docs/ (restact#372)
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8088}"
 . ./scripts/lib/test-host.sh   # cwd is the repo root (cd above); RESTACT_TEST_PORT knob + port-scoped cleanup (restact#300)
 . ./scripts/lib/run-dir.sh
-unset RESTACT_EXAMPLES   # this suite's hosts boot without example content
+unset RESTACT_SEED_DIRS   # this suite's hosts boot without example content
 B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; run_dir_init pairwise-identity; LOG="$RUN_DIR/host.log"

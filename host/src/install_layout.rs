@@ -3,7 +3,7 @@
 //! The layout is resolved once per process ([`layout`]): an executable whose parent directory has a
 //! sibling `share/restactd/` directory is **installed**, and its runner defaults live under that share
 //! directory; anything else is a **checkout**, whose defaults are relative to the working directory
-//! (today's behaviour). An installed binary never takes a runner, demo, example or docs file from its
+//! (today's behaviour). An installed binary never takes a runner file from its
 //! working directory.
 //!
 //! The pure functions take a probe closure or plain values so they can be tested without a
@@ -187,18 +187,6 @@ pub(crate) fn effective_pin(env_value: Option<&str>, baked: Option<&'static str>
     match env_value.map(str::trim) {
         Some(v) if !v.is_empty() => Pin::Env(v.to_string()),
         _ => baked.map_or(Pin::None, Pin::Release),
-    }
-}
-
-/// 5.4: the path a demo/site/docs step uses. Installed mode uses only an explicitly set value;
-/// checkout mode falls back to `checkout_default` (today's cwd-relative default).
-pub(crate) fn bootstrap_default(layout: &Layout, env_value: Option<&str>, checkout_default: &str) -> Option<PathBuf> {
-    match env_value.filter(|v| !v.trim().is_empty()) {
-        Some(v) => Some(PathBuf::from(v)),
-        None => match layout {
-            Layout::Installed { .. } => None,
-            Layout::Checkout { .. } => Some(PathBuf::from(checkout_default)),
-        },
     }
 }
 
@@ -415,36 +403,5 @@ mod tests {
         assert!(!Pin::Env("abcdef0123".into()).matches("abcdef0124"));
         assert!(!Pin::Release(BAKED).matches(&"c".repeat(64)));
         assert!(!Pin::Env("abcdef0123".into()).matches(""), "an empty hash satisfies no pin");
-    }
-
-    // ---- case 4: bootstrap_default --------------------------------------------------------
-
-    const DEMO_DEFAULT: &str = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
-
-    #[test]
-    fn case4_installed_and_unset_is_none() {
-        assert_eq!(bootstrap_default(&installed(), None, DEMO_DEFAULT), None);
-    }
-
-    #[test]
-    fn case4_installed_and_set_is_that_path() {
-        assert_eq!(
-            bootstrap_default(&installed(), Some("/srv/demo.wasm"), DEMO_DEFAULT),
-            Some(PathBuf::from("/srv/demo.wasm"))
-        );
-    }
-
-    #[test]
-    fn case4_checkout_and_unset_is_todays_default() {
-        let p = bootstrap_default(&checkout(), None, DEMO_DEFAULT).expect("checkout keeps its default");
-        assert!(p.ends_with(DEMO_DEFAULT), "{p:?}");
-    }
-
-    #[test]
-    fn case4_checkout_and_set_is_that_path() {
-        assert_eq!(
-            bootstrap_default(&checkout(), Some("/srv/demo.wasm"), DEMO_DEFAULT),
-            Some(PathBuf::from("/srv/demo.wasm"))
-        );
     }
 }

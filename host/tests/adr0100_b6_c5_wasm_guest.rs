@@ -464,7 +464,7 @@ fn assert_json_line(
 ) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry: off") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry: off") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {

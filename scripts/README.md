@@ -48,9 +48,9 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 | Script | What it does |
 |---|---|
 | `bootstrap.sh` | Idempotent dev setup: installs the Rust toolchain + `wasm32-wasip2` target, `cargo-component`, and the RFC tooling. Run once. |
-| `build-examples.sh` | Builds the Rust example verbs (`render-html`, `obj-probe`, `word-count`, `summarize`) to WASI 0.2 components with `cargo-component` → `examples/<name>/target/wasm32-wasip1/release/*.wasm` (gitignored). The host's `bootstrap_docs`/`bootstrap_demo` read these paths. |
+| `build-examples.sh` | Builds the Rust example verbs (`render-html`, `obj-probe`, `word-count`, `summarize`) to WASI 0.2 components with `cargo-component` → `examples/<name>/target/wasm32-wasip1/release/*.wasm` (gitignored). The seed manifest `examples/restact-seed.json` names these paths. |
 | `build-js-runner.sh` | Builds the trusted **QuickJS runner** component (`examples/js-runner/`) for the server-side JavaScript tier ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) → `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`. The host stores a `text/javascript` verb's source and *interprets* it through this one shared runner (no per-upload compilation). Kept separate from `build-examples.sh` because the `rquickjs` build fetches a WASI SDK + compiles QuickJS from C. Needs `cargo-component`; set `RESTACT_JS_RUNNER_WASM` to override the bootstrap path. |
-| `seed-docs.sh` | Seeds a **running** host over the REST API (the dogfooding path; ADR-0023): `PUT`s each of the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data at `/v1/docs/<name>` and uploads the markdown renderer on `docs:renderHTML` (`produces=text/html`). Builds `render-html` first if needed. |
+| `seed-test.sh` | Startup seeding black-box suite (`RESTACT_SEED_DIRS`, [ADR-0193](../spec/decisions/0193-startup-seeding.md)): records, restart, tenant protection, plan errors, optional skips, reset and the repository bundles, on both backends. |
 
 ## Tests (black-box, exit non-zero on failure)
 

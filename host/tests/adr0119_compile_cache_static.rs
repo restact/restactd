@@ -8,7 +8,9 @@
 //!   `host/cwasm` alone (the crate keeps `unsafe_code = "forbid"`);
 //! - the root `Cargo.toml` keeps the Cranelift compile path optimized in dev builds, and every
 //!   crate it names still exists in `Cargo.lock` (a renamed crate would otherwise leave the
-//!   override matching nothing, with only a cargo warning).
+//!   override matching nothing, with only a cargo warning);
+//! - the suites that boot full hosts with both runners serialize the first runner compile
+//!   (`common/shared_compile_cache.rs`, restactd#1967).
 //!
 //! The scan is deliberately independent of the host crate's API, so it runs rather than failing
 //! to compile.
@@ -433,4 +435,44 @@ fn every_dev_profile_override_names_a_crate_in_cargo_lock() {
             "root Cargo.toml overrides [profile.dev.package.{krate}], but Cargo.lock has no such package"
         );
     }
+}
+
+/// The suites measured in restactd#1967 to boot full hosts with both runners. They share the default compile
+/// cache, so each must take the first-compile lock before it spawns a host and release it through `.warmed(`.
+const RUNNER_BOOT_SUITES: &[&str] = &["bootstrap_optin_677.rs", "install_layout_boot.rs"];
+
+/// `text` without comment lines.
+fn code_lines(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|l| !l.starts_with("//")).map(str::to_string).collect()
+}
+
+#[test]
+fn runner_booting_suites_serialize_their_first_compile() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let helper = std::fs::read_to_string(tests.join("common/shared_compile_cache.rs"))
+        .unwrap_or_else(|e| panic!("common/shared_compile_cache.rs is missing ({e}), the helper both suites route through"));
+    assert!(helper.contains("pub fn first_compile_lock("), "the helper must expose `first_compile_lock`");
+    for name in RUNNER_BOOT_SUITES {
+        let lines = code_lines(&std::fs::read_to_string(tests.join(name)).unwrap());
+        let has = |needle: &str| lines.iter().any(|l| l.contains(needle));
+        assert!(
+            lines.iter().any(|l| l.starts_with("#[path") && l.contains("common/shared_compile_cache.rs")),
+            "{name}: the `#[path = \"common/shared_compile_cache.rs\"]` module is missing (restactd#1967)"
+        );
+        assert!(has("first_compile_lock("), "{name}: no host spawn takes the first-compile lock, so a cold start compiles the runners in a wave (restactd#1967)");
+        assert!(has(".warmed("), "{name}: the lock is never released through `.warmed(`, so the cache is never marked warm (restactd#1967)");
+    }
+}
+
+/// An unoptimized sha2 adds about 0.3 s of the compile child's CPU per 10 MiB (restactd#1967); pinned by the manifest, not a timing.
+#[test]
+fn the_blob_and_compile_hash_stays_optimized_in_dev_builds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.toml");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    let lvl = dev_profile_opt_level(&manifest, "sha2");
+    assert!(
+        lvl.is_some_and(|l| l >= 2),
+        "root Cargo.toml needs [profile.dev.package.sha2] opt-level >= 2 (found {lvl:?}), beside the cranelift entries; \
+         an unoptimized sha2 adds about 0.3 s of CPU to the compile child per 10 MiB blob (restactd#1967)"
+    );
 }
