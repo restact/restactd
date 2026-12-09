@@ -1,0 +1,3 @@
+// Functions the builtin sweep reads over 10M fuel between clock reads, each with the open issue that charges it.
+// One entry a line: FUNCTION-ID #ISSUE one-line reason. A trailing * names every id with that prefix.
+// The sweep fails on a function over the bound that no entry names, and on an entry whose function is now under it.

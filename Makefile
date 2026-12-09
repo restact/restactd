@@ -56,6 +56,10 @@ build-js-runner: ## Build the trusted QuickJS runner (text/javascript tier, ADR-
 js-gap-figures: build-js-runner ## Measure the largest fuel between two clock reads per class on the built JS runner and rewrite the table in examples/js-runner/README.md
 	RESTACT_REQUIRE_JS=1 RESTACT_JS_GAP_README=$(CURDIR)/examples/js-runner/README.md cargo test -p restactd --test js_runner_gap_figures -- --ignored
 
+.PHONY: js-builtin-sweep
+js-builtin-sweep: build-js-runner ## SLOW, REQUIRED at every QuickJS series change and bump: every native builtin looped on a table of argument shapes on the built JS runner; fails on a function over 10M fuel between clock reads that host/tests/js_runner_builtin_sweep.allow does not name, and on a stale entry (ADR-0182)
+	RESTACT_REQUIRE_JS=1 cargo test -p restactd --test js_runner_builtin_sweep -- --ignored --nocapture
+
 .PHONY: build-py-runner
 build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025)
 	./scripts/build-py-runner.sh

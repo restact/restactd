@@ -52,6 +52,7 @@
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
+#   js-builtin-sweep           heavy, needs gate: the generated builtin sweep on the built JS runner, `make js-builtin-sweep` (gated: `quickjs_asan`, the QuickJS series gate).
 #   otel                       heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
 # The heavy jobs start only when `gate` SUCCEEDED (a red or skipped gate starts nothing). The gate is a
@@ -1017,6 +1018,46 @@ jobs:
       - uses: ./.github/actions/node-toolchain
       - name: wasm-runner tests (both feature sets, harness against the built pair)
         run: make test-wasm-runner
+      - name: cpu probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
+
+  js-builtin-sweep:
+    name: JS runner builtin sweep (ADR-0182)
+    # Every native QuickJS builtin looped on the built runner: a function over 10M fuel between clock reads needs an open issue in
+    # host/tests/js_runner_builtin_sweep.allow. Its own job: it builds the restactd test binary and the runner, then runs thousands of instances.
+    # Gated like the ASan leg (a change under examples/js-runner/quickjs/, a push to main, a manual run and the nightly).
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.quickjs_asan != 'false' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cpu probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
+      - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'schedule'
+        with:
+          shared-key: js-builtin-sweep
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - name: Install cargo-component
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-component@0.21.1
+      - name: builtin sweep (JS runner built, required)
+        run: make js-builtin-sweep
       - name: cpu probe (end)
         if: always()
         continue-on-error: true

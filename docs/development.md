@@ -272,6 +272,9 @@ run only when the change touches what they test.
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
 `feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
+The generated builtin sweep (the `js-builtin-sweep` job, `make js-builtin-sweep`) runs on the same triggers: it loops every
+native QuickJS builtin on the built JS runner and fails on one that reads over 10M fuel between clock reads without an open issue named in
+`host/tests/js_runner_builtin_sweep.allow`.
 
 The otel job runs only what the feature adds, not the whole suite a second time.
 [`scripts/ci/otel-tests.sh`](../scripts/ci/otel-tests.sh) runs:

@@ -14,6 +14,7 @@ workspace `exclude` so clippy and the manifest guards never treat third-party co
 | `POLL-INVENTORY.md` | Every audited loop and bulk call: where it is at the base commit, its class, the patch that polls it or the follow-up issue, and the test cells that cover it. Hand-written; update it with every series change. |
 | `tests/bug1672/` | The tests the backported upstream PRs add for the hunks the series took, byte for byte as the PRs have them, under quickjs-ng's licence (MIT, `rquickjs-sys/quickjs/LICENSE`). From #1756 @ `95c68fb9b28eaa73c173cdba5530dce32dee29c8`: `Array.prototype.{concat,copyWithin,flat,join,reverse,sort}.js`. From #1857 @ `109ec0a2ebb01c5897a506d75ddf1a567e1ee45e`: `Array.prototype.sort-default-comparison.js`, `JSON.{parse,rawJSON,rawJSON-1,rawJSON-2,rawJSON-3,stringify}.js`, `TypedArray.prototype.set.js`. They are not part of the crate, and `check-quickjs-vendor` does not cover them; `make quickjs-upstream-test` copies them into upstream's `tests/bug1672/` before it runs the suite. |
 | `tests/memlimit/` | The memory-limit cells: `memlimit-asan.c` fails the engine's allocator at every point of a script, a parse or a finalizer and checks that nothing crashes, leaks or hands script the exception marker; a few cells (a regexp recompiled during `replace`, an interrupt in `find`, a finalizer order) check a memory fix that needs no allocation failure. `run.sh` builds the vendored engine with clang under ASan and UBSan and runs one process per cell (`make quickjs-memlimit-asan`; ADR-0182). `cd4a9d4c_exception_value_not_stored` (a stored marker is a wrong value, not a memory fault, and the catch-all fix costs more than the budget, so it is left out) is skipped by name. |
+| `../../../host/tests/js_runner_builtin_sweep.rs` | The generated builtin sweep (`make js-builtin-sweep`): a prelude walks the global object and every prototype reachable from script, each native function is called in a loop on a table of argument shapes (and on a long receiver or argument where length matters), and the largest fuel between two clock reads is read per function. A function over 10M fuel needs an entry in `js_runner_builtin_sweep.allow` that names an open issue; an entry whose function is under 10M fails the run. Required at every series change and bump, beside the differential and the ASan cells. |
 | `LICENSE-rquickjs` | The rquickjs MIT notice (the crate ships none). QuickJS's own licence stays at `rquickjs-sys/quickjs/LICENSE`. |
 
 Left out (`EXCLUDE`): the 2.8 MB prebuilt `vendor/wasi-libc/lib/libc.a` (the runner builds against the WASI SDK, never
@@ -128,7 +129,10 @@ reruns it, and rebuilds `libquickjs.a`, whenever one of them changes, for every 
    from the unpatched runner) and review the diff: a changed golden is an upstream behaviour change, never a patch
    effect.
 4. Re-audit the loops added or changed in `quickjs.c`, `libunicode.c` and `libregexp.c` between the two upstream
-   commits, and run the runner's tests.
+   commits, and run the runner's tests, `make quickjs-differential`, `make quickjs-memlimit-asan` and
+   `make js-builtin-sweep`. The sweep calls every native builtin the new engine exposes (a bump can add some) in a loop
+   and fails on one that reads over 10M fuel between clock reads without a named, open issue in
+   `host/tests/js_runner_builtin_sweep.allow`.
 5. When the series is empty, delete the vendored tree, `SOURCE`, the `[patch]` and the workspace `exclude`.
    (`--check` fails on a tree with an empty series unless `SOURCE` says `ALLOW_EMPTY_SERIES=1`.)
 

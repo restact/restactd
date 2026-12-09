@@ -34,7 +34,7 @@ import yaml
 
 REQUIRED_NAME = "spike-smoke + conformance (JS + Python required)"
 VERDICT_NEEDS = {"classify", "gate", "suites-host", "suites-lanes"}
-HEAVY = ("suites-host", "suites-lanes", "postgres", "otel", "wasm-runner")
+HEAVY = ("suites-host", "suites-lanes", "postgres", "otel", "wasm-runner", "js-builtin-sweep")
 SUITES = ("suites-host", "suites-lanes")
 GUEST_BUILDS = ("scripts/build-js-runner.sh", "scripts/build-examples.sh", "scripts/build-py-runner.sh")
 UNGATED = ("static", "plugins-static", "supply-chain")
