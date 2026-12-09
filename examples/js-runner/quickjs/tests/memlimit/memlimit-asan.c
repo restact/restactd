@@ -687,7 +687,7 @@ static long eval_with_alloc_failure(const char *src, long fail_at)
     ret = JS_Eval(ctx, src, strlen(src), "<alloc>", JS_EVAL_TYPE_GLOBAL);
     alloc_failure.armed = false;
     requests = alloc_failure.requests;
-    /* an out-of-memory error is catchable (ADR-0171): the script may catch it, never see the marker */
+    /* an out-of-memory error is uncatchable (quickjs-ng 90aa2c4, ADR-0179): the call ends in it, and script never sees the marker */
     if (JS_IsException(ret)) {
         assert(fail_at);
         e = JS_GetException(ctx);
@@ -696,7 +696,6 @@ static long eval_with_alloc_failure(const char *src, long fail_at)
         if (JS_IsError(e)) {
             JSValue msg = JS_GetPropertyStr(ctx, e, "message");
             const char *m = JS_ToCString(ctx, msg);
-            assert(!JS_IsUncatchableError(e));
             assert(m && strcmp(m, "exception without a value"));
             JS_FreeCString(ctx, m);
             JS_FreeValue(ctx, msg);
