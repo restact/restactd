@@ -98,7 +98,7 @@ commands still work:
 
 ```sh
 cargo build -p restactd && cargo build -p restact   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
-RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd   # serves :8080 (site + API + example content) — make run
+RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd   # serves :8080 (site + API + example content) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
 ./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host
@@ -133,7 +133,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
-./scripts/seed-docs.sh          # over REST: PUT the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data + deploy docs:renderHTML
+./scripts/seed-test.sh          # startup seeding (RESTACT_SEED_DIRS, ADR-0193): records, restart, tenant protection, plan errors, optional skips, reset, the repository bundles, both backends
 make mcp-black-box              # the `restact mcp` bridge's twenty milestone black-box suites (cli/scripts/mcp/m0..m17); needs the JS runner
 ```
 

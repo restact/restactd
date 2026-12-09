@@ -72,7 +72,7 @@ so larger input goes in the body. See [Request line and header limits](#request-
 
 ```sh
 POST /v1/<obj>:<action>
-# with the demo verb seeded (RESTACT_EXAMPLES=1, or `make run`)
+# with the demo verb seeded (RESTACT_SEED_DIRS naming examples/, or `make run`)
 curl -X POST --data-binary 'echo hello' localhost:8080/v1/demo:run
 ```
 
@@ -1121,11 +1121,11 @@ alongside `verb-subscriptions`; it cannot be turned off.
 
 ### Operator clean-reset (`POST /admin/reset`)
 
-Returns a running host to its **post-bootstrap state** — equivalent to stopping the process,
+Returns a running host to its **post-boot state** — equivalent to stopping the process,
 deleting the data dir, and starting again, without restarting. Wipes all tenant state:
 deployed verbs + blobs, object data + listing, schedules/subscriptions, event replay rings + the
 durable event log, quota tallies, the idempotency cache and operations table — then re-runs the
-same idempotent startup bootstrap (which seeds the example content only with `RESTACT_EXAMPLES=1`, and always registers the script runners). The SSE event-id counter deliberately survives, so a client
+same idempotent startup wiring (it registers the script runners and applies `RESTACT_SEED_DIRS`; see [Seed content at startup](seeding.md)). The SSE event-id counter deliberately survives, so a client
 reconnecting with its old `Last-Event-ID` replays exactly the post-reset events; live SSE streams
 end and `EventSource` clients auto-reconnect.
 

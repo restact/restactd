@@ -4,8 +4,8 @@
 //! the process" — without restarting. The handler wipes everything tenants have
 //! accumulated (deployments + blobs, object state, registrations, event rings +
 //! durable log, quota tallies, idempotency cache, operations table, script
-//! runtimes/caches) and then re-runs the SAME idempotent startup bootstrap, so
-//! the host lands exactly on its post-bootstrap baseline. Deliberate survivors
+//! runtimes/caches) and then re-runs the SAME idempotent startup wiring (runners, then the seeds), so
+//! the host lands exactly on its post-boot baseline. Deliberate survivors
 //! (the event `seq` counter, op counter, content-addressed compile caches,
 //! per-key lock map) are documented on [`EventBus::reset`] and
 //! [`WasmtimeExecutor::reset`] — and in the ADR.

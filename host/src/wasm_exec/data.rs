@@ -278,7 +278,7 @@ impl WasmtimeExecutor {
         }
         // NOTE: per-tenant quota metering for client data-plane writes is applied
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
-        // (`bootstrap_docs`) calls this method directly and must not consume a
+        // (`seed.rs`) calls this method directly and must not consume a
         // tenant's quota (review H-sec3 + the bootstrap-quota regression).
         // ADR-0100 D4: `restact.store.op` is minted inside the SHARED core
         // `write_object_props_pre` (below), not here — that core also backs the

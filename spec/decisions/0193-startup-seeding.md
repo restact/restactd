@@ -112,9 +112,6 @@ grants it lists. Confinement is a security property: a `text` member publishes a
 - Suites set `RESTACT_SEED_DIRS`; two log greps change; `scripts/seed-docs.sh` is removed.
 - One new `Executor` method, on both executors.
 
-## Implementation plan
-`.superpowers/sdd/seed-split/PLAN.md`, tasks A0–A5.
-
 ## Channel reach (consumer ADR-0052)
 HTTP API: no change. `restact mcp`: none. `plugins/`: the configuration cheat-sheets change their variable list.
 

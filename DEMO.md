@@ -26,7 +26,7 @@ Start the host on a scratch data dir, pointed at the sample OpenAPI base documen
 (`openapi/examples/library.openapi.yaml`, ADR-0055 — see below):
 
 ```sh
-RESTACT_EXAMPLES=1 \
+RESTACT_SEED_DIRS=examples:site/examples \
 RESTACT_DATA_DIR=$(mktemp -d) \
 RESTACT_JS_RUNNER_WASM=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \
 RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
@@ -58,7 +58,7 @@ curl -fsS http://127.0.0.1:8080/openapi.json | jq '.info."x-restact"'
 The host was also started with `RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml` (ADR-0055):
 an operator-authored BASE document describing the seeded book/author/series data plane with real field
 schemas — something the generator has no way to produce on its own, since it only ever knows about
-deployed verbs (the example verbs below are there because the host started with `RESTACT_EXAMPLES=1`). `/openapi.json` merges that base with the live generated parts on every request:
+deployed verbs (the example verbs below are there because the host started with `RESTACT_SEED_DIRS` naming their bundles). `/openapi.json` merges that base with the live generated parts on every request:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/openapi.json | jq '.paths | keys'

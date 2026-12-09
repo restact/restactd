@@ -10563,7 +10563,7 @@ async fn upload_src(
 // =========================================================================
 
 #[tokio::test]
-async fn bootstrap_demo_and_docs_seed_and_render() {
+async fn seeded_demo_and_docs_bundles_render() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
     // The examples bundle deploys demo:run (-> demo:other) and demo:other (ADR-0193).

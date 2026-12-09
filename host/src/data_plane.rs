@@ -432,7 +432,7 @@ pub(crate) fn data_plane_op(
             // old best-effort last-writer-wins window.
             // Meter client data-plane writes against the per-tenant quota so an
             // unauthenticated caller can't fill the store unbounded (review
-            // H-sec3). Host-initiated seeding (bootstrap_docs) calls object_put
+            // H-sec3). Host-initiated seeding (`seed.rs`) calls object_put
             // directly and is intentionally NOT metered here.
             let tenant = principal.label();
             if let Some(hit) = state.exec.quota_exceeded(tenant) {

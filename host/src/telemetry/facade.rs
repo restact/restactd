@@ -1784,32 +1784,14 @@ pub(crate) const TARGET_WEBHOOK_AUDIT: &str = "restact.webhook.audit";
 /// with `…,restact.guest=off,restact.guest.audit=info` (the documented
 /// residual cluster 4's own audit lines already use).
 pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets";
-/// ADR-0100 B.6 cluster 7a, rule 8: `bootstrap.rs`'s two example-verb
-/// bootstrap-failure warnings (the JS and Python example deploys) ride this
-/// `restact.guest.`-prefixed target — both call `deploy_source`, whose
-/// compile-time syntax-check arm can return `InvokeError::Guest`'s own
-/// interpreter-produced parse-error text, the SAME `Guest`-tagged variant a
-/// genuine untrusted verb-deploy failure produces, even though the ROUTE
-/// itself is one of this file's own hardcoded example routes, never
-/// guest-chosen. **This is more than a source-derived line/column**
-/// (m-5, live-confirmed): the interpreter echoes the
-/// example source's own guest-chosen identifiers and string literals
-/// VERBATIM, raw newlines included — a deliberately-broken fixture whose
-/// source contains a literal `\n` inside a string reproduces that `\n`
-/// unescaped in the warning text, which is what makes this guest-authored
-/// text in the rule-8 sense rather than a mere position marker.
-/// `bootstrap.rs`'s other seven `eprintln!`-derived sites (runtime
-/// registration, `docs:render*` deploys, docs seeding, the demo bootstrap
-/// warning) stay on the plain [`TARGET_BOOT`] above — four of those
-/// (JS/Python runtime registration, `docs:render*` deploys, AND the demo
-/// bootstrap warning — `bootstrap_demo` calls the same `state.exec.deploy`
-/// path, round-2 R2-m3(b)) call `compile_code`
-/// only, whose `DisallowedImport` variant can carry a WASM **component
-/// author's own import name** (m-6): still ruled a HOST
-/// target, because these are operator-configured artifacts and the
-/// mechanism is host validation, not guest output, and `DeployError`'s `Display` cleans the
-/// name, so no line can be forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
-/// table for the per-site trace and its live-driven `DisallowedImport` pins).
+/// ADR-0100 B.6 cluster 7a, rule 8: the seed apply's prepare-phase failures. A seeded script's compile-time
+/// syntax check can return `InvokeError::Guest`'s own interpreter-produced parse-error text, the same
+/// `Guest`-tagged variant a genuine untrusted verb-deploy failure produces, and the interpreter echoes the
+/// seed source's identifiers and string literals verbatim, raw newlines included. That is guest-authored text in
+/// the rule-8 sense even though the route is operator-configured, so it rides this `restact.guest.`-prefixed
+/// target. Every other seed and runner-registration line stays on the plain [`TARGET_BOOT`] above: those paths
+/// call `compile_code` only, whose `DisallowedImport` name `DeployError`'s `Display` cleans, so no line can be
+/// forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict table).
 pub(crate) const TARGET_GUEST_BOOT: &str = "restact.guest.boot";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own

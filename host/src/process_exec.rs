@@ -6935,7 +6935,7 @@ mod tests {
         ("cli/checkpoint.rs", "an operator subcommand, never run as a worker"),
         ("cli/reown.rs", "an operator subcommand, never run as a worker"),
         ("admin.rs", "the serving parent's admin handlers"),
-        ("bootstrap.rs", "the serving parent seeds the site, docs and runners at boot"),
+        ("bootstrap.rs", "the serving parent registers the runners and applies the seeds at boot"),
         ("body_budget.rs", "the serving parent's request-body budget"),
         ("checkpoint.rs", "the serving parent's checkpoint timer"),
         ("management.rs", "the serving parent's management handlers"),
