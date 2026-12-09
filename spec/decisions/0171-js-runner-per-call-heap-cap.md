@@ -14,7 +14,9 @@ D9 and D10 were added on 2026-11-17, with the sentences in D6, Alternatives cons
 reach and Residual risk that depend on them, approved by Christopher Byrd on restactd#1238, 2026-11-17. D4 was amended by ADR-0179 on 2026-11-17, within the
 maintainers' standing approval of restactd#1239: exhaustion is `memory-limit`, and the sentences below that
 depended on it moved with it. D11 and the changes it carries (the premise, Context, D2, D8's second half, the
-alternatives and the residual risk) were added on 2026-12-08 by Chris Byrd's ruling on restactd#1998.
+alternatives and the residual risk) were added on 2026-12-08 by Chris Byrd's ruling on restactd#1998. On 2026-12-09, by his
+ruling of 2026-12-08 on restactd#2035, the residual-risk bullet on a caught exhaustion moved with ADR-0179 D4, D5 and D9: a call that
+met a refused allocation is `memory-limit` whatever the script did next.
 **Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder with no memory
 limiter, such as a jco host, which cannot honour a deploy's memory limit below the runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
 
@@ -152,8 +154,9 @@ troubleshooting `507` row and the publish-options cheat-sheet.
   call, because the instance serves no other (D11).
 - The Python runner declares no maximum yet (restactd#1564). The input is copied once more than needed
   (restactd#1565); removing that copy would let D9's value come down.
-- A script that catches a real exhaustion and then fails with an unrelated error in the same call gets
-  `memory-limit` (ADR-0179 D5). A script's own `out of memory` message stays `script-error`, and no host code is
+- A script that catches or absorbs a real exhaustion gets `memory-limit` whatever it does next, including returning
+  normally, and the engine runs no script after the refusal (ADR-0179 D5 and D9). An allocation the engine ignores near
+  the cap ends the call the same way. A script's own `out of memory` message stays `script-error`, and no host code is
   forged (ADR-0147).
 
 ## References

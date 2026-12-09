@@ -3,15 +3,18 @@ status: accepted
 amends: [24, 171]
 summary: >-
   A JS verb that exhausts the runner's heap answers 507 memory-limit with a fixed message, not 422
-  script-error. A counting allocator replaces QuickJS's memory limit and records the call's first refusal; a
-  script-error after a refusal becomes memory-limit. Python stays 422 until monty reports a resource-limit outcome.
+  script-error. A counting allocator replaces QuickJS's memory limit and records the call's first refusal; any
+  refusal in a call makes it memory-limit, whatever the script returned or threw, and the engine runs no script
+  after one. Python stays 422 until monty reports a resource-limit outcome.
 ---
 # ADR-0179 — JS heap exhaustion is `memory-limit`
 
 **Status.** Accepted 2026-11-17, a coordinator design for restactd#1239, within the maintainers' standing approval
 of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. **Amends:** ADR-0024 (the runner's error mapping) and ADR-0171 (D4, the
 "Mapping capped exhaustion" alternative, D9's "at the maximum" bullet, and the last Residual-risk bullet).
-**Feature token:** none. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
+**Feature token:** none. **Amended 2026-12-09** (D4, D5 and D9) by Chris Byrd's ruling of 2026-12-08 on restactd#2035,
+the re-vendor onto rquickjs 0.15, which takes upstream's uncatchable out of memory error and adds a stop after the first
+refusal. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
 limit `507`, while a JavaScript verb that exhausted its heap got `422` `script-error`. **No `wit/`, x-restact schema,
 registry, draft or discovery change.**
 
@@ -49,18 +52,19 @@ not an option: the script writes it.
   error. The allocator starts unarmed and `new_runtime` arms the cap once `Runtime::new_with_alloc` returns.
   The ADR-0171 floor of 1 MiB keeps the case from arising in a well-formed frame; the deferral keeps a
   hand-built tiny cap an `internal` answer instead of a crash.
-- **D4 — Precedence.** `cpu-budget` (the tick cap tripped) wins; then `memory-limit` when a refusal was
-  recorded and the call ended in a `script-error`; then the result as it stands. Only `script-error` converts.
-  `syntax-error`, `invalid-verb-response`, `internal` and the host codes a script let through (minted tags,
-  ADR-0147) keep theirs, and a script's own typed `memory-limit` tag is unminted and stays `invalid-input`.
-  ADR-0147's gate is unchanged. A result too large to convert (a 12 MiB string of wide characters, which
-  QuickJS reports as an unknown error) is a `script-error` raised in the same runtime after a refusal, so it
+- **D4 — Precedence.** `cpu-budget` (the tick cap tripped) wins, then a stack overflow (ADR-0186), then
+  `memory-limit` when the heap refused any allocation during the call, whatever the call returned or threw: a value,
+  a `script-error`, a host error, or a tag the script forged. The first stop wins and a later one never renames it.
+  A script's own typed `memory-limit` tag is unminted and stays `invalid-input` when no refusal happened, and ADR-0147's
+  gate is unchanged. A result too large to convert (a 12 MiB string of wide characters) fails after a refusal, so it
   converts too. Validate mode ignores the record: a source too large to compile in the cap is still a
   `syntax-error` (ADR-0171 D5).
-- **D5 — The false `507` is accepted.** A script that catches a refusal, or whose engine absorbs one, and then
-  fails with an unrelated `script-error` in the same call gets `memory-limit`. The answer is true of the call,
-  not of the line that threw. A call with no real refusal never gets it, and a script that catches the refusal
-  and returns normally still succeeds.
+- **D5 — The false `507` is accepted, and a recovered refusal is `507` too.** A script that catches a refusal, or
+  whose builtin absorbs one (a Promise executor), and returns normally gets `memory-limit`, where it once got its result:
+  the engine stops the script at the refusal (D9), so what it returns after is not read. An allocation the engine itself
+  ignores (an optional table resize near the cap) ends the call the same way, so a call that never failed in script can
+  answer `507` once its heap sits within a few allocations of the cap. A call that met no refused allocation never gets
+  it. The answer is true of the call, not of the line that threw.
 - **D6 — `s += s` is not a refusal.** Ropes let a doubling string pass QuickJS's maximum string length before
   anything is allocated, so it throws `InternalError: string too long` and stays `422`. A string bomb that
   exhausts the heap keeps distinct strings.
@@ -72,6 +76,16 @@ not an option: the script writes it.
 - **D8 — Trusted computing base.** One `unsafe impl Allocator` of about 70 lines forwards to `RustAllocator`,
   and about 15 lines of `lib.rs` change. No FFI, C, crate or feature is added. A review checks two rules: every
   refusal returns null, and a refused `realloc` leaves the old block valid.
+- **D9 — The engine stops the script at a refusal.** QuickJS 0.15 makes its out of memory error and every
+  `InternalError` uncatchable, but the Promise constructor, a thenable lookup and a few other builtins take any
+  exception and let the script run on in the state the failed allocation left. The vendored engine (ADR-0182, patches
+  0102 and 0103) keeps a flag, set where an allocation is refused and by no script. Once it is set, no script runs: the
+  engine ends the call at the next poll (whether or not the embedder's interrupt handler asks), when a native call
+  returns (what a builtin took is dropped for the uncatchable error), and at the entry of any catch or finally handler.
+  The flag only adds stops, so no deadline becomes catchable. When the error object itself cannot be allocated, the
+  engine throws an out of memory error made at context creation, never `null`. The runner reads the flag beside the
+  allocator's record, which names the cause. A script can build an uncatchable error with `throw new InternalError()`;
+  its own catch, finally and disposal are skipped, and the call ends `script-error`.
 
 ## Alternatives considered
 
@@ -81,8 +95,9 @@ not an option: the script writes it.
   this change under a `mem_mb` below about 24 MiB, which has no deployment. It would also hide a runner that
   stopped recording behind restactd's limiter while an embedder without a limiter regressed, and it would
   rewrite a compiled verb's own `script-error`.
-- **A sticky out-of-memory flag patched into QuickJS.** Rejected: it keeps QuickJS's accounting but adds a C patch
-  to re-apply at every QuickJS update and an accessor over the raw runtime pointer, more `unsafe` in two languages.
+- **A sticky out-of-memory flag patched into QuickJS, in place of the counting allocator.** Rejected for the count: it
+  keeps QuickJS's accounting but adds an accessor over the raw runtime pointer, more `unsafe` in two languages. D9 adds
+  the flag for the stop, which the allocator's record alone cannot give.
 - **Reading `JS_ComputeMemoryUsage` when the error is caught.** Rejected: the frames that held the memory are
   freed by then.
 - **Matching `out of memory` in the message.** Rejected: a script can throw it.
@@ -92,7 +107,7 @@ not an option: the script writes it.
 ## Consequences
 
 - A JavaScript verb that exhausts the heap, default or capped, gets `507` `memory-limit`. Both bands move together,
-  so ADR-0171's one rule holds. A script that catches the failure and recovers still succeeds.
+  so ADR-0171's one rule holds. A script that catches the failure and recovers gets `507` as well (D5).
 - The heap cap is slightly stricter than before, since the count includes block headers and the arena's slabs. A
   test pins the heap at 24 MiB and 8 MiB within the same ranges, and the 1 MiB floor and ADR-0171 D9's measured
   inputs still pass.
@@ -114,7 +129,9 @@ troubleshooting `507` row, the runner README and two plugin cheat-sheets carry t
   refused setter can beat it where ADR-0161 says the limit wins, and telemetry counts it as a verb error
   (restactd#1634).
 - The Python runner still answers `422` at its soft cap (D7).
-- The false `507` of D5.
+- The false `507` and the recovered `507` of D5.
+- A refusal the engine ignores still ends the call (D9), so the heap a verb may use is a little below the cap in
+  practice, by the few allocations an optional resize needs.
 
 ## References
 
