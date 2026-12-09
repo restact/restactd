@@ -18,6 +18,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
+. scripts/lib/mono.sh
 OFFSETS="${QUICKJS_DIFF_OFFSETS:-0 16 32 48 64 80 96 112}"
 [ -n "${OFFSETS// /}" ] || { echo "quickjs-differential: QUICKJS_DIFF_OFFSETS is empty" >&2; exit 2; }
 norm=""
@@ -96,15 +97,15 @@ run() { # $1 = runner, $2 = label
 
 first=1
 prev_off=""
-start=$SECONDS
+start=$(mono_s)
 for off in $OFFSETS; do
-  t0=$SECONDS
+  t0=$(mono_s)
   echo "== cost corpus at heap offset $off (both runners built, fuel per builtin call)"
   measure pristine "$P" "$off" & pp=$!
   measure patched "$Q" "$off" & pq=$!
   rc=0; wait "$pp" || rc=1; wait "$pq" || rc=1
   [ "$rc" = 0 ] || exit 1
-  echo "   offset $off: $((SECONDS - t0)) s"
+  echo "   offset $off: $(( $(mono_s) - t0 )) s"
   if [ "$first" = 1 ]; then
     first=0
     if cmp -s "$W/wasm/pristine-$off.wasm" "$W/wasm/patched-$off.wasm"; then
@@ -115,6 +116,6 @@ for off in $OFFSETS; do
   fi
   prev_off="$off"
 done
-echo "== cost corpus: $(echo "$OFFSETS" | wc -w) heap offsets in $((SECONDS - start)) s"
+echo "== cost corpus: $(echo "$OFFSETS" | wc -w) heap offsets in $(( $(mono_s) - start )) s"
 ./scripts/quickjs-differential-gate.sh "$W/cost" || { echo "quickjs-differential: the cost corpus is over budget" >&2; exit 1; }
 echo "== quickjs-differential: ok (pristine and patched runners agree on the corpus)"

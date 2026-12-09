@@ -268,9 +268,15 @@ check-loopback-publish: ## Fail when a compose file or a container command in th
 check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each open publish fires; a loopback publish or one with authentication passes
 	./scripts/check-loopback-publish-selftest.sh
 
-.PHONY: check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+.PHONY: check-wallclock-elapsed check-wallclock-elapsed-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
 check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /tmp or ${TMPDIR:-/tmp} instead of keeping per-run files in one mktemp -d directory
 	./scripts/ci/check-suite-run-dirs.sh
+
+check-wallclock-elapsed: ## Fail when a black-box suite bounds elapsed time with the wall clock (SECONDS, date +%s, time.time()) instead of a monotonic source
+	./scripts/ci/check-wallclock-elapsed.sh
+
+check-wallclock-elapsed-selftest: ## Selftest of check-wallclock-elapsed: each wall-clock form in the bad fixture fires; the good fixture passes
+	./scripts/ci/test-wallclock-elapsed.sh
 
 check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
 	./scripts/ci/test-suite-run-dirs.sh
@@ -382,7 +388,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -751,14 +757,32 @@ mcp-black-box-run: ## The mcp suites WITHOUT any cargo build (scripts/ci/lanes.s
 
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
 .PHONY: plugins-sync
-plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest (after reviewing distilled cheat-sheets: tools/sync-vendored.sh --update-lock)
+plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest
 	./plugins/tools/sync-vendored.sh
 
 .PHONY: plugins-check
-plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test + sources.lock merge test
+plugins-check: plugins-lint plugins-sources-check ## Lint the agent skills + vendored-copy drift + the distilled-sources review gate over this branch's commits (needs origin/main)
+
+.PHONY: plugins-lint
+plugins-lint: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy drift + the plugin fixture tests
 	./plugins/tools/sync-vendored.sh
 	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
 	./plugins/tools/lint-skills.sh
+
+# A canonical doc behind a distilled cheat-sheet needs a sheet edit or a Plugins-Reviewed: trailer in the
+# same range. PLUGINS_RANGE defaults to this branch's commits since origin/main; CI passes the PR or push range.
+.PHONY: plugins-sources-check
+plugins-sources-check: ## Fail when a mapped canonical doc changed in PLUGINS_RANGE (default: since origin/main) with no sheet edit or Plugins-Reviewed: trailer
+	@if [ -n "$(PLUGINS_RANGE)" ]; then ./plugins/tools/check-sources-reviewed.sh "$(PLUGINS_RANGE)"; \
+	else \
+	  base=$$(git merge-base origin/main HEAD 2>/dev/null) || { echo "ERROR: no origin/main to compare against (git fetch origin main), or pass PLUGINS_RANGE=<revision range>"; exit 2; }; \
+	  ./plugins/tools/check-sources-reviewed.sh "$$base..HEAD"; \
+	fi
+
+.PHONY: plugins-sources-check-test
+plugins-sources-check-test: ## Test plugins/tools/check-sources-reviewed.sh and ci-sources-range.sh (the distilled-sources review gate) against throwaway git repos
+	./plugins/tools/test-check-sources-reviewed.sh
+	./plugins/tools/test-ci-sources-range.sh
 
 .PHONY: plugins-e2e
 plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end against a locally built host (needs the JS runner: make build-js-runner)
@@ -863,7 +887,7 @@ STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b
 # The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
 # version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
-PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
 # Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
 # Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
 # which differs from the Node 24 mise pins; a Playwright bump can change it.

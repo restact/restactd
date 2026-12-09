@@ -86,6 +86,7 @@ throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
 }
 # shellcheck source=scripts/ci/memory-counters.sh
 . ./scripts/ci/memory-counters.sh
+. ./scripts/lib/mono.sh
 # shellcheck source=scripts/ci/cpu-counters.sh
 . ./scripts/ci/cpu-counters.sh
 # Without a cgroup CPU quota (a hosted VM) the per-suite CPU figure is steal time from /proc/stat instead.
@@ -130,7 +131,7 @@ reap_entry_group() {
 run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}, and .mem when it failed
   local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 j0 j1 q tp mem=""
   p="$(eff_port "$lane")"; mkdir -p "$d/tmp"
-  read -r a0 b0 <<<"$(throttle)"; j0="$(cpu_jiffies)"; t0=$SECONDS
+  read -r a0 b0 <<<"$(throttle)"; j0="$(cpu_jiffies)"; t0=$(mono_s)
   if [ "$STREAM" = 1 ]; then
     if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::group::[$lane] $lab"; else echo "=== [$lane] $lab"; fi
     # The entry writes the log file; a background tail follows it to the console. Not a pipe to tee: the shell
@@ -143,7 +144,7 @@ run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}, and .mem w
   else
     exec_entry "$i" "$p" "$d" >"$d/$lab.log" 2>&1; rc=$?
   fi
-  t1=$((SECONDS - t0))
+  t1=$(($(mono_s) - t0))
   # 124 = timeout's own, 137 = killed after --kill-after
   if [ -n "$TO" ] && { [ "$rc" = 124 ] || [ "$rc" = 137 ]; }; then
     if [ "$t1" -ge "$TMO" ]; then echo "FAIL lanes.sh: $lab timed out after ${TMO}s (rc=$rc)" | tee -a "$d/$lab.log"

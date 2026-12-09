@@ -3644,7 +3644,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-GET", Optional("bare-path-accessor-dispatch"), |c| {
             let wc = fixture("RESTACT_FIX_WC")?;
             status(&c.send("POST", "/v1/modules?verb=cacc/%7Bid%7D:get&kind=function", &ct_wasm, Some(&wc))?, 201)?;
-            let r = c.send_get_content("/v1/cacc/1", &[], b"alpha beta gamma")?;
+            let r = c.send("GET", "/v1/cacc/1?input=alpha%20beta%20gamma", &[], None)?;
             status(&r, 200).and_then(|_| contains(&r.body, "3"))
         });
         r.run("OPT/ACCESSOR-CREATE", Optional("bare-path-accessor-dispatch"), |c| {
@@ -3665,7 +3665,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-LIST", Optional("set-list-accessors"), |c| {
             let wc = fixture("RESTACT_FIX_WC")?;
             status(&c.send("POST", "/v1/modules?verb=clst/%7Bid%7D:list&kind=function", &ct_wasm, Some(&wc))?, 201)?;
-            let r = c.send_get_content("/v1/clst/1", &[], b"alpha beta gamma")?;
+            let r = c.send("GET", "/v1/clst/1?input=alpha%20beta%20gamma", &[], None)?;
             status(&r, 200).and_then(|_| contains(&r.body, "3"))
         });
         // PATCH falls back from `set` to `update`.
