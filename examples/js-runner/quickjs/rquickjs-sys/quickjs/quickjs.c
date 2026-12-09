@@ -1552,6 +1552,24 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_FUEL_FRAME       7000 /* a frame it formats as text (7,600 to 8,400 measured over 60 frames) */
 #define JS_POLL_FUEL_FRAME_SITE  3300 /* a frame it turns into a call site for Error.prepareStackTrace (3,540) */
 #define JS_POLL_FUEL_PC2LINE       25 /* a byte of a function's line table find_line_num reads (a call per statement, two bytes, 114 fuel) */
+#define JS_POLL_FUEL_PARSE_FLOAT  800 /* parseFloat of a finite number: parseFloat('1') costs 1,829 fuel and parseFloat('3.14') 3,019, of which the native call is about 820 (Date.now() costs 818) */
+#define JS_POLL_FUEL_DATE_PARSE   400 /* Date.parse of a non-empty string, apart from its characters: Date.parse('-') costs 1,433 fuel, Date.parse('') 1,212 */
+#define JS_POLL_FUEL_DATE_PARSE_CHAR 80 /* a character of it, to the 127 it reads: 115 fuel a character for an ISO form (3,957 for 20 against 2,110 for 4) and 177 for text that is no date (10,236 for 40 characters against 4,572 for 8) */
+#define JS_POLL_FUEL_NAMES_LIST   500 /* JS_GetOwnPropertyNamesInternal apart from its names: Object.isFrozen of an empty frozen object costs 1,466 fuel, of which the call is about 820 */
+#define JS_POLL_FUEL_NAMES_CALL   600 /* JS_GetOwnPropertyNames2's array and release apart from its names and the list: Object.keys({}) costs 2,528 fuel (1,700 past the call), 1,000 of it outside the list */
+#define JS_POLL_FUEL_NAMES_ITEM   600 /* a name of the last, partial chunk of that list made into a value and stored (the chunks before it are charged by item_units): Object.keys costs 1,400 to 1,540 fuel a name past the list's own work */
+#define JS_POLL_FUEL_NAMES_ENTRY 2000 /* and one made into a [name, value] pair by Object.entries (4,000 fuel a pair measured over 10 names) */
+#define JS_POLL_FUEL_PROMISE_CAP 4400 /* js_new_promise_capability of the Promise constructor itself: Promise.resolve(1) costs 9,299 fuel and Promise.resolve(p) of a promise, which makes none, 1,301 */
+#define JS_POLL_FUEL_BIND        2400 /* js_function_bind: f.bind(null) costs 5,221 fuel and f.bind(null, 1) 5,369, of which the call is about 820 */
+#define JS_POLL_FUEL_OBJ_TO_DESC 2400 /* js_obj_to_desc: eight presence tests and the reads of a descriptor, 2,880 fuel for {value, configurable} (Object.defineProperty of it costs 6,632 and the literal 2,931) */
+#define JS_POLL_FUEL_DATE_NEW     800 /* js_date_constructor: new Date(0) costs 2,652 fuel and new Date() 2,524, of which the construct call is about 900 */
+#define JS_POLL_FUEL_DATE_STRING 1500 /* get_date_string apart from its parts: the fields and the string, with toDateString at 5,944 fuel and toISOString at 9,934 */
+#define JS_POLL_FUEL_DATE_PART   1500 /* and a part it formats, the date or the time, one snprintf each (the two parts of toISOString cost about 7,500 together) */
+#define JS_POLL_FUEL_TYPED_NEW   1400 /* js_typed_array_constructor of a length or a buffer, past its buffer: new Uint8Array(4) costs 5,227 fuel and new Uint8Array(b) of a buffer 3,198 */
+#define JS_POLL_FUEL_BUFFER_NEW  1000 /* js_array_buffer_constructor3: new ArrayBuffer(4) costs 3,173 fuel and new ArrayBuffer(0) 3,153 */
+#define JS_POLL_FUEL_MAP_NEW     1000 /* js_map_constructor: new Map() costs 3,050 fuel, new Set() 3,059, new WeakMap() 3,070 */
+#define JS_POLL_FUEL_SETLIKE      800 /* js_setlike_get_props, the opening of every Set method: its two property reads (a Set's own size is a field); s.isSubsetOf(t) costs 4,056 fuel and s.intersection(t) 6,044 */
+#define JS_POLL_FUEL_ERROR_CTOR  1600 /* js_error_constructor apart from its backtrace: new Error('x') with Error.stackTraceLimit = 0 costs 3,615 fuel, new Error() 2,759 */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
 /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
@@ -9665,7 +9683,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_RAW_SUBST   300 /* a substitution String.raw appends beside that (about 270) */
 #define JS_POLL_FUEL_JOIN_INT   1500 /* an element of an integer typed array that join reads, converts and appends (1,150 to 1,370 fuel measured) */
 #define JS_POLL_FUEL_JOIN_BIGINT 3200 /* the same for a BigInt64Array or BigUint64Array (2,770 measured) */
-#define JS_POLL_FUEL_JOIN_FLOAT  6000 /* and for a float array: 1,260 for a zero, 4,200 for a Float32 and 5,370 for a Float64 of 17 digits */
+#define JS_POLL_FUEL_JOIN_FLOAT  1500 /* and for a float array, apart from the text of a double (js_debit_number_text): 1,260 for a zero, 4,200 for a Float32 and 5,370 for a Float64 of 17 digits in all */
 #define JS_POLL_FUEL_JOIN_LOCALE  500 /* toLocaleString, beside that (about 400) */
 #define JS_POLL_FUEL_JOIN_SEP      64 /* a separator that join appends for an element it does not read (a buffer resized under it) */
 #define JS_POLL_FUEL_NAMES_SCAN   185 /* a property of a shape, tested and counted by the name list (about 170 fuel) */
@@ -11055,6 +11073,8 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     assert(num_index == num_keys_count);
     assert(str_index == num_keys_count + str_keys_count);
     assert(sym_index == atom_count);
+
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_NAMES_LIST);
 
     if (num_keys_count != 0 && !num_sorted) {
         NumKeysSort sort_state = { ctx, 0, false };
@@ -16092,6 +16112,18 @@ static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
 
 /*---- floating point number to string conversions ----*/
 
+/* Making the text of a double costs about 4k fuel, and more the further its binary exponent is from 0 (a denormal, 1e290
+   and 1e-200 cost 6x or more), so the exponent adds to the charge (a debit: no function gains an exit). Integers never
+   come here, and a sort's comparison charges nothing more for a double's string. */
+static inline void js_debit_number_text(JSContext *ctx, double d)
+{
+    int e = d == 0 ? 0 : (int)((float64_as_uint64(d) >> 52) & 0x7ff) - 1023; /* a zero has no exponent to read */
+    int64_t units = JS_POLL_CONVERT_UNITS;
+    if (e < 1024) /* not an Infinity or a NaN, whose text is short */
+        units += (e < 0 ? -e : e) >> JS_POLL_CONVERT_EXP_SHIFT;
+    js_interrupt_debit_small(ctx, units);
+}
+
 static JSValue js_dtoa2(JSContext *ctx,
                         double d, int radix, int n_digits, int flags)
 {
@@ -16112,6 +16144,7 @@ static JSValue js_dtoa2(JSContext *ctx,
         buf = static_buf;
     }
     len = js_dtoa(buf, d, radix, n_digits, flags, &dtoa_mem);
+    js_debit_number_text(ctx, d);
     res = js_new_string8_len(ctx, buf, len);
     js_free(ctx, tmp_buf);
     return res;
@@ -43711,6 +43744,7 @@ static int js_obj_to_desc(JSContext *ctx, JSPropertyDescriptor *d,
         JS_ThrowTypeError(ctx, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
         goto fail;
     }
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_OBJ_TO_DESC);
     d->flags = flags;
     d->value = val;
     d->getter = getter;
@@ -44144,6 +44178,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     /* an entry's pair is an array of its own, freed with the name and value in it */
     if (charge_result && kind == JS_ITERATOR_KIND_KEY_AND_VALUE)
         js_interrupt_debit_small(ctx, (int64_t)j * (JS_POLL_FUEL_NAMES_PAIR - JS_POLL_FUEL_NAMES_RESULT) / JS_POLL_FUEL_PER_UNIT);
+    /* the names after the last chunk's poll, which no chunk charge covers, and the fixed work of the call */
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_NAMES_CALL + JS_POLL_TAIL(len) *
+                        (kind == JS_ITERATOR_KIND_KEY_AND_VALUE ? JS_POLL_FUEL_NAMES_ENTRY : JS_POLL_FUEL_NAMES_ITEM));
     goto done;
 
 exception1:
@@ -45149,6 +45186,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
         bf->argv[i] = js_dup(argv[i + 1]);
     }
     p->u.bound_function = bf;
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_BIND);
 
     /* XXX: the spec could be simpler by only using GetOwnProperty */
     ret = JS_GetOwnProperty(ctx, NULL, this_val, JS_ATOM_length);
@@ -45345,6 +45383,8 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
     JS_FreeValue(ctx, proto);
     if (JS_IsException(obj))
         return obj;
+    /* the backtrace is charged where it is built (build_backtrace), so this is the rest of the constructor */
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_ERROR_CTOR);
     switch (magic) {
     case JS_AGGREGATE_ERROR:
         message = argv[1];
@@ -47484,13 +47524,8 @@ static no_inline JSString *js_array_cmp_tostring(struct array_sort_context *psc,
     int tag = JS_VALUE_GET_TAG(p->val);
     if (JS_IsException(str))
         return NULL;
-    if (JS_TAG_IS_FLOAT64(tag)) {
-        int e = (int)((float64_as_uint64(JS_VALUE_GET_FLOAT64(p->val)) >> 52) & 0x7ff) - 1023;
-        int64_t units = JS_POLL_CONVERT_UNITS;
-        if (e < 1024) /* not an Infinity or a NaN, whose string is short */
-            units += (e < 0 ? -e : e) >> JS_POLL_CONVERT_EXP_SHIFT;
-        js_interrupt_debit_small(psc->ctx, units);
-    } else if (tag != JS_TAG_INT && tag != JS_TAG_STRING) { /* an int's string is cheap; a rope stays a string: a stray charge only */
+    /* a double's string is charged where it is made (js_dtoa2) */
+    if (!JS_TAG_IS_FLOAT64(tag) && tag != JS_TAG_INT && tag != JS_TAG_STRING) { /* an int's string is cheap; a rope stays a string: a stray charge only */
         js_interrupt_debit_small(psc->ctx, JS_POLL_CONVERT_UNITS);
     }
     return p->str = JS_VALUE_GET_STRING(str);
@@ -49585,6 +49620,10 @@ static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val,
     p += skip_spaces(p);
     ret = js_atof(ctx, p, NULL, 10, 0);
     JS_FreeCString(ctx, str);
+    /* not for a text that is no number, which stops at its first character */
+    if (JS_VALUE_GET_TAG(ret) == JS_TAG_INT ||
+        (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(ret)) && isfinite(JS_VALUE_GET_FLOAT64(ret))))
+        js_debit_fixed_work(ctx, JS_POLL_FUEL_PARSE_FLOAT);
     return ret;
 }
 
@@ -57147,6 +57186,7 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
         goto fail;
     s->hash_table[0] = NULL;
     s->record_count_threshold = 2;
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_MAP_NEW);
 
     arr = JS_UNDEFINED;
     if (argc > 0)
@@ -58213,6 +58253,7 @@ static int js_setlike_get_props(JSContext *ctx, JSValueConst setlike,
         JS_ThrowTypeError(ctx, ".keys is not a function");
         goto fail;
     }
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_SETLIKE);
     *psize = size;
     *phas = has;
     *pkeys = keys;
@@ -60091,8 +60132,12 @@ static JSValue js_new_promise_capability(JSContext *ctx,
     JSCFunctionDataRecord *s;
     int i;
 
-    if (JS_IsUndefined(ctor) || js_same_value(ctx, ctor, ctx->promise_ctor))
-        return js_promise_new(ctx, JS_UNDEFINED, resolving_funcs);
+    if (JS_IsUndefined(ctor) || js_same_value(ctx, ctor, ctx->promise_ctor)) {
+        JSValue promise = js_promise_new(ctx, JS_UNDEFINED, resolving_funcs);
+        if (!JS_IsException(promise))
+            js_debit_fixed_work(ctx, JS_POLL_FUEL_PROMISE_CAP);
+        return promise;
+    }
     executor = js_promise_executor_new(ctx);
     if (JS_IsException(executor))
         return JS_EXCEPTION;
@@ -61820,6 +61865,7 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
             break;
         }
     }
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_DATE_STRING + (int64_t)((part & 1) + ((part >> 1) & 1)) * JS_POLL_FUEL_DATE_PART);
     if (!pos) {
         // XXX: should throw exception?
         return js_empty_string(ctx->rt);
@@ -61888,8 +61934,10 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
     }
 has_val:
     rv = js_create_from_ctor(ctx, new_target, JS_CLASS_DATE);
-    if (!JS_IsException(rv))
+    if (!JS_IsException(rv)) {
+        js_debit_fixed_work(ctx, JS_POLL_FUEL_DATE_NEW);
         JS_SetObjectData(ctx, rv, js_float64(val));
+    }
     if (!JS_IsException(rv) && JS_IsUndefined(new_target)) {
         /* invoked as a function, return (new Date()).toString(); */
         JSValue s;
@@ -62367,6 +62415,8 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
         buf[i] = c;
     }
     buf[i] = '\0';
+    if (i > 0)
+        js_debit_fixed_work(ctx, JS_POLL_FUEL_DATE_PARSE + (int64_t)i * JS_POLL_FUEL_DATE_PARSE_CHAR);
     if (js_date_parse_isostring(buf, fields, &is_local)
     ||  js_date_parse_otherstring(buf, fields, &is_local)) {
         static int const field_max[6] = { 0, 11, 31, 24, 59, 59 };
@@ -63330,6 +63380,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     abuf = js_malloc(ctx, sizeof(*abuf));
     if (!abuf)
         goto fail;
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_BUFFER_NEW);
     abuf->byte_length = len;
     abuf->max_byte_length = max_len ? *max_len : -1;
     if (alloc_flag) {
@@ -66335,6 +66386,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_TYPED_NEW);
     return obj;
 }
 
