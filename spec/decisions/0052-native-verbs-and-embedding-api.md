@@ -2,7 +2,7 @@
 status: accepted
 amends: [29, 147]
 summary: >-
-  A verb may be implemented by a trusted host-registered Rust function (a native verb) that participates in resolution, run-as-caller, quota, composition and dispatch like any verb, and that an uploaded verb at the same key shadows. restactd is also a library: HostBuilder registers native verbs, custom routes and the builtin site.
+  A verb may be implemented by a trusted host-registered Rust function (a native verb) that participates in resolution, run-as-caller, quota, composition and dispatch like any verb, and that an upload at a more specific route shadows only when the embedder opts that native in. restactd is also a library: HostBuilder registers native verbs, custom routes and the builtin site.
 ---
 # ADR-0052 — Native (host-implemented) verbs + the host embedding API (the extension SDK)
 
@@ -104,13 +104,62 @@ The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT
    ACL (it is trusted) — the **recommended pattern is to honor run-as-caller + ACLs** so user-facing
    native verbs (`feed:candidates`) stay per-user scoped by construction, exactly as the data plane
    does. That choice — and its consequences — is the platform's responsibility.
-2. **Native verbs are *defaults* that an uploaded verb shadows.** A native verb registers as a
-   lower-precedence default at its `(pattern, verb)` key; an uploaded verb deployed at the same key
-   **overrides** it (resolution tries the uploaded verb first, the native as fallback). This is the
-   crux of "users shape their experience": the platform ships a native `users/{id}/timeline:list`
-   default, and a user's uploaded `timeline:list` transparently replaces it for their own object —
-   while the platform's *protocol-compliance* surface (the actor doc/outbox other servers fetch)
-   stays native and is simply *not* exposed as an overridable accessor.
+2. **Native verbs are *defaults* that an upload may shadow only where the embedder allows it.** A native
+   verb registers as a lower-precedence default at its `(pattern, verb)` key; resolution tries an
+   uploaded verb at the same pattern first and the native as fallback. This is the crux of "users shape
+   their experience": the platform ships a native `users/{id}/timeline:list` default, and a user's
+   uploaded `timeline:list` at a more specific route replaces it for their own object — while the
+   platform's *protocol-compliance* surface (the actor doc/outbox other servers fetch) stays native and
+   is simply *not* exposed as an overridable accessor.
+
+   **Amended 2026-12-08 (Chris's ruling on #1972; parity with restact-js ADR 0040 sections 9 and 10).**
+   Shadowing is refused by default, in two forms, with a per-verb opt-in:
+   - *A write at the native's own key* (same pattern and name) is refused `403` `forbidden` with the
+     fixed detail "the verb at this route is provided by the server and cannot be written", whatever the
+     native's `write` policy or opt-in. It covers `POST /v1/modules`, `PUT :verb/code`,
+     `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` and `POST :verb/rollback`, and reads only
+     the route and the registry. This removes ADR-0060 D1's path where a replacement at a native key
+     passed the native's `write` policy. At its exact key the native is the definition (parity with
+     restact-js ADR 0040 section 3): a stored record there that predates the registration is dormant. It
+     is never resolved, listed in discovery or `/openapi.json`, or served (`:verb/history`, `code`,
+     `meta`, `policy` and `props` answer as the native), and no verb-management write reaches it, the
+     owner's `DELETE` included. Other paths do touch it, because they act on the stored record, not the
+     definition: an admin reown, the coupled `DELETE` cascade and `POST /admin/reset`, which wipes it
+     with the rest of the stored state. It becomes live again when the host stops registering the native.
+     It still counts toward `RESTACT_QUOTA_VERBS`, which counts stored records, and its property
+     declarations stay in property resolution (`resolve_property`, `effective_properties`,
+     `declarations_named_under`, `property_conflict`), so registering a native never loosens the ACL of
+     a property the record declared; the native still wins a same-name tie. This matches the multi-node
+     check over stored siblings.
+   - *A reset keeps the natives.* `POST /admin/reset` clears the uploaded entries of the registry and
+     leaves the natives, which are registrations of the host and not stored state, so a native's key and
+     its shadowing refusals hold after a reset.
+   - *A more specific definition* (same verb name, agreeing with the native segment by segment, each pair
+     equal or either `{id}`, and either deeper than the native or of the same depth with the literal
+     where the native has `{id}` at the first differing segment) is refused `403` `forbidden`, "a
+     server-provided verb covers this route", through `POST /v1/modules`, `PUT :verb/code`,
+     `POST :verb/rollback` and a `PUT :verb/policy` at a route with no definition of its own (it creates one,
+     ADR-0108 D11; a registry-only check, so a multi-node host whose registry lags a peer's upload refuses
+     it, failing closed), unless the
+     native was registered with `NativeVerbSpec::shadow(Shadow::Allow)`. `Shadow::Deny` is the default
+     and `Shadow` is exported from the crate root. With `Allow` the definition is admitted under every
+     other rule and wins where resolution says. A removal, or a policy or props write on a definition that
+     already exists, is never refused as a shadow. A stored definition at a more specific route that
+     already wins over a `Deny` native when the host starts keeps winning; its owner can remove it but
+     not replace it.
+   - *Order.* Both refusals follow the existing management order: the anonymous refusal (`401` on an
+     authenticated host), the route checks (spelling, length, and the root-scope gate for a root-scope code
+     write), then this refusal, before the media type, the body (so a malformed or duplicate-member body at
+     a native route is `403`), the quota and every store read. The verb-property refusals run in
+     `handle_v1` right after authentication, before the per-principal slot, the plan hop and the wasm
+     permit, so they spend no quota and read no store, and ahead of the multi-node refresh. A sub-token and a
+     read-only delegated token keep their own refusals, which are decided first. `POST /v1/modules` keeps
+     its unknown-parameter `400` ahead of the native `403`; only the `PUT :verb/code` path lost that
+     precedence.
+   - Neither detail names a native route. The demo's `ctr/{id}:bump` is registered with `Allow`, since
+     the demo relies on overriding it; every other native registered by the host itself keeps `Deny`.
+   - No discovery token is added: restact-js advertises none for this rule, and a host that registers no
+     native verb is unchanged.
 3. **Async + process isolation.** Native verbs may be `async` (host I/O — federation). They are
    awaited directly on the async request path, and driven via the **existing blocking-thread bridge**
    when composed from a *suspended* wasm frame (the `compose` import is already a manual host function
