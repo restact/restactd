@@ -19984,6 +19984,42 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+/* Folds the error a disposer threw into the suppressed-error chain and stores the result in *slot, which held error_state. A trip
+   raised while the SuppressedError is built is no suppressed error: it stays pending, both inputs are freed, and true makes the
+   caller unwind with it. Out of line so the interpreter loop carries only a call. */
+static no_inline bool js_merge_dispose_error(JSContext *ctx, JSValue *slot,
+                                             JSValue new_error, JSValue error_state)
+{
+    JSValue se = js_new_suppressed_error(ctx, new_error, error_state);
+    JS_FreeValue(ctx, new_error);
+    JS_FreeValue(ctx, error_state);
+    if (JS_IsException(se)) {
+        if (js_uncatchable_pending(ctx)) {
+            *slot = JS_UNDEFINED;
+            return true;
+        }
+        *slot = JS_GetException(ctx);
+    } else {
+        *slot = se;
+    }
+    return false;
+}
+
+/* A disposer threw: the error replaces *slot (which held error_state), or joins it as a suppressed error. An uncatchable error is no
+   suppressed error and is not kept as a value: it stays pending and true makes the caller unwind with it. */
+static no_inline bool js_dispose_call_failed(JSContext *ctx, JSValue *slot, JSValue error_state)
+{
+    JSValue new_error;
+    if (js_uncatchable_pending(ctx))
+        return true;
+    new_error = JS_GetException(ctx);
+    if (JS_IsUninitialized(error_state)) {
+        *slot = new_error;
+        return false;
+    }
+    return js_merge_dispose_error(ctx, slot, new_error, error_state);
+}
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -21346,30 +21382,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 sf->cur_pc = pc;
                 ret = JS_Call(ctx, method, val, 0, NULL);
                 if (JS_IsException(ret)) {
-                    JSValue new_error;
-                    /* an uncatchable error ends the frame; it is no suppressed error */
-                    if (js_uncatchable_pending(ctx))
+                    if (js_dispose_call_failed(ctx, &sp[-1], error_state))
                         goto exception;
-                    new_error = JS_GetException(ctx);
-                    if (!JS_IsUninitialized(error_state)) {
-                        JSValue se;
-                        se = js_new_suppressed_error(ctx, new_error,
-                                                     error_state);
-                        JS_FreeValue(ctx, new_error);
-                        JS_FreeValue(ctx, error_state);
-                        if (JS_IsException(se)) {
-                            /* a trip in the stack-trace hook is no suppressed error: both inputs are freed */
-                            if (js_uncatchable_pending(ctx)) {
-                                sp[-1] = JS_UNDEFINED;
-                                goto exception;
-                            }
-                            sp[-1] = JS_GetException(ctx);
-                        } else {
-                            sp[-1] = se;
-                        }
-                    } else {
-                        sp[-1] = new_error;
-                    }
                 } else {
                     JS_FreeValue(ctx, ret);
                 }
@@ -21408,19 +21422,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue error_state = sp[-2];
                 sp--;
                 if (!JS_IsUninitialized(error_state)) {
-                    JSValue se = js_new_suppressed_error(ctx, new_error,
-                                                         error_state);
-                    JS_FreeValue(ctx, new_error);
-                    JS_FreeValue(ctx, error_state);
-                    if (JS_IsException(se)) {
-                        if (js_uncatchable_pending(ctx)) {
-                            sp[-1] = JS_UNDEFINED;
-                            goto exception;
-                        }
-                        sp[-1] = JS_GetException(ctx);
-                    } else {
-                        sp[-1] = se;
-                    }
+                    if (js_merge_dispose_error(ctx, &sp[-1], new_error, error_state))
+                        goto exception;
                 } else {
                     sp[-1] = new_error;
                 }
