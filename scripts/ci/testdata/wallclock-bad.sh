@@ -15,3 +15,16 @@ end = time.time() + 30
 PY
 # wallclock-ok:
 x=$(date +%s)
+t0=$(date -u +%s)
+t0=$(date '+%s')
+t0=$(date +"%s")
+t0=$EPOCHREALTIME
+t0=$EPOCHSECONDS
+[ $((${SECONDS} - t0)) -lt 5 ] || exit 1
+t0 = time.time_ns()
+echo "#"; t0=$SECONDS
+echo ok  # wallclock-ok: this line is code, not a comment line
+t0=$SECONDS
+exp = time.time() + 30
+t0=$(date +%s)000
+t0=$SECONDS  # wallclock-okay

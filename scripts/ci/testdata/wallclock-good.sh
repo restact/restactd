@@ -15,3 +15,5 @@ PY
 now=$(date +%s)  # wallclock-ok: a signed request timestamp the host checks against its own clock
 # wallclock-ok: the volume EPOCH stamp is compared across runs
 echo "$(date +%s)" > "$VOL/EPOCH"
+h=$(printf '{"exp":%s}' "$(date -u +%s)")
+local exp=$(( $(date '+%s') + 5 ))

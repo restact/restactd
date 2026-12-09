@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fail when a black-box suite (or a python fixture it runs) bounds elapsed time with the wall clock
 # ($SECONDS, date +%s, time.time()); a clock step on a runner then fails a timing assertion (restact#2050).
-# Benchmarks (scripts/bench-*, scripts/perf) report durations and assert nothing, so they are not scanned.
+# Benchmarks (scripts/bench-*, scripts/lib/bench_*, scripts/perf) report durations and assert nothing, so they are not scanned.
 # A real wall-clock timestamp is marked `# wallclock-ok: <reason>` on its line or the line above.
 # The checker's own file is not scanned: its docstring and regexes name the forbidden sources.
 # Usage: scripts/ci/check-wallclock-elapsed.sh [FILE...]   (default: every suite script and fixture)
