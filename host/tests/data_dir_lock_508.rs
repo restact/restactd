@@ -9,12 +9,13 @@
 //! failure). Run: `cargo test -p restactd --test data_dir_lock_508`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -52,21 +53,6 @@ macro_rules! require_js_runner {
             }
         }
     };
-}
-
-fn reader(mut s: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
 }
 
 fn text(log: &Arc<Mutex<Vec<u8>>>) -> String {
@@ -233,8 +219,8 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(line) = text(&stdout)
@@ -256,7 +242,7 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
             });
         }
         if let Some(status) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100)); // let the reader drain
+            drained::finish(&mut stderr_reader, &stderr, "stderr");
             return Outcome::Exited {
                 status,
                 stderr: text(&stderr),
@@ -866,7 +852,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn restactd");
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stderr, _stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut base = String::new();
     let mut line = String::new();

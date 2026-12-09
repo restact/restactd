@@ -35,8 +35,8 @@ has_tool() { printf '%s' "$BODY" | jq -e --arg t "$1" '[.result.tools[].name] | 
 wait_until() {
   local secs="$1" deadline
   shift
-  deadline=$((SECONDS + secs))
-  while [ "$SECONDS" -lt "$deadline" ]; do
+  deadline=$(( $(mono_s) + secs ))
+  while [ "$(mono_s)" -lt "$deadline" ]; do
     "$@" && return 0
     sleep 0.5
   done

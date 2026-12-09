@@ -123,7 +123,7 @@ so the server always holds K.
 ## Consequences
 
 - An escaped worker holds no key that opens or seals the on-disk cache and cannot write the cache directory, in `required` and in
-  `best-effort` on a Landlock kernel. It can forge frames, which ends its own exchange, and ask the server to compile any blob it can
+  `best-effort` on a Landlock kernel. It can forge frames, which ends its own exchange (a forged `forfeit` only raises its own call's charge; see the 2026-12-08 amendment), and ask the server to compile any blob it can
   write into the store. That compile is correct for exactly those bytes, keyed by their digest, and charged to the request's
   principal, so it is a deploy of those bytes into the cache. The store rewrite ADR-0177 records as residual dominates it.
 - Every worker load copies an entry over a pipe, about 17 MB for a compiled runner. Without the memo that is two HMAC-SHA256 passes in
@@ -166,3 +166,9 @@ client, the `restact mcp` bridge, the SDK and the plugins see no change. The one
 ## Amendment 2026-11-24 (ADR-0185)
 
 [ADR-0185](0185-commit-grant-before-a-worker-batch.md) adds one worker-to-parent frame type, `commit` (byte 4, empty payload), sent by host code before an atomic batch write. The parent answers it with a one-byte `answer`. D4's "any other frame type exits the worker" and the forged-frame consequences above read with that type accepted; every other type still ends the worker, and a forged `commit` can move the kill deadline at most 10 s past the original.
+
+## Amendment 2026-12-08 (killed-worker charge)
+
+One more worker-to-parent frame type, `forfeit` (byte 5, a payload of exactly eight bytes: a big-endian `u64` of fuel). A worker sends one for each trapped frame with a non-zero forfeit in the request's own call tree, carrying the forfeit that frame was charged (ADR-0022 item 12); a lifecycle hook's tree is billed to its registrant and sends none. The parent tallies the figures as the frames-reader thread reads them, saturating, and answers nothing. A reply's own `consumed_fuel` already includes the forfeits, so the tally is read only when the parent kills the worker: the call is then charged the root verb's fuel limit plus the tally of the figures read before the kill, and the worker's figure can only raise the bill. A `forfeit` payload of any other length ends the exchange like any malformed frame, so D4's "any other frame type exits the worker" and the forged-frame consequences read with this type accepted too: a forged forfeit can raise its own call's charge, never another's.
+
+No count is kept, since a legal tree may trap many frames, and the sum saturates. What bounds a flood is time: the reader tallies while the exchange runs, which the deadline bounds, and keeps tallying for 250 ms after `serve_exchange` returns, while the kill lands. Nothing waits for it, so the charge holds the figures read before the kill. A 64 KiB pipe holds about 5,000 13-byte frames, which the reader clears in milliseconds, so 250 ms covers what a killed worker wrote last. Then the reader stops, even if a process that escaped the worker still holds the pipe, so a flood costs the parent parse time for the exchange plus that window and no core past it.
