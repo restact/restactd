@@ -13,6 +13,8 @@
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use serde_json::{json, Value};
 use std::io::Read;
@@ -98,10 +100,19 @@ impl Node {
         if let Some(d) = dirs {
             cmd.env("RESTACT_SEED_DIRS", d);
         }
+        // Only a cold cache holds the lock: then this node boots before the next spawns, since two nodes of
+        // one test cannot both wait on it. A warm cache leaves the spawns concurrent.
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+        let cold = warm.holds_lock();
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = reader(child.stdout.take().unwrap());
         let stderr = reader(child.stderr.take().unwrap());
-        Node { child, stdout, stderr, base: None }
+        let mut node = Node { child, stdout, stderr, base: None };
+        if cold {
+            node.wait_up();
+            warm.warmed(&text(&node.stdout));
+        }
+        node
     }
 
     /// Wait for the boot line; panics with the node's output if it exits first.
@@ -155,6 +166,7 @@ impl Drop for Node {
 }
 
 fn mint(sub: &str) -> String {
+    // no-first-compile-lock: an offline subcommand, which boots no runner.
     let o = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .args(["token", "mint", "--sub", sub, "--ttl", "10m"])
         .env("RESTACT_JWT_SECRET", SECRET)
@@ -186,6 +198,8 @@ fn two_nodes_booting_the_same_bundle_at_once_converge() {
     let (verb, obj) = (format!("sdpg{s}:go"), format!("sdpgo{s}/o"));
     let b = bundle(vec![json!({ "verb": verb, "module": "seed.js" }), json!({ "object": obj, "members": { "k": "v" } })]);
     let dirs = b.path().to_str().unwrap().to_string();
+    // Warm the runner cache first (a no-op spawn when it is warm), so the two seeded boots below start together.
+    drop(Node::spawn(&url, None));
     let (mut n1, mut n2) = (Node::spawn(&url, Some(&dirs)), Node::spawn(&url, Some(&dirs)));
     n1.wait_up();
     n2.wait_up();

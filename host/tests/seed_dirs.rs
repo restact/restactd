@@ -11,6 +11,8 @@
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use serde_json::{json, Value};
 use std::io::Read;
@@ -253,6 +255,8 @@ impl Drop for Host {
 }
 
 fn start(mut cmd: Command, wait: Duration) -> Boot {
+    // Held until the host is up, so hosts booted at once do not each compile the runner cold.
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let stdout = reader(child.stdout.take().unwrap());
     let stderr = reader(child.stderr.take().unwrap());
@@ -266,6 +270,7 @@ fn start(mut cmd: Command, wait: Duration) -> Boot {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             return Boot::Up(Host { child, base, stdout, stderr });
         }
         if let Some(st) = child.try_wait().unwrap() {
@@ -328,6 +333,7 @@ fn store_mentions(data: &Path, needle: &str) -> bool {
 }
 
 fn run_cli(args: &[&str], env: &[(&str, &str)], cwd: &Path) -> (i32, String, String) {
+    // no-first-compile-lock: an offline subcommand, which boots no runner.
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for k in SCRUBBED {
         cmd.env_remove(k);

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const LOCK: &str = "first-compile.lock";
+/// One marker per runner tier (`first-compile.warm.<tier>`), so a JS-only boot and a JS+Python boot never overwrite each other's.
 const MARKER: &str = "first-compile.warm";
 /// Longer than the suites' boot deadlines, so a holder that is merely slow is waited for and a wedged one is not.
 const LOCK_BOUND: Duration = Duration::from_secs(180);
@@ -36,8 +37,8 @@ pub fn resolve_dir(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     get("HOME").map(|h| Path::new(&h).join(".cache").join("restactd"))
 }
 
-/// Size and mtime of the files whose bytes decide a cache entry: the host binary and the runners the suite uses.
-fn stamp(runners: &[(&'static str, PathBuf)]) -> String {
+/// Size and mtime of the files whose bytes decide a cache entry: the host binary and one runner.
+fn stamp(tier: &str, runner: &Path) -> String {
     let one = |p: &Path| match std::fs::metadata(p) {
         Ok(m) => {
             let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
@@ -45,37 +46,65 @@ fn stamp(runners: &[(&'static str, PathBuf)]) -> String {
         }
         Err(_) => "none".to_string(),
     };
-    let mut parts = vec![one(Path::new(env!("CARGO_BIN_EXE_restactd")))];
-    parts.extend(runners.iter().map(|(tier, p)| format!("{tier}:{}", one(p))));
-    parts.join("_")
+    format!("{}_{tier}:{}", one(Path::new(env!("CARGO_BIN_EXE_restactd"))), one(runner))
+}
+
+/// One tier's warm marker: its file and the stamp it must hold for the current binaries.
+struct Mark {
+    tier: &'static str,
+    path: PathBuf,
+    stamp: String,
+}
+
+impl Mark {
+    fn is_warm(&self) -> bool {
+        std::fs::read_to_string(&self.path).is_ok_and(|s| s == self.stamp)
+    }
 }
 
 /// Held while the cache is not known warm for the current binaries; dropping it unlocks the next booter.
 pub struct FirstCompile {
     lock: Option<File>,
-    marker: PathBuf,
-    stamp: String,
-    tiers: Vec<&'static str>,
+    marks: Vec<Mark>,
+}
+
+/// The runner files the host will compile for this command, as boot-line label and path: the one each
+/// `RESTACT_*_RUNNER_WASM` names, else the checkout default under the command's working directory (`install_layout.rs`).
+/// It assumes the checkout layout, resolves a relative explicit path against the command's working directory
+/// (the host does, too, but only once `current_dir` is final), and cannot see an `env_clear()` on the command.
+pub fn env_runners(cmd: &Command) -> Vec<(&'static str, PathBuf)> {
+    let cwd = cmd.get_current_dir().map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+    [
+        ("javascript", "RESTACT_JS_RUNNER_WASM", "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
+        ("python", "RESTACT_PY_RUNNER_WASM", "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"),
+    ]
+    .into_iter()
+    .filter_map(|(tier, key, default)| match effective(cmd, key) {
+        Some(v) if v.to_string_lossy().trim().eq_ignore_ascii_case("off") => None,
+        Some(v) => Some((tier, PathBuf::from(v))),
+        None => cwd.as_ref().map(|c| (tier, c.join(default))),
+    })
+    .filter(|(_, p)| p.is_file())
+    .collect()
 }
 
 /// Wait for the cross-process lock unless a host already warmed the cache for these binaries. `runners` names each
-/// runner the suite boots as its boot-line label (`javascript`, `python`) and file. Take it after the command's
-/// environment is final and keep it until the host is healthy.
+/// runner the suite boots as its boot-line label (`javascript`, `python`) and file; none means nothing to compile, so
+/// no lock. Take it after the command's environment is final and keep it until the host is healthy.
 pub fn first_compile_lock(cmd: &Command, runners: &[(&'static str, PathBuf)]) -> FirstCompile {
-    first_compile_lock_in(resolve_dir(|k| effective(cmd, k)), runners, LOCK_BOUND)
+    let dir = if runners.is_empty() { None } else { resolve_dir(|k| effective(cmd, k)) };
+    first_compile_lock_in(dir, runners, LOCK_BOUND)
 }
 
 /// [`first_compile_lock`] with the cache dir and the wait bound given.
 pub fn first_compile_lock_in(dir: Option<PathBuf>, runners: &[(&'static str, PathBuf)], bound: Duration) -> FirstCompile {
-    let tiers = runners.iter().map(|(t, _)| *t).collect();
-    let mut fc = FirstCompile { lock: None, marker: PathBuf::new(), stamp: String::new(), tiers };
+    let mut fc = FirstCompile { lock: None, marks: Vec::new() };
     let Some(dir) = dir else { return fc };
     if let Err(e) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
         eprintln!("first-compile lock: no cache dir {} ({e}); booting unlocked", dir.display());
         return fc;
     }
-    fc.marker = dir.join(MARKER);
-    fc.stamp = stamp(runners);
+    fc.marks = runners.iter().map(|(tier, p)| Mark { tier, path: dir.join(format!("{MARKER}.{tier}")), stamp: stamp(tier, p) }).collect();
     if fc.is_warm() {
         return fc;
     }
@@ -117,9 +146,9 @@ fn registered_from_file(boot_stdout: &str, tier: &str) -> bool {
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl FirstCompile {
-    /// Whether the marker records a warm cache for these binaries.
+    /// Whether every tier's marker records a warm cache for these binaries.
     fn is_warm(&self) -> bool {
-        std::fs::read_to_string(&self.marker).is_ok_and(|s| s == self.stamp)
+        self.marks.iter().all(Mark::is_warm)
     }
 
     /// Whether this holder took the lock and so owes the next booter a marker.
@@ -127,19 +156,21 @@ impl FirstCompile {
         self.lock.is_some()
     }
 
-    /// The host is healthy. When every runner the stamp names registered from its file, the entries are on disk and
-    /// the marker records it; a host that left one tier off leaves the next booter to compile it under the lock.
+    /// The host is healthy. Each runner that registered from its file has its entries on disk, so its tier's marker
+    /// records it; a tier the host left off or failed is not marked, and the next booter compiles it under the lock.
     pub fn warmed(self, boot_stdout: &str) {
-        if self.lock.is_none() || !self.tiers.iter().all(|t| registered_from_file(boot_stdout, t)) {
+        if self.lock.is_none() {
             return;
         }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let tmp = self.marker.with_extension(format!("tmp.{}.{seq}.{nanos}", std::process::id()));
-        let published = std::fs::write(&tmp, &self.stamp).and_then(|()| std::fs::rename(&tmp, &self.marker));
-        if let Err(e) = published {
-            let _ = std::fs::remove_file(&tmp);
-            eprintln!("first-compile lock: cannot record the warm marker ({e}); the next booter compiles under the lock");
+        for m in self.marks.iter().filter(|m| registered_from_file(boot_stdout, m.tier)) {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let tmp = m.path.with_extension(format!("tmp.{}.{seq}.{nanos}", std::process::id()));
+            let published = std::fs::write(&tmp, &m.stamp).and_then(|()| std::fs::rename(&tmp, &m.path));
+            if let Err(e) = published {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("first-compile lock: cannot record the {} warm marker ({e}); the next booter compiles under the lock", m.tier);
+            }
         }
     }
 }

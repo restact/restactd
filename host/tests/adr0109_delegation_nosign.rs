@@ -33,6 +33,8 @@ use sha2::Sha256;
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -90,11 +92,13 @@ impl Host {
         if process {
             cmd.env("RESTACT_ISOLATION", "process");
         }
-        let mut child =
-            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+        let mut child = cmd.spawn().expect("spawn");
         let (out, t1) = drain(child.stdout.take().unwrap());
         let (err, t2) = drain(child.stderr.take().unwrap());
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
+        warm.warmed(&String::from_utf8_lossy(&out.lock().unwrap()));
         Host { child, port, threads: vec![t1, t2] }
     }
 

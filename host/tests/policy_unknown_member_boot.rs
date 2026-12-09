@@ -21,6 +21,8 @@ use std::time::Duration;
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -29,7 +31,7 @@ fn runner_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
-fn spawn(data: &std::path::Path, isolation: Option<&str>) -> Child {
+fn spawn(data: &std::path::Path, isolation: Option<&str>) -> (Child, shared_compile_cache::FirstCompile) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     if runner_path().exists() {
         c.env("RESTACT_JS_RUNNER_WASM", runner_path());
@@ -47,11 +49,9 @@ fn spawn(data: &std::path::Path, isolation: Option<&str>) -> Child {
     if let Some(i) = isolation {
         c.env("RESTACT_ISOLATION", i);
     }
-    c.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let warm = shared_compile_cache::first_compile_lock(&c, &shared_compile_cache::env_runners(&c));
+    (c.spawn().expect("spawn restactd"), warm)
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
@@ -105,10 +105,11 @@ impl Drop for Guard {
 /// Run `f` against a fresh host under `isolation`, then stop it.
 fn with_host(isolation: Option<&str>, f: impl FnOnce(u16)) {
     let data = private_tempdir::private_tempdir();
-    let mut child = spawn(data.path(), isolation);
+    let (mut child, warm) = spawn(data.path(), isolation);
     let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
     let port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));
+    warm.warmed(&String::from_utf8_lossy(&stdout.lock().expect("log")));
     let _guard = Guard(child, vec![r1, r2]);
     f(port);
 }
