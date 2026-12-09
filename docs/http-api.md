@@ -718,7 +718,7 @@ OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
 
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
-declared capabilities, and call graph (each edge with the kind recorded when the caller was written). A verb the server provides itself (a native verb) carries `maxDurationSeconds` but not `maxComputeUnits` or `maxMemoryBytes`, which it is exempt from; the same holds for its `…/meta` and `/openapi.json` descriptors. It lists only the verbs the caller may read, invoke or
+declared capabilities, and call graph (each edge with the kind recorded when the caller was written). A verb the server provides itself (a native verb) carries `maxDurationSeconds` but not `maxComputeUnits` or `maxMemoryBytes`, which it is exempt from; the same holds for its `:verb/meta` and `/openapi.json` descriptors. It lists only the verbs the caller may read, invoke or
 manage, so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and every response carries `Cache-Control: no-cache` (`private, no-cache` when computed for a signed-in caller).

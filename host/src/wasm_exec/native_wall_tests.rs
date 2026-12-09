@@ -63,7 +63,8 @@ fn handler() -> NativeHandler {
             }
         }
         if a["err"].as_bool() == Some(true) {
-            return Err(InvocationError { code: "invalid-input".to_string(), message: "late handler error".to_string() });
+            let code = a["code"].as_str().unwrap_or("invalid-input").to_string();
+            return Err(InvocationError { code, message: "late handler error".to_string() });
         }
         Ok(b"{}".to_vec())
     })
@@ -253,6 +254,29 @@ fn a_late_handler_error_is_a_timeout() {
         let l = run(atomic, input);
         assert!(timed_out(&l.result), "atomic={atomic}: a late error must be a timeout, got {:?}", l.result);
         assert_eq!(l.title.as_deref(), Some("old"), "atomic={atomic}: a late error committed its buffered write");
+    }
+}
+
+/// 8b: a code the host tracks (`quota`) that a handler returns past its wall is a timeout, not a quota refusal: the
+/// wall verdict runs before the attested-code gate. The same return in time shows the code the late cell must not keep.
+#[test]
+fn a_late_forged_quota_is_a_timeout() {
+    for atomic in LEVELS {
+        let mut ctl = in_time("set");
+        ctl["err"] = json!(true);
+        ctl["code"] = json!("quota");
+        let c = run(atomic, ctl);
+        assert!(
+            !timed_out(&c.result) && c.result.is_err(),
+            "control (atomic={atomic}): an in-time forged quota is not a timeout, got {:?}",
+            c.result
+        );
+        let mut input = late("set");
+        input["err"] = json!(true);
+        input["code"] = json!("quota");
+        let l = run(atomic, input);
+        assert!(timed_out(&l.result), "atomic={atomic}: a late forged quota must be a timeout, got {:?}", l.result);
+        assert_eq!(l.title.as_deref(), Some("old"), "atomic={atomic}: a late forged quota committed its buffered write");
     }
 }
 

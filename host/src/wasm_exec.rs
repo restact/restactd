@@ -6554,10 +6554,8 @@ fn invoke_native(
             store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
-        // Any return past the wall, or after a call was refused (for starting past the wall, or by a timed-out
-        // ancestor probe), is a timeout and commits nothing: a late result is discarded whatever it is. A guest
-        // frame's own error keeps its code (`settle_at_wall`). The answer goes out when the handler returns:
-        // native code cannot be stopped.
+        // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
+        // holds, and commits nothing (ADR-0052). A guest's error keeps its code (`settle_at_wall`).
         if nctx.wall().refused() || nctx.wall().expired() {
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
