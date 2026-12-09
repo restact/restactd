@@ -173,7 +173,7 @@
 //!
 //! Every test here that needs the JS runner SKIPs (and passes) when the
 //! artifact is absent and `RESTACT_REQUIRE_JS` is unset -- the state of
-//! a `cargo test` run before any runner build. CI's `suites` job runs
+//! a `cargo test` run before any runner build. CI's `suites-host` job runs
 //! `scripts/ci/host-tests.sh` (RESTACT_REQUIRE_JS=1, this binary pinned to
 //! `--test-threads=4`) after its required js-runner build, so the rule-8
 //! sentinel twins and the worker pin run for real in hosted CI.

@@ -287,7 +287,7 @@ bridge needs no edit.
 Chris Byrd decided Q1-Q6 on 2026-11-10 (Q4 after the others).
 
 - **Q1 (spec).** The Events draft says a topic's own `onDelete` on an exact-topic stream is decided on
-  pre-delete authorization like every other `onDelete` delivery. Decided: stackumi/restact#112 carries it.
+  pre-delete authorization like every other `onDelete` delivery. Decided: restact/restact#112 carries it.
 - **Q2.** Hash the atoms (alternative 8)? Decided: no.
 - **Q3.** Over the cap, withhold (D1) rather than refuse the delete (alternative 12)? Decided: withhold.
 - **Q4.** Move the hook gate to the carried set (D4, ADR-0120 D8's mechanism)? Decided: move it.
@@ -302,7 +302,7 @@ Chris Byrd decided Q1-Q6 on 2026-11-10 (Q4 after the others).
 - ADR-0050, ADR-0062, ADR-0083, ADR-0110 (residuals 1 and 3, alternative M), ADR-0120 D1 and D8,
   ADR-0143, ADR-0149 (`read_atoms`), [ADR-0158](0158-sse-replay-authorization-floor.md) D4 and D7.
 - Events draft, `onDelete` delivery and its authorization (`restact-specs/draft-byrd-restact-events-00.md`);
-  stackumi/restact#112.
+  restact/restact#112.
 - `host/src/wasm_exec/data.rs` (`object_delete_locked`, `EffectivePolicy`), `host/src/policy.rs`
   (`read_atoms`, `matches_ctx`), `host/src/events.rs`, `host/src/registrations.rs`
   (`event_read_gate`), `host/src/sse.rs` (`sse_subscribe`), `host/src/pg/events.rs`,

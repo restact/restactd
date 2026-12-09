@@ -32,7 +32,7 @@ restactd#252. **Feature token:** none (D8). **No
 - [ADR-0071](0071-verb-object-query.md) A4: the store's page-token key also seeds the object-tag
   key (D2).
 
-**Standard changes**, each needing a maintainer's approval on the stackumi/restact PR: the draft
+**Standard changes**, each needing a maintainer's approval on the restact/restact PR: the draft
 text under "Standard text". The ruling covers the direction; the wording, the non-disclosure MUST
 and the binary sentence are new.
 
@@ -161,7 +161,7 @@ there; the isolation worker already loads it. No invariant in `CLAUDE.md` is wea
 
 ## Standard text
 
-Against stackumi/restact `main` (f045aff).
+Against restact/restact `main` (f045aff).
 
 1. **`draft-byrd-restact-protocol-00.md` §Consistency, the `conditional` bullet.** Replace
 
@@ -370,7 +370,7 @@ check deletes what it creates):
 ## Implementation plan
 
 1. **Approval** (orchestrator): the maintainer accepts this ADR, including D2, D5 and D7, and the
-   Standard text for a stackumi/restact PR.
+   Standard text for a restact/restact PR.
 2. **Tests** (test-engineer): cells 1-14 and 21-24. Done when each fails for the stated reason.
 3. **Black-box tests** (test-engineer): cells 15-20.
 4. **Host** (host-engineer): `page_token.rs` (derive `k_tag` in `from_bytes`; a tag method);
@@ -386,7 +386,7 @@ check deletes what it creates):
    paragraph), `docs/building-applications.md`, the `restact-data-plane` skill's `SKILL.md` and
    `references/objects.md`, `cli/docs/mcp/README.md`; then `make plugins-sync`, the re-bless,
    `make plugins-check` and `make adr-check`.
-7. **Spec PR** (orchestrator): the Standard text on stackumi/restact.
+7. **Spec PR** (orchestrator): the Standard text on restact/restact.
 8. **Issues** (orchestrator): the recreate window (restactd) and the editor change (stackumi).
 
 ## References

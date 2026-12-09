@@ -793,7 +793,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   action and a follow-up ADR. Until then, use ADR-0062 anchors with `governed-creation`, ids that
   cannot be predicted, and container objects created before their children.
 
-  The parent-authority issue on stackumi/restactd is filed before this ADR is accepted (#389), with one type label, an `area:*` label and the Program field. It records
+  The parent-authority issue on restact/restactd is filed before this ADR is accepted (#389), with one type label, an `area:*` label and the Program field. It records
   the triggers (stackumi flows 1, 2 and 6; the first deployment that needs a non-owner to create
   beneath another principal's object without the operator; the first reported squat); the `create`
   policy action and its two consent sources, a `create` grant on the existing ancestor from its
