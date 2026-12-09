@@ -24,7 +24,7 @@ surface, conventions) and overrides anything here that disagrees.
 - **Every route or object path put in a URL goes through the one route builder** (`cli/src/mcp/route.rs`, over the shared `cli/src/route.rs`);
   a refused route is never encoded.
 - Gated tools are checked at call time as well as in `tools/list`; new gates default closed.
-- Not rustfmt-formatted (workspace rule) — never run `cargo fmt` (`rustfmt.toml` disables it).
+- Run `cargo fmt` before you commit; `make fmt-check` (a static gate) fails on unformatted code.
 - **Comments say why, briefly.** A comment states what the code can't show, in a line or two, and links the ADR
   when one holds the reasoning. No history ("previously", "before this change"), no stage, round or
   review-finding labels (`C.7a`, `fix round 1`, `SEC-H1`), and one line per dependency in a manifest. Keep the why of a

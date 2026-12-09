@@ -45,6 +45,7 @@
 //!
 //! Per-verb authority (grants, ACLs, call graph) is still enforced by the host
 //! exactly as for a hand-written wasm verb.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

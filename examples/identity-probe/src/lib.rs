@@ -13,6 +13,7 @@
 //! Targets the `plugin-identity` world: identity is the ONLY host capability it
 //! imports (no object data, no composition), proving a verb can read its caller
 //! without any grant — the capability is ambient, like `host.log`.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

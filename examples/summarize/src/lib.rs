@@ -4,6 +4,7 @@
 //! function via `compose.invoke` (so it targets `plugin-compose` and must
 //! declare `wordCount` in its call graph), then returns a short summary — the
 //! word count plus the first few words. Invoked with `POST /…:summarize`.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

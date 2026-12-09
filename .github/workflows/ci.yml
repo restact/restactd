@@ -71,10 +71,8 @@
 # a `timeout-minutes`, and every heavy job brackets itself with scripts/ci/cpu-probe.sh so the
 # cgroup CFS throttling counters show whether the 408 flakes (restact#342) are CPU-quota throttling.
 #
-# NOTE — no `cargo fmt --check`: this codebase is intentionally NOT rustfmt-
-# formatted (rustfmt.toml sets disable_all_formatting; default rustfmt would rewrite
-# ~every function in every file). clippy is the enforced style/lint gate. Reformatting
-# is a separate deliberate decision, not a CI gate.
+# Formatting: `make fmt-check` (the static job) fails any Rust source that `cargo fmt` would change;
+# rustfmt.toml holds the config.
 
 name: CI
 
@@ -354,6 +352,10 @@ jobs:
         run: make check-calibration-inputs
       - name: pair-inputs fingerprint self-test
         run: make check-calibration-inputs-selftest
+      - name: Rust sources are rustfmt-formatted
+        run: make fmt-check
+      - name: rustfmt leaves the wasm-runner pair's inputs alone (+ self-test)
+        run: make check-fmt-skips-pair check-fmt-skips-pair-selftest
       - name: image scripts contract static check
         run: make image-check-test
       # Node only, about a second: a host change that moves an arrow regenerates the DSL (`make c4-gen`) in the same PR.

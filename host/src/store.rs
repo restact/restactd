@@ -9715,9 +9715,7 @@ mod objcount_tests {
         sc::s3_cap(open, "oc3", index.as_deref())
     });
     on_both!(objcount_s4_batch_mem, objcount_s4_batch_fs, |open, _dir| sc::s4_batch(open, "oc4"));
-    on_both!(objcount_s5_owner_move_mem, objcount_s5_owner_move_fs, |open, _dir| {
-        sc::s5_owner_move(open, "oc5")
-    });
+    on_both!(objcount_s5_owner_move_mem, objcount_s5_owner_move_fs, |open, _dir| sc::s5_owner_move(open, "oc5"));
     on_both!(objcount_s8_wipe_mem, objcount_s8_wipe_fs, |open, _dir| sc::s8_wipe(open, "oc8"));
 
     #[test]

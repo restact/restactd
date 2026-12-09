@@ -8,6 +8,7 @@
 //! resolves to every child (`docs/architecture:renderHTML`, …) via the
 //! inheritance walk, so the host's own docs are rendered live by a sandboxed
 //! REST:ACT verb.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

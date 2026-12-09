@@ -4,6 +4,7 @@
 //! input payload and returns the count. No side effects, no composition — it
 //! targets the minimal `plugin` world, so its only host capability is logging.
 //! Invoked with `GET /…:wordCount`; the result is cacheable.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

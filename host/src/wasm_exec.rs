@@ -62,6 +62,8 @@ mod deploy;
 pub use deploy::{PreparedDeploy, PreparedReplace};
 pub(crate) use deploy::{begin_validation_ledger, effective_llm_grant, take_validation_spend};
 mod executor_impl;
+// A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
+#[rustfmt::skip]
 mod component_count;
 mod lifecycle;
 pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};

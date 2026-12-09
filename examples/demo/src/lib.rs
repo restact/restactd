@@ -18,6 +18,7 @@
 //! `call`-ing your own route exercises cycle detection; `call`-ing a partner
 //! route exercises depth / shared-budget propagation; `fanout` exceeds the
 //! per-invocation fan-out bound.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

@@ -1879,9 +1879,8 @@ fn fn_name_from_signature_recognizes_every_visibility_and_qualifier_shape() {
 }
 
 /// The structural pin's skip-detection above must reset `in_test_mod` on
-/// ANY column-0 line starting with `}` (`"} // mod …"` included, a common,
-/// unformatted shape; `.github/workflows/ci.yml:16` says this codebase is
-/// intentionally NOT rustfmt'd), not only a line EQUAL to `"}"` — resetting
+/// ANY column-0 line starting with `}` (`"} // mod …"` included, a shape
+/// rustfmt leaves alone), not only a line EQUAL to `"}"` — resetting
 /// on an exact match only would leave every line after such a commented
 /// close silently skipped through EOF, so a `"restact."` literal minted in
 /// PRODUCTION code right after one would go undetected. This drives the

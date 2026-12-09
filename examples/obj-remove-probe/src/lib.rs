@@ -17,6 +17,7 @@
 //!
 //! It is built from this repo's `wit/` with cargo-component (`scripts/build-examples.sh`),
 //! and does not build against a `wit/object.wit` that lacks `remove` and `remove-at`.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

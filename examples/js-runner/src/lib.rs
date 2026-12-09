@@ -39,6 +39,7 @@
 //! The one environment value the runner reads is `RESTACT_JS_MAX_TICKS`, set by an embedder with no
 //! wasm fuel to lower the interrupt-tick cap (it can never raise it; see `tick_cap`). restactd gives
 //! guests an empty environment, so the built-in cap always applies there.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 mod heap;
