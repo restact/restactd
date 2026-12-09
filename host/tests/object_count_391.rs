@@ -144,8 +144,11 @@ fn worker(cap: Option<&str>) -> std::process::Output {
         c.env("RESTACT_QUOTA_OBJECTS", v);
     }
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
-    // A worker that refuses to start may exit before this write, so a broken pipe is not a failure.
-    let _ = child.stdin.take().expect("stdin").write_all(b"not a request");
+    // A worker that refuses at start exits before it reads its request, so a broken pipe is not a failure; the
+    // exit status and stderr below decide the cell.
+    if let Err(e) = child.stdin.take().expect("stdin").write_all(b"not a request") {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write to the worker's stdin: {e}");
+    }
     let out = child.wait_with_output().expect("wait");
     let _ = std::fs::remove_dir_all(&dir);
     out

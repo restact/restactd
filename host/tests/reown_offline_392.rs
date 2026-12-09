@@ -709,7 +709,10 @@ fn d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened(
     let mut c = base_cmd(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"], Some(d.path()), &[]);
     c.stdin(Stdio::piped());
     let mut child = c.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    // reown never reads it, so it may exit before the write lands; a broken pipe is that, not a failure.
+    if let Err(e) = child.stdin.take().unwrap().write_all(b"y\n") {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write to reown's stdin: {e}");
+    }
     let piped = wait_out(child, 120);
     refused(&piped, 2, "--yes", d.path(), &before, "stdin piped");
     let yes = gogo(d.path(), "bob", "alice", "ws/acme", &[]);
