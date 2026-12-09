@@ -356,9 +356,17 @@ def mutations():
             st["run"] = re.sub(r"\scpu-probe-test(?![\w-])", "", str(st.get("run", "")))
     def m_net_retry_gone(w): (w.get("env") or {}).pop("CARGO_NET_RETRY", None)
     def m_net_retry_value(w): w.setdefault("env", {})["CARGO_NET_RETRY"] = 3
+    def m_net_retry_job(w): w["jobs"]["static"].setdefault("env", {})["CARGO_NET_RETRY"] = 0
+    def m_net_retry_step(w): w["jobs"]["static"]["steps"][0].setdefault("env", {})["CARGO_NET_RETRY"] = "1"
+    def m_net_retry_export(w): w["jobs"]["static"]["steps"].append({"run": "export CARGO_NET_RETRY=0"})
     def m_curl_bare(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL -o x https://example.invalid/x"})
     def m_curl_no_delay(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL --retry 5 --retry-all-errors -o x \\\n  https://example.invalid/x"})
     def m_curl_no_all(w): w["jobs"]["static"]["steps"].append({"run": "curl --retry 5 --retry-delay 2 https://example.invalid/x"})
+    def m_curl_retry_zero(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL --retry 0 --retry-all-errors --retry-delay 2 -o x https://example.invalid/x"})
+    def m_curl_backtick(w): w["jobs"]["static"]["steps"].append({"run": "v=`curl -fsSL -o x https://example.invalid/x`"})
+    def m_curl_after_hash_brace(w): w["jobs"]["static"]["steps"].append({"run": 'echo "${#x}"; curl -fsSL -o x https://example.invalid/x'})
+    def m_curl_piped(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://example.invalid/x | sh"})
+    def m_apt_lowercase(w): w["jobs"]["static"]["steps"].append({"run": "sudo apt-get -o acquire::retries=3 update"})
     def m_apt_override(w): w["jobs"]["static"]["steps"].append({"run": "sudo apt-get -o Acquire::Retries=3 update"})
     def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
     return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
@@ -401,9 +409,47 @@ def selftest():
     report("Makefile rule accepts the full list", not makefile_rules(f"STATIC_GATES := a b\nSTATIC_GATES += {gates}\n"))
     report("Makefile rule refuses a missing gate", bool(makefile_rules("STATIC_GATES := a cpu-probe-test\n")))
     report("Makefile rule is not satisfied by a longer name", bool(makefile_rules(f"STATIC_GATES := {gates.replace('cpu-probe-test', 'cpu-probe-test-x')}\n")))
+    return fail | tree_selftest()
+
+
+def scan_tree(root):
+    """Everything outside ci.yml's own graph: the retry rules over the other workflows, and the Makefile."""
+    errs = []
+    for sib in sorted((root / ".github/workflows").glob("*.yml")):
+        if sib.name != "ci.yml":
+            errs += [f"{sib.name}: {e}" for e in retry_rules(load(sib))]
+    return errs + makefile_rules((root / "Makefile").read_text())
+
+
+def tree_selftest():
+    import tempfile
+    fail = 0
+    gates = "STATIC_GATES := " + " ".join(RETRY_GATES) + "\n"
+    bare = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl -fsSL -o x https://example.invalid/x\n"
+    cargo = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo build\n"
+    action = "name: a\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: curl -fsSL -o x https://example.invalid/x\n"
+    cells = (
+        ("a clean tree passes", {}, True),
+        ("a workflow with a bare curl is refused", {".github/workflows/w.yml": bare}, False),
+        ("a .yaml workflow with a bare curl is refused", {".github/workflows/w.yaml": bare}, False),
+        ("a composite action with a bare curl is refused", {".github/actions/a/action.yml": action}, False),
+        ("a workflow that runs cargo without CARGO_NET_RETRY is refused", {".github/workflows/w.yml": cargo}, False),
+        ("a workflow that runs cargo with CARGO_NET_RETRY passes", {".github/workflows/w.yml": cargo.replace("jobs:", "env:\n  CARGO_NET_RETRY: 10\njobs:")}, True),
+    )
+    for label, files, want in cells:
+        with tempfile.TemporaryDirectory(prefix="ci-jobs.", dir=None) as d:
+            root = pathlib.Path(d)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "Makefile").write_text(gates)
+            for rel, text in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text)
+            got = not scan_tree(root)
+        print(("ok   " if got == want else "FAIL ") + label)
+        fail |= got != want
     mk = (pathlib.Path(__file__).resolve().parents[2] / "Makefile").read_text()
-    report("Makefile lists the gates", not makefile_rules(mk), "; ".join(makefile_rules(mk)))
-    return fail
+    print("ok   Makefile lists the gates" if not makefile_rules(mk) else "FAIL Makefile lists the gates: " + "; ".join(makefile_rules(mk)))
+    return fail | bool(makefile_rules(mk))
 
 
 def main(argv):
@@ -411,12 +457,8 @@ def main(argv):
         return selftest()
     p = argv[1] if len(argv) > 1 else str(pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml")
     errs = check(load(p))
-    root = pathlib.Path(p).resolve().parents[2]
-    for sib in sorted((root / ".github/workflows").glob("*.yml")) if len(argv) <= 1 else []:
-        if sib.name != "ci.yml":
-            errs += [f"{sib.name}: {e}" for e in retry_rules(load(sib))]
     if len(argv) <= 1:
-        errs += makefile_rules((root / "Makefile").read_text())
+        errs += scan_tree(pathlib.Path(__file__).resolve().parents[2])
     for e in errs:
         print("check-ci-jobs: " + e, file=sys.stderr)
     if not errs:
