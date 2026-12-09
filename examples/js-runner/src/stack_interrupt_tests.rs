@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Room for the fork's 100000..300000-link chains: the cells test the stack, not the heap cap.
-const BIG_HEAP: usize = 1 << 30;
+pub(crate) const BIG_HEAP: usize = 1 << 30;
 /// A child that has not answered by now never polled the interrupt handler.
 const HANG_AFTER: Duration = Duration::from_secs(8);
 /// The runner's own backstop exit code (`BACKSTOP_EXIT`): a script that swallows the tick cap's trip ends this way.
@@ -75,7 +75,7 @@ fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
 
 /// One call in a child process. `ok:<text>`, `error:<code>:<message>`, `crash:<status>` for a fault,
 /// `exit:<code>` for a clean exit with no answer (the runner's backstop), or `hung`.
-fn answer(script: &str, heap: usize, ticks: Option<u32>) -> String {
+pub(crate) fn answer(script: &str, heap: usize, ticks: Option<u32>) -> String {
     answer_in(script, heap, ticks, false)
 }
 
@@ -118,13 +118,13 @@ fn answer_in(script: &str, heap: usize, ticks: Option<u32>, jobs: bool) -> Strin
     }
 }
 
-fn stack_limit_answer() -> String {
+pub(crate) fn stack_limit_answer() -> String {
     format!("error:memory-limit:{STACK_LIMIT_DETAIL}")
 }
 
 /// Runs every `(name, script)` and panics with all the answers that differ from `want`, so one red run names each
 /// variant that is still unguarded.
-fn all_answer(cells: &[(&str, String)], heap: usize, ticks: Option<u32>, want: &dyn Fn(&str) -> bool, expected: &str) {
+pub(crate) fn all_answer(cells: &[(&str, String)], heap: usize, ticks: Option<u32>, want: &dyn Fn(&str) -> bool, expected: &str) {
     let bad: Vec<String> = cells
         .iter()
         .filter_map(|(name, script)| {

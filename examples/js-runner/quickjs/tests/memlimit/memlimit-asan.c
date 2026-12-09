@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include "quickjs.h"
 #include "cutils.h"
 
@@ -1225,6 +1226,250 @@ static void cng1844_weak_map_symbol_values_finalizer(void)
     }
 }
 
+/* The b1_ cells check the parts of the memory-limit and parser patches that a pristine engine does not carry (or only
+ * partly carries), so a re-vendor that drops one as "upstream" is caught by a run and not by a reading. A cell that is red
+ * on a pristine engine (QJS_SRC pointing at one) and green on the patched one proves its patch; a cell that is green on both
+ * says so in its own comment and only guards against a regression. */
+
+typedef struct { char *buf; size_t len, cap; } Src;
+
+static void src_add(Src *s, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    assert(n >= 0);
+    if (s->len + (size_t)n + 1 > s->cap) {
+        s->cap = (s->len + (size_t)n + 1) * 2;
+        s->buf = realloc(s->buf, s->cap);
+        assert(s->buf);
+    }
+    va_start(ap, fmt);
+    vsnprintf(s->buf + s->len, s->cap - s->len, fmt, ap);
+    va_end(ap);
+    s->len += (size_t)n;
+}
+
+/* names: prefix0..prefix(n-1), comma separated */
+static void src_names(Src *s, const char *prefix, int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        src_add(s, i ? ",%s%d" : "%s%d", prefix, i);
+}
+
+/* the source must be refused at compile time, with an exception and no memory fault */
+static void compile_is_refused(const char *what, const char *src, int eval_type)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = JS_Eval(ctx, src, strlen(src), "<b1>", eval_type | JS_EVAL_FLAG_COMPILE_ONLY);
+
+    if (!JS_IsException(ret)) {
+        fprintf(stderr, "%s: the source was accepted\n", what);
+        exit(1);
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* the source is run and must end in an exception, with no memory fault */
+static void run_is_refused(const char *what, const char *src)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = eval(ctx, src);
+
+    if (!JS_IsException(ret)) {
+        fprintf(stderr, "%s: the source ran to the end\n", what);
+        exit(1);
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* 0046: a function inside direct-eval code assigns the enclosing functions' variables, which the eval function holds in
+ * its own closure table, and its own closure table (16-bit, 65535) runs out part-way. The lookup for the variable that
+ * did not fit gets a refusal (-1) from the table and must fail the compile; reading the table at that index is a read
+ * before the start of an array. The first 30000 names are the eval code's own locals, the next 60000 are taken from the
+ * closure of the eval function, so the refusal comes on one of those. A guard: the pristine engine refuses this one too. */
+static void b1_0046_closure_variable_limit_in_a_function_inside_eval(void)
+{
+    enum { OUTER = 30000, INNER = 30000 };
+    Src eval_src = {0}, s = {0};
+    int i;
+
+    src_add(&eval_src, "'use strict'; var ");
+    src_names(&eval_src, "e", INNER);
+    src_add(&eval_src, "; function inner(){ ");
+    for (i = 0; i < INNER; i++)
+        src_add(&eval_src, "e%d=1;", i);
+    for (i = 0; i < OUTER; i++)
+        src_add(&eval_src, "a%d=1;", i);
+    for (i = 0; i < OUTER; i++)
+        src_add(&eval_src, "b%d=1;", i);
+    src_add(&eval_src, " } inner;");
+
+    src_add(&s, "function A(){ var ");
+    src_names(&s, "a", OUTER);
+    src_add(&s, ";\n function B(){ var ");
+    src_names(&s, "b", OUTER);
+    src_add(&s, ";\n return eval('%s'); } return B; }\nA()();\n", eval_src.buf);
+    run_is_refused("function inside eval", s.buf);
+    free(eval_src.buf);
+    free(s.buf);
+}
+
+/* 0046: the same lookups with the closure table failing to grow instead of reaching its limit, at every allocation of the
+ * run in turn. A refused growth must fail the compile, not leave the lookup indexing the table with the refusal. */
+static void b1_0046_closure_table_growth_refused_in_a_function_inside_eval(void)
+{
+    Src s = {0};
+    long n, requests;
+    int i;
+
+    src_add(&s, "var r = 'none'; try { (function A(){ var ");
+    src_names(&s, "a", 24);
+    src_add(&s, "; return function B(){ var ");
+    src_names(&s, "b", 24);
+    src_add(&s, "; return eval('\"use strict\"; function inner(){ ");
+    for (i = 0; i < 24; i++)
+        src_add(&s, "a%d=1;b%d=1;", i, i);
+    src_add(&s, " } inner;'); }; })()(); } catch (e) {}\nr;\n");
+    requests = eval_with_alloc_failure(s.buf, 0);
+    assert(requests > 0);
+    for (n = 1; n <= requests; n++)
+        eval_with_alloc_failure(s.buf, n);
+    free(s.buf);
+}
+
+/* 0047: a variable table that fails to grow while a function keeps declaring. The sweep fails each allocation of the
+ * compile in turn, so one of them is the growth of the hash table of a function that has many variables; the later
+ * declarations of that function (more vars, and the on-demand arguments, this, new.target and function name) must find
+ * the table and the count agree. */
+static void b1_0047_variable_table_growth_refused_then_more_declarations(void)
+{
+    Src s = {0};
+    int i;
+
+    src_add(&s, "(function g(a, b) { var ");
+    src_names(&s, "v", 90);
+    src_add(&s, ";\n");
+    for (i = 0; i < 40; i++)
+        src_add(&s, "let l%d = %d; { let m%d = l%d; }\n", i, i, i, i);
+    src_add(&s, "return [g, arguments, this, new.target, a, b]; })");
+    sweep_compile(s.buf, JS_EVAL_TYPE_GLOBAL);
+    free(s.buf);
+}
+
+/* 0047: a function that already has 65535 parameters gets a destructuring parameter, which needs one more slot. The
+ * parser must fail there and return no function. A guard: the pristine engine refuses this one too. */
+static void b1_0047_destructured_parameter_without_a_slot(void)
+{
+    Src s = {0};
+
+    src_add(&s, "function f(");
+    src_names(&s, "p", 65535);
+    src_add(&s, ", {q}) { return q; }");
+    compile_is_refused("65536th parameter", s.buf, JS_EVAL_TYPE_GLOBAL);
+    free(s.buf);
+}
+
+/* 0045: an await using declaration where the function cannot await. Whatever bytecode a parser slip lets through, a
+ * suspending opcode in a normal function must end in an error and never in the generator exit, which skips
+ * close_var_refs() and leaves closures pointing into a frame that returned. The loop head is the path upstream closed;
+ * the statement forms are the ones that would reach the same opcode, so each source either fails to compile or runs
+ * to a plain error. The cell passes when none of them faults and none of them leaks. A guard: no source here reaches the opcode
+ * on the pristine engine either, because its parser refuses each one; the runtime check is defence in depth that no script
+ * can reach today, so a re-vendor that keeps it keeps it on the strength of this reading, and one that drops it is not caught. */
+static void b1_0045_suspending_opcode_in_a_normal_function(void)
+{
+    static const char *sources[] = {
+        "class C { static { for (await using x of [{ [Symbol.asyncDispose]() {} }]) { (() => x)(); } } }",
+        "class C { static { for (await using x in { a: 1 }) { (() => x)(); } } }",
+        "class C { static { await using x = { [Symbol.asyncDispose]() {} }; (() => x)(); } }",
+        "class C { static { { await using x = { [Symbol.asyncDispose]() {} }; (() => x)(); } } }",
+        "class C { static { for (await using x = null; ; ) { (() => x)(); break; } } }",
+        "class C { static { switch (1) { case 1: await using x = null; (() => x)(); } } }",
+    };
+    size_t i;
+
+    for (i = 0; i < countof(sources); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSContext *pctx;
+        JSValue ret = eval(ctx, sources[i]);
+
+        if (JS_IsException(ret))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, ret);
+        while (JS_ExecutePendingJob(rt, &pctx) > 0)
+            ;
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
+/* 0042: an async generator's return() on a finished generator awaits the returned value, and the closure that resumes it
+ * must act only in the state that registered it. The sweep fails each allocation of the run in turn, so the registration
+ * of the awaited value fails at every point of it, with requests queued behind it in each state. The cell passes when
+ * nothing faults, nothing leaks and no assertion of the engine fires. A guard: the pristine engine passes it as well; the
+ * resume closure is hidden from script, so the sweep is the only way to put the generator in a state it did not expect. */
+static long async_generator_run(const char *script, long fail_at)
+{
+    JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSContext *pctx;
+    JSValue ret;
+    long requests;
+    int guard = 0;
+
+    /* the script is compiled before the allocator is armed: this cell is about the generator, not the parser */
+    ret = JS_Eval(ctx, script, strlen(script), "<generator>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(ret));
+    alloc_failure.requests = 0;
+    alloc_failure.fail_at = fail_at;
+    alloc_failure.armed = true;
+    ret = JS_EvalFunction(ctx, ret);
+    if (JS_IsException(ret))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, ret);
+    while (JS_ExecutePendingJob(rt, &pctx) != 0 && ++guard < 100000) {
+        if (JS_HasException(ctx))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    alloc_failure.armed = false;
+    requests = alloc_failure.requests;
+    assert(guard < 100000);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return requests;
+}
+
+static void b1_0042_async_generator_return_state(void)
+{
+    /* the five requests of one generator, in the states of the specification: suspended at a yield, then completed,
+     * with a thenable, a resolved promise and a rejected promise awaited by return() */
+    static const char *queue =
+        "async function* g() { try { yield 1; yield 2; } finally { } }\n"
+        "var it = g();\n"
+        "it.next();\n"
+        "it.return({ then: undefined }).then(v => { }, e => { });\n"
+        "it.next();\n"
+        "it.return(Promise.resolve(9)).then(v => { }, e => { });\n"
+        "it.return(Promise.reject(new Error('x'))).then(v => { }, e => { });\n";
+    long n, requests = async_generator_run(queue, 0);
+
+    assert(requests > 0);
+    for (n = 1; n <= requests; n++)
+        async_generator_run(queue, n);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1255,6 +1500,12 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c397b59c_promise_combinator_out_of_memory),
     CELL(c397dc5f_set_property_lazy_prototype_out_of_memory),
     CELL(cng1844_weak_map_symbol_values_finalizer),
+    CELL(b1_0046_closure_variable_limit_in_a_function_inside_eval),
+    CELL(b1_0046_closure_table_growth_refused_in_a_function_inside_eval),
+    CELL(b1_0047_variable_table_growth_refused_then_more_declarations),
+    CELL(b1_0047_destructured_parameter_without_a_slot),
+    CELL(b1_0045_suspending_opcode_in_a_normal_function),
+    CELL(b1_0042_async_generator_return_state),
 };
 
 int main(int argc, char **argv)
