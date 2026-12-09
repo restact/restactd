@@ -289,12 +289,17 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 | `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
-suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
-lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408 or 504
+suite's log is replayed in a collapsible group, cut to its first 200 and last 2,000 lines with a marker naming the
+elided count (the whole log stays in the lane directory and the `suite-lanes` artifact), a failure adds an error
+annotation with its last `FAIL` lines, the step summary lists wall time and CPU-throttling per suite (steal time
+from `/proc/stat` where there is no cgroup quota, as on a hosted VM), and a `FAIL` line mentioning 408 or 504
 adds a warning (a likely sign that the host was starved of CPU). A failed or timed-out suite's line also carries
 the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
 the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and
-end CPU probes print the same counters. The lane logs (`*.log`, `*.rc`, `*.secs`, `*.mem`, and the logs in a
+end CPU probes (`scripts/ci/cpu-probe.sh`) print the same counters, and on a VM also the CPU model, `nproc`, load,
+steal and iowait since boot and over the bracket, `free -m`, `df -h`, the runner image and the shell and
+coreutils versions. `make check-bare-wait` refuses a `wait` with no pid and a background job in `$(...)` that
+nothing waits on, in the tracked shell scripts: a bare `wait` joins a leaked job too. The lane logs (`*.log`, `*.rc`, `*.secs`, `*.mem`, and the logs in a
 failed suite's kept run directory; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile. `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
 

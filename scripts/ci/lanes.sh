@@ -80,12 +80,26 @@ if [ -n "$BASE" ]; then rm -rf "$BASE"; mkdir -p "$BASE"; else BASE="$(mktemp -d
 echo "lanes: logs under $BASE"
 STREAM=0; [ "$NLANES" = 1 ] && STREAM=1
 mins() { echo "$(($1 / 60)).$((($1 % 60) * 10 / 60))m"; }
+CG="${CPU_PROBE_CGROUP:-/sys/fs/cgroup}"
 throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
-  if [ -r /sys/fs/cgroup/cpu.stat ]; then awk '/^nr_throttled/{a=$2} /^throttled_usec/{b=$2} END{print a+0, b+0}' /sys/fs/cgroup/cpu.stat; else echo "0 0"; fi
+  if [ -r "$CG/cpu.stat" ]; then awk '/^nr_throttled/{a=$2} /^throttled_usec/{b=$2} END{print a+0, b+0}' "$CG/cpu.stat"; else echo "0 0"; fi
 }
-HAVE_CG=0; [ -r /sys/fs/cgroup/cpu.stat ] && HAVE_CG=1
+# With no cgroup quota (a hosted VM) the per-suite CPU figure is steal time from /proc/stat instead.
+HAVE_CG=0; [ -r "$CG/cpu.stat" ] && HAVE_CG=1
 # shellcheck source=scripts/ci/memory-counters.sh
 . ./scripts/ci/memory-counters.sh
+# shellcheck source=scripts/ci/cpu-counters.sh
+. ./scripts/ci/cpu-counters.sh
+# The replay of one suite's log is cut to its first REPLAY_HEAD and last REPLAY_TAIL lines: a 164 MB log held a
+# runner for two hours after the suite had finished. The log file itself stays whole, and so does the artifact.
+REPLAY_HEAD=200; REPLAY_TAIL=2000
+replay_log() { # label file
+  local n; n="$(awk 'END { print NR }' "$2" 2>/dev/null)"; n="${n:-0}"
+  if [ "$n" -le $((REPLAY_HEAD + REPLAY_TAIL)) ]; then cat "$2" 2>/dev/null; return 0; fi
+  head -n "$REPLAY_HEAD" "$2"
+  echo "lanes.sh: $((n - REPLAY_HEAD - REPLAY_TAIL)) lines elided from the replay of $1; the full log is in the suite-lanes artifact"
+  tail -n "$REPLAY_TAIL" "$2"
+}
 
 # --wait is util-linux's; a setsid without it (or none) leaves the entry in the runner's group and only the port is reaped.
 SETSID=""; if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then SETSID="setsid --wait"; fi
@@ -114,9 +128,9 @@ reap_entry_group() {
 }
 
 run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}, and .mem when it failed
-  local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q tp mem=""
+  local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 j0 j1 q tp mem=""
   p="$(eff_port "$lane")"; mkdir -p "$d/tmp"
-  read -r a0 b0 <<<"$(throttle)"; t0=$SECONDS
+  read -r a0 b0 <<<"$(throttle)"; j0="$(cpu_jiffies)"; t0=$SECONDS
   if [ "$STREAM" = 1 ]; then
     if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::group::[$lane] $lab"; else echo "=== [$lane] $lab"; fi
     # The entry writes the log file; a background tail follows it to the console. Not a pipe to tee: the shell
@@ -135,13 +149,13 @@ run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}, and .mem w
     if [ "$t1" -ge "$TMO" ]; then echo "FAIL lanes.sh: $lab timed out after ${TMO}s (rc=$rc)" | tee -a "$d/$lab.log"
     else echo "FAIL lanes.sh: $lab was killed after ${t1}s (rc=$rc; OOM or an outside signal, not the ${TMO}s timeout)" | tee -a "$d/$lab.log"; fi
   fi
-  read -r a b <<<"$(throttle)"
+  read -r a b <<<"$(throttle)"; j1="$(cpu_jiffies)"
   # Taken as the entry ends, before its ports are cleaned: a host the kernel killed shows here as oom_kill.
   if [ "$rc" != 0 ]; then
     mem="(memory: $(memory_counters))"; echo "$mem" >"$d/$lab.mem"; echo "lanes.sh: $lab failed $mem" >>"$d/$lab.log"
     mem=" $mem"
   fi
-  echo "$rc" >"$d/$lab.rc"; echo "$t1" >"$d/$lab.secs"; echo "$((a - a0)) $(((b - b0) / 1000))" >"$d/$lab.thr"
+  echo "$rc" >"$d/$lab.rc"; echo "$t1" >"$d/$lab.secs"; echo "$((a - a0)) $(((b - b0) / 1000))" >"$d/$lab.thr"; cpu_delta_pct steal "$j0" "$j1" >"$d/$lab.steal"
   for q in "$p" $((p+1)) $((p+2)) $((p+3)); do
     ( RESTACT_TEST_PORT="$q"; . ./scripts/lib/test-host.sh; test_host_kill_port "$q" ) >>"$d/$lab.log" 2>&1 || true
   done
@@ -169,7 +183,7 @@ fi
 
 # ---- report: replay logs in manifest order, errors, summary ----
 GH=0; [ "${GITHUB_ACTIONS:-}" = true ] && GH=1
-nfail=0; sumrows=""
+nfail=0; sumrows=""; st=""
 for ((i=0; i<N; i++)); do
   lane="${LANE[$i]}"; lab="${LABEL[$i]}"; d="$BASE/$lane"; r="$(rc_of "$i")"; s="$(cat "$d/$lab.secs" 2>/dev/null || echo 0)"
   read -r nt tu <<<"$(cat "$d/$lab.thr" 2>/dev/null || echo "0 0")"
@@ -178,13 +192,18 @@ for ((i=0; i<N; i++)); do
   elif [ "$r" = 0 ]; then res=PASS
   else res="FAIL(rc=$r)"; nfail=$((nfail+1)); fi
   hdr="[$lane] $lab $res $(mins "$s")"
-  thr="n/a"; if [ "$HAVE_CG" = 1 ]; then thr="$nt periods / ${tu} ms"; hdr="$hdr (cpu throttled: $thr)"; fi
+  thr="n/a"
+  if [ "$HAVE_CG" = 1 ]; then thr="$nt periods / ${tu} ms"; hdr="$hdr (cpu throttled: $thr)"
+  else
+    st="$(cat "$d/$lab.steal" 2>/dev/null || echo n/a)"
+    if [ "$st" != "n/a" ]; then thr="steal $st%"; hdr="$hdr (cpu $thr)"; fi
+  fi
   [ -s "$d/$lab.mem" ] && hdr="$hdr $(cat "$d/$lab.mem")"
   sumrows="$sumrows| $lane | $lab | $res | $(mins "$s") | $thr |"$'\n'
   if [ "$res" = SKIP ]; then echo "$hdr (gated off)"; continue; fi
   if [ "$STREAM" = 0 ]; then
     if [ "$GH" = 1 ]; then echo "::group::$hdr"; else echo "=== $hdr"; fi
-    cat "$d/$lab.log" 2>/dev/null
+    replay_log "$lab" "$d/$lab.log"
     [ "$GH" = 1 ] && echo "::endgroup::"
   fi
   if [ "$res" != PASS ]; then
@@ -200,7 +219,8 @@ done
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### Suite lanes (RESTACT_LANES=$NLANES)"; echo
-    echo "| lane | suite | result | wall | cgroup throttling (pod-wide) |"; echo "|---|---|---|---|---|"; printf '%s' "$sumrows"
+    if [ "$HAVE_CG" = 1 ]; then col="cgroup throttling (pod-wide)"; else col="steal time (no cgroup quota)"; fi
+    echo "| lane | suite | result | wall | $col |"; echo "|---|---|---|---|---|"; printf '%s' "$sumrows"
   } >>"$GITHUB_STEP_SUMMARY" 2>/dev/null || true
 fi
 echo "lanes: $nfail of $N entries failed or did not run"
