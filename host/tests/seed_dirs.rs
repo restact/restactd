@@ -1059,8 +1059,8 @@ fn audit_counts_seeds_as_host_bootstrap_only_with_the_same_seed_dirs() {
         let (c, out, err) = run_cli(&["audit", "ancestry"], &with_dirs, cwd.path());
         assert_eq!(c, 0, "[{name}] the seeded state audits clean with the same RESTACT_SEED_DIRS:\n{out}\n{err}");
         assert_eq!(out.lines().last().unwrap_or(""), DONE_CLEAN, "[{name}]\n{out}");
-        assert!(out.lines().any(|l| l.contains("host-bootstrap") && l.contains("sdaud")), "[{name}] the seeds are listed as host-bootstrap:\n{out}");
-        assert!(out.lines().any(|l| l.contains("host-bootstrap") && l.contains("sdaudp")), "[{name}] the seed with a $policy is host-bootstrap:\n{out}");
+        assert!(out.lines().any(|l| l.contains("claimed ancestor sdaud owner") && l.contains("class host-bootstrap")), "[{name}] the seeds are listed as host-bootstrap:\n{out}");
+        assert!(out.lines().any(|l| l.contains("claimed ancestor sdaudp owner") && l.contains("class host-bootstrap")), "[{name}] the seed with a $policy is host-bootstrap:\n{out}");
 
         // Without the seed directories nothing matches: the seeds are counted.
         let (c, out, err) = run_cli(&["audit", "ancestry"], &denv, cwd.path());
@@ -1075,6 +1075,60 @@ fn audit_counts_seeds_as_host_bootstrap_only_with_the_same_seed_dirs() {
         assert_eq!(c, 1, "[{name}] a plan error is exit 1: {err}");
         assert!(out.trim().is_empty(), "[{name}] and nothing reaches stdout: {out}");
     }
+}
+
+#[test]
+fn audit_does_not_count_a_seed_whose_policy_a_tenant_changed_as_host_bootstrap() {
+    require_js!();
+    let m = man(vec![
+        json!({ "object": "sdaudq", "members": { "$policy": { "read": ["public"], "write": ["public"] } } }),
+        json!({ "verb": "sdaudq/{id}:act", "module": "act.js" }),
+    ]);
+    let b = bundle(&m, &[("act.js", JS_HELLO.as_bytes())]);
+    for (name, backend) in BACKENDS {
+        let d = scratch();
+        // Only the seed's owner (anonymous) may write its $policy, so the change is made on the open host before
+        // authentication is configured; a tenant then writes under the changed seed.
+        {
+            let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: backend, ..Default::default() });
+            let changed = r#"{"$policy":{"read":["public"],"write":["public","sub:alice"]}}"#;
+            let (c, body) = h.req("PUT", "/v1/sdaudq", None, "application/json", changed.as_bytes());
+            assert_eq!(c / 100, 2, "[{name}] the seeded policy is changed: {c} {body}");
+        }
+        let env = [backend, &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "implicit")]].concat();
+        {
+            let h = boot(d.path(), &Opts { env: &env, ..Default::default() });
+            let alice = mint("alice", d.path());
+            assert_eq!(h.put_obj("sdaudq/one", Some(&alice), r#"{"k":"v"}"#) / 100, 2, "[{name}] a tenant instance under the seeded object");
+        }
+        let sd = one(&b);
+        let denv: Vec<(&str, &str)> = [backend, &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "strict")]]
+            .concat()
+            .into_iter()
+            .chain([("RESTACT_DATA_DIR", d.path().to_str().unwrap()), ("RESTACT_SEED_DIRS", sd.as_str())])
+            .collect();
+        let cwd = scratch();
+        let (c, out, err) = run_cli(&["audit", "ancestry"], &denv, cwd.path());
+        assert_eq!(c, 3, "[{name}] a seed object whose policy was changed is a claim, not bootstrap:\n{out}\n{err}");
+        assert!(out.lines().any(|l| l.contains("sdaudq")), "[{name}] the object is named in the audit:\n{out}");
+        assert!(!out.lines().any(|l| l.contains("claimed ancestor sdaudq owner") && l.contains("class host-bootstrap")), "[{name}] it is not listed as host-bootstrap:\n{out}");
+    }
+}
+
+#[test]
+fn audit_refuses_a_malformed_route_byte_bound_as_a_configuration_error() {
+    require_js!();
+    let m = man(vec![json!({ "object": "sdaudr" })]);
+    let b = bundle(&m, &[]);
+    let d = scratch();
+    let cwd = scratch();
+    let sd = one(&b);
+    // The audit opens the store before it plans, so the directory holds a real store.
+    drop(boot(d.path(), &Opts { dirs: Some(&sd), ..Default::default() }));
+    let env = [("RESTACT_DATA_DIR", d.path().to_str().unwrap()), ("RESTACT_SEED_DIRS", sd.as_str()), ("RESTACT_MAX_ROUTE_BYTES", "lots")];
+    let (c, out, err) = run_cli(&["audit", "ancestry"], &env, cwd.path());
+    assert_eq!(c, 2, "a malformed RESTACT_MAX_ROUTE_BYTES is a configuration error like the audit's others:\n{out}\n{err}");
+    assert!(err.contains("RESTACT_MAX_ROUTE_BYTES"), "the refusal names the variable: {err}");
 }
 
 // ---- 16: both backends agree -------------------------------------------------------------------

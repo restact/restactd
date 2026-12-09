@@ -77,6 +77,10 @@ struct Node {
 
 impl Node {
     fn spawn(url: &str, dirs: Option<&str>) -> Node {
+        Node::spawn_with(url, dirs, &[])
+    }
+
+    fn spawn_with(url: &str, dirs: Option<&str>, env: &[(&str, &str)]) -> Node {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
         for k in ["RESTACT_ISOLATION", "RESTACT_OBJECT_BINDING", "RESTACT_EXAMPLES", "RESTACT_DATA_DIR", "RESTACT_SEED_DIRS", "RESTACT_DEMO_WASM", "RESTACT_DOCS_DIR"] {
             cmd.env_remove(k);
@@ -86,7 +90,8 @@ impl Node {
             .env("RESTACT_JWT_SECRET", SECRET)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .envs(env.iter().copied());
         if let Some(p) = js_runner() {
             cmd.env("RESTACT_JS_RUNNER_WASM", p);
         }
@@ -253,10 +258,12 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
         require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
         return;
     }
+    // Strict binding would make alice's anchor decide the race for the tenant; implicit leaves only the two writes racing.
+    const IMPLICIT: &[(&str, &str)] = &[("RESTACT_OBJECT_BINDING", "implicit")];
     let s = suffix();
     let route = format!("sdpgx{s}:go");
     let anchor = format!("sdpgx{s}");
-    let mut tenant = Node::spawn(&url, None);
+    let mut tenant = Node::spawn_with(&url, None, IMPLICIT);
     tenant.wait_up();
     let alice = mint("alice");
     let (c, b) = tenant.req("PUT", &format!("/v1/{anchor}"), Some(&alice), "application/json", br#"{"k":"v"}"#);
@@ -264,9 +271,14 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
 
     let bun = bundle(vec![json!({ "verb": route, "module": "seed.js", "optional": true })]);
     let dirs = bun.path().to_str().unwrap().to_string();
-    let mut seeded = Node::spawn(&url, Some(&dirs));
+    let mut seeded = Node::spawn_with(&url, Some(&dirs), IMPLICIT);
     // The tenant deploys without pause while the other node boots and seeds, so the owner depends on which write lands first (the deterministic interleave is the unit cell).
     let q = format!("/v1/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
+    // Start deploying only once the other node is booting its tiers (its seeding follows), so either write can land first.
+    let boot_end = Instant::now() + Duration::from_secs(30);
+    while !text(&seeded.stdout).contains("javascript:") && Instant::now() < boot_end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let (mut accepted, mut attempts) = (false, 0u32);
     let end = Instant::now() + Duration::from_secs(120);
     while Instant::now() < end {
@@ -281,6 +293,7 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
     }
     seeded.wait_up();
     assert!(attempts > 0);
+    eprintln!("race branch: {}", if accepted { "tenant-first" } else { "seed-first" });
     let want = if accepted { "alice" } else { "anonymous" };
     for (i, n) in [&tenant, &seeded].into_iter().enumerate() {
         // A seed-owned route's history is write-gated, so alice is refused it: read it anonymously then.
