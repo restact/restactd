@@ -238,18 +238,16 @@ Approved 2026-11-14 by Nathan Byrd, before task B:
 
 Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element input; 2026-11-16, a 3% budget for
 `regexp_replace_delete` alone. Approved by Chris Byrd, 2026-11-18: five cost rows over their limit as named exceptions,
-each at its measured figure: `bigint_parse_hex/16` +2.67% and
-`proxy_own_keys_non_extensible/16` +2.63% (fixed per-call charges a 16-element input cannot spread),
-`map_has_short_keys/16` and `/100000` +2.66% (the length check every hashed key pays), and `map_has_rope/16` +5.35%
-(a rope key is charged leaf by leaf).
-Against the baseline built the way the runner is (the vendored layout with an empty series, so build paths do not move
-the fuel), `bigint_parse_hex/16` needs no exception, and after the cheaper key check `map_has_short_keys/16` and
-`/100000` are within budget; `proxy_own_keys_non_extensible/16` (+2.63%) and `map_has_rope/16` (now +3.74%) stay
-exceptions under this approval. Approved by Chris Byrd, 2026-11-21: six further rows over budget, each at its measured
-figure: `map_has_short_keys/2047` and `/2049`
-+3.32% and `map_has_string/16` +2.89% (0024's check, 3 fuel a call, and a step that arrives with 0018 and that its code
-does not explain, a data-layout step), `string_trim_both_run/16` +3.05% (0018's per-character count in the trim
-scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 14 fuel on each resize call).
+each at its measured figure: `bigint_parse_hex/16` +2.67% and `proxy_own_keys_non_extensible/16` +2.63% (fixed per-call
+charges a 16-element input cannot spread), `map_has_short_keys/16` and `/100000` +2.66% (the length check every hashed
+key pays), and `map_has_rope/16` +5.35% (a rope key is charged leaf by leaf). Against the baseline built the way the
+runner is (the vendored layout with an empty series, so build paths do not move the fuel), `bigint_parse_hex/16` needs
+no exception, and after the cheaper key check `map_has_short_keys/16` and `/100000` are within budget;
+`proxy_own_keys_non_extensible/16` (+2.63%) and `map_has_rope/16` (now +3.74%) stay exceptions under this approval.
+Approved by Chris Byrd, 2026-11-21: six further rows over budget, each at its measured figure: `map_has_short_keys/2047`
+and `/2049` +3.32% and `map_has_string/16` +2.89% (0024's check, 3 fuel a call, and a step that arrives with 0018 and
+that its code does not explain, a data-layout step), `string_trim_both_run/16` +3.05% (0018's per-character count in the
+trim scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 14 fuel on each resize call).
 Approved by Chris Byrd, 2026-11-21: three amendments that bring this text in line with the series. D4 names the
 interpreter's next poll point beside the enclosing loop, D7's list gains the argument lists and `exec`'s named groups,
 and the unaudited GC entry carries its measured figure.
@@ -273,11 +271,13 @@ Approved by Christopher Byrd, 2026-12-09: patch 0099's buffer grows by `realloc`
 Approved by Christopher Byrd, 2026-12-03: the cost differential gates each row on the median over heap offsets, because
 heap-address hashing makes one layout noisy by about 1 to 1.5 points (Consequences). No budget and no limit goes up.
 
-2026-12-09 (the rquickjs 0.15 re-vendor, #2035): `map_has_rope/16` leaves the named rows above. It measures +0.08% on the
-re-vendored base, so it takes the default 16-element budget of 2.5% like any row; this tightens a budget and is no new
-exception. The five rows that stay named are still over their default at the median over eight heap offsets, each under its
-limit: `proxy_own_keys_non_extensible/16` +2.95% (limit 3.0), `proxy_own_keys/16` +2.54% (2.6), `json_parse/2047` and
-`/2049` +2.39% (2.4), and `json_parse/100000` +2.68% (2.7).
+2026-12-09 (the rquickjs 0.15 re-vendor, #2035): `map_has_rope/16` leaves the named rows above: at +0.08% on the
+re-vendored base it takes the default 2.5% (a tighter budget, no new exception). The other named rows hold at the median
+over eight heap offsets, each under its limit: `proxy_own_keys_non_extensible/16` +2.95% (3.0), `proxy_own_keys/16`
++2.54% (2.6), `json_parse/2047` and `/2049` +2.39% (2.4), `json_parse/100000` +2.68% (2.7).
+Approved by Christopher Byrd, 2026-12-09: two named exceptions, `string_trim_few/2047`, `/2049` and `/100000` at 2.1%
+(measured +2.01%) and `string_is_well_formed/16` at 2.6% (measured +2.54%): the cost of the strong stop on a native
+call's return (the 2026-12-08 ruling on #2035 that security must not decrease), 4 to 6 fuel a call.
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
@@ -326,14 +326,14 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   runner's release note is revised. A restactd host keeps running already-deployed JS verbs on their deploy-time
   runner until they are redeployed. That needs no action for the fuel patches, since restactd does not need them; the keyed
   hash needs a redeploy (Amendment, 2026-12-09).
-- Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only
-  code costs the same fuel to within 0.001%, except a `for-of` over a builtin iterator (its step is inlined without the poll, since its loop
-  polls: at most 0%, budget 1%); a
-  patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
-  replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
-  where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except the named rows in
-  `scripts/quickjs-differential-gate.sh`, up to 3.0%: `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6,
-  `json_parse/2047` and `/2049` 2.4, `json_parse/100000` 2.7 (Approval). A row is gated on the
+- Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only code
+  costs the same fuel to within 0.001%, except a `for-of` over a builtin iterator (its step is inlined without the poll,
+  since its loop polls: at most 0%, budget 1%); a patched builtin costs at most 2% more (3% for string comparison and
+  short-needle search, and for a global regexp replace with an empty replacement, whose matches unpatched QuickJS never
+  charged; 2.5% on a 16-element input, where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and
+  2026-11-16), except the named rows in `scripts/quickjs-differential-gate.sh`, up to 3.0%:
+  `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6, `json_parse/2047` and `/2049` 2.4, `json_parse/100000`
+  2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 (Approval). A row is gated on the
   overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses (the shape
   hash mixes in the prototype pointer, a Map or Set key hashes its object pointer), so one layout moves a row's fuel, and
   the overhead, by 1 to 1.5 points with no change to the code. The script builds both runners at each offset (0 to 112
