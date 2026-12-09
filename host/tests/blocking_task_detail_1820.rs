@@ -27,7 +27,7 @@ const HOPS: &[&str] = &[
     "starting_hop",
 ];
 /// Constructors that carry text to a client or a stored error.
-const CARRIERS: &[&str] = &["problem(", "problem_value(", "Error::other(", "Failed(", "DeployError::", "CheckpointError::", "structured_error("];
+const CARRIERS: &[&str] = &["problem(", "problem_value(", "Error::other(", "Error::new(", "Failed(", "DeployError::", "CheckpointError::", "structured_error("];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).expect("read dir").filter_map(Result::ok) {
@@ -139,15 +139,28 @@ fn closure_span(lines: &[String], at: usize) -> usize {
     lines.len() - at
 }
 
-/// Whether an adapter chained onto the await on line `awaited` already consumed the failure (a
-/// `.unwrap_or_else` or `.map_err` turns it into a value the arms then match). Only the rest of the
-/// awaited line and the following lines that start with `.` are the chain; a blank line (a blanked comment)
-/// is skipped and any other line ends it, so an unrelated adapter in an arm consumes nothing.
+/// Whether `s` holds an adapter that consumes a failure at bracket depth 0, not one inside an arm or a closure.
+fn adapter_at_depth_zero(s: &str) -> bool {
+    const ADAPTERS: [&str; 4] = [".unwrap_or_else(", ".map_err(", ".or_else(", ".unwrap_or("];
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => depth -= 1,
+            '.' if depth == 0 && ADAPTERS.iter().any(|m| s[i..].starts_with(m)) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the await's own chain (its tail, then the lines that start with `.`, blank or comment lines skipped)
+/// already consumed the failure.
 fn chain_tail_consumed(lines: &[String], awaited: usize, at: usize) -> bool {
     const ADAPTERS: [&str; 4] = [".unwrap_or_else(", ".map_err(", ".or_else(", ".unwrap_or("];
     let first = &lines[awaited];
-    let tail = first.find(".await").map_or("", |p| &first[p + ".await".len()..]);
-    if ADAPTERS.iter().any(|m| tail.contains(m)) {
+    let tail = first.rfind(".await").map_or("", |p| &first[p + ".await".len()..]);
+    if adapter_at_depth_zero(tail) {
         return true;
     }
     for l in &lines[(awaited + 1).min(at)..at] {
@@ -158,7 +171,7 @@ fn chain_tail_consumed(lines: &[String], awaited: usize, at: usize) -> bool {
         if !t.starts_with('.') {
             return false;
         }
-        if ADAPTERS.iter().any(|m| t.contains(m)) {
+        if ADAPTERS.iter().any(|m| t.starts_with(m)) {
             return true;
         }
     }
@@ -180,7 +193,20 @@ fn after_hop(lines: &[String], at: usize, back: usize, closure: bool) -> bool {
 /// How far back a closure binder may find its await: over the blank (blanked comment) and chained `.` lines
 /// directly above it.
 fn chain_reach(lines: &[String], at: usize) -> usize {
-    1 + lines[..at].iter().rev().take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('.')).count()
+    if !lines[at].trim_start().starts_with('.') {
+        return 1;
+    }
+    let mut n = 0usize;
+    let mut open = 0i32;
+    for l in lines[..at].iter().rev() {
+        let t = l.trim_start();
+        if open <= 0 && !(t.is_empty() || t.starts_with('.') || t.starts_with('}') || t.starts_with(')')) {
+            break;
+        }
+        open += (l.matches(')').count() + l.matches('}').count()) as i32 - (l.matches('(').count() + l.matches('{').count()) as i32;
+        n += 1;
+    }
+    1 + n
 }
 
 /// The first string literal of a `format!(` starting at `line`, read across up to four lines.
@@ -353,7 +379,7 @@ fn exported_body_targets() -> Vec<String> {
     list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-/// The last path segment of the target each `task_failed!(` names, with its file.
+/// The last path segment of the target each `task_failed!(` names, with its `file:line`.
 fn task_failed_targets(file: &str, text: &str) -> Vec<(String, String)> {
     let joined = production_lines(text).join("\n");
     joined
@@ -361,7 +387,8 @@ fn task_failed_targets(file: &str, text: &str) -> Vec<(String, String)> {
         .filter_map(|(at, m)| {
             let rest = &joined[at + m.len()..];
             let arg = rest[..rest.find(',')?].trim();
-            Some((file.to_string(), arg.rsplit("::").next().unwrap_or(arg).to_string()))
+            let line = joined[..at].matches('\n').count() + 1;
+            Some((format!("{file}:{line}"), arg.rsplit("::").next().unwrap_or(arg).to_string()))
         })
         .collect()
 }
@@ -385,5 +412,29 @@ fn task_failed_never_names_an_exported_body_target() {
     let bad: Vec<String> = sites.iter().filter(|(_, t)| exported.contains(t)).map(|(f, t)| format!("{f}: {t}")).collect();
     assert!(bad.is_empty(), "task_failed! names an exported body target:\n{}", bad.join("\n"));
     let one = task_failed_targets("a.rs", "fn f() { let _ = crate::http_util::task_failed!(\n    crate::telemetry::facade::TARGET_SSE, \"x\", j); }\n");
-    assert_eq!(one, vec![("a.rs".to_string(), "TARGET_SSE".to_string())], "the extractor reads a target across lines");
+    assert_eq!(one, vec![("a.rs:1".to_string(), "TARGET_SSE".to_string())], "the extractor reads a target across lines");
+}
+
+#[test]
+fn the_scan_closes_the_gaps_a_second_review_found() {
+    // io::Error::new carries the failure into a stored error.
+    let new_error = "async fn f() {\n    let r = tokio::task::spawn_blocking(g)\n        .await\n        .map_err(|e| io::Error::new(io::ErrorKind::Other, e));\n}\n";
+    assert_eq!(offending_sites("a.rs", new_error).len(), 1, "Error::new carries the failure");
+    // An adapter inside the hop's own async block, or inside an arm on one line, is not the await's chain.
+    let inner_await = "async fn f() {\n    match tokio::spawn(async move { g().await.map_err(|z| z) }).await {\n        Err(j) => problem(S, \"internal\", format!(\"scan {j}\"), \"\"),\n        Ok(v) => v,\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", inner_await).len(), 1, "the last await on the line is the hop's");
+    let inner_unwrap = "async fn f() {\n    match tokio::spawn(async move { g().await.unwrap_or(0) }).await {\n        Err(j) => problem(S, \"internal\", j.to_string(), \"\"),\n        Ok(v) => v,\n    }\n}\n";
+    assert_eq!(offending_sites("a.rs", inner_unwrap).len(), 1, "an adapter inside the spawned block is not the chain's");
+    let one_line = "async fn f() {\n    match tokio::task::spawn_blocking(g).await { Ok(v) => v.unwrap_or(0), Err(j) => problem(S, \"internal\", j.to_string(), \"\") }\n}\n";
+    assert_eq!(offending_sites("a.rs", one_line).len(), 1, "an adapter inside a one-line match is not the chain's");
+    // A multi-line closure between the await and the adapter does not hide it.
+    let multi = "async fn f() {\n    let r = tokio::task::spawn_blocking(g)\n        .await\n        .map(|x| {\n            x + 1\n        })\n        .map_err(|e| e.to_string());\n}\n";
+    assert_eq!(offending_sites("a.rs", multi).len(), 1, "a multi-line closure in the chain is walked through");
+    let and_then = "async fn f() {\n    let r = run_blocking_read(p, g)\n        .await\n        .and_then(|x| {\n            validate(x)\n        })\n        .map_err(|e| format!(\"x {e}\"));\n}\n";
+    assert_eq!(offending_sites("a.rs", and_then).len(), 1, "the walk continues through an unbalanced closure");
+    // An unrelated adapter after a blank or comment line is not the await's chain.
+    let blank = "async fn f() {\n    let a = tokio::task::spawn_blocking(g).await;\n\n    let b = x.map_err(|e| e.to_string());\n}\n";
+    assert!(offending_sites("a.rs", blank).is_empty(), "a blank line ends the chain");
+    let comment = "async fn f() {\n    let a = tokio::task::spawn_blocking(g).await;\n    // note\n    let b = x.map_err(|e| e.to_string());\n}\n";
+    assert!(offending_sites("a.rs", comment).is_empty(), "a comment line ends the chain");
 }
