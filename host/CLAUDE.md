@@ -58,7 +58,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock (ADR-0117) are in
   **`origin_guard.rs`**: two router-wide middlewares inside the `http.server` span, parsed config on `AppState`.
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
-  and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
+  and startup wiring (runner registration, then the `RESTACT_SEED_DIRS` apply) in **`bootstrap.rs`**; **`seed.rs`** plans and applies the seed manifests (ADR-0193).
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually

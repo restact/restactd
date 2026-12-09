@@ -8,6 +8,7 @@
 use super::*;
 use crate::http_util::{is_json_media_type, is_single_media_type};
 use crate::preconditions::ReadPrecondition;
+use crate::write_rules::{check_members, check_object_path, Members};
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
 /// is refused here. Call it after authentication, before any authority or lookup decision.
@@ -94,17 +95,8 @@ pub(crate) fn data_plane_op(
     // not in the reserved `@` namespace (the internal `@shared/<def>` storage
     // keys). Naming one directly would bypass the declaring property's ACL
     // (review C1/C2). Defense-in-depth: the executor rejects these too.
-    if !is_addressable_object_path(object_path) {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            if object_path.len() > MAX_OBJECT_PATH_BYTES {
-                path_cap_detail()
-            } else {
-                "object path is empty or uses the reserved '@' namespace".into()
-            },
-            "",
-        );
+    if let Err(r) = check_object_path(object_path) {
+        return r.into_response();
     }
     // ADR-0109 D12: the delegation paths are reserved on every server, so no
     // object can be created there before the feature turns on and shadow the
@@ -425,101 +417,11 @@ pub(crate) fn data_plane_op(
                     };
                 }
             }
-            let mut incoming = std::collections::BTreeMap::new();
-            // Members given `null` (feature `put-null-removes`): removed, under the authority
-            // that sets them.
-            let mut removals = std::collections::BTreeSet::new();
-            for (k, v) in obj {
-                if k == "$policy" && v.is_null() {
-                    removals.insert(k.clone());
-                    continue;
-                }
-                // `$policy` is the one reserved field a client may write: the object
-                // owner setting the object-level authorization policy (ADR-0031).
-                // Validate it here (well-formed doc, recognized matcher tokens) so a
-                // typo is a 400, then store it canonicalized as a JSON string. The
-                // authority to set it is enforced as the object's write policy in
-                // `object_put`.
-                if k == "$policy" {
-                    if let Some(m) = store::policy_unknown_member(v) {
-                        return problem(
-                            StatusCode::BAD_REQUEST,
-                            "invalid-input",
-                            format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"),
-                            object_path,
-                        );
-                    }
-                    let rec: store::ObjectPolicyRecord = match serde_json::from_value(v.clone()) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return problem(
-                                StatusCode::BAD_REQUEST,
-                                "invalid-input",
-                                format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}"),
-                                object_path,
-                            )
-                        }
-                    };
-                    if !rec.all_tokens_valid() {
-                        return problem(
-                            StatusCode::BAD_REQUEST,
-                            "invalid-input",
-                            "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)".into(),
-                            object_path,
-                        );
-                    }
-                    incoming.insert(k.clone(), serde_json::Value::from(serde_json::to_string(&rec).unwrap_or_default()));
-                    continue;
-                }
-                // `$owner` is the second client-writable reserved field, but ownership
-                // is fixed (ADR-0111 D1): only a restatement of the current owner by
-                // the current owner is admitted, enforced in `check_object_write`.
-                if k == "$owner" {
-                    match v.as_str().map(str::trim) {
-                        Some(s) if !s.is_empty() => {
-                            incoming.insert(k.clone(), s.into());
-                            continue;
-                        }
-                        _ => {
-                            return problem(
-                                StatusCode::BAD_REQUEST,
-                                "invalid-input",
-                                "'$owner' must be a non-empty subject string".into(),
-                                object_path,
-                            )
-                        }
-                    }
-                }
-                // Every other `$`- or `@`-prefixed name is in a reserved namespace,
-                // host-managed and not client-writable (ADR-0023 / §13).
-                if crate::wasm_exec::props::is_reserved_property(k) {
-                    return problem(
-                        StatusCode::BAD_REQUEST,
-                        "invalid-input",
-                        format!("'{k}' is in a reserved namespace and cannot be set"),
-                        object_path,
-                    );
-                }
-                // ADR-0136 D6: any JSON value but a top-level `null` (which removes). The number
-                // rule and normalization run on admission, so each stored state has one form.
-                if v.is_null() {
-                    removals.insert(k.clone());
-                    continue;
-                }
-                match crate::canonical_json::normalize_value(v.clone()) {
-                    Ok(nv) => {
-                        incoming.insert(k.clone(), nv);
-                    }
-                    Err(e) => {
-                        return problem(
-                            StatusCode::BAD_REQUEST,
-                            "invalid-input",
-                            format!("property '{k}': {e}"),
-                            object_path,
-                        )
-                    }
-                }
-            }
+            // Shared with every other write door (ADR-0193 D15).
+            let Members { incoming, removals } = match check_members(obj, object_path) {
+                Ok(m) => m,
+                Err(r) => return r.into_response(),
+            };
             // Conditional PUT: `If-Match` is optimistic concurrency — the write
             // proceeds only if the caller's ETag still matches the current
             // representation, else 412. `If-Match: *` requires the object to already
@@ -529,8 +431,7 @@ pub(crate) fn data_plane_op(
             // racing conditional PUTs resolve to exactly one 204 and one 412, not the
             // old best-effort last-writer-wins window.
             // Meter client data-plane writes against the per-tenant quota so an
-            // unauthenticated caller can't fill the store unbounded (review
-            // H-sec3). Host-initiated seeding (bootstrap_docs) calls object_put
+            // unauthenticated caller can't fill the store unbounded. Host-initiated seeding (`seed.rs`) calls object_put
             // directly and is intentionally NOT metered here.
             let tenant = principal.label();
             if let Some(hit) = state.exec.quota_exceeded(tenant) {
@@ -644,17 +545,8 @@ pub(crate) fn meta_op(
     // `object_policy` re-checks this too (returning `None`), but that branch is
     // unreachable via `meta_op` — it is defense-in-depth for any direct caller of
     // the executor method.
-    if !is_addressable_object_path(object_path) {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            if object_path.len() > MAX_OBJECT_PATH_BYTES {
-                path_cap_detail()
-            } else {
-                "object path is empty or uses the reserved '@' namespace".into()
-            },
-            "",
-        );
+    if let Err(r) = check_object_path(object_path) {
+        return r.into_response();
     }
     match facet {
         // The set of `$policy` is refused to an anonymous caller under any auth (the M3 posture), so

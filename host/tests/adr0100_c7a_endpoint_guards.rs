@@ -76,11 +76,7 @@ fn assert_no_log_signal(stub: &OtlpStub) {
 /// includes logs (C.7b) — symmetric with the `/v1/traces` assertion above.
 ///
 /// Review C.7b m-6: asserts on a `restact.access` record this test's OWN
-/// traffic causes, never on an incidental boot-time WARN (the two
-/// `restact.boot` bootstrap-failure lines that fire in this harness because
-/// the child's cwd doesn't resolve the demo/Python-runtime example paths —
-/// unrelated to this pin and liable to disappear in a harness that sets
-/// `RESTACT_DEMO_WASM`/`RESTACT_PY_RUNNER_WASM`). The caller must start the
+/// traffic causes, never on an incidental boot-time WARN. The caller must start the
 /// host with `RESTACT_ACCESS_LOG=1` so `drive_traffic`'s GET produces one.
 fn assert_generic_endpoint_also_exports_logs(stub: &OtlpStub) {
     let got = stub.wait_for(EXPORT_WAIT, |r| log_records(r).iter().any(|l| l.scope == "restact.access"));

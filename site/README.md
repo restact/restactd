@@ -13,12 +13,12 @@ it **same-origin**, so the live playground talks to the API with no CORS setup.
 ## View it
 
 ```sh
-make run                                    # the site + API on :8080 (RESTACT_BUILTIN_SITE=1 RESTACT_EXAMPLES=1)
+make run                                    # the site + API on :8080 (RESTACT_BUILTIN_SITE=1 RESTACT_SEED_DIRS=examples:site/examples:docs)
 open http://localhost:8080/                 # landing page → "Open the playground →"
 ```
 
 The site is off by default (`RESTACT_BUILTIN_SITE`). The playground panels and the docs page also call the
-example verbs and `docs/` objects, so they need `RESTACT_EXAMPLES=1` and return 404 without it. Run
+example verbs and `docs/` objects, so they need the seed bundles (`RESTACT_SEED_DIRS`) and return 404 without them. Run
 `make build-all` first for the JavaScript and Python tiers. `make js-test` (`node --test site/play.test.mjs site/reference.test.mjs`) checks the site.
 
 The host serves only a fixed list of pages and assets from `RESTACT_SITE_DIR` (default `site/`), so

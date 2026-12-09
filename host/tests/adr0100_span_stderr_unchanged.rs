@@ -355,13 +355,6 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
                 // ADR-0161 D12: the HTTP-verb request-header ceiling, one boot line now that the switch defaults on.
                 && !l.starts_with("HTTP verbs: ")
                 && !l.starts_with("[guest ")
-                // A fixed, environment-fact boot warning: this worktree has no
-                // built wasm DEMO artifact (confirmed before writing this
-                // suite), so `bootstrap_all`'s best-effort demo seeding warns
-                // on every boot regardless of this test's own scenario —
-                // unrelated to span instrumentation, present in the B.4
-                // baseline too, and not something this gate exists to police.
-                && !l.starts_with("warning: could not bootstrap demo")
         })
         .collect();
     assert!(

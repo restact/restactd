@@ -125,6 +125,7 @@ start_host() {
   env \
     RESTACT_DATA_DIR="$DATA_DIR" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER_WASM" \
+    RESTACT_SEED_DIRS= \
     "$@" "$HOST_BIN" >"$DATA_DIR/host.log" 2>&1 &
   HOST_PID=$!
   for _ in $(seq 1 150); do

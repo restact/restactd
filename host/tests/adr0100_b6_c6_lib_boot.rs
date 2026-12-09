@@ -1469,7 +1469,7 @@ fn b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout() {
 fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry: off") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry: off") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {

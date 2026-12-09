@@ -67,7 +67,7 @@ Keep the library free of a trailing `invoke` so the verb file supplies it. See
 
 If the host advertises `admin-reset` (enabled by `RESTACT_ADMIN_RESET=<matcher>`), a clean
 re-seed is: probe discovery for the token → `POST /admin/reset` as an admitted principal (wipes
-ALL tenant state, re-runs the startup bootstrap) → re-run the idempotent seed onto the clean
+ALL tenant state, re-runs the startup wiring and `RESTACT_SEED_DIRS` seeding) → re-run the idempotent seed onto the clean
 slate. Without the feature, the seed's own idempotency is the only reset — groom strays with
 individual `DELETE`s. Treat the seed script + its object data file as the app's restorable
 checkpoint (stamp the data file with a format version so a stale/foreign file is refused).

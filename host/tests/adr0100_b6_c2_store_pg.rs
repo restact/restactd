@@ -495,7 +495,7 @@ fn b6c2_store_adopting_prestamp_stderr_byte_identical() {
 fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -524,7 +524,7 @@ fn assert_json_line_prefix(
 ) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {

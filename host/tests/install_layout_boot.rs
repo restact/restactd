@@ -150,12 +150,8 @@ const SCRUBBED: &[&str] = &[
     "RESTACT_PY_RUNNER_WASM",
     "RESTACT_JS_RUNNER_SHA",
     "RESTACT_PY_RUNNER_SHA",
-    "RESTACT_DEMO_WASM",
     "RESTACT_SITE_DIR",
-    "RESTACT_DOCS_DIR",
-    "RESTACT_RENDER_WASM",
-    "RESTACT_RENDER_PDF_WASM",
-    "RESTACT_EXAMPLES",
+    "RESTACT_SEED_DIRS",
     "RESTACT_DATA_DIR",
     "RESTACT_DATABASE_URL",
     "RESTACT_ISOLATION",
@@ -726,72 +722,75 @@ explicit_withdraw_rows! {
     r1_py_off_withdraws_the_stored_runner_under_process_isolation: py_runner_path, "RESTACT_REQUIRE_PY", "Python", "RESTACT_PY_RUNNER_WASM", PY, "python", PY_VERB, "py:", Bad::Off, Some("process");
 }
 
-// ---- case 13: installed mode does not seed from the cwd ----------------------------------------
+// ---- case 13: no layout seeds from the cwd on its own ------------------------------------------
 
 const HELLO_JS: &str = r#"function invoke(i){ return "hello from the cwd"; }"#;
 
+/// A `site/examples` bundle in the cwd: `hello:greet` from `hello.js`.
 fn plant_site_examples(cwd: &Path) {
     let dir = cwd.join("site/examples");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hello.js"), HELLO_JS).unwrap();
+    std::fs::write(
+        dir.join("restact-seed.json"),
+        r#"{"restact_seed":1,"entries":[{"verb":"hello:greet","kind":"function","module":"hello.js","compose":"deny","object":"allow","event":"allow","llm":"allow","optional":true}]}"#,
+    )
+    .unwrap();
 }
 
 #[test]
 fn case13_installed_mode_does_not_deploy_example_verbs_found_in_the_cwd() {
-    // RESTACT_EXAMPLES=1 is the opt-in to example content (ADR-0132). The runner is named
-    // explicitly so the cwd's `site/examples` is the only thing that differs from the control.
+    // Unset RESTACT_SEED_DIRS seeds nothing in every layout (ADR-0193 D1). The runner is named
+    // explicitly so the cwd's `site/examples` is the only thing that differs from the controls.
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
     let cwd = new_cwd();
     plant_site_examples(cwd.path());
     let runner = prefix.share().join("runners/js_runner.wasm");
-    let host = Host::start(
-        &prefix.exe(),
-        cwd.path(),
-        &[("RESTACT_EXAMPLES", "1"), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())],
-    );
+    let host = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())]);
     assert!(host.languages().iter().any(|l| l == JS), "the tier is on, so the 404 is not for want of a runner");
     let (code, body) = host.get("/v1/hello:greet");
-    assert_eq!(code, 404, "an installed binary never seeds from its working directory; body: {body}");
-    assert!(!host.stdout_text().contains("bootstrapped JavaScript examples"), "{}", host.stdout_text());
+    assert_eq!(code, 404, "no layout seeds from its working directory; body: {body}");
+    assert!(!host.stdout_text().contains("seed: "), "{}", host.stdout_text());
     assert!(host.line("layout:").starts_with("layout: installed ("), "{}", host.stdout_text());
 }
 
 #[test]
-fn case13_an_explicit_site_dir_does_deploy_in_installed_mode() {
+fn case13_an_explicit_seed_dir_does_deploy_in_installed_mode() {
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
     let cwd = new_cwd();
     plant_site_examples(cwd.path());
-    let site = cwd.path().join("site");
+    let bundle = cwd.path().join("site/examples");
     let runner = prefix.share().join("runners/js_runner.wasm");
     let host = Host::start(
         &prefix.exe(),
         cwd.path(),
-        &[
-            ("RESTACT_EXAMPLES", "1"),
-            ("RESTACT_SITE_DIR", site.to_str().unwrap()),
-            ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
-        ],
+        &[("RESTACT_SEED_DIRS", bundle.to_str().unwrap()), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())],
     );
     let (code, body) = host.get("/v1/hello:greet");
     assert_eq!((code, body.contains("hello from the cwd")), (200, true), "stderr:\n{}", host.stderr_text());
+    assert!(host.stdout_text().lines().any(|l| l.starts_with("seed: ")), "{}", host.stdout_text());
 }
 
 #[test]
-fn case13_control_checkout_mode_still_seeds_from_the_cwd() {
+fn case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_against_the_cwd() {
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(false, None, None);
     let cwd = new_cwd();
     plant_site_examples(cwd.path());
-    let host = Host::start(
+    let unset = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())]);
+    let (code, _) = unset.get("/v1/hello:greet");
+    assert_eq!(code, 404, "checkout mode no longer seeds from the cwd on its own; stderr:\n{}", unset.stderr_text());
+    drop(unset);
+    let rel = Host::start(
         &prefix.exe(),
         cwd.path(),
-        &[("RESTACT_EXAMPLES", "1"), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
+        &[("RESTACT_SEED_DIRS", "site/examples"), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
     );
-    let (code, _) = host.get("/v1/hello:greet");
-    assert_eq!(code, 200, "checkout mode is unchanged; stderr:\n{}", host.stderr_text());
-    assert!(host.line("layout:").starts_with("layout: checkout ("), "{}", host.stdout_text());
+    let (code, _) = rel.get("/v1/hello:greet");
+    assert_eq!(code, 200, "a relative seed dir resolves against the working directory; stderr:\n{}", rel.stderr_text());
+    assert!(rel.line("layout:").starts_with("layout: checkout ("), "{}", rel.stdout_text());
 }
 
 // ---- audit parity (release cut T1 delta): `restactd audit ancestry` reads the same seeds --------------
@@ -821,22 +820,21 @@ fn run_once(exe: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32
     )
 }
 
-/// An installed host seeds the example verbs from an EXPLICIT site dir on an HS256 store, and alice
-/// writes `counters/alice1` below the anonymous `counters` backing object bootstrap created.
+/// An installed host seeds the example verbs from an EXPLICIT seed dir on an HS256 store, and alice
+/// writes `counters/alice1` below the anonymous `counters` backing object the seed created.
 fn seed_counters_claim_installed(prefix: &Prefix, data: &Path) {
     let cwd = new_cwd();
-    let site = repo_site();
+    let examples = repo_site().join("examples");
     let runner = prefix.share().join("runners/js_runner.wasm");
     let env = [
         ("RESTACT_JWT_SECRET", AUDIT_SECRET),
-        ("RESTACT_EXAMPLES", "1"),
-        ("RESTACT_SITE_DIR", site.to_str().unwrap()),
+        ("RESTACT_SEED_DIRS", examples.to_str().unwrap()),
         ("RESTACT_DATA_DIR", data.to_str().unwrap()),
         // Named explicitly: this helper seeds; the lookup is not what the audit cases test.
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
     ];
     let host = Host::start(&prefix.exe(), cwd.path(), &env);
-    assert!(host.stdout_text().contains("bootstrapped JavaScript examples"), "control: seeded\n{}", host.stdout_text());
+    assert!(host.stdout_text().lines().any(|l| l.starts_with("seed: ")), "control: seeded\n{}", host.stdout_text());
     let (code, token, err) = run_once(&prefix.exe(), cwd.path(), &["token", "mint", "--sub", "alice", "--ttl", "10m"], &[("RESTACT_JWT_SECRET", AUDIT_SECRET)]);
     assert_eq!(code, 0, "token mint: {err}");
     let status = status_of(
@@ -856,13 +854,12 @@ fn audit_installed_mode_classifies_the_same_seeds_as_the_server() {
     let data = private_tempdir::private_tempdir();
     seed_counters_claim_installed(&prefix, data.path());
 
-    let site = repo_site();
+    let examples = repo_site().join("examples");
     let cwd = new_cwd();
-    // The audit given the server's own explicit site dir recognizes the claim as bootstrap's.
+    // The audit given the server's own seed dirs recognizes the claim as a seed's.
     let same = [
         ("RESTACT_JWT_SECRET", AUDIT_SECRET),
-        ("RESTACT_EXAMPLES", "1"),
-        ("RESTACT_SITE_DIR", site.to_str().unwrap()),
+        ("RESTACT_SEED_DIRS", examples.to_str().unwrap()),
         ("RESTACT_DATA_DIR", data.path().to_str().unwrap()),
     ];
     let (code, out, err) = run_once(&prefix.exe(), cwd.path(), &["audit", "ancestry"], &same);
@@ -871,8 +868,8 @@ fn audit_installed_mode_classifies_the_same_seeds_as_the_server() {
 
 #[test]
 fn audit_installed_mode_never_takes_seeds_from_the_cwd() {
-    // The server in installed mode seeds nothing from `site/examples` in its cwd (case 13), so the
-    // audit must not recognize them either: otherwise it would call a stranger's file "bootstrap".
+    // No host seeds from `site/examples` in its cwd on its own (case 13), so the audit must not recognize
+    // them either: otherwise it would call a stranger's file "bootstrap".
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
     let data = private_tempdir::private_tempdir();
@@ -890,17 +887,13 @@ fn audit_installed_mode_never_takes_seeds_from_the_cwd() {
             std::fs::copy(e.path(), dst.join("examples").join(e.file_name())).unwrap();
         }
     }
-    let env = [
-        ("RESTACT_JWT_SECRET", AUDIT_SECRET),
-        ("RESTACT_EXAMPLES", "1"),
-        ("RESTACT_DATA_DIR", data.path().to_str().unwrap()),
-    ];
+    let env = [("RESTACT_JWT_SECRET", AUDIT_SECRET), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
     let (code, out, err) = run_once(&prefix.exe(), cwd.path(), &["audit", "ancestry"], &env);
-    assert_eq!(code, 3, "installed mode seeds nothing from the cwd, so the claim is counted\n{out}\n{err}");
+    assert_eq!(code, 3, "nothing is seeded from the cwd, so the claim is counted\n{out}\n{err}");
     assert!(!out.contains("host-bootstrap"), "nothing is classed host-bootstrap\n{out}");
 
-    // Control: the same cwd and env in the checkout layout (no share dir) matches, as today.
+    // The checkout layout reads no cwd default either.
     let checkout = Prefix::new(false, None, None);
     let (code, out, err) = run_once(&checkout.exe(), cwd.path(), &["audit", "ancestry"], &env);
-    assert_eq!(code, 0, "checkout mode reads the cwd default, as before\n{out}\n{err}");
+    assert_eq!(code, 3, "checkout mode seeds and recognises nothing from the cwd\n{out}\n{err}");
 }

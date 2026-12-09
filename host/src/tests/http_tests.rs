@@ -10527,27 +10527,20 @@ async fn upload_src(
 // =========================================================================
 
 #[tokio::test]
-async fn bootstrap_demo_and_docs_seed_and_render() {
+async fn seeded_demo_and_docs_bundles_render() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
-    // bootstrap_demo deploys demo:run (-> demo:other) and demo:other.
-    let demo_path = artifact(DEMO);
-    crate::bootstrap::bootstrap_demo(&st, demo_path.to_str().unwrap()).expect("bootstrap demo");
+    // The examples bundle deploys demo:run (-> demo:other) and demo:other (ADR-0193).
+    crate::tests::test_support::seed_bundles(&st, &["examples"]);
+    assert!(st.exec.verb_registration_at("demo:run").is_some(), "the bundle must deploy demo:run");
     let (s, _) = post(&st, "/v1/demo:run", b"echo seeded").await;
     assert_eq!(s, StatusCode::OK);
     let _ = demo; // keep artifact gate above
 
-    // bootstrap_docs seeds the SEEDED_DOCS pages as object data and deploys docs:renderHTML.
+    // The fixture docs bundle seeds docs/README as object data; the examples bundle deployed docs:renderHTML.
     let render = artifact("examples/render-html/target/wasm32-wasip1/release/render_html.wasm");
-    let pdf = artifact("examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm");
-    let docs = artifact("scripts/fixtures/docs");
     if render.exists() {
-        crate::bootstrap::bootstrap_docs(
-            &st,
-            docs.to_str().unwrap(),
-            render.to_str().unwrap(),
-            Some(pdf.to_str().unwrap()),
-        );
+        crate::tests::test_support::seed_bundles(&st, &["scripts/fixtures/docs"]);
         // A seeded doc is readable as the noun and renderable through the verb.
         let (s, b) = get(&st, "/v1/docs/README").await;
         assert_eq!(s, StatusCode::OK, "fixture doc must be seeded: {b}");
@@ -10586,8 +10579,7 @@ fn js_state() -> Option<Arc<AppState>> {
     }
     let st = fresh_state();
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
-    let site_examples = artifact("site/examples");
-    crate::bootstrap::bootstrap_js_examples(&st, site_examples.to_str().unwrap());
+    crate::tests::test_support::seed_bundles(&st, &["site/examples"]);
     Some(st)
 }
 
@@ -12386,8 +12378,7 @@ fn py_state() -> Option<Arc<AppState>> {
     }
     let st = fresh_state();
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
-    let site_examples = artifact("site/examples");
-    crate::bootstrap::bootstrap_py_examples(&st, site_examples.to_str().unwrap());
+    crate::tests::test_support::seed_bundles(&st, &["site/examples"]);
     Some(st)
 }
 
@@ -18874,7 +18865,7 @@ async fn other_registration_sites_keep_default_for() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     // Bootstrap site (anonymous-owned, public).
     let st = fresh_state();
-    crate::bootstrap::bootstrap_demo(&st, artifact(DEMO).to_str().unwrap()).expect("bootstrap");
+    crate::tests::test_support::seed_bundles(&st, &["examples"]);
     let (s, b) = get(&st, "/v1/demo:run/policy").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let pol: serde_json::Value = serde_json::from_str(&b).unwrap();

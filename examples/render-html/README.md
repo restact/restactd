@@ -18,8 +18,8 @@ A pure **function** verb that renders the bound object's stored `document`
 cargo component build --release        # -> target/wasm32-wasip1/release/render_html.wasm
 ```
 
-Deploy + drive it over the API (or just run the host — `bootstrap_docs` does
-this automatically, and `scripts/seed-docs.sh` does it over REST):
+Deploy + drive it over the API (or just run the host with `RESTACT_SEED_DIRS=examples:docs`, whose
+manifests do this at boot):
 
 ```sh
 curl -X POST --data-binary @target/wasm32-wasip1/release/render_html.wasm \

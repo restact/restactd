@@ -91,7 +91,7 @@ The examples below call the client as `restact`; put `target/debug` on your `PAT
 
 The first build compiles Wasmtime and takes a few minutes. A plain start seeds no example
 content. `make build-all` adds the Python runner and the example verbs, and `make run` starts the
-host with `RESTACT_EXAMPLES=1` (the demo verbs, the example verbs and the main docs pages as objects) and a
+host with `RESTACT_SEED_DIRS` naming the three seed bundles (the demo verbs, the example verbs and the main docs pages as objects) and a
 browser playground at `http://127.0.0.1:8080/playground.html`.
 
 ### Run with Docker
@@ -312,7 +312,7 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 - [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
   library.
 - The built-in site has a demo page at `/demos.html` when the server runs with
-  `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it. Its playground panels and the docs page call the example verbs and `docs/` objects, so they need `RESTACT_EXAMPLES=1` too (also set by `make docker-run`) and return 404 without it.
+  `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it. Its playground panels and the docs page call the example verbs and `docs/` objects, so they need the seed bundles too (`RESTACT_SEED_DIRS`, also set by `make docker-run`) and return 404 without them.
 
 ## Embedding restactd
 
