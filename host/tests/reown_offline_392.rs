@@ -467,7 +467,25 @@ fn scrub_floor(s: &str) -> String {
 }
 
 /// Hold the data directory's lock from this process, with `text` as the holder text.
-fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
+/// The test's hold on the data directory lock. An `flock` belongs to the open file description, so a
+/// child forked by another test thread before its exec keeps a copy of it; dropping releases with
+/// `LOCK_UN`, which frees the description whatever copies exist, not just this descriptor.
+struct Held(std::fs::File);
+
+impl std::ops::Deref for Held {
+    type Target = std::fs::File;
+    fn deref(&self) -> &std::fs::File {
+        &self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn hold(dir: &Path, text: &[u8]) -> Held {
     std::fs::create_dir_all(dir.join("locks")).unwrap();
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -478,7 +496,7 @@ fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
         .unwrap();
     f.write_all(text).unwrap();
     f.try_lock().expect("the test takes the data directory lock");
-    f
+    Held(f)
 }
 
 const SERVER_TEXT: &[u8] = b"{\"holder\":\"server\",\"pid\":1,\"since\":1,\"build\":\"test\"}\n";
