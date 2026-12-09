@@ -15,8 +15,8 @@ truthful.
 - `spec/decisions/*.md` (ADRs) — write a new numbered ADR for any non-obvious decision that isn't
   already recorded; amend an existing one with a dated amendment section rather than rewriting it.
 - `plugins/**/references/*.md` cheat-sheets — edit the canonical source, run `make plugins-sync`,
-  and re-bless with `./plugins/tools/sync-vendored.sh --update-lock` only after reviewing the
-  distilled sheet. Never hand-edit a vendored copy.
+  and edit the distilled sheet or add a `Plugins-Reviewed:` commit trailer after reviewing it
+  (`plugins/tools/check-sources-reviewed.sh`). Never hand-edit a vendored copy.
 - `cli/docs/mcp/SPEC-GAPS.md` when a gap is resolved upstream.
 
 Out of scope: rewriting design intent — you document decisions already made, you don't make new
