@@ -39,7 +39,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   [`lib/run-dir.sh`](lib/run-dir.sh): `run_dir_init <suite>` makes `$RUN_DIR`, and the suite's EXIT trap
   calls `run_dir_finish "$rc"` after the host stops. It is removed on success and kept, with its path printed,
   on failure, an interrupt or a timeout. `make check-suite-run-dirs` rejects a fixed `/tmp` path.
-- [`lib/mono.sh`](lib/mono.sh): `mono_ms` and `mono_s`, a monotonic clock for elapsed-time assertions (a wall-clock step must not change a measured interval); `test-host.sh` sources it, and `make check-static-gates` runs a lint against `$SECONDS`, `date +%s` and `time.time()` bounds. On Linux it reads `/proc/uptime` with no exec. Time a single curl call with its own `-w '%{time_total}'` instead.
+- [`lib/mono.sh`](lib/mono.sh): `mono_ms` and `mono_s`, a monotonic clock for elapsed-time assertions (a wall-clock step must not change a measured interval); `test-host.sh` sources it, and `make check-wallclock-elapsed` (in `make ci-static`) lints against `$SECONDS`, `date +%s` and `time.time()` bounds. On Linux it reads `/proc/uptime` with no exec. Time a single curl call with its own `-w '%{time_total}'` instead.
 - `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`. For an isolating host, which lsof cannot see, also pass `RESTACT_DATA_DIR`: the pid comes from the directory's lock, and is signalled only when the port is still bound and the process is a restactd.
 - `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free, and `m12-listen.sh` needs `HTTP_PORT` (18081); each reaps a stale `restact mcp` bridge there.
 
