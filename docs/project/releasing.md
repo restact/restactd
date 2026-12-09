@@ -115,6 +115,16 @@ The docs job's output is two release assets, `restactd-docs-vVERSION.tar.gz` and
 
 Verify a downloaded asset with `gh attestation verify <file> -R restact/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
 
+## Published releases are immutable
+
+The repository has GitHub's immutable releases turned on. Until a release is published it is a draft, and everything about it can change. Once it is published, its assets and its tag are locked: nothing can add, replace or delete an asset, and the tag cannot be moved or deleted while the release exists. The title, the notes and the pre-release and latest flags stay editable. If a published release is deleted, its tag name can never be used again; a deleted draft's tag name can.
+
+The `publish` job is built around this. It creates the release as a draft, uploads and attests the assets, pushes the images, and publishes with `gh release edit --draft=false --prerelease=…` as its last write. A re-run after a partial failure finds the draft and refreshes it; a re-run after publishing stops before writing anything. Never publish the draft by hand, even one that a failed run left behind; re-run `publish` instead. A hand publish locks whatever assets the draft holds at that moment, and the image push refuses a release that is no longer a draft, so the notes would list image digests that were never pushed. The last step, which sets the pre-release flag, never runs either, so a release candidate would go out as a full release.
+
+A mistake in the notes or the title is fixed by editing them. A wrong asset, or a release cut from the wrong commit, stays as it is: fix it with a new version, the next patch version (or the next `-rc.N` for a candidate), and say in the new release's notes what it replaces. Don't delete the bad release to reuse its tag, because the name cannot come back.
+
+Two tag rulesets cover `refs/tags/v*`: only the maintainers can create a `v*` tag, and no one but an organization admin can move or delete one.
+
 ## Release steps
 
 1. Run the bump script on a branch and review `git diff`.
@@ -124,7 +134,7 @@ Verify a downloaded asset with `gh attestation verify <file> -R restact/restactd
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 6. Approve the `release` environment when `publish` reaches it.
 7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
-8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one.
+8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one. Either needs an organization admin, since the tag ruleset blocks moving and deleting `v*` tags. Only a tag whose release was never published can be handled this way, since a published release's tag name cannot be reused; see [Published releases are immutable](#published-releases-are-immutable).
 
 ## The wasm-runner calibration
 
