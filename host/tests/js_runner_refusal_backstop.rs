@@ -116,3 +116,28 @@ fn a_refusal_after_a_swallowed_overflow_keeps_the_overflows_text() {
     let r = run(sh, &src, &Opts::default());
     assert!(matches!(&r.outcome, Outcome::Returned(s) if s.contains("memory-limit") && s.contains("script stack limit exceeded")), "got {:?}", r.outcome);
 }
+
+/// A refusal, then thousands of disposers that each swallow the stop: the engine ends every call after the refusal
+/// itself, so the walk is finite and the answer is the memory limit, not the instance backstop (a wasm trap).
+#[test]
+fn thousands_of_swallowed_disposers_after_a_refusal_end_memory_limit_not_the_backstop() {
+    let Some(sh) = shared() else { return };
+    let stack = |r: &str| {
+        format!("function invoke(i){{ var s = new DisposableStack(); for (var k = 0; k < 6000; k++) s.defer(function () {{}}); s.defer(function () {{ new Promise(function () {{ {r} }}); }}); s.dispose(); return 'escaped'; }}")
+    };
+    let using = |r: &str| {
+        let mut s = String::from("function invoke(i){ var o = { [Symbol.dispose]() {} }; {");
+        for k in 0..5000 {
+            s.push_str(&format!(" using u{k}=o;"));
+        }
+        s.push_str(&format!(" using last = {{ [Symbol.dispose]() {{ new Promise(function () {{ {r} }}); }} }}; }} return 'escaped'; }}"));
+        s
+    };
+    for (name, src) in [("DisposableStack", stack as fn(&str) -> String), ("using", using as fn(&str) -> String)] {
+        let opts = Opts { fuel: 40_000_000_000, ..Opts::default() };
+        let c = run(sh, &src("0;"), &opts);
+        assert!(returned(&c.outcome).contains("U8(101), U8(115), U8(99)") && !is_memory_limit(&c.outcome), "{name} control: the walk must finish ({:?})", c.outcome);
+        let r = run(sh, &src(REFUSE), &opts);
+        assert!(is_memory_limit(&r.outcome), "{name}: want the memory limit, got {:?}", r.outcome);
+    }
+}
