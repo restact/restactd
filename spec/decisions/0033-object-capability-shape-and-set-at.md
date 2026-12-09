@@ -13,7 +13,7 @@ summary: >-
 [ADR-0023] introduced the gated `object` capability so a verb can act on the server-side data of the
 object it is bound to: `get`/`set` on `this` and `get-at` to read another object by path, all ACL- and
 scope-aware against the runs-as-caller principal. Two pieces were held **reserved** in the
-[capability-interfaces registry](https://github.com/stackumi/restact-specs/blob/main/registries/capability-interfaces.md):
+[capability-interfaces registry](https://github.com/restact/restact/blob/main/registries/capability-interfaces.md):
 
 - **`set-at`** — the *write* counterpart of `get-at` (write a property on another object by path). It
   was deferred as "the confused-deputy case": a verb writing a foreign object must not become a deputy
@@ -110,12 +110,12 @@ Both scripting tiers expose the increment: the JavaScript runner gains `obj.setA
 Per-property binary (non-UTF-8) values: `get`/`set`/`get-at`/`set-at` take and return `string`. Whole-object
 binary values exist via `get-bytes`/`get-bytes-at` ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md)).
 
-## Amendment (2026-11-17, stackumi/restact#148): the child-examination bound
+## Amendment (2026-11-17, restact/restact#148): the child-examination bound
 
 `shape`/`shape-at` examine at most the first 10,000 direct children in sorted path order. The bound counts
 the candidates examined, readable or not, before the per-child read, so it bounds the work whatever a
 principal can read; the readable ones among them are listed. Every backend examines the same children: each
-store produces the byte order itself (the amendment below). The proposed objects-draft text (stackumi/restact#148) sets a floor of 1,000 for any server's
+store produces the byte order itself (the amendment below). The proposed objects-draft text (restact/restact#148) sets a floor of 1,000 for any server's
 limit, and 10,000 is above it. A verb that needs every child pages with `query` ([ADR-0071](0071-verb-object-query.md)).
 
 ## Amendment (2026-11-17, restactd#1583): the children listing and the deadline

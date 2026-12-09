@@ -2,7 +2,7 @@
 
 `restact-conformance` is a black-box test runner for REST:ACT servers. It reads a server's discovery document, checks the behavior every server must have, then checks each optional feature the server advertises. Use it to test restactd, or to test a server you are building.
 
-The source is in [`conformance/`](../../conformance/). The suite is the executable form of the requirements in the [REST:ACT specification](https://github.com/stackumi/restact), and it also serves as the integration test for the reference host.
+The source is in [`conformance/`](../../conformance/). The suite is the executable form of the requirements in the [REST:ACT specification](https://github.com/restact/restact), and it also serves as the integration test for the reference host.
 
 ## Run it against restactd
 

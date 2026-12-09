@@ -7,7 +7,7 @@ summary: >-
 ---
 # ADR-0067 — UI catalog v0.6: the workspace page tree (`pageTree` + `treeItem`)
 
-Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md);
+Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md);
 this record keeps the design choices.
 
 ## Context

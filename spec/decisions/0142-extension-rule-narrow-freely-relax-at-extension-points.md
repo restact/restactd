@@ -9,8 +9,8 @@ summary: >-
 ---
 # ADR-0142 — The extension rule: narrow freely, relax only at the core's extension points (amends ADR-0115 Decision 4)
 
-**Status.** Proposed 2026-11-03. **Origin.** stackumi/restact#40, decision D1 of the spec split. The spec
-text is the core draft's "Extension specifications" section on the split branch (stackumi/restact#64).
+**Status.** Proposed 2026-11-03. **Origin.** restact/restact#40, decision D1 of the spec split. The spec
+text is the core draft's "Extension specifications" section on the split branch (restact/restact#64).
 **Feature token:** none.
 
 **What this ADR amends**
@@ -96,7 +96,7 @@ under the old rule would make the extensions non-conforming.
 - Whether a server that implements delegated tokens or targeted invalidation leaves out the token cannot be seen from
   outside by asking discovery. A black-box suite can still probe each rule's effect: send a bearer credential with the
   reserved `aud`, and look for the two read-set header fields. Review of the text checks each use of an extension point.
-- restactd falls short of three of these rules today, tracked in stackumi/restactd#963: its OIDC path accepts a
+- restactd falls short of three of these rules today, tracked in restact/restactd#963: its OIDC path accepts a
   bearer whose `aud` holds `restact-delegated` on a host that does not advertise `delegated-tokens`, and the
   read-set headers and the hook names do not yet meet the reservations. The rest of what the extensions require is
   behavior it already has.
@@ -118,5 +118,5 @@ Per stackumi ADR-0052: no change to the wire, so none for the HTTP API, the host
 
 ## References
 
-stackumi/restact#40, stackumi/restact#64; ADR-0114, ADR-0115, ADR-0111 (E1, E4), ADR-0083
+restact/restact#40, restact/restact#64; ADR-0114, ADR-0115, ADR-0111 (E1, E4), ADR-0083
 (`targeted-invalidation`), ADR-0087 (secrets mount). The core draft's "Extension specifications" section.

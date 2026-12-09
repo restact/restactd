@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/mono.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # The deploy path compiles an uploaded component in a child process under a memory ceiling and a CPU limit,
 # through a scheduler: slots are leases that outlive the request, each principal queues on its own, a refusal
@@ -161,8 +162,8 @@ entry_of() { # entry_of <file>: the cache entry for exactly these bytes, if any
 }
 vmhwm_kib() { awk '/^VmHWM:/ {print $2}' "/proc/$HOST/status"; }
 no_child_within() { # no_child_within <seconds>
-  local end=$(( $(date +%s) + $1 ))
-  while [ "$(children)" -gt 0 ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.1; done
+  local end=$(( $(mono_s) + $1 ))
+  while [ "$(children)" -gt 0 ] && [ "$(mono_s)" -lt "$end" ]; do sleep 0.1; done
   [ "$(children)" -eq 0 ]
 }
 # sample_children <file>: background sampler of the host's child count every 50 ms; writes the peak to <file>.
@@ -638,8 +639,8 @@ reset_refused_row() {
   ( dep "$(shape honest 7)" rf:parked alice 120 >"$RUN_DIR/rf.dep" 2>&1 ) & dp=$!
   while [ ! -e "$pause/reached" ] && [ $t -lt 100 ]; do sleep 0.1; t=$((t+1)); done
   [ -e "$pause/reached" ] && ok "a deploy is parked in its hand-off, holding the slot" || { bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired; the row proves nothing"; touch "$pause/release"; wait "$dp"; return; }
-  start=$(date +%s.%N)
-  r=$(req POST /admin/reset ops application/json - 60); dt=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
+  start=$(mono_ms)
+  r=$(req POST /admin/reset ops application/json - 60); dt=$(awk -v a="$start" -v b="$(mono_ms)" 'BEGIN{printf "%.1f", (b-a)/1000}')
   [ "${r%% *}" = 503 ] && ok "the reset answers 503 with no slot" || bad "reset with the slot held: $r $(cat "$RUN_DIR/r.body")"
   awk -v t="$dt" 'BEGIN{exit !(t>19 && t<30)}' && ok "after about one backstop (${dt}s)" || bad "the refused reset took ${dt}s, not about 21 s"
   grep -q 'the host is busy compiling; the reset changed nothing; run it again' "$RUN_DIR/r.body" && ok "the body carries the reset's detail" || bad "the 503 body: $(cat "$RUN_DIR/r.body")"
@@ -720,8 +721,8 @@ probe_boot() { # probe_boot <fail-kind> <override|none> -> 0 when the host boots
 probe_rows() {
   say "probe: a failed probe refuses boot; the override covers two checks"
   local t0 end
-  t0=$(date +%s); probe_boot not-enforced none && bad "not-enforced without the override booted" || {
-    [ $(( $(date +%s) - t0 )) -le 15 ] && ok "not-enforced: the host exits within 15 s" || bad "not-enforced: took too long to exit"
+  t0=$(mono_s); probe_boot not-enforced none && bad "not-enforced without the override booted" || {
+    [ $(( $(mono_s) - t0 )) -le 15 ] && ok "not-enforced: the host exits within 15 s" || bad "not-enforced: took too long to exit"
     grep -qi 'not enforced' "$LOG" && grep -q 'RESTACT_COMPILE_ALLOW_UNENFORCED' "$LOG" && ok "its output names the check and the override" || bad "output lacks the check or the override: $(tail -3 "$LOG")"
     test_host_port_in_use "$RESTACT_TEST_PORT" && bad "something listens after a refused boot" || ok "nothing listens on the port"; }
   stop_host
@@ -984,7 +985,6 @@ iso_500_row() {
 isolation_row() {
   say "isolation: the compile cache is required"
   AUTH=0; ISO=process
-  local t0; t0=$(date +%s)
   start_host iso RESTACT_COMPILE_CACHE_DIR=off && bad "isolation with the compile cache off booted" || {
     grep -q 'RESTACT_ISOLATION' "$LOG" && grep -q 'RESTACT_COMPILE_CACHE_DIR' "$LOG" && ok "refused at boot, naming RESTACT_ISOLATION and RESTACT_COMPILE_CACHE_DIR" || bad "refusal does not name both variables: $(tail -3 "$LOG")"
     test_host_port_in_use "$RESTACT_TEST_PORT" && bad "something listens after the refusal" || ok "nothing listens on the port"; }

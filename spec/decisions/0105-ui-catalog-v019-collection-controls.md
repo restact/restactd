@@ -112,7 +112,7 @@ obligation in place are ADR-0074 and ADR-0101 D4.
   emit by asking whether "a pre-v0.19 client" will be reading it.
 - **No discovery token.** Everything here is client capability over ordinary rendering, the
   standing posture since v0.10 (ADR-0063 D4's reasoning). A `catalogVersion` discovery field
-  remains deferred ([`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) §7).
+  remains deferred ([`presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) §7).
 - **No `presentation-verbs.md` change, no WIT, OpenAPI, host code or js-runner change.** The node
   count is unchanged at 40.
 
@@ -134,7 +134,7 @@ obligation in place are ADR-0074 and ADR-0101 D4.
 
 ## Registry text
 
-The normative text lives in [`spec/registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md):
+The normative text lives in [`spec/registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md):
 - the header's ADR list; the typed-entry rule (single-node clause) and the notification rule;
 - the `link` node's `current` row, and the `action` node's carriers sentence;
 - the `dataGrid` preamble and field table (`addRow`), the paragraph on the two single-node slots, the `gridColumn` shape (`sortToggle`, and the amended `sort` row), and `dataGrid` old-client degradation and Since;

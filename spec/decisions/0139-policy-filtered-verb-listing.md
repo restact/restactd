@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0139 — Discovery lists only the verbs a caller may read or invoke (restactd#834)
 
-**Status.** Proposed 2026-11-02; accepted 2026-11-03, with the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment. **Origin.** restactd#834; the spec side is stackumi/restact#47.
+**Status.** Proposed 2026-11-02; accepted 2026-11-03, with the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment. **Origin.** restactd#834; the spec side is restact/restact#47.
 ADR-0108 made verbs private by default and left listing open ("Filtering discovery by policy is not
 decided here"). **Feature token:** none (D9).
 
@@ -28,7 +28,7 @@ decided here"). **Feature token:** none (D9).
   never answered as absent (D8).
 
 **Standard changes**, each needing a maintainer's approval: the draft text under "Standard text",
-including the reversal of the §Resolution sentence that stackumi/restact#35 added; two rows of
+including the reversal of the §Resolution sentence that restact/restact#35 added; two rows of
 `registries/feature-tokens.md`; and the doc comment on `object-shape.verbs` in `wit/object.wit` and
 its copies (ADR-0116). The x-restact schema is unchanged.
 
@@ -47,7 +47,7 @@ its copies (ADR-0116). The x-restact schema is unchanged.
   A `meta` read is refused rather than `404`. The deploy-time function-purity check names a deployed
   action callee, and a call-graph edge's `kind` is resolved against the registry. None of these
   enumerates: each needs the route first.
-- **ADR-0138 P4**, now in the draft's §Resolution through stackumi/restact#35: a server that
+- **ADR-0138 P4**, now in the draft's §Resolution through restact/restact#35: a server that
   withholds a deployed verb from a caller's discovery "MUST answer that caller's invocations of it,
   direct or composed, as for an absent verb". The reference host withheld none, so it never applied.
 
@@ -199,7 +199,7 @@ which Mem, Fs and PostgreSQL already answer alike. Every test cell below runs on
 
 ## Standard text
 
-For stackumi/restact#47, against the draft on `main`:
+For restact/restact#47, against the draft on `main`:
 
 1. **§Discovery**, first paragraph: "and the available verbs" becomes "and the verbs available to
    the caller". After the bullet list, a new paragraph:
@@ -363,7 +363,7 @@ Where:
 
 Each step's brief carries the CLAUDE.md context-hygiene block. Steps 2 and 3 run in parallel.
 
-1. **Approval** (orchestrator): the maintainer accepts this ADR, the Standard text (a stackumi/restact PR for
+1. **Approval** (orchestrator): the maintainer accepts this ADR, the Standard text (a restact/restact PR for
    #47), the registry rows and the WIT comment.
 2. **Host and conformance tests** (test-engineer): the cargo cells, the `http_tests.rs` flip and the
    conformance checks. Done when each fails for the right reason on today's host.
@@ -392,7 +392,7 @@ caller", with a comment citing this ADR.
 
 ## References
 
-restactd#834, #460, #511; stackumi/restact#47, #35; ADR-0033, ADR-0044, ADR-0054, ADR-0055,
+restactd#834, #460, #511; restact/restact#47, #35; ADR-0033, ADR-0044, ADR-0054, ADR-0055,
 ADR-0084, ADR-0092, ADR-0093, ADR-0102, ADR-0108, ADR-0109, ADR-0111, ADR-0116, ADR-0137, ADR-0138.
 Code in `host/src/`: `discovery.rs`, `openapi_doc.rs`, `mcp_facet.rs`, `registry.rs`, `policy.rs`,
 `executors.rs` (`ExecutorReaders`), `process_exec.rs`, `wasm_exec/data.rs` (`shape`), `edge_auth.rs`

@@ -12,7 +12,7 @@ you who you are in every phase.
 
 ## Your lens
 
-The standard itself. The spec lives in the sibling repo stackumi/restact (checkout: see CLAUDE.md): `restact/concepts.md`, the Internet-Draft
+The standard itself. The spec lives in the sibling repo restact/restact (checkout: see CLAUDE.md): `restact/concepts.md`, the Internet-Draft
 (`restact/draft-byrd-restact-protocol-00.md`), `restact/presentation-verbs.md`, `restact/registries/`. Here: the
 ADRs in `spec/decisions/`, the WIT package (`wit/`), the x-restact schema (`openapi/`) and
 the conformance suite (`conformance/`, the executable definition of "compliant"). You know it deeply
