@@ -69,6 +69,10 @@ fn decl() -> HttpDecl {
     HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }
 }
 
+// A cell parks a frame at the gate while it runs other requests; a wall the hold can pass ends the frame as Timeout
+// on a loaded runner, so the cells' own wall is far above any hold.
+const WALL_MS: u64 = 60_000;
+
 /// Register the probe as `object:verb`, owned by alice, with the data, compose and event capabilities and an
 /// edge to each of `calls`. `http` is the deployment's declaration; `None` is a verb that is not an HTTP verb.
 fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Option<HttpDecl>, calls: &[&str]) {
@@ -80,7 +84,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
             owner_authored: false,
             sha256: SHA.to_string(),
             kind,
-            limits: Limits::default(),
+            limits: Limits { wall_clock_ms: WALL_MS, ..Limits::default() },
             imports: [
                 "rest-act:plugin/request@0.1.0",
                 "rest-act:plugin/response@0.1.0",
@@ -354,10 +358,13 @@ fn gate(e: &WasmtimeExecutor, route: &str) -> Gate {
     let (reached_tx, reached) = mpsc::channel();
     let (release, release_rx) = mpsc::channel::<()>();
     let (reached_tx, release_rx) = (std::sync::Mutex::new(reached_tx), std::sync::Mutex::new(release_rx));
-    native(
-        e,
+    let (object, _) = split_route(route);
+    seed(e, object, None);
+    let mut spec = NativeVerbSpec::new(VerbKind::Function, Policy::owner_only("alice"));
+    spec.limits.wall_clock_ms = WALL_MS;
+    e.register_native_verb(
         route,
-        VerbKind::Function,
+        spec,
         Arc::new(move |_ctx: &mut NativeCtx| {
             reached_tx.lock().unwrap().send(()).ok();
             // A released or abandoned gate both end the wait; the 20 s bound keeps a broken test from hanging.
