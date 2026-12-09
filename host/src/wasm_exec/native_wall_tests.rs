@@ -272,7 +272,7 @@ fn wasm_root_native_child(atomic: bool, child_ms: u64) -> (Result<Vec<u8>, Invok
     e.object_put("wf", &alice(), seed.clone(), None).unwrap();
     e.object_put("wl/1", &alice(), seed, None).unwrap();
     let child: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
-        // The bound write is buffered before the sleep, so only the verdict can drop it.
+        // The bound write is buffered before the sleep; the late foreign write is refused, so nothing persists.
         ctx.set("title", "bound")?;
         std::thread::sleep(Duration::from_millis(child_ms));
         ctx.set_at("wf", "title", "v")?;
