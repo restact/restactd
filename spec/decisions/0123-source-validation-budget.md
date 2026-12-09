@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0123 — Source validation budget and timeout status (restact#491)
 
+Amended by [ADR-0193](0193-startup-seeding.md) (D9): a seeded script is validated under the fixed seed backstop, not the upload window.
+
 Accepted 2026-10-21. Amends [ADR-0024](0024-js-scripting-embed-interpret.md) and
 [ADR-0025](0025-python-scripting-tier-monty.md).
 

@@ -2,8 +2,8 @@
 # Static self-test for the image scripts (restact#525): no Docker needed.
 #   - each script refuses a missing or empty IMAGE with exit 2 (usage, not a verdict);
 #   - docker.yml is dispatch-only (no push trigger, no docker push), runs both scripts on the build and is
-#     routed to arc-restact with the guard (restact#485 T11);
-#   - negatives: a workflow missing a script step, with a push trigger, pushing, or on a hosted literal, is rejected;
+#     on the pinned hosted label with no runner-refusal step (restact#485 T11, restactd#2024);
+#   - negatives: a workflow missing a script step, with a push trigger, pushing, on a floating or routed label, or with a refusal step, is rejected;
 #   - `make image-check` runs both.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
@@ -30,19 +30,16 @@ for pat in ('docker push', 'push: true', '--push', 'docker/login-action', 'ghcr.
     assert pat not in text, pat
 PY
 }
-# routed_ok FILE: every job is the routed arc-restact expression with the fail-closed guard first.
-routed_ok() {
+# hosted_ok FILE: every job runs on the pinned hosted label, and no step refuses a non-hosted runner.
+hosted_ok() {
   python3 -I - "$1" <<'PY'
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1]))
-want = "${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}"
 assert d['jobs']
 for n, j in d['jobs'].items():
-    assert j.get('runs-on') == want, (n, j.get('runs-on'))
-    g = j['steps'][0]
-    assert str(g.get('if', '')).replace(' ', '') == "${{runner.environment!='github-hosted'}}", n
-    assert (g.get('env') or {}).get('GH_TOKEN') == '${{ github.token }}', n
-    assert 'gh api "repos/$GITHUB_REPOSITORY" --jq .private' in g.get('run', '') and 'exit 1' in g.get('run', ''), n
+    assert j.get('runs-on') == 'ubuntu-26.04', (n, j.get('runs-on'))
+    for s in j.get('steps', []):
+        assert 'runner.environment' not in str(s.get('if', '')), n
 PY
 }
 
@@ -76,9 +73,9 @@ usage_about "image-boot-smoke --release without the expectation flags is a usage
 grep -q 'test-image-release-mode.sh' Makefile && ok "the Makefile runs test-image-release-mode.sh" || bad "no Makefile target runs scripts/ci/test-image-release-mode.sh"
 
 # docker.yml is the dispatch-only dev validation (restact#485 T11): no push trigger, no image push,
-# both image checks on the build, routed to arc-restact with the guard.
+# both image checks on the build, on the pinned hosted label.
 dispatch_only "$W" 2>/dev/null && ok "docker.yml is workflow_dispatch only and never pushes" || bad "docker.yml has a push/tag/pull_request trigger or pushes an image"
-routed_ok "$W" 2>/dev/null && ok "docker.yml runs on the routed arc-restact expression with the guard first" || bad "docker.yml is not routed to arc-restact with the guard first"
+hosted_ok "$W" 2>/dev/null && ok "docker.yml runs on ubuntu-26.04 with no runner-refusal step" || bad "docker.yml is not on ubuntu-26.04, or still carries a runner-refusal step"
 
 # Negatives: each mutation must really change the file (else the case is vacuous), and the same
 # predicates must reject it.
@@ -103,12 +100,16 @@ if mutant docker-push 's/^      - run: scripts\/ci\/image-structure.sh \(.*\)$/ 
   dispatch_only "$tmp/docker-push.yml" 2>/dev/null && bad "a workflow that runs docker push was accepted" \
     || ok "a workflow that runs docker push is rejected"
 fi
-if mutant guard-no-api 's/gh api "repos\/\$GITHUB_REPOSITORY" --jq .private/echo true/'; then
-  routed_ok "$tmp/guard-no-api.yml" 2>/dev/null && bad "a refusal step that never asks the API was accepted" \
-    || ok "a refusal step that never asks the API is rejected"
+if mutant refusal-step 's/^    steps:$/    steps:\n      - name: refuse a non-hosted runner unless the repository is private\n        if: ${{ runner.environment != '"'"'github-hosted'"'"' }}\n        run: exit 1/'; then
+  hosted_ok "$tmp/refusal-step.yml" 2>/dev/null && bad "a runner-refusal step was accepted" \
+    || ok "a runner-refusal step is rejected"
 fi
-if mutant hosted-literal "s/runs-on: \${{ github.event.repository.private == true \&\& 'arc-restact' || 'ubuntu-latest' }}/runs-on: ubuntu-latest/"; then
-  routed_ok "$tmp/hosted-literal.yml" 2>/dev/null && bad "a hosted-literal runner was accepted" \
-    || ok "a hosted-literal runner is rejected"
+if mutant floating-label 's/runs-on: ubuntu-26\.04/runs-on: ubuntu-latest/'; then
+  hosted_ok "$tmp/floating-label.yml" 2>/dev/null && bad "a floating label was accepted" \
+    || ok "a floating label is rejected"
+fi
+if mutant routed-label "s/runs-on: ubuntu-26\.04/runs-on: \${{ github.event.repository.private == true \&\& 'arc-restact' || 'ubuntu-latest' }}/"; then
+  hosted_ok "$tmp/routed-label.yml" 2>/dev/null && bad "a visibility-routed expression was accepted" \
+    || ok "a visibility-routed expression is rejected"
 fi
 exit "$fail"

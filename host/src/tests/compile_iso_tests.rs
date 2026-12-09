@@ -329,15 +329,29 @@ fn only_instance(root: &Path) -> String {
 }
 
 /// Whether another open file description holds a lock on `path` (a non-blocking exclusive lock is refused).
-fn locked(path: &Path) -> bool {
+pub(crate) fn locked(path: &Path) -> bool {
     let f = File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => false,
+    probe_locked(&f, path)
+}
+
+/// Takes the lock on `f` to see whether it is free, and gives it back with an explicit unlock. Closing is not
+/// enough: a child another test forks meanwhile holds a copy of the descriptor until it execs, the lock lives on the
+/// shared open file description, and it would outlive the close.
+fn probe_locked(f: &File, path: &Path) -> bool {
+    match rustix::fs::flock(f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            unlock(f);
+            false
+        }
         Err(e) => {
             assert_eq!(e, rustix::io::Errno::WOULDBLOCK, "flock {}", path.display());
             true
         }
     }
+}
+
+fn unlock(f: &File) {
+    rustix::fs::flock(f, rustix::fs::FlockOperation::Unlock).expect("unlock");
 }
 
 fn is_instance_id(s: &str) -> bool {
@@ -413,10 +427,12 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
     a.flag("gate.1");
     let held = a.start(&ra);
     a.child_spawned(1, "host A's first compile");
-    assert!(b.invoke(&rb).is_ok(), "host B's compile ran while host A's one slot was held: B's pool is its own");
+    let r = b.invoke(&rb);
+    assert!(r.is_ok(), "host B's compile ran while host A's one slot was held: B's pool is its own: {r:?}");
     assert_eq!(b.spawned(), 1, "host B compiled in a child of its own");
     a.flag("go.1");
-    assert!(held.join().unwrap().is_ok());
+    let r = held.join().unwrap();
+    assert!(r.is_ok(), "{r:?}");
 }
 
 // --------------------------------------------------------------------------------------- the sweep
@@ -471,8 +487,8 @@ fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
     let second = h.start(&r);
     h.stays_at(1, 700, "the second worker's ask waits on the first's compile instead of starting another");
     h.flag("go.1");
-    assert!(first.join().unwrap().is_ok(), "the first worker's invocation succeeds");
-    assert!(second.join().unwrap().is_ok(), "the second worker's invocation succeeds");
+    { let r = first.join().unwrap(); assert!(r.is_ok(), "the first worker's invocation succeeds: {r:?}"); }
+    { let r = second.join().unwrap(); assert!(r.is_ok(), "the second worker's invocation succeeds: {r:?}"); }
     assert_eq!(h.spawned(), 1, "one child compiled the sha for both workers");
     assert!(
         std::fs::read_dir(h.cache.join("v1")).unwrap().flatten().any(|d| d.path().join(format!("{}.cwasm", crate::store::sha256_hex(&b))).is_file()),
@@ -486,7 +502,8 @@ fn a_compile_child_inherits_no_slot_or_liveness_descriptor() {
     let (r, b) = verb("a", 141);
     let seed = Seed::new(&[(&r, b)]);
     let h = boot(&seed, 1, true);
-    assert!(h.invoke(&r).is_ok());
+    let out = h.invoke(&r);
+    assert!(out.is_ok(), "{out:?}");
     assert_eq!(h.spawned(), 1, "the parent compiled in a child");
     let fds = std::fs::read_to_string(h.dir().join("fds.1")).unwrap();
     assert!(fds.lines().count() >= 3, "the stub listed its descriptors: {fds}");
@@ -511,7 +528,8 @@ fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_
     assert!(slot.is_file(), "the pool's one slot is {}", slot.display());
     assert!(locked(&slot), "the parent holds the slot file while its child compiles");
     h.flag("go.1");
-    assert!(first.join().unwrap().is_ok());
+    let r = first.join().unwrap();
+    assert!(r.is_ok(), "{r:?}");
     let end = Instant::now() + Duration::from_secs(5);
     while locked(&slot) {
         assert!(Instant::now() < end, "the slot file is released when the compile ends");
@@ -523,9 +541,39 @@ fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::NonBlockingLockExclusive).expect("the slot is free");
     let second = h.start(&rb);
     h.stays_at(1, 800, "a compile started while an outside holder had the only slot");
+    unlock(&holder);
     drop(holder);
-    assert!(second.join().unwrap().is_ok(), "the invocation proceeds once the slot is freed");
+    { let r = second.join().unwrap(); assert!(r.is_ok(), "the invocation proceeds once the slot is freed: {r:?}"); }
     assert_eq!(h.spawned(), 2);
+}
+
+/// Kills and reaps its child on drop, so a failed assertion never leaves it running.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+#[test]
+fn a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor() {
+    // A child that inherited the probe's descriptor (another test forking at that moment) must not keep the probe's lock.
+    let dir = tempfile::tempdir().unwrap();
+    let slot = dir.path().join("probe.lock");
+    File::create(&slot).unwrap();
+    let probe = File::open(&slot).unwrap();
+    // The child's stdin is a duplicate of the probe's open file description, so it holds the descriptor like a fork would.
+    let _child = Reaped(
+        std::process::Command::new("sleep").arg("30").stdin(probe.try_clone().unwrap()).spawn().expect("spawn sleep"),
+    );
+
+    assert!(!probe_locked(&probe, &slot), "the slot is free when probed");
+    drop(probe);
+    let taker = File::open(&slot).unwrap();
+    rustix::fs::flock(&taker, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the slot is free at once although a child still holds the probe's descriptor");
 }
 
 #[test]

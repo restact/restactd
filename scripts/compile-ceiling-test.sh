@@ -125,11 +125,11 @@ start_host() {
   local a=(); [ "${AUTH:-0}" = 1 ] && a=(RESTACT_JWT_SECRET="$SECRET")
   local i=(); [ -n "${ISO:-}" ] && i=(RESTACT_ISOLATION=process)
   local rt=() f2
-  for f2 in "RESTACT_JS_RUNNER_WASM=$JS_RUNNER" "RESTACT_PY_RUNNER_WASM=$PY_RUNNER" "RESTACT_DEMO_WASM=$DEMO"; do
+  for f2 in "RESTACT_JS_RUNNER_WASM=$JS_RUNNER" "RESTACT_PY_RUNNER_WASM=$PY_RUNNER"; do
     [ -f "$ROOT/${f2#*=}" ] && rt+=("${f2%%=*}=$ROOT/${f2#*=}")
   done
   local db=(); [ "${PGLEG:-}" = 1 ] && db=(RESTACT_DATABASE_URL="$PG_URL")
-  ( cd "$RUN_DIR/cwd" && exec env RESTACT_DATA_DIR="$DATA" RESTACT_COMPILE_CACHE_DIR="$CACHE" "${rt[@]}" RESTACT_EXAMPLES=0 RESTACT_OBJECT_BINDING=implicit \
+  ( cd "$RUN_DIR/cwd" && exec env RESTACT_DATA_DIR="$DATA" RESTACT_COMPILE_CACHE_DIR="$CACHE" "${rt[@]}" RESTACT_SEED_DIRS= RESTACT_OBJECT_BINDING=implicit \
       RESTACT_MAX_WASM_INFLIGHT=64 "${a[@]}" "${i[@]}" "${db[@]}" "$@" "$BIN" ) >"$LOG" 2>&1 &
   HOST=$!
   local n
@@ -562,6 +562,17 @@ property_nocache_rows() {
 }
 
 # --------------------------------------------------------------------------- the reset, more rows
+# seed_bundle: a temporary examples bundle (the demo, the $ALT renderer, the six playground scripts) whose
+# directories are named by RESTACT_SEED_DIRS; the host runs from $RUN_DIR/cwd, so only absolute directories reach it.
+# Copies, not links: a seed file may not leave its directory (ADR-0193).
+seed_bundle() {
+  SB="$RUN_DIR/seed"; rm -rf "$SB"; mkdir -p "$SB/examples/demo/target/wasm32-wasip1/release" "$SB/examples/render-html/target/wasm32-wasip1/release"
+  cp "$ROOT/$DEMO" "$SB/examples/demo/target/wasm32-wasip1/release/demo.wasm"
+  cp "$ROOT/$ALT" "$SB/examples/render-html/target/wasm32-wasip1/release/render_html.wasm"
+  cp "$ROOT/examples/restact-seed.json" "$SB/examples/"
+  cp -R "$ROOT/site/examples" "$SB/site-examples"
+}
+
 # reset_smoke <label>: every built-in of the examples host answers its call.
 reset_smoke() {
   local a=(-H "Authorization: Bearer $(mint alice)") out
@@ -579,8 +590,8 @@ reset_smoke() {
 reset_tight_window_row() {
   [ -n "${ISO:-}" ] && return 0
   say "reset: built-in examples under a 100 ms source-validation window"
-  AUTH=1; local r
-  start_host rw RESTACT_ADMIN_RESET=sub:ops RESTACT_SOURCE_VALIDATE_WALL_MS=100 RESTACT_COMPILE_CACHE_DIR=off RESTACT_EXAMPLES=1 RESTACT_SITE_DIR="$ROOT/site" RESTACT_DOCS_DIR="$ROOT/docs" RESTACT_RENDER_WASM="$ROOT/$ALT" || { bad "tight-window host did not boot"; return; }
+  AUTH=1; local r; seed_bundle
+  start_host rw RESTACT_ADMIN_RESET=sub:ops RESTACT_SOURCE_VALIDATE_WALL_MS=100 RESTACT_COMPILE_CACHE_DIR=off RESTACT_SEED_DIRS="$SB/examples:$SB/site-examples:$ROOT/docs" || { bad "tight-window host did not boot"; return; }
   reset_smoke "tight window, before any reset"
   r=$(req POST /admin/reset ops application/json - 300)
   [ "${r%% *}" = 200 ] && ok "the reset under the tight window answers 200 (${r#* }s)" || bad "reset under the tight window: $r $(cat "$RUN_DIR/r.body")"
@@ -592,8 +603,8 @@ reset_tight_window_row() {
 reset_default_rows() {
   [ -n "${ISO:-}" ] && return 0
   say "reset: at the defaults"
-  AUTH=1; local r rp
-  start_host rd RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_CACHE_DIR=off RESTACT_EXAMPLES=1 RESTACT_SITE_DIR="$ROOT/site" RESTACT_DOCS_DIR="$ROOT/docs" RESTACT_RENDER_WASM="$ROOT/$ALT" || { bad "defaults host did not boot"; return; }
+  AUTH=1; local r rp; seed_bundle
+  start_host rd RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_CACHE_DIR=off RESTACT_SEED_DIRS="$SB/examples:$SB/site-examples:$ROOT/docs" || { bad "defaults host did not boot"; return; }
   reset_smoke "before any reset"
   r=$(req POST /admin/reset ops application/json - 300)
   [ "${r%% *}" = 200 ] && ok "the reset at the defaults answers 200 (${r#* }s)" || bad "reset at the defaults: $r $(cat "$RUN_DIR/r.body")"

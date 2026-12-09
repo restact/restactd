@@ -269,9 +269,9 @@ export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 if leg inproc; then
 run_against "in-process executor" \
-  env $MCP_ON RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  env $MCP_ON RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
 core_minimal "in-process executor" \
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
 fi
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
@@ -279,12 +279,12 @@ if leg iso; then
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker" \
   env $MCP_ON RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
-  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
 rm -rf "$DATA"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 core_minimal "process-isolation worker" \
   env RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
-  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
 rm -rf "$DATA"
 fi
 
@@ -296,10 +296,10 @@ if [ -n "$ALICE" ] && leg objbind; then
   export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/WRITE-AUTHORITY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM,AUTHZ/ROOT-SCOPE' RESTACT_CONFORMANCE_NO_SETUP=1
   CONF_REQUIRE=object-binding,ancestor-creation-guard HV_REQ=
   run_against "strict binding, in-process executor" \
-    env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
   run_against "strict binding, process-isolation worker" \
-    env RESTACT_OBJECT_BINDING=strict RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    env RESTACT_OBJECT_BINDING=strict RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
   rm -rf "$DATA"
   unset RESTACT_CONFORMANCE_ONLY RESTACT_CONFORMANCE_NO_SETUP CONF_REQUIRE HV_REQ
 fi
@@ -318,7 +318,7 @@ strict_leg() {
   start_host "strict $label" \
     env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
     RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
-    ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} ./target/debug/restactd
   for run in core http-verbs read-tier coupled-authz; do
     out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
     case "$run" in
@@ -365,7 +365,7 @@ webhook_leg() {
     env RESTACT_MCP=1 RESTACT_VERB_HTTP_HANDLERS=on RESTACT_WEBHOOK_VERIFICATION=on RESTACT_OBJECT_BINDING=implicit \
     RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DATA_DIR="$data/store" ${iso:+RESTACT_ISOLATION=process} \
     RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
-    RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
   RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS-BIRTH' RESTACT_CONFORMANCE_NO_SETUP=1 \
     RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH=ws/1/secrets RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
@@ -394,7 +394,7 @@ httpoff_leg() {
   data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-httpoff.XXXXXX")"
   start_host "httpoff $label" \
     env RESTACT_VERB_HTTP_HANDLERS=0 RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
-    RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-httpoffout.XXXXXX")"
   HV_REQ= RESTACT_CONFORMANCE_ONLY='OPT/HTTPV-ABSENT' RESTACT_CONFORMANCE_NO_SETUP=1 conf >"$out" 2>&1 || echo "FAIL ($label httpoff): the absent-token check failed"
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
@@ -419,7 +419,7 @@ identreal_leg() {
   data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-identreal.XXXXXX")"
   start_host "identreal $label" \
     env RESTACT_OBJECT_BINDING=implicit RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
-    RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+    RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-identrealout.XXXXXX")"
   HV_REQ= RESTACT_CONFORMANCE_ONLY='IDENT/,AUTHZ/DELEG-ACTOR,OBJ/SET-SUBJECT,DISC/IDENTITY' RESTACT_CONFORMANCE_NO_SETUP=1 \
     CONF_REQUIRE=identity-real,identity-subject-kind conf >"$out" 2>&1 || echo "FAIL ($label identreal): the identity checks failed"

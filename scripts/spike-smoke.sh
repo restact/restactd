@@ -1258,7 +1258,7 @@ check_body "discovery advertises prop-matchers" "prop-matchers" "$B/.well-known/
 check_body "discovery advertises compose-patterns" "compose-patterns" "$B/.well-known/restact"
 check_body "discovery advertises runs-as-owner" "runs-as-owner" "$B/.well-known/restact"
 
-say "Docs render (object capability + data plane + produces; bootstrap_docs deploys docs:renderHTML/renderPDF)"
+say "Docs render (object capability + data plane + produces; the examples seed bundle deploys docs:renderHTML/renderPDF)"
 # Renders a committed fixture of fixed size, never a live docs/*.md page, so a prose edit
 # can neither change this verdict nor push the render past the verb deadline (restact#372).
 RENDER_FIXTURE=scripts/fixtures/docs/render-sample.md

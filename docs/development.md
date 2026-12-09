@@ -80,7 +80,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make build` | `cargo build -p restactd`, then `cargo build -p restact` (the client), debug |
 | `make build-release` | `cargo build -p restactd --release` |
 | `make build-all` | host + the example verbs + both scripting-tier runners |
-| `make run` | `RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd`, the host with the example content and the built-in site (`make kill` stops a running instance) |
+| `make run` | `RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd`, the host with the example content and the built-in site (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
@@ -96,7 +96,7 @@ Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
 ```sh
 cargo build -p restactd          # or: make build
 cargo run   -p restactd          # serves the API on :8080; `make run` adds the site
-                                      # and the example content (RESTACT_BUILTIN_SITE=1, RESTACT_EXAMPLES=1)
+                                      # and the example content (RESTACT_BUILTIN_SITE=1, RESTACT_SEED_DIRS=examples:site/examples:docs)
 ```
 
 Build `restactd` and `restact` with separate commands. A single `cargo build -p restactd -p restact`
@@ -220,8 +220,9 @@ unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-
 suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
 on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final
 `suites` job. It passes when the gate and both suites jobs succeeded, or when the classifier skipped them
-on purpose (a docs-only change). A part that was skipped behind a red gate fails it, and so does a
-cancelled run: the job runs even then, because GitHub counts a skipped required check as passing. Each later push runs
+on purpose (a docs-only change). A part that was skipped behind a red gate or cancelled in a live run fails
+it. In a cancelled run the job ends cancelled, which still blocks a merge without showing a red failure.
+Each later push runs
 the heavy jobs again and cancels the earlier run, so a draft is a cheap place for work in progress. On
 `main` a run that has started always finishes: it is the integration check, and only `main` saves the rust
 caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
@@ -232,19 +233,17 @@ cancels or waits behind a push to `main`. A red nightly is a real break on merge
 Its verdict is reported on its own: the last-green lookup behind the docs-only skip counts push runs only, so a
 nightly never becomes the base.
 
-Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
-runs, and pull requests, forks included. The self-hosted runners serve the repository only while it is
-private and are not registered to it once it is public. That registration is the
-control; the workflow files enforce nothing, because a pull request runs its own copy of them. The
-`runs-on` expression in [`ci.yml`](../.github/workflows/ci.yml) reads `github.event.repository.private`
-and picks the self-hosted runner only when it is `true`, so the flip needs no workflow edit, and an
-unknown value runs hosted. GitHub puts the repository's details in the payload of scheduled runs too
-([changelog](https://github.blog/changelog/2022-09-27-github-actions-additional-information-available-in-github-event-payload-for-scheduled-workflow-runs)).
-Each self-hosted job opens with a step that asks the API whether the repository is private and fails
-unless the answer is exactly `true` (a guard against our own misconfiguration), and
-`make check-runner-routing` pins the expression and that step, word for word, in every routed job. The hosted runners are smaller than the self-hosted
-ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
-before treating it as a regression.
+Every CI job runs on GitHub-hosted runners: pushes, scheduled and manual runs, and pull requests, forks
+included. Each `runs-on` is a pinned image label (`ubuntu-26.04`, or a pinned macOS or Arm label in the release
+matrix), never `*-latest`, so an image move arrives as a deliberate pull request. `make check-runner-routing`
+refuses `self-hosted`, `arc-*`, `*-latest`, a variable or any other expression in a `runs-on`, and a matrix
+whose values are not all on its allowlist; it also refuses a job with no `timeout-minutes`. A hosted VM is
+smaller than a workstation, so a timing-sensitive test can fail there where it passes locally. A re-run may
+unblock a pull request only alongside a filed issue: a flaky failure is a bug to root-cause, not to retry away.
+
+The real control is that the restact org registers no self-hosted runner, so a pull request's
+`runs-on: self-hosted` has no runner to land on. `check-runner-routing` keeps the workflow files honest; a pull
+request runs its own copy of it, so it is hygiene on the trusted branch, not the boundary.
 
 Once a week, [`weekly-package.yml`](../.github/workflows/weekly-package.yml) checks that every crate
 we publish would still publish: `make package-check-verify` builds each workspace crate from its own
@@ -311,8 +310,7 @@ No suite stops its lane at the first failure; the step fails if any suite failed
 suite's log is replayed in a collapsible group, cut to its first 200 and last 2,000 lines with a marker naming the
 elided count. The whole log stays in the lane directory, and goes in the `suite-lanes` artifact when the step fails.
 A failure adds an error annotation with its last `FAIL` lines. The step summary lists wall time per suite, with CPU
-throttling where the cgroup sets a CPU quota in `cpu.max`, and steal time from `/proc/stat` where it doesn't, as on
-a hosted VM. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
+steal time from `/proc/stat`, the contention figure a hosted VM offers. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
 the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
 the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and
 end CPU probes (`scripts/ci/cpu-probe.sh`) print the same counters, and on a VM also the CPU model, `nproc`, load,

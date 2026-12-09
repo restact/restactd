@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   classify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       heavy: ${{ steps.c.outputs.heavy }}
@@ -24,7 +24,7 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
   static:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
     timeout-minutes: 15
     steps:
@@ -33,19 +33,19 @@ jobs:
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o x \
             https://example.invalid/x
   plugins-static:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
       - run: make plugins-check
   supply-chain:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
     timeout-minutes: 10
     steps:
       - run: make deny
   lint-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 45
@@ -53,7 +53,7 @@ jobs:
       - run: make clippy
   gate:
     name: compile gate (check-unsafe + workspace clippy)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 15
@@ -70,7 +70,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
   suites-host:
     name: restactd tests (JS + Python required)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 70
@@ -92,7 +92,7 @@ jobs:
       - run: scripts/ci/host-tests.sh
   suites-lanes:
     name: black-box suites (JS + Python required)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 75 }}
@@ -123,9 +123,9 @@ jobs:
           path: lanes/*.log
   suites:
     name: spike-smoke + conformance (JS + Python required)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [classify, gate, suites-host, suites-lanes]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -133,21 +133,21 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: scripts/ci/ci-result.sh "$NEEDS"
   postgres:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 35
     steps:
       - run: make postgres-test
   otel:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 25
     steps:
       - run: make otel-tests
   wasm-runner:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [classify, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 30

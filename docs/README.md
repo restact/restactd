@@ -34,7 +34,7 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 ## Operate
 
 [Production checklist](operate/production.md), [Docker](operate/docker.md),
-[storage](operate/storage.md), [observability](operate/observability.md), [performance](operate/performance.md) and
+[storage](operate/storage.md), [seeding content at startup](seeding.md), [observability](operate/observability.md), [performance](operate/performance.md) and
 [troubleshooting](operate/troubleshooting.md).
 
 ## Reference

@@ -317,27 +317,22 @@ has_line "line-201" && { echo "FAIL over: line-201 (the elided line) was printed
 grep -qxF "$(marker 1 over)" "$T/out.txt" || { echo "FAIL over: no marker '$(marker 1 over)'"; cap_ok=0; }
 [ "$cap_ok" = 1 ] && echo "ok   replay: one line over the cap elides exactly one" || fail=1
 
-# --- the summary shows steal where there is no cgroup quota (a hosted VM), the throttling where there is ---
+# --- the summary shows steal, never cgroup throttling: a hosted VM has no quota ---
 # The entry rewrites the fake counters, so the delta over its run is known: steal 100 of 1000 jiffies.
-# A VM's cgroup root has cpu.stat (with zero throttling) and no cpu.max; a pod with no limit has cpu.max "max".
-mkdir -p "$T/vm/proc" "$T/vm/nocg" "$T/vm/unlimited"
-printf 'usage_usec 168246236482\nuser_usec 138661846486\nsystem_usec 29584389996\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n' | tee "$T/vm/nocg/cpu.stat" >"$T/vm/unlimited/cpu.stat"
-echo 'max 100000' >"$T/vm/unlimited/cpu.max"
+mkdir -p "$T/vm/proc" "$T/vm/nocg" "$T/vm/cg"
+printf 'usage_usec 168246236482\nuser_usec 138661846486\nsystem_usec 29584389996\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n' >"$T/vm/nocg/cpu.stat"
 echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
-runner "no cgroup quota: the summary column shows steal" pass "A|vm|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"" 'vm PASS' \
+runner "the summary column shows steal" pass "A|vm|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"" 'vm PASS' \
   RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/nocg" GITHUB_STEP_SUMMARY="$T/vm/summary.md"
 if grep -qE '^\| lane \| suite \| result \| wall \| .*steal' "$T/vm/summary.md" && grep -qE '^\| A \| vm \| PASS \| [0-9.]+m \| .*steal 10\.0%' "$T/vm/summary.md"; then echo "ok   summary: steal column with the entry's delta"
 else echo "FAIL summary: no steal column or value (want 'steal 10.0%' in the vm row)"; cat "$T/vm/summary.md" 2>/dev/null | head -12; fail=1; fi
 if grep -qiE 'throttl|periods' "$T/vm/summary.md" || grep -qE 'throttled' "$T/out.txt"; then echo "FAIL summary: a VM row reports cgroup throttling"; fail=1; else echo "ok   summary: no cgroup throttling claimed on a VM"; fi
+# Even a cgroup that carries a quota and moves its counters is not read: the row shows steal.
 echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
-runner "a cgroup with cpu.max max has no quota: steal, not throttling" pass "A|unl|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"" 'unl PASS .*cpu steal 10\.0%' \
-  RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/unlimited" GITHUB_STEP_SUMMARY="$T/vm/summary3.md"
-grep -qE '^\| A \| unl \| PASS \| [0-9.]+m \| steal 10\.0%' "$T/vm/summary3.md" && ! grep -qi 'throttl' "$T/vm/summary3.md" && echo "ok   summary: an unlimited pod shows steal" || { echo "FAIL summary: an unlimited pod row"; cat "$T/vm/summary3.md" 2>/dev/null | head; fail=1; }
-echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
-mkdir -p "$T/vm/cg"; printf 'nr_periods 10\nnr_throttled 0\nthrottled_usec 0\n' >"$T/vm/cg/cpu.stat"; echo '50000 100000' >"$T/vm/cg/cpu.max"
-runner "a cgroup quota: the throttling delta is read from CPU_PROBE_CGROUP" pass "A|thr|printf 'nr_periods 20\\nnr_throttled 4\\nthrottled_usec 2000000\\n' >\"$T/vm/cg/cpu.stat\"" 'thr PASS .*cpu throttled: 4 periods / 2000 ms' \
+printf 'nr_periods 10\nnr_throttled 0\nthrottled_usec 0\n' >"$T/vm/cg/cpu.stat"; echo '50000 100000' >"$T/vm/cg/cpu.max"
+runner "a cgroup quota is ignored: steal, not throttling" pass "A|thr|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"; printf 'nr_periods 20\\nnr_throttled 4\\nthrottled_usec 2000000\\n' >\"$T/vm/cg/cpu.stat\"" 'thr PASS .*cpu steal 10\.0%' \
   RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/cg" GITHUB_STEP_SUMMARY="$T/vm/summary2.md"
-grep -qE '^\| A \| thr \| PASS \| [0-9.]+m \| 4 periods / 2000 ms' "$T/vm/summary2.md" && echo "ok   summary: the cgroup column keeps its format" || { echo "FAIL summary: cgroup row lost its format"; cat "$T/vm/summary2.md" 2>/dev/null | head; fail=1; }
+grep -qE '^\| A \| thr \| PASS \| [0-9.]+m \| steal 10\.0%' "$T/vm/summary2.md" && ! grep -qiE 'throttl|periods' "$T/vm/summary2.md" "$T/out.txt" && echo "ok   summary: a cgroup quota row shows steal only" || { echo "FAIL summary: a cgroup quota row"; cat "$T/vm/summary2.md" 2>/dev/null | head; fail=1; }
 
 # --- no lane suite builds a guest outside the guests_prebuilt guard (restact#1234) ---
 scripts/ci/check-guests-prebuilt.sh || { echo "FAIL guests-prebuilt static check"; fail=1; }

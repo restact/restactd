@@ -1,6 +1,6 @@
 name: Docs site
 # Builds the Astro Starlight site in docs-site/ and, on a push to main, publishes it to GitHub Pages.
-# Runs on GitHub-hosted ubuntu-latest, never on the self-hosted runners: the job needs Docker for
+# Runs on GitHub-hosted ubuntu-26.04: the job needs Docker for
 # Structurizr, the pinned Playwright image for the build-time Mermaid render, and public package
 # registries. Nothing here reads a secret; actions/deploy-pages authenticates with the job's own
 # OIDC token. The site is not a required check.
@@ -77,7 +77,7 @@ concurrency:
 jobs:
   build:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     # Job-level permissions replace the top-level block, so contents: read is repeated. pages: read
     # is what actions/configure-pages needs to look up the Pages configuration.
@@ -118,7 +118,7 @@ jobs:
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions: { pages: write, id-token: write }
     environment: { name: github-pages, url: "${{ steps.deployment.outputs.page_url }}" }

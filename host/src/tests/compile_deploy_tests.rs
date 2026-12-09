@@ -1662,7 +1662,7 @@ struct RunnerEnv {
     _lock: tokio::sync::MutexGuard<'static, ()>,
 }
 
-/// Both runner paths pointed at the built runners and the example verbs off, serialised against other cells
+/// Both runner paths pointed at the built runners and seeding off, serialised against other cells
 /// that do the same. `None` (a SKIP) only when a runner is unbuilt and `RESTACT_REQUIRE_JS` is not `1`.
 async fn runner_env() -> Option<RunnerEnv> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1675,7 +1675,7 @@ async fn runner_env() -> Option<RunnerEnv> {
         return None;
     }
     let lock = RUNNER_ENV.lock().await;
-    let vars = EnvGuard::set(&[("RESTACT_JS_RUNNER_WASM", Some(js.as_path())), ("RESTACT_PY_RUNNER_WASM", Some(py.as_path())), ("RESTACT_EXAMPLES", None)]);
+    let vars = EnvGuard::set(&[("RESTACT_JS_RUNNER_WASM", Some(js.as_path())), ("RESTACT_PY_RUNNER_WASM", Some(py.as_path())), ("RESTACT_SEED_DIRS", None)]);
     Some(RunnerEnv { _vars: vars, _lock: lock })
 }
 

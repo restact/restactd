@@ -915,7 +915,7 @@ pub(crate) async fn serve(
     });
 
     // The install layout (release.md 5.1) is fixed for the process; say which one this is before
-    // the bootstrap reads it through `BootPaths::from_env`.
+    // the startup wiring reads it through `BootPaths::from_env`.
     match install_layout::layout() {
         install_layout::Layout::Installed { share } => println!("layout: installed (share {})", share.display()),
         install_layout::Layout::Checkout { cwd, why } => {
@@ -926,10 +926,13 @@ pub(crate) async fn serve(
         }
     }
 
-    // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
+    // Startup wiring (the JS/Python runners, then the `RESTACT_SEED_DIRS` seeds): the
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
-    bootstrap_all(&state, bootstrap::CompileTurn::Boot);
+    if let Err(e) = bootstrap_all(&state, bootstrap::CompileTurn::Boot) {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        return Err(BootError::refused(e));
+    }
     if let Some(cfg) = &state.http_verbs {
         crate::http_verb::request::warn_lowered_ceiling(&state.exec.descriptors(), &cfg.ceiling, &cfg.deny);
     }

@@ -88,12 +88,12 @@ build-all: build build-examples build-runners ## Build host + example verbs + bo
 
 ##@ Run
 .PHONY: run
-run: ## Run the host (debug) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1) — build-all first for the demo/docs/JS/Python tiers
-	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd
+run: ## Run the host (debug) on :8080, with the built-in site and the example content (RESTACT_SEED_DIRS) — build-all first for the demo/docs/JS/Python tiers
+	RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd
 
 .PHONY: run-release
-run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1)
-	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
+run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_SEED_DIRS)
+	RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
 kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
@@ -349,7 +349,7 @@ check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every
 	./scripts/ci/test-lanes.sh
 
 .PHONY: cpu-probe-test
-cpu-probe-test: ## Self-test of scripts/ci/cpu-probe.sh on a VM (fake /proc, a cgroup root with no cpu.max): CPU model, steal, iowait, load, image and tool versions; the cgroup fields stay where the files exist
+cpu-probe-test: ## Self-test of scripts/ci/cpu-probe.sh on a VM (fake /proc): CPU model, steal, iowait, load, image and tool versions, and the memory counters
 	./scripts/ci/test-cpu-probe.sh
 
 .PHONY: check-bare-wait check-bare-wait-selftest
@@ -365,10 +365,6 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 	./scripts/ci/test-classify-jobs.sh
 	./scripts/ci/test-pr-draft.sh
 	./scripts/ci/test-last-green-main.sh
-
-.PHONY: ci-workdir-test
-ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard
-	./scripts/ci/test-workdir.sh
 
 .PHONY: bootstrap-test
 bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and installs every tool --locked at its pin, and that mise.toml and the documented install commands match CI
@@ -388,10 +384,10 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
-check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
+check-runner-routing: ## Self-test of the runner-routing guard, then the guard: every job runs on a pinned GitHub-hosted label and has a timeout-minutes
 	bash scripts/ci/test-runner-routing.sh
 	python3 -I scripts/ci/check-runner-routing.py
 .PHONY: ci-result-test check-ci-jobs
@@ -551,11 +547,11 @@ check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each d
 	./scripts/check-env-namespaces-selftest.sh
 
 .PHONY: check-seeded-docs
-check-seeded-docs: ## Guard: every page SEEDED_DOCS lists exists under docs/, and site/docs.html and scripts/seed-docs.sh list the same pages
+check-seeded-docs: ## Guard: every page docs/restact-seed.json seeds exists under docs/ with the title its heading gives, and site/docs.html lists the same pages
 	python3 scripts/check-seeded-docs.py
 
 .PHONY: check-seeded-docs-selftest
-check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row and a differing loop each fail
+check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row, a missing row, a drifted title, an entry that reads another file, a page with no heading and a page listed twice each fail
 	./scripts/check-seeded-docs-selftest.sh
 
 .PHONY: check-cli-buildinfo
@@ -669,6 +665,10 @@ remove-test: build ## Removing an object property: a null PUT member and the ver
 .PHONY: path-cap-test
 path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on the data plane, bound verb routes and the verb tier; exactly 1024 lives a full life, both backends
 	./scripts/path-cap-test.sh
+
+.PHONY: seed-test
+seed-test: build ## Startup seeding (RESTACT_SEED_DIRS): records, restart, tenant protection, plan errors, optional skips, reset, the repository bundles, both backends (ADR-0193)
+	./scripts/seed-test.sh
 
 .PHONY: attested-codes-test
 attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
@@ -789,10 +789,6 @@ plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end agains
 	./scripts/plugins-e2e.sh
 
 ##@ Docs
-.PHONY: seed-docs
-seed-docs: ## Over REST: PUT the listed docs pages (SEEDED_DOCS) as object data + deploy docs:renderHTML (needs a running host)
-	./scripts/seed-docs.sh
-
 .PHONY: adr-index-test
 adr-index-test: ## Test the ADR index/lint generator against fixtures (scripts/adr-index.py)
 	./scripts/test-adr-index.sh
@@ -832,14 +828,16 @@ image-check: ## Structure + boot smoke of a built image: make image-check IMAGE=
 # The image has no authentication, so it starts only with RESTACT_ALLOW_UNAUTHENTICATED_BIND, and
 # docker-run passes that only while PORT publishes on loopback. A wider PORT is refused at boot.
 DOCKER_RUN_UNAUTH = $(if $(filter 127.0.0.1:% [::1]:%,$(PORT)),-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1)
+# The bundles the image ships under /app, by absolute path so the value does not depend on the container's working directory.
+DOCKER_SEED_DIRS = /app/examples:/app/site/examples:/app/docs
 
 .PHONY: docker-run
 docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; it has no authentication, so a PORT beyond loopback such as 0.0.0.0:8080 is refused at boot; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site and no authentication
-	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d
 docker-run-d: ## Run the image detached, with the built-in site and no authentication
-	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-logs
 docker-logs: ## Tail logs of the running container

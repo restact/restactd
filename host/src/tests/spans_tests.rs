@@ -3963,8 +3963,8 @@ fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_ho
 // precedent puts exactly this shape of caller-bytes-carrying audit line on
 // a `restact.guest.audit.*` target; this SUPERSEDES the pin file's own
 // original `TARGET_SECRETS_AUDIT` host-target judgment call), and
-// `TARGET_GUEST_BOOT` ("restact.guest.boot", rule 8: `bootstrap.rs`'s two
-// example-verb bootstrap-failure sites, whose `{e}` can carry
+// `TARGET_GUEST_BOOT` ("restact.guest.boot", rule 8: the seed apply's
+// prepare-phase failures, whose `{e}` can carry
 // `InvokeError::Guest`'s own interpreter-produced text). `TARGET_BOOT` is
 // REUSED (cluster 6 already probes it above; this cluster adds no new
 // admit-only probe for it beyond the paired-control uses below).
@@ -4072,8 +4072,8 @@ fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant(
     );
 }
 
-/// Rule 8: `bootstrap.rs`'s two example-verb bootstrap-failure sites carry
-/// `InvokeError::Guest`'s own interpreter-produced text (the pin file's
+/// Rule 8: the seed apply's prepare-phase failure site (ADR-0193 D12) carries
+/// a guest's own interpreter- or validator-produced text (the pin file's
 /// header table traces and live-drives this for the JS example) and so
 /// must ride `restact.guest.boot`, excluded wholesale by the `restact.guest.`
 /// prefix -- re-confirmed here with the real `TARGET_BOOT` host sibling as

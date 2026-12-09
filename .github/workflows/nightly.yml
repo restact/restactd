@@ -23,26 +23,12 @@ permissions:
 jobs:
   pins:
     name: pins behind the cooldown rule
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
       issues: write
     steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -67,22 +53,11 @@ jobs:
 
   image-pins:
     name: image pins still resolve
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
-      # Same guard as the pins job above: a self-hosted runner serves only the private repository.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -91,22 +66,11 @@ jobs:
 
   quickjs-asan:
     name: QuickJS memory-limit cells under ASan and UBSan
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      # Same guard as the pins job above: a self-hosted runner serves only the private repository.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private) || visibility=error
-          if [ "$visibility" != true ]; then
-            echo "::error::the repository is not confirmed private: jobs run on GitHub-hosted runners only" >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
