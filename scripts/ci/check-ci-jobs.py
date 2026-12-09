@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guard: the job graph of .github/workflows/ci.yml. Usage: check-ci-jobs.py [WORKFLOW_FILE] | --selftest.
+"""Guard: the job graph of .github/workflows/ci.yml. Usage: check-ci-jobs.py [WORKFLOW_FILE] | --selftest (no argument: ci.yml, then every other workflow, the composite actions and the Makefile).
 Exit 1 on a finding.
 
 Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
@@ -18,8 +18,9 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
     step stays at least 5 minutes under the job in both branches;
   * static, plugins-static and supply-chain do not wait on classify;
   * static runs the bare-wait and cpu-probe guards, and the Makefile's STATIC_GATES lists them;
-  * the workflow sets CARGO_NET_RETRY to 10, every curl in a run block retries (--retry, --retry-all-errors,
-    --retry-delay) and nothing overrides apt's Acquire::Retries (the hosted image sets it);
+  * every workflow that runs cargo sets CARGO_NET_RETRY to 10 at workflow level and nothing lowers it; every curl in a
+    run block (workflows and composite actions) retries (--retry N>0, --retry-all-errors, --retry-delay) and writes
+    with -o/-O; nothing overrides apt's Acquire::Retries (the hosted image sets it);
   * every job has a timeout, and every needs entry names a job.
 """
 import copy, pathlib, re, sys
@@ -36,7 +37,11 @@ GATE_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
 # Any || on a key step could swallow its failure (|| true, || echo ok); they need none.
 NEVER_FAIL = re.compile(r"\|\||;\s*(?:true|:)\s*(?:$|;)|\bset\s+\+e\b", re.M)
 RETRY_GATES = ("check-bare-wait", "check-bare-wait-selftest", "cpu-probe-test")
-CURL_FLAGS = ("--retry", "--retry-all-errors", "--retry-delay")
+# --retry needs a nonzero count; --retry-all-errors with a pipe or redirect repeats bytes, so a write flag is required too.
+CURL_FLAGS = {"--retry": r"--retry\s+[1-9]\d*(?![\w.-])", "--retry-all-errors": r"--retry-all-errors(?![\w-])",
+              "--retry-delay": r"--retry-delay\s+\d+(?![\w.-])"}
+CURL_OUT = re.compile(r"(?<![\w-])(-[A-Za-z]*[oO]|--output|--remote-name)(?![\w-])")
+CARGO_ACTIONS = re.compile(r"\./\.github/actions/(rust-toolchain|release-build)\b")
 LANES_TIMEOUT = re.compile(r"^\$\{\{\s*(.+?)\s*==\s*'1'\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}$")
 
 
@@ -80,19 +85,45 @@ def lanes_timeout(v):
     return (re.sub(r"\s+", "", m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
-def retry_rules(wf):
-    """Download and apt retries; applies to every workflow file."""
+def code_of(line):
+    """A shell line without its comment: a # starts one only at the start or after whitespace, so ${#x} stays."""
+    return re.split(r"(?:^|(?<=\s))#", line, maxsplit=1)[0]
+
+
+def runs_cargo(wf):
+    for j in (wf.get("jobs") or {}).values():
+        for st in steps_of(j):
+            if CARGO_ACTIONS.search(str(st.get("uses", ""))):
+                return True
+            if any(re.search(r"\bcargo\b", code_of(l)) for l in str(st.get("run", "")).splitlines()):
+                return True
+    return False
+
+
+def retry_rules(wf, composite=False):
+    """Network retries; applies to every workflow file and composite action (composite: no workflow-level env)."""
     errs = []
+    if not composite and runs_cargo(wf) and str((wf.get("env") or {}).get("CARGO_NET_RETRY")) != "10":
+        errs.append("env: CARGO_NET_RETRY must be 10 at workflow level (the workflow runs cargo)")
+    for where, env in [("workflow", wf.get("env") or {})] + [(f"{n}", j.get("env") or {}) for n, j in (wf.get("jobs") or {}).items()]:
+        if "CARGO_NET_RETRY" in env and str(env["CARGO_NET_RETRY"]) != "10":
+            errs.append(f"{where}: env CARGO_NET_RETRY must stay 10")
     for n, j in (wf.get("jobs") or {}).items():
         for st in steps_of(j):
+            if "CARGO_NET_RETRY" in (st.get("env") or {}) and str(st["env"]["CARGO_NET_RETRY"]) != "10":
+                errs.append(f"{n}: a step env sets CARGO_NET_RETRY to something other than 10")
             text = str(st.get("run", "")).replace("\\\n", " ")
             for line in text.splitlines():
-                code = line.split("#", 1)[0]
-                if re.search(r"(^|[\s;&|(])curl\s", code):
-                    missing = [f for f in CURL_FLAGS if not re.search(re.escape(f) + r"(?![\w-])", code)]
+                code = code_of(line)
+                if re.search(r"CARGO_NET_RETRY\s*=\s*(?!\"?10\"?(?![\w.]))", code):
+                    errs.append(f"{n}: a run step sets CARGO_NET_RETRY to something other than 10: {code.strip()[:60]}")
+                if re.search(r"(^|[\s;&|(`])curl\s", code):
+                    missing = [f for f, rx in CURL_FLAGS.items() if not re.search(rx, code)]
                     if missing:
                         errs.append(f"{n}: curl lacks {' '.join(missing)}: {code.strip()[:60]}")
-            if "Acquire::Retries" in text:
+                    if not CURL_OUT.search(code):
+                        errs.append(f"{n}: curl must write with -o/-O (a retry would repeat bytes already piped): {code.strip()[:60]}")
+            if re.search(r"Acquire::Retries", text, re.I):
                 errs.append(f"{n}: a run step overrides apt's Acquire::Retries (the hosted image sets it)")
     return errs
 
@@ -107,9 +138,7 @@ def makefile_rules(text):
 def check(wf):
     errs = retry_rules(wf)
     jobs = wf.get("jobs") or {}
-    if str((wf.get("env") or {}).get("CARGO_NET_RETRY")) != "10":
-        errs.append("env: CARGO_NET_RETRY must be 10 at workflow level")
-    stat = run_text(jobs.get("static") or {})
+    stat = "\n".join(code_of(l) for l in run_text(jobs.get("static") or {}).splitlines())
     for g in RETRY_GATES:
         if not re.search(r"\bmake\b[^\n]*(?<![\w-])" + re.escape(g) + r"(?![\w-])", stat):
             errs.append(f"static: must run make {g}")
@@ -415,9 +444,12 @@ def selftest():
 def scan_tree(root):
     """Everything outside ci.yml's own graph: the retry rules over the other workflows, and the Makefile."""
     errs = []
-    for sib in sorted((root / ".github/workflows").glob("*.yml")):
+    for sib in sorted(p for g in ("*.yml", "*.yaml") for p in (root / ".github/workflows").glob(g)):
         if sib.name != "ci.yml":
             errs += [f"{sib.name}: {e}" for e in retry_rules(load(sib))]
+    for act in sorted(p for g in ("action.yml", "action.yaml") for p in (root / ".github/actions").glob("*/" + g)):
+        steps = ((load(act) or {}).get("runs") or {}).get("steps")
+        errs += [f"{act.parent.name}: {e}" for e in retry_rules({"jobs": {"action": {"steps": steps}}}, composite=True)]
     return errs + makefile_rules((root / "Makefile").read_text())
 
 
@@ -447,9 +479,7 @@ def tree_selftest():
             got = not scan_tree(root)
         print(("ok   " if got == want else "FAIL ") + label)
         fail |= got != want
-    mk = (pathlib.Path(__file__).resolve().parents[2] / "Makefile").read_text()
-    print("ok   Makefile lists the gates" if not makefile_rules(mk) else "FAIL Makefile lists the gates: " + "; ".join(makefile_rules(mk)))
-    return fail | bool(makefile_rules(mk))
+    return fail
 
 
 def main(argv):

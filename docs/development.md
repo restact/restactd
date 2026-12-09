@@ -353,8 +353,10 @@ line directly under its marker comment in `ci.yml` or `nightly.yml`, until the r
 builds still run `apt-get` inside `docker build`, so an image build can still depend on a Debian mirror.
 The hosted image sets apt's own `Acquire::Retries`, so no step overrides it (`check-ci-jobs` refuses one).
 
-CI retries transient network failures where a job would otherwise go red on one: the workflow sets `CARGO_NET_RETRY: 10`,
-and every `curl` download in a workflow carries `--retry 5 --retry-all-errors --retry-delay 2` (`check-ci-jobs` checks both).
+CI retries transient network failures: every workflow that runs cargo sets `CARGO_NET_RETRY: 10` at workflow level and no
+job, step or script lowers it, and every `curl` download in a workflow or composite action carries `--retry <n>`, `--retry-all-errors`
+and `--retry-delay` and writes with `-o`/`-O` (`check-ci-jobs` checks it). The Dockerfile builds do not
+inherit the variable.
 
 ## Conventions & constraints
 
