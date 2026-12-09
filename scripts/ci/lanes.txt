@@ -37,6 +37,7 @@ A|reset|./scripts/reset-test.sh
 A|checkpoint|./scripts/checkpoint-test.sh
 A|pairwise-identity|RESTACT_REQUIRE_JS=1 ./scripts/pairwise-identity-test.sh
 A|transport|./scripts/transport-test.sh
+A|playground-cors|RESTACT_REQUIRE_JS=1 ./scripts/playground-cors-test.sh
 A|lifecycle|./scripts/lifecycle-test.sh
 A|native|./scripts/native-test.sh
 A|self-path|./scripts/self-path-test.sh

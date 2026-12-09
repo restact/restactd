@@ -108,3 +108,230 @@ test("property rows use data-action + delegated listeners, not inline onclick", 
   assert.ok(src.includes("data-prop-row"), "prop rows must be tagged data-prop-row for delegation");
   assert.ok(!/onclick="[^"]*\$\{/.test(src), "play.js must not build inline onclick handlers with interpolation");
 });
+
+// ---------------------------------------------------------------------------------------------
+// Playground behaviour (ADR-0194 D4): the page is a static bundle that calls a host on another
+// origin. These tests drive play.js in a vm with a recording DOM, fetch and storage, so they pin
+// what the page does, not how play.js is organised.
+
+const PAGE = "http://127.0.0.1:9160/";
+const DEFAULT_BASE = "http://127.0.0.1:8080";
+
+// Every element is a permissive stub: known fields are plain properties, any other method is a
+// no-op, and any write to an *HTML property (or insertAdjacentHTML call) is recorded.
+function makeEnv({ search = "", fetchHandler = null } = {}) {
+  const log = { html: [], fetches: [], headerReads: [], storage: [], loads: [] };
+  const els = new Map();
+  const makeEl = (id) => {
+    const store = { id, value: "", dataset: {}, style: {}, textContent: "", children: [] };
+    return new Proxy(store, {
+      get(t, k) {
+        if (k in t) return t[k];
+        if (typeof k === "symbol") return undefined;
+        if (k === "classList") return { add() {}, remove() {}, contains: () => false, toggle() {} };
+        if (k === "closest" || k === "querySelector") return () => null;
+        if (k === "querySelectorAll") return () => [];
+        return (...a) => {
+          if (/html$/i.test(k)) log.html.push(String(a[a.length - 1]));
+        };
+      },
+      set(t, k, v) {
+        if (/html$/i.test(String(k))) log.html.push(String(v));
+        t[k] = v;
+        return true;
+      },
+    });
+  };
+  const getEl = (id) => {
+    if (!els.has(id)) els.set(id, makeEl(id));
+    return els.get(id);
+  };
+  const handlers = [];
+  const trap = (name) => ({
+    getItem: () => { log.storage.push(name); return null; },
+    setItem: () => { log.storage.push(name); },
+    removeItem: () => { log.storage.push(name); },
+    clear: () => { log.storage.push(name); },
+  });
+  const sb = {
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl("created"),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      get cookie() { log.storage.push("cookie"); return ""; },
+      set cookie(_) { log.storage.push("cookie"); },
+    },
+    window: { addEventListener: (ev, cb) => { if (ev === "DOMContentLoaded") handlers.push(cb); } },
+    location: {
+      hash: "", search,
+      href: PAGE + search, origin: "http://127.0.0.1:9160", protocol: "http:",
+      host: "127.0.0.1:9160", hostname: "127.0.0.1", port: "9160", pathname: "/",
+    },
+    history: { replaceState() {}, pushState() {} },
+    URL, URLSearchParams, console,
+    confirm: () => false,
+    fetch: async (url, opts = {}) => {
+      url = String(url);
+      log.fetches.push({ url, method: (opts && opts.method) || "GET" });
+      const r = fetchHandler ? fetchHandler(url) : { status: 404, text: "" };
+      return {
+        status: r.status, ok: r.status >= 200 && r.status < 300,
+        headers: { get: (n) => { log.headerReads.push(String(n).toLowerCase()); return (r.headers || {})[String(n).toLowerCase()] ?? null; } },
+        text: async () => r.text,
+        json: async () => JSON.parse(r.text),
+      };
+    },
+  };
+  Object.defineProperty(sb, "localStorage", { get() { log.storage.push("localStorage"); return trap("localStorage"); } });
+  Object.defineProperty(sb, "sessionStorage", { get() { log.storage.push("sessionStorage"); return trap("sessionStorage"); } });
+  vm.createContext(sb);
+  vm.runInContext(src, sb);
+  const settle = () => new Promise((r) => setTimeout(r, 30));
+  const boot = async () => {
+    for (const h of handlers) { try { await h(); } catch (e) { log.loads.push(String(e)); } }
+    await settle();
+  };
+  return { sb, log, els, getEl, boot, settle };
+}
+
+const apiFetches = (log) => log.fetches.filter((f) => !/examples\//.test(f.url));
+
+test("?host= accepts only http: and https: and the page then calls that base", async () => {
+  for (const host of ["https://h.example:9443", "http://localhost:9000"]) {
+    const env = makeEnv({ search: "?host=" + encodeURIComponent(host) });
+    await env.boot();
+    const api = apiFetches(env.log);
+    assert.ok(api.length > 0, "the page must call the host at load (discovery)");
+    for (const f of api) {
+      assert.ok(f.url.startsWith(host), host + ": every API call goes to the ?host= base, got " + f.url);
+    }
+  }
+});
+
+test("?host= with another scheme or a relative value is refused and the default base is used", async () => {
+  const hostile = [
+    "javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,<script>alert(1)</script>",
+    "file:///etc/passwd", "ftp://h.example", "blob:http://h.example/x", "/relative/path", "//evil.example",
+    "evil.example:80", "../x", "",
+  ];
+  for (const host of hostile) {
+    const env = makeEnv({ search: "?host=" + encodeURIComponent(host) });
+    await env.boot();
+    const api = apiFetches(env.log);
+    assert.ok(api.length > 0, JSON.stringify(host) + ": the page must still call the default host");
+    for (const f of api) {
+      assert.ok(f.url.startsWith(DEFAULT_BASE + "/"), JSON.stringify(host) + ": must fall back to " + DEFAULT_BASE + ", got " + f.url);
+    }
+  }
+});
+
+test("the page shows the active base", async () => {
+  const env = makeEnv({ search: "?host=" + encodeURIComponent("https://h.example:9443") });
+  await env.boot();
+  const shown = [...env.els.values()].some((e) => [e.value, e.textContent, e.innerHTML].some((s) => String(s || "").includes("https://h.example:9443")))
+    || env.log.html.some((h) => h.includes("https://h.example:9443"));
+  assert.ok(shown, "some element must display the active base URL");
+});
+
+test("example sources are fetched relative to the page, not the host origin", async () => {
+  const env = makeEnv({ search: "?host=" + encodeURIComponent("https://h.example:9443") });
+  await env.boot();
+  for (const name of ["hello", "counter", "whoami"]) {
+    try { await vm.runInContext('loadExample("' + name + '")', env.sb); } catch (e) { env.log.loads.push(String(e)); }
+  }
+  await env.settle();
+  const ex = env.log.fetches.filter((f) => /examples\//.test(f.url));
+  for (const file of ["hello.js", "counter.js", "whoami.js"]) {
+    const hit = ex.find((f) => f.url.endsWith("examples/" + file));
+    assert.ok(hit, file + " must be fetched; fetches: " + JSON.stringify(env.log.fetches.map((f) => f.url)));
+    assert.ok(/^(\.\/)?examples\//.test(hit.url), file + ": the URL must be page-relative ./examples/..., got " + hit.url);
+    assert.strictEqual(new URL(hit.url, PAGE).href, PAGE + "examples/" + file);
+  }
+});
+
+// Every string leaf of the discovery document carries a numbered payload that breaks out of text
+// and of a double- or single-quoted attribute if it is not escaped.
+let leaf = 0;
+const evil = (tag) => { leaf += 1; return "<script>alert(" + tag + leaf + ")</script>\"'&<img src=x onerror=alert(" + tag + leaf + ")>"; };
+
+function hostileDiscovery() {
+  const verb = (n) => ({
+    route: evil("route"),
+    verb: {
+      name: evil("name"), kind: evil("kind"), binding: evil("binding"), sourceMediaType: evil("media"),
+      description: evil("desc"), produces: evil("produces"), calls: [evil("calls"), evil("calls")],
+      grants: { llm: evil("grant"), object: evil("grant") }, inputs: evil("inputs"), outputs: evil("outputs"),
+    },
+  });
+  return {
+    service: {
+      version: evil("version"), consistency: evil("consistency"), features: ["object-listing", evil("feature"), evil("feature")],
+      acceptedSourceLanguages: ["text/javascript", evil("lang")], openapi: evil("openapi"), name: evil("sname"),
+    },
+    verbs: [verb(1), verb(2)],
+    objects: [{ path: evil("path"), properties: evil("props") }, { path: evil("path"), properties: 3 }],
+    problem: { title: evil("title"), detail: evil("detail"), restact_code: evil("code") },
+  };
+}
+
+test("every Discovery-panel value from a hostile host goes through esc()", async () => {
+  const doc = hostileDiscovery();
+  const text = JSON.stringify(doc);
+  const env = makeEnv({
+    search: "?host=" + encodeURIComponent("http://127.0.0.1:8080"),
+    fetchHandler: () => ({ status: 200, text, headers: { etag: evil("etag"), location: evil("loc"), allow: evil("allow") } }),
+  });
+  await env.boot();
+  // Run any self-check / discovery renderer play.js defines, as the Discovery panel would.
+  const fns = [...src.matchAll(/^(?:async )?function (\w*(?:[Ss]elf[_]?[Cc]heck|[Rr]un[Cc]hecks|[Rr]enderDiscovery|[Dd]iscovery\w*)\w*)\(/gm)].map((m) => m[1]);
+  for (const fn of fns) {
+    try { await vm.runInContext(fn + "()", env.sb); } catch (e) { env.log.loads.push(String(e)); }
+  }
+  await env.settle();
+  const html = env.log.html.join("\n");
+  assert.ok(html.length > 0, "the page must render discovery into the DOM");
+  assert.ok(!/<script/i.test(html), "a raw <script must never reach the DOM");
+  assert.ok(!/<img/i.test(html), "a raw <img must never reach the DOM");
+  assert.ok(!html.includes("\"'&"), "a raw quote sequence from a value must never reach the DOM");
+  // Non-vacuous: the panel really rendered the values, escaped.
+  const shown = (tag) => new RegExp("&lt;script&gt;alert\\(" + tag + "\\d+\\)&lt;/script&gt;&quot;&#39;&amp;&lt;img").test(html);
+  for (const tag of ["route", "kind", "binding", "path", "version", "feature"]) {
+    assert.ok(shown(tag), tag + " values must be rendered, escaped");
+  }
+  // The panel is the discovery view: it also shows the declarations (and self-check results).
+  const declared = ["desc", "produces", "calls", "grant", "inputs", "outputs", "openapi"].filter(shown);
+  assert.ok(declared.length > 0, "the Discovery panel must render verb declarations, escaped; rendered none of them");
+});
+
+test("nothing reads the Allow header", async () => {
+  const env = makeEnv({
+    search: "?host=" + encodeURIComponent("http://127.0.0.1:8080"),
+    fetchHandler: () => ({ status: 200, text: "{}", headers: { allow: "GET, POST, <b>PUT</b>" } }),
+  });
+  await env.boot();
+  const out = env.sb.fmtResponse({
+    status: 200, text: "{}",
+    headers: { get: (n) => { env.log.headerReads.push(String(n).toLowerCase()); return String(n).toLowerCase() === "allow" ? "GET, POST" : null; } },
+  });
+  assert.ok(!/allow/i.test(out), "a response view must not show Allow");
+  assert.ok(env.log.headerReads.length > 0, "the intercept must fire: headers are read at all");
+  assert.ok(!env.log.headerReads.includes("allow"), "no code path may read the Allow header");
+  assert.ok(!/["'`]allow["'`]/i.test(src), "play.js must not name the Allow header");
+});
+
+test("nothing is stored in localStorage, sessionStorage or cookies", async () => {
+  const env = makeEnv({
+    search: "?host=" + encodeURIComponent("http://127.0.0.1:8080"),
+    fetchHandler: () => ({ status: 200, text: JSON.stringify(hostileDiscovery()) }),
+  });
+  await env.boot();
+  await vm.runInContext('loadExample("counter")', env.sb).catch(() => {});
+  await env.settle();
+  assert.ok(env.log.fetches.length > 0, "the intercept must fire: the page ran and made requests");
+  assert.deepStrictEqual(env.log.storage, [], "no storage API may be touched");
+  const html = readFileSync(join(dir, "index.html"), "utf8");
+  for (const [name, text] of [["play.js", src], ["index.html", html]]) {
+    assert.ok(!/localStorage|sessionStorage|indexedDB|document\.cookie/.test(text), name + " must not name a storage API");
+  }
+});

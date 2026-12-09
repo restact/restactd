@@ -654,6 +654,10 @@ query-test: build ## Verb-tier object query (obj.query): order/predicate pushdow
 transport-test: build ## Host allowlist + cross-origin checks + non-loopback bind interlock, both backends (ADR-0117)
 	./scripts/transport-test.sh
 
+.PHONY: playground-cors-test
+playground-cors-test: build ## The playground's CORS origins (make run's preset): preflight, deploy, invoke admitted; an unlisted origin 403; Allow not exposed, both backends (ADR-0194)
+	./scripts/playground-cors-test.sh
+
 .PHONY: self-path-test
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
