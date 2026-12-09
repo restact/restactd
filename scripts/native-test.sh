@@ -92,6 +92,15 @@ run_matrix() {  # run_matrix <label> [extra env...]
   body "[$label] native action accumulates (shared store)" '"count":2' -X POST "$B/v1/ctr/1:bump"
   body "[$label] native write is visible to the data plane" '"count":"2"' -X GET "$B/v1/ctr/1"
   body "[$label] parent GET /v1 lists the object the worker created" '"ctr/1"' -X GET "$B/v1"
+  # restactd#1407: a native handler that returns past its wall limit answers 504 timeout and its buffered write is
+  # dropped; the control (same verb, no sleep) answers 200 and the write lands, so the cell cannot pass vacuously.
+  code "[$label] PUT late/2" 201 -X PUT -H "$JA" -d '{"title":"old"}' "$B/v1/late/2"
+  code "[$label] PUT late/3" 201 -X PUT -H "$JA" -d '{"title":"old"}' "$B/v1/late/3"
+  code "[$label] native action inside its wall answers 200" 200 -X POST -H "$JA" -d '{"op":"set","sleep_ms":0}' "$B/v1/late/2:act"
+  body "[$label] the in-time native write lands" '"title":"v"' -X GET "$B/v1/late/2"
+  code "[$label] native action past its wall answers 504" 504 -X POST -H "$JA" -d '{"op":"set","sleep_ms":1200}' "$B/v1/late/3:act"
+  body "[$label] the late native answer is restact_code timeout" '"restact_code":"timeout"' -X POST -H "$JA" -d '{"op":"set","sleep_ms":1200}' "$B/v1/late/3:act"
+  body "[$label] the late native write did not land" '"title":"old"' -X GET "$B/v1/late/3"
   # Phase 4: the native verb negotiates its Content-Type on Accept. (In-process only —
   # the request context does not cross to an isolation worker; there it falls back to
   # the default JSON, which is still a valid Content-Type, so assert negotiation only

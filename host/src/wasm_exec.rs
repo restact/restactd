@@ -8592,6 +8592,9 @@ pub(crate) mod store_read_fault_tests;
 mod set_at_if_non_reader_tests;
 
 #[cfg(test)]
+mod native_wall_tests;
+
+#[cfg(test)]
 mod wall_effects_tests;
 
 #[cfg(test)]
