@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # lanes.sh: run the black-box suites listed in scripts/ci/lanes.txt, serially or in concurrent lanes
-# (restact#872). CI's `suites` job and `make suites` both call it.
+# (restact#872). CI's `suites-lanes` job and `make suites` both call it.
 #
 #   RESTACT_LANES=1   (default, and the kill switch) every entry serially, in manifest order (warmup, A, B, C), on the
 #                     warmup port; each entry's output streams live
