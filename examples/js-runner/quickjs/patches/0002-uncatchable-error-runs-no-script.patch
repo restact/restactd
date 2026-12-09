@@ -19,6 +19,12 @@ uncatchable error pending and calls nothing, as the interpreter's own
 for-of unwinding already does. No script can catch an uncatchable error, so
 only code that ran during the abort is lost.
 
+An InternalError is uncatchable too, so JS_MakeError2 marks it before it builds
+the backtrace, the way the interrupt does. A builtin that raises one (the
+"string too long" a doubling concatenation ends in) therefore runs no
+Error.prepareStackTrace and no Error.stackTraceLimit coercion in the middle of
+its work.
+
 Upstream: none yet
 License: MIT
 ---

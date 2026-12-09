@@ -1,18 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 24 Nov 2026 12:00:00 -0600
-Subject: [PATCH] Keep the stack limit on wasm32 and make its overflow
- uncatchable
+Subject: [PATCH] Make the stack overflow uncatchable and poll at once after
+ it
 
-update_stack_limit cleared the limit under __wasi__, so a runtime on wasm32
-never checked its stack and a deep recursion ended in the engine's own trap
-(a shadow-stack out-of-bounds access, or the embedder's native stack limit),
-different for each embedder. On wasm32 __builtin_frame_address(0) is an
-address in the shadow stack, which grows down, so the comparison with the
-limit is meaningful. The default size stays 0 on wasi, so only an embedder
-that calls JS_SetMaxStackSize gets a limit. The shadow stack sits at the
-bottom of linear memory, so a top at or below the size means no limit rather
-than a wrapped limit above every address.
+quickjs-ng a2563ad already keeps the stack limit on wasi, with a default size
+there, so a runtime on wasm32 checks its stack. This patch adds a comment to
+update_stack_limit: on wasm32 __builtin_frame_address(0) is an address in the
+shadow stack, which grows down, so the comparison with the limit is meaningful,
+and the runner sets the size right after it creates the runtime.
 
 JS_ThrowStackOverflow now raises an uncatchable error. A script that caught
 it would keep running with a nearly full stack, and a native call from there

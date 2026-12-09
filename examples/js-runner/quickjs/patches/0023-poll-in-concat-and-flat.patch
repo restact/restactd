@@ -12,7 +12,7 @@ present or not.
 
 Backport of the concat and flat hunks of quickjs-ng/quickjs#1756 (head
 95c68fb9b28eaa73c173cdba5530dce32dee29c8), which patch 0004 left out, as they
-apply to 0fdea21f: the poll in js_array_concat's spreadable-object loop and in
+apply to d06a85c: the poll in js_array_concat's spreadable-object loop and in
 JS_FlattenIntoArray's element loop, taken at the head of an iteration where
 the loops' invariants hold, an exception taking the function's existing exit.
 Deviation: like the generic loops 0006 weighted, each polls once per

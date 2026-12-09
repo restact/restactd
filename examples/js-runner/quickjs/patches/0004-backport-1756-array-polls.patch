@@ -5,7 +5,7 @@ Subject: [PATCH] Poll for interrupts in Array fill, join, reverse, copyWithin,
  slice, splice and sort
 
 Backport of quickjs-ng/quickjs#1756 (head 95c68fb9b28eaa73c173cdba5530dce32dee29c8)
-as it applies to 0fdea21f, so the patch can be dropped when upstream merges it.
+as it applies to d06a85c, so the patch can be dropped when upstream merges it.
 These Array builtins loop natively over a length a script chooses (an array-like
 can claim 2**53-1 elements), or over a long fast array, and never reached the
 interrupt handler. Each loop polls at the head of an iteration, where its

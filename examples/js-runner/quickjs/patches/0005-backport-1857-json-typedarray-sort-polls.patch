@@ -4,7 +4,7 @@ Date: Sun, 15 Nov 2026 01:15:29 -0600
 Subject: [PATCH] Poll for interrupts in JSON.parse and stringify, typed-array
  set and the default sort comparison
 
-Backport of quickjs-ng/quickjs#1857 (head 109ec0a) as it applies to 0fdea21f,
+Backport of quickjs-ng/quickjs#1857 (head 109ec0a) as it applies to d06a85c,
 so the patch can be dropped when upstream merges it. JSON.parse tokenizes a
 source of any length, TypedArray.prototype.set copies from an array-like one
 element at a time, and the default Array sort comparison converts and compares

@@ -5,7 +5,7 @@ Subject: [PATCH] Poll for interrupts in fast-array indexOf, lastIndexOf and
  includes
 
 Backport of quickjs-ng/quickjs#1791 (head 2f1e1cb6b93308443c989fc17c22f1e5c3ff7325)
-as it applies to 0fdea21f, so the patch can be dropped when upstream merges it.
+as it applies to d06a85c, so the patch can be dropped when upstream merges it.
 A fast array search loop has no poll of its own (the generic loops got one in
 #1674): a search over a large array held the thread without reaching the
 interrupt handler. The loop polls once per JS_INTERRUPT_POLL_INTERVAL
