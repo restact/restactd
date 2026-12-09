@@ -1,5 +1,8 @@
-//! A heap refusal ends the call as `memory-limit` and no script runs after it (ADR-0179): not at the next poll, nor on return
-//! from the refused native call, nor at a catch or finally entry. Each cell has a control with the refusal swapped for a no-op.
+//! A heap refusal ends the call as `memory-limit` (ADR-0179): the engine stops at the next poll, on return from the native
+//! call and at entry to any handler. When an opcode itself ignores a refused allocation (`js_function_set_properties`,
+//! `js_closure`, `js_op_define_class`, `build_for_in_iterator`, `js_dynamic_import`), the straight-line bytecode up to the
+//! next of those points can still run, but it can make no call, run no loop and enter no handler, and the answer is 507.
+//! Each cell has a control with the refusal swapped for a no-op.
 
 use super::stack_interrupt_tests::{all_answer, answer, no_core_record, swallowing_paths};
 use super::{new_runtime, EngineGuard, MAX_INTERRUPT_TICKS, STACK_LIMIT_DETAIL};

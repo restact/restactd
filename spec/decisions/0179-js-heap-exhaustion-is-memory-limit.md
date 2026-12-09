@@ -2,10 +2,10 @@
 status: accepted
 amends: [24, 171]
 summary: >-
-  A JS verb that exhausts the runner's heap answers 507 memory-limit with a fixed message, not 422
-  script-error. A counting allocator replaces QuickJS's memory limit and records the call's first refusal; any
-  refusal in a call makes it memory-limit, whatever the script returned or threw, and the engine runs no script
-  after one. Python stays 422 until monty reports a resource-limit outcome.
+  A JS verb that exhausts the runner's heap answers 507 memory-limit, not 422. A counting allocator records the first
+  refusal; any refusal makes the call memory-limit whatever it returned, and the engine stops at the next poll, native
+  return and handler entry. An opcode that ignores a refusal runs straight-line bytecode only: no call, loop or handler.
+  Python stays 422.
 ---
 # ADR-0179 — JS heap exhaustion is `memory-limit`
 
@@ -54,7 +54,7 @@ not an option: the script writes it.
   hand-built tiny cap an `internal` answer instead of a crash.
 - **D4 — Precedence.** `cpu-budget` (the tick cap tripped) wins, then a stack overflow (ADR-0186), then
   `memory-limit` when the heap refused any allocation during the call, whatever the call returned or threw: a value,
-  a `script-error`, a host error, or a tag the script forged. The first stop wins and a later one never renames it.
+  a `script-error`, a host error, or a tag the script forged. The order is fixed (a trip, then an overflow, then a refusal), whichever happened first.
   A script's own typed `memory-limit` tag is unminted and stays `invalid-input` when no refusal happened, and ADR-0147's
   gate is unchanged. A result too large to convert (a 12 MiB string of wide characters) fails after a refusal, so it
   converts too. Validate mode ignores the record: a source too large to compile in the cap is still a
@@ -74,18 +74,32 @@ not an option: the script writes it.
   soft cap and gives `507` when a lower `mem_mb` binds first. This changes when monty exposes a resource-limit
   outcome on its error (pydantic/monty#585, tracked in restactd#1633).
 - **D8 — Trusted computing base.** One `unsafe impl Allocator` of about 70 lines forwards to `RustAllocator`,
-  and about 15 lines of `lib.rs` change. No FFI, C, crate or feature is added. A review checks two rules: every
-  refusal returns null, and a refused `realloc` leaves the old block valid.
+  and about 15 lines of `lib.rs` change. No crate or feature is added. D9 adds a C patch to the vendored engine
+  (ADR-0182) and one read-only FFI declaration, `JS_HasHeapRefused`. A review checks two rules: every refusal returns
+  null, and a refused `realloc` leaves the old block valid.
 - **D9 — The engine stops the script at a refusal.** QuickJS 0.15 makes its out of memory error and every
   `InternalError` uncatchable, but the Promise constructor, a thenable lookup and a few other builtins take any
   exception and let the script run on in the state the failed allocation left. The vendored engine (ADR-0182, patches
-  0102 and 0103) keeps a flag, set where an allocation is refused and by no script. Once it is set, no script runs: the
+  0102 and 0103) keeps a flag, set where an allocation is refused and by no script. Once it is set, the
   engine ends the call at the next poll (whether or not the embedder's interrupt handler asks), when a native call
   returns (what a builtin took is dropped for the uncatchable error), and at the entry of any catch or finally handler.
-  The flag only adds stops, so no deadline becomes catchable. When the error object itself cannot be allocated, the
+  The flag only adds stops, so no deadline becomes catchable. The engine ends every call after a refusal itself, so
+  the runner's backstop counts the handler calls after a stack overflow but not after a refusal. When the error object itself cannot be allocated, the
   engine throws an out of memory error made at context creation, never `null`. The runner reads the flag beside the
   allocator's record, which names the cause. A script can build an uncatchable error with `throw new InternalError()`;
   its own catch, finally and disposal are skipped, and the call ends `script-error`.
+
+  What remains. After a refusal the engine stops at the next poll, on return from the native call, and at the entry of
+  any handler. When an opcode itself ignores a refused allocation, the straight-line bytecode up to the next of those
+  points can still run, but it can make no call, run no loop and enter no handler, and the answer is `507`. The
+  opcode-level sites are `js_function_set_properties` (the length and name of a new function), `js_closure` (its
+  prototype), `js_op_define_class` (the length of a class constructor), `build_for_in_iterator` (the keys of a for-in
+  enumerator) and `js_dynamic_import` (the job enqueue of `import()`). The sites inside a native call end at the
+  native's return: the job enqueues of `fulfill_or_reject_promise`, `js_promise_resolve_function_call` and
+  `perform_promise_then`, `map_hash_resize` in `map_add_record`, the shrink in `string_buffer_end`, `add_property` in
+  `convert_fast_array_to_array`, and the property defines of an error object in `JS_MakeError2`, `build_backtrace` and
+  `js_error_constructor`. The atom hash and the shape hash grow before the atom or shape exists, so a refused growth
+  fails the opcode that asked for it (cells in `refusal_backstop_tests.rs` and `memlimit-asan.c`).
 
 ## Alternatives considered
 
@@ -131,7 +145,7 @@ troubleshooting `507` row, the runner README and two plugin cheat-sheets carry t
 - The Python runner still answers `422` at its soft cap (D7).
 - The false `507` and the recovered `507` of D5.
 - A refusal the engine ignores still ends the call (D9), so the heap a verb may use is a little below the cap in
-  practice, by the few allocations an optional resize needs.
+  practice, by the few allocations an opcode ignores (D9).
 
 ## References
 

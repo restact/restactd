@@ -155,8 +155,9 @@ troubleshooting `507` row and the publish-options cheat-sheet.
 - The Python runner declares no maximum yet (restactd#1564). The input is copied once more than needed
   (restactd#1565); removing that copy would let D9's value come down.
 - A script that catches or absorbs a real exhaustion gets `memory-limit` whatever it does next, including returning
-  normally, and the engine runs no script after the refusal (ADR-0179 D5 and D9). An allocation the engine ignores near
-  the cap ends the call the same way. A script's own `out of memory` message stays `script-error`, and no host code is
+  normally, and the engine ends the call at the next poll, native return or handler entry (ADR-0179 D5 and D9). An
+  allocation the engine ignores near the cap ends the call the same way: the straight-line bytecode of an opcode that
+  ignored it can run, but it makes no call, runs no loop and enters no handler, and the answer is `507`. A script's own `out of memory` message stays `script-error`, and no host code is
   forged (ADR-0147).
 
 ## References
