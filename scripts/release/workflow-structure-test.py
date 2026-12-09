@@ -15,9 +15,9 @@ import yaml
 
 NIGHTLY_CRON = '23 6 * * 1'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
-# change to publish updates this digest in the same change (the pinned runner label is the one such change).
+# change to publish updates this digest in the same change.
 PUBLISH_FROZEN_SHA256 = '26684f24aa319a27ccfa0274333d88eda19122cf2f23f027d4834a662726d71d'
-# Every job runs on this pinned hosted label; ROUTED is the retired visibility routing the mutants put back.
+# Every job runs on this pinned hosted label; ROUTED is a visibility-routed runs-on expression, which the mutants put back.
 HOSTED_LABEL = 'ubuntu-26.04'
 REFUSAL_STEP = {'name': 'refuse a non-hosted runner unless the repository is private', 'if': "${{ runner.environment != 'github-hosted' }}", 'run': 'exit 1'}
 ROUTED = "${{ github.event.repository.private == true && '%s' || 'ubuntu-latest' }}"
@@ -237,7 +237,7 @@ def check_action(t, d):
         out.append(f'A05-SCRIPTS release-build runs {m}, which does not exist or is not executable')
     envs = [s.get('env', {}) for s in r.get('steps', []) if 'build-target.sh' in s.get('run', '')]
     if not any(str(e.get('RESTACT_RELEASE_WORK', '')).startswith('${{ runner.temp }}') for e in envs):
-        out.append('A07-WORKDIR release-build must set RESTACT_RELEASE_WORK under ${{ runner.temp }} (scratch stays off the checkout)')
+        out.append('A07-WORKDIR release-build must set RESTACT_RELEASE_WORK under ${{ runner.temp }} (job-scoped scratch, kept out of the checkout and $HOME)')
     if '${{' in body:
         out.append('A02-INJECTION release-build: a ${{ }} expression inside run: (pass it through env:)')
     for s in r.get('steps', []):
@@ -1617,7 +1617,7 @@ NIGHTLY_MUTANTS = [
     ('publish-nightly: the --sha argument dropped', lambda d: _step_sub(_pn(d), _is_pn_run, ' --sha "$SHA"', ''), 'N16-CALL'),
     ('publish-nightly: the assets from elsewhere', lambda d: _step_sub(_pn(d), _is_pn_run, '--assets assets', '--assets .'), 'N16-CALL'),
     ('publish-nightly: a floating label', lambda d: _pn(d).__setitem__('runs-on', 'ubuntu-latest'), 'R05-RUNNER'),
-    ('publish-nightly: the retired routed expression', lambda d: _pn(d).__setitem__('runs-on', ROUTED % 'arc-restact'), 'R05-RUNNER'),
+    ('publish-nightly: a visibility-routed expression', lambda d: _pn(d).__setitem__('runs-on', ROUTED % 'arc-restact'), 'R05-RUNNER'),
     ('publish-nightly: a self-hosted label', lambda d: _pn(d).__setitem__('runs-on', 'self-hosted'), 'R05-RUNNER'),
     ('publish-nightly: a runner-refusal step added', lambda d: _pn(d)['steps'].insert(0, copy.deepcopy(REFUSAL_STEP)), 'R06-NOGUARD'),
     ('publish-nightly: id-token', lambda d: _pn(d)['permissions'].__setitem__('id-token', 'write'), 'R09-PRIV'),
@@ -1708,7 +1708,7 @@ MUTANTS = [
     ('docker', 'a registry login and push', "      - run: docker build", "      - uses: docker/login-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3\n      - run: docker build", 'D03-NOPUSH'),
     ('docker', 'the -pg variant', "restactd-check:default .", "restactd-check:default . && docker build -t restactd-check:pg --build-arg WITH_PG=1 -pg .", 'D03-NOPUSH'),
     ('docker', 'a floating label', "runs-on: ubuntu-26.04", "runs-on: ubuntu-latest", 'D05-RUNNER'),
-    ('docker', 'the retired routed expression', "runs-on: ubuntu-26.04", "runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}", 'D05-RUNNER'),
+    ('docker', 'a visibility-routed expression', "runs-on: ubuntu-26.04", "runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}", 'D05-RUNNER'),
     ('docker', 'a runner-refusal step added', "    steps:\n", "    steps:\n      - name: refuse a non-hosted runner unless the repository is private\n        if: ${{ runner.environment != 'github-hosted' }}\n        run: exit 1\n", 'D06-NOGUARD'),
     ('docker', 'a missing boot smoke', "      - run: scripts/ci/image-boot-smoke.sh restactd-check:default\n", "", 'D06-CHECKS'),
     ('action', 'a non-composite action', "using: composite", "using: node20", 'A01-COMPOSITE'),

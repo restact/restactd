@@ -81,7 +81,7 @@ swap '    runs-on:\n      group: pool'; expect "a runner group" "$t/w" 1
 swap '    runs-on: arc-light';          expect "a bare arc-light label" "$t/w" 1
 swap '    runs-on: arc-restact';        expect "a bare arc-restact label" "$t/w" 1
 swap "    runs-on: \${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}"
-expect_names "the retired routed expression" "$t/w" 'ubuntu-latest|routed|hosted label|allow|expression'
+expect_names "a visibility-routed expression" "$t/w" 'ubuntu-latest|routed|hosted label|allow|expression'
 swap "    runs-on: \${{ github.event.repository.private == true && 'ubuntu-26.04' || 'ubuntu-26.04' }}"
 expect "a visibility expression even when both sides are allowed" "$t/w" 1
 swap '    runs-on: ${{ vars.RUNNER }}';    expect "a vars label" "$t/w" 1
@@ -104,6 +104,8 @@ good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '        os: [macos-15, ubun
 expect "matrix.os list form of allowed values" "$t/w" 0
 good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '        os: \${{ fromJSON(vars.OSES) }}\n')"
 expect "matrix.os from an expression" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '        os: []\n')"
+expect "an empty matrix.os list" "$t/w" 1
 good; edit "$t/w/hosted.yml" "s = s.replace('$INC', '$INC          - target: x\n')"
 expect "an include row with no os" "$t/w" 1
 good; edit "$t/w/hosted.yml" "s = s.replace('    strategy:\n      matrix:\n$INC', '')"
@@ -123,8 +125,10 @@ good; cp "$t/w/hosted.yml" "$t/w/second.yaml"; edit "$t/w/second.yaml" "s = s.re
 expect "a job without timeout-minutes in a .yaml file" "$t/w" 1
 good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '    timeout-minutes: 0\n', 1)";    expect "a zero timeout" "$t/w" 1
 good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '    timeout-minutes: null\n', 1)"; expect "a null timeout" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '    timeout-minutes: \"30\"\n', 1)"; expect "a quoted-string timeout" "$t/w" 1
+good; edit "$t/w/hosted.yml" "s = s.replace('    timeout-minutes: 30\n', '    timeout-minutes: abc\n', 1)"; expect "a non-numeric string timeout" "$t/w" 1
 
-# Entry points the allowlist has always refused.
+# Entry points the allowlist refuses.
 good; edit "$t/w/hosted.yml" "s = s.replace('  pull_request:', '  pull_request_target:', 1)"
 expect "pull_request_target" "$t/w" 1
 good; edit "$t/w/hosted.yml" "s = s.replace('  heavy:\n    runs-on: ubuntu-26.04\n    timeout-minutes: 30\n    steps:\n      - run: echo work\n', '  heavy:\n    uses: ./.github/workflows/x.yml\n', 1)"

@@ -162,12 +162,12 @@ jobs:
           scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
-  # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
+  # they run ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
   static:
     name: static guards + openapi + playground + adr-check
     runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
-    timeout-minutes: 15  # about 8 min on the light runner, plus headroom
+    timeout-minutes: 15  # about 9 min, plus headroom
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -681,7 +681,7 @@ jobs:
   # The required check. It reads classify and the parts of a heavy run and passes only when they all succeeded, or
   # when classify said the run needs none of them. GitHub counts a skipped job as passing, so a part skipped behind
   # a red gate would let the check through, and so would this job if a cancelled run skipped it: hence `always()`,
-  # with the script failing a cancelled part. It builds nothing, so it takes the light runner.
+  # with the script failing a cancelled part. It builds nothing.
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ubuntu-26.04
@@ -707,8 +707,7 @@ jobs:
   # breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift
-    # The org's shared light scale set (restact#344): no restactd, no verb, no Docker, so no wall-clock
-    # deadline to protect. It fits beside any heavy job, so this no longer queues behind one.
+    # No restactd, no verb, no Docker, so no wall-clock deadline to protect.
     runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
     timeout-minutes: 5
@@ -989,8 +988,7 @@ jobs:
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans) + gitleaks
-    # The shared light scale set, like plugins-static (restact#344): dependency-graph and history
-    # scans only, nothing deadline-sensitive.
+    # Dependency-graph and history scans only, nothing deadline-sensitive.
     runs-on: ubuntu-26.04
     if: ${{ !cancelled() }}
     timeout-minutes: 10  # gitleaks scans the full history over the network

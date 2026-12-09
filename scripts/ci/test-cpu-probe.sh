@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Self-test of scripts/ci/cpu-probe.sh on a hosted VM (restactd#2022, #2024): a VM has no CPU quota, so the evidence
 # that tells a slow VM from a real bug is CPU model, steal and iowait from /proc/stat, load, memory, disk and the
-# image and tool versions; CFS throttling is never reported, even when a cgroup carries it. CPU_PROBE_PROC (default
-# /proc) points the probe at a fake root, MEMORY_COUNTERS_CGROUP the memory counters at a fake cgroup; CPU_PROBE_STATE (default under RUNNER_TEMP, else none) holds the counters of the previous call
+# image and tool versions; CFS throttling is never reported, even when a cgroup carries it.
+# CPU_PROBE_PROC (default /proc) points the probe at a fake root, MEMORY_COUNTERS_CGROUP the memory counters at a
+# fake cgroup; CPU_PROBE_STATE (default under RUNNER_TEMP, else none) holds the counters of the previous call
 # so the second call prints the delta over the bracket. Offline; needs no host.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
