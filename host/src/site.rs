@@ -150,7 +150,7 @@ pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> R
 /// A path segment the site never serves or lists: traversal, a dot entry, or Cargo build output, whose
 /// fingerprints and `.rustc_info.json` name local paths and toolchains.
 fn not_served(segment: &str) -> bool {
-    segment.starts_with('.') || segment == "target"
+    segment.starts_with('.') || segment.eq_ignore_ascii_case("target")
 }
 
 /// Content type for a repo document, by extension. Source/markup files render
@@ -565,6 +565,50 @@ mod tests {
         let resp = repo_doc_in(r, "/examples/x/src/lib.rs".parse().unwrap()).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_string(resp).await, "CONTROL-SOURCE");
+    }
+
+    /// A symlink under another name does not reach build output or a dot-file, while a name that
+    /// only starts like `target` is still served.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_a_symlink_to_build_output_or_a_dot_file() {
+        let root = tempfile::tempdir().unwrap();
+        let x = root.path().join("examples/x");
+        for (rel, body) in [
+            ("target/wasm32-wasip2/release/x.wasm", "WASM-ARTIFACT"),
+            ("target/.rustc_info.json", "RUSTC-INFO"),
+            (".hidden.json", "HIDDEN"),
+            ("targets/a.md", "TARGETS-DOC"),
+            ("target-notes.md", "TARGET-NOTES"),
+        ] {
+            let p = x.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        std::os::unix::fs::symlink("target", x.join("link")).unwrap();
+        std::os::unix::fs::symlink("target/wasm32-wasip2/release/x.wasm", x.join("art.wasm")).unwrap();
+        std::os::unix::fs::symlink("target/.rustc_info.json", x.join("info.json")).unwrap();
+        std::os::unix::fs::symlink(".hidden.json", x.join("shown.json")).unwrap();
+        let r = Some(root.path().to_path_buf());
+        for path in [
+            "/examples/x/link/wasm32-wasip2/release/x.wasm",
+            "/examples/x/link",
+            "/examples/x/art.wasm",
+            "/examples/x/info.json",
+            "/examples/x/shown.json",
+            "/examples/x/Target/wasm32-wasip2/release/x.wasm",
+        ] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} must be refused");
+            let body = body_string(resp).await;
+            for leak in ["WASM-ARTIFACT", "RUSTC-INFO", "HIDDEN"] {
+                assert!(!body.contains(leak), "{path} leaked {leak}");
+            }
+        }
+        for (path, want) in [("/examples/x/targets/a.md", "TARGETS-DOC"), ("/examples/x/target-notes.md", "TARGET-NOTES")] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path} is not build output");
+            assert_eq!(body_string(resp).await, want);
+        }
     }
 
     /// `spec/` is not a safelisted directory: the ADRs and board transcripts are not served
