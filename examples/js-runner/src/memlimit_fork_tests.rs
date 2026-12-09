@@ -116,5 +116,10 @@ fn cfad2647_script_keeps_running_after_an_error_is_built() {
 fn cae8e980_atom_out_of_memory_never_hands_script_the_marker() {
     let script = "function invoke(i){ try { var keep=[]; for (var n=0;n<4000;n++){ var o={}; o['k'+n]=n; keep.push(o); } } \
         catch(e) { return 'caught:'+typeof e; } return 'none'; }";
-    assert_marker_never_seen(&sweep(script, 1024 * KIB, 2048 * KIB, 16 * KIB));
+    let seen = sweep(script, 1024 * KIB, 2048 * KIB, 16 * KIB);
+    assert_marker_never_seen(&seen);
+    // The script catches everything, so a refused call means an uncatchable error replaced the out-of-memory one.
+    for (heap, r) in &seen {
+        assert!(r.is_ok(), "heap {heap}: the script could not catch the atom refusal ({r:?})");
+    }
 }
