@@ -35,10 +35,10 @@ License: MIT
  1 file changed, 21 insertions(+), 9 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 33ae889..09b1ca3 100644
+index e9ad9c6..5c91e01 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9366,7 +9366,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9364,7 +9364,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
  #define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
  #define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
@@ -46,9 +46,9 @@ index 33ae889..09b1ca3 100644
 +#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built, its array and its match */
 +#define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match of a result only the output holds: a string freed (100 to 300 fuel, measured 150); an undefined one costs less and is charged the same */
  #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
- #define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 800 fuel a unit may cost (ADR-0182) */
+ #define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 1,000 fuel a unit may cost (ADR-0182) */
  #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls: 32,768, at most 0.9M fuel */
-@@ -52682,7 +52683,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52678,7 +52679,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
      ValueBuffer v_b, *results = &v_b;
      int nextSourcePosition, n, j, functionalReplace, is_global, fullUnicode;
      uint32_t nCaptures;
@@ -57,7 +57,7 @@ index 33ae889..09b1ca3 100644
  
      if (!JS_IsObject(rx))
          return JS_ThrowTypeErrorNotAnObject(ctx);
-@@ -52851,14 +52852,25 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52847,14 +52848,25 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
      }

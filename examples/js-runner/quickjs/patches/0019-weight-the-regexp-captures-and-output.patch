@@ -41,10 +41,10 @@ License: MIT
  1 file changed, 29 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 4eb58a3..6cd7d93 100644
+index 01ecea5..6e36ae6 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9069,6 +9069,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9071,6 +9071,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
  #define JS_POLL_CANDIDATE_UNITS    1 /* string search by first character: a position where it matches and the rest is compared */
  #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
@@ -55,7 +55,7 @@ index 4eb58a3..6cd7d93 100644
 +#define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
 +#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built */
  #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
- #define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 800 fuel a unit may cost (ADR-0182) */
+ #define JS_POLL_SCAN_SHIFT         4 /* positions to a unit, as a shift: 16 positions are 103 fuel of memchr (6.5 a byte), 352 of a 16-bit forward scan (22) and 432 of a backward one (27), between the 50 and the 1,000 fuel a unit may cost (ADR-0182) */
  #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls: 32,768, at most 0.9M fuel */
 @@ -51710,7 +51716,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
      }

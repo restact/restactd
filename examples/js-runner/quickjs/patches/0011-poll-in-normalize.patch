@@ -296,10 +296,10 @@ index 66c0b38..9e14bfe 100644
  /* Unicode character range functions */
  
 diff --git a/quickjs.c b/quickjs.c
-index 32430c3..b6a94a8 100644
+index fd70110..79d3d46 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9069,6 +9069,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9071,6 +9071,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
  #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
  #define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit is about 290 fuel) */

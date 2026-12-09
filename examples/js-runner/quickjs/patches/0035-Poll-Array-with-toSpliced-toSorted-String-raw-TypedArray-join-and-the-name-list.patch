@@ -67,10 +67,10 @@ License: MIT
  1 file changed, 365 insertions(+), 58 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index e1c1c28..71102de 100644
+index 3ce86db..390640a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9439,12 +9439,34 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9437,12 +9437,34 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_TYPED_WORK      32768 /* fuel of elements stored that build up before they are charged and polled */
  #define JS_POLL_FUEL_FREE         45 /* a number or other value with no reference count freed with the array that held it (40 measured) */
  #define JS_POLL_FUEL_FREE_REF    500 /* a string or object freed with it (250 for a one-character string, 500 for an empty object) */
@@ -105,7 +105,7 @@ index e1c1c28..71102de 100644
  #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
  #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
  #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
-@@ -10456,14 +10478,30 @@ static uint32_t js_string_obj_get_length(JSContext *ctx, JSValueConst obj)
+@@ -10454,14 +10476,30 @@ static uint32_t js_string_obj_get_length(JSContext *ctx, JSValueConst obj)
      return len;
  }
  
@@ -137,7 +137,7 @@ index e1c1c28..71102de 100644
      atom1_is_integer = JS_AtomIsArrayIndex(ctx, &v1, atom1);
      atom2_is_integer = JS_AtomIsArrayIndex(ctx, &v2, atom2);
      assert(atom1_is_integer && atom2_is_integer);
-@@ -10485,6 +10523,42 @@ static void js_free_prop_enum(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
+@@ -10483,6 +10521,42 @@ static void js_free_prop_enum(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
      }
  }
  
@@ -180,7 +180,7 @@ index e1c1c28..71102de 100644
  /* return < 0 in case if exception, 0 if OK. ptab and its atoms must
     be freed by the user. */
  static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
-@@ -10500,7 +10574,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -10498,7 +10572,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
      uint32_t num_keys_count, str_keys_count, sym_keys_count, atom_count;
      uint32_t num_index, str_index, sym_index, exotic_count, exotic_keys_count;
      bool is_enumerable, num_sorted;
@@ -189,7 +189,7 @@ index e1c1c28..71102de 100644
      JSAtomKindEnum kind;
  
      /* clear pointer for consistency in case of failure */
-@@ -10515,7 +10589,12 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -10513,7 +10587,12 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
      exotic_count = 0;
      tab_exotic = NULL;
      sh = p->shape;
@@ -203,7 +203,7 @@ index e1c1c28..71102de 100644
          atom = prs->atom;
          if (atom != JS_ATOM_NULL) {
              is_enumerable = ((prs->flags & JS_PROP_ENUMERABLE) != 0);
-@@ -10541,8 +10620,13 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -10539,8 +10618,13 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                  }
              }
          }
@@ -217,7 +217,7 @@ index e1c1c28..71102de 100644
      if (p->is_exotic) {
          if (p->fast_array) {
              if (flags & JS_GPN_STRING_MASK) {
-@@ -10602,7 +10686,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -10600,7 +10684,11 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
  
      num_sorted = true;
      sh = p->shape;
@@ -230,7 +230,7 @@ index e1c1c28..71102de 100644
          atom = prs->atom;
          if (atom != JS_ATOM_NULL) {
              is_enumerable = ((prs->flags & JS_PROP_ENUMERABLE) != 0);
-@@ -10621,8 +10709,16 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -10619,8 +10707,16 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                  tab_atom[j].is_enumerable = is_enumerable;
              }
          }
@@ -247,7 +247,7 @@ index e1c1c28..71102de 100644
      if (p->is_exotic) {
          int len;
          if (p->fast_array) {
-@@ -10635,14 +10731,23 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -10633,14 +10729,23 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                  len = js_string_obj_get_length(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
              add_array_keys:
                  for(i = 0; i < len; i++) {
@@ -272,7 +272,7 @@ index e1c1c28..71102de 100644
              }
          } else {
              /* Note: exotic keys are not reordered and comes after the object own properties. */
-@@ -10668,8 +10773,14 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -10666,8 +10771,14 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
      assert(sym_index == atom_count);
  
      if (num_keys_count != 0 && !num_sorted) {
@@ -288,7 +288,7 @@ index e1c1c28..71102de 100644
      }
      *ptab = tab_atom;
      *plen = atom_count;
-@@ -17896,6 +18007,14 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
+@@ -17894,6 +18005,14 @@ static JSValue js_build_mapped_arguments(JSContext *ctx, int argc,
      return JS_EXCEPTION;
  }
  
@@ -303,7 +303,7 @@ index e1c1c28..71102de 100644
  static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
  {
      JSObject *p;
-@@ -17944,7 +18063,14 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
+@@ -17942,7 +18061,14 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
              JS_FreeValue(ctx, obj1);
              goto fail;
          }
@@ -319,7 +319,7 @@ index e1c1c28..71102de 100644
          if (tab_atom_count != 0) {
              JS_FreeValue(ctx, obj1);
              goto slow_path;
-@@ -17976,9 +18102,17 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
+@@ -17974,9 +18100,17 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
                                     JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY))
              goto fail;
          for(i = 0; i < tab_atom_count; i++) {
@@ -338,7 +338,7 @@ index e1c1c28..71102de 100644
      }
      return enum_obj;
  
-@@ -17994,11 +18128,21 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
+@@ -17992,11 +18126,21 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
              goto fail;
          }
          for(i = 0; i < tab_atom_count; i++) {
@@ -361,7 +361,7 @@ index e1c1c28..71102de 100644
          obj1 = JS_GetPrototypeFree(ctx, obj1);
          if (JS_IsNull(obj1))
              break;
-@@ -18026,6 +18170,13 @@ static __exception int js_for_in_start(JSContext *ctx, JSValue *sp)
+@@ -18024,6 +18168,13 @@ static __exception int js_for_in_start(JSContext *ctx, JSValue *sp)
      return 0;
  }
  
@@ -375,7 +375,7 @@ index e1c1c28..71102de 100644
  /* enum_obj -> enum_obj value done */
  static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
  {
-@@ -18053,8 +18204,10 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
+@@ -18051,8 +18202,10 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
          } else {
              JSShape *sh = p->shape;
              JSShapeProperty *prs;
@@ -387,7 +387,7 @@ index e1c1c28..71102de 100644
              prs = &get_shape_prop(sh)[it->idx];
              prop = prs->atom;
              it->idx++;
-@@ -42977,7 +43130,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -42975,7 +43128,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
      JSObject *p;
      JSPropertyEnum *atoms;
      uint32_t len, i, j;
@@ -398,7 +398,7 @@ index e1c1c28..71102de 100644
      r = JS_UNDEFINED;
      val = JS_UNDEFINED;
      obj = JS_ToObject(ctx, obj1);
-@@ -42993,7 +43149,7 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -42991,7 +43147,7 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
          JSAtom atom = atoms[i].atom;
          /* an object, or a proxy's ownKeys, hands back as many names as it likes, made into values here */
          if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
@@ -407,7 +407,7 @@ index e1c1c28..71102de 100644
              goto exception;
          if (flags & JS_GPN_ENUM_ONLY) {
              int desc_flags, res;
-@@ -43038,6 +43194,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -43036,6 +43192,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
          if (JS_CreateDataPropertyUint32(ctx, r, j++, val, 0) < 0)
              goto exception;
      }
@@ -417,7 +417,7 @@ index e1c1c28..71102de 100644
      goto done;
  
  exception1:
-@@ -43046,7 +43205,12 @@ exception:
+@@ -43044,7 +43203,12 @@ exception:
      JS_FreeValue(ctx, r);
      r = JS_EXCEPTION;
  done:
@@ -431,7 +431,7 @@ index e1c1c28..71102de 100644
      JS_FreeValue(ctx, obj);
      return r;
  }
-@@ -44802,12 +44966,60 @@ static JSValue js_array_at(JSContext *ctx, JSValueConst this_val,
+@@ -44800,12 +44964,60 @@ static JSValue js_array_at(JSContext *ctx, JSValueConst this_val,
      return ret;
  }
  
@@ -493,7 +493,7 @@ index e1c1c28..71102de 100644
      uint32_t count32;
  
      ret = JS_EXCEPTION;
-@@ -44831,25 +45043,24 @@ static JSValue js_array_with(JSContext *ctx, JSValueConst this_val,
+@@ -44829,25 +45041,24 @@ static JSValue js_array_with(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(arr))
          goto exception;
  
@@ -532,7 +532,7 @@ index e1c1c28..71102de 100644
  
      ret = arr;
      arr = JS_UNDEFINED;
-@@ -46025,9 +46236,9 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -46023,9 +46234,9 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
  static JSValue js_array_toSpliced(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
  {
@@ -544,7 +544,7 @@ index e1c1c28..71102de 100644
      uint32_t count32;
  
      ret = JS_EXCEPTION;
-@@ -46063,32 +46274,32 @@ static JSValue js_array_toSpliced(JSContext *ctx, JSValueConst this_val,
+@@ -46061,32 +46272,32 @@ static JSValue js_array_toSpliced(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(arr))
          goto exception;
  
@@ -590,7 +590,7 @@ index e1c1c28..71102de 100644
  
  done:
      ret = arr;
-@@ -46485,7 +46696,7 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
+@@ -46483,7 +46694,7 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
  {
      JSValue arr, obj, ret, *arrp, *pval;
      JSObject *p;
@@ -599,7 +599,7 @@ index e1c1c28..71102de 100644
      uint32_t count32;
  
      if (!JS_IsUndefined(argv[0]))
-@@ -46502,18 +46713,17 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
+@@ -46500,18 +46711,17 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(arr))
          goto exception;
  
@@ -624,7 +624,7 @@ index e1c1c28..71102de 100644
          }
      }
  
-@@ -46521,6 +46731,7 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
+@@ -46519,6 +46729,7 @@ static JSValue js_array_toSorted(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(ret))
          goto exception;
      JS_FreeValue(ctx, ret);
@@ -632,7 +632,7 @@ index e1c1c28..71102de 100644
  
      ret = arr;
      arr = JS_UNDEFINED;
-@@ -48676,13 +48887,26 @@ static JSValue js_string_fromCodePoint(JSContext *ctx, JSValueConst this_val,
+@@ -48674,13 +48885,26 @@ static JSValue js_string_fromCodePoint(JSContext *ctx, JSValueConst this_val,
      return JS_EXCEPTION;
  }
  
@@ -660,7 +660,7 @@ index e1c1c28..71102de 100644
  
      string_buffer_init(ctx, b, 0);
      raw = JS_UNDEFINED;
-@@ -48694,17 +48918,32 @@ static JSValue js_string_raw(JSContext *ctx, JSValueConst this_val,
+@@ -48692,17 +48916,32 @@ static JSValue js_string_raw(JSContext *ctx, JSValueConst this_val,
          goto exception;
      if (js_get_length64(ctx, &n, raw) < 0)
          goto exception;
@@ -695,7 +695,7 @@ index e1c1c28..71102de 100644
      JS_FreeValue(ctx, cooked);
      JS_FreeValue(ctx, raw);
      return string_buffer_end(b);
-@@ -53990,6 +54229,41 @@ exception:
+@@ -53986,6 +54225,41 @@ exception:
      return JS_EXCEPTION;
  }
  
@@ -737,7 +737,7 @@ index e1c1c28..71102de 100644
  static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                            JSValueConst holder, JSValue val,
                            JSValueConst indent)
-@@ -54102,7 +54376,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -54098,7 +54372,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                  tab = js_dup(jsc->property_list);
              else
                  tab = js_object_keys(ctx, JS_UNDEFINED, 1, vc(&val),
@@ -746,7 +746,7 @@ index e1c1c28..71102de 100644
              if (JS_IsException(tab))
                  goto exception;
              if (js_get_length64(ctx, &len, tab))
-@@ -54148,6 +54422,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -54144,6 +54418,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                  string_buffer_concat_value(jsc->b, indent);
              }
              string_buffer_putc8(jsc->b, '}');
@@ -756,7 +756,7 @@ index e1c1c28..71102de 100644
          }
          if (check_exception_free(ctx, js_array_pop(ctx, jsc->stack, 0, NULL, 0)))
              goto exception;
-@@ -63863,6 +64140,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
+@@ -63859,6 +64136,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
      JSObject *p;
      int i, len, oldlen, newlen;
      int c;
@@ -764,7 +764,7 @@ index e1c1c28..71102de 100644
  
      p = get_typed_array(ctx, this_val);
      if (!p)
-@@ -63870,6 +64148,15 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
+@@ -63866,6 +64144,15 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
      if (typed_array_is_oob(p))
          return JS_ThrowTypeErrorArrayBufferOOB(ctx);
      len = oldlen = newlen = p->u.array.count;
@@ -780,7 +780,7 @@ index e1c1c28..71102de 100644
  
      c = ',';    /* default separator */
      if (!toLocaleString && argc > 0 && !JS_IsUndefined(argv[0])) {
-@@ -63894,7 +64181,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
+@@ -63890,7 +64177,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
                  if (string_buffer_putc8(b, c))
                      goto fail;
              } else {
@@ -789,7 +789,7 @@ index e1c1c28..71102de 100644
                      goto fail;
              }
          }
-@@ -63906,22 +64193,41 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
+@@ -63902,22 +64189,41 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
              if (toLocaleString) {
                  el = JS_ToLocaleStringFree(ctx, el);
              }
@@ -833,7 +833,7 @@ index e1c1c28..71102de 100644
  
      JS_FreeValue(ctx, sep);
      return string_buffer_end(b);
-@@ -64083,6 +64389,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -64079,6 +64385,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
      arr = js_typed_array___speciesCreate(ctx, JS_UNDEFINED, 2, args, true);
      if (JS_IsException(arr))
          goto exception;
@@ -841,7 +841,7 @@ index e1c1c28..71102de 100644
  
      if (count > 0) {
          if (validate_typed_array(ctx, this_val)
-@@ -64131,7 +64438,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -64127,7 +64434,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
                                          JS_PROP_THROW) < 0)
                      goto exception;
              }

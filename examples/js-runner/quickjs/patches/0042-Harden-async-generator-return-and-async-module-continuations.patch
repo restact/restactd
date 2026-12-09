@@ -30,10 +30,10 @@ License: MIT
  1 file changed, 8 insertions(+), 11 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index e052f08..8a7027f 100644
+index c3ef11e..9fef1d3 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -23076,6 +23076,7 @@ typedef struct JSAsyncGeneratorRequest {
+@@ -23074,6 +23074,7 @@ typedef struct JSAsyncGeneratorRequest {
  typedef struct JSAsyncGeneratorData {
      JSObject *generator; /* back pointer to the object (const) */
      JSAsyncGeneratorStateEnum state;
@@ -41,7 +41,7 @@ index e052f08..8a7027f 100644
      JSAsyncFunctionState func_state;
      struct list_head queue; /* list of JSAsyncGeneratorRequest.link */
  } JSAsyncGeneratorData;
-@@ -23277,6 +23278,7 @@ static int js_async_generator_completed_return(JSContext *ctx,
+@@ -23275,6 +23276,7 @@ static int js_async_generator_completed_return(JSContext *ctx,
      JS_FreeValue(ctx, resolving_funcs1[0]);
      JS_FreeValue(ctx, resolving_funcs1[1]);
      JS_FreeValue(ctx, promise);
@@ -49,7 +49,7 @@ index e052f08..8a7027f 100644
      return res;
  }
  
-@@ -23395,8 +23397,10 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+@@ -23393,8 +23395,10 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
  
      if (magic >= 2) {
          /* resume next case in AWAITING_RETURN state */
@@ -62,7 +62,7 @@ index e052f08..8a7027f 100644
          s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
          if (is_reject) {
              js_async_generator_reject(ctx, s, arg);
-@@ -33889,12 +33893,8 @@ static JSValue js_async_module_execution_rejected(JSContext *ctx, JSValueConst t
+@@ -33887,12 +33891,8 @@ static JSValue js_async_module_execution_rejected(JSContext *ctx, JSValueConst t
      if (js_check_stack_overflow(ctx->rt, 0))
          return JS_ThrowStackOverflow(ctx);
  
@@ -76,7 +76,7 @@ index e052f08..8a7027f 100644
      assert(!module->eval_has_exception);
      assert(module->async_evaluation);
  
-@@ -33928,11 +33928,8 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst
+@@ -33926,11 +33926,8 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst
      ExecModuleList exec_list_s, *exec_list = &exec_list_s;
      int i;
  

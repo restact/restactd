@@ -2804,6 +2804,13 @@ mod builtin_abort_tests {
         // A rope hashed leaf by leaf, unflattened: 2**29 characters from 28 nodes.
         map_has_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Map().has(r)";
         set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
+        // A flat key of 4 Mi characters, hashed once for a Map, as a property name and as a Symbol.for registry key, and a
+        // BigInt key of 15,625 limbs (the size limit allows no more) looked up again and again, each lookup hashing every limb.
+        // The hash is charged in chunks, so a stop lands inside it.
+        map_has_flat_key => concat!("new Map().has([", big!(22), "].join(''))");
+        property_name_long_flat => concat!("var o = {}; o[[", big!(22), "].join('')] = 1");
+        symbol_for_long_flat => concat!("Symbol.for([", big!(22), "].join(''))");
+        map_has_bigint_key => "var m = new Map(), b = (1n << 1000000n) - 1n; for (var j = 0; j < 400; j++) m.has(b)";
     }
 
     // The long fast arrays: the builder is charged, so these run under `DENSE_CAP` and their builtin takes the call past it.
@@ -2898,6 +2905,8 @@ mod builtin_abort_tests {
             ("a dense list", concat!("function f() {} var d = ", dense_list!(), ";")),
             ("254-capture subjects", "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19);"),
             ("254 named groups", "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254);"),
+            ("flat key", concat!("var k = [", big!(22), "].join('');")),
+            ("bigint key", "var m = new Map(), b = (1n << 1000000n) - 1n;"),
             ("latin1 and wide space strings", "var s = '\\u00e9'; while (s.length < (1 << 21)) s = s + s; var w = '\\u3000'; while (w.length < (1 << 21)) w = w + w; var x = '\\u2125'; while (x.length < (1 << 19)) x = x + x;"),
         ] {
             expect_ok(name, &format!("function invoke(i){{ {setup} return 'done'; }}"));

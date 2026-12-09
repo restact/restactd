@@ -45,12 +45,13 @@ Callers:
 Measured on the runner, in fuel: the keyed hash costs 17 a byte (16.6 on a
 string of 512 Ki 8-bit characters; a BigInt key hashes its limbs as bytes). A
 16-bit string first goes through a pass that tells a wide string from a narrow
-one, 22 a character (JS_POLL_FUEL_HASH_SCAN 24), and one that fits 8 bits is
-then hashed as 8-bit at 40 (42); a rope hashes an 8-bit character as 16-bit
-when it has a wide leaf, at 57 (59). A rope node costs 112 to 121 beside its
-characters (125), and the hash of a rope has 2,800 of set-up and finish
-(3,000). The longest chunk, 2,048 characters, is at most 121k fuel, far under
-the ceiling. A string whose hash would cost less than one unit
+one, 22 a character (JS_POLL_FUEL_HASH_SCAN 24), and then either as 8-bit at
+40 (42), if it fits 8 bits, or as 16-bit at 34 (2 * 17), so a 16-bit key is
+charged what it cost, at any length; a rope hashes an 8-bit character as
+16-bit when it has a wide leaf, at 57 (59). A rope node costs 112 to 121
+beside its characters (125), and the hash of a rope has 2,800 of set-up and
+finish (3,000). The longest chunk, 2,048 characters, is at most 121k fuel, far
+under the ceiling. A string whose hash would cost less than one unit
 (JS_POLL_HASH_FREE: 47 characters of 8 bits, 12 of 16; 12 of either for a
 property name, in one test) is not charged, and a string that is already
 hashed costs nothing: Map and Set take it, and a number or an object, to the
@@ -61,11 +62,11 @@ polls now stay at or under 8.8M.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 464 +++++++++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 442 insertions(+), 22 deletions(-)
+ quickjs.c | 460 +++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 438 insertions(+), 22 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 7f96c0a..ed79397 100644
+index 74db1ef..1560735 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1529,6 +1529,21 @@ static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
@@ -90,7 +91,7 @@ index 7f96c0a..ed79397 100644
  static int js_string_compare(JSString *p1, JSString *p2);
  static int JS_NumberIsInteger(JSContext *ctx, JSValueConst val);
  static bool JS_NumberIsNegativeOrMinusZero(JSContext *ctx, JSValueConst val);
-@@ -3533,6 +3548,219 @@ static uint32_t hash_string_rope(JSRuntime *rt, JSValueConst val, uint32_t h)
+@@ -3535,6 +3550,215 @@ static uint32_t hash_string_rope(JSRuntime *rt, JSValueConst val, uint32_t h)
      return wyhash_fini(&t.s);
  }
  
@@ -143,10 +144,6 @@ index 7f96c0a..ed79397 100644
 +
 +    if (!str->is_wide_char)
 +        return hash_bytes_poll(ctx, str8(str), len, h, ph);
-+    if (len <= JS_POLL_HASH_CHUNK) {
-+        *ph = hash_string(ctx->rt, str, h);
-+        return js_poll_work(ctx, (int64_t)len * (JS_POLL_FUEL_HASH_SCAN + JS_POLL_FUEL_HASH_NARROW16));
-+    }
 +    /* the first pass, as hash_string16() has it: does any character need 16 bits? */
 +    wide = false;
 +    for (i = 0; i < len && !wide; i += n) {
@@ -310,7 +307,7 @@ index 7f96c0a..ed79397 100644
  static __maybe_unused void JS_DumpString(JSRuntime *rt, JSString *p)
  {
      int i, c, sep;
-@@ -3729,8 +3957,10 @@ static JSAtom js_get_atom_index(JSRuntime *rt, JSAtomStruct *p)
+@@ -3731,8 +3955,10 @@ static JSAtom js_get_atom_index(JSRuntime *rt, JSAtomStruct *p)
  }
  
  /* string case (internal). Return JS_ATOM_NULL if error. 'str' is
@@ -323,7 +320,7 @@ index 7f96c0a..ed79397 100644
  {
      uint32_t h, h1, i;
      JSAtomStruct *p;
-@@ -3751,7 +3981,7 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
+@@ -3753,7 +3979,7 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
          if (atom_type == JS_ATOM_TYPE_STRING) {
              h = js_string_hash(rt, str);
          } else {
@@ -332,7 +329,7 @@ index 7f96c0a..ed79397 100644
              h &= JS_ATOM_HASH_MASK;
          }
          h1 = h & (rt->atom_hash_size - 1);
-@@ -3894,6 +4124,17 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
+@@ -3896,6 +4122,17 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
      return i;
  }
  
@@ -350,7 +347,7 @@ index 7f96c0a..ed79397 100644
  // XXX: `str` must be pure ASCII. No UTF-8 encoded strings
  // XXX: `str` must not be the string representation of a small integer
  static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
-@@ -4000,6 +4241,27 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
+@@ -4002,6 +4239,27 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
      return __JS_NewAtom(rt, p, JS_ATOM_TYPE_STRING);
  }
  
@@ -378,7 +375,7 @@ index 7f96c0a..ed79397 100644
  /* `str` may be pure ASCII or UTF-8 encoded */
  JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)
  {
-@@ -4065,6 +4327,24 @@ static JSValue JS_NewSymbolInternal(JSContext *ctx, JSString *p, int atom_type)
+@@ -4067,6 +4325,24 @@ static JSValue JS_NewSymbolInternal(JSContext *ctx, JSString *p, int atom_type)
      return JS_MKPTR(JS_TAG_SYMBOL, rt->atom_array[atom]);
  }
  
@@ -403,7 +400,7 @@ index 7f96c0a..ed79397 100644
  /* descr must be a non-numeric string atom */
  static JSValue JS_NewSymbolFromAtom(JSContext *ctx, JSAtom descr,
                                      int atom_type)
-@@ -10599,7 +10879,8 @@ static JSAtom JS_ValueToAtomInternal(JSContext *ctx, JSValueConst val,
+@@ -10601,7 +10877,8 @@ static JSAtom JS_ValueToAtomInternal(JSContext *ctx, JSValueConst val,
          if (JS_VALUE_GET_TAG(str) == JS_TAG_SYMBOL) {
              atom = js_symbol_to_atom(ctx, str);
          } else {
@@ -413,7 +410,7 @@ index 7f96c0a..ed79397 100644
          }
      }
      return atom;
-@@ -55317,7 +55598,10 @@ static JSValue js_symbol_for(JSContext *ctx, JSValueConst this_val,
+@@ -55317,7 +55594,10 @@ static JSValue js_symbol_for(JSContext *ctx, JSValueConst this_val,
      str = JS_ToString(ctx, argv[0]);
      if (JS_IsException(str))
          return JS_EXCEPTION;
@@ -425,7 +422,7 @@ index 7f96c0a..ed79397 100644
  }
  
  static JSValue js_symbol_keyFor(JSContext *ctx, JSValueConst this_val,
-@@ -55486,7 +55770,7 @@ static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key)
+@@ -55486,7 +55766,7 @@ static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key)
  
  // Scripts choose the keys, so the hash must not let them choose the bucket:
  // every kind of key goes through the keyed hash.
@@ -434,7 +431,7 @@ index 7f96c0a..ed79397 100644
  {
      uint32_t tag = JS_VALUE_GET_NORM_TAG(key);
      JSRuntime *rt = ctx->rt;
-@@ -55561,12 +55845,127 @@ static JSMapRecord *map_find_record_hash(JSContext *ctx, JSMapState *s,
+@@ -55561,12 +55841,127 @@ static JSMapRecord *map_find_record_hash(JSContext *ctx, JSMapState *s,
      return NULL;
  }
  
@@ -563,7 +560,7 @@ index 7f96c0a..ed79397 100644
  // The table has at least as many buckets as there are records, so that a
  // bucket holds one record on average and often none.
  static void map_hash_resize(JSContext *ctx, JSMapState *s)
-@@ -55741,7 +56140,8 @@ static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
+@@ -55741,7 +56136,8 @@ static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
          value = JS_UNDEFINED;
      else
          value = argv[1];
@@ -573,7 +570,7 @@ index 7f96c0a..ed79397 100644
      mr = map_find_record_hash(ctx, s, key, h);
      if (mr) {
          JS_FreeValue(ctx, mr->value);
-@@ -55764,7 +56164,7 @@ static JSValue js_map_get(JSContext *ctx, JSValueConst this_val,
+@@ -55764,7 +56160,7 @@ static JSValue js_map_get(JSContext *ctx, JSValueConst this_val,
      if (!s)
          return JS_EXCEPTION;
      key = map_normalize_key_const(ctx, argv[0]);
@@ -582,7 +579,7 @@ index 7f96c0a..ed79397 100644
      if (!mr)
          return JS_UNDEFINED;
      else
-@@ -55789,7 +56189,8 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
+@@ -55789,7 +56185,8 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
      key = map_normalize_key_const(ctx, argv[0]);
      if (s->is_weak && !is_valid_weakref_target(key))
          return JS_ThrowTypeError(ctx, "invalid value used as WeakMap key");
@@ -592,7 +589,7 @@ index 7f96c0a..ed79397 100644
      mr = map_find_record_hash(ctx, s, key, h);
      if (!mr) {
          if (computed) {
-@@ -55822,7 +56223,7 @@ static JSValue js_map_has(JSContext *ctx, JSValueConst this_val,
+@@ -55822,7 +56219,7 @@ static JSValue js_map_has(JSContext *ctx, JSValueConst this_val,
      if (!s)
          return JS_EXCEPTION;
      key = map_normalize_key_const(ctx, argv[0]);
@@ -601,7 +598,7 @@ index 7f96c0a..ed79397 100644
      return js_bool(mr != NULL);
  }
  
-@@ -55836,7 +56237,7 @@ static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val,
+@@ -55836,7 +56233,7 @@ static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val,
      if (!s)
          return JS_EXCEPTION;
      key = map_normalize_key_const(ctx, argv[0]);
@@ -610,7 +607,7 @@ index 7f96c0a..ed79397 100644
      if (!mr)
          return JS_FALSE;
      map_delete_record(ctx->rt, s, mr);
-@@ -56377,8 +56778,10 @@ static JSValue js_set_isDisjointFrom(JSContext *ctx, JSValueConst this_val,
+@@ -56377,8 +56774,10 @@ static JSValue js_set_isDisjointFrom(JSContext *ctx, JSValueConst this_val,
              if (done) // item is JS_UNDEFINED
                  break;
              item = map_normalize_key(ctx, item);
@@ -623,7 +620,7 @@ index 7f96c0a..ed79397 100644
              if (!found)
                  continue;
              if (JS_IteratorClose(ctx, iter, /*is_exception_pending*/false) < 0)
-@@ -56467,7 +56870,7 @@ static JSValue js_set_isSupersetOf(JSContext *ctx, JSValueConst this_val,
+@@ -56467,7 +56866,7 @@ static JSValue js_set_isSupersetOf(JSContext *ctx, JSValueConst this_val,
  {
      JSValue has, item, iter, keys, next, rval;
      JSValueConst setlike;
@@ -632,7 +629,7 @@ index 7f96c0a..ed79397 100644
      bool found;
      JSMapState *s;
      uint64_t size;
-@@ -56498,8 +56901,10 @@ static JSValue js_set_isSupersetOf(JSContext *ctx, JSValueConst this_val,
+@@ -56498,8 +56897,10 @@ static JSValue js_set_isSupersetOf(JSContext *ctx, JSValueConst this_val,
          if (done) // item is JS_UNDEFINED
              break;
          item = map_normalize_key(ctx, item);
@@ -645,7 +642,7 @@ index 7f96c0a..ed79397 100644
          if (found)
              continue;
          if (JS_IteratorClose(ctx, iter, /*is_exception_pending*/false) < 0)
-@@ -56554,7 +56959,10 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
+@@ -56554,7 +56955,10 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
              if (done) // item is JS_UNDEFINED
                  break;
              item = map_normalize_key(ctx, item);
@@ -657,7 +654,7 @@ index 7f96c0a..ed79397 100644
              if (!map_find_record_hash(ctx, s, item, h)) {
                  JS_FreeValue(ctx, item);
              } else if (map_find_record_hash(ctx, t, item, h)) {
-@@ -56585,7 +56993,10 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
+@@ -56585,7 +56989,10 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
              ok = JS_ToBoolFree(ctx, rv); // returns -1 if rv is JS_EXCEPTION
              if (ok > 0) {
                  item = map_normalize_key(ctx, item);
@@ -669,7 +666,7 @@ index 7f96c0a..ed79397 100644
                  if (map_find_record_hash(ctx, t, item, h)) {
                      JS_FreeValue(ctx, item); // no duplicates
                  } else if ((mr = map_add_record(ctx, t, item, h))) {
-@@ -56654,9 +57065,12 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
+@@ -56654,9 +57061,12 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
                  break;
              item = map_normalize_key(ctx, item);
              mr = map_find_record(ctx, t, item);
@@ -683,7 +680,7 @@ index 7f96c0a..ed79397 100644
          }
      } else {
          iter = js_create_map_iterator(ctx, this_val, 0, NULL, MAGIC_SET);
-@@ -56676,7 +57090,10 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
+@@ -56676,7 +57086,10 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
              ok = JS_ToBoolFree(ctx, rv); // returns -1 if rv is JS_EXCEPTION
              if (ok == 0) {
                  item = map_normalize_key(ctx, item);
@@ -695,7 +692,7 @@ index 7f96c0a..ed79397 100644
                  if (map_find_record_hash(ctx, t, item, h)) {
                      JS_FreeValue(ctx, item); // no duplicates
                  } else if ((mr = map_add_record(ctx, t, item, h))) {
-@@ -56763,7 +57180,10 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
+@@ -56763,7 +57176,10 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
          // - if item exists in |new| but misses in |this|, *don't* add it,
          //   mutating iterator erased it
          item = map_normalize_key(ctx, item);

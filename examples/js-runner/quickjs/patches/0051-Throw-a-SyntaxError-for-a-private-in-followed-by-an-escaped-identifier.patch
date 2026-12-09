@@ -21,10 +21,10 @@ License: MIT
  1 file changed, 1 insertion(+), 3 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 56bad8d..9297330 100644
+index 72df5de..0a89914 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -29660,9 +29660,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
+@@ -29658,9 +29658,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
          atom = JS_DupAtom(s->ctx, s->token.u.ident.atom);
          if (next_token(s))
              goto fail_private_in;

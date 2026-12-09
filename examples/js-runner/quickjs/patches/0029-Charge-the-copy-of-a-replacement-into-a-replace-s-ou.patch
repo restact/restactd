@@ -35,10 +35,10 @@ License: MIT
  1 file changed, 29 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 09b1ca3..554b049 100644
+index 5c91e01..d7df102 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -49481,6 +49481,19 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
+@@ -49477,6 +49477,19 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
      return js_buffer_append_big(ctx, b, p, from, to);
  }
  
@@ -58,7 +58,7 @@ index 09b1ca3..554b049 100644
  /* The first position of c in p[from, to) like string_indexof_char_to, a window at a time when it is long: -1 if none,
     -2 if interrupted. */
  static no_inline int js_find_char_big(JSContext *ctx, JSString *p, int c, int from, int to)
-@@ -49767,7 +49780,11 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
+@@ -49763,7 +49776,11 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
              goto exception;
  
          string_buffer_concat(b, sp, endOfLastMatch, pos);
@@ -71,7 +71,7 @@ index 09b1ca3..554b049 100644
          endOfLastMatch = pos + searchp->len;
          is_first = false;
          if (!is_replaceAll)
-@@ -50033,6 +50050,15 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
+@@ -50029,6 +50046,15 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
      return js_poll_debited(ctx) ? -1 : 0;
  }
  
@@ -87,7 +87,7 @@ index 09b1ca3..554b049 100644
  /* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per copy of the characters
     string_buffer_copy_units counts, charged after each chunk, which holds as many copies as fit
     JS_INTERRUPT_POLL_INTERVAL units. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
-@@ -52848,7 +52874,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52844,7 +52870,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              goto exception;
          if (position >= nextSourcePosition) {
              string_buffer_concat(b, sp, nextSourcePosition, position);

@@ -40,10 +40,10 @@ License: MIT
  1 file changed, 116 insertions(+), 9 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 5eafc75..e1c1c28 100644
+index 520ad61..3ce86db 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9427,10 +9427,18 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9425,10 +9425,18 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
  #define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
  #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
@@ -63,7 +63,7 @@ index 5eafc75..e1c1c28 100644
  #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
  #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
  #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
-@@ -63160,6 +63168,57 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
+@@ -63156,6 +63164,57 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
      return ret;
  }
  
@@ -121,7 +121,7 @@ index 5eafc75..e1c1c28 100644
  static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
  {
-@@ -63168,8 +63227,8 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -63164,8 +63223,8 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
      JSValueConst args[2];
      JSValue stack[2];
      JSValue iter, arr, r, v, v2;
@@ -132,7 +132,7 @@ index 5eafc75..e1c1c28 100644
  
      mapping = false;
      mapfn = JS_UNDEFINED;
-@@ -63216,6 +63275,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -63212,6 +63271,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
                  goto exception_close;
              if (done)
                  break;
@@ -140,7 +140,7 @@ index 5eafc75..e1c1c28 100644
              if (JS_DefinePropertyValueInt64(ctx, arr, k, v, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                  goto exception_close;
          }
-@@ -63244,9 +63304,23 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -63240,9 +63300,23 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
              if (JS_IsException(v))
                  goto exception;
          }
@@ -164,7 +164,7 @@ index 5eafc75..e1c1c28 100644
      goto done;
  
   exception_close:
-@@ -63256,7 +63330,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -63252,7 +63326,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
      JS_FreeValue(ctx, r);
      r = JS_EXCEPTION;
   done:
@@ -173,7 +173,7 @@ index 5eafc75..e1c1c28 100644
      JS_FreeValue(ctx, stack[0]);
      JS_FreeValue(ctx, stack[1]);
      return r;
-@@ -63267,6 +63341,7 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
+@@ -63263,6 +63337,7 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
  {
      JSValue v, obj;
      int i;
@@ -181,7 +181,7 @@ index 5eafc75..e1c1c28 100644
  
      v = js_int32(argc);
      obj = js_typed_array_create(ctx, this_val, 1, vc(&v), true);
-@@ -63274,11 +63349,21 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
+@@ -63270,11 +63345,21 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
          return obj;
  
      for(i = 0; i < argc; i++) {
@@ -203,7 +203,7 @@ index 5eafc75..e1c1c28 100644
      return obj;
  }
  
-@@ -64557,7 +64642,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+@@ -64553,7 +64638,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
              goto fail;
          if (done)
              break;
@@ -212,7 +212,7 @@ index 5eafc75..e1c1c28 100644
          if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
              goto fail;
          k++;
-@@ -64569,7 +64654,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+@@ -64565,7 +64650,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
   fail:
      JS_FreeValue(ctx, next_method);
      JS_FreeValue(ctx, iter);
@@ -221,7 +221,7 @@ index 5eafc75..e1c1c28 100644
      return JS_EXCEPTION;
  }
  
-@@ -64581,7 +64666,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
+@@ -64577,7 +64662,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
      JSValue iter, ret, arr = JS_UNDEFINED, val, buffer;
      uint32_t i;
      int size_log2;
@@ -230,7 +230,7 @@ index 5eafc75..e1c1c28 100644
  
      size_log2 = typed_array_size_log2(classid);
      ret = js_create_from_ctor(ctx, new_target, classid);
-@@ -64616,13 +64701,27 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
+@@ -64612,13 +64697,27 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
          val = JS_GetPropertyUint32(ctx, arr, i);
          if (JS_IsException(val))
              goto fail;
@@ -260,7 +260,7 @@ index 5eafc75..e1c1c28 100644
      JS_FreeValue(ctx, ret);
      return JS_EXCEPTION;
  }
-@@ -64638,6 +64737,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+@@ -64634,6 +64733,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
      uint32_t i;
      int size_log2;
      JSArrayBuffer *src_abuf, *abuf;
@@ -268,7 +268,7 @@ index 5eafc75..e1c1c28 100644
  
      obj = js_create_from_ctor(ctx, new_target, classid);
      if (JS_IsException(obj))
-@@ -64684,12 +64784,19 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+@@ -64680,12 +64780,19 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
      } else {
          for(i = 0; i < len; i++) {
              JSValue val;

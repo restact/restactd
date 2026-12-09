@@ -38,7 +38,7 @@ Measured on the runner, in fuel: memchr scans an 8-bit character in 6.5, and
 the loop over a 16-bit string takes 22 a character forwards, and 23 (8-bit) or
 27 (16-bit) backwards. A unit is 16 positions (JS_POLL_SCAN_SHIFT 4): 103 fuel
 of memchr, 352 of a 16-bit forward scan, 368 and 432 of a backward one,
-between the 50 and the 800 fuel a unit may cost (ADR-0182 D3); a shift of 5
+between the 50 and the 1,000 fuel a unit may cost (ADR-0182 D3); a shift of 5
 would put the backward 16-bit unit at 864. A window of JS_POLL_SCAN_WINDOW,
 32,768 positions, is at most 0.9M fuel between two charges. A scan of at most
 JS_POLL_SCAN_FREE positions (64 of an 8-bit string forwards, 16 for the other

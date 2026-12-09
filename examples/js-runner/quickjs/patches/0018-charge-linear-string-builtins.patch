@@ -45,7 +45,7 @@ License: MIT
  1 file changed, 313 insertions(+), 46 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 5328746..4eb58a3 100644
+index f199439..01ecea5 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1528,6 +1528,7 @@ static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ct
@@ -56,7 +56,7 @@ index 5328746..4eb58a3 100644
  static int js_string_compare(JSString *p1, JSString *p2);
  static int JS_NumberIsInteger(JSContext *ctx, JSValueConst val);
  static bool JS_NumberIsNegativeOrMinusZero(JSContext *ctx, JSValueConst val);
-@@ -5717,6 +5718,10 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
+@@ -5719,6 +5720,10 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
          r->left = js_dup(ret);
          r->right = JS_AtomToString(ctx, JS_ATOM_empty_string);
      }
@@ -67,7 +67,7 @@ index 5328746..4eb58a3 100644
      return ret;
   fail:
      return JS_EXCEPTION;
-@@ -9103,6 +9108,40 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9105,6 +9110,40 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_FUEL_STORE        15 /* an element stored by a fill of 16, 32 or 64 bits */
  #define JS_POLL_FUEL_BYTE_LOOP    17 /* a byte copied by the overlapping loop of slice */
  #define JS_POLL_FUEL_SWAP         11 /* an element moved by reverse: a swap is two */

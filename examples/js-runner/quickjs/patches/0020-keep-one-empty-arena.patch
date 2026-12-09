@@ -29,7 +29,7 @@ License: MIT
  1 file changed, 17 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 6cd7d93..2c80ea1 100644
+index 6e36ae6..8a60d61 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1899,9 +1899,21 @@ static void js_arena_free(JSRuntime *rt, void *ptr)

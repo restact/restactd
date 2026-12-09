@@ -25,10 +25,10 @@ License: MIT
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8a7027f..80269c4 100644
+index 9fef1d3..6bf1047 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -23059,6 +23059,7 @@ typedef enum JSAsyncGeneratorStateEnum {
+@@ -23057,6 +23057,7 @@ typedef enum JSAsyncGeneratorStateEnum {
      JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD,
      JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD_STAR,
      JS_ASYNC_GENERATOR_STATE_EXECUTING,
@@ -36,7 +36,7 @@ index 8a7027f..80269c4 100644
      JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN,
      JS_ASYNC_GENERATOR_STATE_COMPLETED,
  } JSAsyncGeneratorStateEnum;
-@@ -23296,6 +23297,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
+@@ -23294,6 +23295,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
          case JS_ASYNC_GENERATOR_STATE_EXECUTING:
              /* only happens when restarting execution after await() */
              goto resume_exec;
@@ -44,7 +44,7 @@ index 8a7027f..80269c4 100644
          case JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN:
              goto done;
          case JS_ASYNC_GENERATOR_STATE_SUSPENDED_START:
-@@ -23363,6 +23365,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
+@@ -23361,6 +23363,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
                          s->func_state.throw_flag = true;
                          goto resume_exec;
                      }
@@ -52,7 +52,7 @@ index 8a7027f..80269c4 100644
                      goto done;
                  default:
                      abort();
-@@ -23407,8 +23410,9 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+@@ -23405,8 +23408,9 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
          } else {
              js_async_generator_resolve(ctx, s, arg, true);
          }

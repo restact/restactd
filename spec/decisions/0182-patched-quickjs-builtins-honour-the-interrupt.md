@@ -249,6 +249,12 @@ Patch 0092's parser fix moves the row by +970 fuel and 0090's by
 Approved by Christopher Byrd, 2026-12-03: the cost differential gates each row on the median over heap offsets, because
 heap-address hashing makes one layout noisy by about 1 to 1.5 points (Consequences). No budget and no limit goes up.
 
+2026-12-09 (the rquickjs 0.15 re-vendor, #2035): `map_has_rope/16` leaves the named rows above. It measures +0.08% on the
+re-vendored base, so it takes the default 16-element budget of 2.5% like any row; this tightens a budget and is no new
+exception. The five rows that stay named are still over their default at the median over eight heap offsets, each under its
+limit: `proxy_own_keys_non_extensible/16` +2.95% (limit 3.0), `proxy_own_keys/16` +2.54% (2.6), `json_parse/2047` and
+`/2049` +2.39% (2.4), and `json_parse/100000` +2.68% (2.7).
+
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
 empty arena counts as live, so the collection trigger and the out-of-memory boundary move by at most the retained arenas

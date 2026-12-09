@@ -27,10 +27,10 @@ License: MIT
  1 file changed, 47 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index d417c39..5724737 100644
+index 9a91248..771fce9 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9080,6 +9080,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9082,6 +9082,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
  #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
  #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
@@ -43,7 +43,7 @@ index d417c39..5724737 100644
  #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
  #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
  #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
-@@ -42502,6 +42508,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -42504,6 +42510,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
          goto exception;
      for(j = i = 0; i < len; i++) {
          JSAtom atom = atoms[i].atom;
