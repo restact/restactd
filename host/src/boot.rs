@@ -649,6 +649,10 @@ pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
 /// restact#433: the minimum HS256 secret length in bytes (RFC 7518 section 3.2).
 const HS256_MIN_SECRET_BYTES: usize = 32;
 
+/// A well-known example value. It is public and passes the length floor, so a host or
+/// `token mint` using it would sign with a secret anyone can read.
+const DOCUMENTED_PLACEHOLDER_SECRET: &str = "replace-with-at-least-32-random-bytes";
+
 /// restact#415: the shared-secret and trusted-header auth variables, checked as
 /// one unit before any is used. A value that is set but unusable (non-Unicode, or
 /// an empty/blank secret or identity header name) refuses boot, and so does a
@@ -667,9 +671,12 @@ pub(crate) fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     if let Some(s) = secret.as_deref() {
         if s.len() < HS256_MIN_SECRET_BYTES {
             return Err(format!(
-                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 32`"
+                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 48`"
             ));
         }
+    }
+    if secret.as_deref().is_some_and(|s| s.trim() == DOCUMENTED_PLACEHOLDER_SECRET) {
+        return Err("RESTACT_JWT_SECRET is a published example value, so anyone could sign tokens with it; generate one with `openssl rand -base64 48`".into());
     }
     let identity = env_set("RESTACT_TRUSTED_IDENTITY_HEADER")?;
     if identity.as_deref().is_some_and(|s| s.trim().is_empty()) {
