@@ -113,6 +113,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Transient registry and index fetch failures retry before a job fails.
+  CARGO_NET_RETRY: 10
   # Line tables only for CI's dev/test builds (restact#412): backtraces keep file:line and
   # function names, but target/ and each rust-cache entry shrink by about half, and linking
   # the ~60 test binaries gets faster. Local builds keep full debuginfo.
@@ -238,7 +240,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d "${TMPDIR:-/tmp}/actionlint.XXXXXX")"
           tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL -o "$tmp/$tarball" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/$tarball" \
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$tarball"
           echo "$ACTIONLINT_SHA256  $tmp/$tarball" | sha256sum -c -
           mkdir -p "$HOME/.local/bin"
@@ -345,6 +347,8 @@ jobs:
         run: make check-internal-refs check-internal-refs-selftest
       - name: no bare mktemp, and the temp-dir tests leave TMPDIR empty (+ self-test)
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
+      - name: no bare wait in shell scripts, and the CPU probe (+ self-tests)
+        run: make check-bare-wait check-bare-wait-selftest cpu-probe-test
       - name: the demos publish an open host on loopback only (+ self-test)
         run: make check-loopback-publish check-loopback-publish-selftest
       - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
@@ -509,7 +513,7 @@ jobs:
             exit 0
           fi
           # installed here until the runner image ships clang
-          sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang libclang-rt-dev
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev
       - name: QuickJS memory-limit cells under ASan and UBSan (ADR-0182)
         if: ${{ needs.classify.outputs.quickjs_asan != 'false' }}
         run: make quickjs-memlimit-asan
@@ -1322,7 +1326,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d "${TMPDIR:-/tmp}/gitleaks.XXXXXX")"
           tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -fsSL -o "$tmp/$tarball" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$tmp/$tarball" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
           echo "$GITLEAKS_SHA256  $tmp/$tarball" | sha256sum -c -
           tar -xzf "$tmp/$tarball" -C "$tmp" gitleaks

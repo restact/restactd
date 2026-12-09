@@ -12,7 +12,7 @@ dirs=("$root/.github/workflows")
 pkg='(^|[^[:alnum:]_.-])(apt(-get)?[[:space:]]+([^|;&#]*[[:space:]])?(install|update|upgrade|dist-upgrade|full-upgrade|build-dep)|apk[[:space:]]+add)\b'
 pw='playwright[[:space:]]+([^|;&#]*[[:space:]])?install-deps|--with-deps|cache-apt-pkgs-action'
 marker='# installed here until the runner image ships clang'
-allowed='sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang libclang-rt-dev'
+allowed='sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev'
 hits="$(grep -rnE "$pkg|$pw" "${dirs[@]}" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | while IFS= read -r hit; do
   f="${hit%%:*}"; rest="${hit#*:}"; n="${rest%%:*}"; text="${rest#*:}"
   text="$(printf '%s' "$text" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
