@@ -49,7 +49,12 @@ fn cache_cfg(root: &Path) -> CompileCacheConfig {
     CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| r.clone())).expect("not fatal").expect("a fresh root enables the cache")
 }
 
-/// The stub compile child. Its spawn number is claimed with `mkdir`, so concurrent spawns never share one.
+/// Claims the stub's spawn number. A noclobber create is O_EXCL in every POSIX shell, while `mkdir`'s exit status is
+/// no lock on every coreutils (uutils' `mkdir` exits 0 on a lost race). The subshell keeps a failed redirect on the
+/// special builtin `:` from ending a non-interactive shell.
+const CLAIM: &str = r#"while ! (set -C; : > "$d/n.$n") 2>/dev/null; do n=$((n+1)); done"#;
+
+/// The stub compile child. Its spawn number is claimed with `CLAIM`, so concurrent spawns never share one.
 fn stub_exe(dir: &Path, real: &Path) -> PathBuf {
     stub_exe_feeding(dir, real, "")
 }
@@ -65,7 +70,7 @@ fn stub_exe_feeding(dir: &Path, real: &Path, feed: &str) -> PathBuf {
 ulimit -c 0
 d={d}
 n=1
-while ! mkdir "$d/n.$n" 2>/dev/null; do n=$((n+1)); done
+{CLAIM}
 echo s >> "$d/COUNT"
 cat > "$d/in.$n"
 ls -l /proc/$$/fd > "$d/fds.$n" 2>&1
@@ -224,6 +229,13 @@ fn request_report(dir: &Path, expected: &[String]) -> String {
         })
         .collect();
     reads.sort();
+    let mut seen: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for (n, _) in &reads {
+        *seen.entry(*n).or_default() += 1;
+    }
+    for (n, k) in seen.iter().filter(|(_, k)| **k > 1) {
+        lines.push(format!("spawn number {n} was claimed by {k} children"));
+    }
     lines.extend(reads.iter().map(|(n, src)| format!("child {n} read {src}")));
     lines.push(format!("the parent expected module sha256 {expected:?}"));
     lines.join("\n")
@@ -629,6 +641,37 @@ fn a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys() {
     // The stub's own log, not the recorded requests, says the second child read the first one's request.
     assert!(report.contains("child 1 read in.1") && report.contains("child 2 read in.1"), "the report says what each child read: {report}");
     assert!(report.contains(&format!("the parent expected module sha256 {expected:?}")), "{report}");
+}
+
+/// Two spawns, one after the other, under a `mkdir` that answers success on a lost race, must still get 1 then 2.
+#[test]
+fn the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost_race() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shim = tmp.path().join("shim");
+    std::fs::create_dir(&shim).unwrap();
+    let real = ["/usr/bin/mkdir", "/bin/mkdir"].into_iter().find(|p| Path::new(p).exists()).expect("a real mkdir");
+    script(&shim.join("mkdir"), &format!("#!/bin/sh\n{real} \"$@\" 2>/dev/null || [ -d \"$1\" ]\n"));
+    let d = tmp.path().join("claims");
+    std::fs::create_dir(&d).unwrap();
+    let run = || {
+        let out = std::process::Command::new("env")
+            .args(["-i".to_string(), format!("PATH={}:/usr/bin:/bin", shim.display()), format!("d={}", d.display())])
+            .args(["/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!((run(), run()), ("1".to_string(), "2".to_string()), "a second claim must not reuse the first's number");
+}
+
+#[test]
+fn the_report_names_a_spawn_number_that_more_than_one_child_claimed() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("READS"), "1 /x/in.1\n1 /x/in.1\n2 /x/in.2\n").unwrap();
+    let report = request_report(tmp.path(), &[]);
+    assert!(report.contains("spawn number 1 was claimed by 2 children"), "{report}");
+    assert!(!report.contains("spawn number 2 was claimed"), "{report}");
 }
 
 #[test]
