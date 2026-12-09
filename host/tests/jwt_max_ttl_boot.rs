@@ -5,8 +5,10 @@
 //! `cargo test -p restactd --test jwt_max_ttl_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
+
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -17,21 +19,6 @@ const SECRET: &str = "jwt-max-ttl-boot-secret-0123456789abcdef";
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn drain(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
-
 fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
 }
@@ -40,6 +27,8 @@ struct Proc {
     child: Child,
     stdout: Log,
     stderr: Log,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Proc {
@@ -61,9 +50,9 @@ fn spawn(env: &[(&str, OsString)]) -> Proc {
         c.env(k, v);
     }
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
-    let stdout = drain(child.stdout.take().unwrap());
-    let stderr = drain(child.stderr.take().unwrap());
-    Proc { child, stdout, stderr }
+    let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
+    Proc { child, stdout, stderr, stdout_reader, stderr_reader }
 }
 
 enum Outcome {
@@ -75,7 +64,8 @@ fn settle(p: &mut Proc) -> Outcome {
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(st) = p.child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut p.stdout_reader, &p.stdout, "stdout");
+            drained::finish(&mut p.stderr_reader, &p.stderr, "stderr");
             return Outcome::Exited(st.code());
         }
         if text(&p.stdout).contains("REST:ACT host on http://") {
@@ -106,6 +96,11 @@ fn serves(env: &[(&str, OsString)], why: &str) -> String {
         Outcome::Serving => {}
         Outcome::Exited(code) => panic!("{why}: exited {code:?}\nstderr: {}", text(&p.stderr)),
     }
+    // The host writes its boot warnings before the boot line, but the stderr reader is a separate
+    // thread, so read only once it has seen EOF.
+    let _ = p.child.kill();
+    let _ = p.child.wait();
+    drained::finish(&mut p.stderr_reader, &p.stderr, "stderr");
     text(&p.stderr)
 }
 
