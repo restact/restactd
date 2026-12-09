@@ -8617,6 +8617,9 @@ mod wall_effects_tests;
 mod write_scope_tests;
 
 #[cfg(test)]
+mod native_attested_codes_tests;
+
+#[cfg(test)]
 mod write_scope_site_tests;
 
 #[cfg(test)]
