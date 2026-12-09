@@ -57,7 +57,7 @@ const HOST_MARKERS: [&str; 4] = [CHILD, "RESTACT_WORKER", "RESTACT_CONFINE_PROBE
 const DRIVER_ENV: &str = "CARGO_MANIFEST_DIR";
 
 /// Flags of libtest's command line that take a value in the next argument, so that value is not a cell filter.
-const VALUE_FLAGS: [&str; 6] = ["--test-threads", "--format", "--skip", "--color", "--logfile", "-Z"];
+const VALUE_FLAGS: [&str; 7] = ["--test-threads", "--format", "--skip", "--color", "--logfile", "--shuffle-seed", "-Z"];
 
 fn main() -> std::process::ExitCode {
     if HOST_MARKERS.iter().any(|m| std::env::var_os(m).is_some()) {
