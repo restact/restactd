@@ -268,6 +268,12 @@ stays as strict as it is; no change to what is compiled or how.
 Approved by Christopher Byrd, 2026-12-03: `ab_transfer/2047` and `/2049` at 2.1% (measured +2.01%, 131 fuel on 129,702).
 Patch 0092's parser fix moves the row by +970 fuel and 0090's by
 -839: a data-layout step, not work on the call.
+Approved by Christopher Byrd, 2026-12-09: patch 0099's output buffer grows by `realloc`, as every other string's does, with a
+charge and a poll after each growth copy over a megabyte and a widening converted in place in charged pieces (option (a) of
+the review of #2042). The one stretch this leaves, a buffer of a few MiB copied whole, is
+[#1578](https://github.com/restact/restactd/issues/1578): `json_stringify_array_of_four_1mi_strings_in_a_loop` holds under
+20M fuel between clock reads, citing it, and every other cell keeps the 10M ceiling. Moving that copy in pieces without a
+second block is option (c), a #1578 follow-up.
 
 Approved by Christopher Byrd, 2026-12-03: the cost differential gates each row on the median over heap offsets, because
 heap-address hashing makes one layout noisy by about 1 to 1.5 points (Consequences). No budget and no limit goes up.

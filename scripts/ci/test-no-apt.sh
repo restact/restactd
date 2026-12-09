@@ -41,7 +41,7 @@ n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D"
 "$guard" "$D" >/dev/null 2>&1 && { echo "FAIL - no workflows directory"; fail=1; } || echo "ok   - no workflows directory fails"
 # The one allowed install: the exact clang line, directly under the exact marker comment, in ci.yml or nightly.yml, and nothing else.
 MK='# installed here until the runner image ships clang'
-OK='sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang libclang-rt-dev'
+OK='sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-rt-dev'
 mk() { # label want(pass|fail) workflow-file lines...
   local label="$1" want="$2" wf="$3"; shift 3
   n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows"
@@ -55,7 +55,8 @@ mk "the clang install under the marker fails in a third workflow" fail x.yml "$M
 mk "a different comment above fails" fail ci.yml "# needed for tests" "$OK"
 mk "the marker two lines above fails" fail ci.yml "$MK" "echo hi" "$OK"
 mk "the marker above another package fails" fail ci.yml "$MK" "sudo apt-get install -y other"
-mk "the marker above the clang line without the retry option fails" fail ci.yml "$MK" "sudo apt-get install -y --no-install-recommends clang libclang-rt-dev"
+mk "the marker above the clang line without the update fails" fail ci.yml "$MK" "sudo apt-get install -y --no-install-recommends clang libclang-rt-dev"
+mk "the marker above an Acquire::Retries override fails" fail ci.yml "$MK" "sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang libclang-rt-dev"
 mk "the marker above a chained second install fails" fail ci.yml "$MK" "$OK && sudo apt-get install -y other"
 mk "the marker above a chain that starts with clang fails" fail ci.yml "$MK" "clang --version && sudo apt-get install -y other"
 mk "no marker fails" fail ci.yml "$OK"

@@ -217,6 +217,7 @@ Boundaries:
   longer be read or deleted over HTTP.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
+- **Per-document caps:** a JSON document holds at most 1,048,576 values and 65,536 non-empty objects, in a request body, a verb's `json` property value or a stored object. A body over either is `400 invalid-input` naming the limit, on the data plane and the management routes. A write whose merged object would hold more than either, across all its properties, is `413` like the other object caps.
 
 A `PUT`, `PATCH` or `DELETE` of an object outside a request's [`Restact-Write-Scope`](#write-scope-invocation-write-scope) is `403 forbidden`, decided from the path before any stored state is read and before an accessor verb would run.
 
@@ -427,6 +428,19 @@ A query parameter outside this list is refused `400 invalid-input`, naming it in
 deployed. Names are case-sensitive (`Kind` is unknown) and are matched after percent-decoding. A
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
+
+A route that a native verb (one the embedding program registered in Rust) provides is not writable.
+`POST /v1/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` at the native's own route answer `403`
+`forbidden` with the detail `the verb at this route is provided by the server and cannot be written`, before the media
+type, the body or any stored state is read, whatever the native's policy says. `POST /v1/modules`, `PUT …/code`, `POST …/rollback` and `PUT …/policy`
+at a route that would win over a native on some path (a deeper pattern, or one of the same depth with a literal
+where the native has `{id}`, for the same verb name), where the write would create the definition, answer `403`
+`forbidden` with `a server-provided verb covers this route`, unless the embedder registered that native with
+`Shadow::Allow` (see [Embed restactd in a Rust app](building-applications.md)). Neither detail names a native route. A
+removal, or a policy or props write on a definition that already exists at a shadowing route, is never refused as a
+shadow. At a native's own route the native is the definition: a record stored there before the native was registered
+is neither resolved nor listed, and these writes cannot reach it. An anonymous caller on a host that requires
+authentication gets `401` first.
 
 All of a deploy's metadata travels in the query string, so a deploy whose schemas, `description` and
 `calls` push the request target past 64 KiB once encoded is refused `414` even when each field is within
@@ -717,8 +731,8 @@ whether or not it changed anything, and after a reown it is `false` for the new 
 the anonymous caller, even on an open host. For a delegated token it is the grant's subject's answer. It is on every
 entry, not inside `verb`, so `:verb/meta`, `/openapi.json` and `$verbs` do not carry it. It names no principal
 and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it
-for no decision. A route with a native default and an upload lists once, as the upload that runs; the shadowed native
-default is not listed, so a caller the upload refuses sees no entry for the route. The `/mcp` facet's `list_verbs` returns
+for no decision. A route that holds a native and a stored upload at the same key lists once, as the native; the
+dormant upload is not listed. The `/mcp` facet's `list_verbs` returns
 the same entries.
 
 A client acts on `true` only when it resolves the request path over the listed routes and exactly one entry carries it,
@@ -849,7 +863,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
-| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
+| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code; a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency a write to another object is buffered and dropped too. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
@@ -894,7 +908,7 @@ Query strings are what reach the target limit: `?input=` on a function call and 
 own, so a bare `414` or `431` does not say which hop refused.
 
 A node holding `RESTACT_MAX_CONNECTIONS` open connections resets new ones before any byte is exchanged, so a
-client sees a connection error, not a status; retrying later, or on another node, is safe. Connections that
+client sees a connection error, not a status; retrying later, or on another node, is safe. A host with `RESTACT_MAX_CONNECTIONS_PER_SOURCE` set also resets a new connection, the same way, when its source already holds that many. Connections that
 do not send a complete request head within `RESTACT_HEADER_READ_TIMEOUT_MS` are closed without a response,
 which also closes an idle keep-alive connection. A response sent before the request body was read to the end, a `405` or `408` for example, carries `Connection: close` on HTTP/1.x, so the client knows the connection ends and does not reuse it. See [Configuration](configuration.md).
 

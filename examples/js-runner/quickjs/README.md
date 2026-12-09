@@ -76,6 +76,10 @@ parser fixes (the 16-bit scope count, `f?.()` through `with`, the colon after a 
 first `using` declaration). quickjs-ng's own fix for freeing a `WeakMap` whose values are symbols (`25a005b`) is in the base, so
 its patch, 0094, is gone. None of the fixes in 0086 to 0093 is in the base.
 
+Patch 0099 charges what `JSON.stringify` spends: the call itself (7,200 fuel), and the quoting of every string and key it writes,
+which it now writes straight into the output buffer in chunks of 256 characters; the buffer's growth for a long output is a realloc
+whose copy is charged after it, and a growth that widens it converts it in place in charged pieces. Patch 0100 is quickjs-ng's fix (#1929) for appending in place to a string that is still an atom.
+
 ## The check
 
 `make check-quickjs-vendor` (in CI's static job) runs `scripts/quickjs-vendor.sh --check`: it fetches the pristine

@@ -27,10 +27,10 @@
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
     "@fontsource-variable/public-sans": "^5.3.0",
     "@fontsource-variable/space-grotesk": "^5.2.10",
-    "astro": "7.4.12",
+    "astro": "7.4.14",
     "hast-util-from-html": "2.1.0",
     "hast-util-to-html": "9.0.7",
-    "playwright": "1.65.1",
+    "playwright": "1.65.2",
     "rehype-mermaid": "^3.0.0",
     "starlight-llms-txt": "0.12.0"
   },

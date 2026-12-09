@@ -96,13 +96,24 @@ fn serving(env: &[(&str, &str)]) -> String {
     e
 }
 
+/// Kills the host when a panicking `f` unwinds, so a failed case leaks no child.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Boot expecting to serve, run `f` against the bound port, and return the stderr with `f`'s result.
 fn serving_with<T>(env: &[(&str, &str)], f: impl FnOnce(u16) -> T) -> (String, T) {
-    let (mut child, out, err, _out_reader, mut err_reader) = spawn(env);
-    let port = bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
+    let (child, out, err, _out_reader, mut err_reader) = spawn(env);
+    let mut host = KillOnDrop(child);
+    let port = bound_port::wait_for_bound_port(&mut host.0, &out, &err, Duration::from_secs(60));
     let got = f(port);
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = host.0.kill();
+    let _ = host.0.wait();
     drained::finish(&mut err_reader, &err, "stderr");
     (text(&err), got)
 }

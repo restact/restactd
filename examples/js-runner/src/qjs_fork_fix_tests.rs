@@ -1183,3 +1183,24 @@ leaked = null;
 gc();
 assert(ref.deref(), undefined, "the cycle is garbage once nothing reads it, so the churn collected it");
 "##);
+
+// A string that became a property name stays an atom while any value holds it, even once the object is gone, so
+// appending to the function's only reference to it must copy. Lengths run over the allocator's size classes, where the
+// string has room to spare.
+fork_case!(concatenating_onto_a_string_that_was_a_property_name_leaves_the_name_alone, r##"
+function holder(n, ch) { var o = {}; var t = ch.repeat(n); o[t] = 1; return t; }
+var bad = [];
+for (var n = 1; n <= 400; n++) {
+    for (var ch of ["k", "Ā"]) {
+        var u = holder(n, ch) + "b";
+        var fresh = ch.repeat(n) + "b";
+        var o = {};
+        o[u] = 1;
+        o[fresh] = 2;
+        var keys = Object.keys(o);
+        if (u !== fresh || keys.length !== 1 || keys[0] !== fresh || o[u] !== 2 || o[fresh] !== 2 || keys[0].length !== n + 1)
+            bad.push(n + (ch === "k" ? "" : "w"));
+    }
+}
+assert(bad.length, 0, "the name is not the same property for lengths " + bad.slice(0, 12).join(","));
+"##.to_string());

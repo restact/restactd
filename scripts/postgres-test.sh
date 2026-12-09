@@ -47,35 +47,35 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 # seconds pass, so a slow runner costs time and not a false FAIL, and a fast one costs nothing.
 # Waits that ARE the measurement (a quiet window proving nothing else fires, a schedule counted
 # over a fixed interval, a restart-replay drain) stay plain sleeps.
-POLL_CAP=15   # seconds; a wall-clock deadline ($SECONDS): a poll is bounded at POLL_CAP plus one attempt
+POLL_CAP=15   # seconds; a monotonic deadline (mono_s): a poll is bounded at POLL_CAP plus one attempt
 # poll_eq WANT CMD [ARGS...]: run CMD until its stdout equals WANT; POLL_GOT holds the last value.
 poll_eq() {
-  local want="$1" end=$((SECONDS + POLL_CAP)); shift
+  local want="$1" end=$(( $(mono_s) + POLL_CAP )); shift
   POLL_GOT=""
   while :; do
     POLL_GOT=$("$@" 2>/dev/null)
     [ "$POLL_GOT" = "$want" ] && return 0
-    [ "$SECONDS" -ge "$end" ] && return 1
+    [ "$(mono_s)" -ge "$end" ] && return 1
     sleep 0.2
   done
 }
 # poll_ge MIN CMD [ARGS...]: run CMD until its stdout is an integer >= MIN.
 poll_ge() {
-  local min="$1" end=$((SECONDS + POLL_CAP)); shift
+  local min="$1" end=$(( $(mono_s) + POLL_CAP )); shift
   POLL_GOT=""
   while :; do
     POLL_GOT=$("$@" 2>/dev/null)
     case "$POLL_GOT" in ''|*[!0-9]*) ;; *) [ "$POLL_GOT" -ge "$min" ] && return 0;; esac
-    [ "$SECONDS" -ge "$end" ] && return 1
+    [ "$(mono_s)" -ge "$end" ] && return 1
     sleep 0.2
   done
 }
 # poll_file_has FILE PATTERN: wait until a capture file contains PATTERN (grep -a).
 poll_file_has() {
-  local end=$((SECONDS + POLL_CAP))
+  local end=$(( $(mono_s) + POLL_CAP ))
   while :; do
     grep -aq "$2" "$1" 2>/dev/null && return 0
-    [ "$SECONDS" -ge "$end" ] && return 1
+    [ "$(mono_s)" -ge "$end" ] && return 1
     sleep 0.2
   done
 }
@@ -712,13 +712,15 @@ done
 say "Phase D: create-only deploy and policy write are cluster-wide atomic (restact#204)"
 RACE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-race.XXXXXX")
 for i in $(seq 1 10); do
+  race_pids=()
   for n in A B; do
     base=$A; [ "$n" = B ] && base=$B
     ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
         -H 'If-None-Match: *' -H 'Content-Type: text/javascript' --data-binary "function invoke(i){return \"co$n\";}" \
         "$base/v1/modules?verb=cohort$i:go&kind=function&lang=text/javascript&$WALL" >"$RACE_DIR/code-$i-$n" ) &
+    race_pids+=($!)
   done
-  wait
+  wait "${race_pids[@]}"
 done
 co_bad=0
 for i in $(seq 1 10); do
@@ -737,18 +739,20 @@ for i in $(seq 1 5); do
   poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/polrace$i:go/code" || { bad "polrace$i:go did not propagate to B"; pol_bad=$((pol_bad+1)); continue; }
   ( curl -s -m 20 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
       --data-binary 'function invoke(i){return "v2";}' "$A/v1/modules?verb=polrace$i:go&kind=function&lang=text/javascript&$WALL" ) &
+  race_a=$!
   ( curl -s -m 20 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"execute":"public"}' "$B/v1/polrace$i:go/policy" ) &
-  wait
+  race_b=$!
+  wait "$race_a" "$race_b"
   # Each node's registry converges on the committed record through the LISTEN loop, so poll (up to
   # POLL_CAP) until the code is v2 and the policy is public before judging a lost write.
   for node in "$A" "$B"; do
-    end=$((SECONDS + POLL_CAP))
+    end=$(( $(mono_s) + POLL_CAP ))
     while :; do
       code=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/v1/polrace$i:go/code")
       pol=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/v1/polrace$i:go/policy")
       case "$code" in *v2*) case "$pol" in *public*) break;; esac;; esac
-      [ "$SECONDS" -ge "$end" ] && break
+      [ "$(mono_s)" -ge "$end" ] && break
       sleep 0.2
     done
     case "$code" in *v2*) ;; *) pol_bad=$((pol_bad+1)); echo "    polrace$i on $node: re-upload lost (code='$code')";; esac
@@ -772,9 +776,11 @@ for i in $(seq 1 10); do
   done
   ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"dataProperties":[{"name":"count"}]}' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
+  race_a=$!
   ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       -d '{"dataProperties":[{"name":"count"}]}' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
-  wait
+  race_b=$!
+  wait "$race_a" "$race_b"
   pa=$(cat "$RACE_DIR/props-$i-A" 2>/dev/null); pb=$(cat "$RACE_DIR/props-$i-B" 2>/dev/null)
   case "$pa $pb" in "204 409"|"409 204") ;; *) props_bad=$((props_bad+1)); echo "    object props$i -> A(props$i:a)=$pa B(props$i:b)=$pb (want one 204 and one 409)";; esac
 done
@@ -1085,8 +1091,8 @@ setup_ok "H3 setup: bell/5 PUT"
 h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob5:bump","topic":"bell/5","event":"onChange"}' "$A/v1/subscriptions")
 [ "$h3" = "201" ] && ok "H3: bob registers on bell/5 (201)" || bad "H3 registration: $h3 (want 201)"
-ready=""; dl=$((SECONDS + POLL_CAP))
-while [ "$SECONDS" -lt "$dl" ]; do
+ready=""; dl=$(( $(mono_s) + POLL_CAP ))
+while [ "$(mono_s)" -lt "$dl" ]; do
   sc=$(curl -sf -m 10 -H "$BH" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob5:bump'))" 2>/dev/null || echo 0)
   vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$BH" "$B/v1/subbob5:bump/code")
   { [ "$sc" -ge 1 ] && [ "$vc" = "200" ]; } && { ready=1; break; }; sleep 0.2
@@ -2157,7 +2163,7 @@ truncate_all
 TOP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 [ -f "$TOP" ] || TOP=
 VTAG="t$$x$(date +%s)"
-V_START=$(date +%s)
+V_START=$(date +%s)   # wallclock-ok: compared with blob_pins.pinned_at, a database wall-clock timestamp
 t_sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 t_count() { pg_sql "SELECT count(*) FROM blobs WHERE sha256='$1'"; }
 t_blob() { # <desc> <present|absent> <sha>

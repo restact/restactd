@@ -68,6 +68,8 @@
 let b = HostBuilder::new()
     <span class="c">// candidate posts for a timeline — an indexed query, run AS the caller</span>
     .register_native_verb(<span class="p">"feed:candidates"</span>, feed_spec(), Arc::new(feed_candidates))
+    <span class="c">// the default ranking; a user's own upload may override it on their object</span>
+    .register_native_verb(<span class="p">"users/{id}/timeline:rank"</span>, rank_spec().shadow(Shadow::Allow), Arc::new(default_rank))
     <span class="c">// a read-time avatar transform (binary in, binary out)</span>
     .register_native_verb(<span class="p">"users/{id}/avatar:get"</span>, avatar_spec(), Arc::new(avatar_get))
     <span class="c">// federation surfaces the engine owns (crypto + egress stay trusted)</span>
@@ -97,8 +99,10 @@ function invoke(input) {
       <p class="section-lede" style="margin-top:18px;">It is fuel-bounded, runs as the user, and
         cannot read anyone else's private data — because it flows through the same attenuated,
         deny-by-default capabilities as the trusted core. The platform ships a default
-        <code class="inline">timeline:rank</code>; this upload simply <strong>shadows</strong> it, and
-        un-deploying brings the default back. The same shape gives you user-defined search, custom
+        <code class="inline">users/{id}/timeline:rank</code>, registered with <code class="inline">Shadow::Allow</code> so
+        this upload can <strong>shadow</strong> it on the user's own object, and un-deploying brings the
+        default back. A native verb without that opt-in, such as <code class="inline">feed:candidates</code>,
+        cannot be shadowed. The same shape gives you user-defined search, custom
         data views, and reactions.</p>
     </div>
   </section>

@@ -283,3 +283,141 @@ fn a_guest_error_after_a_refusal_past_the_wall_is_a_timeout() {
     assert!(matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Guest { .. })), "inside the wall an error keeps its code");
     assert!(settle_at_wall(Ok(Vec::new()), &wall).is_ok(), "inside the wall a success stays one");
 }
+
+// ---- a native frame is judged at its wall like a guest's (restactd#1407) ----------------------------------
+//
+// A NativeCtx call started after the wall refuses with the code `timeout` (a native handler sees a value, never
+// a trap), before any store or bus access.
+
+/// Run `call` on a native context once with the wall ahead (it must land) and once past (it must answer `timeout`
+/// and leave nothing).
+fn native_cell(
+    what: &str,
+    seed_paths: &[(&str, &[(&str, &str)])],
+    call: impl Fn(&mut NativeCtx, &str) -> std::result::Result<(), InvocationError>,
+    landed: impl Fn(&Arc<dyn Store>, &str) -> bool,
+) {
+    for (backend, store, _keep) in stores() {
+        let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
+        for (p, pairs) in seed_paths {
+            seed(&exec, p, pairs);
+        }
+        let mut st = bound_frame(&exec);
+        ahead_wall(&mut st);
+        let mut ctx = NativeCtx::new(st, Vec::new());
+        call(&mut ctx, "ctl").unwrap_or_else(|e| panic!("{what} ({backend}): the control call with the wall ahead was refused: {e:?}"));
+        assert!(landed(&store, "ctl"), "{what} ({backend}): the control call did not land, so the cell proves nothing");
+
+        let mut st = bound_frame(&exec);
+        past_wall(&mut st);
+        let mut ctx = NativeCtx::new(st, Vec::new());
+        let e = call(&mut ctx, "late").expect_err("a call started after the wall succeeded");
+        assert_eq!(e.code, "timeout", "{what} ({backend}): the refusal must be a timeout, got {e:?}");
+        assert!(!landed(&store, "late"), "{what} ({backend}): a call started after the wall took effect");
+    }
+}
+
+#[test]
+fn a_native_set_at_after_the_wall_is_a_timeout_and_writes_nothing() {
+    native_cell(
+        "native set-at",
+        &[("ws/target", &[("k", "old")])],
+        |ctx, key| ctx.set_at("ws/target", key, "new"),
+        |store, key| member(store, "ws/target", key).is_some(),
+    );
+}
+
+#[test]
+fn a_native_set_subject_at_after_the_wall_is_a_timeout_and_writes_nothing() {
+    native_cell(
+        "native set-subject-at",
+        &[("ws/target", &[("k", "old")])],
+        |ctx, key| ctx.set_subject_at("ws/target", key),
+        |store, key| member(store, "ws/target", key).is_some(),
+    );
+}
+
+#[test]
+fn a_native_remove_at_after_the_wall_is_a_timeout_and_removes_nothing() {
+    native_cell(
+        "native remove-at",
+        &[("ws/target", &[("a", "1"), ("ctl", "1"), ("late", "1")])],
+        |ctx, key| ctx.remove_at("ws/target", key),
+        |store, key| member(store, "ws/target", key).is_none(),
+    );
+}
+
+#[test]
+fn a_native_publish_after_the_wall_is_a_timeout_and_emits_no_event() {
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let mut tap = exec.ctx().event_bus.tap_subscribe();
+    let mut st = bound_frame(&exec);
+    st.effective.event = true;
+    ahead_wall(&mut st);
+    let mut ctx = NativeCtx::new(st, Vec::new());
+    ctx.publish("ws/topic", "ctl", "").expect("the control publish with the wall ahead");
+    assert_eq!(tap.try_recv().expect("the control publish reached the bus").name, "ctl");
+
+    let mut st = bound_frame(&exec);
+    st.effective.event = true;
+    past_wall(&mut st);
+    let mut ctx = NativeCtx::new(st, Vec::new());
+    let e = ctx.publish("ws/topic", "late", "").expect_err("a publish started after the wall succeeded");
+    assert_eq!(e.code, "timeout", "the refusal must be a timeout, got {e:?}");
+    assert!(tap.try_recv().is_err(), "a publish started after the wall reached the bus");
+}
+
+#[test]
+fn a_native_compose_after_the_wall_is_a_timeout() {
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let mut st = bound_frame(&exec);
+    st.effective.compose = true;
+    ahead_wall(&mut st);
+    let mut ctx = NativeCtx::new(st, Vec::new());
+    let e = ctx.compose("ws/other:run", Vec::new()).expect_err("an undeclared edge is refused");
+    assert_ne!(e.code, "timeout", "the control was refused by the wall");
+
+    let mut st = bound_frame(&exec);
+    st.effective.compose = true;
+    past_wall(&mut st);
+    let mut ctx = NativeCtx::new(st, Vec::new());
+    let e = ctx.compose("ws/other:run", Vec::new()).expect_err("a compose started after the wall succeeded");
+    assert_eq!(e.code, "timeout", "got {e:?}");
+}
+
+#[test]
+fn a_native_refusal_leaves_no_probe_flag_on_the_thread() {
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    seed(&exec, "ws/target", &[("k", "old")]);
+    let mut st = bound_frame(&exec);
+    past_wall(&mut st);
+    let mut ctx = NativeCtx::new(st, Vec::new());
+    PROBE_TIMED_OUT.with(|c| c.set(false));
+    assert_eq!(ctx.set_at("ws/target", "late", "new").expect_err("refused").code, "timeout");
+    assert!(!PROBE_TIMED_OUT.with(|c| c.get()), "the refusal left the probe flag set for the next call on this thread");
+    assert!(ctx.wall().refused(), "the refusal must latch so a handler error after it still ends as a timeout");
+}
+
+/// `block_on` is a host call too: a future the handler starts after the wall is dropped unpolled and the refusal
+/// latches (so the frame ends as a timeout); the control with the wall ahead runs its future.
+#[test]
+fn a_native_block_on_after_the_wall_polls_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let polled = AtomicBool::new(false);
+
+    let mut st = bound_frame(&exec);
+    ahead_wall(&mut st);
+    let ctx = NativeCtx::new(st, Vec::new());
+    assert_eq!(ctx.block_on(async { polled.store(true, SeqCst); 7 }), Some(7), "the control future with the wall ahead must run");
+    assert!(polled.load(SeqCst));
+    assert!(!ctx.wall().refused());
+
+    polled.store(false, SeqCst);
+    let mut st = bound_frame(&exec);
+    past_wall(&mut st);
+    let ctx = NativeCtx::new(st, Vec::new());
+    assert_eq!(ctx.block_on(async { polled.store(true, SeqCst); 7 }), None, "a future started after the wall must not run");
+    assert!(!polled.load(SeqCst), "a future started after the wall was polled");
+    assert!(ctx.wall().refused(), "the refusal must latch so the frame ends as a timeout");
+}
