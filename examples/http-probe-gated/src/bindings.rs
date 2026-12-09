@@ -2360,7 +2360,7 @@ pub mod rest_act {
             /// so a verb never names a blob and cannot point an object at bytes it did not
             /// supply. The object's JSON properties are left as they are.
             ///
-            /// `content-type` must be a single media type (`type/subtype` with optional
+            /// `content-type` must be a single ASCII media type (`type/subtype` with optional
             /// parameters, no comma, no control character) and not a JSON type
             /// (`application/json`, `application/<x>+json`, the property form), else
             /// `invalid-input`; `""` stores `application/octet-stream`. `data` over the
