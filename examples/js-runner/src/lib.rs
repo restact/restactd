@@ -344,6 +344,8 @@ fn forged_sentence(code: &str, message: &str) -> String {
 const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
 
 thread_local! {
+    /// Set by the first `invoke`; a wasm instance has one copy of thread-local state, so this is per instance.
+    static SERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The tagged messages `throw` built for a runner code, so a script that types the tag itself
     /// is not mistaken for the host (ADR-0147).
     static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
@@ -1247,8 +1249,11 @@ fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationE
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        // A pooled instance serves many verbs: forget the previous call's minted codes (ADR-0147).
-        MINTED.with(|m| m.borrow_mut().clear());
+        // Fail closed before reading the frame: an unchecked out-of-memory path in the vendored QuickJS
+        // can corrupt low linear memory on wasm32, so a used instance never serves again (ADR-0171).
+        if SERVED.with(|s| s.replace(true)) {
+            return Err(err("internal", "a runner instance serves one call"));
+        }
         let f = parse_frame(&payload).map_err(|m| err("internal", m))?;
         let heap = effective_heap(f.heap_cap);
         // Read per frame, before the mode dispatch, so a malformed value fails validate (deploy) too.

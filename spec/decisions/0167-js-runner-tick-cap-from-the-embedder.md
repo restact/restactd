@@ -35,7 +35,8 @@ Facts the decision rests on:
   reaches a guest.
 - Both shipped runners already import `wasi:cli/environment` through wasi-libc, and the host's import
   allowlist accepts it. Reading the environment adds no linker requirement for any embedder.
-- Both real hosts make a fresh instance per invocation.
+- Both real hosts make a fresh instance per invocation, and the runner refuses a second call on an instance
+  (ADR-0171 D11).
 - A script has no environment API: there is no `process`, `std` or `os`, and QuickJS is built without its
   libc module.
 
@@ -66,10 +67,10 @@ Facts the decision rests on:
     unchanged, `cpu-budget` with `script CPU budget exhausted`, so ADR-0147's attestation and every code
     table stay as they were.
 - **D2 — The value is per instance, not per call.** wasi-libc caches the environment at an instance's first
-  read, so an embedder MUST present the same environment for an instance's whole life. Under both real
-  hosts an instance serves one invocation, so per instance is per invocation. A host that pools
-  never-used spare instances cannot give a spare a cap chosen per call; a driver-level cap fits it, and a
-  lower per-call cap needs a fresh instance.
+  read, so an embedder MUST present the same environment for an instance's whole life. An instance serves one
+  call and refuses a second (ADR-0171 D11), so per instance is per call. A host that pools never-used spare
+  instances cannot give a spare a cap chosen per call; a driver-level cap fits it, and a lower per-call cap
+  needs a fresh instance.
 - **D3 — A verb author, a caller or an object value cannot influence the cap.**
   - Under restactd the guest environment is empty by construction, and nothing a request carries reaches
     the helper that builds it. A host test pins both the empty environment and the empty arguments.
@@ -114,8 +115,7 @@ Facts the decision rests on:
   coarser bound could trip first and change error paths, and restactd would become a setter.
 - **Reading `wasi:cli/environment` directly on every run, so the value is true per call under instance
   reuse.** Deferred: it needs a new dependency in the untrusted-script trusted base or a runner-local
-  world, and no consumer reuses instances. It is forward-compatible, since embedders that hold the
-  environment constant are unaffected.
+  world, and the runner serves one call per instance (ADR-0171 D11), so no call can see another's value.
 - **A lint banning the name in the host source.** Rejected: the empty-environment test is stronger, because
   it also catches an inherited environment.
 - **Amending ADR-0024 in place.** Rejected: it would bury a contract with outside embedders inside an older
@@ -146,8 +146,8 @@ only consumer is a third-party host that runs the runner without fuel.
   terminate or a platform CPU limit.
 - **An old runner ignores the value without saying so.** The hash pin and the embedder's load-time check
   catch this; a frame field would have failed closed.
-- **Reused instances see a stale value** if an embedder changes the environment between invocations. D2
-  forbids it.
+- **A stale value cannot reach a second call.** An instance serves one call (ADR-0171 D11), so a changed
+  environment never meets a call that cached the old one.
 - The Python tier still has no CPU bound of its own where fuel is absent (D6).
 
 ## References

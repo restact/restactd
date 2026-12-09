@@ -12,22 +12,21 @@ summary: >-
 D9 and D10 were added on 2026-11-17, with the sentences in D6, Alternatives considered, Consequences, Channel
 reach and Residual risk that depend on them, approved by Christopher Byrd on restactd#1238, 2026-11-17. D4 was amended by ADR-0179 on 2026-11-17, within the
 maintainers' standing approval of restactd#1239: exhaustion is `memory-limit`, and the sentences below that
-depended on it moved with it.
-**Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder that runs the
-runner in a worker pool, so one instance serves many verbs, and cannot honour a deploy's memory limit below the
-runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
+depended on it moved with it. D11 and the changes it carries (the premise, D8's second half, the alternatives
+and the residual risk) were added on 2026-12-08 by Chris Byrd's ruling on restactd#1998.
+**Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder with no memory
+limiter, such as a jco host, which cannot honour a deploy's memory limit below the runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
 
 ## Context
 
 The runner builds one QuickJS runtime per call with a fixed 24 MiB heap (`SCRIPT_HEAP_BYTES`, mirrored in
 `host/src/wasm_exec/frame.rs`, ADR-0126 D5). restactd bounds guest memory with wasmtime's memory limiter, so it
-needs nothing finer. An embedder without that limiter, such as a jco host in a worker pool, has one runner
-instance for many verbs and so no per-verb memory bound below 24 MiB. It can refuse a smaller limit, or the
-runner can take one per call.
+needs nothing finer. An embedder without that limiter, such as a jco host, has no per-verb memory bound
+below 24 MiB. It can refuse a smaller limit, or the runner can take one per call.
 
 The frame is the runner's private payload inside `invoke(payload)` (ADR-0024), not part of `wit/`. ADR-0167 chose
 an environment value for the CPU cap because the environment is fixed per instance; a heap cap that varies per
-verb on a shared instance has to travel with the call.
+verb has to travel with the call.
 
 ## Decisions
 
@@ -43,8 +42,7 @@ verb on a shared instance has to travel with the call.
   further bits.
 - **D2 — The cap only lowers.** The call's heap is `min(cap, 24 MiB)`. A cap above 24 MiB is not an error; it
   gives 24 MiB, as a `RESTACT_JS_MAX_TICKS` above the built-in is clamped (ADR-0167 D1). It applies to that
-  call's QuickJS runtime only; the runner builds a runtime per call, so nothing carries to the next call on the
-  same instance.
+  call's QuickJS runtime only; the runner builds a runtime per call, and an instance serves one call (D11).
 - **D3 — A floor of 1 MiB.** A cap below `MIN_SCRIPT_HEAP_BYTES` (1,048,576 bytes) is a malformed frame
   (`internal`, "frame heap cap below the minimum"). It is the smallest heap that runs a trivial
   `function invoke(i) { return i; }` with every binding installed, rounded up to a whole MiB; a test pins that a
@@ -63,10 +61,10 @@ verb on a shared instance has to travel with the call.
   maximum (D9) has no further effect for a JavaScript verb, and discovery still advertises `mem_mb` as the
   verb's `maxMemoryBytes`.
 - **D7 — Not a WIT or standard change.** The frame is private to the runner. The Python runner is out of scope.
-- **D8 — Two runner clean-ups ride with it.** The parsed frame borrows the payload, so a call holds no second
-  copy of a large input (inputs up to 10 MiB fit the default 32 MiB store limit, 11 MiB do not). And `invoke`
-  clears the minted-code set at its start, so a pooled instance forgets one call's host-error mints before the
-  next (ADR-0147); a mint left by an earlier call no longer makes a later script's forged tag genuine.
+- **D8 — The parsed frame borrows the payload,** so a call holds no second copy of a large input (inputs up to
+  10 MiB fit the default 32 MiB store limit, 11 MiB do not). The minted-code clear that D8 once added to
+  `invoke` is withdrawn: an instance serves one call (D11), so the set it would clear is never carried to a
+  second one (ADR-0147).
 - **D9 — The runner declares a linear-memory maximum of 2560 pages (160 MiB).** `examples/js-runner/build.rs`
   passes `--max-memory` to the linker for wasm32 builds, and it survives the component linker: the built
   core module prints `(memory 19 2560)`. An embedder with no store limiter, such as a jco host, then gets an
@@ -90,10 +88,21 @@ verb on a shared instance has to travel with the call.
   the tally. It applies to every guest that declares a maximum, not only the JS runner. A JavaScript verb whose
   `mem_mb` exceeds 160 MiB reaches the runner's maximum before its own limit.
 
+- **D11 — A runner instance serves one call, and refuses a second.** `invoke` sets a per-instance flag on its
+  first call; a later call returns `internal` with "a runner instance serves one call" before it reads its
+  frame, in every mode (run, validate, HTTP run), whatever the first call answered. wasm32 does not trap on a
+  null dereference, so an unchecked out-of-memory path left in the vendored QuickJS writes low linear memory
+  instead of crashing, and nothing in the runner can tell that it happened. That corruption stays inside the
+  call only when the instance dies with the call. Every consumer already makes a fresh instance per call
+  (restactd, and restact-js in process, on its pool and in its workerd children); the guard turns that
+  convention into a check that fails closed. The premise of this ADR becomes an embedder with no memory
+  limiter: the per-call heap cap stays useful to a jco host that makes a fresh instance per call but has
+  nothing below 24 MiB.
+
 ## Alternatives considered
 
-- **A WASI environment value, like ADR-0167.** Rejected: the environment is cached per instance, and a pooled
-  instance serves verbs with different limits.
+- **A WASI environment value, like ADR-0167.** Rejected: the environment is cached per instance and fixed for
+  its life, so a limit that differs per verb has to travel with the call.
 - **A new mode byte per capped mode.** Rejected: it triples the modes and gives the next option no room. A flag
   bit composes with every mode.
 - **Refusing a cap above 24 MiB.** Rejected: clamping keeps one embedder setting valid across runner versions
@@ -108,6 +117,8 @@ verb on a shared instance has to travel with the call.
   docs.
 - **Advertising or clamping `mem_mb` for a script verb.** Rejected: it ties discovery and deploy to a property
   of the runner artifact for a region (above 160 MiB) that holds no measured successful call.
+- **Clearing the minted-code set per call and serving many calls from one instance.** Rejected by D11: the clear
+  hid one carry-over between calls while the corrupted memory a refused allocation can leave carried the rest.
 - **Keeping the `500` for a trap at a declared maximum.** Rejected: it misreports memory exhaustion that the
   draft assigns `507`.
 
@@ -134,10 +145,8 @@ troubleshooting `507` row and the publish-options cheat-sheet.
 
 - The cap bounds the QuickJS heap only. The runner bounds its own linear memory at 160 MiB (D9) and an
   embedder may bound it lower with its own limiter.
-- A result that fails to convert leaks the input's size of linear memory per call in a reused instance
-  (restactd#1563), so a reusing embedder can be left with an instance that answers `memory-limit` until it
-  is discarded; it should discard an instance after a trap or a `memory-limit` error. restactd and restact-js
-  use a fresh instance per call.
+- A result that fails to convert leaks the input's size of linear memory (restactd#1563). The leak ends with the
+  call, because the instance serves no other (D11).
 - The Python runner declares no maximum yet (restactd#1564). The input is copied once more than needed
   (restactd#1565); removing that copy would let D9's value come down.
 - A script that catches a real exhaustion and then fails with an unrelated error in the same call gets
