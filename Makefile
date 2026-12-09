@@ -342,6 +342,17 @@ otel-tests-test: ## Self-test of scripts/ci/otel-tests.sh's integration-binary s
 check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every black-box suite placed once, fixed-port and shared-binary suites in lane C, port blocks disjoint
 	./scripts/ci/test-lanes.sh
 
+.PHONY: cpu-probe-test
+cpu-probe-test: ## Self-test of scripts/ci/cpu-probe.sh on a VM (fake /proc, no cgroup): CPU model, steal, iowait, load, image and tool versions; the cgroup fields stay where the files exist
+	./scripts/ci/test-cpu-probe.sh
+
+.PHONY: check-bare-wait check-bare-wait-selftest
+check-bare-wait: ## Fail on a bare `wait` (no pid) or a background job in $(...) with no explicit wait on its pid, in the tracked shell scripts
+	./scripts/ci/check-bare-wait.sh
+
+check-bare-wait-selftest: ## Selftest of check-bare-wait: each bare form in testdata/bare-wait fires at its line; waits on pids, comments and look-alike names do not
+	./scripts/ci/test-check-bare-wait.sh
+
 .PHONY: ci-classify-test
 ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip) and classify-jobs.sh + the draft flag and pr-draft.sh
 	./scripts/ci/test-classify-changes.sh

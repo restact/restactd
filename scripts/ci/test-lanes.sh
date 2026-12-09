@@ -276,6 +276,41 @@ if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; th
   else echo "FAIL runner: a cut entry's line lacks the memory counters"; fail=1; fi
 else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
 
+# --- the replay of a failed suite is capped (restactd#2022): first 200 and last 2000 lines, a marker, the log on disk whole ---
+# Not grep -c on the console text: the lines are exact so "line-1" never matches "line-1000".
+runner "a failed suite with a huge log still exits non-zero" fail 'A|bad|seq -f line-%g 1 10000; exit 1' 'FAIL\(rc=1\)' RESTACT_LANES=3
+total="$(wc -l <"$T/rt/lanes/A/bad.log")"
+elided=$((total - 2200))
+has_line() { grep -qx -- "$1" "$T/out.txt"; }
+cap_ok=1
+for n in 1 200; do has_line "line-$n" || { echo "FAIL replay: line-$n (inside the first 200) is missing"; cap_ok=0; }; done
+for n in 201 5000 7990; do has_line "line-$n" && { echo "FAIL replay: line-$n (the elided middle) was printed"; cap_ok=0; }; done
+for n in 8500 10000; do has_line "line-$n" || { echo "FAIL replay: line-$n (inside the last 2000) is missing"; cap_ok=0; }; done
+[ "$cap_ok" = 1 ] && echo "ok   replay: first 200 and last 2000 lines, not the middle" || fail=1
+if grep -qxF "lanes.sh: $elided lines elided from the replay of bad; the full log is in the suite-lanes artifact" "$T/out.txt"; then echo "ok   replay: the marker names the elided count and the suite-lanes artifact"
+else echo "FAIL replay: no marker 'lanes.sh: $elided lines elided from the replay of bad; the full log is in the suite-lanes artifact'"; grep -n 'elided' "$T/out.txt" | head -3; fail=1; fi
+if [ "$(grep -cx 'line-[0-9]*' "$T/rt/lanes/A/bad.log")" = 10000 ] && grep -qx 'line-5000' "$T/rt/lanes/A/bad.log"; then echo "ok   replay: the log on disk is complete"
+else echo "FAIL replay: the log on disk lost lines"; fail=1; fi
+runner "a failed suite under the cap replays whole" fail 'A|small|seq -f line-%g 1 150; exit 1' 'FAIL\(rc=1\)' RESTACT_LANES=3
+cap_ok=1
+for n in 1 75 150; do has_line "line-$n" || { echo "FAIL small replay: line-$n is missing"; cap_ok=0; }; done
+grep -q 'lines elided' "$T/out.txt" && { echo "FAIL small replay: a marker on a log under the cap"; cap_ok=0; }
+[ "$cap_ok" = 1 ] && echo "ok   replay: a log under the cap has no marker" || fail=1
+
+# --- the summary shows steal where there is no cgroup quota (a hosted VM), the throttling where there is ---
+# The entry rewrites the fake counters, so the delta over its run is known: steal 100 of 1000 jiffies.
+mkdir -p "$T/vm/proc" "$T/vm/nocg"
+echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
+runner "no cgroup quota: the summary column shows steal" pass "A|vm|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"" 'vm PASS' \
+  RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/nocg" GITHUB_STEP_SUMMARY="$T/vm/summary.md"
+if grep -qE '^\| lane \| suite \| result \| wall \| .*steal' "$T/vm/summary.md" && grep -qE '^\| A \| vm \| PASS \| [0-9.]+m \| .*steal 10\.0%' "$T/vm/summary.md"; then echo "ok   summary: steal column with the entry's delta"
+else echo "FAIL summary: no steal column or value (want 'steal 10.0%' in the vm row)"; cat "$T/vm/summary.md" 2>/dev/null | head -12; fail=1; fi
+if grep -qE 'throttled' "$T/vm/summary.md" && grep -qE '\| (0 periods|n/a)' "$T/vm/summary.md"; then echo "FAIL summary: a VM row reports cgroup throttling"; fail=1; else echo "ok   summary: no cgroup throttling claimed on a VM"; fi
+mkdir -p "$T/vm/cg"; printf 'nr_periods 10\nnr_throttled 0\nthrottled_usec 0\n' >"$T/vm/cg/cpu.stat"
+runner "a cgroup quota: the throttling delta is read from CPU_PROBE_CGROUP" pass "A|thr|printf 'nr_periods 20\\nnr_throttled 4\\nthrottled_usec 2000000\\n' >\"$T/vm/cg/cpu.stat\"" 'thr PASS .*cpu throttled: 4 periods / 2000 ms' \
+  RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/cg" GITHUB_STEP_SUMMARY="$T/vm/summary2.md"
+grep -qE '^\| A \| thr \| PASS \| [0-9.]+m \| 4 periods / 2000 ms' "$T/vm/summary2.md" && echo "ok   summary: the cgroup column keeps its format" || { echo "FAIL summary: cgroup row lost its format"; cat "$T/vm/summary2.md" 2>/dev/null | head; fail=1; }
+
 # --- no lane suite builds a guest outside the guests_prebuilt guard (restact#1234) ---
 scripts/ci/check-guests-prebuilt.sh || { echo "FAIL guests-prebuilt static check"; fail=1; }
 mkdir -p "$T/gp/scripts/ci" "$T/gp/scripts/lib"
