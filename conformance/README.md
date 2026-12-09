@@ -9,7 +9,7 @@ integration tests.
 1. Fetches the server's `/.well-known/restact` discovery document.
 2. Asserts the **mandatory core** (every conformant server), then each **optional feature the server
    advertises** — unadvertised features are SKIPPED, not failed. This is the draft's "small core +
-   advertised optional features" model ([ADR-0015](https://github.com/stackumi/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
+   advertised optional features" model ([ADR-0015](https://github.com/restact/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
 3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a label naming the specification
    document and section that define the behavior, and exits non-zero on any failure.
 
@@ -80,7 +80,7 @@ applies only to the table.
 
 - **Core:** addressing grammar + `404` resolution; **verb resolution** up the hierarchy, `{id}`
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
-  deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
+  deterministically on every call ([ADR-0029](https://github.com/restact/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
   on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `504`,
   memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
@@ -121,7 +121,7 @@ applies only to the table.
 ```
 
 builds the host + runner + fixtures and runs the suite against **both** Executor backends — the
-in-process executor and the process-isolation worker ([ADR-0019](https://github.com/stackumi/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
+in-process executor and the process-isolation worker ([ADR-0019](https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
 — proving identical observable behavior.
 
 Against an arbitrary server: set `RESTACT_BASE_URL` (it may carry a path prefix, such as `https://h.example/restact`; the runner joins its own paths to it as text and resolves `Location` and `service.openapi` as RFC 3986 references, so a prefixed server must write those with the prefix), optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),

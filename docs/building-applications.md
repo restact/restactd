@@ -219,7 +219,7 @@ held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To cha
 hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` is retried after a
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
 storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
-seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one media type with
+seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one ASCII media type with
 `invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
@@ -325,7 +325,9 @@ let handler = std::sync::Arc::new(|ctx: &mut NativeCtx| {
 
 This is the general seam (`text/html`, `application/json`, `application/activity+json`, JSON:API's
 `application/vnd.api+json`, …), not an ActivityPub one-off. The mechanism is in the host; each
-representation's *document shape* is yours.
+representation's *document shape* is yours. A type the host cannot send as written (a non-ASCII
+parameter, say) is served as `application/octet-stream` and as an attachment, since nothing vouches
+for what the verb meant.
 
 ### Run as the caller
 

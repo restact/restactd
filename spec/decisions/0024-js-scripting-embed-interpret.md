@@ -162,7 +162,7 @@ script** — never compiling user source on the host.
   `text/javascript` upload returns 415). The runner is built by `scripts/build-js-runner.sh`
   (separate from `build-examples.sh` because the `rquickjs` build fetches a WASI SDK and compiles
   QuickJS from C).
-- Registry: the [source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md) `text/javascript`
+- Registry: the [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md) `text/javascript`
   row now describes host-interpretation by the embedded runner; the registry intro is broadened to
   permit a language that is *interpreted by a host-provided runtime targeting a frozen
   `rest-act:plugin@0.1.0` world*, in addition to one compiled/transpiled to a component.

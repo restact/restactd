@@ -26,7 +26,7 @@ under `atomic-invocation`, ...) is simply NOT advertised. A verb may require a f
 unsupported one is a `501`.
 
 **Rule for every change:** a new capability is optional and advertised, never assumed. The
-normative definition is the core protocol draft ([source](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)) or, for a feature an extension defines, that extension's draft (the feature-tokens registry names which);
+normative definition is the core protocol draft ([source](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)) or, for a feature an extension defines, that extension's draft (the feature-tokens registry names which);
 the discovery document's concrete schema is
 `openapi/x-restact-extension.schema.json` (strict, `additionalProperties: false`, extended via
 new `$defs`, checked by `openapi/scripts/validate.py`).

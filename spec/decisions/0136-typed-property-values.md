@@ -10,7 +10,7 @@ summary: >-
 # ADR-0136 — Typed property values (restactd #807, #814)
 
 Accepted 2026-11-01, with D1, D4 and D8 ruled on #814 and the direction approved on #807
-(stackumi/restact#36). Not yet implemented.
+(restact/restact#36). Not yet implemented.
 This ADR amends the following:
 
 - [ADR-0013](0013-consistency-and-transactions.md): the object ETag.
@@ -364,7 +364,7 @@ Tests come first and pin these cases:
 
 ## References
 
-- restactd #807, #814, #815, #816, #812, #517, #798; stackumi/restact#37, #36, #45.
+- restactd #807, #814, #815, #816, #812, #517, #798; restact/restact#37, #36, #45.
 - ADR-0013, 0023, 0033, 0038, 0052, 0054, 0055, 0061, 0071, 0112, 0116, 0127.
 - RFC 8785, RFC 6901, RFC 7493, RFC 7396.
 

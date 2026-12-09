@@ -90,7 +90,7 @@ two, with no setting, so a JavaScript or Python request makes the server do no p
 The cache root and any granted path may not overlap (one lies beneath the other): a root beneath a grant, or a grant (the store, a TLS or password file) inside the root, is `SecretUnderGrant`, and boot refuses in `required` and `best-effort` (R5), naming the
 variable. The check is skipped under `RESTACT_WORKER_CONFINEMENT=off`. The default root sits outside the data directory, so only a `RESTACT_COMPILE_CACHE_DIR` that holds or lies inside a grant is
 affected. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so `memfd_create` with `execveat(AT_EMPTY_PATH)`, or `execve` of `/proc/self/fd/N`, runs code; whatever a worker runs keeps the same Landlock domain, seccomp filter and `no_new_privs`, so it gains no reach. The seccomp denial of exec, fork and
-ptrace that ADR-0177 D6 deferred stays possible and is tracked in [#1720](https://github.com/stackumi/restactd/issues/1720).
+ptrace that ADR-0177 D6 deferred stays possible and is tracked in [#1720](https://github.com/restact/restactd/issues/1720).
 
 `/proc/self` stays granted in release builds so the shipped plan is the tested plan; only the debug-build probe reads it after the apply. The residual is `/proc/self/net`, documented in `docs/project/limits.md`.
 

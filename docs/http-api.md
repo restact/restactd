@@ -1,7 +1,7 @@
 # HTTP API
 
 The wire surface of the reference host. This is a practical reference; the normative definitions
-are in the [REST:ACT specification](https://github.com/stackumi/restact), which also covers the conceptual model.
+are in the [REST:ACT specification](https://github.com/restact/restact), which also covers the conceptual model.
 
 The data and verb API is under `/v1`. The host also serves `/healthz`, `/readyz`, the discovery
 document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MCP=1`, and the
@@ -285,7 +285,7 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   principal could have written directly, so a verb is never a confused deputy.
   A principal who may not read an existing object gets the answer a free
   path would give. Property ACLs do not apply, and the object's properties are left as they are.
-  - The media type must be a single type with no control character, else `invalid-input`; an empty one
+  - The media type must be a single ASCII type with no control character, else `invalid-input`; an empty one
     stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
     `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
   - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take the
@@ -756,7 +756,7 @@ catalog-aware client renders. Such a verb carries `role: "view"` in its descript
 is a reserved accessor or hook name (`on` plus an uppercase letter), where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
-the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact).
+the presentation verbs in [the REST:ACT specification](https://github.com/restact/restact).
 
 ## Cross-cutting semantics
 

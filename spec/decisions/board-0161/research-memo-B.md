@@ -261,7 +261,7 @@ The answers are taken from **origin/main a4f01255** (fetched 2026-11-10; "Merge 
 - **ADR-0045** (`spec/decisions/0045-schedules-and-subscriptions.md:10-14`): "billed to the registrant", restating ADR-0014. `:88-89` says a self-triggering subscription is "bounded amplification, owner-billed, kill-switchable; the registrant quota is the cumulative bound". `:105-106` covers hooks fired inside a worker, which are charged to their registrant.
 - **ADR-0044** (`spec/decisions/0044-runs-as-owner.md:40-47, 73-74`) and **ADR-0008** (`spec/decisions/0008-execution-identity-runs-as-caller.md:24-27`): "Cost is charged to the caller … billing stays the caller's."
 - **ADR-0129** (`spec/decisions/0129-object-count-quota.md:70-78, 343-344`).
-- **The specs repo** (stackumi/restact at c23ab84) carries the rule normatively.
+- **The specs repo** (restact/restact at c23ab84) carries the rule normatively.
   - `draft-byrd-restact-events-00.md:155-157`: "charged to that owner's quota … NOT as the caller who triggered it".
   - `:668-673` (Security Considerations): "an event storm … spends its registrant's resources".
   - `concepts.md:234-235`: "billed to the owner's tenant".
