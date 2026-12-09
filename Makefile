@@ -510,7 +510,7 @@ clippy-guests: clippy-wasm-runner
 ci: test-wasm-runner
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + the suites-host job's tests + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

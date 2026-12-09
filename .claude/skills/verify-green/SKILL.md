@@ -26,7 +26,7 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 
 Run the **smallest tier that covers the change** while iterating, then the tiers CI will run on the
 PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs (`classify`,
-`static`, `plugins-static`, `supply-chain`), so the local tiers carry the iteration. The heavy jobs
+`static`, `plugins-static`, `supply-chain`, and the final `suites` check, which passes at once there), so the local tiers carry the iteration. The heavy jobs
 (`gate`, `lint-test`, `suites-host`, `suites-lanes`, `postgres`, `otel`, `wasm-runner`; the final `suites` check follows them) start at `gh pr ready` unless every
 changed path is on `classify-changes.sh`'s docs skip-list; on a ready PR `otel`, `postgres`, `wasm-runner`,
 and the `suites-lanes` job's `plugins-e2e` and `mcp` entries run only when the changed paths need them

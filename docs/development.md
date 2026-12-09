@@ -209,7 +209,8 @@ curl localhost:8080/healthz          # -> ok
 ## Pull requests
 
 Before you open a pull request, run `make ci` and the suites that cover your change. A draft pull
-request runs only the light CI jobs: the static guards, the plugin lint and the supply-chain scans.
+request runs only the light CI jobs: the static guards, the plugin lint, the supply-chain scans and the
+final `suites` check (which passes at once when the classifier skipped the heavy jobs).
 The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the
 change touches its inputs. A pull request that is ready for review also runs the heavy jobs. A compile
 gate (`make check-unsafe` and the workspace clippy) runs first, and `lint-test` (the full clippy and the
@@ -217,7 +218,8 @@ unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-
 suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
 on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final
 `suites` job. It passes when the gate and both suites jobs succeeded, or when the classifier skipped them
-on purpose (a docs-only change). A part that was skipped behind a red gate fails it. Each later push runs
+on purpose (a docs-only change). A part that was skipped behind a red gate fails it, and so does a
+cancelled run: the job runs even then, because GitHub counts a skipped required check as passing. Each later push runs
 the heavy jobs again, so a draft is a cheap place for work in progress.
 
 Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
@@ -285,9 +287,9 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 
 | Setting | Meaning |
 |---|---|
-| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. |
+| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. In CI the `suites-lanes` job and its lanes step get 130 and 120 minutes, against 75 and 65 for three lanes. |
 | `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `<base>/<lane>/tmp`; `<base>` is `$RUNNER_TEMP/lanes` in CI and a fresh `mktemp -d "$TMPDIR/lanes.XXXXXX"` (printed) locally. |
-| repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
+| repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1); the workflow's timeouts follow it. |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
 | `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry; both run unless `false`, so `make suites` runs them, and CI passes the classifier's `mcp` and `plugins_e2e` results. |
 | `RESTACT_GUESTS_PREBUILT=1` | exported by `lanes.sh` to every suite: they skip their example (`cargo component build` and SDK) and runner builds and exit 2 if a `.wasm` is missing, so no lane rewrites a file another lane reads. Unset (a standalone run), suites build their own guests. |
