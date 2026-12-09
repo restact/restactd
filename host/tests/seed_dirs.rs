@@ -464,8 +464,9 @@ fn object_entries_are_written_as_anonymous_with_members_text_and_policy_as_writt
         assert!(c == 401 || c == 403 || c == 404, "[{name}] the seeded read matcher refuses an anonymous caller, got {c}: {p}");
         let (c, p) = h.get_as("/v1/sdobj/pol", &alice);
         assert_eq!(c, 200, "[{name}] the seeded read matcher admits alice: {p}");
+        assert_eq!(serde_json::from_str::<Value>(&p).unwrap()["k"], "p", "[{name}] the seeded member is stored as written: {p}");
         assert_eq!(h.put_obj("sdobj/pol", Some(&alice), r#"{"k":"alice"}"#) / 100, 2, "[{name}] the seeded write matcher admits alice");
-        assert_eq!(h.get_as("/v1/sdobj/pol", &alice).1.contains("\"alice\""), true, "[{name}] and her write landed");
+        assert!(h.get_as("/v1/sdobj/pol", &alice).1.contains("\"alice\""), "[{name}] and her write landed");
         let bob = mint("bob", d.path());
         assert_eq!(h.put_obj("sdobj/pol", Some(&bob), r#"{"k":"bob"}"#) / 100, 4, "[{name}] the seeded write matcher refuses everyone else");
         // The owner is anonymous, never the tenant: alice cannot write the seeded object (and nothing is taken from her).
@@ -1009,6 +1010,8 @@ fn a_required_entry_that_fails_after_the_wipe_answers_500_and_the_host_keeps_ser
     let m = man(vec![json!({ "object": "sdrf/a", "members": { "k": "v" } }), json!({ "verb": "sdrf:go", "module": "s.js" })]);
     let b = bundle(&m, &[("s.js", JS_HELLO.as_bytes())]);
     for (name, backend) in BACKENDS {
+        // The bundle is shared by both backends and the failure below breaks its script.
+        std::fs::write(b.path().join("s.js"), JS_HELLO).unwrap();
         let d = scratch();
         let env = [backend, &[("RESTACT_ADMIN_RESET", "public")]].concat();
         let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: &env, ..Default::default() });
@@ -1032,8 +1035,9 @@ fn audit_counts_seeds_as_host_bootstrap_only_with_the_same_seed_dirs() {
     require_js!();
     let m = man(vec![
         json!({ "object": "sdaud" }),
-        json!({ "object": "sdaud/pol", "members": { "$policy": { "read": ["public"], "write": ["public"] } } }),
+        json!({ "object": "sdaudp", "members": { "$policy": { "read": ["public"], "write": ["public"] } } }),
         json!({ "verb": "sdaud/{id}:act", "module": "act.js" }),
+        json!({ "verb": "sdaudp/{id}:act", "module": "act.js" }),
     ]);
     let b = bundle(&m, &[("act.js", JS_HELLO.as_bytes())]);
     for (name, backend) in BACKENDS {
@@ -1044,7 +1048,7 @@ fn audit_counts_seeds_as_host_bootstrap_only_with_the_same_seed_dirs() {
             let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: &env, ..Default::default() });
             let alice = mint("alice", d.path());
             assert_eq!(h.put_obj("sdaud/one", Some(&alice), r#"{"k":"v"}"#) / 100, 2, "[{name}] a tenant instance under the seeded binding object");
-            assert_eq!(h.put_obj("sdaud/pol/child", Some(&alice), r#"{"k":"v"}"#) / 100, 2, "[{name}] a tenant child under the seeded $policy object");
+            assert_eq!(h.put_obj("sdaudp/one", Some(&alice), r#"{"k":"v"}"#) / 100, 2, "[{name}] a tenant instance under the seeded $policy object");
         }
         // The audit lists claims only while the ancestor guard is on, so it runs under strict binding.
         let aenv = [backend, &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "strict")]].concat();
@@ -1056,7 +1060,7 @@ fn audit_counts_seeds_as_host_bootstrap_only_with_the_same_seed_dirs() {
         assert_eq!(c, 0, "[{name}] the seeded state audits clean with the same RESTACT_SEED_DIRS:\n{out}\n{err}");
         assert_eq!(out.lines().last().unwrap_or(""), DONE_CLEAN, "[{name}]\n{out}");
         assert!(out.lines().any(|l| l.contains("host-bootstrap") && l.contains("sdaud")), "[{name}] the seeds are listed as host-bootstrap:\n{out}");
-        assert!(out.lines().any(|l| l.contains("host-bootstrap") && l.contains("sdaud/pol")), "[{name}] the seed with a $policy is host-bootstrap:\n{out}");
+        assert!(out.lines().any(|l| l.contains("host-bootstrap") && l.contains("sdaudp")), "[{name}] the seed with a $policy is host-bootstrap:\n{out}");
 
         // Without the seed directories nothing matches: the seeds are counted.
         let (c, out, err) = run_cli(&["audit", "ancestry"], &denv, cwd.path());

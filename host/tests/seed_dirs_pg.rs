@@ -265,7 +265,7 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
     let bun = bundle(vec![json!({ "verb": route, "module": "seed.js", "optional": true })]);
     let dirs = bun.path().to_str().unwrap().to_string();
     let mut seeded = Node::spawn(&url, Some(&dirs));
-    // The tenant deploys without pause while the other node boots and seeds, so either order can occur.
+    // The tenant deploys without pause while the other node boots and seeds, so the owner depends on which write lands first (the deterministic interleave is the unit cell).
     let q = format!("/v1/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
     let (mut accepted, mut attempts) = (false, 0u32);
     let end = Instant::now() + Duration::from_secs(120);
@@ -283,7 +283,9 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
     assert!(attempts > 0);
     let want = if accepted { "alice" } else { "anonymous" };
     for (i, n) in [&tenant, &seeded].into_iter().enumerate() {
-        assert_eq!(n.owner_as(&route, Some(&alice)), want, "node {} agrees: the owner is alice iff a tenant deploy was accepted ({attempts} attempts)", i + 1);
+        // A seed-owned route's history is write-gated, so alice is refused it: read it anonymously then.
+        let token = accepted.then_some(alice.as_str());
+        assert_eq!(n.owner_as(&route, token), want, "node {} agrees: the owner is alice iff a tenant deploy was accepted ({attempts} attempts)", i + 1);
         let (c, o) = n.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
         assert_eq!(c, 200, "node {} runs {route}: {o}", i + 1);
         let code = if accepted { "from-the-tenant" } else { "from-the-seed" };
