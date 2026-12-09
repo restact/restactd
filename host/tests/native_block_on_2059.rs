@@ -1,13 +1,10 @@
-//! A native verb's `NativeCtx::block_on` runs its future on the default in-process backend, not only inside an
-//! isolation worker (ADR-0052; restactd#2059).
-//!
-//! In-process verbs run on a `spawn_blocking` thread, where tokio sets the runtime handle, so a guard that
-//! refuses whenever a handle exists never runs the future there. A plain test thread has no handle and hides it,
-//! so these cells drive a native over HTTP on a real host, once per backend.
+//! A native verb's `NativeCtx::block_on` returns its future's output on the default in-process backend and
+//! under process isolation (ADR-0052; restactd#2059): a plain value and a timer, over HTTP on a real host.
 //!
 //! A native verb needs an embedder `HostBuilder`, and an isolation worker is a re-exec of the same binary, so
 //! this target has its own `main` (`harness = false`): run as the host when `NATIVE_BLOCK_ON_CHILD` or
-//! `RESTACT_WORKER` is set, otherwise as the driver that spawns itself once per backend.
+//! `RESTACT_WORKER` is set, otherwise as the driver that spawns itself once per backend. The driver speaks
+//! enough of libtest's command line for nextest: `--list` names the cells, `<name> --exact` runs one.
 //!
 //! Run with `cargo test -p restactd --test native_block_on_2059`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -26,6 +23,11 @@ mod bound_port;
 
 const CHILD: &str = "NATIVE_BLOCK_ON_CHILD";
 
+const CELLS: [(&str, bool); 2] = [
+    ("a_native_block_on_runs_its_future_on_the_in_process_backend", false),
+    ("a_native_block_on_runs_its_future_under_process_isolation", true),
+];
+
 fn builder() -> HostBuilder {
     let spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
     HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).register_native_verb(
@@ -43,19 +45,50 @@ fn builder() -> HostBuilder {
     )
 }
 
+/// The markers under which this binary is a re-exec of a host: the driver's own child, and every child a host
+/// starts from `current_exe()` (isolation worker, confinement boot probe, compile child). `restactd::run`
+/// dispatches each of them.
+const HOST_MARKERS: [&str; 4] = [CHILD, "RESTACT_WORKER", "RESTACT_CONFINE_PROBE_CHILD", "RESTACT_COMPILE_CHILD"];
+
+/// Whether the parent process runs this same executable. The driver is started by cargo or nextest, never by
+/// itself, so a re-exec this file does not know about can never become a second driver and spawn more hosts.
+fn parent_is_self() -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return false };
+    let Some(ppid) = status.lines().find_map(|l| l.strip_prefix("PPid:")).map(str::trim) else { return false };
+    match (std::fs::read_link(format!("/proc/{ppid}/exe")), std::env::current_exe()) {
+        (Ok(parent), Ok(me)) => parent == me,
+        _ => false,
+    }
+}
+
 fn main() -> std::process::ExitCode {
-    if std::env::var(CHILD).is_ok() || std::env::var("RESTACT_WORKER").is_ok() {
+    if HOST_MARKERS.iter().any(|m| std::env::var_os(m).is_some()) {
         return match restactd::run(builder()) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
+    if parent_is_self() {
+        eprintln!("native_block_on_2059: started by itself with no host marker; refusing to drive");
+        return std::process::ExitCode::from(3);
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    if flag("--list") {
+        // nextest lists with `--list --format terse` and again with `--ignored`, where no cell is ignored.
+        if !flag("--ignored") {
+            for (name, _) in CELLS {
+                println!("{name}: test");
+            }
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
+    // A cell name is a filter; with `--exact` it must match whole. Other flags are ignored.
+    let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let selected = |name: &str| filters.is_empty() || filters.iter().any(|f| if flag("--exact") { f.as_str() == name } else { name.contains(f.as_str()) });
     let mut failed = 0;
-    for (name, isolated) in [
-        ("a_native_block_on_runs_its_future_on_the_in_process_backend", false),
-        ("a_native_block_on_runs_its_future_under_process_isolation", true),
-    ] {
-        match std::panic::catch_unwind(|| probe(isolated)) {
+    for (name, isolated) in CELLS.iter().filter(|(n, _)| selected(n)) {
+        match std::panic::catch_unwind(|| probe(*isolated)) {
             Ok(()) => println!("test {name} ... ok"),
             Err(e) => {
                 failed += 1;
@@ -85,10 +118,11 @@ impl Drop for Host {
 }
 
 fn start(isolated: bool) -> Host {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir::private_tempdir();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("TMPDIR", std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()))
         .env(CHILD, "1")
         .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", dir.path().join("data"))
@@ -97,7 +131,7 @@ fn start(isolated: bool) -> Host {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if isolated {
-        cmd.env("RESTACT_ISOLATION", "process").env("RESTACT_WORKER_CONFINEMENT", "off");
+        cmd.env("RESTACT_ISOLATION", "process").env("RESTACT_WORKER_CONFINEMENT", "best-effort");
     }
     let mut child = cmd.spawn().expect("spawn the embedding host");
     let (out, _t1) = bound_port::spawn_reader(child.stdout.take().unwrap());
