@@ -17,6 +17,9 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
   * suites-lanes' job and lanes-step timeouts follow the lane count (a serial run is the slow branch) and the
     step stays at least 5 minutes under the job in both branches;
   * static, plugins-static and supply-chain do not wait on classify;
+  * static runs the bare-wait and cpu-probe guards, and the Makefile's STATIC_GATES lists them;
+  * the workflow sets CARGO_NET_RETRY to 10, every curl in a run block retries (--retry, --retry-all-errors,
+    --retry-delay) and nothing overrides apt's Acquire::Retries (the hosted image sets it);
   * every job has a timeout, and every needs entry names a job.
 """
 import copy, pathlib, re, sys
@@ -32,6 +35,8 @@ VERDICT_RUN = 'scripts/ci/ci-result.sh "$NEEDS"'
 GATE_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
 # Any || on a key step could swallow its failure (|| true, || echo ok); they need none.
 NEVER_FAIL = re.compile(r"\|\||;\s*(?:true|:)\s*(?:$|;)|\bset\s+\+e\b", re.M)
+RETRY_GATES = ("check-bare-wait", "check-bare-wait-selftest", "cpu-probe-test")
+CURL_FLAGS = ("--retry", "--retry-all-errors", "--retry-delay")
 LANES_TIMEOUT = re.compile(r"^\$\{\{\s*(.+?)\s*==\s*'1'\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}$")
 
 
@@ -75,9 +80,39 @@ def lanes_timeout(v):
     return (re.sub(r"\s+", "", m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
-def check(wf):
+def retry_rules(wf):
+    """Download and apt retries; applies to every workflow file."""
     errs = []
+    for n, j in (wf.get("jobs") or {}).items():
+        for st in steps_of(j):
+            text = str(st.get("run", "")).replace("\\\n", " ")
+            for line in text.splitlines():
+                code = line.split("#", 1)[0]
+                if re.search(r"(^|[\s;&|(])curl\s", code):
+                    missing = [f for f in CURL_FLAGS if not re.search(re.escape(f) + r"(?![\w-])", code)]
+                    if missing:
+                        errs.append(f"{n}: curl lacks {' '.join(missing)}: {code.strip()[:60]}")
+            if "Acquire::Retries" in text:
+                errs.append(f"{n}: a run step overrides apt's Acquire::Retries (the hosted image sets it)")
+    return errs
+
+
+def makefile_rules(text):
+    gates = set()
+    for m in re.finditer(r"^STATIC_GATES\s*[:+]?=(.*)$", text, re.M):
+        gates |= set(m.group(1).split())
+    return [f"Makefile: STATIC_GATES must list {g}" for g in RETRY_GATES if g not in gates]
+
+
+def check(wf):
+    errs = retry_rules(wf)
     jobs = wf.get("jobs") or {}
+    if str((wf.get("env") or {}).get("CARGO_NET_RETRY")) != "10":
+        errs.append("env: CARGO_NET_RETRY must be 10 at workflow level")
+    stat = run_text(jobs.get("static") or {})
+    for g in RETRY_GATES:
+        if not re.search(r"\bmake\b[^\n]*(?<![\w-])" + re.escape(g) + r"(?![\w-])", stat):
+            errs.append(f"static: must run make {g}")
 
     def job(name):
         if name not in jobs:
@@ -313,6 +348,18 @@ def mutations():
         for t in (w["jobs"]["suites-lanes"], lanes_step(w)):
             t["timeout-minutes"] = re.sub(r"&& (\d+) \|\| (\d+)", r"&& \2 || \1", t["timeout-minutes"])
     def m_main_cancelled(w): w["concurrency"]["cancel-in-progress"] = True
+    def m_gates_gone(w):
+        for st in steps_of(w["jobs"]["static"]):
+            st["run"] = re.sub(r"\s(check-bare-wait-selftest|check-bare-wait|cpu-probe-test)(?![\w-])", "", str(st.get("run", "")))
+    def m_one_gate_gone(w):
+        for st in steps_of(w["jobs"]["static"]):
+            st["run"] = re.sub(r"\scpu-probe-test(?![\w-])", "", str(st.get("run", "")))
+    def m_net_retry_gone(w): (w.get("env") or {}).pop("CARGO_NET_RETRY", None)
+    def m_net_retry_value(w): w.setdefault("env", {})["CARGO_NET_RETRY"] = 3
+    def m_curl_bare(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL -o x https://example.invalid/x"})
+    def m_curl_no_delay(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL --retry 5 --retry-all-errors -o x \\\n  https://example.invalid/x"})
+    def m_curl_no_all(w): w["jobs"]["static"]["steps"].append({"run": "curl --retry 5 --retry-delay 2 https://example.invalid/x"})
+    def m_apt_override(w): w["jobs"]["static"]["steps"].append({"run": "sudo apt-get -o Acquire::Retries=3 update"})
     def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
     return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
 
@@ -350,6 +397,12 @@ def selftest():
             print(f"skip {name[2:]} (ci.yml): findings it would add are already present")
         else:
             report(f"{name[2:]} is refused (ci.yml)", False, "no finding")
+    gates = " ".join(RETRY_GATES)
+    report("Makefile rule accepts the full list", not makefile_rules(f"STATIC_GATES := a b\nSTATIC_GATES += {gates}\n"))
+    report("Makefile rule refuses a missing gate", bool(makefile_rules("STATIC_GATES := a cpu-probe-test\n")))
+    report("Makefile rule is not satisfied by a longer name", bool(makefile_rules(f"STATIC_GATES := {gates.replace('cpu-probe-test', 'cpu-probe-test-x')}\n")))
+    mk = (pathlib.Path(__file__).resolve().parents[2] / "Makefile").read_text()
+    report("Makefile lists the gates", not makefile_rules(mk), "; ".join(makefile_rules(mk)))
     return fail
 
 
@@ -358,6 +411,12 @@ def main(argv):
         return selftest()
     p = argv[1] if len(argv) > 1 else str(pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml")
     errs = check(load(p))
+    root = pathlib.Path(p).resolve().parents[2]
+    for sib in sorted((root / ".github/workflows").glob("*.yml")) if len(argv) <= 1 else []:
+        if sib.name != "ci.yml":
+            errs += [f"{sib.name}: {e}" for e in retry_rules(load(sib))]
+    if len(argv) <= 1:
+        errs += makefile_rules((root / "Makefile").read_text())
     for e in errs:
         print("check-ci-jobs: " + e, file=sys.stderr)
     if not errs:

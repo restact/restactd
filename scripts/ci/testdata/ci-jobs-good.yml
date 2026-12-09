@@ -3,6 +3,8 @@
 name: ci
 on:
   pull_request:
+env:
+  CARGO_NET_RETRY: 10
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -22,7 +24,10 @@ jobs:
     if: ${{ !cancelled() }}
     timeout-minutes: 15
     steps:
-      - run: make ci-static
+      - run: make ci-static check-bare-wait check-bare-wait-selftest cpu-probe-test
+      - run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o x \
+            https://example.invalid/x
   plugins-static:
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
