@@ -87,7 +87,7 @@ reads of `monotonic-clock.now`, per class of work. `make js-gap-figures` measure
 this table; the stamp names the build it describes. The classes are the residuals of `quickjs/POLL-INVENTORY.md`.
 
 <!-- js-gap-figures:begin -->
-Runner sha256 `4b1473cea0f9e89328a6db8e875e5096ef06d3922e097d735c4f28c28ec67c3d`, measured 2026-12-09. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
+Runner sha256 `8545dfffb45eba56595321cc467a499f1ac9cf37f2ee8f1cdd8121bf2929cb77`, measured 2026-12-09. Fuel is Wasmtime's, counted at each `monotonic-clock.now` import call from the first `log` after the operands are built to a loop that follows the stretch. A row above the 10M ceiling of ADR-0182 D3 is a residual, named by its issue.
 
 | Class | Issue | Workload | Largest fuel between reads | At Cloudflare scale (estimate) |
 |---|---|---|---:|---:|
@@ -144,7 +144,7 @@ Runner sha256 `4b1473cea0f9e89328a6db8e875e5096ef06d3922e097d735c4f28c28ec67c3d`
 | huge free | #1489 | drop the object JSON.parse returned for 100k string-named properties | 33.6M | 6.0 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 5,000 elements | 5.9M | 1.1 ms |
 | JSON.parse reviver | #1874 | reviver over an array of 50,000 elements | 6.0M | 1.1 ms |
-| JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 5.2M | 935 us |
+| JSON.parse reviver | #1874 | reviver over an object of 5,000 properties | 5.2M | 938 us |
 | JSON.parse reviver | #1874 | reviver over an object of 5,000 integer-named properties | 7.0M | 1.3 ms |
 | Proxy own keys | #1874 | Object.keys of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.1M | 1.5 ms |
 | Proxy own keys | #1874 | JSON.stringify of a Proxy of 5,000 keys with a getOwnPropertyDescriptor trap | 8.1M | 1.5 ms |
@@ -167,7 +167,7 @@ Runner sha256 `4b1473cea0f9e89328a6db8e875e5096ef06d3922e097d735c4f28c28ec67c3d`
 | Proxy own keys | #1874 | Object.getOwnPropertyDescriptors of a Proxy of 2,000 keys with a getOwnPropertyDescriptor trap | 9.1M | 1.6 ms |
 | Object copy | #1874 | spread of an object of 12,000 properties | 7.3M | 1.3 ms |
 | Object copy | #1874 | Object.assign from an object of 12,000 properties | 7.4M | 1.3 ms |
-| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.5M | 1.4 ms |
+| Object copy | #1874 | Object.getOwnPropertyDescriptors of an object of 2,000 properties | 7.6M | 1.4 ms |
 | Object copy | #1874 | Object.freeze of an object of 30,000 properties | 9.1M | 1.6 ms |
 
 The Cloudflare column assumes the issue's scale: one tick costs about 90 us there and the empty loop makes a tick every 0.5M fuel. It is an estimate, not a measurement on Cloudflare.
