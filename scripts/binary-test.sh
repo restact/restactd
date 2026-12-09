@@ -832,19 +832,28 @@ gc_matrix "process-isolation" RESTACT_ISOLATION=process
 # host stalled by disk pressure for a few seconds otherwise outlives the reader and the frame is "missing".
 SSE_WAIT="${SSE_WAIT:-60}"
 sse_await() {  # sse_await <file> <pattern>: wait for a line matching <pattern> in <file>, up to SSE_WAIT seconds
-  local i
-  for ((i = 0; i < SSE_WAIT * 20; i++)); do grep -q -- "$2" "$1" 2>/dev/null && return 0; sleep 0.05; done
+  # A reader that has exited (a 4xx/5xx answer, its own cap) can add nothing, so the wait ends then; sse_start
+  # leaves the reader's pid beside its output file.
+  local i pid="" pf="${1%.hdr}.pid"
+  [ -f "$pf" ] && pid="$(cat "$pf")"
+  for ((i = 0; i < SSE_WAIT * 20; i++)); do
+    grep -q -- "$2" "$1" 2>/dev/null && return 0
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then grep -q -- "$2" "$1" 2>/dev/null; return; fi
+    sleep 0.05
+  done
   return 1
 }
 sse_start() {  # sse_start <outfile> <url> [curl args...]: a background event-stream reader, returned once the host holds the subscription
   local out="$1" url="$2"; shift 2
-  : >"$out"; rm -f "$out.hdr"
+  : >"$out"; rm -f "$out.hdr" "$out.pid"
   curl -gsN -m $((SSE_WAIT * 2 + 60)) -D "$out.hdr" -H 'Accept: text/event-stream' "$@" "$url" >"$out" 2>/dev/null &
   SSE_PID=$!
+  echo "$SSE_PID" >"$out.pid"
   # The headers go out only once the subscription exists, so a write after this point is never missed.
   sse_await "$out.hdr" '^HTTP/[0-9.]* 200' || bad "no event-stream response from $url within ${SSE_WAIT}s"
 }
 sse_stop() {  # sse_stop <pid>...: end the readers started above
+  [ $# -gt 0 ] || return 0  # a bare wait would also reap every other background job
   kill "$@" 2>/dev/null; wait "$@" 2>/dev/null
 }
 sse_has() {  # sse_has <desc> <file> <pattern>
@@ -899,10 +908,14 @@ events_matrix() {  # events_matrix <label> [extra env...]
   code "$P a body with no Content-Type is refused (415)" 415 "${ATT[@]}" -X PUT -H 'Content-Type:' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
   code "$P a failed If-Match is refused (412)" 412 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' -H 'If-Match: "nope"' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
   code "$P control: a binary PUT that is accepted" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
-  # The delete is a marker: events on one topic arrive in order, so once its onDelete is here every frame the
-  # earlier writes published is too, and the count below is final.
+  # The accepted write's frame comes first: an onDelete moves the deletion floor when it is published, and a stream
+  # still unread at it loses its earlier events (ADR-0156), so the marker below could drop the frame being counted.
+  # The settle covers a frame a refused write would wrongly have published just before it.
+  sse_await "$S3" '^event: onChange' || bad "$P the accepted write's onChange never reached the stream"
+  sleep 1
+  # Events on one topic arrive in order, so once the delete's onDelete is here nothing earlier is still in flight.
   code "$P DELETE evr (the marker that ends the stream's expected frames)" 204 "${ATT[@]}" -X DELETE "$B/v1/evr"
-  sse_await "$S3" '^event: onDelete'
+  sse_await "$S3" '^event: onDelete' || bad "$P the delete marker's onDelete never reached the stream"
   sse_stop "$P1"
   local nch; nch="$(grep -c '^event: onChange' "$S3")"
   [ "$nch" = 1 ] && ok "$P exactly one onChange: the accepted write's, none from the three refusals" || bad "$P wanted exactly 1 onChange frame, got $nch ($(tr '\n' ' ' < "$S3" | head -c 300))"
@@ -933,12 +946,14 @@ events_matrix() {  # events_matrix <label> [extra env...]
     sse_lacks "$P the verb's event payload has no \$blob member" "$V2" '\$blob'
     # A function cannot write bytes, and the refusal publishes nothing: the replay's onChange count does not move.
     local n0 n1 REPLAY_N
-    # The replay is the ring's retained frames written back to back once the subscription exists, so a short
-    # settle after its first frame is no race. Sets REPLAY_N (a command substitution would lose the verdicts).
+    # The replay is the ring's retained frames written back to back once the subscription exists: wait for the
+    # verb write's onChange, then settle so a frame a refused write wrongly published would be here too. Sets
+    # REPLAY_N (a command substitution would lose the verdicts).
     replay_changes() {
       local f="$TMP/ev7.sse"
       sse_start "$f" "$B/v1/evv/home" "${ATT[@]}" -H 'Last-Event-ID: 0'
-      sse_await "$f" '^event: onCreate'; sleep 1
+      sse_await "$f" '^event: onChange' || bad "$P the replay holds no onChange within ${SSE_WAIT}s"
+      sleep 1
       sse_stop "$SSE_PID"
       REPLAY_N="$(grep -c '^event: onChange' "$f")"
     }
