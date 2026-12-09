@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
-. "$(dirname "${BASH_SOURCE[0]}")/lib/mono.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 Milestone C-3 — per-tenant quota test (ADR-0016 / draft §Security).
 #

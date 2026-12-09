@@ -18,7 +18,6 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "public-text-425-secret-0123456789abcdef-xyz";
@@ -60,7 +59,7 @@ fn base_cmd() -> Command {
     c
 }
 
-type Log = Arc<Mutex<Vec<u8>>>;
+type Log = drained::Log;
 
 fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
@@ -103,8 +102,6 @@ impl Proc {
         loop {
             if let Some(line) = text(&self.stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
                 let port = line.rsplit(':').next().and_then(|t| t.parse::<u16>().ok()).expect("port in boot line");
-                // Lines logged through tracing and the loops started after the bind land a moment later.
-                std::thread::sleep(Duration::from_millis(400));
                 return port;
             }
             if let Some(st) = self.child.try_wait().unwrap() {
@@ -113,6 +110,22 @@ impl Proc {
             assert!(Instant::now() < end, "restactd did not serve in 60s:\n{}", self.both());
             std::thread::sleep(Duration::from_millis(30));
         }
+    }
+
+    /// Serve until the output carries every line in `wants` (bounded: a missing one is left for the
+    /// caller's assertion to name), then stop the host and read both pipes to EOF. EOF follows every
+    /// line the host wrote, so a check that something is absent sees all of it.
+    fn stopped_output(&mut self, wants: &[&str]) -> String {
+        let _ = self.serving_port();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !wants.iter().all(|w| self.both().contains(w)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        drained::finish(&mut self.stdout_reader, &self.stdout, "stdout");
+        drained::finish(&mut self.stderr_reader, &self.stderr, "stderr");
+        self.both()
     }
 
     /// Wait for the process to exit on its own; its exit code and both streams.
@@ -247,8 +260,7 @@ fn no_boot_mode_prints_a_design_record_id() {
         let mut env: Vec<(&str, &str)> = vec![("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
         env.extend(c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         let mut p = Proc::spawn(&env);
-        let _ = p.serving_port();
-        let out = p.both();
+        let out = p.stopped_output(c.expect);
         for want in c.expect {
             assert!(out.contains(want), "{}: the mode did not print {want:?}; output:\n{out}", c.name);
         }
@@ -269,8 +281,7 @@ fn isolation_process_boot_prints_no_design_record_id() {
         ("RESTACT_DATA_DIR", data.path().to_str().unwrap()),
         ("RESTACT_ISOLATION", "process"),
     ]);
-    let _ = p.serving_port();
-    let out = p.both();
+    let out = p.stopped_output(&["isolation: per-request worker process", "coordinator:"]);
     assert!(out.contains("isolation: per-request worker process"), "the mode did not print its isolation line:\n{out}");
     assert!(out.contains("coordinator:"), "the mode did not print its coordinator line:\n{out}");
     assert_no_adr("isolation=process boot", &out);

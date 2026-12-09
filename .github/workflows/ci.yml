@@ -24,7 +24,7 @@
 #   static         arc-light   always runs, docs-only PRs included, and waits on nothing: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
 #                              validator, the playground JS tests, adr-check, the classify self-test, `make check-calibration-inputs` (the wasm-runner calibration's recorded input fingerprint), `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree), `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs), `make ci-result-test` (the verdict script of `suites`) and `make check-ci-jobs` (this graph). Builds no crate.
-#   plugins-static arc-light   always runs, waits on nothing: skill lint + vendored-copy drift (reads docs/).
+#   plugins-static arc-light   always runs, waits on nothing: skill lint + vendored-copy drift (reads docs/) + the distilled-sources review gate (plugins/tools/check-sources-reviewed.sh).
 #   supply-chain   arc-light   always runs, waits on nothing: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
 #   gate           arc-restact heavy: the compile gate, `make check-unsafe` and `cargo clippy --workspace --all-targets`, alone and
 #                              on lint-test's rust-cache entry (restore only). Every heavy job below waits on it.
@@ -346,6 +346,8 @@ jobs:
         run: make check-loopback-publish check-loopback-publish-selftest
       - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
         run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+      - name: suites bound elapsed time with a monotonic clock (+ self-test)
+        run: make check-wallclock-elapsed check-wallclock-elapsed-selftest
       - name: process-isolation scripts take the worker-confinement rule (+ self-test)
         run: make check-confinement-default check-confinement-default-selftest
       - name: the release gate holds (no release profile sets debug-assertions)
@@ -847,7 +849,7 @@ jobs:
 
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
   # Two gates: this fast static lint (frontmatter, path references, shellcheck,
-  # vendored-copy + sources.lock drift sentinels), and plugins-e2e, a lane C entry of the
+  # vendored-copy drift and the distilled-sources review gate), and plugins-e2e, a lane C entry of the
   # suites-lanes job (scripts/ci/lanes.txt) that drives the `restact` CLI and the remaining plugin
   # scripts (verify-discovery.sh, preflight, the installer's lock semantics and the MCP
   # bootstrap) against a locally built host — so a wire-surface change breaks CI before it
@@ -877,6 +879,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install shellcheck (pinned like mise.toml)
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
@@ -887,8 +890,18 @@ jobs:
           python-version: '3.15.2'
       - name: Install PyYAML
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
-      - name: plugins-check
-        run: make plugins-check
+      - name: plugins-lint
+        run: make plugins-lint
+      # The range comes from the checkout's merge parents, never the event's base sha, which goes
+      # stale; ci-sources-range.sh exits 2 when it cannot decide, so the gate never runs on a guess.
+      - name: distilled-sources review gate
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          range="$(./plugins/tools/ci-sources-range.sh)"
+          if [ -z "$range" ]; then echo "ci-sources-range.sh printed no range" >&2; exit 1; fi
+          make plugins-sources-check PLUGINS_RANGE="$range"
 
   postgres:
     name: postgres backend — active-active (ADR-0050)
