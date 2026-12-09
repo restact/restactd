@@ -344,6 +344,8 @@ fn compile_child_request_watchdog_is_the_backstop_plus_five_seconds() {
     assert_eq!(u128::from(wall_ms(&derived)), (derived.backstop() + Duration::from_secs(5)).as_millis());
     let overridden = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7).wall_backstop(Duration::from_millis(1500));
     assert_eq!(u64::from(wall_ms(&overridden)), 6500, "the override moves the watchdog with it");
+    let req = crate::compile_child::compile_request(&derived, &[0u8; 32], b"");
+    assert_eq!(u32::from_le_bytes(req[15..19].try_into().unwrap()), 7, "the request carries the CPU limit");
 }
 
 /// `wall_stop` names the backstop only when the timer ended the child: a deadline, a cancel or a spawn failure
@@ -616,13 +618,11 @@ fn compile_child_a_compile_past_the_cpu_limit_is_classed_cpu() {
     // wall stop is set past the CPU limit and the class depends on the CPU limit alone.
     let mode = child_mode(|c| c.cpu_seconds(1).deadline(Duration::from_secs(60)).wall_backstop(Duration::from_secs(60)));
 
-    let wasm = live_values(10_000, 40_000);
-    let start = Instant::now();
+    // About 4 CPU-seconds uncapped: well past the 1 s limit, well under the 30 s default, so a dropped limit fails.
+    let wasm = live_values(5_000, 20_000);
     let f = failure(load_component_with(&mode, Some(&cache), &engine, &wasm));
     assert_eq!(f.class, Class::Cpu, "{f:?}");
-    // Class::Cpu is only SIGXCPU from RLIMIT_CPU, so it already proves the limit stopped the child. A starved
-    // child needs far more wall time than 1 CPU-second, so this bound only catches a hang under the 60 s backstop.
-    assert!(start.elapsed() < Duration::from_secs(45), "the CPU limit never fired: {:?}", start.elapsed());
+    // No wall bound: Class::Cpu is SIGXCPU, which only RLIMIT_CPU sends, and a hang ends as Class::Deadline at 60 s.
     assert!(cwasm_files(cfg.root()).is_empty(), "a refused compile leaves no cache entry");
 
     // The same limit compiles an honest component, so the class is the shape's cost and not the child's startup.
