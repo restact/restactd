@@ -1826,6 +1826,19 @@ static void array_truncation_compaction_refused_fails_the_store(void)
     assert(ran_on == 0);
 }
 
+/* JS_ToObject gives a string primitive a String wrapper and defines its length. With String.prototype's initial shape shared
+ * (an object made from it), that define clones the shape, and a refused clone fails the wrapper, so the delete that asked
+ * for it does not complete. */
+static void string_wrapper_length_refused_fails_the_delete(void)
+{
+    int refusing;
+    int ran_on = refused_runs_that_ran_on(
+        "var phase = 0, keepS = Object.create(String.prototype);",
+        "'use strict'; phase = 1; delete 'abc'.foo; phase = 5;", 400, &refusing);
+    assert(refusing > 20);
+    assert(ran_on == 0);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1870,6 +1883,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(shape_hash_growth_refused_fails_the_object),
     CELL(delete_compaction_refused_fails_the_delete),
     CELL(array_truncation_compaction_refused_fails_the_store),
+    CELL(string_wrapper_length_refused_fails_the_delete),
 };
 
 int main(int argc, char **argv)
