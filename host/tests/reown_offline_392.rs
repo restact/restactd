@@ -27,13 +27,15 @@
 //! (PostgreSQL cells: add `--features postgres`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -236,21 +238,6 @@ fn mint(sub: &str) -> String {
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn reader(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
-
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
 }
@@ -336,8 +323,8 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -351,7 +338,8 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
             return Outcome::Booted(Host { child, base, stderr });
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut out_reader, &stdout, "stdout");
+            drained::finish(&mut err_reader, &stderr, "stderr");
             return Outcome::Exited { code: st.code(), stderr: text(&stderr) };
         }
         assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s");
@@ -1087,7 +1075,7 @@ fn d3_the_lock_is_held_through_the_prompt_with_the_holder_reown() {
         d.path(),
         &[],
     );
-    let out = reader(child.stdout.take().unwrap());
+    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
     while !text(&out).contains("[y/N]") {

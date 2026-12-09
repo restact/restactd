@@ -5,10 +5,12 @@
 //! Run with `cargo test -p restactd --test object_count_391`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,21 +52,6 @@ fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
 }
 
-fn drain(mut stream: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let log2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = stream.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            log2.lock().expect("log").extend_from_slice(&buf[..n]);
-        }
-    });
-    log
-}
-
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().expect("log")).into_owned()
 }
@@ -73,8 +60,8 @@ fn text(log: &Log) -> String {
 fn assert_refuses_boot(env: &[(&str, &str)]) {
     let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), env);
-    let _out = drain(child.stdout.take().expect("stdout"));
-    let err = drain(child.stderr.take().expect("stderr"));
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut status = None;
     while Instant::now() < deadline {
@@ -88,7 +75,8 @@ fn assert_refuses_boot(env: &[(&str, &str)]) {
         let _ = child.kill();
     }
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(100));
+    drained::finish(&mut out_reader, &out, "stdout");
+    drained::finish(&mut err_reader, &err, "stderr");
     let e = text(&err);
     let status = status.unwrap_or_else(|| panic!("{env:?} must refuse boot, not serve; stderr:\n{e}"));
     assert!(!status.success(), "{env:?} must exit non-zero; stderr:\n{e}");
@@ -99,14 +87,14 @@ fn assert_refuses_boot(env: &[(&str, &str)]) {
 fn boot_stderr(env: &[(&str, &str)]) -> String {
     let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), env);
-    let out = drain(child.stdout.take().expect("stdout"));
-    let err = drain(child.stderr.take().expect("stderr"));
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let _port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(30));
-    std::thread::sleep(Duration::from_millis(300));
-    let e = text(&err);
     let _ = child.kill();
     let _ = child.wait();
-    e
+    drained::finish(&mut out_reader, &out, "stdout");
+    drained::finish(&mut err_reader, &err, "stderr");
+    text(&err)
 }
 
 #[test]
