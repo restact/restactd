@@ -156,7 +156,7 @@ Against a server whose discovery document reports `objectBinding` `strict`, the 
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `AUTHZ/FRESHKEY-*`,
 `AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
-description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip) and `OPT/VERB-SCHEMAS-02` (refusals), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
+description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
 secrets mount for the secret-value check and for `OPT/SECRETS-BIRTH-POLICY` (a creating write there with a `$policy` broader than owner-only is `400`).
 
 ## Status

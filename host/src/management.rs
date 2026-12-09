@@ -3349,6 +3349,23 @@ mod parse_props_tests {
         }
     }
 
+    /// A schema number is reflected as the binary64 an I-JSON reader gets (restact#265 P1): the host
+    /// parses a long significand without a one-ULP drift.
+    #[test]
+    fn a_schema_number_is_parsed_exactly_to_binary64() {
+        for (text, want) in [
+            ("3.4028234663852886e38", 3.4028234663852886e38_f64),
+            ("1e300", 1e300_f64),
+            ("0.1", 0.1_f64),
+            ("2.2250738585072011e-308", 2.2250738585072011e-308_f64),
+            ("9007199254740993", 9007199254740992.0_f64),
+        ] {
+            let raw: String = format!(r#"{{"maximum":{text}}}"#).bytes().map(|b| format!("%{b:02X}")).collect();
+            let v = decode_schema_param(Some(&format!("input_schema={raw}")), "input_schema").expect("accepted").expect("declared");
+            assert_eq!(v["maximum"].as_f64(), Some(want), "{text}");
+        }
+    }
+
     /// restact#254 F5: a `$`-prefixed name is reserved, never a declarable property. Declaring a
     /// `final` `$owner` would make the owner's own restatement of it a 409.
     #[test]

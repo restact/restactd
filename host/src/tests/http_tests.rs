@@ -946,6 +946,102 @@ async fn invalid_schema_parameters_are_refused_before_deploy() {
     assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
+/// restact#265 P6 — a repeated schema parameter is refused, names compared after decoding, and
+/// the refused request deploys nothing and changes nothing.
+#[tokio::test]
+async fn a_repeated_schema_parameter_is_refused_before_deploy() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let s1 = pct_encode_bytes(r#"{"type":"string"}"#);
+    let s2 = pct_encode_bytes(r#"{"type":"number"}"#);
+    let cases = [
+        ("vs:rep1", format!("input_schema={s1}&input_schema={s2}"), "input_schema"),
+        ("vs:rep2", format!("input_schema={s1}&input%5Fschema={s1}"), "input_schema"),
+        ("vs:rep3", format!("output_schema={s1}&output_schema="), "output_schema"),
+        ("vs:rep4", format!("output_schema={s1}&%6Futput_schema={s2}"), "output_schema"),
+        ("vs:rep5", format!("input_schema=&input_schema={s1}"), "input_schema"),
+    ];
+    for (route, q, param) in cases {
+        let (s, body) = upload(&st, &format!("verb={route}&{q}"), Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
+        assert!(body.contains("invalid-input"), "{route}: {body}");
+        assert!(body.contains(param), "{route} must name {param}: {body}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
+    }
+    // One of each is the ordinary declaration.
+    let (s, body) = upload(&st, &format!("verb=vs:once&input_schema={s1}&output_schema={s2}"), Some("application/wasm"), &c).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+/// restact#265 P5 — every reference-profile parameter refuses invalid UTF-8 as a 400
+/// invalid-input that names it, with or without the HTTP-handler and webhook switches.
+#[tokio::test]
+async fn every_deploy_parameter_refuses_invalid_utf8() {
+    let st = {
+        let st = fresh_state();
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&["x-a"], &[], true));
+        Arc::new(st)
+    };
+    let c = component_with_no_imports();
+    let params = [
+        "verb", "kind", "exec", "compose", "object", "event", "llm", "produces", "calls", "fuel", "mem_mb", "wall_ms",
+        "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires", "http",
+        "request_headers", "http_produces", "redirects", "verify", "verify_secret",
+    ];
+    let mut failures = Vec::new();
+    for p in params {
+        let q = match p {
+            "verb" => "verb=%FF".to_string(),
+            "kind" => "verb=vs:u8&kind=%FF".to_string(),
+            _ => format!("verb=vs:u8&kind=function&{p}=%FF"),
+        };
+        let (s, body) = upload(&st, &q, Some("application/wasm"), &c).await;
+        let named = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .is_some_and(|pj| pj["detail"].as_str().is_some_and(|d| d.contains(p)));
+        if s != StatusCode::BAD_REQUEST || !body.contains("invalid-input") || !named {
+            failures.push(format!("{p}: {s} {body}"));
+        }
+    }
+    assert!(failures.is_empty(), "each must be a 400 invalid-input naming the parameter:\n{}", failures.join("\n"));
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains("vs:u8"), "no refused deploy may reach discovery: {disc}");
+}
+
+/// restact#265 P2b/P4/P8/P9 — the new refusals reach the wire as 400 invalid-input that names the
+/// parameter, and an accepted spelling is reflected unchanged.
+#[tokio::test]
+async fn the_verb_schema_rules_hold_on_the_wire() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let refused = [
+        r#"{"x-k":{"$id":"urn:x"}}"#,
+        r##"{"$defs":{"a b":{}},"items":{"$ref":"#/$defs/a b"}}"##,
+        r##"{"$defs":{"a":{"not":{}}},"items":{"$ref":"#/$defs/a%2Fnot"}}"##,
+        r#"{"definitions":{"X":{}}}"#,
+        r#"{"dependencies":{"a":["b"]}}"#,
+        r#"{"additionalItems":{}}"#,
+        r#"{"id":"urn:x"}"#,
+        r##"{"$recursiveRef":"#"}"##,
+        r#"{"$recursiveAnchor":true}"#,
+    ];
+    for (i, v) in refused.iter().enumerate() {
+        let route = format!("vs:rule{i}");
+        let (s, body) = upload(&st, &format!("verb={route}&input_schema={}", pct_encode_bytes(v)), Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}: {body}");
+        assert!(body.contains("invalid-input") && body.contains("input_schema"), "{v}: {body}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(&route), "{v}: refused deploy must not reach discovery");
+    }
+    let accepted = r##"{"default":{"$id":"urn:x"},"properties":{"$id":{"type":"string"},"id":{"type":"string"}},"required":["id"],"$defs":{"a/b":{}},"items":{"$ref":"#/$defs/a%7E1b"}}"##;
+    let (s, body) = upload(&st, &format!("verb=vs:ruleok&input_schema={}", pct_encode_bytes(accepted)), Some("application/wasm"), &c).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let v = vs_disc_verb(&st, "vs:ruleok").await;
+    assert_eq!(v["inputSchema"], serde_json::from_str::<serde_json::Value>(accepted).unwrap(), "{v}");
+}
+
 /// ADR-0137 D4 persistence: schemas survive a real FsStore reopen (a `#[serde(skip)]`
 /// on the record fields, or a missed record construction, fails here).
 #[tokio::test]
