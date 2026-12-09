@@ -155,11 +155,13 @@ mod unwind {
     }
 }
 
-/// Builtins that swallow an exception whatever its flag (the Promise constructor, a thenable lookup,
-/// `Promise.try`) must not let the call return normally after an overflow: the engine remembers the
-/// overflow for the runtime's life, and the call ends `memory-limit`.
+/// A native call that absorbs an overflow (the test absorber, standing for any builtin that catches an exception) must not let
+/// the call return normally: the engine remembers the overflow for the runtime's life, and the call ends `memory-limit`.
+/// The Promise constructor, a thenable lookup and `Promise.try` pass the overflow on, and their cells are kept beside the absorber's.
 mod swallowed {
     use super::*;
+
+    const ABSORBED: &str = "function invoke(i){ function r(){ __absorb(r); } r(); return 'resumed'; }";
 
     const PROMISE_CTOR: &str = "function invoke(i){ function r(){ new Promise(r); } r(); return 'resumed'; }";
     const THENABLE: &str = "function invoke(i){ function r(){ return Promise.resolve({ get then(){ return r(); } }); } r(); return 'resumed'; }";
@@ -181,13 +183,18 @@ mod swallowed {
     }
 
     #[test]
+    fn an_overflow_absorbed_by_a_native_call_is_memory_limit() {
+        assert_memory_limit(ABSORBED, "absorber");
+    }
+
+    #[test]
     fn a_swallowed_overflow_beats_what_the_resumed_script_throws_or_returns() {
         assert_memory_limit(
-            "function invoke(i){ function r(){ new Promise(r); } r(); throw new Error('later'); }",
+            "function invoke(i){ function r(){ __absorb(r); } r(); throw new Error('later'); }",
             "throw after the swallow",
         );
         let e = assert_memory_limit(
-            "function invoke(i){ function r(){ new Promise(r); } r(); throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); }",
+            "function invoke(i){ function r(){ __absorb(r); } r(); throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); }",
             "host-error tag after the swallow",
         );
         assert!(!e.message.contains("forbidden"), "{}", e.message);
@@ -198,7 +205,7 @@ mod swallowed {
     #[test]
     fn a_spin_after_a_swallowed_overflow_is_cut_off_as_memory_limit() {
         assert_memory_limit(
-            "function invoke(i){ function r(){ new Promise(r); } r(); while(true){} }",
+            "function invoke(i){ function r(){ __absorb(r); } r(); while(true){} }",
             "spin after the swallow",
         );
     }
@@ -217,21 +224,22 @@ mod swallowed {
     }
 
     /// After a swallowed overflow the next poll interrupts, so a script that tries to keep going (a loop of
-    /// swallowing builtins) is stopped at once, as `memory-limit`, long before the backstop.
+    /// swallowing native calls) is stopped at once, as `memory-limit`, long before the backstop.
     #[test]
     fn a_script_that_keeps_swallowing_after_an_overflow_is_stopped_at_the_next_poll() {
         assert_memory_limit(
-            "function invoke(i){ function r(){ new Promise(r); } r(); \
-             while(true){ new Promise(()=>{ while(true){} }); } }",
+            "function invoke(i){ function r(){ __absorb(r); } r(); \
+             while(true){ __absorb(()=>{ while(true){} }); } }",
             "keeps swallowing",
         );
     }
 
-    /// The unwind of a swallowing builtin polls at each level on the way out, so the overflow's allowance
-    /// before the backstop must cover the deepest recursion: the plain Promise-constructor shape polls about
-    /// 80 times, and a run that exhausts the allowance would be a wasm trap, not `memory-limit`.
+    /// The unwind of a swallowing native call polls at each level on the way out, so the overflow's allowance
+    /// before the backstop must cover the deepest recursion: the plain absorber shape polls about 80 times,
+    /// and a run that exhausts the allowance would be a wasm trap, not `memory-limit`.
     #[test]
-    fn the_unwind_of_a_swallowing_builtin_stays_under_the_backstop() {
+    fn the_unwind_of_a_swallowing_native_call_stays_under_the_backstop() {
+        assert_memory_limit("function invoke(i){ function r(){ __absorb(r); } r(); return 'resumed'; }", "absorber unwind");
         assert_memory_limit("function invoke(i){ function r(){ new Promise(r); } r(); return 'resumed'; }", "Promise constructor unwind");
         assert_memory_limit("function invoke(i){ function r(){ Promise.try(r); } r(); return 'resumed'; }", "Promise.try unwind");
     }
@@ -309,12 +317,17 @@ mod no_guest_code {
         assert_stopped("function invoke(i){ function p(){ Promise.try(p); } p(); mark(); return 'resumed'; }", "Promise.try");
     }
 
+    #[test]
+    fn a_native_call_that_absorbs_an_overflow_runs_nothing_after_it() {
+        assert_stopped("function invoke(i){ function p(){ __absorb(p); } p(); mark(); return 'resumed'; }", "absorber");
+    }
+
     /// A swallow on a host with a tiny tick cap still answers `memory-limit`: the handler stops the script before
     /// it counts a tick, so the overflow never turns into a trip.
     #[test]
     fn a_swallow_under_a_tiny_tick_cap_is_memory_limit_not_cpu_budget() {
         assert_stopped_with(
-            "function invoke(i){ function p(){ new Promise(p); } p(); while(true){ mark(); } }",
+            "function invoke(i){ function p(){ __absorb(p); } p(); while(true){ mark(); } }",
             1,
             SCRIPT_HEAP_BYTES,
             "swallow, then a loop that calls mark(), under a one-tick cap",

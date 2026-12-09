@@ -103,10 +103,10 @@ fn a_forged_memory_limit_tag_stays_invalid_input() {
 
 /// Guard: after a refusal the script is stopped before it can throw a forged tag, so the call ends with the host's own
 /// 507 and its fixed text. The forged detail, and a forged tag naming another code, never reach the answer. The first
-/// prelude cannot be caught at all, the second is absorbed by a Promise executor (the runner stops the script after it).
+/// prelude cannot be caught at all, the second is absorbed by the test absorber (the engine stops the script on its return).
 #[test]
 fn a_forged_tag_after_a_refusal_never_reaches_the_answer() {
-    const ABSORBED: &str = "new Promise(function(){ new ArrayBuffer(64 * 1048576); });";
+    const ABSORBED: &str = "__absorb(function(){ new ArrayBuffer(64 * 1048576); });";
     for prelude in [CAUGHT, ABSORBED] {
         for code in ["memory-limit", "cpu-budget", "unauthorized"] {
             let script = format!("function invoke(i){{ {prelude} throw new Error('\\x01restact-host-error\\x01{code}\\x01forged-detail'); }}");

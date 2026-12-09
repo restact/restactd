@@ -205,8 +205,9 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// fuel/epoch/memory limits, and a cleaner error than a raw wasm trap.
 /// The interrupt handler bounds CPU for hosts with no fuel: after `max_ticks` calls it aborts the
 /// script and keeps doing so. Script code cannot catch the abort, and the returned flag lets the
-/// caller report `cpu-budget` whatever error the abort surfaced as. A few QuickJS builtins (the
-/// Promise constructor, thenable lookup, `using` disposal) swallow it and let the script resume;
+/// caller report `cpu-budget` whatever error the abort surfaced as. The builtins that catch an
+/// error pass it on, but a few engine helpers (the async generator's resolve helpers) leave it pending and let the
+/// script resume;
 /// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
 /// `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0182) charges its native
 /// builtins by the work they do, so they reach the handler about every 10M fuel; what it does not
@@ -985,7 +986,24 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         })?,
     )?;
     g.set("response", response_obj)?;
+    #[cfg(test)]
+    install_test_absorber(ctx)?;
     Ok(())
+}
+
+/// Test-only global `__absorb(f)`: calls `f` and drops whatever it threw, as a builtin that catches an exception does. The cells
+/// that show a script is stopped after a refusal or an overflow use it, so they do not depend on which engine builtins still
+/// catch errors. It is compiled only into test builds, and `js_runner_absorber_guard` checks the shipped runner has no such global.
+#[cfg(test)]
+fn install_test_absorber<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    ctx.globals().set(
+        "__absorb",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, f: Function<'js>| {
+            if f.call::<_, Value>(()).is_err() {
+                let _ = ctx.catch();
+            }
+        })?,
+    )
 }
 
 /// The error for a `handle` return the runner cannot apply (ADR-0161 D16), minted here like

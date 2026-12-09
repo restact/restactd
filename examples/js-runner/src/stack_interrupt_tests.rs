@@ -63,6 +63,9 @@ fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
     };
     let ctx = rquickjs::Context::full(&rt).unwrap();
     let _engine = super::EngineGuard::new(&ctx);
+    ctx.with(|c| {
+        let _ = super::install_test_absorber(&c);
+    });
     if ctx.with(|c| c.eval::<(), _>(script.to_string()).is_err()) {
         return "eval-error".to_string();
     }

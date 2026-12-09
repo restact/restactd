@@ -138,7 +138,7 @@ fn trap_in_top_level_code() {
 }
 
 /// A trip the script survives: the async generator's resolve helper discards the result of its resolving function, so a trip
-/// raised in a poisoned `then` getter is swallowed there (the builtins that used to swallow it keep it).
+/// raised in a poisoned `then` getter is swallowed there.
 const POISON_THEN: &str = "Object.defineProperty(Object.prototype, 'then', { get() { while (true) {} }, configurable: true });";
 
 /// The tick cap tripped inside a swallowing builtin: the script resumes with the handler still tripped, and each handler call
@@ -148,7 +148,7 @@ fn trap_after_a_swallowed_tick_cap_trip() {
     let src = format!("{POISON_THEN} (async function* () {{}})().next(); log('hot'); function invoke(i){{ for (;;) {{}} }}");
     let src = src.as_str();
     let Some(c) = control(src, Opts { ticks: Some(3), ..Opts::default() }) else { return };
-    assert!(c.marker.is_some(), "control: the swallowing Promise never let the script resume ({:?})", c.outcome);
+    assert!(c.marker.is_some(), "control: the async generator's resolve helper never let the script resume ({:?})", c.outcome);
     assert!(matches!(c.outcome, Outcome::Returned(_)), "control: a tripped call returns its cpu-budget error, got {:?}", c.outcome);
     let sh = shared().unwrap();
     let r = run(sh, src, &Opts { ticks: Some(3), trap_after_marker: Some(1), ..Opts::default() });
