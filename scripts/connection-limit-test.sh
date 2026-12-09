@@ -541,10 +541,10 @@ refusal() {  # refusal VAR VALUE [ALSO_NAMED_VAR]
   [ -z "$DATA" ] || rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conn.XXXXXX")"
   env RESTACT_DATA_DIR="$DATA" "$var=$val" "$BIN" >"$LOG" 2>&1 &
   HOST=$!
-  t0=$SECONDS
+  t0=$(mono_s)
   while kill -0 "$HOST" 2>/dev/null; do
     if curl -sf "http://$B/healthz" >/dev/null 2>&1; then bad "$var=$(printf %q "$val") — the host started instead of refusing"; stop_host; return; fi
-    [ $((SECONDS - t0)) -ge 30 ] && { bad "$var=$(printf %q "$val") — still running after 30 s"; stop_host; return; }
+    [ $(($(mono_s) - t0)) -ge 30 ] && { bad "$var=$(printf %q "$val") — still running after 30 s"; stop_host; return; }
     sleep 0.1
   done
   wait "$HOST"; rc=$?; HOST=

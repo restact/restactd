@@ -1245,8 +1245,19 @@ fn not_found() -> Reply {
     Reply::Status(404, "{}".into())
 }
 
+/// The test's hold on the data directory lock. An `flock` belongs to the open file description, and
+/// a child forked by another test thread keeps a copy until its exec, so dropping unlocks with
+/// `LOCK_UN`, which releases the lock however many copies of the description exist.
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold the data directory's lock from this process, with `text` as the holder text.
-fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
+fn hold(dir: &Path, text: &[u8]) -> Held {
     std::fs::create_dir_all(dir.join("locks")).unwrap();
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -1257,7 +1268,7 @@ fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
         .unwrap();
     f.write_all(text).unwrap();
     f.try_lock().expect("the test takes the data directory lock");
-    f
+    Held(f)
 }
 
 fn live(d: &Path, bind: &str, args: &[&str]) -> Out {
