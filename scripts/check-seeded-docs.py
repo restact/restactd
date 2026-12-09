@@ -6,7 +6,7 @@ and carries the title "<first '# ' heading> — REST:ACT". The DOCS rows of site
 A docs-only change skips the heavy cargo tests, so this runs in the always-on static job.
 
 Usage: check-seeded-docs.py [REPO_ROOT]
-Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error.
+Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error (including a manifest that is not JSON).
 """
 import json
 import pathlib
@@ -29,8 +29,8 @@ def read(root: pathlib.Path, rel: str) -> str:
         layout(f"cannot read {rel}: {e}")
 
 
-def manifest_pages(root: pathlib.Path) -> dict[str, dict]:
-    """The `docs/<stem>` object entries of docs/restact-seed.json, by stem."""
+def manifest_pages(root: pathlib.Path) -> tuple[dict[str, dict], list[str]]:
+    """The `docs/<stem>` object entries of docs/restact-seed.json, by stem, and the stems it lists twice."""
     try:
         doc = json.loads(read(root, "docs/restact-seed.json"))
     except ValueError as e:
@@ -39,13 +39,16 @@ def manifest_pages(root: pathlib.Path) -> dict[str, dict]:
     if not isinstance(entries, list):
         layout("docs/restact-seed.json has no `entries` array")
     pages: dict[str, dict] = {}
+    dupes: list[str] = []
     for e in entries:
         obj = e.get("object") if isinstance(e, dict) else None
         if isinstance(obj, str) and obj.startswith("docs/") and "/" not in obj[5:] and obj[5:]:
+            if obj[5:] in pages:
+                dupes.append(obj[5:])
             pages[obj[5:]] = e
     if not pages:
         layout("docs/restact-seed.json has no `docs/<stem>` object entry")
-    return pages
+    return pages, dupes
 
 
 def site_rows(root: pathlib.Path) -> set[str]:
@@ -75,8 +78,8 @@ def main() -> int:
         print("usage: check-seeded-docs.py [REPO_ROOT]", file=sys.stderr)
         return 2
     root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent
-    pages = manifest_pages(root)
-    bad = []
+    pages, dupes = manifest_pages(root)
+    bad = [f"the manifest lists docs/{stem} more than once" for stem in sorted(set(dupes))]
     for stem, entry in sorted(pages.items()):
         text = entry.get("text")
         fname = text.get("document") if isinstance(text, dict) else None

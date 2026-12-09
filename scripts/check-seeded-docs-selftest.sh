@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Self-test of check-seeded-docs.py: a clean fixture and the real tree pass; a listed page with no
 # docs/<stem>.md, an extra row in site/docs.html, a manifest page missing from site/docs.html and a
-# manifest title that drifted from the page's first heading each fail and name the page.
+# manifest title that drifted from the page's first heading, an entry that reads another file than its page, a page
+# with no heading and a page listed twice each fail and name the page; a manifest that is not JSON exits 2.
 #
 # Interface the gate must keep: `python3 scripts/check-seeded-docs.py [REPO_ROOT]` reads the `docs/<stem>`
 # object entries of REPO_ROOT/docs/restact-seed.json (ADR-0193) and the DOCS rows of REPO_ROOT/site/docs.html.
@@ -59,6 +60,18 @@ expect_fail "a manifest page missing from site/docs.html" http-api
 
 fixture; printf '# Renamed heading\n' > "$t/docs/cli.md"
 expect_fail "a title that drifted from the page's heading" cli
+
+fixture; sed -i 's|"document": "cli.md"|"document": "other.md"|' "$t/docs/restact-seed.json"
+expect_fail "an entry that reads another file than its page" cli
+
+fixture; printf 'no heading here\n' > "$t/docs/cli.md"
+expect_fail "a page with no '# ' heading" cli
+
+fixture; sed -i '3a\  {"object": "docs/cli", "text": {"document": "cli.md"}, "members": {"title": "Page cli — REST:ACT"}, "optional": true},' "$t/docs/restact-seed.json"
+expect_fail "a page listed twice" cli
+
+fixture; echo '{"restact_seed": 1, "entries": [' > "$t/docs/restact-seed.json"
+rc=$(run); [ "$rc" = 2 ] || bad "a manifest that is not JSON must exit 2, got $rc"
 
 fixture; echo '{"restact_seed": 1, "entries": [{"verb": "x:y", "module": "x.js"}]}' > "$t/docs/restact-seed.json"
 rc=$(run); [ "$rc" = 2 ] || bad "a manifest with no docs/<stem> entry must exit 2, got $rc"

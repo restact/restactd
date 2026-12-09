@@ -821,7 +821,7 @@ image-check: ## Structure + boot smoke of a built image: make image-check IMAGE=
 # The image has no authentication, so it starts only with RESTACT_ALLOW_UNAUTHENTICATED_BIND, and
 # docker-run passes that only while PORT publishes on loopback. A wider PORT is refused at boot.
 DOCKER_RUN_UNAUTH = $(if $(filter 127.0.0.1:% [::1]:%,$(PORT)),-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1)
-# The bundles the image ships under /app (absolute, as the image's WORKDIR is /app).
+# The bundles the image ships under /app, by absolute path so the value does not depend on the container's working directory.
 DOCKER_SEED_DIRS = /app/examples:/app/site/examples:/app/docs
 
 .PHONY: docker-run

@@ -7,7 +7,7 @@
 #     on the same named volume (so /data is writable by the runtime uid and is where the data goes;
 #     a restart would keep the writable layer and prove nothing);
 #   - seeding: the examples directory deployed docs:renderHTML and every seed line reports no failure (RESTACT_SEED_DIRS names the
-#     bundles under /app; an unreadable wasm artifact would be skipped);
+#     bundles under /app; only a missing artifact is skipped, an unreadable one refuses boot);
 #   - the compile cache is live under /home/nonroot/.cache/restactd (HOME resolves, is writable);
 #   - a JavaScript verb and a Python verb deploy and invoke in-process AND under
 #     RESTACT_ISOLATION=process (the worker re-exec), whose boot line shows the workers confined;
@@ -149,11 +149,13 @@ if [ -n "$RELEASE" ]; then
   else bad "[in-process] no 'layout: installed' boot line (the runners were not found by the installed layout): $(printf '%s' "$L" | grep -i 'layout' | head -2 | tr '\n' '|')"; fi
 else
   if printf '%s' "$L" | grep '^seed: /app/examples: ' | grep -q 'docs:renderHTML'; then ok "[in-process] docs:renderHTML was seeded"
-  else bad "[in-process] the examples seed line does not name docs:renderHTML (unreadable render_html.wasm?): $(printf '%s' "$L" | grep '^seed: ' | head -3 | tr '\n' '|')"; fi
+  else bad "[in-process] the examples seed line does not name docs:renderHTML (render_html.wasm missing?): $(printf '%s' "$L" | grep '^seed: ' | head -3 | tr '\n' '|')"; fi
   if [ "$(printf '%s' "$L" | grep -c '^seed: ')" = 3 ] && ! printf '%s' "$L" | grep '^seed: ' | grep -qv 'failed 0$'; then ok "[in-process] every seed line reports failed 0"
   else bad "[in-process] a seed line is missing or reports a failure: $(printf '%s' "$L" | grep '^seed: ' | tr '\n' '|')"; fi
-  if printf '%s' "$L" | grep '^seed: /app/docs: ' | grep -q 'skipped 0;'; then ok "[in-process] the docs seed line skipped nothing"
-  else bad "[in-process] the docs seed line is missing or skipped an entry: $(printf '%s' "$L" | grep '^seed: /app/docs: ' | head -1)"; fi
+  for d in /app/docs /app/examples /app/site/examples; do
+    if printf '%s' "$L" | grep "^seed: $d: " | grep -q 'skipped 0;'; then ok "[in-process] the $d seed line skipped nothing"
+    else bad "[in-process] the $d seed line is missing or skipped an entry: $(printf '%s' "$L" | grep "^seed: $d: " | head -1)"; fi
+  done
 fi
 
 exercise in-process "$C1"

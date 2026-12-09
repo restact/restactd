@@ -127,8 +127,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # ---- Prep: the world-readable /out tree (the runners join it here) and the empty /data directory ----
 # The runtime stage has no shell, so every chmod happens here. cargo-component emits some wasip1
-# component artifacts mode 0600, which the non-root runtime user could not read (and an
-# unreadable render_html.wasm is skipped at seeding, as an optional entry).
+# component artifacts mode 0600, which the non-root runtime user could not read. Seeding skips
+# only a missing file; an unreadable one refuses boot, even in an optional entry.
 FROM builder AS prep
 # The tiers join through bind mounts, not `COPY --from=js /`: BuildKit reuses a COPY's cached result from an empty
 # stage across stage choices, so a WITH_JS=false build after a default one would carry the runner (docker 29.9).
