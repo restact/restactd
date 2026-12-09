@@ -423,3 +423,14 @@ fn the_same_disposer_walks_without_a_refusal_return_their_value() {
         assert_eq!(answer(&script, HEAP, None), "ok:escaped", "{name}");
     }
 }
+
+/// `OP_gosub` enters a finally clause on a normal completion, with no exception to skip it. A refusal that `js_closure`
+/// ignores (the function's length or prototype define) must still keep the finally body from running: the store in it
+/// is the probe.
+#[test]
+fn a_finally_after_an_ignored_refusal_in_a_closure_does_not_run() {
+    let script = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 200000; n++) { phase = 1; try { phase = 2; var f = function () {}; keep[n] = f; phase = 3; } finally { phase = 5; } } return 'none'; }";
+    let (bad, refusing) = straight_line_sweep(script, (1024..=3072).step_by(4).map(|k| k * 1024));
+    assert!(refusing > 100, "the sweep barely refused ({refusing})");
+    assert!(bad.is_empty(), "{} caps ran a finally after a refusal:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+}
