@@ -109,7 +109,7 @@ if mutant floating-label 's/runs-on: ubuntu-26\.04/runs-on: ubuntu-latest/'; the
     || ok "a floating label is rejected"
 fi
 if mutant routed-label "s/runs-on: ubuntu-26\.04/runs-on: \${{ github.event.repository.private == true \&\& 'arc-restact' || 'ubuntu-latest' }}/"; then
-  hosted_ok "$tmp/routed-label.yml" 2>/dev/null && bad "the retired routed expression was accepted" \
-    || ok "the retired routed expression is rejected"
+  hosted_ok "$tmp/routed-label.yml" 2>/dev/null && bad "a visibility-routed expression was accepted" \
+    || ok "a visibility-routed expression is rejected"
 fi
 exit "$fail"

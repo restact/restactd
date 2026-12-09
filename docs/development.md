@@ -234,7 +234,9 @@ whose values are not all on its allowlist; it also refuses a job with no `timeou
 smaller than a workstation, so a timing-sensitive test can fail there where it passes locally. A re-run may
 unblock a pull request only alongside a filed issue: a flaky failure is a bug to root-cause, not to retry away.
 
-The real control is that the restact org registers no self-hosted runner, so a pull request's `runs-on: self-hosted` has no runner to land on. `check-runner-routing` keeps the workflow files honest; a pull request runs its own copy of it, so it is hygiene on the trusted branch, not the boundary.
+The real control is that the restact org registers no self-hosted runner, so a pull request's
+`runs-on: self-hosted` has no runner to land on. `check-runner-routing` keeps the workflow files honest; a pull
+request runs its own copy of it, so it is hygiene on the trusted branch, not the boundary.
 
 Once a week, [`weekly-package.yml`](../.github/workflows/weekly-package.yml) checks that every crate
 we publish would still publish: `make package-check-verify` builds each workspace crate from its own
