@@ -1293,6 +1293,7 @@ async fn upload_module_inner(
                 &p.verb,
             );
         }
+        // A control character in a parameter passes the type test above but is not a header value.
         if HeaderValue::from_str(pr).is_err() {
             return problem(
                 StatusCode::BAD_REQUEST,

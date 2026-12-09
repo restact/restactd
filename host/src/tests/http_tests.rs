@@ -1939,16 +1939,18 @@ async fn upload_refuses_llm_import_disallowed_when_egress_unconfigured() {
 async fn upload_invalid_produces_is_rejected() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
-    // A `produces` that is not a valid header value → 400 invalid-input.
+    // A single ASCII media type whose parameter holds a control character is not a header value
+    // → 400 invalid-input, from the header-value check rather than the single-type one.
     let (s, body) = upload(
         &st,
-        "verb=bad:prod&produces=not%20a%20media%0Atype",
+        "verb=bad:prod&produces=text%2Fplain%3Bx%3D%01",
         Some("application/wasm"),
         &demo,
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("produces is not a valid media type"), "{body}");
 }
 
 #[tokio::test]
@@ -29452,8 +29454,9 @@ async fn malformed_content_type_put_is_415_and_writes_nothing() {
     }
 }
 
-/// A Content-Type with a non-ASCII parameter is a type the host cannot send back, so the write is
-/// refused and nothing is stored.
+/// A Content-Type with a non-ASCII parameter reads as absent at the 415 gate (`header_str` is
+/// `to_str().ok()`), so the PUT is refused there and nothing is stored. The write core's own
+/// refusal of such a type is pinned at the executor level.
 #[tokio::test]
 async fn non_ascii_content_type_put_is_refused_and_writes_nothing() {
     for b in crate::tests::grants_tests::backends() {
@@ -29469,7 +29472,7 @@ async fn non_ascii_content_type_put_is_refused_and_writes_nothing() {
             .unwrap();
         let (s, _, body) = send(&st, req).await;
         let body = String::from_utf8_lossy(&body).to_string();
-        assert!(s.is_client_error(), "[{n}] {s}: {body}");
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
         assert_eq!(get_as(&st, "/v1/nonascii/o", &tok).await.0, StatusCode::NOT_FOUND, "[{n}] nothing was written");
     }
 }

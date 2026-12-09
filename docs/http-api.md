@@ -285,7 +285,7 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   principal could have written directly, so a verb is never a confused deputy.
   A principal who may not read an existing object gets the answer a free
   path would give. Property ACLs do not apply, and the object's properties are left as they are.
-  - The media type must be a single type with no control character, else `invalid-input`; an empty one
+  - The media type must be a single ASCII type with no control character, else `invalid-input`; an empty one
     stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
     `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
   - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take the

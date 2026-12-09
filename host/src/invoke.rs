@@ -1752,8 +1752,7 @@ fn produced_response_with_read_set(
     read_set: Option<(&crate::request::RequestContext, &Principal)>,
 ) -> Response {
     // Classify the CHOSEN string itself, never a re-parse of the header, so no value can read as
-    // "no type" to the hardening. One that isn't a valid header value is served as octet-stream,
-    // and the hardening, which sees the chosen string, makes it an attachment.
+    // "no type". An invalid header value is sent as octet-stream and hardened as an attachment.
     let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
     let ct = HeaderValue::from_str(&chosen).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
