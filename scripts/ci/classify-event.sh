@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # classify-event.sh EVENT BASE_SHA HEAD_SHA [DRAFT [REF [BASE_REF]]] — the `classify` job's decision: `heavy=true|false`
 # then the per-job gates `otel= postgres= plugins_e2e= mcp= wasm_runner= quickjs_asan=` (classify-jobs.sh).
-# Manual runs, a push to any ref but refs/heads/main, a missing or all-zero BASE_SHA, a push base that
+# Manual and scheduled runs, a push to any ref but refs/heads/main, a missing or all-zero BASE_SHA, a push base that
 # is not an ancestor of HEAD_SHA and a failed diff are all heavy with every gate true. Light
 # (heavy=false, every gate false, like a draft) is a pull_request into `main`, or a push to refs/heads/main, whose
 # every changed path is on classify-changes.sh's skip-list. A PR diffs BASE...HEAD (merge base). For a

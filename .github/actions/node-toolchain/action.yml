@@ -19,3 +19,5 @@ runs:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: ${{ steps.pin.outputs.version }}
+        # The nightly starts clean: no automatic package-manager cache restore.
+        package-manager-cache: ${{ github.event_name != 'schedule' }}
