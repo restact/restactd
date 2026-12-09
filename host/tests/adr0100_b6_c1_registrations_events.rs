@@ -666,7 +666,7 @@ fn assert_json_line(
 ) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -846,7 +846,7 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
     // fixed prefix + target/level, not the OS-supplied suffix.
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {

@@ -166,18 +166,18 @@ ok
 
 The `restact` command line is a separate binary from the same checkout: `cargo build -p restact` writes `target/debug/restact`. The [quickstart](quickstart.md) uses it, and the [reference](../cli.md) lists its commands.
 
-Run `cargo run -p restactd` from the repository root. The host looks for the runners and example verbs at paths relative to the working directory.
+Run `cargo run -p restactd` from the repository root. The host looks for the runners at paths relative to the working directory.
 
 ### Optional pieces
 
-Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. With `RESTACT_EXAMPLES=1` it also prints a `warning:` line for each example verb it cannot find.
+Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. A seed bundle's `optional` entries whose module is missing are skipped (see [Seed content at startup](../seeding.md)).
 
 | You want | Run | Notes |
 |---|---|---|
 | Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` from crates.io, pinned to an exact version. |
-| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only with `RESTACT_EXAMPLES=1`. |
+| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only when `RESTACT_SEED_DIRS` names `examples/`. |
 | Everything | `make build-all` | Host, example verbs and both runners. |
-| The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
+| The browser playground | `make run` | Seeds the three bundles through `RESTACT_SEED_DIRS` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
 
 `./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools` and `cargo-component` at their pinned versions, the repository's git hooks, and the gate tools through mise (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint and zizmor). It also checks that PyYAML and jsonschema are importable. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
 
@@ -218,7 +218,7 @@ Things to know about the image:
 - It persists to the `/data` volume. `make docker-run` mounts the named volume `restact-data` there, so data survives restarts.
 - It answers only to the `Host` names `localhost`, `127.0.0.1` and `[::1]` until you set `RESTACT_ALLOWED_HOSTS` to the names your clients use.
 - It has a health check that calls `/healthz` every 30 seconds.
-- `make docker-run` also turns on the built-in site and playground (`RESTACT_BUILTIN_SITE=1`) and the example content (`RESTACT_EXAMPLES=1`); the image itself seeds no example content.
+- `make docker-run` also turns on the built-in site and playground (`RESTACT_BUILTIN_SITE=1`) and seeds the example content (`RESTACT_SEED_DIRS`); the image carries the bundles under `/app/` and seeds nothing until the variable names them.
 
 For a lighter image with no JavaScript or Python tier, use `make docker-build-core`. It builds faster and serves only compiled verbs.
 

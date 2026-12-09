@@ -1,6 +1,6 @@
 # Request lifecycle
 
-This page follows two requests through the host: a `GET` that runs a function and a `POST` that runs an action. Module names refer to files under `host/src/`. The two verbs in the example are bootstrapped JavaScript examples that a host with the JS runner deploys at startup when it runs with `RESTACT_EXAMPLES=1` (as `make run` does).
+This page follows two requests through the host: a `GET` that runs a function and a `POST` that runs an action. Module names refer to files under `host/src/`. The two verbs in the example are the sample JavaScript verbs of `site/examples/`, which a host with the JS runner seeds at startup when `RESTACT_SEED_DIRS` names that directory (as `make run` does).
 
 ```sh
 curl 'localhost:8080/v1/hello:greet?input=Ada'          # a function, GET: Hello, Ada!

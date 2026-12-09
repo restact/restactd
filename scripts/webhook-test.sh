@@ -142,7 +142,7 @@ restart_host() { stop_host; launch_host "$@"; }   # restart_host <iso> [KEY=VAL.
 launch_host() {
   local iso="$1"; shift
   local isoenv=(); [ -n "$iso" ] && isoenv=(RESTACT_ISOLATION=process)
-  env RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_DATA_DIR="$DATA/store" RESTACT_EXAMPLES=0 \
+  env RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_DATA_DIR="$DATA/store" RESTACT_SEED_DIRS= \
       RESTACT_SECRETS_URL="file:$SECFILE" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
       RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on RESTACT_OBJECT_BINDING=implicit \
       ${isoenv[@]+"${isoenv[@]}"} "$@" ./target/debug/restactd >"$LOG" 2>&1 &
@@ -475,7 +475,7 @@ boot_cell() {
   say "Boot: the switch refuses an in-memory store"
   stop_host
   local out rc
-  out="$(env -u RESTACT_DATA_DIR RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_EXAMPLES=0 \
+  out="$(env -u RESTACT_DATA_DIR RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_SEED_DIRS= \
       RESTACT_SECRETS_URL="file:$RUN_DIR/mem-secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
       RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on timeout 30 ./target/debug/restactd 2>&1 </dev/null)"; rc=$?
   { [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; } && ok "the boot is refused (exit $rc)" || bad "a webhook host over Mem must refuse to start, exit $rc"

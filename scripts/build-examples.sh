@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Rust example verbs (WASI 0.2 components) with cargo-component.
 # Output: examples/<name>/target/wasm32-wasip1/release/<name>.wasm (the host's
-# bootstrap_docs / bootstrap_demo read these paths). The shared JavaScript runner
+# examples/restact-seed.json names these paths). The shared JavaScript runner
 # is built separately by build-js-runner.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -441,13 +441,18 @@ async fn vq_an_unreadable_count_is_a_store_fault_not_a_quota_refusal() {
 // ---- boot deploys are exempt ---------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-async fn vq_boot_deploys_are_exempt_so_a_tiny_cap_still_boots_with_example_content() {
+async fn vq_seed_deploys_are_exempt_so_a_tiny_cap_still_boots_with_seeded_content() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let wasm = dir.path().join("demo.wasm");
-    std::fs::write(&wasm, verb_component("")).expect("write fixture");
+    std::fs::write(dir.path().join("demo.wasm"), verb_component("")).expect("write fixture");
+    let manifest = serde_json::json!({"restact_seed": 1, "entries": [
+        {"verb": "demo:run", "module": "demo.wasm", "calls": ["demo:other"], "compose": "allow"},
+        {"verb": "demo:other", "module": "demo.wasm"},
+    ]});
+    std::fs::write(dir.path().join("restact-seed.json"), manifest.to_string()).expect("write manifest");
     for (n, store, _d) in stores() {
         let st = state(store, Some(1), None);
-        crate::bootstrap::bootstrap_demo(&st, wasm.to_str().expect("utf8")).expect("a cap of 1 must not stop the boot deploys");
+        let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&st), &[dir.path().to_path_buf()]).expect("the bundle plans");
+        crate::seed::apply(&st, &plan).expect("a cap of 1 must not stop the seed deploys");
         assert!(st.exec.verb_registration_at("demo:run").is_some() && st.exec.verb_registration_at("demo:other").is_some(), "[{n}] both demo verbs deployed past a cap of 1");
         // The intercept is live in the same state: the cap binds the HTTP plane (alice 1 ok, 2nd refused).
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 1 after boot"));

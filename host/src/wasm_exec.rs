@@ -89,7 +89,7 @@ pub use types::*;
 // CAS discipline directly over `ExecCtx::write_object_props_pre` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
-pub(crate) use data::WritePrecondition;
+pub(crate) use data::{check_object_size_stamped, WritePrecondition};
 pub(crate) use data::BlobReadError;
 pub(crate) use data::MALFORMED_PRECONDITION;
 use data::store_fault;

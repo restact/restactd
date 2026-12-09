@@ -41,7 +41,7 @@ fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// An example artifact: `RESTACT_EXAMPLES_DIR`-free, so the checkout's `examples/` first, then
+/// An example artifact: the checkout's `examples/` first, then
 /// the main checkout's when this is a linked worktree (`<main>/.claude/worktrees/<name>/host`).
 fn example(rel: &str) -> Option<PathBuf> {
     [manifest().join("..").join(rel), manifest().join("../../../..").join(rel)]

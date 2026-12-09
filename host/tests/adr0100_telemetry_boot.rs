@@ -336,18 +336,9 @@ fn lines_starting_with<'a>(haystack: &'a str, prefix: &str) -> Vec<&'a str> {
     haystack.lines().filter(|l| l.starts_with(prefix)).collect()
 }
 
-/// T1(e): "the line never opens `warning:` or `notice:`". A literal
-/// whole-boot `count_occurrences(stderr, "warning:") == 0` is NOT usable in
-/// this worktree (and possibly not in CI): `bootstrap_all`
-/// (`host/src/bootstrap.rs`) unconditionally prints
-/// `warning: could not bootstrap demo from examples/demo/target/…` whenever
-/// `examples/demo`'s wasm32-wasip1 artifact isn't built — a PRE-EXISTING,
-/// ADR-0100-unrelated line this test-engineer pass did not build (only the
-/// js-runner artifact, per the brief). So this checks the actual property
-/// the brief's (e) protects — the telemetry status is never reported through
-/// the `warning:`/`notice:` channels — by scoping to lines whose text
-/// AFTER that opener is itself the telemetry status, rather than asserting
-/// zero unrelated `warning:`/`notice:` lines exist anywhere in the boot log.
+/// T1(e): "the line never opens `warning:` or `notice:`". The telemetry status is never reported through
+/// the `warning:`/`notice:` channels, so this scopes to lines whose text AFTER that opener is itself the
+/// telemetry status rather than asserting no `warning:`/`notice:` line exists anywhere in the boot log.
 fn assert_no_telemetry_line_misopened(stderr: &str) {
     for opener in ["warning:", "notice:"] {
         for line in lines_starting_with(stderr, opener) {
@@ -671,19 +662,8 @@ fn adr0100_i4_invalid_restact_log_filter_is_a_fatal_boot_refusal() {
 // access event's `message` matches the text-format grammar.
 // ═════════════════════════════════════════════════════════════════════════
 
-/// RED today (ADR-0100 B.6 cluster 7a): this test's ONE exemption — "the demo-bootstrap
-/// warning is a pre-conversion `eprintln!` … removed when B.6 converts
-/// `bootstrap.rs`" — is REMOVED in this commit, ahead of the cluster 7a
-/// implementer converting `bootstrap.rs`. Before that conversion lands,
-/// `bootstrap_all`'s "warning: could not bootstrap demo from …" line (still a
-/// raw `eprintln!`, fired by every one of this job's runs because
-/// `examples/demo`'s wasm is not built here) is plain text under
-/// `RESTACT_LOG_FORMAT=json`, so the "every line after the boot line parses"
-/// loop below hits it and panics — the intended RED. Once cluster 7a lands
-/// (`bootstrap.rs`'s nine `eprintln!` sites become `tracing` events), this
-/// line becomes one more parseable JSON object like every other converted
-/// line, with no exemption needed, and the test goes green again with NO
-/// special-casing left in it.
+/// A default boot seeds nothing and prints no plain-text warning, so every line after the boot line is JSON
+/// with no exemption.
 #[test]
 fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matches_text() {
     let host = HostProc::start(None, &[("RESTACT_LOG_FORMAT", "json"), ("RESTACT_ACCESS_LOG", "1")]);
@@ -995,7 +975,7 @@ fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonem
     let mut access_span_id: Option<String> = None;
     let mut access_trace_id: Option<String> = None;
     for line in stderr.lines().filter(|l| !l.trim().is_empty()) {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo from ") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {

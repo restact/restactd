@@ -8,7 +8,7 @@
 #
 # Sources lib/mono.sh (mono_ms, mono_s) for elapsed-time bounds.
 #
-# Also exports RESTACT_DOCS_DIR (default: scripts/fixtures/docs) for the hosts the suite starts.
+# Also exports RESTACT_SEED_DIRS (default: the examples, site/examples and scripts/fixtures/docs bundles, absolute) for the hosts the suite starts.
 #
 # RESTACT_TEST_PORT   the loopback port the suite's primary host binds (default 8080, so CI is
 #                     unchanged). Set it to a free port where something else (e.g. a k3d load
@@ -31,16 +31,14 @@ export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
 # shellcheck source=scripts/lib/mono.sh
 . "$(dirname "${BASH_SOURCE[0]}")/mono.sh"
 
-# Every suite host seeds the committed fixture docs, never the live docs/ tree, so a prose edit
-# under docs/ cannot change a verdict (restact#372). An explicit RESTACT_DOCS_DIR wins.
-RESTACT_DOCS_DIR="${RESTACT_DOCS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/fixtures/docs}"
-export RESTACT_DOCS_DIR
-
-# Example content (demo verbs, JS/Python example verbs, docs objects, docs:renderHTML) is off by default
-# (restact#677); the suites assert on it, so their hosts opt in. A suite that tests the default
-# unsets it explicitly AFTER sourcing this file. An explicit RESTACT_EXAMPLES wins.
-RESTACT_EXAMPLES="${RESTACT_EXAMPLES:-1}"
-export RESTACT_EXAMPLES
+# Every suite host seeds the repository bundles by absolute path: the example verbs, the playground scripts and the
+# committed fixture docs, never the live docs/ tree, so a prose edit under docs/ cannot change a verdict (restact#372).
+# A host seeds nothing unless a directory is named (ADR-0193). The `-` without a colon lets a suite set it empty
+# (`RESTACT_SEED_DIRS=`) or unset it AFTER sourcing this file; an explicit value wins.
+_th_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+RESTACT_SEED_DIRS="${RESTACT_SEED_DIRS-$_th_root/examples:$_th_root/site/examples:$_th_root/scripts/fixtures/docs}"
+export RESTACT_SEED_DIRS
+unset _th_root
 
 # macOS has no Landlock, and `required` (the default under RESTACT_ISOLATION=process) refuses to start without it,
 # so a suite run there confines nothing. An explicit RESTACT_WORKER_CONFINEMENT wins (the rule: lib/confinement-default.sh).
