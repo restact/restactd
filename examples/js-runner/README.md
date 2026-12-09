@@ -55,8 +55,8 @@ wall-clock bound for them.
   runner that fails the canary is not this build.
 - **The runner's sha256 changes with each change to the patch series.** An embedder that pins the runner by
   hash re-pins it, and checks the canary against the new build.
-- restactd keeps running a deployed JS verb on the runner it was deployed with (ADR-0172 D5), so it needs no
-  action; redeploying a verb moves it to the new runner.
+- restactd keeps running a deployed JS verb on the runner it was deployed with (ADR-0172 D5), so the polling patches need
+  no action; redeploying a verb moves it to the new runner, which the keyed hash needs.
 
 ### The clock-trap contract
 
@@ -198,8 +198,9 @@ unchanged `[0x52 0x41] [mode] [u32 LE script length] [script] [input]`.
   failure and returns normally gets `507`, not its result (ADR-0179 D5 and D9).
 - A refusal the engine ignores, such as an optional table resize near the cap, ends the call the same way, so a call whose
   script never failed can answer `507` once its heap is within a few allocations of the cap.
-- A script's own `throw new InternalError()` is uncatchable too and ends the call `422`; its `catch`, `finally` and disposal
-  are skipped.
+- A script's own `throw new InternalError()` is uncatchable too: its `catch`, `finally` and disposal are skipped, and the call
+  ends `422` when it propagates. A builtin that takes any exception, such as a `Promise` executor, can absorb it; only a heap
+  refusal turns a returned value into `507`.
 - Any other option bit, or an unknown mode, is a malformed frame. Pin the runner build you encode against.
 - restactd sends no cap. Its memory limiter binds a verb below 160 MiB, and the runner's declared maximum (next
   section) binds above it.

@@ -136,7 +136,7 @@ scales to dozens of verbs sharing one helper file).
   debugging channel.
 - A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
   (uncatchable: a script that catches or absorbs the failure and returns still gets `507`; an `InternalError` is
-  uncatchable too and answers `422`). Recursing past the runner's
+  uncatchable too and answers `422` unless a swallowing builtin such as a `Promise` executor absorbs it). Recursing past the runner's
   192 KiB stack (about 680 plain frames) is also `507` `memory-limit`, but uncatchable: no `catch` runs.
   Python's heap limit raises `MemoryError`, a `422` `script-error`.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
