@@ -109,7 +109,7 @@ test-members: ## Unit tests for the workspace members other than restactd (CI's 
 	cargo test --workspace --exclude restactd
 
 .PHONY: host-tests
-host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (the host-tests step of CI's suites job; ~7 min warm, scripts/ci/host-tests.sh)
+host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (CI's suites-host job; ~7 min warm, scripts/ci/host-tests.sh)
 	scripts/ci/host-tests.sh
 
 .PHONY: test-runners
@@ -713,7 +713,7 @@ bench-isolation: ## Informational isolation-startup envelope vs verb, digest and
 	./scripts/bench-isolation.sh $(or $(RESULTS),target/bench-isolation-results)
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
+suites: build-runners build-examples ## CI's suites-host and suites-lanes jobs: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
 	scripts/ci/lanes.sh
 

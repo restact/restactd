@@ -18,7 +18,7 @@
 #
 # Pinned to the major with the patch floating. CI reads THIS line: the
 # `.github/actions/node-toolchain` composite (actions/setup-node, restact#365) parses `node =`
-# below, and the `static`, `suites` and `wasm-runner` jobs run it, so CI and `mise install` cannot drift.
+# below, and the `static`, `suites-host`, `suites-lanes` and `wasm-runner` jobs run it, so CI and `mise install` cannot drift.
 [tools]
 node = "24"
 # pnpm for docs-site/ (matches packageManager in docs-site/package.json); `make docs-site-install` needs it.

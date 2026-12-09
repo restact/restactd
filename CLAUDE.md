@@ -93,7 +93,7 @@ one.
 
 A top-level **`Makefile`** wraps everything below — `make help` prints the grouped target list.
 Handy aggregates: `make build-all` (host + example verbs + both runners), `make ci` (the full CI
-gate set), `make suites` (the CI `suites` job), `make docker-build` / `make docker-run`. The raw
+gate set), `make suites` (the CI `suites-host` and `suites-lanes` jobs), `make docker-build` / `make docker-run`. The raw
 commands still work:
 
 ```sh
