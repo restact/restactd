@@ -68,7 +68,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; a native root's limits.wall_clock_ms bounds its composed subtree
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: a host call after it is refused with timeout and a handler returning after it answers 504 and commits nothing
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,

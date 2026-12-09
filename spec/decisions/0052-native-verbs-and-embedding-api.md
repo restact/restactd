@@ -153,3 +153,15 @@ exists (`bootstrap.rs` seeds verbs at startup) rather than inventing a new one.
 ## Configuration
 
 Extensions are **compiled into the embedding binary**, not configured at runtime. `RESTACT_DEMO_NATIVE=1` registers three demo surfaces on the stock binary: the native verb `sys:objects`, the custom route `GET /.well-known/demo-webfinger`, and the credentialed custom route `POST /demo/egress` ([ADR-0094](0094-mediated-outbound-call.md)).
+
+## Amendment (2026-12-08, restactd#1407): a native frame is judged at its wall
+
+Native verbs are bounded by the call's wall like guests, and the wall is computed the same way: a frame arms the lesser of its own `limits.wall_clock_ms` and what the call tree has left, cut to the isolation worker's deadline, through one helper both paths call. A frame that would start after the tree's or worker's deadline never runs.
+
+- A host call a native handler starts after its wall (`set`, `set_at`, `remove`, `remove_at`, `publish`, `compose` and the rest of the write-shaped calls) is refused with the code `timeout` and takes no effect. The handler sees a value, never a trap, so a handler that swallows the refusal still ends as a timeout.
+- The verdict is taken after the handler returns and before the commit: a success past the wall, or an error after a refusal, is `Timeout` (`504`), and the frame's buffered writes are dropped. An error with no refusal keeps its code, as for a guest. A composed native child is judged by the same rule, so a late child's buffer is dropped too.
+- Native code cannot be stopped, so the `504` goes out when the handler returns, not at the limit (the draft makes the send time a SHOULD and asks the server to document the bound). A handler that never returns is cut by `RESTACT_REQUEST_TIMEOUT_MS`, and under process isolation by the worker kill at `RESTACT_WORKER_TIMEOUT_MS`. Until then the handler holds its blocking thread and in-flight permits.
+- Effects that completed inside the wall (a conditional foreign `set-at`, a child's commit, a published event) survive the `504`, on both tiers. I/O a handler does outside `NativeCtx` is not covered.
+- An embedder native slower than its `NativeVerbSpec.limits.wall_clock_ms` (2 s by default) now answers `504`; raise the limit if it needs longer.
+
+This brings natives under the rule the original decision already stated ("bounded by wall-time"); no feature token and no change to `wit/`.

@@ -384,3 +384,16 @@ fn a_native_compose_after_the_wall_is_a_timeout() {
     let e = ctx.compose("ws/other:run", Vec::new()).expect_err("a compose started after the wall succeeded");
     assert_eq!(e.code, "timeout", "got {e:?}");
 }
+
+#[test]
+fn a_native_refusal_leaves_no_probe_flag_on_the_thread() {
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    seed(&exec, "ws/target", &[("k", "old")]);
+    let mut st = bound_frame(&exec);
+    past_wall(&mut st);
+    let mut ctx = NativeCtx::new(st, Vec::new());
+    PROBE_TIMED_OUT.with(|c| c.set(false));
+    assert_eq!(ctx.set_at("ws/target", "late", "new").expect_err("refused").code, "timeout");
+    assert!(!PROBE_TIMED_OUT.with(|c| c.get()), "the refusal left the probe flag set for the next call on this thread");
+    assert!(ctx.wall().refused(), "the refusal must latch so a handler error after it still ends as a timeout");
+}

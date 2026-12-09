@@ -117,7 +117,7 @@ answer refuses boot.
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
 accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any verb. It's just
 backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
-tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native root's `limits.wall_clock_ms` bounds the verbs it composes, not its own host work.
+tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native verb's `limits.wall_clock_ms` (2 s by default) is its wall like a wasm verb's, and a native root's wall bounds the verbs it composes. A host call the handler starts after the wall is refused with `timeout` and takes no effect, and a handler that returns after the wall answers `504` and commits nothing it buffered. Native code cannot be stopped, so the `504` is sent when the handler returns (or at the request timeout if it never does); keep slow work inside the wall.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};

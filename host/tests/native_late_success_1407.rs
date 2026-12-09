@@ -212,7 +212,7 @@ fn late_publish(isolation: bool, atomic: bool) {
     assert_eq!(sse.until("ping", "ping"), 1, "{t}: the in-time publish must reach the stream");
     assert_timeout(act(&h, late("publish")), &t);
     // A later write is the barrier: any event the late call published precedes its onChange.
-    assert_eq!(h.put("/v1/latef/1", r#"{"title":"barrier","gone":"here"}"#), 200);
+    reset(&h, "/v1/latef/1", r#"{"title":"barrier","gone":"here"}"#, &t);
     assert_eq!(sse.until("onChange", "ping"), 1, "{t}: a publish started after the wall reached the bus");
 }
 matrix!(late_publish_is_504_and_emits_no_event, late_publish);
@@ -222,7 +222,8 @@ fn late_compose_swallowed(isolation: bool, atomic: bool) {
     let h = start(isolation, atomic);
     assert_eq!(act(&h, in_time("compose")).0, 200, "{t}: control");
     assert_eq!(prop(&h, "late/m", "marker").as_deref(), Some("child"), "{t}: the in-time child must run");
-    reset(&h, "/v1/late/m", r#"{"title":"old"}"#, &t);
+    // A PUT merges, so a null member is what clears the control's marker.
+    reset(&h, "/v1/late/m", r#"{"title":"old","marker":null}"#, &t);
     let mut input = late("compose");
     input["swallow"] = json!(true);
     assert_timeout(act(&h, input), &t);
