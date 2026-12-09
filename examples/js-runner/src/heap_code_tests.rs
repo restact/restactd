@@ -3,6 +3,7 @@
 //! returns or throws afterwards (an absorbed refusal is in `refusal_backstop_tests`); a script that only writes the
 //! engine's text, with no refusal, gets what it earned.
 
+use super::refusal_backstop_tests::probe;
 use super::{
     new_runtime, run, run_mode, run_with_heap, run_with_tick_cap, validate_with_heap, InvocationError, MAX_INTERRUPT_TICKS,
     MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES,
@@ -76,6 +77,9 @@ fn a_caught_heap_bomb_that_would_recover_ends_memory_limit() {
     let e = fail(run(script.as_bytes(), b""), "caught bomb then return");
     assert_memory_limit(&e, "caught bomb then return");
     assert_eq!(e.message, "script heap limit exceeded", "a fixed text, nothing the script wrote");
+    // The catch clause's own store, read back: the answer above is the memory limit whether or not it ran.
+    let traced = format!("var trace = ''; function invoke(i){{ {} return 'recovered'; }}", CAUGHT.replace("catch(e){}", "catch(e){ trace += 'C'; }"));
+    assert_eq!(probe(&traced, SCRIPT_HEAP_BYTES, None, false, false), "refused=true tripped=false trace=", "the catch clause ran on a refusal");
 }
 
 #[test]
@@ -113,8 +117,8 @@ fn a_forged_tag_after_a_refusal_never_reaches_the_answer() {
     }
 }
 
-/// Guard: a tripped interrupt bound wins over a recorded refusal. The refusal comes after the trip here: the engine ends a
-/// script at its own refusal, so a loop after one is stopped, not tripped (see `a_script_stopped_by_a_refusal_never_trips_the_cpu_budget`).
+/// Guard: a tripped interrupt bound wins over a recorded refusal. The refusal comes after the trip here: the runner ends a
+/// script at a refusal, so a loop after one is stopped, not tripped (`a_script_stopped_by_a_refusal_never_trips_the_cpu_budget`).
 #[test]
 fn a_tripped_cpu_budget_wins_over_a_recorded_refusal() {
     let script = "function invoke(i){ new Promise(function(){ for(;;){} }); new ArrayBuffer(64 * 1048576); return 'escaped'; }";
@@ -122,6 +126,7 @@ fn a_tripped_cpu_budget_wins_over_a_recorded_refusal() {
     std::thread::spawn(move || {
         let _ = tx.send(run_with_tick_cap(script.as_bytes(), b"", 20));
     });
+    assert_eq!(probe(script, SCRIPT_HEAP_BYTES, Some(20), false, false), "refused=true tripped=true trace=", "the refusal must come after the trip");
     let r = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the loop must be cut off");
     let e = fail(r, "trip, then a refusal");
     assert_eq!(e.code, "cpu-budget", "{}", e.message);

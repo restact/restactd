@@ -192,6 +192,7 @@ fn a_clock_trap_after_a_heap_refusal_ends_the_instance_at_once() {
     let r = control(&src("new ArrayBuffer(1073741824);"), Opts { fuel: FUEL, ..Opts::default() }).unwrap();
     assert!(r.marker.is_some() && !r.logged("end") && !r.logged("after-heap"), "the script ran on after the refusal (logs {:?})", r.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
     assert!(matches!(&r.outcome, Outcome::Returned(s) if s.contains("memory-limit")), "an untrapped refusal ends memory-limit, got {:?}", r.outcome);
+    assert!(r.reads_after_marker() >= pre + 1, "the stop poll after the refusal reads the clock: {} reads after the marker, want at least {}", r.reads_after_marker(), pre + 1);
     let t = run(sh, &script(&src("new ArrayBuffer(1073741824);")), &Opts { trap_after_marker: Some(pre as u64 + 1), fuel: FUEL, ..Opts::default() });
     assert_eq!(t.outcome, Outcome::ClockTrap, "the first clock read after the refusal ({} after the marker) must end the instance; the call ended {:?}", pre + 1, t.outcome);
     assert!(!t.logged("end") && !t.logged("after-heap"), "the script ran on after the refusal");

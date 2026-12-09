@@ -3,6 +3,7 @@
 //! it got; the cap is bracketed instead by scripts that retain a fixed number of one-MiB chunks: below the cap the call
 //! answers, at it the call ends `memory-limit` whether or not the script wrapped the loop in a try.
 
+use super::refusal_backstop_tests::probe;
 use super::{run, run_with_heap, SCRIPT_HEAP_BYTES};
 
 const MIB: usize = 1024 * 1024;
@@ -37,12 +38,14 @@ fn explicit_smaller_heap_tracks_the_cap_it_was_given() {
     assert!(over.starts_with("memory-limit:"), "{over}");
 }
 
-/// The same allocation under a try/catch is not recoverable: the catch clause never runs, the call ends `memory-limit`.
+/// The same allocation under a try/catch is not recoverable: the catch clause never runs (its store to a global is read back
+/// by the probe, since the call's answer is the memory limit either way), and the call ends `memory-limit`.
 #[test]
 fn a_try_catch_around_the_bomb_does_not_catch_the_refusal() {
-    let script = "function invoke(i) { var a = [], err = ''; try { for (var n = 0; n < 64; n++) { a.push(new Uint8Array(1048576).fill(1)); } } catch (e) { err = String(e); } return 'caught:' + err; }";
-    for heap in [None, Some(8 * MIB)] {
-        let got = answer(script, heap).expect_err("a refusal the script could catch would answer 'caught:...'");
-        assert!(got.starts_with("memory-limit:"), "{heap:?}: {got}");
+    let script = "var trace = ''; function invoke(i) { var a = [], err = ''; try { for (var n = 0; n < 64; n++) { a.push(new Uint8Array(1048576).fill(1)); } } catch (e) { trace += 'C'; err = String(e); } return 'caught:' + err; }";
+    for heap in [SCRIPT_HEAP_BYTES, 8 * MIB] {
+        assert_eq!(probe(script, heap, None, false, false), "refused=true tripped=false trace=", "heap {heap}");
+        let got = answer(script, Some(heap)).expect_err("a refusal the script could catch would answer 'caught:...'");
+        assert!(got.starts_with("memory-limit:"), "{heap}: {got}");
     }
 }

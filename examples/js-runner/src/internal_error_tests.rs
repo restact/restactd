@@ -2,7 +2,7 @@
 //! builds so that out-of-memory and its kin cannot be caught). That grants no authority: it skips the script's own
 //! catch, finally and disposal, and the call ends `script-error`. The runner's codes come only from its own records, never from
 //! an error's class, so a forged tag stays forged (ADR-0147); the runner runs no JavaScript of its own that a skipped
-//! `finally` could leave undone. The composed-callee cell is in `host/tests/js_runner_refusal_backstop.rs`.
+//! `finally` could leave undone. The composed-callee cell is the `jie:caller` rows of `scripts/spike-smoke.sh`.
 
 use super::refusal_backstop_tests::{probe, HEAP};
 use super::stack_interrupt_tests::answer;

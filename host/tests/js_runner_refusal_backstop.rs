@@ -2,7 +2,8 @@
 //! real runner under wasmtime (ADR-0179; the native twin is `refusal_backstop_tests` in the runner crate). The engine's
 //! out-of-memory error is uncatchable, but a Promise executor, a thenable lookup, a disposal and the other builtins that
 //! take an exception absorb it, so the runner answers from its own record of the refusal and stops the script at its next
-//! poll. A `log` call after the refusal is the probe: it must never be made. Each cell has a control that swaps the
+//! poll. A `log` call after the refusal is the probe: it must never be made (a call, so it sees a stop at the next
+//! poll only; the native cells' stores see the stronger stop). Each cell has a control that swaps the
 //! refusal for a no-op, so a script that never reaches its probe cannot pass vacuously. Skipped when the runner is not
 //! built; a panic under `RESTACT_REQUIRE_JS=1`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -97,7 +98,8 @@ fn a_loop_after_a_refusal_is_stopped_at_once() {
     assert!(r.fuel_used < 500_000_000, "the refusal took {} fuel to end the call", r.fuel_used);
 }
 
-/// The first stop wins: a trip swallowed by a Promise executor, then a refusal, ends `cpu-budget`.
+/// The first stop wins: a trip swallowed by a Promise executor, then a refusal, ends `cpu-budget`. The wasm harness cannot
+/// show the refusal happened (nothing after it runs); the native twin's probe does.
 #[test]
 fn a_refusal_after_a_swallowed_trip_stays_cpu_budget() {
     let Some(sh) = shared() else { return };

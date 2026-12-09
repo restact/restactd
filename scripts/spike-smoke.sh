@@ -758,16 +758,22 @@ if [ -f "$RUNNER" ]; then
   check_code "js forged OOM text stays script-error -> 422" 422 --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "js forged OOM text is script-error"    "script-error" --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
-  # The engine's out-of-memory error is uncatchable (ADR-0179), so a catching bomb is the memory limit too and its catch
-  # clause never answers; the cap it pins is the engine's own (the host's wasm limiter alone would let it reach about 30
-  # chunks at the default memory and all 64 at mem_mb=128).
+  # The engine's out-of-memory error is uncatchable (ADR-0179), so a catching bomb is the memory limit too. Whether its
+  # catch clause ran cannot be seen from outside (the answer is the 507 either way): the runner's probe cells hold that. The cap
+  # it pins is the engine's own (the host's wasm limiter alone would let it reach about 30 chunks at the default memory and
+  # all 64 at mem_mb=128), with a lower bound: 16 chunks fit.
+  FITJS='function invoke(i){ var a=[]; for(var n=0;n<16;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "FIT-"+a.length+"-"; }'
+  check_code "deploy jm:fit (16 chunks)"             201 -X POST -H "$JS" --data-binary "$FITJS" "$M?verb=jm:fit&kind=function&lang=text/javascript&$WALL"
+  check_code "deploy jm:fit128 (16 chunks, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$FITJS" "$M?verb=jm:fit128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
+  for v in jm:fit jm:fit128; do
+    check_body "js engine heap cap leaves room for 16 MiB at $v" "FIT-16-" --max-time 30 "$B/v1/$v?input=x"
+  done
   HEAPCAP='function invoke(i){ var a=[]; try { for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } } catch(e){} return "HEAPCAP-"+a.length+"-"; }'
   check_code "deploy jm:cap (catching bomb)"         201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap&kind=function&lang=text/javascript&$WALL"
   check_code "deploy jm:cap128 (catching bomb, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
   for v in jm:cap jm:cap128; do
     check_code "js catching heap bomb is not caught at $v -> 507" 507 --max-time 30 "$B/v1/$v?input=x"
     check_body "js catching heap bomb at $v names the script heap limit" "script heap limit exceeded" --max-time 30 "$B/v1/$v?input=x"
-    check_nbody "js catching heap bomb at $v never ran its catch clause" "HEAPCAP-" --max-time 30 "$B/v1/$v?input=x"
   done
   # A builtin that absorbs the refusal (a Promise executor turns its exception into a rejection) does not let the script
   # return a value: the runner answers from its own record of the refusal, and the script is stopped (ADR-0179).
@@ -794,7 +800,7 @@ if [ -f "$RUNNER" ]; then
   check_code "deploy jie:callee (throws an InternalError)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ throw new InternalError("callee"); }' "$M?verb=jie:callee&kind=action&lang=text/javascript&$WALL"
   check_code "deploy jie:caller (catches what compose raises)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ try { compose("jie:callee", i); return "NO-THROW"; } catch (e) { return "CALLER-CAUGHT"; } }' "$M?verb=jie:caller&kind=action&calls=jie:callee&lang=text/javascript&$WALL"
   check_body "a composed callee's InternalError reaches its caller as a catchable error" "CALLER-CAUGHT" -X POST --data x --max-time 30 "$B/v1/jie:caller"
-  check_body "...and the callee alone ends script-error (the intercept: it does throw)" "script-error" -X POST --data x --max-time 30 "$B/v1/jie:callee"
+  check_body "...while the callee alone ends script-error (it does throw)" "script-error" -X POST --data x --max-time 30 "$B/v1/jie:callee"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
   BIGJS="$RUN_DIR/big-$RESTACT_TEST_PORT.js"
   python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"

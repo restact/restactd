@@ -647,24 +647,18 @@ static void cecf8a87_normalize_out_of_memory(void)
         ctx = JS_NewContext(rt);
         ret = eval(ctx, code);
         JS_SetMemoryLimit(rt, 0);
-        /* an out-of-memory error is uncatchable (ADR-0179): the catch clause never runs, so the call ends with the
-           error, and a value the script returns is only ever "none" (finished); either way the script must never
-           receive the engine's no-exception marker (typeof "unknown") */
+        /* an out-of-memory error is uncatchable (ADR-0179): the catch clause never runs, so the call ends in an
+           error object, or finishes with "none"; "object", "null" or "unknown" mean a catch clause ran */
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            assert(JS_IsError(e) || JS_IsNull(e));
+            assert(JS_IsError(e));
             JS_FreeValue(ctx, e);
             oom_seen = true;
         } else {
             const char *str = JS_ToCString(ctx, ret);
             assert(str != NULL);
-            assert(strcmp(str, "unknown"));
-            if (!strcmp(str, "object")) {
-                oom_seen = true;
-            } else {
-                assert(!strcmp(str, "none"));
-                done_seen = true;
-            }
+            assert(!strcmp(str, "none"));
+            done_seen = true;
             JS_FreeCString(ctx, str);
         }
         JS_FreeValue(ctx, ret);
@@ -688,25 +682,26 @@ static long eval_with_alloc_failure(const char *src, long fail_at)
     ret = JS_Eval(ctx, src, strlen(src), "<alloc>", JS_EVAL_TYPE_GLOBAL);
     alloc_failure.armed = false;
     requests = alloc_failure.requests;
-    /* an out-of-memory error is uncatchable (quickjs-ng 90aa2c4, ADR-0179): the call ends in it, and script never sees the marker */
+    /* an out-of-memory error is uncatchable (quickjs-ng 90aa2c4, ADR-0179): the call ends in an error object, or the
+       script finishes with "none". A thrown null (the error object itself could not be allocated) is catchable, so a
+       script's catch clause would run on it: it is not accepted here, nor is a result that a catch clause wrote. */
     if (JS_IsException(ret)) {
+        JSValue msg;
+        const char *m;
         assert(fail_at);
         e = JS_GetException(ctx);
-        assert(JS_IsError(e) || JS_IsNull(e));
+        assert(JS_IsError(e));
         /* a refused atom throws a plain out-of-memory error, not the backstop's "exception without a value" */
-        if (JS_IsError(e)) {
-            JSValue msg = JS_GetPropertyStr(ctx, e, "message");
-            const char *m = JS_ToCString(ctx, msg);
-            assert(m && strcmp(m, "exception without a value"));
-            JS_FreeCString(ctx, m);
-            JS_FreeValue(ctx, msg);
-        }
+        msg = JS_GetPropertyStr(ctx, e, "message");
+        m = JS_ToCString(ctx, msg);
+        assert(m && strcmp(m, "exception without a value"));
+        JS_FreeCString(ctx, m);
+        JS_FreeValue(ctx, msg);
         JS_FreeValue(ctx, e);
     } else {
         str = JS_ToCString(ctx, ret);
         assert(str);
-        assert(strcmp(str, "unknown"));
-        assert(!strcmp(str, "none") || !strcmp(str, "object"));
+        assert(!strcmp(str, "none"));
         JS_FreeCString(ctx, str);
     }
     JS_FreeValue(ctx, ret);
@@ -741,6 +736,12 @@ static void cae8e980_atom_allocation_failure(void)
     requests = eval_with_alloc_failure(script, 0);
     for (n = 1; n <= requests; n++)
         eval_with_alloc_failure(script, n);
+    /* The runner's heap cap keeps refusing once it is full, so the error object can be the refused allocation: the
+       engine then throws null, which a catch clause receives. Every position, with every later request refused too. */
+    alloc_failure.span = 1000000;
+    for (n = 1; n <= requests; n++)
+        eval_with_alloc_failure(script, n);
+    alloc_failure.span = 0;
     src = malloc(count * 24 + 64);
     assert(src);
     p = src;
@@ -755,6 +756,27 @@ static void cae8e980_atom_allocation_failure(void)
     for (n = 1; n <= requests; n++)
         eval_with_alloc_failure(src, n);
     free(src);
+}
+
+/* 0039 and 0053: Iterator.zip, Iterator.zipKeyed and Array.fromAsync are bytecode loaded on first use, and the load reads
+   atoms and releases its arguments on failure. A refusal at every allocation of the first use of each must end in an
+   error object (never a thrown null, never the marker) and leak nothing. */
+static void lazy_builtin_load_allocation_failure(void)
+{
+    static const char *const scripts[] = {
+        "Iterator.zip([[1]]); 'none';",
+        "Iterator.zipKeyed({a: [1]}); 'none';",
+        "Array.fromAsync([1]); 'none';",
+    };
+    size_t k;
+
+    for (k = 0; k < countof(scripts); k++) {
+        long n, requests = eval_with_alloc_failure(scripts[k], 0);
+        assert(requests > 0);
+        for (n = 1; n <= requests; n++)
+            eval_with_alloc_failure(scripts[k], n);
+
+    }
 }
 
 static JSValue return_exception(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -1663,6 +1685,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cc416edd_for_in_key_allocation_failure),
     CELL(cecf8a87_normalize_out_of_memory),
     CELL(cae8e980_atom_allocation_failure),
+    CELL(lazy_builtin_load_allocation_failure),
     CELL(cfad2647_exception_without_value),
     CELL(cfad2647_marker_never_reaches_a_handler),
     CELL(cfad2647_uncatchable_error_runs_no_handler),
