@@ -26,8 +26,8 @@ ARG WITH_PY=true
 # The runtime bases are literal FROM lines so Dependabot sees and refreshes their digests.
 # runtime-debug-base (busybox) is used only when `make docker-build-debug` passes
 # RUNTIME_BASE=runtime-debug-base; BuildKit skips it in every other build.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS runtime-base
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:7de8839a160a71a27345cc21929f1403099579b907bddd2d05f6816ee385a2c6 AS runtime-debug-base
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea AS runtime-base
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:05f88e288b11f6194f6f962387816daf3e8f7f2436c7a3a405695585fa8d948b AS runtime-debug-base
 
 # ---- Runners: the JS (ADR-0024) and Python (ADR-0025) runner components -------
 # Built exactly as the release builds them (restact#795): scripts/release/runners-inner.sh, the script

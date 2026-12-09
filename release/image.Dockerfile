@@ -14,7 +14,7 @@
 # The pinned base is the same ref and digest as the root Dockerfile's runtime-base. The binary is the
 # manylinux build (glibc 2.28 or later), which runs on this base's glibc.
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
 
 ARG FLAVOUR
 ARG TARGETARCH
