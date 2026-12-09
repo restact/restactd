@@ -51,6 +51,11 @@ fn cache_cfg(root: &Path) -> CompileCacheConfig {
 
 /// The stub compile child. Its spawn number is claimed with `mkdir`, so concurrent spawns never share one.
 fn stub_exe(dir: &Path, real: &Path) -> PathBuf {
+    stub_exe_feeding(dir, real, "")
+}
+
+/// The stub, with `feed` run before the real child starts: it may reassign `src`, the recorded request the child reads.
+fn stub_exe_feeding(dir: &Path, real: &Path, feed: &str) -> PathBuf {
     let exe = dir.join("stub.sh");
     let (d, r) = (dir.display(), real.display());
     script(
@@ -66,7 +71,9 @@ cat > "$d/in.$n"
 ls -l /proc/$$/fd > "$d/fds.$n" 2>&1
 echo $$ >> "$d/PIDS"
 if [ -e "$d/gate.$n" ]; then while [ ! -e "$d/go.$n" ]; do sleep 0.02; done; fi
-exec {r} < "$d/in.$n"
+src="$d/in.$n"
+{feed}
+exec {r} < "$src"
 "#
         ),
     );
@@ -146,9 +153,54 @@ impl Seed {
 /// An isolation parent over a seed, whose compile child is `stub`.
 struct Host {
     pe: Arc<ProcessExecutor>,
-    /// Where the stub records.
-    dir: tempfile::TempDir,
+    /// Where the stub records; kept, with a report of its requests, when the test fails.
+    dir: Option<tempfile::TempDir>,
     cache: PathBuf,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        if let Some(dir) = self.dir.take() {
+            let path = dir.keep();
+            eprintln!("the stub directory is kept at {}\n{}", path.display(), request_report(&path));
+        }
+    }
+}
+
+/// The bytes of a compile request that a failing hand-off needs named: the key and the module, found by encoding a
+/// request with a known key and no module, so the offsets come from the encoder and not from a copy of its layout.
+fn request_layout() -> (usize, usize) {
+    let marker: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+    let probe = crate::compile_child::compile_request(&ChildConfig::new(PathBuf::from("probe")), &marker, &[]);
+    let key = probe.windows(marker.len()).position(|w| w == marker).expect("the encoder carries the key");
+    // The module follows its four-byte length, which ends the encoding of an empty one.
+    (key, probe.len())
+}
+
+/// For each request the stub recorded (`in.N`), its key id (the first 8 hex of the key's SHA-256) and the first 12 hex
+/// of the module's SHA-256, in spawn order. A test fixture may print a key hash; the host never does.
+fn requests(dir: &Path) -> Vec<(usize, String, String)> {
+    let (key_at, module_at) = request_layout();
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(n) = name.strip_prefix("in.").and_then(|n| n.parse::<usize>().ok()) else { continue };
+        let Ok(req) = std::fs::read(e.path()) else { continue };
+        let (Some(key), Some(module)) = (req.get(key_at..key_at + 32), req.get(module_at..)) else {
+            out.push((n, "short-request".to_string(), String::new()));
+            continue;
+        };
+        out.push((n, crate::store::sha256_hex(key)[..8].to_string(), crate::store::sha256_hex(module)[..12].to_string()));
+    }
+    out.sort();
+    out
+}
+
+fn request_report(dir: &Path) -> String {
+    requests(dir).iter().map(|(n, key, digest)| format!("in.{n}: key id {key}, module sha256 {digest}")).collect::<Vec<_>>().join("\n")
 }
 
 /// `pool` slots; `wrap` starts the workers through the wrapper script that sets compile limits they must ignore.
@@ -165,16 +217,20 @@ fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
     let mut pe = ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
     pe.set_confinement(None);
     pe.set_exe(if wrap { wrapper_exe(dir.path(), &real) } else { real });
-    Host { pe: Arc::new(pe), dir, cache: seed.cache() }
+    Host { pe: Arc::new(pe), dir: Some(dir), cache: seed.cache() }
 }
 
 impl Host {
+    fn dir(&self) -> &Path {
+        self.dir.as_ref().expect("the stub directory lives until the host drops").path()
+    }
+
     fn spawned(&self) -> usize {
-        read_lines(&self.dir.path().join("COUNT"))
+        read_lines(&self.dir().join("COUNT"))
     }
 
     fn flag(&self, name: &str) {
-        std::fs::write(self.dir.path().join(name), b"").unwrap();
+        std::fs::write(self.dir().join(name), b"").unwrap();
     }
 
     fn invoke(&self, route: &str) -> Result<Vec<u8>, crate::wasm_exec::InvokeError> {
@@ -310,7 +366,7 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
         let mut pe = ProcessExecutor::new(inner, Some(data.to_string_lossy().into_owned())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(wrapper_exe(dir.path(), &real));
-        Host { pe: Arc::new(pe), dir, cache: cache.clone() }
+        Host { pe: Arc::new(pe), dir: Some(dir), cache: cache.clone() }
     };
     let (a, b) = (mk(&data_a), mk(&data_b));
     let ids = instances(&cache, "slots");
@@ -395,7 +451,7 @@ fn a_compile_child_inherits_no_slot_or_liveness_descriptor() {
     let h = boot(&seed, 1, true);
     assert!(h.invoke(&r).is_ok());
     assert_eq!(h.spawned(), 1, "the parent compiled in a child");
-    let fds = std::fs::read_to_string(h.dir.path().join("fds.1")).unwrap();
+    let fds = std::fs::read_to_string(h.dir().join("fds.1")).unwrap();
     assert!(fds.lines().count() >= 3, "the stub listed its descriptors: {fds}");
     assert!(!fds.contains("/slots/") && !fds.contains("alive") && !fds.contains("compile-"), "the child holds no pool descriptor:\n{fds}");
 }
@@ -485,7 +541,61 @@ fn the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_wai
     h.flag("go.2");
     h.flag("go.3");
     for t in running {
-        assert!(t.join().unwrap().is_ok());
+        let r = t.join().unwrap();
+        assert!(r.is_ok(), "{r:?}");
     }
-    assert_eq!(h.spawned(), 3, "each cold sha was compiled once");
+    assert_eq!(h.spawned(), 3, "each cold sha was compiled once");}
+
+#[test]
+fn a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys() {
+    // The second child is fed the first one's request, so it seals the first module under the first key: the parent,
+    // which holds the second key, refuses the tag. This is the shape of the failure the pool-of-two cell once hit.
+    use crate::telemetry::test_capture::CaptureLayer;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let stub_dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let stub = stub_exe_feeding(stub_dir.path(), &host_bin(), "if [ \"$n\" = 2 ]; then src=\"$d/in.1\"; fi");
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(crate::store::MemStore::new()), Some(cache_cfg(cache.path()))).expect("executor");
+    exec.set_compile_mode(CompileMode::Child(
+        ChildConfig::new(stub).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS).deadline(Duration::from_secs(120)),
+    ));
+    exec.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
+
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let (r1, b1) = verb("x", 180);
+    let (r2, b2) = verb("x", 181);
+    let first = exec.deploy(&r1, &b1, deploy_opts());
+    let second = exec.deploy(&r2, &b2, deploy_opts());
+    drop(guard);
+    assert!(first.is_ok(), "the first child got its own request: {:?}", first.as_ref().err());
+    assert!(second.is_err(), "the second child sealed under another compile's key");
+
+    let lines: Vec<String> = layer
+        .events()
+        .into_iter()
+        .filter_map(|e| e.fields.get("message").cloned())
+        .filter(|m| m.starts_with("compile child hand-off failed:"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one hand-off warning: {lines:?}");
+    let line = &lines[0];
+    let number_before = |unit_after: &str| -> usize {
+        let at = line.find(unit_after).unwrap_or_else(|| panic!("`{unit_after}` in {line}"));
+        line[..at].rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("a number before `{unit_after}` in {line}"))
+    };
+    eprintln!("{line}");
+    assert!(line.starts_with("compile child hand-off failed: entry tag does not verify (entry "), "{line}");
+    let (entry, census) = (number_before(" bytes, census "), number_before(" bytes)"));
+    assert!(census > 0 && entry > census, "the entry is longer than the census it carries: {line}");
+
+    let rows = requests(stub_dir.path());
+    assert_eq!(rows.len(), 2, "both requests were recorded: {rows:?}");
+    assert_ne!(rows[0].1, rows[1].1, "the two compiles were sent different keys");
+    assert_ne!(rows[0].2, rows[1].2, "the two compiles were sent different modules");
+    let report = request_report(stub_dir.path());
+    eprintln!("{report}");
+    assert!(report.contains(&rows[0].1) && report.contains(&rows[1].1), "the report names both key ids: {report}");
 }

@@ -841,7 +841,11 @@ pub(crate) fn child_compile(
         }
         match cache {
             Some((cache, path, hex, seen)) => {
-                restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| crash(&e.to_string()))?;
+                restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| {
+                    // The lengths say whether the frame is intact when a tag refuses, with no key material in the line.
+                    let census = restact_cwasm::census_len(&entry).map_or_else(|| "unparseable".to_string(), |n| format!("{n} bytes"));
+                    crash(&format!("{e} (entry {} bytes, census {census})", entry.len()))
+                })?;
                 // Opened first, so an artifact this engine refuses never reaches the disk.
                 let (component, sealed) = restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry, admit).map_err(opened)?;
                 census = Some(census_of(sealed)?);
