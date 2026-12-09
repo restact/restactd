@@ -1735,7 +1735,7 @@ pub(crate) struct HttpVerbResponse;
 
 /// A successful invocation response carrying the chosen media type
 /// (the verb's negotiated type, else the `produces` of the definition that ran; ADR-0023), falling back to `application/octet-stream`
-/// when none is declared or the declared value is not a valid header.
+/// when none is declared or the declared value is not a valid header (which is also served as an attachment).
 ///
 /// `read_set` is `Some((request context, REQUESTING principal))` for a fresh
 /// invocation (the two call sites in this file that just ran a verb), `None` for a
@@ -1752,17 +1752,11 @@ fn produced_response_with_read_set(
     read_set: Option<(&crate::request::RequestContext, &Principal)>,
 ) -> Response {
     // Classify the CHOSEN string itself, never a re-parse of the header, so no value can read as
-    // "no type" to the hardening. One that isn't a valid header value is served as octet-stream.
+    // "no type". An invalid header value is sent as octet-stream and hardened as an attachment.
     let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
-    let (ct, ct_str) = match HeaderValue::from_str(&chosen) {
-        Ok(hv) => (hv, chosen),
-        Err(_) => (
-            HeaderValue::from_static("application/octet-stream"),
-            "application/octet-stream".to_string(),
-        ),
-    };
-    let is_presentation = ct_str == crate::discovery::PRESENTATION_MEDIA_TYPE;
+    let ct = HeaderValue::from_str(&chosen).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let is_presentation = chosen == crate::discovery::PRESENTATION_MEDIA_TYPE;
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     if undeclared {
@@ -1772,7 +1766,7 @@ fn produced_response_with_read_set(
     h.insert(CONTENT_TYPE, ct);
     // A verb's output is attacker-controlled (it may render uploaded object data)
     // and is served on the host's own origin; every type is hardened in one place.
-    crate::http_util::harden_verb_output_headers(h, &ct_str);
+    crate::http_util::harden_verb_output_headers(h, &chosen);
     // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it.
     if is_presentation && crate::discovery::targeted_invalidation_advertised(state) {
         if let Some((reqctx, principal)) = read_set {

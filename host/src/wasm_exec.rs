@@ -8430,6 +8430,7 @@ mod script_blob_read_tests {
             ";charset=utf-8",
             "image /png",
             "image/p ng",
+            "image/png; x=\u{e9}",
         ] {
             match exec.object_put_blob("media/bad", &alice, ct, vec![1, 2, 3], None) {
                 Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),

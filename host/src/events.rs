@@ -766,6 +766,28 @@ pub struct EventBus {
     /// The highest seq fanned out locally or noted at start: the PostgreSQL bus's `seq` counter is unused,
     /// so [`Self::deletion_mark`] reads this too.
     head: AtomicU64,
+    /// Test seam: a one-shot panic in a live subscribe, to prove a failed blocking hop's text stays off the wire.
+    #[cfg(test)]
+    panic_subscribe: SubscribePanics,
+}
+
+/// Which live subscribes panic on their next call, and how many have.
+#[cfg(test)]
+#[derive(Default)]
+struct SubscribePanics {
+    live: std::sync::atomic::AtomicBool,
+    subtree: std::sync::atomic::AtomicBool,
+    fired: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl SubscribePanics {
+    fn trip(&self, armed: &std::sync::atomic::AtomicBool) {
+        if armed.swap(false, Ordering::SeqCst) {
+            self.fired.fetch_add(1, Ordering::SeqCst);
+            panic!("INJECTED-PANIC-SECRET event bus subscribe");
+        }
+    }
 }
 
 /// The transport could not read the log head a new stream is measured against.
@@ -848,7 +870,27 @@ impl EventBus {
             durable: None,
             tap: broadcast::channel(256).0,
             head: AtomicU64::new(0),
+            #[cfg(test)]
+            panic_subscribe: SubscribePanics::default(),
         }
+    }
+
+    /// Test seam: the next `subscribe_live` panics.
+    #[cfg(test)]
+    pub(crate) fn panic_next_subscribe_live(&self) {
+        self.panic_subscribe.live.store(true, Ordering::SeqCst);
+    }
+
+    /// Test seam: the next `subscribe_subtree_live` panics.
+    #[cfg(test)]
+    pub(crate) fn panic_next_subscribe_subtree_live(&self) {
+        self.panic_subscribe.subtree.store(true, Ordering::SeqCst);
+    }
+
+    /// Test seam: how many injected subscribe panics have fired.
+    #[cfg(test)]
+    pub(crate) fn injected_subscribe_panics(&self) -> usize {
+        self.panic_subscribe.fired.load(Ordering::SeqCst)
     }
 
     fn limits(&self) -> Limits {
@@ -1310,6 +1352,8 @@ impl EventBus {
     /// [`Self::subscribe_with_gap`] for a live stream, which also needs the snapshot head. Refused when the
     /// transport cannot read its head, which would otherwise read as `0` and let an older `onDelete` through.
     pub fn subscribe_live(&self, topic: &str, after: u64) -> Result<LiveSubscription, HeadUnavailable> {
+        #[cfg(test)]
+        self.panic_subscribe.trip(&self.panic_subscribe.live);
         // Read before the receiver exists, so a row above it can reach the receiver.
         let pre_head = self.head_now()?;
         let (replay, rx, gap, head, pre_head) = self.subscribe_snapshot(topic, after, true, pre_head);
@@ -1374,6 +1418,8 @@ impl EventBus {
     /// The live receiver of a `?scope=subtree` stream and its snapshot head. The head is read before the
     /// receiver exists, so every row at or below it predates the stream.
     pub fn subscribe_subtree_live(&self, topic: &str) -> Result<(LiveReceiver, u64), HeadUnavailable> {
+        #[cfg(test)]
+        self.panic_subscribe.trip(&self.panic_subscribe.subtree);
         let head = self.head_now()?;
         Ok((self.subscribe_subtree(topic), head))
     }
