@@ -66,7 +66,7 @@ one.
   verbs build with **plain `cargo build --target wasm32-wasip2`** (the SDK carries the wit-bindgen
   export — no cargo-component); their artifacts land under `wasm32-wasip2/release/`, not the cargo-
   component examples' `wasm32-wasip1/`. The bindings are generated in the
-  SDK's `build.rs` (`wit-bindgen-rust` 0.63 as a build dependency, `generate_to_out_dir`) and
+  SDK's `build.rs` (`wit-bindgen-rust` 0.64 as a build dependency, `generate_to_out_dir`) and
   included from `OUT_DIR`.
 - **The JavaScript tier** (ADR-0024) is *interpreted*, not compiled: the trusted QuickJS runner
   component (`examples/js-runner/`) is built once with `scripts/build-js-runner.sh`

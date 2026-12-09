@@ -60,8 +60,8 @@ the runner does around that import is part of its interface.
 - An embedder whose import suspends (JSPI) and then throws should get the same end: the runner has no
   exception-handling instructions (`wasm-tools print` shows no `try_table`, `catch` or `throw`), so nothing in it
   can catch an exception thrown at the import. No test here runs a JSPI host.
-- The instance must not be reused after a trap. QuickJS has been interrupted mid-operation, so its state is not
-  one a later call can rely on.
+- An instance serves one call, so none is reused after a trap. QuickJS has been interrupted mid-operation, so its
+  state is not one a later call can rely on.
 - The largest fuel between two reads, per class of work, is in the table below, regenerated for each build with
   `make js-gap-figures`.
 
@@ -163,7 +163,7 @@ The Cloudflare column assumes the issue's scale: one tick costs about 90 us ther
 
 ### A per-call heap cap
 
-The runner's QuickJS heap is 24 MiB. A host that serves many verbs from one instance and has no memory limiter
+The runner's QuickJS heap is 24 MiB. A host with no memory limiter
 of its own can lower the heap for one call by adding an options block to the frame
 ([ADR-0171](../../spec/decisions/0171-js-runner-per-call-heap-cap.md)). Bit `0x80` of the mode byte says a heap cap follows it:
 
@@ -194,6 +194,7 @@ roughly 47 MiB Latin-1 input that only `compose` can deliver (119 MiB), plus at 
 - A call that reaches the maximum ends in `memory-limit` with `memory limit exceeded`, or in a wasm trap
   (`unreachable`). The embedder's process is unaffected.
 - An embedder may bound a call lower with its own limiter. restactd does, at the verb's `mem_mb`.
-- An embedder that reuses one instance across calls should discard it after a trap or a `memory-limit` error:
-  a call whose result fails to convert leaves memory behind that a later call on the instance cannot use.
+- An instance serves one call. A second `invoke` on it returns `internal` ("a runner instance serves one call")
+  before its frame is read, in every mode, so make a fresh instance for each call. QuickJS can write low linear
+  memory when it cannot allocate, and only an instance that dies with the call keeps that from a later one.
 - Check a build with `wasm-tools print js_runner.wasm | rg '^\s*\(memory'`; it prints `19 2560`.

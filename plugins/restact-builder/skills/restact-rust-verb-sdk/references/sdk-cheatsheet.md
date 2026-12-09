@@ -135,7 +135,7 @@ cargo build --release --target wasm32-wasip2
 ```
 
 Plain cargo — no `cargo-component`. The SDK generates its `bindings` module in `build.rs`
-(wit-bindgen 0.63) and carries the `export_verb!`-driven export macro, so the wasip2 target
+(wit-bindgen 0.64) and carries the `export_verb!`-driven export macro, so the wasip2 target
 componentizes the cdylib directly.
 
 A deploy refused `400 invalid-component` names the rejected wasm feature in `detail` (for example
