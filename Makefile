@@ -733,14 +733,27 @@ mcp-black-box-run: ## The mcp suites WITHOUT any cargo build (scripts/ci/lanes.s
 
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
 .PHONY: plugins-sync
-plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest (after reviewing distilled cheat-sheets: tools/sync-vendored.sh --update-lock)
+plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest
 	./plugins/tools/sync-vendored.sh
 
 .PHONY: plugins-check
-plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test + sources.lock merge test
+plugins-check: plugins-lint plugins-sources-check ## Lint the agent skills + vendored-copy drift + the distilled-sources review gate over this branch's commits (needs origin/main)
+
+.PHONY: plugins-lint
+plugins-lint: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy drift + the plugin fixture tests
 	./plugins/tools/sync-vendored.sh
 	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
 	./plugins/tools/lint-skills.sh
+
+# A canonical doc behind a distilled cheat-sheet needs a sheet edit or a Plugins-Reviewed: trailer in the
+# same range. RANGE defaults to this branch's commits since origin/main; CI passes the PR or push range.
+.PHONY: plugins-sources-check
+plugins-sources-check: ## Fail when a mapped canonical doc changed in RANGE (default: since origin/main) with no sheet edit or Plugins-Reviewed: trailer
+	@if [ -n "$(RANGE)" ]; then ./plugins/tools/check-sources-reviewed.sh "$(RANGE)"; \
+	else \
+	  base=$$(git merge-base origin/main HEAD 2>/dev/null) || { echo "ERROR: no origin/main to compare against (git fetch origin main), or pass RANGE=<revision range>"; exit 2; }; \
+	  ./plugins/tools/check-sources-reviewed.sh "$$base..HEAD"; \
+	fi
 
 .PHONY: plugins-sources-check-test
 plugins-sources-check-test: ## Test plugins/tools/check-sources-reviewed.sh (the distilled-sources review gate) against throwaway git repos

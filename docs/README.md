@@ -68,4 +68,4 @@ The name, mark, colour and type are described in [Visual identity](design/restac
 with SVG assets in `docs/images/`.
 
 Agent skills distilled from these pages live in [`plugins/`](../plugins/README.md); after changing a
-page, run `make plugins-check` to see whether a derived cheat-sheet needs review.
+page, run `make plugins-check` to see whether a derived cheat-sheet needs review (edit it, or add a `Plugins-Reviewed:` commit trailer once you have checked it).

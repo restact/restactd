@@ -224,11 +224,14 @@ against a locally built host (`make plugins-e2e`):
   copy by hand.
 - `make plugins-check` — skill lint (strict YAML frontmatter via PyYAML, which it
   requires; path references, body
-  budget), shellcheck, vendored-copy drift, and the `tools/sources.lock`
-  sentinel: when a canonical doc (e.g. `docs/http-api.md`) changes, the check
-  fails until the derived cheat-sheets are reviewed and re-blessed with
-  `./plugins/tools/sync-vendored.sh --update-lock`. The lock keeps one stanza per
-  source, so re-blessing different docs on two branches merges cleanly.
+  budget), shellcheck, vendored-copy drift, and the distilled-sources review gate
+  (`tools/check-sources-reviewed.sh`). `tools/distilled-sources.map` lists each canonical
+  doc (e.g. `docs/http-api.md`) and the hand-distilled cheat-sheets derived from it. When a
+  branch's commits (since `origin/main` locally; the pull request's own commits or the pushed
+  range in CI) change a listed doc, the gate fails unless the same commits edit one of its
+  sheets or one commit message carries a `Plugins-Reviewed: <what you checked>` trailer.
+  Locally it needs `origin/main`; `make plugins-sources-check RANGE=<revision range>` checks any
+  range. Adding a canonical doc is an edit to the map.
 - `make plugins-e2e` — boots a host (auth on, strict binding) and drives the
   client plugin's commands (`restact discover`, `restactd token mint`,
   `restact deploy`, `restact call`) through discover → verify → mint → deploy → invoke,

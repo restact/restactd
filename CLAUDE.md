@@ -251,8 +251,7 @@ features and runs against any compliant server.
   + Codex/Cursor via `plugins/install-skills.sh`). Skills are self-contained per plugin (Claude caches a
   plugin dir wholesale), so schema/template copies are VENDORED — never hand-edit them; edit the
   canonical source and run `make plugins-sync`. `make plugins-check` (in `make ci`) lints skills and
-  fails when a canonical doc behind a distilled cheat-sheet changes (re-bless with
-  `./plugins/tools/sync-vendored.sh --update-lock` after reviewing); `make plugins-e2e` drives the
+  fails when a change edits a canonical doc behind a distilled cheat-sheet (the list is `plugins/tools/distilled-sources.map`) without editing one of its sheets or carrying a `Plugins-Reviewed:` commit trailer; `make plugins-e2e` drives the
   project's `restact` and `restactd token mint` commands, plus the plugins' `verify-discovery.sh`, preflight and installer scripts, against a live local host, plus (M5) an MCP phase that builds `restact` and
   drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-bootstrap.sh mcp`) as an
   MCP client over stdio. That bootstrap script `exec`s a resolved `restact` binary (a
