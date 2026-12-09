@@ -153,3 +153,14 @@ exists (`bootstrap.rs` seeds verbs at startup) rather than inventing a new one.
 ## Configuration
 
 Extensions are **compiled into the embedding binary**, not configured at runtime. `RESTACT_DEMO_NATIVE=1` registers three demo surfaces on the stock binary: the native verb `sys:objects`, the custom route `GET /.well-known/demo-webfinger`, and the credentialed custom route `POST /demo/egress` ([ADR-0094](0094-mediated-outbound-call.md)).
+
+## Amendment (2026-12-09, restactd#1973): a native verb does not attest quota or timeout
+
+Accepted by Christopher Byrd, 2026-12-09.
+
+A native verb's refusals are the host's word (ADR-0147), so a native that returned `quota` or `timeout` was answered `429` with `Retry-After` or `504`, though the quota ledger and the request deadline are not machinery it runs.
+
+- **Rule.** A native verb that returns `quota` or `timeout` gets `422` `invalid-input` naming the code, with no `Retry-After` and no other host header, unless the host's own quota or deadline machinery raised that code in the same request tree. A refusal that reached the native through its own composed call, or through the commit of its writes, was raised by the host and keeps its status. A native's wall-clock expiry is the host's, as before.
+- **Every other code stays the host's word.** A native may return any other code, reserved or its own, and it keeps its status and detail.
+- **Isolation.** The worker runs the same gate at its root, so an isolated native's forged `quota` is refused in the worker, and the parent reads the status from the code table as for any reply.
+- **Spec.** restact/restact#261 proposes the same rule as a SHOULD NOT in the draft; this amendment follows it and does not wait for it. Discovery does not advertise it and the limits wait for that proposal.

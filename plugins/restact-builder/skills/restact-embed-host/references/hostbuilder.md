@@ -82,7 +82,9 @@ Policy::default_for(owner: &str) -> Policy   // read=public, execute=public, wri
 
 `NativeHandler` is `Arc<dyn Fn(&mut NativeCtx) -> Result<Vec<u8>, InvocationError> + Send + Sync>`.
 Return the response bytes; an `Err(InvocationError { code, message })` maps to an HTTP status +
-RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
+RFC 9457 problem (`not-found` → 404; an unrecognized code → 422). `quota` and `timeout` are the exception: only the
+host's own quota and deadline checks raise them, so a native that returns one gets `422` `invalid-input` naming it
+unless the host raised it in the same request (a composed call's, or the commit's).
 
 ### NativeCtx methods
 

@@ -4907,6 +4907,11 @@ impl HostState {
 /// restact#266: see `HostState::delegation_refusal`.
 type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
 
+/// Codes whose status the host decides from machinery a native verb does not run: the quota
+/// ledger and the request deadline. A native that returns one is judged as a forgery unless that
+/// machinery raised it in the tree (ADR-0147, ADR-0052).
+const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout"];
+
 /// The most details kept per code, so a loop that is refused again and again stays bounded.
 const MAX_DETAILS_PER_CODE: usize = 8;
 
@@ -6528,9 +6533,12 @@ fn invoke_native(
             store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
-        // A native verb is host code: what it refuses with is the host's word.
+        // A native verb is host code: what it refuses with is the host's word, except the codes the
+        // quota and deadline machinery decides; those reach the record only when it raised them.
         if let Err(g) = &result {
-            delegation_refusal.lock_safe().record(&g.code, &g.message);
+            if !HOST_TRACKED_CODES.contains(&g.code.as_str()) {
+                delegation_refusal.lock_safe().record(&g.code, &g.message);
+            }
         }
         // Persist buffered object-data writes only on success (same as the wasm path); the
         // lifecycle reaction fires under registrant authority inside `persist_object_data`.
