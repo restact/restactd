@@ -223,7 +223,6 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_JS_RUNNER_SHA")
         .env_remove("RESTACT_PY_RUNNER_WASM")
         .env_remove("RESTACT_PY_RUNNER_SHA")
-        .env_remove("RESTACT_SITE_DIR")
         // Nothing is seeded unless a test names a bundle (ADR-0193).
         .env_remove("RESTACT_SEED_DIRS");
 }

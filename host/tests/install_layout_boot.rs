@@ -150,7 +150,6 @@ const SCRUBBED: &[&str] = &[
     "RESTACT_PY_RUNNER_WASM",
     "RESTACT_JS_RUNNER_SHA",
     "RESTACT_PY_RUNNER_SHA",
-    "RESTACT_SITE_DIR",
     "RESTACT_SEED_DIRS",
     "RESTACT_DATA_DIR",
     "RESTACT_DATABASE_URL",
@@ -161,7 +160,6 @@ const SCRUBBED: &[&str] = &[
     "RESTACT_LOG_FORMAT",
     "RESTACT_ACCESS_LOG",
     "RESTACT_COMPILE_CACHE_DIR",
-    "RESTACT_BUILTIN_SITE",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_SDK_DISABLED",
 ];
@@ -797,8 +795,9 @@ fn case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_
 
 const AUDIT_SECRET: &str = "install-layout-485-secret-0123456789abcdef";
 
-fn repo_site() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../site")
+/// The repository's examples bundle: its manifest and the playground scripts it names.
+fn repo_examples() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples")
 }
 
 /// Run `exe args` as a one-shot in `cwd`, with the scrubbed environment plus `env`.
@@ -824,7 +823,7 @@ fn run_once(exe: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32
 /// writes `counters/alice1` below the anonymous `counters` backing object the seed created.
 fn seed_counters_claim_installed(prefix: &Prefix, data: &Path) {
     let cwd = new_cwd();
-    let examples = repo_site().join("examples");
+    let examples = repo_examples();
     let runner = prefix.share().join("runners/js_runner.wasm");
     let env = [
         ("RESTACT_JWT_SECRET", AUDIT_SECRET),
@@ -854,7 +853,7 @@ fn audit_installed_mode_classifies_the_same_seeds_as_the_server() {
     let data = private_tempdir::private_tempdir();
     seed_counters_claim_installed(&prefix, data.path());
 
-    let examples = repo_site().join("examples");
+    let examples = repo_examples();
     let cwd = new_cwd();
     // The audit given the server's own seed dirs recognizes the claim as a seed's.
     let same = [
@@ -868,7 +867,7 @@ fn audit_installed_mode_classifies_the_same_seeds_as_the_server() {
 
 #[test]
 fn audit_installed_mode_never_takes_seeds_from_the_cwd() {
-    // No host seeds from `site/examples` in its cwd on its own (case 13), so the audit must not recognize
+    // No host seeds from `examples` in its cwd on its own (case 13), so the audit must not recognize
     // them either: otherwise it would call a stranger's file "bootstrap".
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
@@ -877,14 +876,14 @@ fn audit_installed_mode_never_takes_seeds_from_the_cwd() {
 
     // A cwd that DOES hold byte-identical example sources at the checkout-default location.
     let cwd = new_cwd();
-    let dst = cwd.path().join("site");
-    std::fs::create_dir_all(&dst).unwrap();
-    let src = repo_site().join("examples");
-    std::fs::create_dir_all(dst.join("examples")).unwrap();
-    for e in std::fs::read_dir(&src).unwrap() {
+    let dst = cwd.path().join("examples");
+    let scripts = dst.join("playground/examples");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::copy(repo_examples().join("restact-seed.json"), dst.join("restact-seed.json")).unwrap();
+    for e in std::fs::read_dir(repo_examples().join("playground/examples")).unwrap() {
         let e = e.unwrap();
         if e.file_type().unwrap().is_file() {
-            std::fs::copy(e.path(), dst.join("examples").join(e.file_name())).unwrap();
+            std::fs::copy(e.path(), scripts.join(e.file_name())).unwrap();
         }
     }
     let env = [("RESTACT_JWT_SECRET", AUDIT_SECRET), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];

@@ -13,8 +13,6 @@ Cargo.lock
 
 # Node / site
 node_modules/
-/site/dist/
-/site/.cache/
 
 # Playwright / screenshot artifacts (design verification)
 .playwright-mcp/

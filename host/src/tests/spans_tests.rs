@@ -360,37 +360,14 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// The unmatched-path span, and an embedder route's `http.route` (ADR-0194).
+// An embedder route's `http.route` (ADR-0194).
 // ═════════════════════════════════════════════════════════════════════════
-
-fn router_with(state: &Arc<AppState>) -> axum::Router {
-    crate::build_router_with(state.clone(), Vec::new())
-}
 
 async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) {
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, String::from_utf8_lossy(&bytes).to_string())
-}
-
-/// An unmatched path records no `http.route`: the fallback answers outside the matched-route span field.
-#[tokio::test]
-async fn adr0194_http_server_span_omits_http_route_on_unmatched_path() {
-    let (layer, _guard) = install_capture();
-    let st = js_state();
-    let req = Request::builder()
-        .method("GET")
-        .uri("/totally-bogus-unregistered-path-xyz")
-        .header("host", "example.test")
-        .body(Body::empty())
-        .unwrap();
-    let (s, _) = send_on(router_with(&st), req).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-
-    let servers = layer.spans_named("http.server");
-    assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
-    assert!(!servers[0].fields.contains_key("http.route"), "an unmatched route must record NO http.route field");
 }
 
 /// An embedder's `GET /` records `http.route="/"`.
@@ -425,8 +402,8 @@ async fn adr0194_embedder_get_slash_records_http_route() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // 1b. ADR-0100 D4 "one trace per inbound HTTP request":
-//     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}` + the
-//     doc-site fallback only — `server/router.rs`'s router applies
+//     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}`:
+//     `server/router.rs`'s router applies
 //     `http_server_span_middleware` at the outermost router layer, so
 //     `GET /v1`, `GET /operations/{id}`, and every static management route
 //     (`/v1/modules`, `/v1/schedules`, …) get exactly one http.server span.

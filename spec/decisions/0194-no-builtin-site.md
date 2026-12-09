@@ -29,7 +29,7 @@ variable is ignored, which fails closed. `healthz` and `not_found*` move to `htt
 ### D2 — One 404
 Every unmatched path answers ADR-0106 D4's body, serialised with its members sorted:
 `{"detail":"no resource at /x","restact_code":"not-found","restact_verb":"","status":404,"title":"Not Found","type":"about:blank"}`
-(ADR-0106 D4 spells the same members in a different order; the bytes on the wire are the sorted ones and do not change). An embedder may register `GET /` and any path outside the protocol's prefixes.
+(ADR-0106 D4 spells the same members in a different order; the bytes on the wire are the sorted ones and do not change). `restact_verb` is `""` for a path with no colon and the text from the last colon onward for one that has it, so `/a:b` answers `":b"`. An embedder may register `GET /` and any path outside the protocol's prefixes.
 
 ### D3 — Content
 The content pages, `docs.html` and `reference.html` are deleted. Discovery and the self-check move into the playground; the WIT

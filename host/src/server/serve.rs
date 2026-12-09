@@ -1015,9 +1015,9 @@ pub(crate) async fn serve(
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
     // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
-    // same-origin-only posture (the bundled site + playground call the API
-    // same-origin, so they never need it). Enable it ONLY when a browser client
-    // served from another origin must call the API directly. Safe to enable
+    // same-origin-only posture. Enable it ONLY when a browser client served from
+    // another origin must call the API directly: the playground (examples/playground)
+    // is one, so `make run` sets RESTACT_CORS_ALLOW_ORIGIN to its origins. Safe to enable
     // because the host authenticates with bearer tokens, not ambient cookies: we
     // never set `allow_credentials`, so no credentials are reflected and CORS
     // grants no new authority (an attacker page could already make these requests

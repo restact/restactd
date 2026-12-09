@@ -88,12 +88,12 @@ build-all: build build-examples build-runners ## Build host + example verbs + bo
 
 ##@ Run
 .PHONY: run
-run: ## Run the host (debug) on :8080, with the built-in site and the example content (RESTACT_SEED_DIRS) — build-all first for the demo/docs/JS/Python tiers
-	RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd
+run: ## Run the host (debug) on :8080 with the example content (RESTACT_SEED_DIRS) and the playground's origin admitted (make playground serves it) — build-all first for the demo/docs/JS/Python tiers
+	RESTACT_SEED_DIRS=examples:docs RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160 cargo run -p restactd
 
 .PHONY: run-release
-run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_SEED_DIRS)
-	RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
+run-release: ## Run the host (release) on :8080 with the example content (RESTACT_SEED_DIRS) and the playground's origin admitted
+	RESTACT_SEED_DIRS=examples:docs RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160 cargo run -p restactd --release
 
 .PHONY: kill
 kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
@@ -165,8 +165,8 @@ openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pi
 	python3 openapi/scripts/validate.py
 
 .PHONY: js-test
-js-test: ## Site JS unit tests (esc() output-encoding / XSS regressions; needs node)
-	node --test site/play.test.mjs site/reference.test.mjs
+js-test: ## Playground JS unit tests (esc() output-encoding / XSS regressions; needs node)
+	node --test examples/playground/play.test.mjs
 
 .PHONY: deny
 deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner harness + the restact-sdk (advisories/licenses/bans/sources)
@@ -384,7 +384,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-playground-bundle check-playground-bundle-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: every job runs on a pinned GitHub-hosted label and has a timeout-minutes
@@ -546,8 +546,16 @@ check-env-namespaces: ## Guard: the host and the client crate read disjoint REST
 check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not
 	./scripts/check-env-namespaces-selftest.sh
 
+.PHONY: check-playground-bundle
+check-playground-bundle: ## Guard: examples/playground/ holds only the playground bundle (make playground serves the directory whole)
+	./scripts/check-playground-bundle.sh
+
+.PHONY: check-playground-bundle-selftest
+check-playground-bundle-selftest: ## Contract test for check-playground-bundle: a build directory, a stray file, a symlink and a nested example each fail
+	./scripts/check-playground-bundle-selftest.sh
+
 .PHONY: check-seeded-docs
-check-seeded-docs: ## Guard: every page docs/restact-seed.json seeds exists under docs/ with the title its heading gives, and site/docs.html lists the same pages
+check-seeded-docs: ## Guard: every page docs/restact-seed.json seeds exists under docs/ with the title its heading gives, 
 	python3 scripts/check-seeded-docs.py
 
 .PHONY: check-seeded-docs-selftest
@@ -829,15 +837,17 @@ image-check: ## Structure + boot smoke of a built image: make image-check IMAGE=
 # docker-run passes that only while PORT publishes on loopback. A wider PORT is refused at boot.
 DOCKER_RUN_UNAUTH = $(if $(filter 127.0.0.1:% [::1]:%,$(PORT)),-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1)
 # The bundles the image ships under /app, by absolute path so the value does not depend on the container's working directory.
-DOCKER_SEED_DIRS = /app/examples:/app/site/examples:/app/docs
+DOCKER_SEED_DIRS = /app/examples:/app/docs
+# The playground (make playground, on 9160) calls the container's published port across origins.
+DOCKER_CORS = -e RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160
 
 .PHONY: docker-run
-docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; it has no authentication, so a PORT beyond loopback such as 0.0.0.0:8080 is refused at boot; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site and no authentication
-	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
+docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; it has no authentication, so a PORT beyond loopback such as 0.0.0.0:8080 is refused at boot; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the example content, the playground's origin admitted and no authentication
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) $(DOCKER_CORS) $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d
-docker-run-d: ## Run the image detached, with the built-in site and no authentication
-	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
+docker-run-d: ## Run the image detached, with the example content, the playground's origin admitted and no authentication
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) $(DOCKER_CORS) $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-logs
 docker-logs: ## Tail logs of the running container

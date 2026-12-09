@@ -336,8 +336,7 @@ pub(crate) fn build_router_assembled(state: Arc<AppState>, custom_routes: Vec<Ro
         // ADR-0100 D4: `http.server` is ROUTER-WIDE — "one
         // trace per inbound HTTP request" — applied here at the outermost
         // router (replacing the former `MethodRouter::layer` +
-        // `fallback_service` pair scoped to `/v1/{*path}` + the doc-site
-        // fallback only), so every route this function registers (the static
+        // `fallback_service` pair scoped to `/v1/{*path}` only), so every route this function registers (the static
         // management plane, `/operations/*`, custom embedder routes, the MCP
         // facet, the unmatched-path fallback, …) gets exactly one span, with
         // `http.route` present only for a route axum actually matched (the

@@ -49,7 +49,7 @@ check true  README.md Makefile
 check true  cli/src/mcp/guide/authoring-core.md
 check true  plugins/restact-client/skills/x/SKILL.md
 check true  openapi/x-restact-extension.schema.json
-check true  site/play.js
+check true  examples/playground/play.js
 check true  wit/world.wit
 check true  .github/workflows/ci.yml
 # restact#485: the release tooling is exercised by its own static tests (make release-static) and the

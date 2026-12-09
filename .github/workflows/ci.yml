@@ -281,7 +281,7 @@ jobs:
           python -m pip install --quiet -r scripts/ci/requirements.txt
           python openapi/scripts/validate.py
       - name: Playground JS tests (esc() output-encoding / XSS regression)
-        run: node --test site/play.test.mjs site/reference.test.mjs
+        run: node --test examples/playground/play.test.mjs
       - name: classify-changes self-test
         run: make ci-classify-test
       - name: suite lanes manifest check
@@ -307,6 +307,8 @@ jobs:
         run: make check-env-namespaces check-env-namespaces-selftest
       - name: seeded docs pages exist and agree (docs-only PRs skip the cargo test)
         run: make check-seeded-docs check-seeded-docs-selftest
+      - name: the playground directory holds only the bundle (+ self-test)
+        run: make check-playground-bundle check-playground-bundle-selftest
       - name: no internal pointers in the public tree (+ self-test)
         run: make check-internal-refs check-internal-refs-selftest
       - name: no bare mktemp, and the temp-dir tests leave TMPDIR empty (+ self-test)

@@ -4,8 +4,8 @@
 //! * HTTP cells (black-box, both executor backends): a host seeded from a docs bundle that lists one page and sits
 //!   beside pages it does not list serves the first and answers 404 for the others. Needs the render-html example
 //!   verb (`RESTACT_REQUIRE_DEMO=1` turns a missing one into a failure).
-//! * Drift cells: the manifest's pages, the `DOCS` array of `site/docs.html` name the same pages, each page exists as
-//!   `docs/<stem>.md`, and each literal title is the page's first heading plus the site suffix.
+//! * Drift cells: each page the manifest lists exists as `docs/<stem>.md`, and each literal title is the page's first
+//!   heading plus the title suffix.
 //!
 //! Run: `cargo test -p restactd --test docs_allowlist_423`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
@@ -92,29 +92,6 @@ fn the_manifest_lists_the_expected_set_of_pages() {
 fn every_allowlisted_page_exists_under_docs() {
     let missing: Vec<String> = the_const().into_iter().filter(|s| !repo(&format!("docs/{s}.md")).is_file()).collect();
     assert!(missing.is_empty(), "allowlisted pages with no docs/<stem>.md file: {missing:?}");
-}
-
-#[test]
-fn the_site_docs_viewer_names_exactly_the_listed_pages() {
-    let want = the_const();
-    let html = read_repo("site/docs.html");
-    let at = html.find("const DOCS = [").expect("site/docs.html has no `const DOCS = [`");
-    let body = &html[at + "const DOCS = [".len()..];
-    let end = body.find("];").expect("DOCS array is not closed");
-    let mut names = BTreeSet::new();
-    // Every row start `["name"` in the array body, however the rows are laid out across lines.
-    let arr = &body[..end];
-    let mut from = 0;
-    while let Some(i) = arr[from..].find('[') {
-        let after = arr[from + i + 1..].trim_start();
-        if let Some(q) = after.strip_prefix('"') {
-            if let Some(b) = q.find('"') {
-                names.insert(q[..b].to_string());
-            }
-        }
-        from += i + 1;
-    }
-    assert_eq!(names, want, "{}", diff("site/docs.html DOCS", &want, &names));
 }
 
 /// A literal title in the manifest is the page's first `# ` heading plus the site suffix; editing a heading edits the manifest.

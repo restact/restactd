@@ -188,7 +188,6 @@ fn strip_env(cmd: &mut Command) {
         "RESTACT_JS_RUNNER_WASM",
         "RESTACT_JS_RUNNER_SHA",
         "RESTACT_PY_RUNNER_WASM",
-        "RESTACT_SITE_DIR",
         "RESTACT_SEED_DIRS",
         "RESTACT_DEMO_NATIVE",
     ] {

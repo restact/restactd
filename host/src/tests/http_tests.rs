@@ -8090,24 +8090,6 @@ async fn custom_routes_map_results_skip_bad_methods_and_catch_panics() {
 // outside the protocol's prefixes; the 404 and the 405 beside it.
 // ═════════════════════════════════════════════════════════════════════════
 
-/// `register_route("GET", "/")` builds without panicking and serves the embedder's own body.
-#[tokio::test]
-async fn adr0194_get_slash_is_free_for_an_embedder() {
-    let mut builder = crate::HostBuilder::new().register_route(
-        "GET",
-        "/",
-        std::sync::Arc::new(|_rc: crate::RouteContext| {
-            Ok(crate::RouteResponse::json(b"{\"embedder\":true}".to_vec()))
-        }),
-    );
-    let routes = builder.take_routes();
-    let st = fresh_state();
-    let app = crate::build_router_with(st, routes);
-    let (status, _h, body) = adr0194_send(app, "GET", "/").await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&body).contains("\"embedder\":true"));
-}
-
 /// With no embedder `/`, `POST /` is 404 (nothing matches, so there is no 405 to give). With an embedder's
 /// `GET /`, `POST /` is 405, like any other custom route.
 #[tokio::test]
@@ -10248,7 +10230,7 @@ fn js_state() -> Option<Arc<AppState>> {
     }
     let st = fresh_state();
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
-    crate::tests::test_support::seed_bundles(&st, &["site/examples"]);
+    crate::tests::test_support::seed_bundles(&st, &["examples"]);
     Some(st)
 }
 
@@ -10648,7 +10630,7 @@ async fn js_data_properties_shared_instance_final() {
         Some(s) => s,
         None => return,
     };
-    let counter = match std::fs::read_to_string(artifact("site/examples/counter.js")) {
+    let counter = match std::fs::read_to_string(artifact("examples/playground/examples/counter.js")) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -12047,7 +12029,7 @@ fn py_state() -> Option<Arc<AppState>> {
     }
     let st = fresh_state();
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
-    crate::tests::test_support::seed_bundles(&st, &["site/examples"]);
+    crate::tests::test_support::seed_bundles(&st, &["examples"]);
     Some(st)
 }
 

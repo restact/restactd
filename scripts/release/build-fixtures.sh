@@ -20,5 +20,5 @@ else
   command -v cargo-component >/dev/null 2>&1 || { echo "build-fixtures.sh: cargo-component is required (./scripts/bootstrap.sh installs the pinned version)" >&2; exit 1; }
   bash scripts/release/fixtures-inner.sh "$OUT"
 fi
-cp site/examples/counter.js "$OUT/counter.js"
+cp examples/playground/examples/counter.js "$OUT/counter.js"
 ls -l "$OUT"

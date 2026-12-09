@@ -5,14 +5,11 @@
 #   runtime  — gcr.io/distroless/cc-debian13:nonroot: same glibc (Debian 13) as the builder, no
 #              shell and no package manager, uid/gid 65532, with
 #              the repo layout reproduced under /app so the host's relative
-#              default paths (RESTACT_*_WASM, site/, docs/) resolve, and the
-#              built-in static site + same-origin repo_doc routes resolve when
-#              an operator opts in with `-e RESTACT_BUILTIN_SITE=1` (ADR-0106
-#              — the image does NOT set this itself; off is the binary's own
-#              default).
+#              default paths (RESTACT_*_WASM, docs/) resolve. The host serves
+#              no website (ADR-0194).
 #              The example content (demo verbs, JS/Python examples, docs
-#              objects, renderers) is off as well: set
-#              `-e RESTACT_SEED_DIRS=/app/examples:/app/site/examples:/app/docs`
+#              objects, renderers) is off by default: set
+#              `-e RESTACT_SEED_DIRS=/app/examples:/app/docs`
 #              to seed it (ADR-0193). The scripting runners register either way.
 #
 # The two language tiers are optional (ADR-0024 JS / ADR-0025 Python). They are
@@ -137,7 +134,8 @@ RUN --mount=type=bind,from=js,target=/tiers/js --mount=type=bind,from=py,target=
     cp -a /tiers/js/. /out/examples/js-runner/target/wasm32-wasip2/release/ && \
     cp -a /tiers/py/. /out/examples/py-runner/target/wasm32-wasip2/release/
 RUN cp examples/restact-seed.json /out/examples/restact-seed.json && \
-    chmod -R a+rX /out /src/site /src/docs /src/openapi /src/wit /src/conformance && \
+    mkdir -p /out/examples/playground && cp -R examples/playground/examples /out/examples/playground/examples && \
+    chmod -R a+rX /out /src/docs && \
     chmod 0755 /restactd && \
     mkdir -p /prep/data /prep/doc && \
     cp LICENSE /prep/doc/LICENSE && \
@@ -156,17 +154,10 @@ COPY --from=prep /restactd        /usr/local/bin/restactd
 # RESTACT_*_WASM paths resolve with cwd=/app.
 COPY --from=prep /out/examples        /app/examples
 
-# The built-in static site + the read-only repo docs it links same-origin
-# (openapi, examples, conformance, wit) — both OFF by default (ADR-0106); an
-# operator turns them on with `-e RESTACT_BUILTIN_SITE=1`. docs/ and site/examples
-# each carry a restact-seed.json bundle (examples/ gets its own copy in the prep
-# stage); they are read only when RESTACT_SEED_DIRS names them. spec/ is left out:
-# the site links nothing under it.
-COPY --from=prep /src/site            /app/site
+# The seed bundles: docs/ carries its own restact-seed.json, and examples/ (copied in the prep
+# stage above) names the playground's example scripts. Both are read only when
+# RESTACT_SEED_DIRS names them (ADR-0193); nothing else of the repo ships.
 COPY --from=prep /src/docs            /app/docs
-COPY --from=prep /src/openapi         /app/openapi
-COPY --from=prep /src/wit             /app/wit
-COPY --from=prep /src/conformance     /app/conformance
 
 # The durable store, owned by the runtime user; the process-isolation worker re-exec inherits
 # the same uid.
@@ -197,6 +188,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
     CMD ["restactd", "healthcheck"]
 
-# cwd stays /app (WORKDIR) so relative default paths resolve, and repo_doc
-# resolves when RESTACT_BUILTIN_SITE=1 is set (ADR-0106).
+# cwd stays /app (WORKDIR) so relative default paths resolve.
 ENTRYPOINT ["restactd"]

@@ -50,7 +50,7 @@ for _ in $(seq 1 50); do
 done
 
 say "starting the host (in-memory store, seeded examples; log: $LOG)"
-RESTACT_SEED_DIRS="$PWD/examples:$PWD/site/examples:$PWD/docs" RESTACT_BUILTIN_SITE=1 RESTACT_DEMO_NATIVE=1 "$HOST_BIN" >"$LOG" 2>&1 &
+RESTACT_SEED_DIRS="$PWD/examples:$PWD/docs" RESTACT_DEMO_NATIVE=1 "$HOST_BIN" >"$LOG" 2>&1 &
 HOST_PID=$!
 cleanup() {
   kill "$HOST_PID" 2>/dev/null || true

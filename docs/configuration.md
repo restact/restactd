@@ -577,7 +577,7 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
 - **Sandbox.** WASI 0.2 components with no ambient authority; a verb reaches only what its WIT
   world imports. No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories. Disallowed imports are rejected at
   upload (`403`).
-- **The host serves no website.** Every path it does not route answers the one `404`, and it reads no file from its working directory (ADR-0194).
+- **The host serves no website.** Every path it does not route answers the one `404`, and it serves no file (ADR-0194). Runner components and relative seed directories are still loaded from the working directory.
 - **Resource limits.** Epoch (wall-clock → `504`), fuel (CPU → `429`), memory (`507`) on every
   invocation, on both executor backends. The wall is checked at epoch ticks (10 ms) while guest code runs, so a
   verb can run one tick plus scheduling delay past it, and past that for as long as a host call already running at

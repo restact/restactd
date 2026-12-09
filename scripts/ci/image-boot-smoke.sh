@@ -54,7 +54,7 @@ else
   ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || { echo "port $PORT is held by another process" >&2; exit 2; }
 fi
 
-EX=(-e RESTACT_SEED_DIRS=/app/examples:/app/site/examples:/app/docs)
+EX=(-e RESTACT_SEED_DIRS=/app/examples:/app/docs)
 [ -z "$RELEASE" ] || EX=()   # the release image carries no example content
 TAG="restactd-smoke-$$"
 SECRET="image-smoke-secret-$$-padding-to-32-bytes"
@@ -150,9 +150,9 @@ if [ -n "$RELEASE" ]; then
 else
   if printf '%s' "$L" | grep '^seed: /app/examples: ' | grep -q 'docs:renderHTML'; then ok "[in-process] docs:renderHTML was seeded"
   else bad "[in-process] the examples seed line does not name docs:renderHTML (render_html.wasm missing?): $(printf '%s' "$L" | grep '^seed: ' | head -3 | tr '\n' '|')"; fi
-  if [ "$(printf '%s' "$L" | grep -c '^seed: ')" = 3 ] && ! printf '%s' "$L" | grep '^seed: ' | grep -qv 'failed 0$'; then ok "[in-process] every seed line reports failed 0"
+  if [ "$(printf '%s' "$L" | grep -c '^seed: ')" = 2 ] && ! printf '%s' "$L" | grep '^seed: ' | grep -qv 'failed 0$'; then ok "[in-process] every seed line reports failed 0"
   else bad "[in-process] a seed line is missing or reports a failure: $(printf '%s' "$L" | grep '^seed: ' | tr '\n' '|')"; fi
-  for d in /app/docs /app/examples /app/site/examples; do
+  for d in /app/docs /app/examples; do
     if printf '%s' "$L" | grep "^seed: $d: " | grep -q 'skipped 0;'; then ok "[in-process] the $d seed line skipped nothing"
     else bad "[in-process] the $d seed line is missing or skipped an entry: $(printf '%s' "$L" | grep "^seed: $d: " | head -1)"; fi
   done

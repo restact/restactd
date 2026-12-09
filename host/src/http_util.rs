@@ -749,7 +749,7 @@ mod tests {
         assert_eq!(colon_verb(":bulkImport"), ":bulkImport");
         // Splits on the LAST colon, like the route grammar.
         assert_eq!(colon_verb("a:b:c"), ":c");
-        // MIN-9: no colon (a bare-object data-plane path, or a site-asset name) → no
+        // No colon (a bare-object data-plane path, or any unrouted path) → no
         // verb, so restact_verb is empty rather than echoing a non-verb path.
         assert_eq!(colon_verb("index.html"), "");
         assert_eq!(colon_verb("room/1"), "");

@@ -570,7 +570,8 @@ seed_bundle() {
   cp "$ROOT/$DEMO" "$SB/examples/demo/target/wasm32-wasip1/release/demo.wasm"
   cp "$ROOT/$ALT" "$SB/examples/render-html/target/wasm32-wasip1/release/render_html.wasm"
   cp "$ROOT/examples/restact-seed.json" "$SB/examples/"
-  cp -R "$ROOT/site/examples" "$SB/site-examples"
+  mkdir -p "$SB/examples/playground"
+  cp -R "$ROOT/examples/playground/examples" "$SB/examples/playground/examples"
 }
 
 # reset_smoke <label>: every built-in of the examples host answers its call.
@@ -591,7 +592,7 @@ reset_tight_window_row() {
   [ -n "${ISO:-}" ] && return 0
   say "reset: built-in examples under a 100 ms source-validation window"
   AUTH=1; local r; seed_bundle
-  start_host rw RESTACT_ADMIN_RESET=sub:ops RESTACT_SOURCE_VALIDATE_WALL_MS=100 RESTACT_COMPILE_CACHE_DIR=off RESTACT_SEED_DIRS="$SB/examples:$SB/site-examples:$ROOT/docs" || { bad "tight-window host did not boot"; return; }
+  start_host rw RESTACT_ADMIN_RESET=sub:ops RESTACT_SOURCE_VALIDATE_WALL_MS=100 RESTACT_COMPILE_CACHE_DIR=off RESTACT_SEED_DIRS="$SB/examples:$ROOT/docs" || { bad "tight-window host did not boot"; return; }
   reset_smoke "tight window, before any reset"
   r=$(req POST /admin/reset ops application/json - 300)
   [ "${r%% *}" = 200 ] && ok "the reset under the tight window answers 200 (${r#* }s)" || bad "reset under the tight window: $r $(cat "$RUN_DIR/r.body")"
@@ -604,7 +605,7 @@ reset_default_rows() {
   [ -n "${ISO:-}" ] && return 0
   say "reset: at the defaults"
   AUTH=1; local r rp; seed_bundle
-  start_host rd RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_CACHE_DIR=off RESTACT_SEED_DIRS="$SB/examples:$SB/site-examples:$ROOT/docs" || { bad "defaults host did not boot"; return; }
+  start_host rd RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_CACHE_DIR=off RESTACT_SEED_DIRS="$SB/examples:$ROOT/docs" || { bad "defaults host did not boot"; return; }
   reset_smoke "before any reset"
   r=$(req POST /admin/reset ops application/json - 300)
   [ "${r%% *}" = 200 ] && ok "the reset at the defaults answers 200 (${r#* }s)" || bad "reset at the defaults: $r $(cat "$RUN_DIR/r.body")"
