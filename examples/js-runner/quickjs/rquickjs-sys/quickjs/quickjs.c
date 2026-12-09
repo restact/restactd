@@ -48607,6 +48607,7 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
                                         JS_ITERATOR_NEXT_DROP_VALUE);
                 if (JS_IsException(item))
                     goto step_fail;
+                JS_FreeValue(ctx, item);
                 if (*pdone) {
                     ret = JS_UNDEFINED;
                     goto done;

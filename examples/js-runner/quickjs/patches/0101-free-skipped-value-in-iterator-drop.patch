@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christopher Byrd <cbyrd01@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 23:17:11 -0600
+Subject: [PATCH] Free the skipped value in the drop helper's loop
+
+JS_IteratorNext1 returns the value itself when the iterator is a built-in one that
+answers without a result object, and drop() discarded that value without releasing
+it. A helper that skips values the iterator allocates (entries() builds an array per
+step) leaked one per skip, and the leak tripped the runtime's free-time assertion.
+The skip loop now releases the value, as it did before quickjs-ng added the
+DROP_VALUE flag. quickjs-ng d06a85c has the same leak.
+
+License: MIT
+---
+ quickjs.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 4c358b1..8d4151e 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -48607,6 +48607,7 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
+                                         JS_ITERATOR_NEXT_DROP_VALUE);
+                 if (JS_IsException(item))
+                     goto step_fail;
++                JS_FreeValue(ctx, item);
+                 if (*pdone) {
+                     ret = JS_UNDEFINED;
+                     goto done;
+-- 
+2.56.1
+
