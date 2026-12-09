@@ -13,7 +13,7 @@ summary: >-
 for a bad value or `0`, Python as a separate follow-up, and this ADR as a new record rather than an
 in-place amendment. **Amends:** ADR-0024 (sub-decision 4). **Feature token:** none (D4). **Driven by:**
 embedders that run the runner without wasm fuel, such as a jco host on Node, Cloudflare Workers, Deno or a
-browser, where the cap is the runner's only CPU bound. D2, the facts list, the deferred alternative and the
+browser, where the cap is the runner's only CPU bound. D2, the facts list, the per-run environment-read alternative and the
 stale-value residual were revised on 2026-12-08 to rest on ADR-0171 D11, by Chris Byrd's ruling on restactd#1998.
 
 ## Context

@@ -60,8 +60,8 @@ pub struct Run {
     pub logs: Vec<(String, u64, usize)>,
     pub marker: Option<usize>,
     pub fuel_used: u64,
-    /// Whether a second call on the same store failed in the engine, which an instance that trapped cannot be
-    /// entered again for. A call that returns is refused by the runner itself, as a guest `internal`, not here.
+    /// Whether a second call on the same store failed in the engine, as it does for an instance that trapped.
+    /// A call that returns is refused by the runner itself, as a guest `internal`, not here.
     pub reentry_trapped: bool,
 }
 impl Run {

@@ -2,10 +2,10 @@
 status: accepted
 amends: [24]
 summary: >-
-  The JS runner's frame gains an options flag (bit 0x80 of the mode byte) that adds a u32 LE heap cap; it only
-  lowers the 24 MiB QuickJS heap, and exhaustion is memory-limit (507). restactd sends no cap. The runner
-  declares a 160 MiB memory maximum, and restactd refuses a grow past it (507). A runner instance serves one
-  call and refuses a second (internal). No wit/ or standard change.
+  The JS runner's frame gains a flag (mode bit 0x80) that adds a u32 LE heap cap after it; it only lowers the
+  24 MiB QuickJS heap, and exhaustion is memory-limit (507). restactd sends no cap. The runner declares a 160 MiB
+  linear-memory maximum; restactd refuses a grow past a guest's own maximum before charging it (507). An instance
+  serves one call; a second is internal. No wit/ or standard change.
 ---
 # ADR-0171 — A per-call heap cap in the JS runner's frame
 
