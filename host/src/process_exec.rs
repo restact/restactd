@@ -1873,8 +1873,8 @@ impl Executor for ProcessExecutor {
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         self.inner.verb_registration_at(route)
     }
-    fn native_write_conflict(&self, route: &str) -> Option<crate::executors::NativeConflict> {
-        self.inner.native_write_conflict(route)
+    fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> {
+        self.inner.native_write_conflict(route, write)
     }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         self.inner.verb_code(route)

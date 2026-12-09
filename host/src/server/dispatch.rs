@@ -617,6 +617,11 @@ async fn handle_v1_inner(
                     return management::unknown_param_problem(&[name.as_str()], &[], &route);
                 }
             }
+            // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before
+            // the in-flight slot, the compile and the wasm permit, so it spends no quota and reads no store.
+            if let Some(resp) = management::native_property_refusal(&state, &principal, deleg.is_some(), &route, &prop, &method) {
+                return resp;
+            }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
             // async runtime thread like the data plane / invoke handlers (perf-F5).

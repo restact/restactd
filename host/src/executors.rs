@@ -11,7 +11,7 @@
 use crate::auth::Principal;
 use crate::policy::Policy;
 use crate::quota::QuotaHit;
-use crate::registry::VerbInfo;
+use crate::registry::{NativeConflict, NativeWrite, VerbInfo};
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
 /// What a reown changed on one verb (ADR-0111 D3's response entry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,15 +57,6 @@ pub enum ObjectRepr {
     /// verification (restact#999): damaged data, not an absent object. The handler answers a `500`
     /// with a fixed message; the sha and the store error are logged, never sent.
     Integrity,
-}
-
-/// How a definition write collides with a native verb (ADR-0052 sub-decision 2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NativeConflict {
-    /// The write names a native verb's own route; refused whatever the native's `shadow` says.
-    Key,
-    /// The write would define a route that wins over a `Shadow::Deny` native on some path.
-    Shadow,
 }
 
 /// A verb registration found at an EXACT `(object-path-pattern, verb)` key — no
@@ -250,11 +241,9 @@ pub(crate) trait Executor: Send + Sync {
     /// on a route this resolves to via ancestry (that stays first-deployer-owns).
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration>;
 
-    /// Whether a definition write at `route` collides with a native verb (ADR-0052 sub-decision 2). Reads the
-    /// route and the registry only. Hosts with no native verbs answer `None`.
-    fn native_write_conflict(&self, _route: &str) -> Option<NativeConflict> {
-        None
-    }
+    /// Whether a `write` at `route` collides with a native verb (ADR-0052 sub-decision 2). Reads the route
+    /// and the registry only. Required, so an executor cannot skip the check by omission.
+    fn native_write_conflict(&self, route: &str, write: NativeWrite) -> Option<NativeConflict>;
 
     /// The resolved verb's component bytes + content hash (`code` property).
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;

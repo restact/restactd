@@ -162,8 +162,8 @@ identical capability cores so native and wasm behavior match:
 | `object_path()` | the bound object's path (for accessor verbs) |
 
 Native verbs are defaults registered by the embedder, and an upload can never write one's own route: a
-`POST /v1/modules`, `PUT :verb/code`, `DELETE :verb/code` or `PUT :verb/policy` at the native's exact
-`(object, verb)` key is `403`, whatever the native's policy. Precedence compares the route patterns first, so
+`POST /v1/modules`, `PUT :verb/code`, `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` or `POST :verb/rollback`
+at the native's exact `(object, verb)` key is `403`, whatever the native's policy. Precedence compares the route patterns first, so
 an upload at a more specific pattern (a deeper one, or one of the same depth with a literal where the native has
 `{id}`) outranks the native on the paths it matches, and a native at a more specific pattern outranks an upload
 at a less specific one. That more specific upload is refused `403` by default, so a built-in cannot be displaced
@@ -178,10 +178,12 @@ builder = builder.register_native_verb("timeline/{id}:rank", spec, handler);
 ```
 
 With `Shadow::Allow` the more specific upload is admitted under every other deploy rule and wins where resolution
-says, and removing it brings the native back. The opt-in is per native verb. A definition stored before the host
-started that already wins over a `Shadow::Deny` native keeps winning, and its owner can remove it but not replace
-it. List the verb names an application relies on before registering a native verb under one of them with the
-default.
+says, and removing it brings the native back. The opt-in is per native verb. At a native's own route the native is
+always the definition: a record stored there before the native was registered is never resolved, listed or served,
+and no request can change it. It answers again if the host stops registering the native, and an operator reset
+clears it. A definition stored at a more specific route that already wins over a `Shadow::Deny` native keeps winning,
+and its owner can remove it but not replace it. List the verb names an application relies on before registering a
+native verb under one of them with the default.
 
 Who may upload a more specific route follows the usual deploy rules: under `strict` binding, the object's owner, who must also be allowed to write it.
 

@@ -4,8 +4,10 @@
 //! always refused, whatever the opt-in. A definition that resolution would prefer over the native on some path (a
 //! deeper pattern, or one of the same depth with a literal at the first differing segment) is refused unless the
 //! embedder registered the native with NativeVerbSpec::shadow(Shadow::Allow). Both refusals read only the route
-//! and the registry, never the store, and never refuse a removal. A stored definition that already wins when the
-//! host starts keeps winning, can be removed and cannot be replaced.
+//! and the registry, never the store, and never refuse a removal. A stored definition at a more specific route that
+//! already wins when the host starts keeps winning, can be removed and cannot be replaced. A stored record at a
+//! native's own key is dormant: the native answers, nothing lists the record, no write reaches it, and it is live
+//! again on a host that does not register the native.
 //!
 //! The refusal cells need no built artifact; the cells that admit an upload need word_count.wasm and skip (or
 //! fail under RESTACT_REQUIRE_DEMO=1) without it.
@@ -165,6 +167,8 @@ async fn native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in() 
                     ("PUT :verb/code", call(&rg.st, "PUT", &format!("/v1/{e}/code"), Some(&who), ctype, b"junk".to_vec()).await),
                     ("DELETE :verb/code", call(&rg.st, "DELETE", &format!("/v1/{e}/code"), Some(&who), ctype, Vec::new()).await),
                     ("PUT :verb/policy", call(&rg.st, "PUT", &format!("/v1/{e}/policy"), Some(&who), ctype, br#"{"execute":["public"]}"#.to_vec()).await),
+                    ("PUT :verb/props", call(&rg.st, "PUT", &format!("/v1/{e}/props"), Some(&who), ctype, br#"{"dataProperties":[]}"#.to_vec()).await),
+                    ("POST :verb/rollback", call(&rg.st, "POST", &format!("/v1/{e}/rollback"), Some(&who), ctype, br#"{"sha256":"x"}"#.to_vec()).await),
                 ];
                 for (what, r) in &cases {
                     assert_forbidden(r, NATIVE_KEY, &format!("{key} {what} ctype={ctype:?}"));
@@ -220,6 +224,12 @@ async fn native_shadow_a_more_specific_definition_under_a_deny_native_is_refused
             assert_forbidden(&post, NATIVE_SHADOW, &format!("{what} ({route} over {native}) POST /v1/modules"));
             let put = call(&rg.st, "PUT", &format!("/v1/{e}/code"), Some(&token("alice")), ctype, b"junk".to_vec()).await;
             assert_forbidden(&put, NATIVE_SHADOW, &format!("{what} ({route} over {native}) PUT :verb/code"));
+            // A rollback defines code at the route, and a policy write at a route with no definition of its own
+            // creates one; both would shadow.
+            let roll = call(&rg.st, "POST", &format!("/v1/{e}/rollback"), Some(&token("alice")), ctype, br#"{"sha256":"x"}"#.to_vec()).await;
+            assert_forbidden(&roll, NATIVE_SHADOW, &format!("{what} ({route} over {native}) POST :verb/rollback"));
+            let pol = call(&rg.st, "PUT", &format!("/v1/{e}/policy"), Some(&token("alice")), ctype, br#"{"execute":["public"]}"#.to_vec()).await;
+            assert_forbidden(&pol, NATIVE_SHADOW, &format!("{what} ({route} over {native}) PUT :verb/policy"));
         }
         assert_eq!((rg.fault.deployment_reads(), rg.fault.route_scans()), reads, "{what}: the refusal read the store");
         assert!(stored_routes(&rg).is_empty(), "{what}: a refused definition was stored");
@@ -236,14 +246,17 @@ async fn native_shadow_the_refusal_does_not_depend_on_who_asks() {
     }
 }
 
-/// A removal is never refused as a shadowing: whatever a delete at a shadowing route answers (the route holds no
-/// definition here), it is not the shadowing refusal. Removing a stored shadowing definition is pinned below.
+/// A removal or an edit of an existing definition is never refused as a shadowing: whatever a delete or a props
+/// write at a shadowing route answers (the route holds no definition here), it is not the shadowing refusal.
+/// Removing a stored shadowing definition is pinned below.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_removal_at_a_shadowing_route_is_not_refused_as_shadowing() {
     let rg = rig();
     let r = call(&rg.st, "DELETE", &format!("/v1/{}/code", enc("feed/7:tally")), Some(&token("alice")), None, Vec::new()).await;
     assert_ne!(r.json["detail"], NATIVE_SHADOW, "a removal was refused as a shadowing: {}", r.text);
     assert_ne!(r.json["detail"], NATIVE_KEY, "a removal was refused as a native-key write: {}", r.text);
+    let r = call(&rg.st, "PUT", &format!("/v1/{}/props", enc("feed/7:tally")), Some(&token("alice")), Some("application/json"), br#"{"dataProperties":[]}"#.to_vec()).await;
+    assert_ne!(r.json["detail"], NATIVE_SHADOW, "a props write was refused as a shadowing: {}", r.text);
 }
 
 // ---- a definition that is not more specific, or not related, is unaffected -----------------
@@ -339,6 +352,8 @@ async fn native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_remove
         assert_forbidden(&put, NATIVE_SHADOW, &format!("{route}: replacement by PUT code"));
         assert_ne!(who_answers(&rg, &concrete).await, NATIVE_BODY, "{route}: a refused replacement displaced the record");
 
+        let pol = call(&rg.st, "PUT", &format!("/v1/{}/policy", enc(route)), Some(&token("alice")), Some("application/json"), br#"{"execute":["public"]}"#.to_vec()).await;
+        assert!(pol.status.is_success(), "{route}: its owner edits the policy of the record that already wins: {} {}", pol.status, pol.text);
         let del = call(&rg.st, "DELETE", &format!("/v1/{}/code", enc(route)), Some(&token("alice")), None, Vec::new()).await;
         assert!(del.status.is_success(), "{route}: its owner removes it: {} {}", del.status, del.text);
         assert_eq!(who_answers(&rg, &concrete).await, NATIVE_BODY, "{route}: the native answers once it is gone");
@@ -347,26 +362,48 @@ async fn native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_remove
     }
 }
 
-/// An exact-key record stored before the native was registered keeps winning and cannot be written by any path.
+/// A policy write at an allow native's more specific route is not refused as a shadowing (the allow opt-in).
 #[tokio::test(flavor = "multi_thread")]
-async fn native_shadow_a_stored_exact_key_definition_keeps_winning_and_takes_no_write() {
+async fn native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_route() {
+    let rg = rig();
+    let r = call(&rg.st, "PUT", &format!("/v1/{}/policy", enc("open/7:tally")), Some(&token("alice")), Some("application/json"), br#"{"execute":["public"]}"#.to_vec()).await;
+    assert_ne!(r.json["detail"], NATIVE_SHADOW, "{}", r.text);
+}
+
+/// An exact-key record stored before the native was registered is dormant. The native answers at that key,
+/// discovery lists the route once and as the native, no write path reaches the record, and it answers again once
+/// the native is no longer registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_write() {
     let Some(w) = wc() else { return };
     let mem: Arc<dyn Store> = Arc::new(MemStore::new());
     let first = rig_over(mem.clone(), &[]);
     let up = upload(&first, &token("alice"), DENY, w.clone()).await;
     assert_eq!(up.status, StatusCode::CREATED, "seed: {}", up.text);
 
-    let rg = rig_over(mem, &[(DENY, None)]);
-    assert_ne!(who_answers(&rg, "feed/1:tally").await, NATIVE_BODY, "the stored record keeps winning at its own key");
+    let rg = rig_over(mem.clone(), &[(DENY, None)]);
+    assert_eq!(who_answers(&rg, "feed/1:tally").await, NATIVE_BODY, "the native answers at its own key");
+    let disc = call(&rg.st, "GET", "/.well-known/restact", Some(&token("alice")), None, Vec::new()).await;
+    let listed: Vec<&Value> = disc.json["verbs"].as_array().unwrap().iter().filter(|v| v["route"] == DENY).collect();
+    assert_eq!(listed.len(), 1, "the route lists once: {}", disc.text);
+    assert_eq!(listed[0]["ownedByCaller"], false, "and as the native, not as alice's record: {}", disc.text);
     let e = enc(DENY);
     let cases = [
         ("POST", upload_path(DENY), Some("application/wasm"), w.clone()),
         ("PUT", format!("/v1/{e}/code"), Some("application/wasm"), w.clone()),
+        ("DELETE", format!("/v1/{e}/code"), None, Vec::new()),
         ("PUT", format!("/v1/{e}/policy"), Some("application/json"), br#"{"execute":["public"]}"#.to_vec()),
+        ("PUT", format!("/v1/{e}/props"), Some("application/json"), br#"{"dataProperties":[]}"#.to_vec()),
+        ("POST", format!("/v1/{e}/rollback"), Some("application/json"), br#"{"sha256":"x"}"#.to_vec()),
     ];
     for (m, p, c, b) in cases {
         let r = call(&rg.st, m, &p, Some(&token("alice")), c, b).await;
         assert_forbidden(&r, NATIVE_KEY, &format!("{m} {p}"));
     }
-    assert_ne!(who_answers(&rg, "feed/1:tally").await, NATIVE_BODY, "a refused write displaced the record");
+    assert_eq!(who_answers(&rg, "feed/1:tally").await, NATIVE_BODY, "a refused write displaced the native");
+    assert_eq!(stored_routes(&rg).len(), 1, "the record is still stored");
+
+    // A host that does not register the native serves the record again.
+    let after = rig_over(mem, &[]);
+    assert_ne!(who_answers(&after, "feed/1:tally").await, NATIVE_BODY, "the stored record is live again");
 }

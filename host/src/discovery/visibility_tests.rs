@@ -124,7 +124,7 @@ fn deploy_fixtures(exec: &dyn Executor, owner: &str, open: bool) {
     put("vis-h:onChange", pol(owner, &["public"], &["public"]), &[], true);
     put("vis-h:onCreate", pol(owner, &["public"], &["public"]), &[], false);
     put("vis-h:onDelete", Policy::owner_only(owner), &[], true);
-    // A native default and an owner-only upload at one route: one entry, the upload's, on its own policy.
+    // A native and a stored owner-only upload at one route: one entry, the native's.
     put("vis-s:run", Policy::owner_only(owner), &[], false);
 }
 
@@ -661,28 +661,27 @@ async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
 
 // ---- check 9: shadowing and pausing ------------------------------------------------------
 
-/// A native default and an owner-only upload at one route list as one entry, the definition that
-/// resolution selects (the upload): alice lists it, bob is shown nothing for the route (the public
-/// native default does not run for him, so it is not listed in its place) and is refused a call.
+/// A native and a stored owner-only upload at one route list as one entry, the native (the upload is
+/// dormant): both callers see it as not theirs, and the native answers both, so the upload's owner-only
+/// policy neither hides the route nor refuses bob.
 #[tokio::test]
 async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
     for process in backends() {
         let w = world(process, Cfg { mcp: true, ..Default::default() });
         let b = w.backend;
-        let entries = |v: &Value| -> Vec<String> {
-            let mut m: Vec<String> = v["verbs"].as_array().unwrap().iter().filter(|e| e["route"] == "vis-s:run").map(|e| e["verb"]["sourceMediaType"].as_str().unwrap().to_string()).collect();
-            m.sort();
-            m
-        };
+        let entries = |v: &Value| -> Vec<bool> { v["verbs"].as_array().unwrap().iter().filter(|e| e["route"] == "vis-s:run").map(|e| e["ownedByCaller"].as_bool().unwrap()).collect() };
         let (_, _, bob) = w.disc(Some(&tok("bob"))).await;
-        assert!(entries(&bob).is_empty(), "{b}: bob may not run the upload and the native default is shadowed: {:?}", entries(&bob));
+        assert_eq!(entries(&bob), vec![false], "{b}: one entry for the route, the native");
         let facet = mcp(&w, Some(&tok("bob")), call_body(1, "list_verbs", json!({}))).await;
-        assert!(entries(&facet["result"]["structuredContent"]).is_empty(), "{b}: list_verbs agrees with discovery: {facet}");
-        let (s, _, body) = w.call("POST", "/v1/vis-s:run", Some(&tok("bob")), &[], b"{}").await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "{b}: bob's call is refused, never answered by the native default: {}", String::from_utf8_lossy(&body));
-        assert!(!String::from_utf8_lossy(&body).contains("native"), "{b}: the native default's body must not reach bob");
+        assert_eq!(entries(&facet["result"]["structuredContent"]), vec![false], "{b}: list_verbs agrees with discovery: {facet}");
+        // The isolation worker here registers no native, so only the in-process cell can see the native answer.
+        if !process {
+            let (s, _, body) = w.call("POST", "/v1/vis-s:run", Some(&tok("bob")), &[], b"{}").await;
+            assert_eq!(s, StatusCode::OK, "{b}: the native answers bob: {}", String::from_utf8_lossy(&body));
+            assert_eq!(&body[..], b"native", "{b}: the dormant upload does not answer");
+        }
         let (_, _, alice) = w.disc(Some(&tok("alice"))).await;
-        assert_eq!(entries(&alice), vec!["application/wasm".to_string()], "{b}: one entry for the route, the upload that runs");
+        assert_eq!(entries(&alice), vec![false], "{b}: the native is not alice's even though she stored the dormant record");
     }
 }
 
@@ -948,8 +947,8 @@ async fn a_shadow_and_its_template_each_carry_their_owners_bit() {
     }
 }
 
-/// At most one entry per route: with a native default and an upload at one pattern, discovery and
-/// the facet's `list_verbs` list the upload (the definition that runs) once, with its marker.
+/// At most one entry per route: with a native and a stored upload at one pattern, discovery and
+/// the facet's `list_verbs` list the native (the definition that runs) once, not owned by the caller.
 #[tokio::test]
 async fn a_route_with_a_native_default_and_an_upload_has_one_entry_with_the_uploads_marker() {
     for process in backends() {
@@ -964,8 +963,8 @@ async fn a_route_with_a_native_default_and_an_upload_has_one_entry_with_the_uplo
             }
             let hits: Vec<&Value> = verbs.as_array().unwrap().iter().filter(|e| e["route"] == "vis-s:run").collect();
             assert_eq!(hits.len(), 1, "{b}: {what}: one entry for vis-s:run: {hits:?}");
-            assert_eq!(hits[0]["verb"]["sourceMediaType"], "application/wasm", "{b}: {what}: the upload is the entry that runs");
-            assert_eq!(hits[0]["ownedByCaller"], true, "{b}: {what}: alice deployed the upload");
+            assert_ne!(hits[0]["verb"]["sourceMediaType"], "application/wasm", "{b}: {what}: the native is the entry that runs");
+            assert_eq!(hits[0]["ownedByCaller"], false, "{b}: {what}: the dormant upload's owner does not own the native");
         }
     }
 }

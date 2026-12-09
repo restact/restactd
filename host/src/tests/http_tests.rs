@@ -3121,9 +3121,9 @@ async fn anonymous_open_redeploy_unchanged() {
 }
 
 /// A native verb's own key takes no write, whatever its write policy and whatever its `shadow` setting (ADR-0052
-/// sub-decision 2, as amended): an embedder-opened native (`write: public`) used to accept a replacement from any
-/// caller through the ADR-0060 D1 write-ACL path, and now refuses it like a stock one. The refusal is a 403 on an
-/// authenticated host and on an anonymous-open one, for `POST /v1/modules` and `DELETE :verb/code` alike.
+/// sub-decision 2): an embedder-opened native (`write: public`) refuses a replacement from any caller, like a
+/// stock one, so the native's `write` policy never gates a native key. The refusal is a 403 on an authenticated
+/// host and on an anonymous-open one, for `POST /v1/modules` and `DELETE :verb/code` alike.
 #[tokio::test]
 async fn native_key_takes_no_write_whatever_its_write_policy() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -18604,9 +18604,9 @@ async fn no_exposure_window_during_owner_replacement() {
     assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
 }
 
-/// D3 — a native default's own key takes no write (ADR-0052, amended), so no upload keeps a native's
-/// policy any more: the native key is refused, and an upload at a more specific route the native allows is
-/// a fresh verb, born owner-only, whatever the native's audience.
+/// D3 — a native's own key takes no write (ADR-0052), so no upload inherits a native's policy: the native
+/// key is refused, and an upload at a more specific route the native allows is a fresh verb, born owner-only,
+/// whatever the native's audience.
 #[tokio::test]
 async fn upload_at_a_native_key_is_refused_and_a_shadow_is_born_private() {
     let comp = component_with_no_imports();

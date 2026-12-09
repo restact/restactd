@@ -41,7 +41,7 @@ it treat unadvertised features as absent too.
 Each entry of the discovery `verbs` array is built by one function, `verb_entry_json`, which both discovery and the `/mcp`
 facet's `list_verbs` call. It adds `ownedByCaller` (feature `verb-owned-by-caller`, ADR-0191) beside `route` and
 `verb`: the caller compared with the stored owner, false for anonymous, never inside the descriptor that `meta` and
-`/openapi.json` reuse. The entry is true only when `DeployedVerb.owner_authored` also holds: the record's `code_written_by`, `declarations_written_by` and `props_written_by` all name its owner (ADR-0191 D7), refreshed by each write of their kind and set by `apply_writers` beside `apply_history`, with an empty one meaning another principal's. `Registry::descriptors` yields one entry per route (an upload over a native default).
+`/openapi.json` reuse. The entry is true only when `DeployedVerb.owner_authored` also holds: the record's `code_written_by`, `declarations_written_by` and `props_written_by` all name its owner (ADR-0191 D7), refreshed by each write of their kind and set by `apply_writers` beside `apply_history`, with an empty one meaning another principal's. `Registry::descriptors` yields one entry per route (at a native's key, the native; a record stored there is dormant).
 
 Every check id maps to the specification document and section that define it
 (`conformance/src/checkdocs.rs`), and the report label comes from that table. `--profile core`

@@ -98,6 +98,9 @@ run_matrix() {  # run_matrix <label> [extra env...]
   body "[$label] a write at a native's own key is refused" 'provided by the server' -X POST -H "$W" --data-binary x "$B/v1/modules?verb=notes/{id}:get&kind=function"
   code "[$label] a write at a native's own key is 403" 403 -X DELETE "$B/v1/notes/{id}:get/code"
   body "[$label] a more specific upload over a deny native is refused" 'covers this route' -X POST -H "$W" --data-binary x "$B/v1/modules?verb=notes/1:get&kind=function"
+  body "[$label] a props write at a native's own key is refused" 'provided by the server' -X PUT -H 'Content-Type: application/json' --data-binary '{"dataProperties":[]}' "$B/v1/notes/{id}:get/props"
+  body "[$label] a rollback at a native's own key is refused" 'provided by the server' -X POST -H 'Content-Type: application/json' --data-binary '{"sha256":"x"}' "$B/v1/notes/{id}:get/rollback"
+  body "[$label] a policy write that would create a shadow is refused" 'covers this route' -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":["public"]}' "$B/v1/notes/1:get/policy"
   code "[$label] the opted-in demo native admits a more specific upload (it reaches the body check)" 400 -X POST -H "$W" --data-binary x "$B/v1/modules?verb=ctr/1:bump&kind=action"
   # Phase 4: the native verb negotiates its Content-Type on Accept. (In-process only —
   # the request context does not cross to an isolation worker; there it falls back to

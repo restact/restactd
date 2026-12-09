@@ -117,25 +117,32 @@ The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT
    - *A write at the native's own key* (same pattern and name) is refused `403` `forbidden` with the
      fixed detail "the verb at this route is provided by the server and cannot be written", whatever the
      native's `write` policy or opt-in. It covers `POST /v1/modules`, `PUT :verb/code`,
-     `DELETE :verb/code` and `PUT :verb/policy`, and reads only the route and the registry. This
-     removes ADR-0060 D1's path where a replacement at a native key passed the native's `write`
-     policy. A stored record at a native's exact key that predates the registration keeps winning and
-     takes no write either, the owner's `DELETE` included; `POST /admin/reset` or removing the native's
-     registration clears it.
+     `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` and `POST :verb/rollback`, and reads only
+     the route and the registry. This removes ADR-0060 D1's path where a replacement at a native key
+     passed the native's `write` policy. At its exact key the native is the definition (parity with
+     restact-js ADR 0040 section 3): a stored record there that predates the registration is dormant. It
+     is never resolved, listed in discovery or `/openapi.json`, or served, and no HTTP write reaches it,
+     the owner's `DELETE` included. It becomes live again when the host stops registering the native,
+     and `POST /admin/reset` clears it.
    - *A more specific definition* (same verb name, agreeing with the native segment by segment, each pair
      equal or either `{id}`, and either deeper than the native or of the same depth with the literal
      where the native has `{id}` at the first differing segment) is refused `403` `forbidden`, "a
-     server-provided verb covers this route", through `POST /v1/modules` and `PUT :verb/code`, unless the
+     server-provided verb covers this route", through `POST /v1/modules`, `PUT :verb/code`,
+     `POST :verb/rollback` and a `PUT :verb/policy` at a route with no definition of its own (it creates one,
+     ADR-0108 D11; a registry-only check, so a multi-node host whose registry lags a peer's upload refuses
+     it, failing closed), unless the
      native was registered with `NativeVerbSpec::shadow(Shadow::Allow)`. `Shadow::Deny` is the default
      and `Shadow` is exported from the crate root. With `Allow` the definition is admitted under every
-     other rule and wins where resolution says. A removal is never refused as a shadow. A stored
-     definition that already wins over a `Deny` native when the host starts keeps winning; its owner can
-     remove it but not replace it.
+     other rule and wins where resolution says. A removal, or a policy or props write on a definition that
+     already exists, is never refused as a shadow. A stored definition at a more specific route that
+     already wins over a `Deny` native when the host starts keeps winning; its owner can remove it but
+     not replace it.
    - *Order.* Both refusals follow the existing management order: the anonymous refusal (`401` on an
      authenticated host), the parameter and route checks (spelling, length, and the root-scope gate for
      a root-scope code write), then this refusal, before the media type, the body, the quota and every
-     store read. The `PUT :verb/policy` and `DELETE :verb/code` refusals sit at the same point of the
-     property plane, ahead of the multi-node refresh.
+     store read. The verb-property refusals run in `handle_v1` right after the parameter check, before the
+     per-principal slot, the plan hop and the wasm permit, so they spend no quota and read no store, and
+     ahead of the multi-node refresh.
    - Neither detail names a native route. The demo's `ctr/{id}:bump` is registered with `Allow`, since
      the demo relies on overriding it; every other native registered by the host itself keeps `Deny`.
    - No discovery token is added: restact-js advertises none for this rule, and a host that registers no
