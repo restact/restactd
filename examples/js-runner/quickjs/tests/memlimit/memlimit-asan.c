@@ -706,7 +706,7 @@ static void cae8e980_atom_allocation_failure(void)
         "var caught = 'none';\n"
         "try {\n"
         "    var keep = [];\n"
-        "    for (var i = 0; i < 4000; i++) {\n"
+        "    for (var i = 0; i < 500; i++) {\n"
         "        var o = {};\n"
         "        o['k' + i] = i;\n"
         "        keep.push(o);\n"
@@ -715,7 +715,9 @@ static void cae8e980_atom_allocation_failure(void)
         "    caught = typeof e;\n"
         "}\n"
         "caught;\n";
-    enum { count = 3000 };
+    /* A new context holds 589 atoms. 500 keys, or 300 names and 300 strings, take the atom array through two
+       growths and the hash table through one resize; the cost grows with the square of the allocations. */
+    enum { count = 300 };
     char *src, *p;
     long n, requests;
     int i;

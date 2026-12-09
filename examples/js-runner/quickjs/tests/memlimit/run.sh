@@ -40,7 +40,8 @@ for c in "${cells[@]}"; do
   if out="$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:handle_abort=1 UBSAN_OPTIONS=print_stacktrace=1 timeout 600 "$bin" "$c" 2>&1)"; then
     echo "PASS $c"
   else
-    echo "FAIL $c: $(printf '%s\n' "$out" | grep -m1 -E 'ERROR: AddressSanitizer|runtime error|Assertion|LeakSanitizer|no such cell|^(case|source) ' || echo "exit $?")"
+    rc=$?
+    echo "FAIL $c: $(printf '%s\n' "$out" | grep -m1 -E 'ERROR: AddressSanitizer|runtime error|Assertion|LeakSanitizer|no such cell|^(case|source) ' || { [ "$rc" = 124 ] && echo "timed out after 600 s" || echo "exit $rc"; })"
     fail=1
   fi
 done
