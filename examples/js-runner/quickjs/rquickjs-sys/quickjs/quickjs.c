@@ -9675,15 +9675,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
 #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
 #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
-#define JS_POLL_FUEL_JSON_CALL   7200 /* a JSON.stringify call, apart from the members, elements and characters charged below: its stack, wrapper, gap and buffer (4,900 fuel for undefined, 6,000 for a number, 9,400 for {}) */
+#define JS_POLL_FUEL_JSON_CALL   7200 /* a JSON.stringify call, apart from the members, elements and characters charged below: its stack, wrapper, gap and buffer (4,800 fuel for undefined, 5,900 for a number, 10,700 for {}) */
 #define JS_POLL_FUEL_JSON_QUOTE   120 /* a character of 8-bit text quoted into the output (116 measured) */
 #define JS_POLL_FUEL_JSON_QUOTE_WIDE 130 /* and of wide text (125) */
 #define JS_POLL_FUEL_JSON_ESCAPE   45 /* a character written as \" or \\ or \n and the like, beside that (40 for 8-bit text, 45 for wide) */
 #define JS_POLL_FUEL_JSON_UNICODE 2000 /* a control character or a lone surrogate written as \uXXXX through snprintf, beside that (1,790 and 1,810 in one call, 2,040 in a loop of them) */
-#define JS_POLL_FUEL_JSON_FREE_KEY 2000 /* what a member's charge (eight units, 6,400 fuel) leaves unspent of the quoting of its key and value: the member costs 3,960 fuel apart from the characters ({a:'b'} is 4,252) */
-#define JS_POLL_FUEL_JSON_FREE_ELEMENT 4000 /* the same for a string element: its charge is eight units, the element 1,840 fuel apart from the characters (['b'] is 1,982 above []) */
-#define JS_POLL_FUEL_JSON_FREE_TOP 1000 /* the same for the string a call is given: the call charge less the 5,850 fuel of JSON.stringify('abc') apart from its characters */
-#define JS_POLL_FUEL_JSON_REPLACER 1600 /* a replacer array, beside the call: its list, its length and the names it skips (760 fuel for the list; 10,300 in all for an empty list over {} against 9,600 without one) */
+#define JS_POLL_FUEL_JSON_FREE_KEY 2000 /* what a member's charge (eight units, 6,400 fuel) leaves unspent of the quoting of its key and value, near the 1,600 it leaves: the member costs 4,815 fuel apart from the characters ({a:'b'} is 5,109) */
+#define JS_POLL_FUEL_JSON_FREE_ELEMENT 4000 /* the same for a string element: its charge is eight units, the element 2,345 fuel apart from the characters (['b'] is 2,492 above []) */
+#define JS_POLL_FUEL_JSON_FREE_TOP 1000 /* the same for the string a call is given: the call charge less the 5,626 fuel of JSON.stringify('abc') apart from its characters */
+#define JS_POLL_FUEL_JSON_REPLACER 1600 /* a replacer array, beside the call: its list and its length (about 200 fuel with no names; each name it holds costs 1,500 to 2,500 more) */
 #define JS_POLL_FUEL_JSON_WIDEN     45 /* a character of the output widened to 16 bits by a copy (43 measured) */
 #define JS_POLL_JSON_WIDEN_MAX 16384 /* characters of the output widened per charge */
 #define JS_POLL_FUEL_JSON_COUNT 32 /* a character of 8-bit text counted for the length of its quoted form, before it is quoted (31 measured) */

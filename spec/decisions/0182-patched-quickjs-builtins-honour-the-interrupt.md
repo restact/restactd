@@ -211,9 +211,9 @@ error and `InternalError` stay with the engine's stop after the first refused al
 - **Fuel with a seed.** Fuel can differ by a few steps between runs; it is deterministic for a script, an input, a runner
   build and a seed. The cost gate and every fuel-exact test pin the seed through the WASI random source, for both runners.
 - **The drop list.** Upstream carries 0022 and 0026 (its keyed hash mixes every bit of a numeric key), 0040, 0044, 0048, 0049,
-  0054, 0094 and restactd#2036's 0096 to 0098, so the series omits them. 0041, 0042, 0045, 0046 and 0047 keep only what upstream
+  0054, 0094, restactd#2036's 0096 to 0098 and 0100 (quickjs-ng#1929), so the series omits them. 0041, 0042, 0045, 0046 and 0047 keep only what upstream
   lacks; 0002 is re-derived, 0007, 0008 and 0024 rebased onto upstream's `memchr` scan and string hash cache, 0033 hand-ported.
-  0101 to 0103 are ours (0102, 0103: ADR-0179 D9). `quickjs/README.md` has the table.
+  0099 and 0101 to 0103 are ours (0102, 0103: ADR-0179 D9). `quickjs/README.md` has the table.
 
 The D7 follow-up "hash flooding of the atom table and Map/Set" is addressed for Map and Set keys, with cells over crafted
 string and number keys; the other tables are keyed by construction and have no flood cell. A verb keeps the runner its record
@@ -268,12 +268,7 @@ stays as strict as it is; no change to what is compiled or how.
 Approved by Christopher Byrd, 2026-12-03: `ab_transfer/2047` and `/2049` at 2.1% (measured +2.01%, 131 fuel on 129,702).
 Patch 0092's parser fix moves the row by +970 fuel and 0090's by
 -839: a data-layout step, not work on the call.
-Approved by Christopher Byrd, 2026-12-09: patch 0099's output buffer grows by `realloc`, as every other string's does, with a
-charge and a poll after each growth copy over a megabyte and a widening converted in place in charged pieces (option (a) of
-the review of #2042). The one stretch this leaves, a buffer of a few MiB copied whole, is
-[#1578](https://github.com/restact/restactd/issues/1578): `json_stringify_array_of_four_1mi_strings_in_a_loop` holds under
-20M fuel between clock reads, citing it, and every other cell keeps the 10M ceiling. Moving that copy in pieces without a
-second block is option (c), a #1578 follow-up.
+Approved by Christopher Byrd, 2026-12-09: patch 0099's output buffer grows by `realloc` like every other string's, charged and polled after each growth copy over a megabyte, a widening converted in place in charged pieces (option (a) of the review of #2042). The one stretch left, a buffer of a few MiB copied whole, is [#1578](https://github.com/restact/restactd/issues/1578): `json_stringify_array_of_four_1mi_strings_in_a_loop` holds under 20M fuel citing it, every other cell keeps 10M; moving it in pieces without a second block is option (c), a #1578 follow-up.
 
 Approved by Christopher Byrd, 2026-12-03: the cost differential gates each row on the median over heap offsets, because
 heap-address hashing makes one layout noisy by about 1 to 1.5 points (Consequences). No budget and no limit goes up.

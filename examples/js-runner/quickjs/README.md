@@ -39,6 +39,7 @@ part is reduced to what is left, and says so in its header.
 | 0102 | After the first refused allocation the engine ends the call at the next poll, on return from a native call and at entry to a catch or finally handler, a finally entered on a normal completion included (`OP_gosub`). An opcode that ignores a refusal lets straight-line bytecode run up to the next of those, with no call, loop or handler, and the answer is `507`; the opcode-level sites that ignore a refusal (`js_function_set_properties`, `js_closure`, `js_op_define_class`, `build_for_in_iterator`, `js_dynamic_import`, `reset_weak_ref`) are named in the patch body and ADR-0179 D9. A stack overflow keeps 0033's poll. | Ours; upstream's uncatchable out of memory error is not enough, since a few builtins take any exception (ADR-0179 D9). `JS_HasHeapRefused` and `JS_ResetStopping` are declared by the embedder. |
 | 0103 | Throw an error made at context creation, marked uncatchable, where an error object cannot be allocated. | Ours; upstream throws a catchable `null` there. |
 | 0022, 0026 | Mix the high bits of a number key's hash. | Dropped: `c8b37fa` keys every Map and Set key. |
+| 0100 | Do not append in place to a string that is an atom. | Dropped: `5da8258` (quickjs-ng#1929) is in `d06a85c`; its cell stays. |
 | 0040, 0044, 0048, 0049, 0054, 0094 | Fork and upstream use-after-free and slice fixes. | Dropped: `16ae782`, `4589fdb`, `b15a5f1`, `b3f3934`, `9520aeb`, `25a005b`. |
 | 0096-0098 | Three memory fixes of restactd#2036 (`3d5cb14`, `e22ce4d`, `081d50c`). | Upstream; not in this series. |
 | 0041 | Verify the return address of a finally block. | Reduced: `01df546` refuses `new super()`; the return-address check stays as defence in depth. |
@@ -78,7 +79,7 @@ its patch, 0094, is gone. None of the fixes in 0086 to 0093 is in the base.
 
 Patch 0099 charges what `JSON.stringify` spends: the call itself (7,200 fuel), and the quoting of every string and key it writes,
 which it now writes straight into the output buffer in chunks of 256 characters; the buffer's growth for a long output is a realloc
-whose copy is charged after it, and a growth that widens it converts it in place in charged pieces. Patch 0100 is quickjs-ng's fix (#1929) for appending in place to a string that is still an atom.
+whose copy is charged after it, and a growth that widens it converts it in place in charged pieces.
 
 ## The check
 
