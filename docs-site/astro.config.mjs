@@ -21,7 +21,7 @@ import {
 /* Deployment shape is a knob. GitHub Pages under a project repo serves at
    https://<owner>.github.io/<repo>/, and the workflow passes DOCS_SITE and DOCS_BASE from
    actions/configure-pages. The defaults are that same deployed shape, so a local build matches. */
-const site = process.env.DOCS_SITE ?? 'https://stackumi.github.io';
+const site = process.env.DOCS_SITE ?? 'https://restact.github.io';
 const base = process.env.DOCS_BASE ?? '/restactd';
 
 const manifest = JSON.parse(

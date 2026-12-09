@@ -6,7 +6,7 @@
 # advertises it), a provenance read returns {created, updated:{subject, actor?, at}}, a
 # stranger is refused exactly as a plain GET refuses, get_verb carries `boundVia` for an
 # elevated verb written under a delegated token, and a bound token's write becomes a tool
-# error whose neutral wording says a delegation refused the call (stackumi/restactd#270). Written BEFORE the implementation (TDD): every round
+# error whose neutral wording says a delegation refused the call (restact/restactd#270). Written BEFORE the implementation (TDD): every round
 # below that needs the new tool is red until it lands.
 #
 # Port/kill discipline: own ports, killed only by the PID recorded (`stop_host`, STUB_PID).
@@ -280,7 +280,7 @@ run_delegation_round() {
     bad "forged delegation-bound mis-rendered: $(tool_text) / $BODY"
   fi
   mcp_stop
-  # stackumi/restactd#270 (ADR-0109 D6 c): a PAUSED stamp. Alice deletes the write grant that
+  # restact/restactd#270 (ADR-0109 D6 c): a PAUSED stamp. Alice deletes the write grant that
   # stamped demo:stamped (boundVia bob); the elevated verb pauses for everyone. Positive control:
   # it ran before the revocation. The tool error must carry the host's own paused-stamp detail
   # (its owner re-saving it ends the pause) under the neutral wording, never "ask the user".

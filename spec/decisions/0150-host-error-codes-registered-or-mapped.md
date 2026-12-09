@@ -12,7 +12,7 @@ summary: >-
 **Status.** Accepted 2026-11-05 by Chris Byrd on restactd#1088; documented 2026-11-09. **Origin.** restactd#1088.
 **Feature token:** none; each registered code is covered by the feature that defines its condition. **No `wit/`,
 x-restact schema or feature-token change.** The core and connectors drafts register the codes (the spec change is
-stackumi/restact#84, merged).
+restact/restact#84, merged).
 
 **What this ADR amends**
 

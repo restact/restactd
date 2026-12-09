@@ -13,6 +13,8 @@
 //! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd --test adr0119_compile_cache_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
@@ -20,10 +22,10 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type Log = Arc<Mutex<Vec<u8>>>;
+use drained::Log;
 
 /// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
 /// without them refuses to start.
@@ -35,21 +37,6 @@ const WASI_CAP_ENV: [(&str, &str); 6] = [
     ("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096"),
     ("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000"),
 ];
-
-fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let log2 = log.clone();
-    let h = std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => log2.lock().expect("log").extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    (log, h)
-}
 
 /// One `request` frame: u32 big-endian length (type byte plus payload), type byte 0, the JSON.
 fn request_frame(json: &str) -> Vec<u8> {
@@ -104,19 +91,21 @@ fn boot(data: &Path, env: &[(&str, &str)], remove: &[&str], stay_up: Duration) -
         cmd.env_remove(k);
     }
     let mut child: Child = cmd.spawn().expect("spawn restactd");
-    let (stdout, r1) = drain(child.stdout.take().unwrap());
-    let (stderr, r2) = drain(child.stderr.take().unwrap());
+    let (stdout, mut r1) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut r2) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(120);
     let outcome = loop {
         if let Ok(Some(st)) = child.try_wait() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut r1, &stdout, "stdout");
+            drained::finish(&mut r2, &stderr, "stderr");
             break Outcome::Exited(st, text(&stderr));
         }
         if text(&stdout).lines().any(|l| l.starts_with("REST:ACT host on http://")) {
             std::thread::sleep(stay_up);
             let _ = child.kill();
             let _ = child.wait();
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut r1, &stdout, "stdout");
+            drained::finish(&mut r2, &stderr, "stderr");
             break Outcome::Served(text(&stderr));
         }
         if Instant::now() > deadline {
@@ -126,8 +115,6 @@ fn boot(data: &Path, env: &[(&str, &str)], remove: &[&str], stay_up: Duration) -
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let _ = r1.join();
-    let _ = r2.join();
     outcome
 }
 
@@ -373,8 +360,8 @@ fn a_worker_process_never_sweeps() {
         .spawn()
         .expect("spawn worker");
     child.stdin.take().unwrap().write_all(&request_frame(&req.to_string())).unwrap();
-    let (stdout, r1) = drain(child.stdout.take().unwrap());
-    let (stderr, r2) = drain(child.stderr.take().unwrap());
+    let (stdout, mut r1) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut r2) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
@@ -383,7 +370,8 @@ fn a_worker_process_never_sweeps() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = (r1.join(), r2.join());
+    drained::finish(&mut r1, &stdout, "stdout");
+    drained::finish(&mut r2, &stderr, "stderr");
     // stdout is one `reply` frame (type byte 3): a 4-byte length, the type, then the response.
     let raw = stdout.lock().expect("log").clone();
     assert!(raw.len() > 5 && raw[4] == 3, "the worker answered with a reply frame, proving it ran past parsing; stdout {:?}; stderr:\n{}", text(&stdout), text(&stderr));
@@ -428,8 +416,8 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
         .spawn()
         .expect("spawn worker");
     child.stdin.take().unwrap().write_all(&request_frame(&req.to_string())).unwrap();
-    let (stdout, r1) = drain(child.stdout.take().unwrap());
-    let (stderr, r2) = drain(child.stderr.take().unwrap());
+    let (stdout, mut r1) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut r2) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
@@ -441,7 +429,8 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let _ = (r1.join(), r2.join());
+    drained::finish(&mut r1, &stdout, "stdout");
+    drained::finish(&mut r2, &stderr, "stderr");
     assert!(!status.success(), "a worker with no stripe seed must exit non-zero");
     assert!(text(&stdout).is_empty(), "worker stdout carries only a response; got: {}", text(&stdout));
     assert!(text(&stderr).contains("stripe.key"), "stderr must name the seed file:\n{}", text(&stderr));
@@ -473,8 +462,8 @@ fn serve_and_probe(data: &Path, env: &[(&str, &str)], after_up: impl FnOnce()) -
         cmd.env(k, v);
     }
     let mut child: Child = cmd.spawn().expect("spawn restactd");
-    let (stdout, r1) = drain(child.stdout.take().unwrap());
-    let (stderr, r2) = drain(child.stderr.take().unwrap());
+    let (stdout, mut r1) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut r2) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut result: Result<(), String> = Err("no boot line within 30 s (hung or exited early)".into());
     'wait: while Instant::now() < deadline {
@@ -508,7 +497,8 @@ fn serve_and_probe(data: &Path, env: &[(&str, &str)], after_up: impl FnOnce()) -
     }
     let _ = child.kill();
     let _ = child.wait();
-    let _ = (r1.join(), r2.join());
+    drained::finish(&mut r1, &stdout, "stdout");
+    drained::finish(&mut r2, &stderr, "stderr");
     result.map(|()| text(&stderr)).map_err(|e| format!("{e}; stderr:\n{}", text(&stderr)))
 }
 

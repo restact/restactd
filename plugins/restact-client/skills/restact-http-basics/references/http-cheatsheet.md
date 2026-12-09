@@ -92,7 +92,7 @@ Rules that bite:
 - A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked. A member (or property) named `$serde_json::private::RawValue` is `400 invalid-input` in every JSON body the host parses, `/mcp` included.
 - A data-plane write body must carry a media type: a non-empty `PUT` with no, a blank or a malformed `Content-Type` (or more than one) → `415`, except on a path an `:update` accessor serves, which gets the body unparsed. A body-inspecting proxy in front must read bodies the same way (decoded JSON escapes, repeated names refused); see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - `POST`/`DELETE` on a plain data object with no accessor verb → `405`.
-- Per-object caps: ~1024 properties / 1 MiB (`413` beyond).
+- Per-object caps: ~1024 properties / 1 MiB (`413` beyond); a JSON document over ~1M values or ~65k non-empty objects is `400`.
 
 ## Management plane (feature `code-management`)
 
@@ -155,5 +155,5 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 | Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when the host is busy compiling, nothing was changed, so run it again; on PostgreSQL stop the other nodes and have no management writes in flight) |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; `503` (`Retry-After`) when running invocations do not drain in 10 s or the host is busy compiling, nothing was changed, so run it again (always `503` when `RESTACT_MAX_WASM_INFLIGHT` is `0` or above `4294967295`); on PostgreSQL stop the other nodes and have no management writes in flight) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

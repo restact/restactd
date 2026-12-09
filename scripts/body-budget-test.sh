@@ -28,6 +28,10 @@
 #      POST and /healthz are answered at once;
 #   S6 RESTACT_MAX_INFLIGHT_ANONYMOUS=off: all four hold (control);
 #   S7 a malformed share variable refuses boot (once);
+#   M1 with RESTACT_MCP=1, a small /mcp request is served; a tools/call whose arguments are 20000 small objects is charged past the
+#      budget and is 413 (no Retry-After) for any caller, with a body-incomplete access-log line for a verified one; a charge that fits an idle node
+#      is served, then refused beside a stalled body (429 quota against the share, 503 unavailable against the node, Retry-After: 1) and
+#      served again once the stalled body is cut; a tools/call with one long string value is served;
 #   S8 RESTACT_ACCESS_LOG=1: a refused or cut authenticated body logs `body-incomplete` with its subject and the path
 #      without its query; a completed body and an anonymous drop log none.
 set -u
@@ -444,6 +448,58 @@ anon_matrix() {
   stop_holders
 }
 
+# mcp_body KIND N FILE : a tools/call whose arguments are N small objects (KIND objects) or one long string of 8 * N characters (KIND string).
+mcp_body() {
+  case "$1" in
+    objects) awk -v n="$2" 'BEGIN{printf "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{\"v\":["; for(i=0;i<n;i++) printf "%s{\"a\":0}", (i?",":""); printf "]}}}"}' >"$3" ;;
+    string)  awk -v n="$2" 'BEGIN{printf "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{\"v\":\""; for(i=0;i<n*8-2;i++) printf "a"; printf "\"}}}"}' >"$3" ;;
+  esac
+}
+# mcp_post FILE [BEARER] : status on stdout, the response headers in $WORK/mcp.h and the body in $WORK/mcp.b.
+mcp_post() {
+  local auth=(); [ -n "${2:-}" ] && auth=(-H "Authorization: Bearer $2")
+  curl -s -D "$WORK/mcp.h" -o "$WORK/mcp.b" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    ${auth[@]+"${auth[@]}"} --data-binary @"$1" "$B/mcp"
+}
+mcp_matrix() {
+  local label="$1"; shift
+  local alice c
+  alice="$(mint alice)"
+  say "[$label] M1: /mcp charges an estimate of its parsed body to the body budget"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_MCP=1 RESTACT_ACCESS_LOG=1 RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS=$FLOOR "$@" || return
+  mcp_body objects 20000 "$WORK/mcp-objects.json"
+  mcp_body objects 4000 "$WORK/mcp-some.json"
+  mcp_body string 20000 "$WORK/mcp-string.json"
+  printf '%s' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' >"$WORK/mcp-small.json"
+  c="$(mcp_post "$WORK/mcp-small.json")"
+  case "$c" in 2??) ok "M1 a small /mcp request is served ($c)";; *) bad "M1 a small /mcp request wanted 2xx, got $c: $(head -c 200 "$WORK/mcp.b")";; esac
+  c="$(mcp_post "$WORK/mcp-string.json")"
+  case "$c" in 2??) ok "M1 a tools/call with one long string value is served ($c)";; *) bad "M1 the string body wanted 2xx, got $c: $(head -c 200 "$WORK/mcp.b")";; esac
+  # A charge past the whole budget can never be taken: 413, and no Retry-After.
+  c="$(mcp_post "$WORK/mcp-objects.json")"
+  [ "$c" = 413 ] && ok "M1 a body whose charge exceeds the budget is 413" || bad "M1 the large charge wanted 413, got $c: $(head -c 200 "$WORK/mcp.b")"
+  grep -qi '^retry-after' "$WORK/mcp.h" && bad "M1 the 413 carries Retry-After" || ok "M1 the 413 has no Retry-After"
+  c="$(mcp_post "$WORK/mcp-objects.json" "$alice")"
+  [ "$c" = 413 ] && ok "M1 the same body from a verified caller is 413" || bad "M1 the large charge from alice wanted 413, got $c: $(head -c 200 "$WORK/mcp.b")"
+  grep -q 'body-incomplete.*subject=alice\|subject=alice.*body-incomplete' "$LOG" && ok "M1 the verified caller's refusal leaves a body-incomplete line" || bad "M1 no body-incomplete line for alice in $LOG"
+  # A charge that fits an idle node waits behind a stalled body: 429 against the share, 503 against the node.
+  c="$(mcp_post "$WORK/mcp-some.json")"
+  case "$c" in 2??) ok "M1 a charge that fits is served on an idle node ($c)";; *) bad "M1 the mid body wanted 2xx on an idle node, got $c: $(head -c 200 "$WORK/mcp.b")";; esac
+  hold_n 1 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
+  sleep 1
+  c="$(mcp_post "$WORK/mcp-some.json")"
+  [ "$c" = 429 ] && ok "M1 beside a stalled body the share refuses it: 429" || bad "M1 the mid body wanted 429, got $c: $(head -c 200 "$WORK/mcp.b")"
+  grep -q '"restact_code": *"quota"' "$WORK/mcp.b" && ok "M1 restact_code quota" || bad "M1 the 429 lacks restact_code quota: $(head -c 200 "$WORK/mcp.b")"
+  grep -qi '^retry-after: 1' "$WORK/mcp.h" && ok "M1 Retry-After: 1" || bad "M1 the 429 lacks Retry-After: 1"
+  c="$(mcp_post "$WORK/mcp-some.json" "$alice")"
+  [ "$c" = 503 ] && ok "M1 beside a stalled body the node refuses a verified caller: 503" || bad "M1 the mid body from alice wanted 503, got $c: $(head -c 200 "$WORK/mcp.b")"
+  grep -q '"restact_code": *"unavailable"' "$WORK/mcp.b" && ok "M1 restact_code unavailable" || bad "M1 the 503 lacks restact_code unavailable: $(head -c 200 "$WORK/mcp.b")"
+  grep -qi '^retry-after: 1' "$WORK/mcp.h" && ok "M1 Retry-After: 1 on the 503" || bad "M1 the 503 lacks Retry-After: 1"
+  stop_holders; sleep 1
+  c="$(mcp_post "$WORK/mcp-some.json")"
+  case "$c" in 2??) ok "M1 a refusal returns its charge: the mid body is served once the stalled body is gone ($c)";; *) bad "M1 after the holder the mid body wanted 2xx, got $c";; esac
+}
+
 say "boot refusals (a malformed value is fatal, never a silent default)"
 for v in "12MiB" "" "12582911" "-1"; do refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES "$v" "refusing to start"; done
 # C10: a malformed limit variable refuses boot.
@@ -465,6 +521,8 @@ matrix inproc
 matrix isolation RESTACT_ISOLATION=process
 anon_matrix inproc
 anon_matrix isolation RESTACT_ISOLATION=process
+mcp_matrix inproc
+mcp_matrix isolation RESTACT_ISOLATION=process
 
 say "[inproc] RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0: the budget still bounds the bytes"
 start_host RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0 && {

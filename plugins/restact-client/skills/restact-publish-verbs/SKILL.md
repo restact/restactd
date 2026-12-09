@@ -55,7 +55,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > **The `restact` CLI.** Deploys use `restact deploy`. Point it at a server with
 > `--url <base-url>` or `RESTACT_URL`, and give it a token in `RESTACT_TOKEN`
 > (never on the command line). If `restact` is not on `PATH`, install it with
-> `cargo install --locked --git https://github.com/stackumi/restactd restact`. The
+> `cargo install --locked --git https://github.com/restact/restactd restact`. The
 > plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
 
 > On a grant context, a deploy answers `403` `delegation-bound` while the grant is read-only. Ask the user to run

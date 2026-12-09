@@ -1305,6 +1305,32 @@ fn reads_of(rig: &Rig, path: &str) -> usize {
     rig.fault.as_ref().expect("a fault store").recorded_reads().iter().filter(|(op, p, _)| *op == "get_attrs" && p == path).count()
 }
 
+/// A policy that names one `readers:` object in several entries costs one read of it per delivery, before the
+/// signature is checked, however many entries there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_readers_entries_cost_one_pre_signature_read_per_delivery() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(be) }) else { return };
+        let (g, acl) = gated_with_readers_gate(&rig, RUN).await;
+        // The object is readable by its owner alone, so no entry admits the anonymous sender and every one is evaluated.
+        let r = send(&rig.st, "PUT", &format!("/v1/{acl}"), Some(&token("alice")), "application/json", json_bytes(&json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})), &[]).await;
+        assert!(r.status.is_success(), "setup: the readers object's policy: {} {}", r.status, r.text);
+        let mut execute: Vec<String> = (0..4).map(|_| format!("readers:{acl}")).collect();
+        execute.push("public".to_string());
+        let r = send(&rig.st, "PUT", &format!("/v1/{}/policy", g.route), Some(&token("alice")), "application/json", json_bytes(&json!({"execute": execute})), &[]).await;
+        assert!(r.status.is_success(), "setup: the execute policy: {} {}", r.status, r.text);
+        let body = br#"{"d":1}"#;
+        let junk = github("another-key-another-key-0000", body);
+        rig.fault.clone().expect("a fault store").record_reads();
+
+        for n in 1..=2 {
+            let r = deliver(&rig.st, &g.route, body, &junk).await;
+            assert_signature_invalid(&r, "does not match", &format!("[{be:?}] delivery {n}"));
+            assert_eq!(reads_of(&rig, &acl), n, "[{be:?}] delivery {n}: one read of the readers object per delivery, four entries");
+        }
+    }
+}
+
 /// A full limiter refuses a junk-signature delivery `503` after the wait and reads nothing; once it frees, the
 /// same delivery gets its signature refusal, so the reads were skipped for the limiter and nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

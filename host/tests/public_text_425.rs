@@ -9,6 +9,8 @@
 //! Run with `cargo test -p restactd --test public_text_425`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
@@ -60,21 +62,6 @@ fn base_cmd() -> Command {
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn drain(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
-
 fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
 }
@@ -83,6 +70,8 @@ struct Proc {
     child: Child,
     stdout: Log,
     stderr: Log,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Proc {
@@ -99,9 +88,9 @@ impl Proc {
             c.env(k, v);
         }
         let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
-        let stdout = drain(child.stdout.take().unwrap());
-        let stderr = drain(child.stderr.take().unwrap());
-        Proc { child, stdout, stderr }
+        let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+        let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
+        Proc { child, stdout, stderr, stdout_reader, stderr_reader }
     }
 
     fn both(&self) -> String {
@@ -131,7 +120,8 @@ impl Proc {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(st) = self.child.try_wait().unwrap() {
-                std::thread::sleep(Duration::from_millis(150));
+                drained::finish(&mut self.stdout_reader, &self.stdout, "stdout");
+                drained::finish(&mut self.stderr_reader, &self.stderr, "stderr");
                 return (st.code(), self.both());
             }
             assert!(Instant::now() < end, "{what}: restactd did not refuse in 20s (the trigger no longer fires):\n{}", self.both());

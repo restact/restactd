@@ -44,11 +44,11 @@ change (a new host call, a discovery field, a route rule) goes in `cli/`; the to
 
 ## The standard — `restact mcp` must stay compliant
 
-`restact mcp` exists to *demonstrate* the REST:ACT standard, so compliance with it is a hard requirement, not a preference. The spec (draft, concepts, registries) is [stackumi/restact](https://github.com/stackumi/restact/); in this repo:
+`restact mcp` exists to *demonstrate* the REST:ACT standard, so compliance with it is a hard requirement, not a preference. The spec (draft, concepts, registries) is [restact/restact](https://github.com/restact/restact/); in this repo:
 
-- Spec: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md) — **the normative core protocol** (written as an Internet-Draft, not yet submitted to the IETF): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. The core draft has four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, all in the same repository. When bridge behavior and a draft disagree, the draft wins.
-- Spec: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) — the conceptual model and rationale; start here for the "why".
-- Spec: [`registries/`](https://github.com/stackumi/restact/tree/main/registries/) — IANA-style registries (verb property names, capability interfaces, source languages).
+- Spec: [`draft-byrd-restact-protocol-00.md`](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md) — **the normative core protocol** (written as an Internet-Draft, not yet submitted to the IETF): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. The core draft has four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, all in the same repository. When bridge behavior and a draft disagree, the draft wins.
+- Spec: [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) — the conceptual model and rationale; start here for the "why".
+- Spec: [`registries/`](https://github.com/restact/restact/tree/main/registries/) — IANA-style registries (verb property names, capability interfaces, source languages).
 - `spec/decisions/` — ADRs recording the hard-to-reverse choices.
 - `openapi/` — the concrete schema of the discovery document and verb descriptors. This is what `tools/list` is built from — keep the bridge's parsing aligned with it, not with what the reference host happens to emit.
 - `docs/http-api.md` (and the rest of `docs/`) — practical HTTP surface documentation.
