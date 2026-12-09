@@ -27,6 +27,7 @@ notifies when it exits). Put the log in your scratchpad, not the repo. Common ad
   and object binding defaults to `strict` (ADR-0113).
 - `RESTACT_ISOLATION=process` — the process-isolation backend (needs a data dir or database URL). On macOS, or a kernel or
   container without Landlock, also set `RESTACT_WORKER_CONFINEMENT=off`, or the host refuses to start.
+- `RESTACT_SEED_DIRS=examples:site/examples:docs` — seed the demo verbs, the sample JS/Python verbs and the docs pages (nothing is seeded without it; `docs/seeding.md`).
 - The JS/Python tiers turn on only if the runners are built (`make build-runners`); otherwise
   `PUT text/javascript` / `text/x-python` → 415.
 

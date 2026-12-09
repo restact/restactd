@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 supersedes: [132]
 amends: [24, 25, 47, 85, 118, 123, 135, 145]
 summary: >-
@@ -10,7 +10,7 @@ summary: >-
 ---
 # ADR-0193 — Startup seeding from operator directories: `RESTACT_SEED_DIRS` (restactd#2000)
 
-**Status.** Proposed 2026-12-08. **Date:** 2026-12-08 · **Supersedes:** ADR-0132 · **Amends:** ADR-0024 and ADR-0025 (their
+**Status.** Accepted 2026-12-09 (proposed 2026-12-08). **Date:** 2026-12-08 · **Supersedes:** ADR-0132 · **Amends:** ADR-0024 and ADR-0025 (their
 example verbs are seed content), ADR-0047 (what a reset re-runs; a check before the wipe), ADR-0085 (the bootstrap note becomes
 the seeder), ADR-0118 D11 (where the audit's seeds come from), ADR-0123 (the trusted source window covers operator seed files),
 ADR-0135 D2 (seeding has no layout defaults), ADR-0145 D5 (seeded verbs are the boot verbs) · **Feature token:** none ·

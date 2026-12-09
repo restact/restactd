@@ -555,7 +555,7 @@ check-seeded-docs: ## Guard: every page docs/restact-seed.json seeds exists unde
 	python3 scripts/check-seeded-docs.py
 
 .PHONY: check-seeded-docs-selftest
-check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row, a missing row and a drifted title each fail
+check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row, a missing row, a drifted title, an entry that reads another file, a page with no heading and a page listed twice each fail
 	./scripts/check-seeded-docs-selftest.sh
 
 .PHONY: check-cli-buildinfo
