@@ -64,12 +64,9 @@ fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
     if ctx.with(|c| c.eval::<(), _>(script.to_string()).is_err()) {
         return "eval-error".to_string();
     }
-    loop {
-        match rt.execute_pending_job() {
-            Ok(true) => {}
-            Ok(false) => return format!("jobs-done tripped={}", tripped.get()),
-            Err(_) => return format!("jobs-error tripped={}", tripped.get()),
-        }
+    match ctx.with(|c| c.drain_jobs().is_ok()) {
+        true => format!("jobs-done tripped={}", tripped.get()),
+        false => format!("jobs-error tripped={}", tripped.get()),
     }
 }
 
