@@ -266,9 +266,9 @@ Approved by Christopher Byrd, 2026-11-24: the crate-level series (Amendment, 202
 series that may touch the vendored crate's `build.rs` and nothing else, with its own check; the C series' allowlist
 stays as strict as it is; no change to what is compiled or how.
 Approved by Christopher Byrd, 2026-12-03: `ab_transfer/2047` and `/2049` at 2.1% (measured +2.01%, 131 fuel on 129,702).
-Patch 0092's parser fix moves the row by +970 fuel and 0090's by
--839: a data-layout step, not work on the call.
-Approved by Christopher Byrd, 2026-12-09: patch 0099's output buffer grows by `realloc` like every other string's, charged and polled after each growth copy over a megabyte, a widening converted in place in charged pieces (option (a) of the review of #2042). The one stretch left, a buffer of a few MiB copied whole, is [#1578](https://github.com/restact/restactd/issues/1578): `json_stringify_array_of_four_1mi_strings_in_a_loop` holds under 20M fuel citing it, every other cell keeps 10M; moving it in pieces without a second block is option (c), a #1578 follow-up.
+Patch 0092's parser fix moves the row by +970 fuel and 0090's by -839: a data-layout step, not work on the call.
+Approved by Christopher Byrd, 2026-12-09: patch 0099's buffer grows by `realloc`, charged and polled per copy over 1 MiB
+(#2042 (a)). The few-MiB copy left is #1578: `json_stringify_array_of_four_1mi_strings_in_a_loop` holds under 20M.
 
 Approved by Christopher Byrd, 2026-12-03: the cost differential gates each row on the median over heap offsets, because
 heap-address hashing makes one layout noisy by about 1 to 1.5 points (Consequences). No budget and no limit goes up.
