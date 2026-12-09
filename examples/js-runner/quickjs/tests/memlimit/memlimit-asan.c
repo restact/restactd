@@ -1864,7 +1864,7 @@ static void cng1827_regexp_delete_recompile_in_last_index(void)
 }
 
 /* the first call declines, so the one that stops the call comes at least one pass in */
-static int interrupt_on_second_call(JSRuntime *rt, void *opaque)
+static int interrupt_on_second_call(JSContext *ctx, void *opaque)
 {
     return ++*(int *)opaque >= 2;
 }
