@@ -49,7 +49,7 @@
 #   suites                     the required check ("spike-smoke + conformance (JS + Python required)"): a verdict over classify,
 #                              gate, suites-host and suites-lanes (scripts/ci/ci-result.sh on toJSON(needs)). It passes when classify
 #                              said `heavy` is false or every part succeeded, so a part skipped behind a red gate fails it. It runs
-#                              `always()`, so a cancelled run fails it as well: GitHub treats a skipped required check as passing.
+#                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
 #   otel                       heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
@@ -701,13 +701,14 @@ jobs:
 
   # The required check. It reads classify and the parts of a heavy run and passes only when they all succeeded, or
   # when classify said the run needs none of them. GitHub counts a skipped job as passing, so a part skipped behind
-  # a red gate would let the check through, and so would this job if a cancelled run skipped it: hence `always()`,
-  # with the script failing a cancelled part. It builds nothing.
+  # a red gate would let the check through. It runs on `!cancelled()`: in a cancelled run it ends cancelled, which
+  # blocks a merge without a red failure from a dead run; in a live run the script fails a part that was cancelled
+  # (a timeout). It builds nothing.
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ubuntu-26.04
     needs: [classify, gate, suites-host, suites-lanes]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
