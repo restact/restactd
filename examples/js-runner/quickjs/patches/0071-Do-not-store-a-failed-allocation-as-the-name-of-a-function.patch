@@ -24,7 +24,7 @@ License: MIT
  1 file changed, 15 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 743fe5f..ee8ec7f 100644
+index 4991981..02a28aa 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -7048,11 +7048,16 @@ JSValue JS_NewObject(JSContext *ctx)

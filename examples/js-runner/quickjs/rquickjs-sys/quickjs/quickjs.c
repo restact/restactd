@@ -40414,8 +40414,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fun_obj = js_create_function(ctx, fd);
     if (JS_IsException(fun_obj))
         goto fail1;
-    /* an allocation failed during the compilation and was not reported by its return value */
-    if (unlikely(JS_HasException(ctx))) {
+    /* an allocation failed during the compilation and was not reported by its return value: the out of memory error is
+       uncatchable, so an exception an earlier call left pending does not fail this one */
+    if (unlikely(js_uncatchable_pending(ctx))) {
         JS_FreeValue(ctx, fun_obj);
         goto fail1;
     }

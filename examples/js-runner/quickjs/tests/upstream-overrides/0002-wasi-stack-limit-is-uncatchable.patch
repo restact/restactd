@@ -1,0 +1,41 @@
+Restates upstream's tests/wasi-stack-limit.js for patch 0033 (the stack overflow is uncatchable). Not part of the
+vendored series: scripts/quickjs-upstream-test.sh applies it to the scratch clone after the series.
+
+The test caught the RangeError of a deep recursion of large frames and went on to run more code. 0033 removes that
+catch on purpose, so the script now expects the RangeError to end it, which the harness takes as passing.
+
+diff --git i/tests/wasi-stack-limit.js w/tests/wasi-stack-limit.js
+index dea86fc7c..7c821430e 100644
+--- i/tests/wasi-stack-limit.js
++++ w/tests/wasi-stack-limit.js
+@@ -1,22 +1,13 @@
+-let overflow;
+-
+-// Use a large interpreter frame so QuickJS's linear-memory stack guard trips
+-// before Wasmtime's independent WebAssembly call stack is exhausted.
++/*---
++negative:
++  type: RangeError
++---*/
++// The series makes the stack overflow uncatchable (patch 0033), so the original try/catch cannot see it:
++// the RangeError ends the script, which the harness expects. The test keeps its purpose, that the guard
++// trips on a deep recursion of large frames and ends the call with a stack overflow rather than a trap.
+ const args = Array(1024).fill("0").join(",");
+ const recurse = Function(
+     `return function recurse() { recurse(${args}); }`
+ )();
+ 
+-try {
+-    recurse();
+-} catch (error) {
+-    overflow = error;
+-}
+-
+-if (!(overflow instanceof Error) ||
+-    !/stack/i.test(overflow.message)) {
+-    throw new Error(`expected a stack overflow, got ${overflow}`);
+-}
+-
+-if (Function("return 20 + 22")() !== 42)
+-    throw new Error("runtime is unusable after stack overflow");
++recurse();

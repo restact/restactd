@@ -51,7 +51,7 @@ License: MIT
  1 file changed, 68 insertions(+), 3 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index e7824f4..e7f48d7 100644
+index cecb02b..10806c6 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1165,6 +1165,7 @@ struct JSObject {
@@ -160,7 +160,7 @@ index e7824f4..e7f48d7 100644
      if (needs_backtrace(rt->current_exception)
      || JS_IsUndefined(ctx->error_back_trace)) {
          sf->cur_pc = pc;
-@@ -59197,6 +59243,7 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
+@@ -59198,6 +59244,7 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
      }
      is_reject = JS_IsException(res);
      if (is_reject) {
@@ -168,7 +168,7 @@ index e7824f4..e7f48d7 100644
          if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
              return JS_EXCEPTION;
          res = JS_GetException(ctx);
-@@ -59298,7 +59345,7 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
+@@ -59299,7 +59346,7 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
          rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
                           rt->promise_hook_opaque);
      }
@@ -177,7 +177,7 @@ index e7824f4..e7f48d7 100644
          JSValue error = JS_GetException(ctx);
          res = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
          JS_FreeValue(ctx, error);
-@@ -59418,6 +59465,8 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -59419,6 +59466,8 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
      if (JS_IsException(then)) {
          JSValue error;
      fail_reject:
@@ -186,7 +186,7 @@ index e7824f4..e7f48d7 100644
          error = JS_GetException(ctx);
          fulfill_or_reject_promise(ctx, s->promise, error, true);
          JS_FreeValue(ctx, error);
-@@ -59529,6 +59578,8 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -59530,6 +59579,8 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
      ret = JS_Call(ctx, executor, JS_UNDEFINED, 2, vc(args));
      if (JS_IsException(ret)) {
          JSValue ret2, error;
@@ -195,7 +195,7 @@ index e7824f4..e7f48d7 100644
          error = JS_GetException(ctx);
          ret2 = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
          JS_FreeValue(ctx, error);
-@@ -59721,6 +59772,12 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
+@@ -59722,6 +59773,12 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
          return result_promise;
      ret = JS_Call(ctx, argv[0], JS_UNDEFINED, argc - 1, argv + 1);
      if (JS_IsException(ret)) {
@@ -208,7 +208,7 @@ index e7824f4..e7f48d7 100644
          is_reject = 1;
          ret = JS_GetException(ctx);
      }
-@@ -59854,6 +59911,8 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
+@@ -59855,6 +59912,8 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(iter)) {
          JSValue error;
      fail_reject:
@@ -217,7 +217,7 @@ index e7824f4..e7f48d7 100644
          error = JS_GetException(ctx);
          ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
          JS_FreeValue(ctx, error);
-@@ -59890,6 +59949,8 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
+@@ -59891,6 +59950,8 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
              JS_FreeValue(ctx, item);
              if (JS_IsException(next_promise)) {
              fail_reject1:
@@ -226,7 +226,7 @@ index e7824f4..e7f48d7 100644
                  JS_IteratorClose(ctx, iter, true);
                  goto fail_reject;
              }
-@@ -59995,6 +60056,8 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
+@@ -59996,6 +60057,8 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(iter)) {
          JSValue error;
      fail_reject:
@@ -235,7 +235,7 @@ index e7824f4..e7f48d7 100644
          error = JS_GetException(ctx);
          ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
          JS_FreeValue(ctx, error);
-@@ -60019,6 +60082,8 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
+@@ -60020,6 +60083,8 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
              JS_FreeValue(ctx, item);
              if (JS_IsException(next_promise)) {
              fail_reject1:

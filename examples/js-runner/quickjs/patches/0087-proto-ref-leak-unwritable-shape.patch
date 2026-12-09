@@ -18,7 +18,7 @@ License: MIT
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 2eb9ed1..d1ead92 100644
+index 9dc77d8..47fa079 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -9850,8 +9850,11 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,

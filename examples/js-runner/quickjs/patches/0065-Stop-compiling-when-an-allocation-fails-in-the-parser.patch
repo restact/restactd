@@ -27,8 +27,8 @@ from a compilation during which an allocation failed.
 Adapted to this tree. The fork keeps a runtime-wide uncatchable state and asks it
 whether an allocation failure is pending; here the question is whether the pending
 exception is an uncatchable error (patch 0002), so js_parse_error only declines to
-replace that one with a syntax error, and an out of memory error, which is catchable
-(ADR-0171), is detected after js_create_function by the exception left pending. Beyond
+replace that one with a syntax error, and an out of memory error, which is uncatchable
+(quickjs-ng 90aa2c4), is detected the same way after js_create_function. Beyond
 the fork commit, cpool_add frees the value it was handed when it fails: emit_push_const
 passes a duplicated reference that the failed append leaked.
 
@@ -36,10 +36,10 @@ Backported from TelegramMessenger/quickjs 4d92d1a (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/4d92d1a70dbed593c3400bf06b3e8f7402f02a42
 License: MIT
 ---
- cutils.h    |  3 ++-
- libregexp.c | 14 +++++-----
- quickjs.c   | 78 +++++++++++++++++++++++++++++++++++++++++++++++------
- 3 files changed, 80 insertions(+), 15 deletions(-)
+ cutils.h    |  3 +-
+ libregexp.c | 14 ++++++----
+ quickjs.c   | 79 +++++++++++++++++++++++++++++++++++++++++++++++------
+ 3 files changed, 81 insertions(+), 15 deletions(-)
 
 diff --git a/cutils.h b/cutils.h
 index 2da3cc6..f5f816d 100644
@@ -102,7 +102,7 @@ index 658e43a..6479d6d 100644
          goto error;
      }
 diff --git a/quickjs.c b/quickjs.c
-index 33d5a5a..6734f80 100644
+index 33d5a5a..c1610ba 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8649,6 +8649,12 @@ bool JS_HasException(JSContext *ctx)
@@ -340,12 +340,13 @@ index 33d5a5a..6734f80 100644
  
          if (is_expr) {
              /* for constructors, no code needs to be generated here */
-@@ -40228,6 +40285,11 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+@@ -40228,6 +40285,12 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
      fun_obj = js_create_function(ctx, fd);
      if (JS_IsException(fun_obj))
          goto fail1;
-+    /* an allocation failed during the compilation and was not reported by its return value */
-+    if (unlikely(JS_HasException(ctx))) {
++    /* an allocation failed during the compilation and was not reported by its return value: the out of memory error is
++       uncatchable, so an exception an earlier call left pending does not fail this one */
++    if (unlikely(js_uncatchable_pending(ctx))) {
 +        JS_FreeValue(ctx, fun_obj);
 +        goto fail1;
 +    }

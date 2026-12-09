@@ -46,6 +46,7 @@ part is reduced to what is left, and says so in its header.
 | 0037-0039, 0043, 0050-0053, 0060-0074, 0086-0093 | Fork fixes for memory-limit and parser failures. | Carried (0038 and 0060 rebased by hand). |
 | 0101 | Free the value `drop()` skips from a built-in iterator. | Ours; upstream leaks it. |
 
+0065's check after a compile looks for the uncatchable out of memory error, not for any pending exception, so an exception an embedder left pending does not fail the next `JS_Eval` (upstream's `api-test` does exactly that).
 Numbers are final at merge, and gaps stay. 0095 (restactd#1578) is not in the series.
 
 ## Memory-safety fixes ported from the Telegram fork
